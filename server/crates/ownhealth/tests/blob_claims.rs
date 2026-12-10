@@ -166,7 +166,7 @@ fn item_end(bytes: &[u8], at: usize) -> usize {
             b'"' => {
                 // a raw string's hashes before it: `r#"...`, closed by `"#`
                 let hashes = bytes[..i].iter().rev().take_while(|&&c| c == b'#').count();
-                let raw = i >= hashes + 1 && bytes[i - hashes - 1] == b'r';
+                let raw = i > hashes && bytes[i - hashes - 1] == b'r';
                 i += 1;
                 if raw {
                     let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();

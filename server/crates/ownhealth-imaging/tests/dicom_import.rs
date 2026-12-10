@@ -181,7 +181,7 @@ async fn study_import_allows_profile_writes_but_fences_profile_deletion() -> R {
         let blocked_on_profile = async {
             loop {
                 let blocked: bool = sqlx::query_scalar(
-                    "select query = 'select id from profile where id = $1 for update'
+                    "select query like 'select id from profile where id = $1 % for update'
                      and cardinality(pg_blocking_pids(pid)) > 0
                      from pg_stat_activity where pid = $1",
                 )

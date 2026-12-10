@@ -687,8 +687,8 @@ impl Removal {
 /// lock order's blob step), the plain copy is `sha` alone (`blobs/sha256/..`, read by every owner of a
 /// store that does not seal). Both are ranked locks of `lock_set`'s order, after the profiles, the
 /// export keys and the copy lock, and before every row: a transaction that holds a claim asks for no
-/// profile, grant, export or mail-move key after it, nor a stronger mode of one (a debug build refuses
-/// it). A shared claim holds both. An exclusive claim of the owner's
+/// export or mail-move key after it (a debug build refuses it), and takes a profile or grant lock after
+/// it only without waiting (`NOWAIT`, `lock_set`'s module notes). A shared claim holds both. An exclusive claim of the owner's
 /// copy waits for its writers; one of the plain copy never waits: while any writer holds it, the plain
 /// copy stays ([`Removal::plain`]), so a removal never waits on a writer of another owner while it
 /// holds its own claim. A removal never waits for a backup either: it takes the copy lock with a try.
@@ -2960,6 +2960,10 @@ mod tests {
 
     /// A claim is one value per acquisition: no copy of it outlives the landing it was moved into.
     #[test]
+    #[allow(
+        clippy::needless_borrow,
+        reason = "the probe resolves on `&Probe<T>`: without the borrow a type that is not Clone has no method"
+    )]
     fn a_claim_cannot_be_copied() {
         assert!(
             (&Probe::<BlobOwner>(std::marker::PhantomData)).is_clone(),

@@ -1556,19 +1556,31 @@ async fn review_lock_order_an_export_key_after_a_file_claim_is_refused() -> Resu
     Ok(())
 }
 
-/// A file claim ranks after every profile: a transaction that claims a file asks for no other profile
-/// and no stronger mode of its own after it. Either closes a cycle with an upload that holds the same
-/// profile rows in share mode and waits for the claim exclusively (`lock_upload_profiles`, a
-/// `WriteAlone` landing), so a debug build refuses it before it waits. The mode held already passes.
+/// The SQLSTATE of a database error, if the error is one.
+fn sqlstate(error: &ownhealth_core::Error) -> Option<String> {
+    match error {
+        ownhealth_core::Error::Db(sqlx::Error::Database(d)) => d.code().map(|c| c.to_string()),
+        _ => None,
+    }
+}
+
+/// After a file claim a profile or grant lock never waits: another profile, or a stronger mode of the
+/// claim's own profile, held by another transaction fails at once with `lock_not_available` (55P03)
+/// instead of waiting. A wait there would close a cycle with an upload that holds the profile rows in
+/// share mode and waits for the claim exclusively. The mode held already passes, and a profile no other
+/// transaction holds is taken at once.
 #[tokio::test]
-#[cfg_attr(not(debug_assertions), ignore = "the lock order check runs in debug builds")]
-async fn review_lock_order_a_profile_lock_after_a_file_claim_is_refused() -> Result<()> {
+async fn review_lock_order_a_profile_lock_after_a_file_claim_never_waits() -> Result<()> {
     use ownhealth_core::blobs::{BlobOwner, ClaimMode, claim_writes};
     use ownhealth_core::lock_set::{RowMode, lock_profile};
     use sqlx::Connection;
     let f = Fixture::new().await?;
     let sha = "ab".repeat(32);
     let carmen = f.family.profile("carmen");
+    // another transaction holds both profiles: Alex's in share mode, Carmen's exclusively
+    let mut holder = f.db.pool.begin().await?;
+    lock_profile(&mut holder, f.profile(), RowMode::Share).await?;
+    lock_profile(&mut holder, carmen, RowMode::Update).await?;
     let mut tx = f.db.pool.begin().await?;
     let claim = claim_writes(
         &mut tx,
@@ -1586,14 +1598,124 @@ async fn review_lock_order_a_profile_lock_after_a_file_claim_is_refused() -> Res
         (carmen, RowMode::Share),
     ] {
         let mut attempt = (*tx).begin().await?;
-        let refused = lock_profile(&mut attempt, profile, mode).await;
+        let started = std::time::Instant::now();
+        let busy = tokio::time::timeout(Duration::from_secs(5), lock_profile(&mut attempt, profile, mode))
+            .await
+            .context("a profile lock after a file claim waited")?;
         attempt.rollback().await?;
-        let error = refused.expect_err("a profile lock after a file claim must be refused");
-        assert!(
-            error.to_string().contains("while this transaction claims blob"),
+        let error = busy.expect_err("the holder keeps the profile");
+        assert_eq!(
+            sqlstate(&error).as_deref(),
+            Some("55P03"),
             "{profile} {mode:?}: {error:?}"
         );
+        assert!(started.elapsed() < Duration::from_secs(2), "{profile} {mode:?} waited");
     }
+    // a profile nobody else holds: taken at once
+    let lucia = f.family.profile("lucia");
+    assert!(lock_profile(&mut tx, lucia, RowMode::NoKeyUpdate).await?);
     tx.rollback().await?;
+    holder.rollback().await?;
+    Ok(())
+}
+
+/// The two-session cycle: a writer claims a file (its profile in share mode, the file shared) and then
+/// needs its profile in a stronger mode, while an upload of the same file holds the profile in share
+/// mode and waits for the file exclusively (`ClaimMode::WriteAlone`). If the upgrade waited, each
+/// would wait for the other and PostgreSQL would abort one with a deadlock (40P01). The upgrade fails
+/// at once with 55P03 instead; the writer rolls back, the upload finishes, and the writer's retry
+/// finishes too. Neither session ever sees 40P01.
+#[tokio::test]
+async fn review_lock_order_an_upgrade_after_a_claim_and_a_write_alone_upload_both_finish() -> Result<()> {
+    use ownhealth_core::blobs::{BlobOwner, ClaimMode, claim_writes};
+    use ownhealth_core::lock_set::{RowMode, lock_profile};
+    let f = Fixture::new().await?;
+    let sha = "cd".repeat(32);
+    let owner = BlobOwner::Profile(f.profile());
+    let waiting_uploads = |pool: PgPool| async move {
+        let n: i64 = sqlx::query_scalar(
+            "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid \
+             where not l.granted and l.locktype = 'advisory' and a.datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await?;
+        Ok::<_, sqlx::Error>(n)
+    };
+    let mut busy = 0;
+    let mut upload = None;
+    let mut done = false;
+    for attempt in 0..5 {
+        let mut writer = f.db.pool.begin().await?;
+        let claimed = claim_writes(&mut writer, &[(owner, sha.as_str())], ClaimMode::Write).await;
+        if let Err(error) = &claimed {
+            assert_ne!(
+                sqlstate(error).as_deref(),
+                Some("40P01"),
+                "the writer's claim deadlocked: {error:?}"
+            );
+        }
+        let _claim = claimed?;
+        if attempt == 0 {
+            // the upload: its profile in share mode, then the file exclusively, which waits for the writer
+            let (pool, sha) = (f.db.pool.clone(), sha.clone());
+            upload = Some(tokio::spawn(async move {
+                let mut tx = pool.begin().await?;
+                let _claim = claim_writes(&mut tx, &[(owner, sha.as_str())], ClaimMode::WriteAlone).await?;
+                tx.commit().await?;
+                Ok::<_, ownhealth_core::Error>(())
+            }));
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while waiting_uploads(f.db.pool.clone()).await? == 0 {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                Ok::<_, sqlx::Error>(())
+            })
+            .await
+            .context("the upload never waited for the writer's claim")??;
+        }
+        let upgraded = tokio::time::timeout(
+            Duration::from_secs(15),
+            lock_profile(&mut writer, f.profile(), RowMode::NoKeyUpdate),
+        )
+        .await
+        .context("the writer's upgrade hung")?;
+        match upgraded {
+            Ok(_) => {
+                writer.commit().await?;
+                done = true;
+                break;
+            }
+            Err(error) => {
+                assert_ne!(
+                    sqlstate(&error).as_deref(),
+                    Some("40P01"),
+                    "the upgrade deadlocked: {error:?}"
+                );
+                assert_eq!(sqlstate(&error).as_deref(), Some("55P03"), "{error:?}");
+                busy += 1;
+                writer.rollback().await?;
+                // the writer's claim is gone: the upload takes the file and commits
+                if let Some(upload) = upload.take() {
+                    let finished = tokio::time::timeout(Duration::from_secs(15), upload)
+                        .await
+                        .context("the upload hung")??;
+                    if let Err(error) = &finished {
+                        assert_ne!(
+                            sqlstate(error).as_deref(),
+                            Some("40P01"),
+                            "the upload deadlocked: {error:?}"
+                        );
+                    }
+                    finished?;
+                }
+            }
+        }
+    }
+    assert!(done, "the writer never finished");
+    assert_eq!(
+        busy, 1,
+        "the first upgrade met the upload's profile lock, the retry none"
+    );
+    assert!(upload.is_none(), "the upload finished");
     Ok(())
 }

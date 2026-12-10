@@ -57,9 +57,15 @@
 //! never waits while it holds anything another transaction wants. Either way no cycle closes on a file
 //! lock behind the gate.
 //!
-//! Once the transaction claims a file (a blob lock), every acquisition refuses a profile, a grant, an
-//! export key or a mail-move key it does not hold yet in at least the mode asked: each would close a
-//! cycle with a writer that holds that lock and waits for the claim.
+//! Once the transaction claims a file (a blob lock), a profile or grant lock never waits: it is taken
+//! with `NOWAIT`, in release builds too. A wait there would close a cycle with a writer that holds the
+//! profile row and waits for the claim (an upload that holds its profiles in share mode and asks for the
+//! file exclusively). A lock that is free, or that this transaction holds already, is taken at once; one
+//! that another transaction holds fails with `lock_not_available` (55P03). The caller's transaction then
+//! ends as it does after a deadlock: a job runs again, a route answers 503 with `Retry-After`. The claim
+//! sets the transaction-local `ownhealth.claims_file` in the statement that takes it, and the profile
+//! statement reads it, so a path that claims nothing runs no extra statement. An export key or a
+//! mail-move key after a claim stays refused (a debug build): no path needs one there.
 //!
 //! After a row, a single helper's profile, grant or export lock is recorded but not refused: the one such lock found
 //! after a row, a reviewed FHIR acceptance's grant check after the decision's key-share document lock,
@@ -398,13 +404,40 @@ impl LockSet {
         for (&id, lock) in &self.profiles {
             let rank = Rank::Profile(id, None);
             order.check(&rank, lock.mode as u8)?;
-            let sql = match lock.mode {
-                RowMode::KeyShare => "select id from profile where id = $1 for key share",
-                RowMode::Share => "select id from profile where id = $1 for share",
-                RowMode::NoKeyUpdate => "select id from profile where id = $1 for no key update",
-                RowMode::Update => "select id from profile where id = $1 for update",
+            // The first statement may wait, and locks no row once this transaction claims a file (its
+            // filter reads `CLAIM_SETTING`, so it costs nothing more on a path that claims none). No row
+            // then means a claim or a profile that is gone: the second statement takes the row without
+            // waiting, or finds it gone.
+            let (sql, nowait) = match lock.mode {
+                RowMode::KeyShare => (
+                    "select id from profile where id = $1 \
+                     and pg_catalog.current_setting($2, true) is distinct from 'on' for key share",
+                    "select id from profile where id = $1 for key share nowait",
+                ),
+                RowMode::Share => (
+                    "select id from profile where id = $1 \
+                     and pg_catalog.current_setting($2, true) is distinct from 'on' for share",
+                    "select id from profile where id = $1 for share nowait",
+                ),
+                RowMode::NoKeyUpdate => (
+                    "select id from profile where id = $1 \
+                     and pg_catalog.current_setting($2, true) is distinct from 'on' for no key update",
+                    "select id from profile where id = $1 for no key update nowait",
+                ),
+                RowMode::Update => (
+                    "select id from profile where id = $1 \
+                     and pg_catalog.current_setting($2, true) is distinct from 'on' for update",
+                    "select id from profile where id = $1 for update nowait",
+                ),
             };
-            let found: Option<Uuid> = sqlx::query_scalar(sql).bind(id).fetch_optional(&mut *conn).await?;
+            let mut found: Option<Uuid> = sqlx::query_scalar(sql)
+                .bind(id)
+                .bind(CLAIM_SETTING)
+                .fetch_optional(&mut *conn)
+                .await?;
+            if found.is_none() {
+                found = sqlx::query_scalar(nowait).bind(id).fetch_optional(&mut *conn).await?;
+            }
             order.record(rank, lock.mode as u8);
             if found.is_none() {
                 held.missing_profiles.insert(id);
@@ -413,12 +446,25 @@ impl LockSet {
             for &user in &lock.grants {
                 let rank = Rank::Profile(id, Some(user));
                 order.check(&rank, 0)?;
-                let grant: Option<i32> =
-                    sqlx::query_scalar("select 1 from profile_grant where profile_id = $1 and user_id = $2 for share")
-                        .bind(id)
-                        .bind(user)
-                        .fetch_optional(&mut *conn)
-                        .await?;
+                // as the profile row: no wait once this transaction claims a file
+                let mut grant: Option<i32> = sqlx::query_scalar(
+                    "select 1 from profile_grant where profile_id = $1 and user_id = $2 \
+                     and pg_catalog.current_setting($3, true) is distinct from 'on' for share",
+                )
+                .bind(id)
+                .bind(user)
+                .bind(CLAIM_SETTING)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if grant.is_none() {
+                    grant = sqlx::query_scalar(
+                        "select 1 from profile_grant where profile_id = $1 and user_id = $2 for share nowait",
+                    )
+                    .bind(id)
+                    .bind(user)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                }
                 order.record(rank, 0);
                 if grant.is_some() {
                     held.granted.insert((id, user));
@@ -457,12 +503,19 @@ impl LockSet {
         for ((profile, sha), mode) in &self.blobs {
             let rank = Rank::Blob(*profile, sha.clone());
             order.check(&rank, *mode as u8)?;
+            // the claim and the setting that makes every later profile or grant lock a NOWAIT one, in one
+            // statement: a savepoint rollback undoes both
             let sql = match mode {
-                BlobMode::Shared => "select pg_advisory_xact_lock_shared(hashtextextended($1, 0))",
-                BlobMode::Exclusive => "select pg_advisory_xact_lock(hashtextextended($1, 0))",
+                BlobMode::Shared => {
+                    "select pg_advisory_xact_lock_shared(hashtextextended($1, 0)), pg_catalog.set_config($2, 'on', true)"
+                }
+                BlobMode::Exclusive => {
+                    "select pg_advisory_xact_lock(hashtextextended($1, 0)), pg_catalog.set_config($2, 'on', true)"
+                }
             };
             sqlx::query(sql)
                 .bind(blob_key(*profile, sha))
+                .bind(CLAIM_SETTING)
                 .execute(&mut *conn)
                 .await?;
             order.record(rank, *mode as u8);
@@ -660,6 +713,9 @@ struct HeldOrder {
 }
 
 const HELD_SETTING: &str = "ownhealth.held_locks";
+/// Set to `on` by the statement that claims a file (a blob lock), until the transaction or the savepoint
+/// that took it ends: from then on a profile or grant lock is taken with `NOWAIT`.
+const CLAIM_SETTING: &str = "ownhealth.claims_file";
 const OWN_ROWS_SETTING: &str = "ownhealth.own_rows_only";
 
 /// Mark this transaction as one that locks only rows it created and has not committed (the demo seed's
@@ -802,18 +858,13 @@ impl HeldOrder {
                 )));
             }
         }
-        // A file claim ranks after every profile, grant, export key and mail-move key: a transaction that
-        // claims a file's copy asks for none of them that it does not hold yet, in at least the mode
-        // asked. Each closes a cycle with a writer that takes the lower lock first and then the file:
-        // an arrival that held its claim while it waited for its export key, behind a move that held the
-        // key and asked for the same claim; a claim holder that upgraded its profile row, or locked a
-        // second profile, while an upload (`review_locks::lock_upload_profiles`, `ClaimMode::WriteAlone`)
-        // held those rows in share mode and waited for the claim exclusively. A path that needs a
-        // profile in a stronger mode, or another profile, asks for it in the acquisition that claims the
-        // file, where the set takes profiles first. Only a copy lock taken with a try passes: it never
-        // waits, so it closes no cycle.
+        // A file claim ranks after every export key and mail-move key: a transaction that claims a file's
+        // copy asks for none it does not hold yet. Each closes a cycle with a writer that takes the key
+        // first and then the file: an arrival that held its claim while it waited for its export key,
+        // behind a move that held the key and asked for the same claim. A profile or grant lock after a
+        // claim is not refused: it never waits (`CLAIM_SETTING`, taken `NOWAIT`), so it closes no cycle.
         if self.check != Check::Off
-            && rank.tier() < Rank::Copy.tier()
+            && matches!(rank, Rank::Export(..) | Rank::Mail(_))
             && let Some(file) = self.held.keys().find(|held| matches!(held, Rank::Blob(..)))
         {
             return Err(Error::Other(anyhow::anyhow!(
@@ -1035,10 +1086,17 @@ pub(crate) async fn try_shared_claims(conn: &mut PgConnection, copies: &[(Option
     }
     let mut attempt = conn.begin().await?;
     for (rank, key) in &keys {
-        let got: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))")
-            .bind(key)
-            .fetch_one(&mut *attempt)
-            .await?;
+        // a file claim sets `CLAIM_SETTING` once taken (a plain-copy claim does not), in the same statement
+        let got: bool = sqlx::query_scalar(
+            "select case when pg_try_advisory_xact_lock_shared(hashtextextended($1, 0)) \
+             then case when $3 then pg_catalog.set_config($2, 'on', true) is not null else true end \
+             else false end",
+        )
+        .bind(key)
+        .bind(CLAIM_SETTING)
+        .bind(matches!(rank, Rank::Blob(..)))
+        .fetch_one(&mut *attempt)
+        .await?;
         if !got {
             // the savepoint's rollback lets go of the claims this try took
             attempt.rollback().await?;
@@ -1300,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_claim_ranks_after_profiles_grants_export_keys_and_mail_keys() {
+    fn a_file_claim_ranks_after_export_keys_and_mail_keys_and_lets_profiles_through() {
         let fresh = |check| HeldOrder {
             held: BTreeMap::new(),
             changed: false,
@@ -1338,20 +1396,20 @@ mod tests {
                 );
             }
             assert!(order.refused, "a refused lock marks the acquisition refused");
-            // a new profile, a stronger mode of a held one, or a grant after a claim: each closes a cycle with
-            // an upload that holds the profile rows in share mode and waits for the claim exclusively
+            order.refused = false;
+            // a new profile, a stronger mode of a held one, or a grant after a claim: taken with NOWAIT, so
+            // the order check lets each one through (`review_lock_order` checks that none waits)
             for (rank, mode) in [
                 (Rank::Profile(id(2), None), RowMode::Share as u8),
                 (Rank::Profile(id(1), None), RowMode::NoKeyUpdate as u8),
                 (Rank::Profile(id(1), None), RowMode::Update as u8),
                 (Rank::Profile(id(1), Some(id(9))), RowMode::Share as u8),
             ] {
-                let refused = order.take(rank.clone(), mode);
-                assert!(
-                    refused.is_err(),
-                    "{check:?}: {rank:?} after a file claim should be refused"
-                );
+                order
+                    .take(rank.clone(), mode)
+                    .unwrap_or_else(|e| panic!("{check:?}: {rank:?} after a file claim: {e}"));
             }
+            assert!(!order.refused, "no lock of the second group was refused");
             order
                 .take(Rank::Profile(id(1), None), RowMode::Share as u8)
                 .expect("the profile is held in that mode already");
