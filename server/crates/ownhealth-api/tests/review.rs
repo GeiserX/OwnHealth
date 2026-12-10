@@ -2879,9 +2879,12 @@ async fn review_lock_order_agent_accept_exhausted_retries_returns_conflict() -> 
             .await?;
         Ok::<_, anyhow::Error>((tx, holder))
     };
-    let mut held = Some(lock(documents[0]).await?);
+    let held = Some(lock(documents[0]).await?);
     let uri = format!("/review/{item}/accept");
     let refreshing = async {
+        // The future owns every blocker: when it fails, it drops the one it holds before `join!` waits
+        // for the approval that blocker would hold up.
+        let mut held = held;
         for (index, next) in documents[1..].iter().enumerate() {
             let (tx, holder) = held.take().expect("the current document is locked");
             wait_for_review_lock(&a.rt.pool, holder, None).await?;

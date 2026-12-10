@@ -850,6 +850,13 @@ fn a_lock_clause_beside_a_guarded_table_anywhere_in_the_literal_fails() -> anyho
         // in a nested join
         "select j.id from job j join (note n join document d on d.id = n.id) on j.id = n.id for update of j",
         "lock table job, public.document in share mode",
+        // `TABLE` is optional
+        "lock document in share mode",
+        "lock only public.document in share mode",
+        "select 1; lock document",
+        // a quoted alias that spells a keyword is a name
+        r#"select j.id from job as "where", document as d for update of d"#,
+        r#"select j.id from job "for", document d for update of d"#,
     ];
     let found = scan.source_locks(&literals(&probes));
     assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
@@ -1049,6 +1056,10 @@ fn locks_of_other_tables_and_lock_words_in_comments_pass() -> anyhow::Result<()>
         let _ = "select x from generate_series(1, 3) source, job j where j.id = x for update of j";
         // a relation after the lock clause is not locked by it
         let _ = "select id from job for update skip locked";
+        // a nested comment ends where its nesting closes
+        /* outer /* inner */ "select id from document for update" */
+        // `lock` in prose is no statement
+        let _ = "the job could not lock document rows";
     "#;
     let found = scan.source_locks(source);
     assert!(found.is_empty(), "{found:#?}");
@@ -1140,6 +1151,18 @@ fn comments_schema_prefixes_and_escaped_keys_hide_no_lock() -> anyhow::Result<()
     "#;
     let keys: Vec<_> = scan.advisory_keys(source).into_iter().map(|(_, key)| key).collect();
     assert_eq!(keys, ["ownhealth.blob:", "ownhealth.mail_move"]);
+    Ok(())
+}
+
+/// A line continuation joins the lines as the program sees them, with nothing between them.
+#[test]
+fn a_line_continuation_joins_its_lines_without_a_space() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = "let _ = \"select id from docu\\\n            ment for update\";\n";
+    let found = scan.source_locks(source);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].1, "select id from document for update");
+    assert_eq!(found[0].2, "names a table of the review order");
     Ok(())
 }
 

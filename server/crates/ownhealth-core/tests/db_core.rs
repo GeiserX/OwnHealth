@@ -1394,3 +1394,233 @@ async fn supersedable_fact_tables_match_schema() -> R {
     );
     Ok(())
 }
+
+/// A note that quotes two documents locks their rows in id order, whatever order it quotes them in: an
+/// upload of the same two files locks them in that order too, so a note that quoted B and then A would
+/// hold B while it waits for A, and close a cycle with the upload that holds A and waits for B.
+#[tokio::test]
+async fn a_note_locks_the_documents_it_quotes_in_id_order() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::notes::{NoteIn, add_note};
+    use ownhealth_core::provenance::create_src;
+    use std::time::Duration;
+
+    let db = TestDb::new().await?;
+    let temp = tempfile::tempdir()?;
+    let blobs = BlobStore::new(temp.path())?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let (profile, user) = (f.profile("alex"), f.user("alex"));
+    let bytes = include_bytes!("fixtures/demo-report.pdf");
+    let mut quoted = Vec::new();
+    for n in 0..2u8 {
+        // two different files: the same report with a different last byte
+        let mut file = bytes.to_vec();
+        file.push(n);
+        let sha = blobs.put_bytes(BlobOwner::Profile(profile), &file)?;
+        let mut doc = NewDocument::upload(
+            f.household_id,
+            Some(profile),
+            &sha,
+            "application/pdf",
+            file.len() as i64,
+        );
+        doc.pages = Some(1);
+        let doc = create_document(&mut tx, &doc).await?;
+        sqlx::query(
+            "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content) \
+             values ($1, 1, 595, 842, true, 'Synthetic excerpt')",
+        )
+        .bind(doc.id)
+        .execute(&mut *tx)
+        .await?;
+        let src = create_src(
+            &mut tx,
+            &SrcIn {
+                profile_id: Some(profile),
+                document_id: Some(doc.id),
+                page_no: Some(1),
+                ..SrcIn::manual(Some(user))
+            },
+        )
+        .await?;
+        quoted.push((doc.id, src));
+    }
+    tx.commit().await?;
+    quoted.sort();
+    let [(first, first_src), (second, second_src)] = &quoted[..] else {
+        anyhow::bail!("two documents");
+    };
+    // another write holds the first document in id order; the note quotes the second one first
+    let mut holder = db.pool.begin().await?;
+    sqlx::query("select 1 from document where id = $1 for no key update")
+        .bind(*first)
+        .execute(&mut *holder)
+        .await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    let mut note = db.pool.begin().await?;
+    let perm = effective_permission(&mut note, &session(&f, "alex"), profile).await?;
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": profile, "kind": "note", "body": "Synthetic note",
+        "quotes": [
+            {"src_id": second_src, "page_no": 1, "quoted_text": "Synthetic excerpt"},
+            {"src_id": first_src, "page_no": 1, "quoted_text": "Synthetic excerpt"}
+        ]
+    }))?;
+    let src = SrcRef::New(SrcIn::manual(Some(user)));
+    let adding = add_note(&mut note, &blobs, &perm, &input, &src, None, false);
+    let probe = async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let waiting: Option<i32> = sqlx::query_scalar(
+                    "select pid from pg_stat_activity where wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))",
+                )
+                .bind(holder_pid)
+                .fetch_optional(&db.pool)
+                .await?;
+                if waiting.is_some() {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the note never waited for the first document"))??;
+        // while the note waits for the first document, it holds no lock on the second
+        let mut writer = db.pool.begin().await?;
+        let second_free = sqlx::query("select 1 from document where id = $1 for no key update nowait")
+            .bind(*second)
+            .execute(&mut *writer)
+            .await
+            .map(|_| ());
+        writer.rollback().await?;
+        holder.commit().await?;
+        Ok::<_, anyhow::Error>(second_free)
+    };
+    let (added, probed) = tokio::join!(adding, probe);
+    let second_free = probed?;
+    added?;
+    note.rollback().await?;
+    second_free.map_err(|e| anyhow::anyhow!("the note held the second document while it waited for the first: {e}"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recording_ocr_locks_the_document_and_its_owner_only() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::review_locks::lock_files_owner;
+
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let profile = f.profile("alex");
+    let mut ids = Vec::new();
+    for sha in ["aa", "bb"] {
+        let sha = sha.repeat(32);
+        let doc = NewDocument::upload(f.household_id, Some(profile), &sha, "application/pdf", 10);
+        ids.push(create_document(&mut tx, &doc).await?.id);
+    }
+    let (report, child) = (ids[0], ids[1]);
+    // the second document was brought in by the first, as an export brings in its ECGs
+    sqlx::query(
+        "update document set status = 'active', flags = flags || jsonb_build_object('parent_document', $1::text) \
+         where id = $2",
+    )
+    .bind(report.to_string())
+    .bind(child)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    // another change holds the child; recording the report's OCR never needs it
+    let mut holder = db.pool.begin().await?;
+    sqlx::query("select 1 from document where id = $1 for update")
+        .bind(child)
+        .execute(&mut *holder)
+        .await?;
+    let mut ocr = db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '2s'").execute(&mut *ocr).await?;
+    let owner = lock_files_owner(&mut ocr, report).await;
+    ocr.rollback().await?;
+    holder.rollback().await?;
+    let owner = owner.map_err(|e| anyhow::anyhow!("recording OCR waited for a document the report brought in: {e}"))?;
+    assert_eq!(owner, Some(BlobOwner::of_document(Some(profile), report)));
+    Ok(())
+}
+
+/// A caller with no grant on a profile is refused before it waits on the profile row.
+#[tokio::test]
+async fn a_caller_without_a_grant_is_refused_before_it_waits_on_the_profile() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    tx.commit().await?;
+    let profile = f.profile("alex");
+    let mut holder = db.pool.begin().await?;
+    sqlx::query("select id from profile where id = $1 for update")
+        .bind(profile)
+        .execute(&mut *holder)
+        .await?;
+    let stranger = Principal::session(Uuid::new_v4(), f.household_id);
+    let mut asking = db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '2s'")
+        .execute(&mut *asking)
+        .await?;
+    let asked = lock_own_permission(&mut asking, &stranger, profile).await;
+    asking.rollback().await?;
+    holder.rollback().await?;
+    match asked {
+        Err(error) => assert_eq!(code(error), "profile_not_granted"),
+        Ok(_) => anyhow::bail!("a caller with no grant got a permission"),
+    }
+    Ok(())
+}
+
+/// The imaging report filing takes its file lock after the study row, so it never waits for it: a
+/// file another write holds sends the import to run again instead of closing a cycle.
+#[tokio::test]
+async fn a_report_filed_after_its_study_row_never_waits_for_its_file() -> R {
+    use ownhealth_core::documents::{NewDocument, create_document_on_locked_profile};
+    use ownhealth_core::lock_set::{BlobMode, LockSet};
+    use std::time::Duration;
+
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    tx.commit().await?;
+    let profile = f.profile("alex");
+    let sha = "ab".repeat(32);
+    let mut upload = db.pool.begin().await?;
+    LockSet::new()
+        .blob(profile, &sha, BlobMode::Exclusive)
+        .acquire(&mut upload)
+        .await?;
+    let mut filing = db.pool.begin().await?;
+    let doc = NewDocument::upload(f.household_id, Some(profile), &sha, "application/pdf", 10);
+    let filed = tokio::time::timeout(
+        Duration::from_secs(5),
+        create_document_on_locked_profile(&mut filing, &doc),
+    )
+    .await;
+    let filed = match filed {
+        Ok(filed) => filed,
+        Err(_) => {
+            upload.rollback().await?;
+            anyhow::bail!("the report filing waited for a file another write holds");
+        }
+    };
+    filing.rollback().await?;
+    match filed {
+        Err(Error::Lifecycle(message)) => assert!(message.contains("runs again"), "{message}"),
+        other => anyhow::bail!("the report filing did not step back: {other:?}"),
+    }
+    // once the file is free, the filing goes through
+    upload.rollback().await?;
+    let mut filing = db.pool.begin().await?;
+    create_document_on_locked_profile(&mut filing, &doc).await?;
+    filing.rollback().await?;
+    Ok(())
+}

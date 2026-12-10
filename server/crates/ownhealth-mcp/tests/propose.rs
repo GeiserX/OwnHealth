@@ -380,3 +380,97 @@ async fn propose_needs_write_scope_and_row_cap() -> R {
     assert_eq!(e["code"], "propose_cap");
     Ok(())
 }
+
+/// A token that cannot read document text never grounds rows in a document, so its proposal does not
+/// wait for a change that holds that document.
+#[tokio::test]
+async fn a_proposal_that_cannot_read_document_text_never_waits_for_the_document() -> R {
+    let w = world().await?;
+    let mut holder = w.db.pool.begin().await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(w.doc_id)
+        .execute(&mut *holder)
+        .await?;
+    let c = w
+        .connect(&w.tok_scopes(without(&["read:documents_text"])).await?)
+        .await?;
+    let args = json!({"profile": "alex", "kind": "observations", "payload": {
+        "doc_id": w.doc_id, "rows": [
+            {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
+        ]
+    }});
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), c.call_tool("propose", args)).await;
+    holder.rollback().await?;
+    let answer = answer
+        .map_err(|_| anyhow::anyhow!("the proposal waited for a document its token cannot read"))??
+        .ok();
+    assert_eq!(answer["data"]["rows"][0]["grounded"], false, "{answer}");
+    Ok(())
+}
+
+/// A retry of an open proposal that a reviewer settles while the retry computes its outcome answers
+/// with that proposal and queues no second one.
+#[tokio::test]
+async fn a_retry_whose_original_is_settled_meanwhile_queues_nothing_new() -> R {
+    use std::time::Duration;
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let args = json!({"profile": "alex", "kind": "observations", "payload": {
+        "doc_id": w.doc_id, "rows": [
+            {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
+        ]
+    }});
+    let first = c.call_tool("propose", args.clone()).await?.ok();
+    let original = item_id(&item(&w, first["data"]["proposal_id"].as_str().expect("proposal id")).await?)?;
+    let proposals = async || {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from review_item where kind = 'agent_proposal' and profile_id = $1",
+        )
+        .bind(w.pid("alex"))
+        .fetch_one(&w.db.pool)
+        .await
+    };
+    let before = proposals().await?;
+    // a change holds the document, so the retry waits while it computes its outcome
+    let mut holder = w.db.pool.begin().await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+        .bind(w.doc_id)
+        .fetch_one(&mut *holder)
+        .await?;
+    let retry = c.call_tool("propose", args);
+    let settle = async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let waiting: Option<i32> = sqlx::query_scalar(
+                    "select pid from pg_stat_activity where wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))",
+                )
+                .bind(holder_pid)
+                .fetch_optional(&w.db.pool)
+                .await?;
+                if waiting.is_some() {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the retry never waited for the document"))??;
+        // the reviewer settles the original while the retry waits
+        sqlx::query("update review_item set status = 'rejected' where id = $1")
+            .bind(original)
+            .execute(&w.db.pool)
+            .await?;
+        holder.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (answer, settled) = tokio::join!(retry, settle);
+    settled?;
+    let answer = answer?.ok();
+    assert_eq!(
+        proposals().await?,
+        before,
+        "the retry queued a second proposal: {answer}"
+    );
+    assert_eq!(answer["data"]["proposal_id"], first["data"]["proposal_id"], "{answer}");
+    Ok(())
+}

@@ -422,21 +422,25 @@ async fn accept(
         }
     };
     use ownhealth_core::documents::import_transfer;
-    let mut conn = rt.pool.acquire().await?;
-    let found = review::get_item(&mut conn, item_id).await?;
+    let found = review::get_item(&mut *rt.pool.acquire().await?, item_id).await?;
     if let Some(item) = found.as_ref().filter(|item| {
         item.kind == review::MCP_CHANGE_KIND && item.ref_table.as_deref() == Some(import_transfer::REF_TABLE)
     }) {
-        let result =
-            match import_transfer::prepare_approval(&mut conn, &rt.blobs, principal, item, edits.as_ref()).await {
-                Ok(prepared) => import_transfer::approve(&mut conn, &rt.blobs, principal, prepared).await,
-                Err(error) => Err(error),
-            };
+        // The preparation takes its own connections: it holds none while it waits for another
+        // approval's verification of the same proposal.
+        let result = match import_transfer::prepare_approval(&rt.pool, &rt.blobs, principal, item, edits.as_ref()).await
+        {
+            Ok(prepared) => {
+                let mut conn = rt.pool.acquire().await?;
+                import_transfer::approve(&mut conn, &rt.blobs, principal, prepared).await
+            }
+            Err(error) => Err(error),
+        };
         let created = match result {
             Ok(ids) => ids,
             Err(Error::NotFound(_)) => return Err(no_item()),
             Err(error) => {
-                audit_mcp_change_conflict(&mut conn, principal, item).await?;
+                audit_mcp_change_conflict(&mut *rt.pool.acquire().await?, principal, item).await?;
                 return Err(error.into());
             }
         };
@@ -444,6 +448,7 @@ async fn accept(
             json!({"id": item_id, "status": "accepted", "result_ids": created}),
         ));
     }
+    let mut conn = rt.pool.acquire().await?;
     let mut tx = conn.begin().await?;
     let mut found = match found {
         Some(item) if item.kind == "agent_proposal" => {

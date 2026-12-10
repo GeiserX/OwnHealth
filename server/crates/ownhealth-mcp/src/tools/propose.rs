@@ -592,7 +592,13 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     let perm = call.perm()?.clone();
     let g = call.gate()?;
     let pid = perm.profile.id;
-    let mut doc = find_document(call, &p.doc_id).await?;
+    // A token that cannot read document text never grounds rows in the document: it neither looks
+    // it up nor waits for its lock.
+    let mut doc = if perm.has("read:documents_text") {
+        find_document(call, &p.doc_id).await?
+    } else {
+        None
+    };
     if let Some(found) = &doc {
         // A move can finish while this call waits. Re-read the active document and its owner
         // before resolving any rows and before the proposal acquires its review item lock.
@@ -1046,6 +1052,19 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
         }
     }
 
+    // The open duplicate as this call finds it before it computes the outcome, read without a lock so
+    // the document locks below still come before the item's. If a reviewer settles that item while
+    // the outcome is computed, this call is the request the item already answered.
+    let seen_open: Option<Uuid> = sqlx::query_scalar(
+        "select id from review_item where kind = 'agent_proposal' and proposed_by_token = $1
+         and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' order by id limit 1",
+    )
+    .bind(call.principal.token_id)
+    .bind(&phash)
+    .bind(pid)
+    .fetch_optional(&mut *call.conn)
+    .await?;
+
     let mut limitations = vec![json!(LIMITATION)];
     let out = match &payload {
         Payload::Observations(p) => observations(call, p).await?,
@@ -1056,15 +1075,17 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     limitations.extend(out.limitations.iter().map(|l| json!(l)));
 
     let existing = lock_open_agent_proposal(call.conn, call.principal.token_id, &phash, pid).await?;
-    if existing.is_none() && call.usage.proposals >= call.limits.proposals_per_day {
+    // Settled while this call ran: answer with that item and queue nothing new.
+    let settled = if existing.is_none() { seen_open } else { None };
+    if existing.is_none() && settled.is_none() && call.usage.proposals >= call.limits.proposals_per_day {
         return Err(proposal_cap());
     }
     let mut counters = crate::limits::Usage::default();
     let unchanged = existing.as_ref().filter(|(_, document, rows)| {
         kind != "observations" || (*document == out.document_id && rows.as_ref() == out.stored.get("rows"))
     });
-    let item_id = match unchanged {
-        Some((id, _, _)) => *id,
+    let item_id = match unchanged.map(|(id, _, _)| *id).or(settled) {
+        Some(id) => id,
         None => {
             // only ids of this profile are kept: a token on two profiles never names the other one's
             // documents or src ids to this profile's reviewer
@@ -1175,7 +1196,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
         "review_url".into(),
         json!(format!("{base}/import-review?item={item_id}")),
     );
-    if existing.is_some() {
+    if existing.is_some() || settled.is_some() {
         data.insert("duplicate_of_open_proposal".into(), Value::Bool(true));
     }
     let mut a = Answer::new(data);

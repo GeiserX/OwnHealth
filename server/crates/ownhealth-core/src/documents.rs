@@ -788,15 +788,16 @@ async fn store_document(
     let conn = &mut *tx;
     if let Some(p) = d.profile_id {
         if profile_locked {
-            // The imaging report filing holds its upload's row (key share, taken by the import) and files
-            // the report here, a file lock after a row that closes the order. No cycle can close on it: a
-            // key-share row conflicts only with a removal or a retraction of that upload, and those take
-            // the upload zip's file lock, never the report's. So this file lock is taken out of order on
-            // purpose, and still recorded.
-            crate::lock_set::LockSet::new()
-                .blob(p, d.blob_sha256, crate::lock_set::BlobMode::Shared)
-                .acquire_out_of_order(conn)
-                .await?;
+            // The imaging report filing holds its upload's and its study's rows, and only then learns
+            // the report's bytes: its file lock comes after rows, out of the order. Waiting there could
+            // close a cycle: an upload holding this file exclusively can wait for a document that a
+            // retraction holds while the retraction waits for the study. So the lock never waits, and a
+            // file another write holds sends the import to run again.
+            if !crate::lock_set::try_shared_blob_out_of_order(conn, p, d.blob_sha256).await? {
+                return Err(Error::Lifecycle(
+                    "another write holds the report's file; the import runs again".into(),
+                ));
+            }
         } else {
             crate::review_locks::lock_blob_for_upload(conn, p, d.blob_sha256).await?;
         }
@@ -989,6 +990,16 @@ pub async fn dispatch_classified_upload_in_zone(
     dispatch_classified_uploads(conn, household_id, profile_id, &kinds, zone, IntakePolicy::Ordinary).await
 }
 
+/// The refusals of a classified upload, in the caller's order, before it takes any lock: a batch that
+/// holds a file no importer takes waits for no row of its other files.
+pub fn refuse_uploads<'f>(filenames: impl IntoIterator<Item = &'f str>, kinds: &[UploadKind]) -> Result<()> {
+    let has_facts = kinds.contains(&"genome_facts");
+    for (filename, kind) in filenames.into_iter().zip(kinds.iter().copied()) {
+        refusal(filename, kind, has_facts)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum IntakePolicy {
     Ordinary,
@@ -1007,10 +1018,10 @@ async fn dispatch_classified_uploads(
     let has_facts = kinds.iter().any(|(_, k)| *k == "genome_facts");
     // Refuse in the caller's order, before any row is written.
     for (f, kind) in kinds {
-        refusal(f, kind, has_facts)?;
+        refusal(&f.filename, kind, has_facts)?;
     }
     // Write in the caller's order: the jobs of successive versions of one sample queue in the order they
-    // were sent, so the newer one imports last. The caller locked every file and document first, in
+    // were sent. The caller locked every file and document first, in
     // lock order (`review_locks::lock_upload_profiles`), so filing waits for no other upload.
     let mut items = Vec::with_capacity(kinds.len());
     for (f, kind) in kinds {
@@ -1144,7 +1155,7 @@ async fn dispatch_classified_uploads(
 }
 
 /// Why an upload with `kind` among its files cannot be imported, if it cannot.
-fn refusal(f: &StoredFile, kind: UploadKind, has_facts: bool) -> Result<()> {
+fn refusal(filename: &str, kind: UploadKind, has_facts: bool) -> Result<()> {
     let why = match kind {
         "unknown" => "not a PDF, image, Apple Health export, FHIR bundle or genome facts file",
         "zip_directory_limit" => "this ZIP holds too many files to import",
@@ -1154,7 +1165,7 @@ fn refusal(f: &StoredFile, kind: UploadKind, has_facts: bool) -> Result<()> {
         _ if job_kind(kind).is_none() => "no importer",
         _ => return Ok(()),
     };
-    Err(Error::Upload(format!("{}: {why}", f.filename)))
+    Err(Error::Upload(format!("{filename}: {why}")))
 }
 
 /// Keep extracted candidates in review even on retries, OCR passes and moves.

@@ -190,6 +190,16 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     for f in &files {
         kinds.push(ownhealth_core::documents::classify_spooled(&f.filename, &f.path).await?);
     }
+    // A batch with a file no importer takes is refused before it stores anything or waits for any lock.
+    if let Err(Error::Upload(m)) =
+        ownhealth_core::documents::refuse_uploads(files.iter().map(|f| f.filename.as_str()), &kinds)
+    {
+        return Err(Fail::Api(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_file",
+            m,
+        )));
+    }
     // Each attempt is a transaction of its own. It stages the files, then takes the upload's plan
     // (`lock_upload_profiles`): the owner and the profiles of the studies it may restore, then the owner's
     // copies of the files exclusively, which are the write claim the files land under, then its

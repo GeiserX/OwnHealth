@@ -1216,7 +1216,7 @@ async fn remove_upload_job(ctx: JobContext, job: Job) -> HandlerResult {
     }
     .await;
     match removed {
-        Ok(Removed::Done) => Ok(Some(json!({"removed": true}))),
+        Ok(Removed::Done(removed)) => Ok(Some(json!({"removed": removed}))),
         Ok(Removed::BackupCopying) => Err(backup_copying()),
         Ok(Removed::PlainBusy) => Err(plain_claimed()),
         Err(e) => {

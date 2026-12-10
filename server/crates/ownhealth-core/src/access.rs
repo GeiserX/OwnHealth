@@ -720,13 +720,27 @@ async fn lock_own_permission_in_mode(
     } else {
         crate::lock_set::RowMode::Share
     };
+    // A caller with no grant is refused before it waits on the profile row; one with a grant takes the
+    // ordered locks and is checked again under them.
+    let unlocked_grant = match principal.user_id {
+        Some(user) => {
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from profile_grant where profile_id = $1 and user_id = $2)",
+            )
+            .bind(profile_id)
+            .bind(user)
+            .fetch_one(&mut *conn)
+            .await?
+        }
+        None => false,
+    };
     let granted = match principal.user_id {
-        Some(user) => crate::lock_set::LockSet::new()
+        Some(user) if unlocked_grant => crate::lock_set::LockSet::new()
             .profile_with_grant(profile_id, mode, user)
             .acquire(&mut *conn)
             .await?
             .granted(profile_id, user),
-        None => false,
+        _ => false,
     };
     if !granted {
         return Err(Error::access_denied(

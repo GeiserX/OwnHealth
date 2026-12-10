@@ -326,7 +326,10 @@ async fn review_lock_order_a_locked_source_lets_profile_writers_go_on() -> Resul
         .bind(f.profile())
         .execute(&mut *conn)
         .await;
-    assert!(deleting.is_err(), "profile deletion did not wait for the source lock");
+    match deleting {
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {}
+        other => anyhow::bail!("profile deletion did not meet the source lock: {other:?}"),
+    }
     held.rollback().await?;
     Ok(())
 }
@@ -842,8 +845,8 @@ async fn review_lock_order_export_retraction_takes_a_child_that_became_active_wh
     Ok(())
 }
 
-/// Files of one upload queue their imports in the order they were sent, not in hash order: a newer
-/// version of a sample sent after an older one imports last.
+/// Files of one upload queue their imports in the order they were sent, not in hash order. The queue
+/// order is all this promises: workers may still run the jobs in another order.
 #[tokio::test]
 async fn review_lock_order_upload_queues_imports_in_request_order() -> Result<()> {
     use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
@@ -1497,7 +1500,15 @@ async fn review_lock_order_a_plan_whose_copy_lock_is_refused_fails() -> Result<(
     let mut set = LockSet::new();
     set.copy(CopyLock::Try).document(document, RowMode::Update);
     let mut tx = f.db.pool.begin().await?;
-    let planned = lock_planned(&mut tx, &mut Fixed(set)).await;
+    let planned = match tokio::time::timeout(Duration::from_secs(5), lock_planned(&mut tx, &mut Fixed(set))).await {
+        Ok(planned) => planned,
+        Err(_) => {
+            // the backup lets go first, so the abandoned wait ends and the rollback can run
+            end_copy(&mut backup).await?;
+            tx.rollback().await.ok();
+            anyhow::bail!("the plan waited for the backup instead of refusing its copy lock");
+        }
+    };
     let row_held = row_locked(&f.db.pool, document).await;
     tx.rollback().await?;
     end_copy(&mut backup).await?;
