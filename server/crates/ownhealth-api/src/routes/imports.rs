@@ -206,7 +206,9 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     // Read the files before any profile lock, and once for every attempt below.
     let kinds = classify_uploads(&rt.blobs, perm.profile.id, &stored).await?;
     // A batch with a file no importer takes is refused before it waits for any lock.
-    if let Err(Error::Upload(m)) = ownhealth_core::documents::refuse_uploads(&stored, &kinds) {
+    if let Err(Error::Upload(m)) =
+        ownhealth_core::documents::refuse_uploads(stored.iter().map(|f| f.filename.as_str()), &kinds)
+    {
         return Err(Fail::Api(ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_file",

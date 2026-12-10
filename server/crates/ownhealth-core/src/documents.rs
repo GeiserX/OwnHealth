@@ -971,10 +971,10 @@ pub async fn dispatch_classified_upload_in_zone(
 
 /// The refusals of a classified upload, in the caller's order, before it takes any lock: a batch that
 /// holds a file no importer takes waits for no row of its other files.
-pub fn refuse_uploads(files: &[StoredFile], kinds: &[UploadKind]) -> Result<()> {
+pub fn refuse_uploads<'f>(filenames: impl IntoIterator<Item = &'f str>, kinds: &[UploadKind]) -> Result<()> {
     let has_facts = kinds.contains(&"genome_facts");
-    for (f, kind) in files.iter().zip(kinds.iter().copied()) {
-        refusal(f, kind, has_facts)?;
+    for (filename, kind) in filenames.into_iter().zip(kinds.iter().copied()) {
+        refusal(filename, kind, has_facts)?;
     }
     Ok(())
 }
@@ -997,7 +997,7 @@ async fn dispatch_classified_uploads(
     let has_facts = kinds.iter().any(|(_, k)| *k == "genome_facts");
     // Refuse in the caller's order, before any row is written.
     for (f, kind) in kinds {
-        refusal(f, kind, has_facts)?;
+        refusal(&f.filename, kind, has_facts)?;
     }
     // Write in the caller's order: the jobs of successive versions of one sample queue in the order they
     // were sent. The caller locked every file and document first, in
@@ -1134,7 +1134,7 @@ async fn dispatch_classified_uploads(
 }
 
 /// Why an upload with `kind` among its files cannot be imported, if it cannot.
-fn refusal(f: &StoredFile, kind: UploadKind, has_facts: bool) -> Result<()> {
+fn refusal(filename: &str, kind: UploadKind, has_facts: bool) -> Result<()> {
     let why = match kind {
         "unknown" => "not a PDF, image, Apple Health export, FHIR bundle or genome facts file",
         "zip_directory_limit" => "this ZIP holds too many files to import",
@@ -1144,7 +1144,7 @@ fn refusal(f: &StoredFile, kind: UploadKind, has_facts: bool) -> Result<()> {
         _ if job_kind(kind).is_none() => "no importer",
         _ => return Ok(()),
     };
-    Err(Error::Upload(format!("{}: {why}", f.filename)))
+    Err(Error::Upload(format!("{filename}: {why}")))
 }
 
 /// Keep extracted candidates in review even on retries, OCR passes and moves.
