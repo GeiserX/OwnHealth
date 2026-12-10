@@ -1123,6 +1123,8 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
 /// SQL function `oh_document_is_sensitive` (migration 1394), because the shared family views use it
 /// too: a fact table row, a held review row (an observation, a record or a relative), a medication
 /// label, the document's `unprojected`/`sensitive` flags, or a family source observation it holds.
+/// A held raw resource (`payload->'resource'`) is not read: the importer counts every labelled or
+/// restricted entry of a file into the `sensitive` flag before any entry routes.
 pub fn sensitive_document_sql(doc: &str) -> String {
     format!("oh_document_is_sensitive({doc})")
 }

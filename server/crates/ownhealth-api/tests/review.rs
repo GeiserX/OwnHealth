@@ -1281,6 +1281,24 @@ async fn test_a_restricted_relative_held_in_review_needs_read_sensitive() -> R {
         !sensitive(docs[3]).await?,
         "control: the plain held relative's document"
     );
+    // A raw held resource counts through its document's `sensitive` flag, which the importer
+    // writes from every entry before any routes (fhir `Run::scan`); the SQL rule does not read
+    // `payload->'resource'`. Flag both documents of raw relatives as the importer does: the
+    // restricted one is sensitive, the plain one is not (#328 review round 5, Gemini 8).
+    for (i, restricted) in [(0, true), (1, false)] {
+        let flagged = ownhealth_ingest_structured::fhir::mapping::is_sensitive(&relative(restricted));
+        if flagged {
+            sqlx::query("update document set flags = flags || '{\"sensitive\": 1}' where id = $1")
+                .bind(docs[i])
+                .execute(&a.rt.pool)
+                .await?;
+        }
+        assert_eq!(
+            sensitive(docs[i]).await?,
+            restricted,
+            "the document of a held raw relative (restricted {restricted}) as the importer flags it"
+        );
+    }
     Ok(())
 }
 
