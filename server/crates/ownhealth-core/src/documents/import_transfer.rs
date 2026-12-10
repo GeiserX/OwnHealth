@@ -963,33 +963,43 @@ pub struct PreparedApproval {
 }
 
 /// Check visibility and verify the submitted bytes on a connection outside the decision transaction.
+/// A request that waits for another approval's verification of the same proposal holds no connection
+/// while it waits: it checks visibility on one first, gives it back, and takes one again with its turn.
 pub async fn prepare_approval(
-    conn: &mut PgConnection,
+    pool: &sqlx::PgPool,
     blobs: &BlobStore,
-    reviewer: &Principal,
+    principal: &Principal,
     item: &ReviewItem,
     edits: Option<&Value>,
 ) -> Result<PreparedApproval> {
     if item.kind != MCP_CHANGE_KIND || item.ref_table.as_deref() != Some(REF_TABLE) {
         return Err(unavailable());
     }
-    let reviewer = reviewer_permission(conn, reviewer, item, false).await?;
+    let mut conn = pool.acquire().await?;
+    let mut reviewer = reviewer_permission(&mut conn, principal, item, false).await?;
     if edits.is_some_and(|edits| edits.as_object().is_none_or(|fields| !fields.is_empty())) {
         return Err(Error::Invalid(
             "A staged upload cannot be edited during approval.".into(),
         ));
     }
     let (turn, item) = if item.status == "open" {
+        drop(conn);
         let turn = verifying::wait(item.id).await;
-        // Read the proposal again: an approval that held the turn may have decided it.
-        let current = crate::review::get_item(conn, item.id)
+        conn = pool.acquire().await?;
+        // Read the proposal and the reviewer's access again: an approval that held the turn may have
+        // decided it, and a grant may have changed while this request waited.
+        let current = crate::review::get_item(&mut conn, item.id)
             .await?
             .filter(|current| current.kind == MCP_CHANGE_KIND && current.ref_table.as_deref() == Some(REF_TABLE))
             .ok_or_else(unavailable)?;
+        if current.status == "open" {
+            reviewer = reviewer_permission(&mut conn, principal, &current, false).await?;
+        }
         (Some(turn), current)
     } else {
         (None, item.clone())
     };
+    let conn = &mut *conn;
     let verified = match item.status.as_str() {
         "accepted" => Ok(None),
         // Any refusal here, the proposer's lost access too, waits for the locked proposal in

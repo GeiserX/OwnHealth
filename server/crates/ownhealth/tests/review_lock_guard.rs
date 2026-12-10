@@ -152,6 +152,25 @@ impl Scan {
         })
     }
 
+    /// The string literals of `source`, each with its byte offset. A block comment ends where its
+    /// nesting closes, as Rust reads it, so a literal inside a nested comment is no literal.
+    fn literals_in<'s>(&self, source: &'s str) -> Vec<(usize, &'s str)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(token) = self.literals.captures_at(source, at) {
+            let whole = token.get(0).expect("a match has its whole text");
+            if let Some(literal) = token.name("sql") {
+                out.push((literal.start(), literal.as_str()));
+                at = whole.end();
+            } else if whole.as_str().starts_with("/*") {
+                at = block_comment_end(source, whole.start());
+            } else {
+                at = whole.end();
+            }
+        }
+        out
+    }
+
     /// Why a literal's lock needs review, if it does.
     fn verdict(&self, sql: &str) -> Option<&'static str> {
         let (code, closed) = without_constants(sql);
@@ -182,26 +201,23 @@ impl Scan {
 
     /// The literals of `source` whose lock needs review, normalized, with their line.
     fn source_locks(&self, source: &str) -> Vec<(usize, String, &'static str)> {
-        self.literals
-            .captures_iter(source)
-            .filter_map(|token| {
-                let literal = token.name("sql")?;
-                let sql = normalize(literal.as_str());
-                let why = self.verdict(&sql)?;
-                Some((line_of(source, literal.start()), sql, why))
+        self.literals_in(source)
+            .into_iter()
+            .filter_map(|(start, literal)| {
+                let why = self.verdict(&decode(literal))?;
+                Some((line_of(source, start), normalize(literal), why))
             })
             .collect()
     }
 
     /// The lines of string literals that name an advisory lock key of the review order.
     fn advisory_keys(&self, source: &str) -> Vec<(usize, &'static str)> {
-        self.literals
-            .captures_iter(source)
-            .filter_map(|token| {
-                let literal = token.name("sql")?;
-                let text = normalize(literal.as_str());
+        self.literals_in(source)
+            .into_iter()
+            .filter_map(|(start, literal)| {
+                let text = normalize(literal);
                 let key = ADVISORY_KEYS.iter().find(|key| text.contains(**key))?;
-                Some((line_of(source, literal.start()), *key))
+                Some((line_of(source, start), *key))
             })
             .collect()
     }
@@ -241,21 +257,51 @@ impl Scan {
     }
 }
 
-/// A literal as the scan compares it: the text the program sees, without SQL comments (each becomes a
-/// space, as PostgreSQL reads it), without double quotes (so a quoted identifier reads as its name),
-/// lower case, one space between words.
-fn normalize(literal: &str) -> String {
+/// The byte offset just past the Rust block comment that starts at `start`, with its nested comments;
+/// the end of `source` when it never closes.
+fn block_comment_end(source: &str, start: usize) -> usize {
+    let bytes = source.as_bytes();
+    let (mut depth, mut i) = (0usize, start);
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                i += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    source.len()
+}
+
+/// A literal as the scan reads it: the text the program sees, without SQL comments (each becomes a
+/// space, as PostgreSQL reads it), lower case, one space between words. A quoted identifier keeps its
+/// quotes, so it is a name and never a keyword.
+fn decode(literal: &str) -> String {
     let raw = literal.starts_with('r');
     let body = literal.trim_start_matches(['r', '#']).trim_end_matches('#');
     let body = body.strip_prefix('"').and_then(|b| b.strip_suffix('"')).unwrap_or(body);
     let text = if raw { body.to_string() } else { unescape(body) };
-    let sql = without_comments(&text).replace('"', "").to_ascii_lowercase();
+    let sql = without_comments(&text).to_ascii_lowercase();
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The string a Rust (non-raw) literal holds. A line break stays one, since it ends a `--` comment; a
-/// line continuation or a tab becomes a space: it separates words, so it cannot join or split a lock
-/// clause out of sight.
+/// A literal as the scan reports and audits it: [`decode`] without double quotes, so a quoted
+/// identifier reads as its name.
+fn normalize(literal: &str) -> String {
+    decode(literal).replace('"', "")
+}
+
+/// The string a Rust (non-raw) literal holds. A line break stays one, since it ends a `--` comment. A
+/// line continuation drops the break and the leading whitespace of the next line, as Rust does, so it
+/// joins the two lines with nothing between them. A tab or a NUL becomes a space.
 fn unescape(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
@@ -266,10 +312,8 @@ fn unescape(body: &str) -> String {
         }
         match chars.next() {
             Some('n' | 'r') => out.push('\n'),
-            Some('t' | '0' | '\n') => {
-                while chars.next_if(|c| c.is_whitespace()).is_some() {}
-                out.push(' ');
-            }
+            Some('t' | '0') => out.push(' '),
+            Some('\n') => while chars.next_if(|c| c.is_whitespace()).is_some() {},
             Some('x') => {
                 let hex: String = chars.by_ref().take(2).collect();
                 out.push(u8::from_str_radix(&hex, 16).map_or(' ', char::from));
@@ -330,10 +374,12 @@ fn without_constants(sql: &str) -> (String, bool) {
 }
 
 /// A token of SQL with its comments and string constants gone: a word (a keyword, a name, `$1`), a
-/// `{...}` piece that `format!` fills in, or one character of punctuation.
+/// quoted identifier (a name, never a keyword), a `{...}` piece that `format!` fills in, or one
+/// character of punctuation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
     Word(String),
+    Quoted(String),
     Hole,
     Punct(char),
 }
@@ -346,7 +392,19 @@ fn tokens(code: &str) -> Vec<Token> {
         if c.is_whitespace() {
             continue;
         }
-        if c == '{' {
+        if c == '"' {
+            // up to its closing quote, with `""` for a quote; one never closed runs to the end
+            let mut name = String::new();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.next_if_eq(&'"').is_none() {
+                        break;
+                    }
+                }
+                name.push(c);
+            }
+            out.push(Token::Quoted(name));
+        } else if c == '{' {
             // a piece up to its brace; one never closed runs to the end
             while chars.next().is_some_and(|c| c != '}') {}
             out.push(Token::Hole);
@@ -431,7 +489,7 @@ impl Statement {
                         continue;
                     }
                     Token::Word(w) if w == "select" || w == "with" || w == "values" => expect = false,
-                    Token::Word(_) | Token::Hole => {
+                    Token::Word(_) | Token::Quoted(_) | Token::Hole => {
                         let (end, relation) = relation_at(tokens, i);
                         if let Some(relation) = relation {
                             out.relations.push((i, relation));
@@ -461,11 +519,14 @@ impl Statement {
                         in_list[depth] = true;
                         expect = true;
                     }
-                    "lock" if word(i + 1) == Some("table") => {
+                    // `LOCK [TABLE]`: the keyword is optional, so a `LOCK` that starts a statement counts
+                    "lock" if word(i + 1) == Some("table") || i == 0 || tokens[i - 1] == Token::Punct(';') => {
                         out.lock_table = true;
                         in_list[depth] = true;
                         expect = true;
-                        i += 1;
+                        if word(i + 1) == Some("table") {
+                            i += 1;
+                        }
                     }
                     "for" => {
                         in_list[depth] = false;
@@ -494,7 +555,7 @@ fn relation_at(tokens: &[Token], i: usize) -> (usize, Option<Relation>) {
     loop {
         match tokens.get(j) {
             Some(Token::Hole) => hole = true,
-            Some(Token::Word(w)) => name = Some(w.as_str()),
+            Some(Token::Word(w) | Token::Quoted(w)) => name = Some(w.as_str()),
             _ => break,
         }
         j += 1;
@@ -534,7 +595,7 @@ fn of_list_has_hole(tokens: &[Token], mut i: usize) -> bool {
     loop {
         match tokens.get(i) {
             Some(Token::Hole) => return true,
-            Some(Token::Word(_)) => {}
+            Some(Token::Word(_) | Token::Quoted(_)) => {}
             _ => return false,
         }
         i += 1;
@@ -688,6 +749,13 @@ fn a_lock_clause_beside_a_guarded_table_anywhere_in_the_literal_fails() -> anyho
         // in a nested join
         "select j.id from job j join (note n join document d on d.id = n.id) on j.id = n.id for update of j",
         "lock table job, public.document in share mode",
+        // `TABLE` is optional
+        "lock document in share mode",
+        "lock only public.document in share mode",
+        "select 1; lock document",
+        // a quoted alias that spells a keyword is a name
+        r#"select j.id from job as "where", document as d for update of d"#,
+        r#"select j.id from job "for", document d for update of d"#,
     ];
     let found = scan.source_locks(&literals(&probes));
     assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
@@ -735,6 +803,10 @@ fn locks_of_other_tables_and_lock_words_in_comments_pass() -> anyhow::Result<()>
         let _ = "select x from generate_series(1, 3) source, job j where j.id = x for update of j";
         // a relation after the lock clause is not locked by it
         let _ = "select id from job for update skip locked";
+        // a nested comment ends where its nesting closes
+        /* outer /* inner */ "select id from document for update" */
+        // `lock` in prose is no statement
+        let _ = "the job could not lock document rows";
     "#;
     let found = scan.source_locks(source);
     assert!(found.is_empty(), "{found:#?}");
@@ -817,6 +889,18 @@ fn comments_schema_prefixes_and_escaped_keys_hide_no_lock() -> anyhow::Result<()
     "#;
     let keys: Vec<_> = scan.advisory_keys(source).into_iter().map(|(_, key)| key).collect();
     assert_eq!(keys, ["ownhealth.blob:", "ownhealth.mail_move"]);
+    Ok(())
+}
+
+/// A line continuation joins the lines as the program sees them, with nothing between them.
+#[test]
+fn a_line_continuation_joins_its_lines_without_a_space() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = "let _ = \"select id from docu\\\n            ment for update\";\n";
+    let found = scan.source_locks(source);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].1, "select id from document for update");
+    assert_eq!(found[0].2, "names a table of the review order");
     Ok(())
 }
 

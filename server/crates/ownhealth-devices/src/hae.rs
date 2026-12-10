@@ -331,7 +331,7 @@ async fn import_push_in(
     let (sha, _) = ownhealth_core::arrive::store_bytes(blobs, owner, body.to_vec()).await?;
     let item = format!("push:{sha}");
     ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
-    prune_pushes(&mut *conn, blobs, owner, source.id, &item).await?;
+    prune_pushes(&mut *conn, source, profile_id, &item).await?;
     let raw = body.to_vec();
     let parsed = tokio::task::spawn_blocking(move || parse(&raw))
         .await
@@ -400,13 +400,7 @@ async fn import_push_in(
 /// the shared plain copy goes once no row at all does (another person's inbox, a held mail). While a
 /// backup copies the files the prune waits for a later push: the backup's snapshot may still name the
 /// old bodies (`blobs::removal_lock`, held until the caller's transaction ends).
-async fn prune_pushes(
-    conn: &mut PgConnection,
-    blobs: &BlobStore,
-    owner: ownhealth_core::blobs::BlobOwner,
-    source_id: uuid::Uuid,
-    current: &str,
-) -> Result<()> {
+async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, current: &str) -> Result<()> {
     if !ownhealth_core::blobs::removal_lock(&mut *conn, false).await? {
         return Ok(());
     }
@@ -415,33 +409,15 @@ async fn prune_pushes(
          from source_item where source_id = $1 and external_id like 'push:%' and external_id <> $2 \
          and seen_at < now() - make_interval(days => $3) limit $4) returning encode(blob_sha256, 'hex')",
     )
-    .bind(source_id)
+    .bind(source.id)
     .bind(current)
     .bind(i32::try_from(PUSH_KEEP_DAYS).unwrap_or(i32::MAX))
     .bind(PRUNE_BATCH)
     .fetch_all(&mut *conn)
     .await?;
-    let profile = match owner {
-        ownhealth_core::blobs::BlobOwner::Profile(p) => Some(p),
-        _ => None,
-    };
+    // The files go after this run commits: a rollback restores the rows, and must find their files.
     for sha in gone.into_iter().flatten() {
-        let (mine, held): (bool, bool) = sqlx::query_as(
-            "select exists (select 1 from source_item where blob_sha256 = decode($1, 'hex') and profile_id = $2) \
-             or exists (select 1 from document where blob_sha256 = decode($1, 'hex') and profile_id = $2), \
-             exists (select 1 from source_item where blob_sha256 = decode($1, 'hex')) \
-             or exists (select 1 from document where blob_sha256 = decode($1, 'hex')) \
-             or exists (select 1 from quarantine_item where raw_blob = decode($1, 'hex'))",
-        )
-        .bind(&sha)
-        .bind(profile)
-        .fetch_one(&mut *conn)
-        .await?;
-        if !held {
-            blobs.delete(owner, &sha)?;
-        } else if !mine {
-            blobs.drop_sealed(owner, &sha)?;
-        }
+        ownhealth_core::blobs::queue_upload_removal(&mut *conn, source.household_id, profile, &sha).await?;
     }
     Ok(())
 }

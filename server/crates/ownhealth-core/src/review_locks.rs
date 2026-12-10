@@ -322,12 +322,35 @@ pub async fn lock_document_for_change(
     lock_document_change(conn, id, destination, false).await
 }
 
+/// The owner and the row of a document whose OCR layers are recorded: the locks a change of the
+/// document takes for the row itself, without the documents it brought in or its export peers, which
+/// OCR never touches.
+struct FilesOwner(Uuid);
+
+impl LockPlan for FilesOwner {
+    type Out = Option<Option<Uuid>>;
+
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Self::Out> {
+        Box::pin(async move {
+            let mut set = LockSet::new();
+            let Some(row) = export_document(conn, self.0).await? else {
+                return Ok(Some((set, None)));
+            };
+            row.add_to(&mut set, self.0);
+            Ok(Some((set, Some(row.profile_id))))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!("document {} moved repeatedly while recording its OCR", self.0))
+    }
+}
+
 /// Keep the file owner stable through recording OCR layers and importing their rows.
 pub async fn lock_files_owner(conn: &mut PgConnection, id: Uuid) -> Result<Option<BlobOwner>> {
-    Ok(lock_document_change(conn, id, None, false)
-        .await?
-        .owner
-        .map(|owner| BlobOwner::of_document(owner, id)))
+    let mut plan = FilesOwner(id);
+    let (owner, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    Ok(owner.map(|owner| BlobOwner::of_document(owner, id)))
 }
 
 /// Retraction can also change studies that still link to the report after it moved profiles.

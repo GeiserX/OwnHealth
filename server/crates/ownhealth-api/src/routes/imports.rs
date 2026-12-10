@@ -202,15 +202,26 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             size: i64::try_from(size).unwrap_or(i64::MAX),
         });
     }
-    drop(files);
     use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
     // Read the files before any profile lock, and once for every attempt below.
     let kinds = classify_uploads(&rt.blobs, perm.profile.id, &stored).await?;
+    // A batch with a file no importer takes is refused before it waits for any lock.
+    if let Err(Error::Upload(m)) = ownhealth_core::documents::refuse_uploads(&stored, &kinds) {
+        return Err(Fail::Api(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_file",
+            m,
+        )));
+    }
     let hashes: Vec<&str> = stored.iter().map(|file| file.sha256.as_str()).collect();
     let mut result = None;
     for _ in 0..MAX_REASSIGN_RETRIES {
         let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
         let locked = lock_upload_profiles(&mut attempt, perm.profile.id, &hashes).await?;
+        // A removal of the same bytes (a duplicate arrival's, queued while a backup copied) may have run
+        // between storing a file and these locks, which it takes too. Under them, store again what it
+        // removed, from the spooled copy: the jobs below then name files that exist.
+        restage_removed(&rt.blobs, perm.profile.id, &stored, &files).await?;
         let result_for_attempt = match dispatch_classified_upload_in_zone(
             &mut attempt,
             perm.profile.household_id,
@@ -254,6 +265,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         }
         attempt.rollback().await?;
     }
+    drop(files);
     let result = result.ok_or_else(|| Error::Lifecycle("The upload's linked studies changed repeatedly.".into()))?;
     let shas: Vec<String> = result
         .get("items")
@@ -274,6 +286,33 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     write_audit(&mut tx, &audit).await?;
     tx.commit().await?;
     Ok(Json(result))
+}
+
+/// Store again each file of `stored` that is gone from `profile`'s store, from its spool (`spools`
+/// follows `stored`). The caller holds the files' upload locks, so no removal runs meanwhile.
+async fn restage_removed(
+    blobs: &ownhealth_core::blobs::BlobStore,
+    profile: Uuid,
+    stored: &[StoredFile],
+    spools: &[Spool],
+) -> Result<(), Error> {
+    let owner = BlobOwner::Profile(profile);
+    for (file, spool) in stored.iter().zip(spools) {
+        if blobs.exists(owner, &file.sha256) {
+            continue;
+        }
+        let (store, path) = (blobs.clone(), spool.path.clone());
+        let (sha256, _) = tokio::task::spawn_blocking(move || store.put_file(owner, &path))
+            .await
+            .map_err(|e| Error::Other(e.into()))?
+            .map_err(Error::from)?;
+        if sha256 != file.sha256 {
+            return Err(Error::Lifecycle(
+                "A file of the upload changed while it was stored.".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A job's filename, error and result, left out of what the caller is shown.

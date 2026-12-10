@@ -59,7 +59,7 @@
 //! A single helper's profile, grant or export lock is recorded but not refused: the one such lock found
 //! after a row, a reviewed FHIR acceptance's grant check after the decision's key-share document lock,
 //! meets no path that writes grants and then locks a document. Two acquisitions skip the check, each with
-//! its reason at its call: [`LockSet::acquire_out_of_order`] for the imaging report filing, and
+//! its reason at its call: [`try_shared_blob_out_of_order`] for the imaging report filing, and
 //! [`own_rows_only`] for the demo seed. Rows of one table that two plans take one after the other are not
 //! refused: each plan sorts its own, and a ClinVar diff locks the earlier alerts of each variant in turn
 //! under its dataset lock. Source, dataset, study and review-item rows do not close the order (see
@@ -324,13 +324,6 @@ impl LockSet {
     /// (see the module notes), before the lock's statement can wait.
     pub async fn acquire(&self, conn: &mut PgConnection) -> Result<Held> {
         self.acquire_checked(conn, Check::Helper).await
-    }
-
-    /// [`LockSet::acquire`] without the order check, which still records the locks. Only for a path
-    /// whose reason is written at its call: today the imaging report filing
-    /// (`documents::create_document_on_locked_profile`).
-    pub async fn acquire_out_of_order(&self, conn: &mut PgConnection) -> Result<Held> {
-        self.acquire_checked(conn, Check::Off).await
     }
 
     async fn acquire_checked(&self, conn: &mut PgConnection, check: Check) -> Result<Held> {
@@ -904,6 +897,29 @@ pub async fn lock_blob_removal(conn: &mut PgConnection, profile: Uuid, sha256: &
         .acquire(conn)
         .await?;
     Ok(held.copy_free())
+}
+
+/// The shared lock of a file taken after rows, out of the order, without waiting: false, holding
+/// nothing more, when another transaction holds the file exclusively. Only for the imaging report
+/// filing (`documents::create_document_on_locked_profile`), which holds its study row and then files a
+/// report it has just read. A lock that never waits closes no cycle, so the order check is off; the
+/// lock is still recorded.
+pub async fn try_shared_blob_out_of_order(conn: &mut PgConnection, profile: Uuid, sha256: &str) -> Result<bool> {
+    require_transaction(conn)?;
+    let order = if cfg!(debug_assertions) {
+        Some(HeldOrder::read(&mut *conn, Check::Off).await?)
+    } else {
+        None
+    };
+    let taken: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(blob_key(profile, sha256))
+        .fetch_one(&mut *conn)
+        .await?;
+    if taken && let Some(mut order) = order {
+        order.record(Rank::Blob(profile, sha256.to_ascii_lowercase()), BlobMode::Shared as u8);
+        order.write(&mut *conn).await?;
+    }
+    Ok(taken)
 }
 
 /// The shared side of the copy lock alone, for removals of whole folders.

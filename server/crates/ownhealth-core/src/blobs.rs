@@ -631,15 +631,29 @@ fn holders_query() -> &'static str {
 /// the copy lock as every removal takes them ([`crate::lock_set::lock_blob_removal`]): an upload of
 /// the same bytes for the profile commits its row first and is seen, and the removal never runs
 /// between a reviewed approval's file checks and its unlink. It waits while a backup copies the files:
-/// call it holding nothing else, or call [`remove_unheld_upload_or_defer`].
+/// call it holding nothing else, or call [`remove_unheld_upload_or_defer`]. Returns whether a copy went.
 pub async fn remove_unheld_upload(
     conn: &mut sqlx::PgConnection,
     blobs: &BlobStore,
     profile: Uuid,
     sha: &str,
-) -> crate::Result<()> {
+) -> crate::Result<bool> {
     crate::lock_set::lock_blob_removal(conn, profile, sha, true).await?;
     unlink_unheld(conn, blobs, profile, sha).await
+}
+
+/// [`remove_unheld_upload`] that never waits for a backup: `None` while one copies the files, and
+/// nothing went. A removal job answers that by running again after the copy, so no worker waits for it.
+pub async fn try_remove_unheld_upload(
+    conn: &mut sqlx::PgConnection,
+    blobs: &BlobStore,
+    profile: Uuid,
+    sha: &str,
+) -> crate::Result<Option<bool>> {
+    if !crate::lock_set::lock_blob_removal(conn, profile, sha, false).await? {
+        return Ok(None);
+    }
+    Ok(Some(unlink_unheld(conn, blobs, profile, sha).await?))
 }
 
 /// The removal [`remove_unheld_upload_or_defer`] left to a job while a backup copied the files.
@@ -656,35 +670,50 @@ pub async fn remove_unheld_upload_or_defer(
     household: Uuid,
     profile: Uuid,
     sha: &str,
-) -> crate::Result<()> {
+) -> crate::Result<bool> {
     if !crate::lock_set::lock_blob_removal(conn, profile, sha, false).await? {
-        crate::jobs::enqueue(
-            conn,
-            REMOVE_UPLOAD_JOB,
-            &serde_json::json!({"household_id": household, "profile_id": profile, "blob": sha}),
-            crate::jobs::EnqueueOptions::default(),
-        )
-        .await?;
-        return Ok(());
+        queue_upload_removal(conn, household, profile, sha).await?;
+        return Ok(false);
     }
     unlink_unheld(conn, blobs, profile, sha).await
 }
 
-/// Remove `profile`'s copies of `sha` that no row holds, under the locks of a removal.
+/// Queue the removal of `profile`'s copies of `sha` in the caller's transaction: it runs only once that
+/// commits, and then removes only a copy no row holds ([`REMOVE_UPLOAD_JOB`]). A rollback drops it with
+/// the rest, so a file never goes while a row the rollback restores still names it.
+pub async fn queue_upload_removal(
+    conn: &mut sqlx::PgConnection,
+    household: Uuid,
+    profile: Uuid,
+    sha: &str,
+) -> crate::Result<()> {
+    crate::jobs::enqueue(
+        conn,
+        REMOVE_UPLOAD_JOB,
+        &serde_json::json!({"household_id": household, "profile_id": profile, "blob": sha}),
+        crate::jobs::EnqueueOptions::default(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Remove `profile`'s copies of `sha` that no row holds, under the locks of a removal. Returns whether
+/// a copy went: none does while a row of the profile holds the bytes.
 async fn unlink_unheld(
     conn: &mut sqlx::PgConnection,
     blobs: &BlobStore,
     profile: Uuid,
     sha: &str,
-) -> crate::Result<()> {
+) -> crate::Result<bool> {
     let (mine, held) = upload_holders(conn, profile, sha).await?;
     let owner = BlobOwner::Profile(profile);
-    if !held {
-        blobs.delete(owner, sha)?;
+    Ok(if !held {
+        blobs.delete(owner, sha)?
     } else if !mine {
-        blobs.drop_sealed(owner, sha)?;
-    }
-    Ok(())
+        blobs.drop_sealed(owner, sha)?
+    } else {
+        false
+    })
 }
 
 pub(crate) async fn upload_holders(
@@ -892,7 +921,10 @@ impl BlobStore {
     }
 
     /// On a volume without no-clobber publication, every writer checks the target and renames
-    /// under this lock, so no rename replaces a file another writer just published.
+    /// under this lock, so no rename replaces a file another writer just published. The lock file
+    /// stays for the life of the store, beside the staging folder and not in it: unlinking it after
+    /// a write would let a writer that opened the old file and one that creates a new file both
+    /// hold "the" lock.
     fn publish_lock(&self) -> io::Result<File> {
         let mut o = fs::OpenOptions::new();
         o.write(true).create(true).truncate(false);
@@ -901,7 +933,7 @@ impl BlobStore {
             use std::os::unix::fs::OpenOptionsExt;
             o.mode(0o600);
         }
-        let file = o.open(self.root.join("tmp").join(".publish.lock"))?;
+        let file = o.open(self.root.join(".publish.lock"))?;
         file.lock()?;
         Ok(file)
     }
@@ -988,6 +1020,12 @@ impl BlobStore {
         if taken {
             return Ok(false);
         }
+        // Nothing else renames here while this lock is held, so an entry still at the name is one
+        // the file could not be opened through: a link that names nothing. The rename would replace
+        // it, which the no-clobber branch refuses too.
+        if exists(target)? {
+            return Err(io::Error::other(format!("a link that names nothing holds {}", target.display())).into());
+        }
         tmp.persist(target).map_err(|error| error.error)?;
         Ok(true)
     }
@@ -1055,11 +1093,11 @@ impl BlobStore {
         keep: bool,
     ) -> Result<(), BlobError> {
         let Some(Found::Sealed { path, .. }) = self.find(owner, sha)? else {
-            return Ok(());
+            return self.clear_stale_marker(owner, sha);
         };
         let mut file = match File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return self.clear_stale_marker(owner, sha),
             Err(error) => return Err(error.into()),
         };
         #[cfg(test)]
@@ -1069,7 +1107,7 @@ impl BlobStore {
         file.lock()?;
         let current = match path.metadata() {
             Ok(current) => current,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return self.clear_stale_marker(owner, sha),
             Err(error) => return Err(error.into()),
         };
         let marker = self.provisional_marker(&path);
@@ -1084,6 +1122,24 @@ impl BlobStore {
                 fs::remove_file(&path)?;
             }
             remove_if_present(&marker)?;
+        }
+        Ok(())
+    }
+
+    /// A settle that finds no file at the sealed name: an earlier settle removed the file and then
+    /// failed to remove the marker. Remove it now, or the spool sweep keeps it forever. The caller
+    /// holds the profile's blob lock, which every provisional publication of the name holds too, so
+    /// no newer publication of this name is between its marker and its file.
+    fn clear_stale_marker(&self, owner: BlobOwner, sha: &str) -> Result<(), BlobError> {
+        let (Some(slot), Some(keys)) = (owner.slot(), &self.keys) else {
+            return Ok(());
+        };
+        let Some(dek) = keys.dek_for(slot, false)? else {
+            return Ok(());
+        };
+        let path = self.sealed_path(slot, &dek.address(&sha_array(sha)?));
+        if !exists(&path)? {
+            remove_if_present(&self.provisional_marker(&path))?;
         }
         Ok(())
     }
@@ -2484,26 +2540,53 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_dangling_link_at_the_name_stops_the_write() -> anyhow::Result<()> {
+        // with no-clobber publication, and on a volume that only renames
+        for rename_only in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let store = BlobStore::new(dir.path())?;
+            let data = b"synthetic lab report behind a broken link";
+            let target = store.path(&hex::encode(Sha256::digest(data)))?;
+            fs::create_dir_all(target.parent().expect("a blob path has a shard directory"))?;
+            std::os::unix::fs::symlink(dir.path().join("gone"), &target)?;
+            let (done, wait) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                NO_NOCLOBBER.with(|flag| flag.set(rename_only));
+                let result = store.put_bytes(owner(), data).map(|_| ());
+                let _ = done.send(());
+                result
+            });
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the write kept retrying on a link that names nothing");
+            let error = writer
+                .join()
+                .expect("the writer panicked")
+                .expect_err("a broken link holds the name");
+            assert!(
+                error.to_string().contains("names nothing"),
+                "{error} (rename only: {rename_only})"
+            );
+            assert!(
+                fs::symlink_metadata(&target)?.file_type().is_symlink(),
+                "the write replaced the link (rename only: {rename_only})"
+            );
+        }
+        Ok(())
+    }
+
+    /// A volume that only renames keeps its publication lock out of the staging folder, so an empty
+    /// staging folder still means no write left anything behind.
+    #[test]
+    fn a_write_on_a_rename_only_volume_leaves_the_staging_folder_empty() -> Result<(), BlobError> {
         let dir = tempfile::tempdir()?;
         let store = BlobStore::new(dir.path())?;
-        let data = b"synthetic lab report behind a broken link";
-        let target = store.path(&hex::encode(Sha256::digest(data)))?;
-        fs::create_dir_all(target.parent().expect("a blob path has a shard directory"))?;
-        std::os::unix::fs::symlink(dir.path().join("gone"), &target)?;
-        let (done, wait) = std::sync::mpsc::channel();
-        let writer = std::thread::spawn(move || {
-            let result = store.put_bytes(owner(), data).map(|_| ());
-            let _ = done.send(());
-            result
-        });
-        wait.recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the write kept retrying on a link that names nothing");
-        let error = writer
-            .join()
-            .expect("the writer panicked")
-            .expect_err("a broken link holds the name");
-        assert!(error.to_string().contains("names nothing"), "{error}");
-        assert!(fs::symlink_metadata(&target)?.file_type().is_symlink());
+        NO_NOCLOBBER.with(|flag| flag.set(true));
+        let written = store.put_bytes(owner(), b"synthetic upload on a rename-only volume");
+        NO_NOCLOBBER.with(|flag| flag.set(false));
+        written?;
+        let left: Vec<_> = fs::read_dir(dir.path().join("tmp"))?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<_>>()?;
+        assert!(left.is_empty(), "the staging folder kept {left:?}");
         Ok(())
     }
 
@@ -2907,6 +2990,32 @@ mod tests {
         store.settle_reviewed(owner, &hex::encode(sha), &seal, false)?;
         assert!(!target.exists(), "rollback left the provisional file");
         assert!(!store.provisional_marker(&target).exists(), "rollback left the marker");
+        Ok(())
+    }
+
+    #[test]
+    fn a_settle_run_again_after_the_file_went_removes_the_marker_left_behind() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = sealing_store(dir.path())?;
+        let owner = BlobOwner::Profile(Uuid::new_v4());
+        let ReviewedSpool {
+            spool,
+            slot,
+            dek,
+            sha,
+            seal,
+            target,
+        } = reviewed_spool(&store, owner, b"synthetic reviewed upload, half rolled back")?;
+        store.land_reviewed(&spool, slot, &dek, &sha)?;
+        let marker = store.provisional_marker(&target);
+        // An earlier settle removed the file and failed before it removed the marker.
+        fs::remove_file(&target)?;
+        assert!(marker.exists());
+        store.settle_reviewed(owner, &hex::encode(sha), &seal, false)?;
+        assert!(
+            !marker.exists(),
+            "a settle run again left the marker of a file that is gone"
+        );
         Ok(())
     }
 

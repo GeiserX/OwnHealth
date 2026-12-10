@@ -336,6 +336,13 @@ async fn points_lost_to_an_unknown_unit_make_the_run_partial() -> R {
     Ok(())
 }
 
+/// Run the removals a prune queued: they run once the push commits.
+async fn run_removals(env: &Env) -> anyhow::Result<()> {
+    ownhealth_auth::household::register();
+    ownhealth_core::jobs::drain(&env.ctx, "core", 20, None).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn push_bodies_older_than_the_keep_window_are_removed() -> R {
     let env = Env::new().await?;
@@ -371,6 +378,7 @@ async fn push_bodies_older_than_the_keep_window_are_removed() -> R {
         .execute(&env.db.pool)
         .await?;
     import(&env, &source, &push(start() + Duration::hours(5))).await?;
+    run_removals(&env).await?;
     let kept: Vec<String> =
         sqlx::query_scalar("select encode(blob_sha256, 'hex') from source_item where source_id = $1 order by seen_at")
             .bind(source.id)
@@ -432,6 +440,7 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     // Alex's push expires first: his copy goes, Sam's stays
     age(mine.id).await?;
     import(&env, &mine, &push(start() + Duration::hours(4))).await?;
+    run_removals(&env).await?;
     assert!(
         !env.blobs.exists(owner(alex), &sha),
         "Alex's copy stayed after his last push went"
@@ -440,9 +449,46 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     // then Sam's: his copy goes too
     age(theirs.id).await?;
     import(&env, &theirs, &push(start() + Duration::hours(5))).await?;
+    run_removals(&env).await?;
     assert!(
         !env.blobs.exists(owner(sam), &sha),
         "Sam's copy stayed after his last push went"
+    );
+    Ok(())
+}
+
+/// A push that fails after its prune leaves the pruned bodies in place: the rollback restores their
+/// rows, so their files must stay too.
+#[tokio::test]
+async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
+    let env = Env::new().await?;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(env.fam.profile("alex"));
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    import(&env, &source, &push(start() + Duration::hours(3))).await?;
+    let old_sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from source_item where source_id = $1")
+        .bind(source.id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    sqlx::query("update source_item set seen_at = now() - make_interval(days => $2) where source_id = $1")
+        .bind(source.id)
+        .bind(i32::try_from(hae::PUSH_KEEP_DAYS)? + 1)
+        .execute(&env.db.pool)
+        .await?;
+    // a bare connection: the push is a transaction of its own, and its body does not parse
+    let mut conn = env.db.pool.acquire().await?;
+    let failed = hae::import_push(&mut conn, &env.blobs, &source, b"{").await;
+    assert!(failed.is_err(), "a body that does not parse imported");
+    run_removals(&env).await?;
+    let rows: i64 =
+        sqlx::query_scalar("select count(*) from source_item where source_id = $1 and blob_sha256 = decode($2, 'hex')")
+            .bind(source.id)
+            .bind(&old_sha)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(rows, 1, "the rollback did not restore the pruned row");
+    assert!(
+        env.blobs.exists(owner, &old_sha),
+        "the pruned file went though its row came back"
     );
     Ok(())
 }

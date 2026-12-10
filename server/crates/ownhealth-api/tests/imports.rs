@@ -2851,7 +2851,7 @@ async fn staged_approval_prepared_after_the_proposer_lost_access_replays_a_commi
             .await?
             .ok_or_else(|| anyhow::anyhow!("the proposal is gone"))?;
         prepared.push(
-            prepare_approval(&mut conn, &a.rt.blobs, &reviewer, &item, None)
+            prepare_approval(&a.rt.pool, &a.rt.blobs, &reviewer, &item, None)
                 .await
                 .map_err(|error| anyhow::anyhow!("refused before the proposal was locked: {error:?}"))?,
         );
@@ -4105,4 +4105,132 @@ async fn fhir_transfer_token(a: &App) -> anyhow::Result<uuid::Uuid> {
         .execute(&a.rt.pool)
         .await?;
     Ok(token)
+}
+
+/// A removal of the same bytes (a duplicate arrival's, queued while a backup copied) that runs after an
+/// upload stored its file but before the upload's locks takes that file: no row names it yet. The upload
+/// stores it again under its locks, which the removal takes too, so the import it queues names a file
+/// that exists.
+#[tokio::test]
+async fn an_upload_whose_file_a_queued_removal_took_stores_it_again_under_its_locks() -> R {
+    use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB};
+
+    let a = app().await?;
+    ownhealth_auth::household::register();
+    let alex = a.family.profile("alex");
+    let owner = BlobOwner::Profile(alex);
+    let pdf = glucose_pdf("LN-REMOVED-BEFORE-LOCK");
+    let sha = transfer_digest(&pdf);
+    // a write that holds Alex's profile row: the upload stores its file, then waits for this row
+    let mut blocker = a.rt.pool.begin().await?;
+    sqlx::query("select id from profile where id = $1 for no key update")
+        .bind(alex)
+        .execute(&mut *blocker)
+        .await?;
+    let blocker_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    let race = async {
+        transfer_lock_waiter(&a.rt.pool, blocker_pid).await?;
+        anyhow::ensure!(
+            a.rt.blobs.exists(owner, &sha),
+            "the upload waited before it stored its file"
+        );
+        let mut conn = a.rt.pool.acquire().await?;
+        let payload = json!({"household_id": a.family.household_id, "profile_id": alex, "blob": sha});
+        ownhealth_core::jobs::enqueue(&mut conn, REMOVE_UPLOAD_JOB, &payload, Default::default()).await?;
+        let kinds = [REMOVE_UPLOAD_JOB.to_string()];
+        ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+        anyhow::ensure!(
+            !a.rt.blobs.exists(owner, &sha),
+            "the removal kept a file no row names yet"
+        );
+        blocker.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let files: &[(&str, &[u8])] = &[("synthetic.pdf", &pdf)];
+    let (uploaded, raced) = tokio::join!(a.upload("alex", &[("profile", "alex")], files), race);
+    raced?;
+    let (s, v) = uploaded?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["sha256"], json!(sha));
+    assert!(
+        a.rt.blobs.exists(owner, &sha),
+        "the upload queued an import of a file a removal took"
+    );
+    Ok(())
+}
+
+/// A request that waits for another approval's verification of the same proposal holds no database
+/// connection while it waits, so a burst of them cannot take the whole pool.
+#[tokio::test]
+async fn staged_approval_waiting_for_its_turn_holds_no_connection() -> R {
+    use ownhealth_core::documents::import_transfer::approvals_waiting_to_verify;
+    use ownhealth_core::lock_set::{BlobMode, lock_blob};
+
+    let a = app().await?;
+    sqlx::query(
+        "update profile_grant set role = 'caregiver', categories = array['read:labs']
+         where profile_id = $1 and user_id = $2",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(a.family.user("sam"))
+    .execute(&a.rt.pool)
+    .await?;
+    let pdf = glucose_pdf("LN-VERIFY-TURN-CONNECTION");
+    let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
+    let mut gate = a.rt.pool.begin().await?;
+    lock_blob(
+        &mut gate,
+        a.family.profile("alex"),
+        &transfer_digest(&pdf),
+        BlobMode::Exclusive,
+    )
+    .await?;
+    let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    let pool = a.rt.pool.clone();
+    let in_use = move || pool.size() as usize - pool.num_idle();
+    let accept = format!("/review/{}/accept", queued.proposal_id);
+    let approve = |who| a.post(who, &accept, Some(json!({})));
+    let second = async {
+        transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
+        // the first approval verifies, held at the gate; what it and the gate hold stays as it is
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let before = in_use();
+        let watch = async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while approvals_waiting_to_verify(queued.proposal_id) != 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("the second approval did not wait for the first"))?;
+            // a connection the waiting request gave back may take a moment to return to the pool
+            let mut held = in_use();
+            for _ in 0..100 {
+                if held <= before {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                held = in_use();
+            }
+            let extra = held.saturating_sub(before);
+            gate.rollback().await?;
+            anyhow::ensure!(
+                extra == 0,
+                "the approval waiting for its turn held {extra} connection(s)"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let (second, watched) = tokio::join!(approve("sam"), watch);
+        watched?;
+        second
+    };
+    let (first, second) = tokio::join!(approve("alex"), second);
+    let (status, body) = first?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(second?, (status, body));
+    Ok(())
 }

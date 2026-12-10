@@ -1044,7 +1044,10 @@ async fn removing_an_old_copy_waits_for_an_upload_of_the_same_bytes() -> R {
         }
     );
     committed?;
-    assert_eq!(dropped.map_err(|e| anyhow::anyhow!("{e}"))?, 0);
+    assert_eq!(
+        dropped.map_err(|e| anyhow::anyhow!("{e}"))?,
+        ownhealth_auth::household::Dropped::Gone(0)
+    );
     assert_eq!(a.rt.blobs.get_bytes(owner, &sha)?, bytes, "the upload lost its file");
     Ok(())
 }

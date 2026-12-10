@@ -15,7 +15,7 @@ use ownhealth_core::access::{
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::{
-    BlobOwner, BlobStore, REMOVE_UPLOAD_JOB, removal_lock, remove_unheld_upload, sha256_hex_to_bytes,
+    BlobOwner, BlobStore, REMOVE_UPLOAD_JOB, removal_lock, sha256_hex_to_bytes, try_remove_unheld_upload,
 };
 use ownhealth_core::documents::{DROP_MOVED_JOB, Moved};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
@@ -806,36 +806,50 @@ async fn profile_blobs(conn: &mut PgConnection, profile_id: Uuid) -> Result<BTre
 /// a row of that profile still names the same bytes. A copy left behind would stay readable under the
 /// old profile's key after the new profile is deleted. Each check and removal holds the lock an upload
 /// of the same bytes to that profile takes, so an upload in flight keeps its file. Each removal waits
-/// while a backup copies the files, taking that copy lock before the blob lock
+/// only while no backup copies the files, taking that copy lock before the blob lock
 /// (`lock_set::lock_blob_removal`): the backup's snapshot may still show the document under the
-/// profile it left. Returns how many files went. The move queues this as [`DROP_MOVED_JOB`].
-pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved: Moved) -> Result<usize> {
+/// profile it left. While one copies, nothing more goes and the answer says so, so the job runs again
+/// after the copy instead of waiting for it. The move queues this as [`DROP_MOVED_JOB`].
+pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved: Moved) -> Result<Dropped> {
     let profile_id = match moved.from {
         BlobOwner::Profile(p) => p,
         // a document that had no profile: its item key was shredded with the move, and its folder
         // holds only that document's files
         BlobOwner::Pending(item) => {
             let mut tx = conn.begin().await?;
-            removal_lock(&mut tx, true).await?;
+            if !removal_lock(&mut tx, false).await? {
+                return Ok(Dropped::BackupCopying);
+            }
             let blobs = blobs.clone();
             let gone = tokio::task::spawn_blocking(move || blobs.forget_pending(item))
                 .await
                 .map_err(|e| Error::Other(anyhow::anyhow!("blob task failed: {e}")))??;
             tx.commit().await?;
-            return Ok(if gone { moved.shas.len() } else { 0 });
+            return Ok(Dropped::Gone(if gone { moved.shas.len() } else { 0 }));
         }
-        BlobOwner::Reference => return Ok(0),
+        BlobOwner::Reference => return Ok(Dropped::Gone(0)),
     };
     let mut gone = 0;
     for sha in &moved.shas {
         let mut tx = conn.begin().await?;
-        lock_blob_removal(&mut tx, profile_id, sha, true).await?;
+        if !lock_blob_removal(&mut tx, profile_id, sha, false).await? {
+            return Ok(Dropped::BackupCopying);
+        }
         if !held_by(&mut tx, profile_id, sha).await? && blobs.drop_sealed(moved.from, sha)? {
             gone += 1;
         }
         tx.commit().await?;
     }
-    Ok(gone)
+    Ok(Dropped::Gone(gone))
+}
+
+/// What [`drop_moved_copies`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    /// Every copy nobody holds went: how many files.
+    Gone(usize),
+    /// A backup copies the files now: nothing more went, and the job runs again after the copy.
+    BackupCopying,
 }
 
 /// Whether a row of `profile_id` names the bytes `sha` (any blob column of [`BLOB_COLUMNS`]). Every
@@ -1178,9 +1192,12 @@ async fn unlink_job(ctx: JobContext, job: Job) -> HandlerResult {
         tracing::warn!(error = %e, "rewriting the keyring after a profile delete failed again");
         failed += 1;
     }
-    // a backup that copies the files now may still name every file of the profile: wait for its copy
+    // a backup that copies the files now may still name every file of the profile: run again after its
+    // copy, without holding a worker while it copies
     let mut tx = conn.begin().await?;
-    removal_lock(&mut tx, true).await.map_err(Error::from)?;
+    if !removal_lock(&mut tx, false).await.map_err(Error::from)? {
+        return Err(backup_copying());
+    }
     if let Some(p) = profile
         && let Err(e) = ctx.blobs.forget_profile(p)
     {
@@ -1251,7 +1268,8 @@ async fn drop_moved_job(ctx: JobContext, job: Job) -> HandlerResult {
     let mut conn = ctx.pool.acquire().await?;
     let moved = Moved { from, shas };
     match drop_moved_copies(&mut conn, &ctx.blobs, moved).await {
-        Ok(removed) => Ok(Some(json!({"removed": removed}))),
+        Ok(Dropped::Gone(removed)) => Ok(Some(json!({"removed": removed}))),
+        Ok(Dropped::BackupCopying) => Err(backup_copying()),
         Err(e) => {
             tracing::warn!(error = %e, "removing a moved document's old copies failed");
             Err(JobError::retry(
@@ -1261,28 +1279,39 @@ async fn drop_moved_job(ctx: JobContext, job: Job) -> HandlerResult {
     }
 }
 
-/// [`REMOVE_UPLOAD_JOB`]: a duplicate arrival's copy that a backup kept from going. A failure waits for
-/// the next attempt; the removal checks the holders again each time.
+/// [`REMOVE_UPLOAD_JOB`]: a duplicate arrival's copy that a backup kept from going. While a backup
+/// copies the files it runs again later, holding no worker meanwhile; a failure waits for the next
+/// attempt. The removal checks the holders again each time, and its result says whether a copy went:
+/// none does while a row of the profile holds the bytes again.
 async fn remove_upload_job(ctx: JobContext, job: Job) -> HandlerResult {
     let profile = job.uuid("profile_id")?;
     let Some(sha) = job.str("blob").filter(|s| !s.is_empty()).map(str::to_string) else {
         return Err(JobError::permanent("the job names no file"));
     };
     let mut conn = ctx.pool.acquire().await?;
-    // a transaction that holds nothing else, so it may wait while a backup copies the files
     let removed = async {
         let mut tx = conn.begin().await?;
-        remove_unheld_upload(&mut tx, &ctx.blobs, profile, &sha).await?;
+        let removed = try_remove_unheld_upload(&mut tx, &ctx.blobs, profile, &sha).await?;
         tx.commit().await?;
-        Ok::<_, Error>(())
+        Ok::<_, Error>(removed)
     }
     .await;
     match removed {
-        Ok(()) => Ok(Some(json!({"removed": true}))),
+        Ok(Some(removed)) => Ok(Some(json!({"removed": removed}))),
+        Ok(None) => Err(backup_copying()),
         Err(e) => {
             tracing::warn!(error = %e, "removing a duplicate upload's copy failed");
             Err(JobError::retry("a duplicate upload's copy could not be removed yet"))
         }
+    }
+}
+
+/// A removal job's answer while a backup copies the files: it runs again later without spending an
+/// attempt, and no worker waits for the copy meanwhile.
+fn backup_copying() -> JobError {
+    JobError {
+        waits: true,
+        ..JobError::retry("a backup is copying the files; the removal runs again after it")
     }
 }
 
