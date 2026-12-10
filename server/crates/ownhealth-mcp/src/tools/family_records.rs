@@ -108,26 +108,28 @@ fn shared_cutoff(call: &Call<'_>) -> family::Cutoff {
         .map_or_else(|| call.as_of.at_utc().into(), family::Cutoff::History)
 }
 
-/// Where a relative sorts in the members view: its depth, then a tie-break. A local relative sorts by
-/// its depth in the pedigree (`depth`, from the placements) and its `handle`. A shared relative sorts
-/// by its link (the profile's one endpoint of the ancestor), which a relink keeps under a new row
-/// (#305 review round 5), at the depth its relationship gives: a relink can drop a parent edge of the
-/// old row that set its pedigree depth, so a depth read from the edges could move it past a cursor
-/// and show it on a later page again (round 6).
+/// Where a relative sorts in the members view: its depth, then a tie-break. Every relative's depth
+/// is the generation its relationship gives (#328 review round 5: one definition for local and
+/// shared relatives). The tie-break is a local relative's `handle`, and a shared relative's link
+/// (the profile's one endpoint of the ancestor), which a relink keeps under a new row (#305 review
+/// round 5). Neither part reads the pedigree edges: the page cursor pins the edges at the call's
+/// cutoff, but a shared relative's row at the captured history, and a relink can drop a parent edge
+/// of the old row that set its pedigree depth, so a depth read from the edges could move it past a
+/// cursor and show it on a later page again (round 6). The relationship cannot change across a
+/// relink ([`family::ancestors::link_descendant`] refuses one with another relationship), and a
+/// local relative's correction is a new row after the cutoff.
 fn member_sort_key(
     secret: &str,
     principal: &access::Principal,
     cat: &family::Catalog,
     member: &Member,
     handle: &str,
-    depth: i32,
 ) -> (i32, String) {
+    let depth = cat
+        .relationship(&member.relationship)
+        .map_or(0, |rel| rel.generation.abs());
     match member.ancestor_id {
-        Some(ancestor) => (
-            cat.relationship(&member.relationship)
-                .map_or(0, |rel| rel.generation.abs()),
-            v2::record_handle(secret, principal, "family_link", ancestor),
-        ),
+        Some(ancestor) => (depth, v2::record_handle(secret, principal, "family_link", ancestor)),
         None => (depth, handle.to_owned()),
     }
 }
@@ -588,8 +590,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             for row in &rows {
                 let handle = v2::record_handle(&secret, call.principal, "family_member", row.member.id);
                 if wanted.as_ref().is_none_or(|wanted| wanted == &handle) {
-                    let depth = member_depth(row.member.id);
-                    let key = member_sort_key(&secret, call.principal, cat, &row.member, &handle, depth);
+                    let key = member_sort_key(&secret, call.principal, cat, &row.member, &handle);
                     keyed.push((key, handle, row));
                 }
             }
@@ -2060,22 +2061,24 @@ mod tests {
         for mode in ["full", "pseudonymous"] {
             principal.identity_mode = mode.into();
             let cat = family::catalog().expect("the relationship catalog");
-            let key = |m: &Member, depth: i32| {
+            let key = |m: &Member| {
                 let handle = v2::record_handle("synthetic secret", &principal, "family_member", m.id);
-                member_sort_key("synthetic secret", &principal, cat, m, &handle, depth)
+                member_sort_key("synthetic secret", &principal, cat, m, &handle)
             };
-            // the whole key, depth included: the old row sat at depth 1 through a parent edge to the
-            // subject, and the relinked row lost that edge and would sit at its catalog depth, 3
-            // (#305 review round 6)
-            assert_eq!(key(&first, 1), key(&relinked, 3), "{mode}");
+            // the whole key: no part of it reads the edges, which a relink moves (#305 review round 6)
+            assert_eq!(key(&first), key(&relinked), "{mode}");
             assert_eq!(
-                key(&first, 1).0,
+                key(&first).0,
                 3,
                 "{mode}: a shared relative's depth is its relationship's"
             );
+            // #328 review round 5: a local relative's depth is its relationship's too, one definition
             let handle = v2::record_handle("synthetic secret", &principal, "family_member", local.id);
-            assert_eq!(key(&local, 2), (2, handle), "{mode}");
-            assert_ne!(key(&first, 3), key(&local, 3), "{mode}");
+            assert_eq!(key(&local), (3, handle), "{mode}");
+            let mut father = Member::shell(profile, "FTH");
+            father.id = Uuid::new_v4();
+            assert_eq!(key(&father).0, 1, "{mode}: a local father sorts at depth 1");
+            assert_ne!(key(&first), key(&local), "{mode}");
         }
     }
 }
