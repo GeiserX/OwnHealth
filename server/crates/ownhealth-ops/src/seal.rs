@@ -273,8 +273,8 @@ async fn owners(conn: &mut PgConnection, sha: &[u8], locked: bool) -> Result<Own
     Ok(out)
 }
 
-/// Lock the rows `rows` names until the transaction ends: documents, imaging uploads and genome datasets
-/// through the lock primitive, in its order, then the held mail, ancestor evidence and inbox rows, which
+/// Lock the rows `rows` names until the transaction ends: documents, imaging uploads, genome datasets and
+/// held mails through the lock primitive, in its order, then the ancestor evidence and inbox rows, which
 /// are outside that order, each by key. The caller holds the profiles and the copy lock, which come
 /// first.
 async fn lock_owner_rows(conn: &mut PgConnection, rows: &OwnerRows) -> Result<()> {
@@ -288,12 +288,10 @@ async fn lock_owner_rows(conn: &mut PgConnection, rows: &OwnerRows) -> Result<()
     for &dataset in &rows.datasets {
         set.dataset(dataset);
     }
+    for &item in &rows.held {
+        set.quarantine_item(item);
+    }
     set.acquire(&mut *conn).await?;
-    let held: Vec<Uuid> = rows.held.iter().copied().collect();
-    sqlx::query("select id from quarantine_item where id = any($1) order by id for update")
-        .bind(&held)
-        .execute(&mut *conn)
-        .await?;
     let evidence: Vec<Uuid> = rows.evidence.iter().copied().collect();
     sqlx::query("select id from family_ancestor_document where id = any($1) order by id for update")
         .bind(&evidence)
