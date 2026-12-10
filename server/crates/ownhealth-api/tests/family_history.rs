@@ -4312,6 +4312,75 @@ async fn a_family_item_preview_lists_its_fields_and_approval_keeps_what_the_revi
     Ok(())
 }
 
+/// An adoption tells the reviewer which parent links it drops (#328 review round 5, Gemini 4): the
+/// family preview lists the link that would make the shared relative its own ancestor, and the
+/// accept answer lists the link it dropped.
+#[tokio::test]
+async fn an_adoption_answers_with_the_parent_links_it_dropped() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    upload_tomas(&a, alex, "1", "1951").await?;
+    let plain = json!({"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas-plain", "resource": {
+        "resourceType": "FamilyMemberHistory", "id": "tomas-plain", "status": "completed",
+        "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": "1951",
+        "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]}}});
+    let doc = upload_relatives(&a, alex, vec![plain]).await?;
+    let (item, local): (Uuid, String) = sqlx::query_as(
+        "select id, payload->>'member_id' from review_item where document_id = $1 and kind = 'family_adopt' \
+         and status = 'open'",
+    )
+    .bind(doc)
+    .fetch_one(&a.db.pool)
+    .await?;
+    let local: Uuid = local.parse()?;
+    let mut c = a.db.pool.acquire().await?;
+    let endpoint = family::list(&mut c, alex, true)
+        .await?
+        .into_iter()
+        .find(|m| m.ancestor_id.is_some())
+        .expect("the shared relative")
+        .id;
+    // the endpoint is the parent of a grandfather Alex typed, who is the parent of the local relative
+    let middle = family::add(
+        &mut c,
+        &MemberIn::new(alex, "PGRFTH"),
+        &manual(alex),
+        "person",
+        None,
+        None,
+    )
+    .await?
+    .id;
+    let edge = |from: Uuid, to: Uuid| family::EdgeIn {
+        profile_id: alex,
+        from_member_id: from,
+        to_member_id: Some(to),
+        relationship: "parent_of".into(),
+    };
+    family::add_edge(&mut c, &edge(endpoint, middle), &manual(alex), "person", None).await?;
+    let closing = family::add_edge(&mut c, &edge(middle, local), &manual(alex), "person", None)
+        .await?
+        .id;
+    drop(c);
+    let (status, preview) = send(&a, "alex", "GET", &format!("/review/{item}/family-preview"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(
+        preview["dropped_edges"][0]["id"],
+        json!(closing),
+        "the preview names the link the adoption drops: {preview}"
+    );
+    let accept = json!({"edits": {"digest_seen": preview["digest"]}});
+    let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/accept"), Some(accept)).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["dropped_edges"],
+        json!([closing]),
+        "the accept answer names the link it dropped: {body}"
+    );
+    Ok(())
+}
+
 /// The open family item of `doc`.
 async fn family_item_of(a: &App, doc: Uuid) -> anyhow::Result<Uuid> {
     Ok(sqlx::query_scalar(

@@ -760,10 +760,18 @@ async fn accept(
     )
     .await?;
     audit(&mut tx, principal, &item, "review_accept").await?;
+    let mut out = json!({"id": item_id, "status": "accepted", "result_ids": created});
+    if item.kind == intake::ADOPT {
+        // the parent links the adoption dropped because they would close a cycle (#328 review round 5)
+        let dropped: Option<Value> = sqlx::query_scalar("select payload->$2 from review_item where id = $1")
+            .bind(item_id)
+            .bind(intake::DROPPED_EDGES)
+            .fetch_one(&mut *tx)
+            .await?;
+        out[intake::DROPPED_EDGES] = dropped.unwrap_or_else(|| json!([]));
+    }
     tx.commit().await?;
-    Ok(Json(
-        json!({"id": item_id, "status": "accepted", "result_ids": created}),
-    ))
+    Ok(Json(out))
 }
 
 fn change_error(error: ownhealth_mcp::tools::Fail) -> Fail {

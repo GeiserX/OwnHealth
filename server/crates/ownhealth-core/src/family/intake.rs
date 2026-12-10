@@ -1427,20 +1427,25 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
         // facts stay out of the preview until the restored link shows them (finding 5)
         if let Some((before, after)) = restoration(&mut *conn, &ctx, ancestor).await? {
             let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
-            return Ok(json!({
-                "ancestor_id": ancestor,
-                "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive),
-                "restricts_access": after.sensitive && !before.sensitive,
-                "keep_digest": keep_digest,
-                "relinks": end.1,
-                "restores": true,
-                "fields": [],
-                "candidates": candidates,
-            }));
+            let drops = adoption_drops(&mut *conn, item, ctx.profile, end.0).await?;
+            return Ok(with_drops(
+                json!({
+                    "ancestor_id": ancestor,
+                    "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive),
+                    "restricts_access": after.sensitive && !before.sensitive,
+                    "keep_digest": keep_digest,
+                    "relinks": end.1,
+                    "restores": true,
+                    "fields": [],
+                    "candidates": candidates,
+                }),
+                drops,
+            ));
         }
         return Ok(unavailable);
     };
     let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
+    let drops = adoption_drops(&mut *conn, item, ctx.profile, end.0).await?;
     let fields: Vec<Value> = offered(&before, &after, &inputs_before, &inputs_after, &ctx.obs)
         .into_iter()
         .map(|unit| {
@@ -1452,17 +1457,29 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
             })
         })
         .collect();
-    Ok(json!({
-        "ancestor_id": ancestor,
-        "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive),
-        "keep_digest": keep_digest,
-        "relinks": end.1,
-        // approving makes the relative sensitive: readers without sensitive access lose it, even
-        // when no field changes (#305 review round 4)
-        "restricts_access": after.sensitive && !before.sensitive,
-        "fields": fields,
-        "candidates": candidates,
-    }))
+    Ok(with_drops(
+        json!({
+            "ancestor_id": ancestor,
+            "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive),
+            "keep_digest": keep_digest,
+            "relinks": end.1,
+            // approving makes the relative sensitive: readers without sensitive access lose it, even
+            // when no field changes (#305 review round 4)
+            "restricts_access": after.sensitive && !before.sensitive,
+            "fields": fields,
+            "candidates": candidates,
+        }),
+        drops,
+    ))
+}
+
+/// An adoption's preview with the parent links its approval would drop ([`adoption_drops`]); any
+/// other item's as it is.
+fn with_drops(mut preview: Value, drops: Option<Vec<Value>>) -> Value {
+    if let Some(drops) = drops {
+        preview[DROPPED_EDGES] = Value::Array(drops);
+    }
+    preview
 }
 
 /// The values a `family_conflict` item asks the reviewer to choose between, when the shared relative
@@ -2536,8 +2553,57 @@ pub async fn accept_adopt(
     // the local row's profile documents and pedigree edges follow the relative, as a promotion's do
     // (#305 review round 6)
     super::carry_documents(&mut *conn, local, member).await?;
-    super::repoint_edges_for_member(&mut *conn, ctx.profile, local, member, "shared").await?;
+    let dropped = super::repoint_edges_for_member(&mut *conn, ctx.profile, local, member, "shared").await?;
+    // the parent links the adoption dropped because they would close a cycle stay on the item, so
+    // the accept answer and the item itself say what the reviewer's approval removed (#328 review
+    // round 5, Gemini 4)
+    sqlx::query("update review_item set payload = payload || jsonb_build_object($2::text, $3::jsonb) where id = $1")
+        .bind(item.id)
+        .bind(DROPPED_EDGES)
+        .bind(json!(dropped))
+        .execute(&mut *conn)
+        .await?;
     Ok(vec![member])
+}
+
+/// The key of an accepted `family_adopt` item's payload that lists the parent links its adoption
+/// dropped because they would close a cycle, and of its preview that lists those it would drop.
+pub const DROPPED_EDGES: &str = "dropped_edges";
+
+/// The parent links adopting `item`'s local relative into `ancestor` would drop because they would
+/// close a cycle: the profile's current endpoint of the ancestor keeps its own edges. None for an
+/// item that is not an adoption; empty when the adoption makes a new endpoint, which has no edges.
+async fn adoption_drops(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    profile: Uuid,
+    endpoint: Option<Uuid>,
+) -> Result<Option<Vec<Value>>> {
+    if item.kind != ADOPT {
+        return Ok(None);
+    }
+    let local = item
+        .payload
+        .get("member_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let (Some(local), Some(endpoint)) = (local, endpoint) else {
+        return Ok(Some(Vec::new()));
+    };
+    let drops = super::edges_a_move_drops(&mut *conn, profile, local, endpoint).await?;
+    Ok(Some(
+        drops
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "from_member_id": e.from_member_id,
+                    "to_member_id": e.to_member_id,
+                    "relationship": e.relationship,
+                })
+            })
+            .collect(),
+    ))
 }
 
 /// The observation a local relative from a file was read from, if the importer stored one.

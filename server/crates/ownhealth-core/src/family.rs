@@ -1915,14 +1915,115 @@ pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) 
     Ok(())
 }
 
+/// What moving one current edge of a replaced relative to its new version does ([`edge_moves`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeMove {
+    /// The edge moves to the new member, as `from -> to`.
+    Moved { from: Uuid, to: Option<Uuid> },
+    /// The new member holds the same edge already, or the edge would join the member to itself: it
+    /// ends with no successor.
+    Merged,
+    /// The edge would close a cycle: it ends with no successor, and its reason says why.
+    Dropped,
+}
+
+/// A current edge as the cycle check reads it: `(id, from, to, relationship)`.
+type EdgeKey = (Uuid, Uuid, Option<Uuid>, String);
+
+/// What moving each of `rows` (the current edges of `old`, in their order) to `new` does, against
+/// `graph`, the profile's other current edges. Each edge is checked against `graph` and the edges
+/// moved before it, so the result is acyclic, as [`add_edge`] keeps it; the new member's own edges
+/// win. Pure, so the preview of an adoption and the adoption itself decide alike.
+fn edge_moves(mut graph: Vec<EdgeKey>, rows: &[FamilyEdge], old: Uuid, new: Uuid) -> Vec<EdgeMove> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let from = if row.from_member_id == old {
+            new
+        } else {
+            row.from_member_id
+        };
+        let to = match row.to_member_id {
+            Some(id) if id == old => Some(new),
+            other => other,
+        };
+        let merged = graph
+            .iter()
+            .any(|(_, f, t, rel)| *f == from && *t == to && *rel == row.relationship);
+        if merged || to == Some(from) {
+            out.push(EdgeMove::Merged);
+            continue;
+        }
+        let pairs: Vec<(Uuid, Uuid, Option<Uuid>)> = graph.iter().map(|(id, f, t, _)| (*id, *f, *t)).collect();
+        if would_cycle(&pairs, from, to, None) {
+            out.push(EdgeMove::Dropped);
+            continue;
+        }
+        graph.push((row.id, from, to, row.relationship.clone()));
+        out.push(EdgeMove::Moved { from, to });
+    }
+    out
+}
+
+/// The current edges of `old_member_id` and what moving each to `new_member_id` does, in a fixed
+/// order (#328 review round 5, Gemini 5): by `recorded_at`, then id, as [`list_edges`] reads them,
+/// so which of two edges that close a cycle together moves and which drops never depends on the
+/// table's physical order. `lock` takes the edges `FOR UPDATE` for a writer.
+async fn plan_edge_moves(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    old_member_id: Uuid,
+    new_member_id: Uuid,
+    lock: bool,
+) -> Result<Vec<(FamilyEdge, EdgeMove)>> {
+    let rows: Vec<FamilyEdge> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {EDGE_COLUMNS} from family_edge \
+         where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) \
+         order by recorded_at, id{}",
+        if lock { " for update" } else { "" }
+    )))
+    .bind(profile_id)
+    .bind(old_member_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let moving: std::collections::BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
+    let mut graph: Vec<EdgeKey> = sqlx::query_as(
+        "select id, from_member_id, to_member_id, relationship from family_edge \
+         where profile_id = $1 and status = 'current' order by recorded_at, id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    graph.retain(|(id, _, _, _)| !moving.contains(id));
+    let moves = edge_moves(graph, &rows, old_member_id, new_member_id);
+    Ok(rows.into_iter().zip(moves).collect())
+}
+
+/// The current edges that moving `old_member_id`'s edges to `new_member_id` would drop because they
+/// would close a cycle ([`repoint_edges_for_member`]), read without a lock: what an adoption's
+/// preview shows before the reviewer approves (#328 review round 5, Gemini 4).
+async fn edges_a_move_drops(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    old_member_id: Uuid,
+    new_member_id: Uuid,
+) -> Result<Vec<FamilyEdge>> {
+    Ok(plan_edge_moves(conn, profile_id, old_member_id, new_member_id, false)
+        .await?
+        .into_iter()
+        .filter(|(_, m)| *m == EdgeMove::Dropped)
+        .map(|(edge, _)| edge)
+        .collect())
+}
+
 /// Re-point current edges when a relative is superseded by a new version so current edges stay
 /// attached to current member IDs. When the new member already holds the same edge (an adoption into
 /// an endpoint that has its own), or the edge would join the member to itself, the old edge ends with
 /// no successor instead of a duplicate. An edge that would close a cycle ends with no successor too,
 /// and its `status_reason` says so (`"{reason}: would close a cycle"`): the new member's own edges
 /// win, so an endpoint that is X's parent never becomes X's child through an adoption (#328 review
-/// round 4). Each edge is checked against the profile's other current edges and the edges written
-/// before it, so the pedigree stays acyclic, as [`add_edge`] keeps it. Returns the dropped edges.
+/// round 4). The edges are moved in a fixed order ([`plan_edge_moves`]), each checked against the
+/// profile's other current edges and the edges moved before it, so the pedigree stays acyclic, as
+/// [`add_edge`] keeps it. Returns the dropped edges.
 async fn repoint_edges_for_member(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1930,66 +2031,32 @@ async fn repoint_edges_for_member(
     new_member_id: Uuid,
     reason: &str,
 ) -> Result<Vec<Uuid>> {
-    let rows: Vec<FamilyEdge> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select {EDGE_COLUMNS} from family_edge          where profile_id = $1 and status = 'current'          and (from_member_id = $2 or to_member_id = $2) for update"
-    )))
-    .bind(profile_id)
-    .bind(old_member_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    // the graph a repointed edge is checked against: the profile's other current edges, then each
-    // repointed edge as it is written
-    let moving: std::collections::BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
-    let mut graph: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
-        "select id, from_member_id, to_member_id from family_edge where profile_id = $1 and status = 'current'",
-    )
-    .bind(profile_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    graph.retain(|(id, _, _)| !moving.contains(id));
+    let plan = plan_edge_moves(&mut *conn, profile_id, old_member_id, new_member_id, true).await?;
     let mut dropped = Vec::new();
-    for row in rows {
-        let from_id = if row.from_member_id == old_member_id {
-            new_member_id
-        } else {
-            row.from_member_id
-        };
-        let to_id = match row.to_member_id {
-            Some(id) if id == old_member_id => Some(new_member_id),
-            other => other,
-        };
-        let merged: bool = sqlx::query_scalar(
-            "select exists (select 1 from family_edge where profile_id = $1 and status = 'current' \
-             and from_member_id = $2 and to_member_id is not distinct from $3 and relationship = $4)",
-        )
-        .bind(row.profile_id)
-        .bind(from_id)
-        .bind(to_id)
-        .bind(&row.relationship)
-        .fetch_one(&mut *conn)
-        .await?;
-        let ends = merged || to_id == Some(from_id);
-        let cycle = !ends && would_cycle(&graph, from_id, to_id, None);
-        let why = if cycle {
+    for (row, change) in plan {
+        let why = if change == EdgeMove::Dropped {
             format!("{reason}: would close a cycle")
         } else {
             reason.to_string()
         };
         sqlx::query(
-            "update family_edge set status = 'superseded', status_reason = $2, superseded_at = now()              where id = $1",
+            "update family_edge set status = 'superseded', status_reason = $2, superseded_at = now() where id = $1",
         )
         .bind(row.id)
         .bind(&why)
         .execute(&mut *conn)
         .await?;
-        if cycle {
-            dropped.push(row.id);
-        }
-        if ends || cycle {
-            continue;
-        }
-        let id: Uuid = sqlx::query_scalar(
-            "insert into family_edge (profile_id, from_member_id, to_member_id, relationship,              src_id, accepted_by, supersedes)              values ($1, $2, $3, $4, $5, $6, $7) returning id",
+        let (from_id, to_id) = match change {
+            EdgeMove::Moved { from, to } => (from, to),
+            EdgeMove::Dropped => {
+                dropped.push(row.id);
+                continue;
+            }
+            EdgeMove::Merged => continue,
+        };
+        sqlx::query(
+            "insert into family_edge (profile_id, from_member_id, to_member_id, relationship, \
+             src_id, accepted_by, supersedes) values ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(row.profile_id)
         .bind(from_id)
@@ -1998,9 +2065,8 @@ async fn repoint_edges_for_member(
         .bind(&row.src_id)
         .bind(&row.accepted_by)
         .bind(row.id)
-        .fetch_one(&mut *conn)
+        .execute(&mut *conn)
         .await?;
-        graph.push((id, from_id, to_id));
     }
     Ok(dropped)
 }
@@ -2466,6 +2532,59 @@ mod tests {
         let masked = derive_placements(&visible_without_pgpa, &edges, cat);
         assert_eq!((masked[&ggpa].generation, masked[&ggpa].side.as_str()), (-1, "own"));
         assert_eq!((masked[&gggpa].generation, masked[&gggpa].side.as_str()), (-2, "own"));
+    }
+
+    /// Which moved edges drop never depends on the order they are read in (#328 review round 5,
+    /// Gemini 5): from an acyclic profile, a new cycle runs through exactly one moved edge, so each
+    /// edge's fate is decided by the graph alone. Every order of the moving edges gives each the
+    /// same outcome.
+    #[test]
+    fn the_edges_an_adoption_drops_do_not_depend_on_their_order() {
+        let [old, new, a, b, c, d] = std::array::from_fn(|_| Uuid::new_v4());
+        let key = |f: Uuid, t: Uuid| (Uuid::new_v4(), f, Some(t), EDGE_PARENT_OF.to_string());
+        // the new member is a's parent, a is b's parent; d is the new member's parent
+        let graph = vec![key(new, a), key(a, b), key(d, new)];
+        let rows = [
+            fake_edge(Uuid::new_v4(), b, Some(old)), // b -> new closes new -> a -> b -> new
+            fake_edge(Uuid::new_v4(), old, Some(d)), // new -> d closes d -> new
+            fake_edge(Uuid::new_v4(), old, Some(c)), // moves
+            fake_edge(Uuid::new_v4(), old, Some(a)), // the new member holds it already
+        ];
+        let fate = |order: &[usize]| {
+            let picked: Vec<FamilyEdge> = order.iter().map(|&i| rows[i].clone()).collect();
+            let mut out: Vec<(Uuid, bool)> = edge_moves(graph.clone(), &picked, old, new)
+                .into_iter()
+                .zip(&picked)
+                .map(|(m, e)| (e.id, matches!(m, EdgeMove::Dropped)))
+                .collect();
+            out.sort();
+            out
+        };
+        let first = fate(&[0, 1, 2, 3]);
+        let dropped: Vec<Uuid> = first.iter().filter(|(_, d)| *d).map(|(id, _)| *id).collect();
+        let mut want = vec![rows[0].id, rows[1].id];
+        want.sort();
+        assert_eq!(dropped, want, "the edges that close a cycle with the graph");
+        let mut order = [0, 1, 2, 3];
+        let mut differ = Vec::new();
+        permute(&mut order, 0, &mut |o| {
+            if fate(o) != first {
+                differ.push(o.to_vec());
+            }
+        });
+        assert!(differ.is_empty(), "the order decided which edges drop: {differ:?}");
+    }
+
+    fn permute(items: &mut [usize], k: usize, visit: &mut dyn FnMut(&[usize])) {
+        if k == items.len() {
+            visit(items);
+            return;
+        }
+        for i in k..items.len() {
+            items.swap(k, i);
+            permute(items, k + 1, visit);
+            items.swap(k, i);
+        }
     }
 
     #[test]
