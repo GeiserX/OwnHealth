@@ -1,0 +1,1 @@
+- **Security.** p521 is now 0.14.1. Version 0.14.0 was yanked and carries RUSTSEC-2026-0662, a private-key leak with prehash signing, so the `cargo deny` CI check failed. p521 is a transitive dependency of the passkey stack. OwnHealth requests no passkey attestation and holds no P-521 key.
