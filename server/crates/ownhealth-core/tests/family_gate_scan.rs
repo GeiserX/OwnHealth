@@ -2,71 +2,63 @@
 //! findings 1, 3, 4, 10, 17). A shared relative's sensitivity comes from its resolved inputs, and a
 //! local relative's from its labels and its generic restriction, so a read that fills a relative
 //! itself, or checks its labels alone, can show what it must not. This test reads the source of every
-//! crate (test code exempt) and every live view and function of `migrations/*.sql`, and fails on:
+//! crate and every live view and function of `migrations/*.sql`, and fails on:
 //!
 //! - an ungated read of relatives outside `ownhealth-core/src/family.rs` and `ownhealth-core/src/family/`;
 //! - a label check without the restriction, in any file that deals with relatives (the family module,
 //!   or any file that names `family`, a `Member`, a `FamilyMemberHistory` or a held `"member"`):
-//!   `sensitivity.is_empty()`, a raw resource's `sensitivity(r).is_empty()`, or a held payload's
-//!   `get("sensitivity")`. The rules are `Member::is_sensitive` (`MemberIn::is_sensitive` for a version
-//!   not stored yet), `mapping::is_sensitive` for a FHIR resource as received, and the review list's
-//!   `held_sensitive` for a held payload. A line that names the restriction passes; a line that only
-//!   shows or validates labels says so with a `gate: labels` comment on the line before (#328 review
-//!   round 4: the review list checked a held relative's labels alone);
+//!   `sensitivity.is_empty()` or `.len()`, a raw resource's `sensitivity(r).is_empty()`, or a held
+//!   payload's `get("sensitivity")` or `["sensitivity"]`. The rules are `Member::is_sensitive`
+//!   (`MemberIn::is_sensitive` for a version not stored yet), `mapping::is_sensitive` for a FHIR
+//!   resource as received, and the review list's `held_sensitive` for a held payload. A statement
+//!   that names the restriction passes; one that only shows or validates labels says so with a
+//!   `gate: labels` comment on the line before (#328 review round 4: the review list checked a held
+//!   relative's labels alone);
 //! - SQL that reads `family_member` and filters on a `sensitivity` column (`= '{}'`, `<> '{}'`,
 //!   `cardinality(...)`, `array_length(...)`): the rule in SQL is `family_member_access.sensitive`,
 //!   which joins the labels, the restriction and a shared relative's inputs (#305 review round 6);
-//! - SQL that filters a held relative on its labels (`'member'->'sensitivity'`) without its
-//!   restriction: the rule is `oh_held_is_sensitive`.
+//! - SQL that reads a held relative's labels (`'member'->'sensitivity'`) at all: the rule is
+//!   `oh_held_is_sensitive`, which reads the payload it is given.
 //!
-//! Rust literals are read as the program sees them, escapes and line continuations decoded, and a
-//! filter kept apart from its query (a `format!` fragment, a `const`, a helper's literal) counts with
-//! the queries of its function and of the file's top level.
+//! Rust is read as tokens (#328 review round 5), with the lexer the compiler's macros use
+//! (`proc-macro2`): comments are gone, a `//` inside a string is a string, a check split over lines is
+//! one check, a doc comment is not SQL, and only the items under `#[cfg(test)]` are skipped, wherever
+//! they sit. A string literal is read as the program sees it, escapes and line continuations decoded.
+//! A filter kept apart from its query (a `format!` fragment, a `const`, a helper's literal) counts with
+//! every query of its file, and with the queries of any file that names the function or constant that
+//! holds it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use regex::Regex;
 
-/// Calls that read a relative or shared facts without the caller's grant.
-const UNGATED: &[&str] = &[
-    "family::get(",
-    "family::get_at(",
-    "family::list(",
-    "hydrate_with_current_sensitivity(",
-    "shared::current(",
-    "shared::resolved_at(",
-    "shared::load(",
-    "shared::hydrate(",
-    "relative_visible(",
+/// Calls that read a relative or shared facts without the caller's grant, as path segments.
+const UNGATED: &[&[&str]] = &[
+    &["family", "get"],
+    &["family", "get_at"],
+    &["family", "list"],
+    &["hydrate_with_current_sensitivity"],
+    &["shared", "current"],
+    &["shared", "resolved_at"],
+    &["shared", "load"],
+    &["shared", "hydrate"],
+    &["relative_visible"],
 ];
 
-/// A label check on a `member`, in any file.
-const MEMBER_LABELS: &str = "member.sensitivity.is_empty()";
 const LABELS_OK: &str = "gate: labels";
 
-/// A label check in Rust: a struct's labels (`sensitivity.is_empty()`), a raw resource's
-/// (`sensitivity(r).is_empty()`) or a held payload's (`get("sensitivity")`).
-fn rust_label_check() -> Regex {
-    Regex::new(r#"\bsensitivity\b(?:\s*\([^)]*\))?\s*\.\s*is_empty\s*\(\s*\)|\bget\s*\(\s*"sensitivity"\s*\)"#)
-        .expect("label check pattern")
-}
+/// Names that check the restriction, or the whole predicate.
+const RESTRICTION: &[&str] = &["restricted", "is_sensitive", "held_sensitive"];
 
-/// A line that checks the restriction, or the whole predicate.
-fn rust_restriction() -> Regex {
-    Regex::new(r"\brestricted\b|\bis_sensitive\b|\bheld_sensitive\b").expect("restriction pattern")
-}
+/// The definition of the SQL rule itself, the one live definition that may filter `family_member` on
+/// its labels: it joins them with the restriction.
+const SQL_RULE: &str = "view family_member_access";
 
 /// A file that deals with relatives.
 fn names_relatives() -> Regex {
     Regex::new(r#"FamilyMemberHistory|\bfamily\b|\bMember(?:In)?\b|"member""#).expect("relatives pattern")
-}
-
-/// The string literals of Rust source (comments and character literals skipped), as written.
-fn literals() -> Regex {
-    Regex::new(
-        r#####"(?s)//[^\n]*|/\*.*?\*/|b?'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'|(?P<sql>r###".*?"###|r##".*?"##|r#".*?"#|r".*?"|"(?:\\.|[^"\\])*")"#####,
-    )
-    .expect("literal pattern")
 }
 
 /// SQL that reads the relative table (not one of its `family_member_*` relations).
@@ -77,11 +69,6 @@ fn names_family_member() -> Regex {
 /// SQL that reads a held relative's labels: `'member'->'sensitivity'` in a review item's payload.
 fn reads_held_member_labels() -> Regex {
     Regex::new(r"'member'\s*->>?\s*'sensitivity'").expect("payload pattern")
-}
-
-/// SQL that checks a relative's restriction, or calls the predicate that does.
-fn sql_restriction() -> Regex {
-    Regex::new(r"(?i)\brestricted\b|\boh_held_is_sensitive\b").expect("restriction pattern")
 }
 
 /// SQL that names the relation it reads: a whole query, not a fragment of one.
@@ -100,16 +87,32 @@ fn sensitivity_filter() -> Regex {
 
 /// A Rust string literal as the program sees it: a raw literal as written, an ordinary one with its
 /// escapes decoded. A `\` at the end of a line drops the line break and the next line's indent, so
-/// `"sensitivity \` + newline + `= '{}'"` reads `sensitivity = '{}'`.
-fn decode(literal: &str) -> String {
+/// `"sensitivity \` + newline + `= '{}'"` reads `sensitivity = '{}'`. A byte or C string reads as its
+/// text. None for a literal that is not a string.
+fn decode(literal: &str) -> Option<String> {
+    let literal = literal
+        .strip_prefix("br")
+        .or_else(|| literal.strip_prefix("cr"))
+        .map(|rest| format!("r{rest}"))
+        .unwrap_or_else(|| {
+            literal
+                .strip_prefix(['b', 'c'])
+                .filter(|rest| rest.starts_with('"'))
+                .unwrap_or(literal)
+                .to_string()
+        });
     if let Some(raw) = literal.strip_prefix('r') {
         let hashes = raw.len() - raw.trim_start_matches('#').len();
-        return raw
-            .get(hashes + 1..raw.len().saturating_sub(hashes + 1))
-            .unwrap_or_default()
-            .to_string();
+        if !raw[hashes..].starts_with('"') {
+            return None;
+        }
+        return Some(
+            raw.get(hashes + 1..raw.len().saturating_sub(hashes + 1))
+                .unwrap_or_default()
+                .to_string(),
+        );
     }
-    let body = literal.get(1..literal.len().saturating_sub(1)).unwrap_or_default();
+    let body = literal.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
@@ -139,104 +142,433 @@ fn decode(literal: &str) -> String {
             None => {}
         }
     }
+    Some(out)
+}
+
+/// One Rust token, comments gone, with the line it starts on. A group holds its tokens.
+#[derive(Debug, Clone)]
+enum Node {
+    Ident(String, usize),
+    Punct(char, usize),
+    /// A literal as written: `"..."`, `r#"..."#`, `1`, `'c'`.
+    Lit(String, usize),
+    Group(Delimiter, Vec<Node>, usize),
+}
+
+impl Node {
+    fn line(&self) -> usize {
+        match self {
+            Node::Ident(_, l) | Node::Punct(_, l) | Node::Lit(_, l) | Node::Group(_, _, l) => *l,
+        }
+    }
+
+    fn is_punct(&self, c: char) -> bool {
+        matches!(self, Node::Punct(p, _) if *p == c)
+    }
+
+    fn is_ident(&self, name: &str) -> bool {
+        matches!(self, Node::Ident(i, _) if i == name)
+    }
+}
+
+/// The tokens of a source file. Every item under `#[cfg(test)]` is dropped wherever it sits (#328
+/// review round 5: not only what follows the first test module), and every doc attribute, so a doc
+/// comment never reads as SQL. A file the lexer cannot read fails the scan.
+fn parse(text: &str, name: &str) -> Vec<Node> {
+    let stream: TokenStream = text
+        .parse()
+        .unwrap_or_else(|e| panic!("the gate scan cannot read {name} as Rust: {e:?}"));
+    nodes(stream)
+}
+
+fn nodes(stream: TokenStream) -> Vec<Node> {
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < trees.len() {
+        if let Some((inner, after, body)) = attribute(&trees, i) {
+            let is_doc = matches!(body.first(), Some(TokenTree::Ident(id)) if id == "doc");
+            let is_test = matches!(
+                body.as_slice(),
+                [TokenTree::Ident(cfg), TokenTree::Group(args)]
+                    if cfg == "cfg" && args.delimiter() == Delimiter::Parenthesis
+                        && args.stream().to_string().trim() == "test"
+            );
+            if is_test && inner {
+                // `#![cfg(test)]`: the whole module is test code
+                return Vec::new();
+            }
+            if is_test {
+                i = skip_item(&trees, after);
+                continue;
+            }
+            if is_doc {
+                i = after;
+                continue;
+            }
+        }
+        out.push(node(&trees[i]));
+        i += 1;
+    }
     out
 }
 
-/// `text` with every comment and literal blanked (line breaks kept), so its braces are code.
-fn code_only(text: &str) -> String {
-    let mut out = text.as_bytes().to_vec();
-    for m in literals().find_iter(text) {
-        for b in out.get_mut(m.range()).into_iter().flatten() {
-            if *b != b'\n' {
-                *b = b' ';
+/// The attribute at `i` (`#[...]` or `#![...]`): whether it is inner, the index after it, and its
+/// tokens.
+fn attribute(trees: &[TokenTree], i: usize) -> Option<(bool, usize, Vec<TokenTree>)> {
+    let TokenTree::Punct(hash) = trees.get(i)? else {
+        return None;
+    };
+    if hash.as_char() != '#' {
+        return None;
+    }
+    let inner = matches!(trees.get(i + 1), Some(TokenTree::Punct(bang)) if bang.as_char() == '!');
+    let at = i + 1 + usize::from(inner);
+    match trees.get(at)? {
+        TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket => {
+            Some((inner, at + 1, g.stream().into_iter().collect()))
+        }
+        _ => None,
+    }
+}
+
+/// The index after the item that starts at `i`: its other attributes, then up to its body or its `;`.
+fn skip_item(trees: &[TokenTree], mut i: usize) -> usize {
+    while let Some((_, after, _)) = attribute(trees, i) {
+        i = after;
+    }
+    while let Some(tree) = trees.get(i) {
+        i += 1;
+        match tree {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
+            TokenTree::Punct(p) if p.as_char() == ';' => break,
+            _ => {}
+        }
+    }
+    i
+}
+
+fn node(tree: &TokenTree) -> Node {
+    let line = tree.span().start().line;
+    match tree {
+        TokenTree::Ident(i) => Node::Ident(i.to_string(), line),
+        TokenTree::Punct(p) => Node::Punct(p.as_char(), line),
+        TokenTree::Literal(l) => Node::Lit(l.to_string(), line),
+        TokenTree::Group(g) => Node::Group(g.delimiter(), nodes(g.stream()), line),
+    }
+}
+
+/// A token of a flattened sequence: a group is its open mark, its tokens and its close mark.
+#[derive(Debug, Clone, PartialEq)]
+enum Flat {
+    Ident(String),
+    Punct(char),
+    Lit(String),
+    Open(Delimiter),
+    Close(Delimiter),
+}
+
+/// `nodes` as one sequence with each token's line. `braces` false leaves every `{...}` out: a block
+/// is a scope of its own ([`label_checks`]).
+fn flatten(nodes: &[Node], braces: bool, out: &mut Vec<(Flat, usize)>) {
+    for n in nodes {
+        match n {
+            Node::Ident(i, l) => out.push((Flat::Ident(i.clone()), *l)),
+            Node::Punct(p, l) => out.push((Flat::Punct(*p), *l)),
+            Node::Lit(s, l) => out.push((Flat::Lit(s.clone()), *l)),
+            Node::Group(Delimiter::Brace, _, _) if !braces => {}
+            Node::Group(d, inner, l) => {
+                out.push((Flat::Open(*d), *l));
+                flatten(inner, braces, out);
+                out.push((Flat::Close(*d), *l));
             }
         }
     }
-    String::from_utf8(out).expect("blanking whole literals keeps UTF-8")
 }
 
-/// A function body, as the byte offsets of its `{` and its `}`.
-type Span = (usize, usize);
+fn ident(f: Option<&(Flat, usize)>, names: &[&str]) -> bool {
+    matches!(f, Some((Flat::Ident(i), _)) if names.contains(&i.as_str()))
+}
 
-/// The body of every `fn` in `code`.
-fn fn_bodies(code: &str) -> Vec<Span> {
-    let bytes = code.as_bytes();
-    let mut bodies = Vec::new();
-    for m in Regex::new(r"\bfn\s+\w+").expect("fn pattern").find_iter(code) {
-        let Some(open) = bytes
-            .get(m.end()..)
-            .and_then(|rest| rest.iter().position(|&b| b == b'{' || b == b';'))
-            .map(|i| m.end() + i)
-            .filter(|&i| bytes.get(i) == Some(&b'{'))
-        else {
-            continue;
-        };
-        let mut depth = 0usize;
-        let mut close = bytes.len();
-        for (i, &b) in bytes.iter().enumerate().skip(open) {
-            match b {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        close = i;
-                        break;
-                    }
+fn punct(f: Option<&(Flat, usize)>, c: char) -> bool {
+    matches!(f, Some((Flat::Punct(p), _)) if *p == c)
+}
+
+fn lit_is(f: Option<&(Flat, usize)>, text: &str) -> bool {
+    matches!(f, Some((Flat::Lit(l), _)) if decode(l).as_deref() == Some(text))
+}
+
+/// The index after the group that opens at `i`, or `i` when no group opens there.
+fn after_group(seq: &[(Flat, usize)], i: usize) -> usize {
+    let Some((Flat::Open(_), _)) = seq.get(i) else {
+        return i;
+    };
+    let mut depth = 0usize;
+    for (k, (f, _)) in seq.iter().enumerate().skip(i) {
+        match f {
+            Flat::Open(_) => depth += 1,
+            Flat::Close(_) => {
+                depth -= 1;
+                if depth == 0 {
+                    return k + 1;
                 }
-                _ => {}
+            }
+            _ => {}
+        }
+    }
+    seq.len()
+}
+
+/// The label checks in `seq`, as (index of the check's first token, whether it is a `member`'s):
+/// `sensitivity` or `sensitivity(...)` then `.is_empty()` or `.len()`; `get("sensitivity")`;
+/// `["sensitivity"]`.
+fn label_checks_in(seq: &[(Flat, usize)]) -> Vec<(usize, bool)> {
+    let mut found = Vec::new();
+    for i in 0..seq.len() {
+        if ident(seq.get(i), &["sensitivity"]) {
+            let mut k = i + 1;
+            if matches!(seq.get(k), Some((Flat::Open(Delimiter::Parenthesis), _))) {
+                k = after_group(seq, k);
+            }
+            if punct(seq.get(k), '.')
+                && ident(seq.get(k + 1), &["is_empty", "len"])
+                && matches!(seq.get(k + 2), Some((Flat::Open(Delimiter::Parenthesis), _)))
+                && matches!(seq.get(k + 3), Some((Flat::Close(Delimiter::Parenthesis), _)))
+            {
+                let member = i >= 2 && punct(seq.get(i - 1), '.') && ident(seq.get(i - 2), &["member"]);
+                found.push((if member { i - 2 } else { i }, member));
             }
         }
-        bodies.push((open, close));
+        if ident(seq.get(i), &["get"])
+            && matches!(seq.get(i + 1), Some((Flat::Open(Delimiter::Parenthesis), _)))
+            && lit_is(seq.get(i + 2), "sensitivity")
+            && matches!(seq.get(i + 3), Some((Flat::Close(Delimiter::Parenthesis), _)))
+        {
+            found.push((i, false));
+        }
+        if matches!(seq.get(i), Some((Flat::Open(Delimiter::Bracket), _)))
+            && lit_is(seq.get(i + 1), "sensitivity")
+            && matches!(seq.get(i + 2), Some((Flat::Close(Delimiter::Bracket), _)))
+        {
+            found.push((i, false));
+        }
     }
-    bodies
+    found
 }
 
-/// The innermost function body that holds byte `at`, or None at the top level.
-fn function_of(bodies: &[Span], at: usize) -> Option<Span> {
-    bodies
-        .iter()
-        .copied()
-        .filter(|&(open, close)| open < at && at < close)
-        .min_by_key(|&(open, close)| close - open)
+/// Whether `seq` names the restriction: an identifier, or a string such as a `"restricted"` key.
+fn names_restriction(seq: &[(Flat, usize)]) -> bool {
+    let word = Regex::new(r"\brestricted\b").expect("restriction word");
+    seq.iter().any(|(f, _)| match f {
+        Flat::Ident(i) => RESTRICTION.contains(&i.as_str()),
+        Flat::Lit(l) => decode(l).is_some_and(|s| word.is_match(&s)),
+        _ => false,
+    })
 }
 
-/// The literals of `text` that filter a relative on its labels, by line: a query on `family_member`
-/// with a label filter; a filter on a held relative's labels (`'member'->'sensitivity'`) without its
-/// restriction; or a filter fragment (a literal that names no relation) whose function, or the file's
-/// top level, reads relatives.
-fn sql_label_filters(text: &str) -> Vec<(usize, String)> {
-    let (table, held, restriction, relation, filter) = (
+/// The label checks without the restriction in one scope (a file's top level or a block), as
+/// (line, whether it is a `member`'s, the line its statement starts on). A statement runs up to a `;`
+/// or `,` of the scope, or up to a block that ends it; its blocks are scopes of their own. A check
+/// passes when its statement names the restriction.
+fn label_checks(scope: &[Node], out: &mut Vec<(usize, bool, usize)>) {
+    let mut start = 0;
+    for i in 0..=scope.len() {
+        let ends = match scope.get(i) {
+            None => true,
+            Some(n) if n.is_punct(';') || n.is_punct(',') => true,
+            // a block ends its statement, unless the expression goes on (`else`, `.`, `?`)
+            Some(Node::Group(Delimiter::Brace, _, _)) => !scope
+                .get(i + 1)
+                .is_some_and(|next| next.is_ident("else") || next.is_punct('.') || next.is_punct('?')),
+            Some(_) => false,
+        };
+        if !ends {
+            continue;
+        }
+        let end = (i + 1).min(scope.len());
+        let statement = &scope[start..end];
+        start = end;
+        let mut seq = Vec::new();
+        flatten(statement, false, &mut seq);
+        if !names_restriction(&seq) {
+            let first = statement.first().map_or(0, Node::line);
+            for (at, member) in label_checks_in(&seq) {
+                out.push((seq[at].1, member, first));
+            }
+        }
+        blocks(statement, out);
+    }
+}
+
+/// [`label_checks`] for every block inside `nodes`, at any depth outside the blocks themselves.
+fn blocks(nodes: &[Node], out: &mut Vec<(usize, bool, usize)>) {
+    for n in nodes {
+        match n {
+            Node::Group(Delimiter::Brace, inner, _) => label_checks(inner, out),
+            Node::Group(_, inner, _) => blocks(inner, out),
+            _ => {}
+        }
+    }
+}
+
+/// The ungated reads in `nodes`, by line: a call of one of [`UNGATED`]'s paths.
+fn ungated_calls(nodes: &[Node]) -> Vec<usize> {
+    let mut seq = Vec::new();
+    flatten(nodes, true, &mut seq);
+    let mut found = Vec::new();
+    for i in 0..seq.len() {
+        for path in UNGATED {
+            let mut k = i;
+            let mut ok = true;
+            for (n, segment) in path.iter().enumerate() {
+                if n > 0 {
+                    ok &= punct(seq.get(k), ':') && punct(seq.get(k + 1), ':');
+                    k += 2;
+                }
+                ok &= ident(seq.get(k), &[segment]);
+                k += 1;
+            }
+            if ok && matches!(seq.get(k), Some((Flat::Open(Delimiter::Parenthesis), _))) {
+                found.push(seq[i].1);
+            }
+        }
+    }
+    found
+}
+
+/// One string literal of a file: its line, its text as the program sees it, and the function or
+/// constant that holds it (None at the top level of an item that is neither).
+#[derive(Debug, Clone)]
+struct Literal {
+    line: usize,
+    sql: String,
+    owner: Option<String>,
+}
+
+/// Whether the item whose keyword (`fn`, `const`, `static`) is `nodes[at]` is `pub`, in any of its
+/// forms (`pub`, `pub(crate)`, `pub(super)`), past the qualifiers between (`async`, `const`,
+/// `unsafe`, `extern "C"`).
+fn is_public(nodes: &[Node], at: usize) -> bool {
+    let mut k = at;
+    while k > 0 {
+        k -= 1;
+        match &nodes[k] {
+            Node::Ident(q, _) if ["async", "const", "unsafe", "extern"].contains(&q.as_str()) => {}
+            Node::Lit(..) | Node::Group(Delimiter::Parenthesis, ..) => {}
+            Node::Ident(q, _) => return q == "pub",
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Every string literal in `nodes`, with the innermost `pub` `fn` or `const`/`static` that holds
+/// it: only a public item can carry a fragment to another file.
+fn string_literals(nodes: &[Node], owner: Option<&str>, out: &mut Vec<Literal>) {
+    let mut body_of: Option<String> = None;
+    let mut constant: Option<String> = None;
+    for (i, n) in nodes.iter().enumerate() {
+        let name_after = |k: usize| match nodes.get(k) {
+            Some(Node::Ident(name, _)) => Some(name.clone()),
+            _ => None,
+        };
+        match n {
+            Node::Ident(kw, _) if kw == "fn" => {
+                body_of = Some(name_after(i + 1).filter(|_| is_public(nodes, i)).unwrap_or_default());
+            }
+            // `const NAME` or `static NAME`, never the `static` of a lifetime (`&'static str`)
+            Node::Ident(kw, _)
+                if (kw == "const" || kw == "static")
+                    && constant.is_none()
+                    && !(i > 0 && nodes[i - 1].is_punct('\'')) =>
+            {
+                let next = name_after(i + 1);
+                constant = match next.as_deref() {
+                    Some("fn") | None => None,
+                    Some("mut") => name_after(i + 2),
+                    Some(_) => next,
+                }
+                .map(|name| if is_public(nodes, i) { name } else { String::new() });
+            }
+            Node::Punct(';', _) => {
+                constant = None;
+                body_of = None;
+            }
+            Node::Lit(text, line) => {
+                if let Some(sql) = decode(text) {
+                    out.push(Literal {
+                        line: *line,
+                        sql,
+                        owner: constant
+                            .clone()
+                            .or_else(|| owner.map(str::to_string))
+                            .filter(|n| !n.is_empty()),
+                    });
+                }
+            }
+            Node::Group(Delimiter::Brace, inner, _) if body_of.is_some() => {
+                let name = body_of.take().filter(|n| !n.is_empty());
+                string_literals(inner, name.as_deref(), out);
+            }
+            Node::Group(_, inner, _) => {
+                let here = constant
+                    .clone()
+                    .or_else(|| owner.map(str::to_string))
+                    .filter(|n| !n.is_empty());
+                string_literals(inner, here.as_deref(), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the SQL rule reads of one file's literals.
+struct SqlScan {
+    /// A literal reads `family_member` or a held relative's labels.
+    reads_relatives: bool,
+    /// The filters on relatives' labels, as (line, the filter).
+    filters: Vec<(usize, String)>,
+    /// The label filters that name no relation, with the function or constant that holds them: a
+    /// fragment of a query some other file may build ([`violations`]).
+    fragments: Vec<(usize, String, Option<String>)>,
+}
+
+fn sql_scan(literals: &[Literal]) -> SqlScan {
+    let (table, held, relation, filter) = (
         names_family_member(),
         reads_held_member_labels(),
-        sql_restriction(),
         names_relation(),
         sensitivity_filter(),
     );
-    let bodies = fn_bodies(&code_only(text));
-    let sql: Vec<(usize, Option<Span>, String)> = literals()
-        .captures_iter(text)
-        .filter_map(|c| c.name("sql"))
-        .map(|m| (m.start(), function_of(&bodies, m.start()), decode(m.as_str())))
-        .collect();
-    // what a function reads: its own literals and the top level's (a fragment kept in a `const`); a
-    // top-level fragment counts with every query of the file
-    let reads_relatives = |function: Option<Span>| {
-        sql.iter()
-            .filter(|(_, f, _)| function.is_none() || f.is_none() || *f == function)
-            .any(|(_, _, s)| table.is_match(s) || held.is_match(s))
-    };
-    sql.iter()
-        .filter(|(_, function, s)| {
-            filter.is_match(s)
-                && (table.is_match(s)
-                    || (held.is_match(s) && !restriction.is_match(s))
-                    || (!relation.is_match(s) && reads_relatives(*function)))
-        })
-        .map(|(start, _, s)| {
-            let line = text[..*start].bytes().filter(|&b| b == b'\n').count() + 1;
-            (line, s.split_whitespace().collect::<Vec<_>>().join(" "))
-        })
-        .collect()
+    let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let reads_relatives = literals.iter().any(|l| table.is_match(&l.sql) || held.is_match(&l.sql));
+    let mut filters = Vec::new();
+    let mut fragments = Vec::new();
+    for l in literals {
+        let fragment = filter.is_match(&l.sql) && !relation.is_match(&l.sql);
+        // a held relative's labels are read through `oh_held_is_sensitive` only (#328 review round 5)
+        let direct = (filter.is_match(&l.sql) && table.is_match(&l.sql)) || held.is_match(&l.sql);
+        if direct || (fragment && reads_relatives) {
+            filters.push((l.line, normal(&l.sql)));
+        } else if fragment {
+            fragments.push((l.line, normal(&l.sql), l.owner.clone()));
+        }
+    }
+    SqlScan {
+        reads_relatives,
+        filters,
+        fragments,
+    }
+}
+
+/// The literals of `text` that filter a relative on its labels, by line: a query on `family_member`
+/// with a label filter; any read of a held relative's labels (`'member'->'sensitivity'`); or a filter
+/// fragment (a literal that names no relation) in a file whose queries read relatives, whichever
+/// function holds it (#328 review round 5: a helper's literal, not only the query's own function's).
+fn sql_label_filters(text: &str) -> Vec<(usize, String)> {
+    let mut literals = Vec::new();
+    string_literals(&parse(text, "a probe"), None, &mut literals);
+    sql_scan(&literals).filters
 }
 
 /// The statements of a migration, its `--` comments dropped, split on `;` outside `$$` bodies.
@@ -269,43 +601,116 @@ fn statements(sql: &str) -> Vec<String> {
     out
 }
 
+/// The text inside the parentheses that open at the start of `rest`, or None.
+fn parenthesised(rest: &str) -> Option<&str> {
+    let rest = rest.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&rest[1..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A function's identity as PostgreSQL keys it: its input argument types, the name, mode and default
+/// of each dropped (`(doc uuid, out n int)` and `(uuid)` are both `(uuid)`). Each type is its last
+/// word, so `x double precision` and `double precision` agree.
+fn signature(args: &str) -> String {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for c in args.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    parts.push(current);
+    let types: Vec<String> = parts
+        .iter()
+        .filter_map(|arg| {
+            let arg = arg.to_lowercase();
+            let arg = arg.split(" default ").next().unwrap_or_default();
+            let arg = arg.split('=').next().unwrap_or_default();
+            let mut words: Vec<&str> = arg.split_whitespace().collect();
+            match words.first() {
+                Some(&"out") => return None,
+                Some(&("in" | "inout" | "variadic")) => {
+                    words.remove(0);
+                }
+                _ => {}
+            }
+            words.last().map(|t| (*t).to_string())
+        })
+        .collect();
+    format!("({})", types.join(", "))
+}
+
 /// The views and functions the database holds after `migrations` (file name, SQL) run in order: each
-/// one's last `create`, unless a later `drop` removed it, as (file, name, definition).
+/// one's last `create`, unless a later `drop` removed it, as (file, key, definition). A function's key
+/// is its name and its input types ([`signature`], #328 review round 5), so an overload is a function
+/// of its own: replacing or dropping one leaves the others. A `drop function` with no argument list
+/// drops every overload of the name.
 fn live_definitions(migrations: &[(String, String)]) -> Vec<(String, String, String)> {
     let create = Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?(?:materialized\s+)?(view|function)\s+([\w.]+)")
         .expect("create pattern");
     let drop = Regex::new(r"(?is)^\s*drop\s+(?:materialized\s+)?(view|function)\s+(?:if\s+exists\s+)?([\w.]+)")
         .expect("drop pattern");
+    let key = |kind: &str, name: &str, args: Option<&str>| {
+        let (kind, name) = (kind.to_lowercase(), name.to_lowercase());
+        match (kind.as_str(), args) {
+            ("function", Some(args)) => format!("function {name}{}", signature(args)),
+            _ => format!("{kind} {name}"),
+        }
+    };
     let mut live: Vec<(String, String, String)> = Vec::new();
     for (file, sql) in migrations {
         for statement in statements(sql) {
             if let Some(c) = create.captures(&statement) {
-                let key = format!("{} {}", c[1].to_lowercase(), c[2].to_lowercase());
-                live.retain(|(_, k, _)| *k != key);
-                live.push((file.clone(), key, statement.clone()));
+                let rest = &statement[c.get(0).map_or(0, |m| m.end())..];
+                let k = key(&c[1], &c[2], parenthesised(rest));
+                live.retain(|(_, l, _)| *l != k);
+                live.push((file.clone(), k, statement.clone()));
             } else if let Some(d) = drop.captures(&statement) {
-                let key = format!("{} {}", d[1].to_lowercase(), d[2].to_lowercase());
-                live.retain(|(_, k, _)| *k != key);
+                let rest = &statement[d.get(0).map_or(0, |m| m.end())..];
+                let args = parenthesised(rest);
+                let k = key(&d[1], &d[2], args);
+                let every = d[1].eq_ignore_ascii_case("function") && args.is_none();
+                let prefix = format!("{k}(");
+                live.retain(|(_, l, _)| *l != k && !(every && l.starts_with(&prefix)));
             }
         }
     }
     live
 }
 
-/// The live definitions that read relatives (`family_member`, or a held relative's labels) and filter
-/// on labels without the restriction, as `file: view|function name`.
+/// The live definitions that filter relatives on their labels, as `file: view|function key`: one that
+/// reads `family_member` and filters on labels, unless it is the rule itself ([`SQL_RULE`]); and any
+/// that reads a held relative's labels. Each is judged on what it reads, never excused by a mention of
+/// the restriction elsewhere in its body (#328 review round 5: `oh_document_is_sensitive` calls
+/// `oh_held_is_sensitive`, which once excused a bare label filter beside it).
 fn migration_label_filters(migrations: &[(String, String)]) -> Vec<String> {
-    let (table, held, restriction, filter) = (
-        names_family_member(),
-        reads_held_member_labels(),
-        sql_restriction(),
-        sensitivity_filter(),
-    );
+    let (table, held, filter) = (names_family_member(), reads_held_member_labels(), sensitivity_filter());
     live_definitions(migrations)
         .into_iter()
-        .filter(|(_, _, def)| {
-            filter.is_match(def) && (table.is_match(def) || held.is_match(def)) && !restriction.is_match(def)
-        })
+        .filter(|(_, key, def)| (key != SQL_RULE && filter.is_match(def) && table.is_match(def)) || held.is_match(def))
         .map(|(file, key, _)| format!("{file}: {key} filters relatives on their labels without the restriction"))
         .collect()
 }
@@ -346,16 +751,34 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The non-test source of one file: everything before its first `#[cfg(test)]`.
-fn non_test(text: &str) -> &str {
-    text.find("#[cfg(test)]").map_or(text, |i| &text[..i])
+/// The identifiers of `nodes`, at any depth.
+/// The names `nodes` reaches another item by: a call (`name(`), a path (`module::name`), or a
+/// constant (an upper-case name). A local variable that shares a helper's name is none of these.
+fn identifiers(nodes: &[Node], out: &mut BTreeSet<String>) {
+    for (i, n) in nodes.iter().enumerate() {
+        match n {
+            Node::Ident(name, _) => {
+                let called = matches!(nodes.get(i + 1), Some(Node::Group(Delimiter::Parenthesis, ..)));
+                let pathed = i > 0 && nodes[i - 1].is_punct(':');
+                let constant =
+                    name.chars().any(|c| c.is_ascii_uppercase()) && !name.chars().any(|c| c.is_ascii_lowercase());
+                if called || pathed || constant {
+                    out.insert(name.clone());
+                }
+            }
+            Node::Group(_, inner, _) => identifiers(inner, out),
+            _ => {}
+        }
+    }
 }
 
 /// The ungated reads in `files`, as `path:line: text`.
 fn violations(files: &[PathBuf]) -> Vec<String> {
     let root = crates();
-    let (label_check, restriction, relatives) = (rust_label_check(), rust_restriction(), names_relatives());
+    let relatives = names_relatives();
     let mut found = Vec::new();
+    // per file: its path, whether its queries read relatives, its identifiers, its fragments
+    let mut scans = Vec::new();
     for path in files {
         let rel = path
             .strip_prefix(&root)
@@ -364,20 +787,51 @@ fn violations(files: &[PathBuf]) -> Vec<String> {
             .replace('\\', "/");
         let family_module = rel == "ownhealth-core/src/family.rs" || rel.starts_with("ownhealth-core/src/family/");
         let text = std::fs::read_to_string(path).expect("read source");
-        let source = non_test(&text);
-        let about_relatives = family_module || relatives.is_match(source);
-        let lines: Vec<&str> = source.lines().collect();
-        for (i, line) in lines.iter().enumerate() {
-            let code = line.split("//").next().unwrap_or_default();
-            let ungated = !family_module && UNGATED.iter().any(|call| code.contains(call));
-            let label = (about_relatives && label_check.is_match(code)) || code.contains(MEMBER_LABELS);
-            let labels = label && !restriction.is_match(code) && !(i > 0 && lines[i - 1].contains(LABELS_OK));
-            if ungated || labels {
-                found.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+        let lines: Vec<&str> = text.lines().collect();
+        let at = |line: usize| lines.get(line.wrapping_sub(1)).copied().unwrap_or_default().trim();
+        let marked = |line: usize| line > 1 && at(line - 1).contains(LABELS_OK);
+        let tokens = parse(&text, &rel);
+        let about_relatives = family_module || relatives.is_match(&text);
+        if !family_module {
+            for line in ungated_calls(&tokens) {
+                found.push(format!("{rel}:{line}: {}", at(line)));
             }
         }
-        for (line, sql) in sql_label_filters(source) {
+        let mut checks = Vec::new();
+        label_checks(&tokens, &mut checks);
+        for (line, member, statement) in checks {
+            if (about_relatives || member) && !marked(line) && !marked(statement) {
+                found.push(format!("{rel}:{line}: {}", at(line)));
+            }
+        }
+        let mut literals = Vec::new();
+        string_literals(&tokens, None, &mut literals);
+        let scan = sql_scan(&literals);
+        for (line, sql) in &scan.filters {
             found.push(format!("{rel}:{line}: filters relatives on their labels: {sql}"));
+        }
+        let mut names = BTreeSet::new();
+        identifiers(&tokens, &mut names);
+        scans.push((rel, scan, names));
+    }
+    found.sort_by_key(|f| {
+        let mut parts = f.splitn(3, ':');
+        let file = parts.next().unwrap_or_default().to_string();
+        let line: usize = parts.next().and_then(|l| l.parse().ok()).unwrap_or_default();
+        (file, line)
+    });
+    // a fragment a helper or a constant holds counts with the queries of every file that names it
+    for (rel, scan, _) in &scans {
+        for (line, sql, owner) in &scan.fragments {
+            let Some(owner) = owner else { continue };
+            if let Some((user, _, _)) = scans
+                .iter()
+                .find(|(other, s, names)| other != rel && s.reads_relatives && names.contains(owner))
+            {
+                found.push(format!(
+                    "{rel}:{line}: filters relatives on their labels through {owner} in {user}: {sql}"
+                ));
+            }
         }
     }
     found
@@ -407,23 +861,42 @@ fn every_family_reader_goes_through_the_gate() {
     );
 }
 
+/// Writes probe files under a fresh directory and scans them.
+fn scan_probe(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("family-gate-{name}-{}", std::process::id()));
+    let src = dir.join("ownhealth-probe").join("src");
+    std::fs::create_dir_all(&src).expect("probe dir");
+    let paths: Vec<PathBuf> = files
+        .iter()
+        .map(|(file, text)| {
+            let path = src.join(file);
+            std::fs::write(&path, text).expect("probe file");
+            path
+        })
+        .collect();
+    let found = violations(&paths);
+    std::fs::remove_dir_all(&dir).ok();
+    found
+}
+
+/// The line numbers of `found`.
+fn lines_of(found: &[String]) -> Vec<&str> {
+    found.iter().filter_map(|f| f.split(':').nth(1)).collect()
+}
+
 /// The scan itself catches an ungated read and a bare label check: a check that cannot fail is
 /// not a check.
 #[test]
 fn the_scan_catches_an_ungated_read() {
-    let dir = std::env::temp_dir().join(format!("family-gate-scan-{}", std::process::id()));
-    let src = dir.join("ownhealth-family-probe").join("src");
-    std::fs::create_dir_all(&src).expect("probe dir");
-    let probe = src.join("family_probe.rs");
-    std::fs::write(
-        &probe,
-        "fn a() { family::get(&mut c, id); }\nfn b(m: &Member) -> bool { m.sensitivity.is_empty() }\n\
-         // gate: labels\nfn c(m: &MemberIn) -> bool { m.sensitivity.is_empty() }\n\
-         #[cfg(test)]\nfn d() { family::get(&mut c, id); }\n",
-    )
-    .expect("probe file");
-    let found = violations(std::slice::from_ref(&probe));
-    std::fs::remove_dir_all(&dir).ok();
+    let found = scan_probe(
+        "ungated",
+        &[(
+            "family_probe.rs",
+            "fn a() { family::get(&mut c, id); }\nfn b(m: &Member) -> bool { m.sensitivity.is_empty() }\n\
+             // gate: labels\nfn c(m: &MemberIn) -> bool { m.sensitivity.is_empty() }\n\
+             #[cfg(test)]\nfn d() { family::get(&mut c, id); }\n",
+        )],
+    );
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(
         found[0].ends_with(":1: fn a() { family::get(&mut c, id); }"),
@@ -434,31 +907,53 @@ fn the_scan_catches_an_ungated_read() {
 
 /// The label rule covers every file that deals with relatives, whatever its name, and every shape of
 /// a label check: a raw resource's labels and a held payload's (#328 review round 4: the review list,
-/// in `review_shown.rs`, checked a held relative's labels alone). A line that names the restriction,
-/// or is marked, passes; a file about something else is not read.
+/// in `review_shown.rs`, checked a held relative's labels alone). A statement that names the
+/// restriction, or is marked, passes; a file about something else is not read.
 #[test]
 fn the_scan_catches_a_label_check_in_any_file_about_relatives() {
-    let dir = std::env::temp_dir().join(format!("family-gate-labels-{}", std::process::id()));
-    let src = dir.join("ownhealth-probe").join("src");
-    std::fs::create_dir_all(&src).expect("probe dir");
-    let shown = src.join("review_shown.rs");
-    std::fs::write(
-        &shown,
-        "// a held \"member\" payload\n\
-         fn a(r: &Value) -> bool { !mapping::sensitivity(r).is_empty() }\n\
-         fn b(held: &Map) -> bool { truthy(held.get(\"sensitivity\")) }\n\
-         fn c(m: &Value) -> bool { m.sensitivity.is_empty() }\n\
-         fn d(r: &Value) -> bool { mapping::is_sensitive(r) }\n\
-         fn e(held: &Map) -> bool { truthy(held.get(\"sensitivity\")) || truthy(held.get(\"restricted\")) }\n\
-         // gate: labels\nfn f(o: &Map) -> bool { truthy(o.get(\"sensitivity\")) }\n",
-    )
-    .expect("probe file");
-    let other = src.join("observations.rs");
-    std::fs::write(&other, "fn g(o: &Obs) -> bool { o.sensitivity.is_empty() }\n").expect("probe file");
-    let found = violations(&[shown, other]);
-    std::fs::remove_dir_all(&dir).ok();
-    let lines: Vec<&str> = found.iter().filter_map(|f| f.split(':').nth(1)).collect();
-    assert_eq!(lines, ["2", "3", "4"], "{found:#?}");
+    let found = scan_probe(
+        "labels",
+        &[
+            (
+                "review_shown.rs",
+                "// a held \"member\" payload\n\
+                 fn a(r: &Value) -> bool { !mapping::sensitivity(r).is_empty() }\n\
+                 fn b(held: &Map) -> bool { truthy(held.get(\"sensitivity\")) }\n\
+                 fn c(m: &Value) -> bool { m.sensitivity.is_empty() }\n\
+                 fn d(r: &Value) -> bool { mapping::is_sensitive(r) }\n\
+                 fn e(held: &Map) -> bool { truthy(held.get(\"sensitivity\")) || truthy(held.get(\"restricted\")) }\n\
+                 // gate: labels\nfn f(o: &Map) -> bool { truthy(o.get(\"sensitivity\")) }\n",
+            ),
+            (
+                "observations.rs",
+                "fn g(o: &Obs) -> bool { o.sensitivity.is_empty() }\n",
+            ),
+        ],
+    );
+    assert_eq!(lines_of(&found), ["2", "3", "4"], "{found:#?}");
+}
+
+/// #328 review round 5: Rust is read as tokens. A `//` inside a string is not a comment, so a label
+/// check after a URL on the same line counts; a check split over lines, an index by `"sensitivity"`
+/// and a `.len()` count are checks too; and only the item under `#[cfg(test)]` is skipped, not the
+/// production code after it. A doc comment that quotes a check is not code.
+#[test]
+fn the_scan_reads_rust_as_tokens() {
+    let found = scan_probe(
+        "tokens",
+        &[(
+            "family_tokens.rs",
+            "fn a(m: &Member) -> bool { let u = \"https://example.org\"; m.sensitivity.is_empty() }\n\
+             fn b(m: &Member) -> bool {\n    m.sensitivity\n        .is_empty()\n}\n\
+             fn c(held: &Value) -> bool { truthy(&held[\"sensitivity\"]) }\n\
+             fn d(m: &Member) -> bool { m.sensitivity.len() > 0 }\n\
+             #[cfg(test)]\nfn helper() -> bool { true }\n\
+             fn e(m: &Member) -> bool { m.sensitivity.is_empty() }\n\
+             /// `m.sensitivity.is_empty()` in a doc comment is not code\n\
+             fn f(m: &Member) -> bool { m.sensitivity.is_empty() || m.restricted }\n",
+        )],
+    );
+    assert_eq!(lines_of(&found), ["1", "3", "6", "7", "10"], "{found:#?}");
 }
 
 /// Positive control of the SQL rule: every shape of a label filter on the relative table fails, a
@@ -480,6 +975,9 @@ fn the_scan_catches_a_relative_query_that_filters_on_labels() {
         r#""select id from family_member m where array_length(m.sensitivity, 1) is null""#,
         // a held relative's labels without its restriction
         r#""select 1 from review_item r where jsonb_array_length(r.payload->'member'->'sensitivity') > 0""#,
+        // #328 review round 5: and with it, read directly beside the predicate
+        r#""select 1 from review_item r where oh_held_is_sensitive(r.payload->'record') \
+           or r.payload->'member'->'sensitivity' <> '[]'""#,
     ];
     let source: String = fails.iter().map(|l| format!("let _ = {l};\n")).collect();
     let found = sql_label_filters(&source);
@@ -494,13 +992,16 @@ fn the_scan_catches_a_relative_query_that_filters_on_labels() {
         let _ = "select coalesce(r.payload->'record', r.payload->'member') from condition f \
                  join review_item r on true where cardinality(f.sensitivity) > 0";
         // "select id from family_member where sensitivity = '{}'" in a comment is not SQL
+        /// "select id from family_member where sensitivity = '{}'" in a doc comment is not SQL
+        fn x() {}
     "#;
     assert!(sql_label_filters(passes).is_empty(), "{:#?}", sql_label_filters(passes));
 }
 
-/// A filter kept apart from its query counts with it (#328 review round 4): a `format!` fragment
-/// in the same function, a `const` at the top level, or a helper's literal in a file whose queries
-/// read relatives. The same fragment beside a query on another table passes.
+/// A filter kept apart from its query counts with it (#328 review rounds 4 and 5): a `format!`
+/// fragment in the same function, a `const` at the top level, a helper function's literal in the same
+/// file, and a helper in another file whose function a relative query names. The same fragment beside
+/// a query on another table passes.
 #[test]
 fn the_scan_catches_a_filter_fragment_of_a_relative_query() {
     let fragment = r#"
@@ -517,6 +1018,13 @@ fn the_scan_catches_a_filter_fragment_of_a_relative_query() {
         }
     "#;
     assert_eq!(sql_label_filters(constant).len(), 1, "a const fragment");
+    let helper = r#"
+        fn hide_labels() -> &'static str { "m.sensitivity = '{}'" }
+        fn list() -> String {
+            format!("select m.id from family_member m where {}", hide_labels())
+        }
+    "#;
+    assert_eq!(sql_label_filters(helper).len(), 1, "a helper's fragment");
     let other = r#"
         fn list() -> String {
             let filter = "o.sensitivity = '{}'";
@@ -525,6 +1033,46 @@ fn the_scan_catches_a_filter_fragment_of_a_relative_query() {
         fn relatives() -> &'static str { "select id from family_member_access" }
     "#;
     assert!(sql_label_filters(other).is_empty(), "{:#?}", sql_label_filters(other));
+    // a helper in another file
+    let found = scan_probe(
+        "helper",
+        &[
+            (
+                "sql_parts.rs",
+                "pub fn hide_labels() -> &'static str { \"m.sensitivity = '{}'\" }\n",
+            ),
+            (
+                "family_list.rs",
+                "fn list() -> String {\n    format!(\"select m.id from family_member m where {}\", sql_parts::hide_labels())\n}\n",
+            ),
+            (
+                "observation_list.rs",
+                "pub fn visible() -> &'static str { \"o.sensitivity = '{}'\" }\n\
+                 fn list() -> String { format!(\"select o.id from observation o where {}\", visible()) }\n",
+            ),
+            // controls: a private helper reaches no other file, even one that calls its own helper of
+            // that name, and a variable that shares a public helper's name does not call it
+            (
+                "clinical.rs",
+                "fn live(a: &str) -> String { format!(\"cardinality({a}.sensitivity) = 0\") }\n\
+                 fn rows() -> String { format!(\"select o.id from observation o where {}\", live(\"o\")) }\n",
+            ),
+            (
+                "clinical_parts.rs",
+                "pub fn shown(a: &str) -> String { format!(\"cardinality({a}.sensitivity) = 0\") }\n",
+            ),
+            (
+                "relatives.rs",
+                "fn live() -> bool { true }\n\
+                 fn read(shown: bool) -> &'static str {\n    let _ = (live(), shown);\n    \"select m.id from family_member m\"\n}\n",
+            ),
+        ],
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(
+        found[0].contains("sql_parts.rs:1:") && found[0].contains("through hide_labels"),
+        "{found:#?}"
+    );
 }
 
 /// The migrations rule reads the views and functions the database holds at the end: a definition
@@ -556,4 +1104,68 @@ fn the_scan_catches_a_live_migration_that_filters_relatives_on_labels() {
         ("4.sql", fixed),
     ]));
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// #328 review round 5: a function is its name and its argument types. A gated overload beside an
+/// ungated one leaves the ungated one live, and dropping one overload leaves the other; a drop with
+/// no argument list drops them all.
+#[test]
+fn the_scan_keys_a_live_function_by_its_signature() {
+    let migrations = |files: &[(&str, &str)]| -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(f, s)| ((*f).to_string(), (*s).to_string()))
+            .collect()
+    };
+    let ungated = "create function held(doc uuid) returns boolean language sql as $$\n  \
+                   select exists (select 1 from review_item r where r.document_id = doc\n    \
+                   and jsonb_array_length(r.payload->'member'->'sensitivity') > 0)\n$$;\n";
+    let gated = "create function held(key text) returns boolean language sql as $$\n  \
+                 select exists (select 1 from review_item r where r.id::text = key\n    \
+                 and oh_held_is_sensitive(r.payload->'member'))\n$$;\n";
+    let found = migration_label_filters(&migrations(&[("1.sql", ungated), ("2.sql", gated)]));
+    assert_eq!(found.len(), 1, "an overload replaced the ungated one: {found:#?}");
+    assert!(found[0].contains("function held(uuid)"), "{found:#?}");
+    // dropping the other overload leaves it; dropping it by its own signature removes it
+    let found = migration_label_filters(&migrations(&[
+        ("1.sql", ungated),
+        ("2.sql", gated),
+        ("3.sql", "drop function held(text);\n"),
+    ]));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    for drop in ["drop function held(uuid);\n", "drop function if exists held;\n"] {
+        let found = migration_label_filters(&migrations(&[("1.sql", ungated), ("2.sql", gated), ("3.sql", drop)]));
+        assert!(found.is_empty(), "{drop}: {found:#?}");
+    }
+    // the same signature, written with a parameter name, replaces it
+    let replaced = gated
+        .replace("held(key text)", "held(uuid)")
+        .replace("create function", "create or replace function");
+    let found = migration_label_filters(&migrations(&[("1.sql", ungated), ("2.sql", &replaced)]));
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// #328 review round 5 (Gemini 6): a definition is judged on each read, never excused because the
+/// restriction shows up somewhere else in it. A function that calls `oh_held_is_sensitive` for one
+/// payload and filters a held relative's labels directly beside it fails, and so does a view on
+/// `family_member` that names `restricted` but filters on labels; the rule's own view passes.
+#[test]
+fn the_scan_judges_each_read_of_a_live_definition() {
+    let migrations = |files: &[(&str, &str)]| -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(f, s)| ((*f).to_string(), (*s).to_string()))
+            .collect()
+    };
+    let beside = "create function doc_sensitive(doc uuid) returns boolean language sql as $$\n  \
+                  select exists (select 1 from review_item r where r.document_id = doc and (\n    \
+                  oh_held_is_sensitive(r.payload->'record')\n    \
+                  or jsonb_array_length(r.payload->'member'->'sensitivity') > 0))\n$$;\n";
+    let named =
+        "create view w as select m.id, m.restricted from family_member m where cardinality(m.sensitivity) = 0;\n";
+    let rule = "create view family_member_access as select m.id, \
+                cardinality(m.sensitivity) > 0 or m.restricted as sensitive from family_member m;\n";
+    let found = migration_label_filters(&migrations(&[("1.sql", beside), ("2.sql", named), ("3.sql", rule)]));
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(found.iter().all(|f| !f.contains("family_member_access")), "{found:#?}");
 }
