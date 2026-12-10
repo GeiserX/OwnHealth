@@ -742,18 +742,21 @@ async fn import_with(
     });
 
     let patients = Patients::of(entries.iter().filter(|e| e.rtype() == "Patient").collect());
-    // the Patient the file is about, resolved once ([`file_subject`]): the bundle's identity is read
-    // from it, and the bundle's identity and a person's placement of the file hold only for its
-    // relatives. A subject the file does not hold, or holds ambiguously, is no one's.
-    let vouched = file_subject(entries, &patients);
+    // who the file is about, resolved once ([`file_subject`]): the bundle's identity is read from it,
+    // and the bundle's identity and a person's placement of the file hold only for what it names
+    let subject = file_subject(entries, &patients);
+    // a caller that supplies the identity (a connector's grant, Apple Health's own check) vouches
+    // for the whole file
+    let caller_vouched = identity.is_some();
     let identity = match identity {
         Some(i) => i.to_string(),
-        None => mapping::match_patient(
-            vouched.map(|i| &patients[i].resource),
-            &profile.display_name,
-            profile.birth_date,
-        )
-        .to_string(),
+        None => {
+            let named = match subject {
+                Subject::Resolved(i) => Some(&patients[i].resource),
+                Subject::Absent | Subject::Unresolved | Subject::Ambiguous => None,
+            };
+            mapping::match_patient(named, &profile.display_name, profile.birth_date).to_string()
+        }
     };
 
     let mut report_keys: HashMap<String, String> = HashMap::new();
@@ -808,7 +811,8 @@ async fn import_with(
         family_ns,
         family_patient,
         patients,
-        vouched,
+        subject,
+        caller_vouched,
         placed,
     };
     // the file's sensitivity before any entry routes: a relative read from it is compared with
@@ -903,13 +907,17 @@ fn patient_identifier(entries: &[Entry]) -> Option<String> {
     identifier_of(entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource)?)
 }
 
-/// A Patient's first identifier, `system|value`.
+/// A Patient's first identifier as one stream key, `system|value`, with every `\` and `|` of the
+/// system escaped by a `\` (#328 review round 5): the first unescaped `|` ends the system, so
+/// `("a", "b|c")` and `("a|b", "c")` are two keys, never one stream. An identifier with neither
+/// character in its system keeps the plain `system|value` form.
 fn identifier_of(patient: &Value) -> Option<String> {
     py::list(Some(patient), "identifier").iter().find_map(|ident| {
         let value = py::get_truthy(Some(ident), "value")?;
         let system = py::get_truthy(Some(ident), "system")
             .map(|s| py::py_str(Some(s)))
             .unwrap_or_default();
+        let system = system.replace('\\', "\\\\").replace('|', "\\|");
         Some(format!("{system}|{}", py::py_str(Some(value))))
     })
 }
@@ -929,13 +937,45 @@ fn identifier_key(identifier: &Value) -> Option<IdentifierKey> {
 /// An Identifier's `(system, value)` ([`identifier_key`]).
 type IdentifierKey = (String, String);
 
-/// The base of an absolute `fullUrl` that ends with the resource's type and id.
+/// Where an entry sits, read from its `fullUrl` (#328 review round 5): no `fullUrl`; the base of a
+/// RESTful one that ends with the entry's type and id; a `urn:` or a health card's `resource:n`,
+/// which names no server; or an `http(s)` URL that does not end with the entry's type and id (its
+/// resource has no `id`, or another), whose server the file does not let us read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EntryBase {
+    Unplaced,
+    Rest(String),
+    Urn,
+    Unreadable,
+}
+
+fn entry_base(e: &Entry) -> EntryBase {
+    let Some(url) = e.full_url.as_deref().filter(|u| !u.is_empty()) else {
+        return EntryBase::Unplaced;
+    };
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return EntryBase::Urn;
+    }
+    let id = py::get_truthy(Some(&e.resource), "id").map(|id| py::py_str(Some(id)));
+    match id.map(|id| format!("/{}/{id}", e.rtype())) {
+        Some(tail) if url.ends_with(&tail) => {
+            let base = url[..url.len() - tail.len()].trim_end_matches('/');
+            if base.is_empty() {
+                EntryBase::Unreadable
+            } else {
+                EntryBase::Rest(base.to_string())
+            }
+        }
+        _ => EntryBase::Unreadable,
+    }
+}
+
+/// The base of an absolute `fullUrl` that ends with the resource's type and id ([`entry_base`]).
 fn full_url_base(e: &Entry) -> Option<String> {
-    let url = e.full_url.as_deref()?;
-    let tail = format!("/{}/{}", e.rtype(), py::py_str(e.resource.get("id")));
-    ((url.starts_with("http://") || url.starts_with("https://")) && url.ends_with(&tail))
-        .then(|| url[..url.len() - tail.len()].trim_end_matches('/').to_string())
-        .filter(|b| !b.is_empty())
+    match entry_base(e) {
+        EntryBase::Rest(base) => Some(base),
+        EntryBase::Unplaced | EntryBase::Urn | EntryBase::Unreadable => None,
+    }
 }
 
 /// Who issued these resource ids, as a short hash, or None when the file does not say.
@@ -998,11 +1038,13 @@ struct Run<'a> {
     /// Every Patient of the bundle: a relative's own subject is checked against them
     /// ([`Run::family_subject`]).
     patients: Patients<'a>,
-    /// The index in `patients` of the Patient the file is about ([`file_subject`]): the Composition's
-    /// subject resolved exactly, or the only Patient of a file whose Composition names none. The
-    /// bundle's `identity` is read from this Patient, and it and a person's placement of the file hold
-    /// for a relative of this Patient only.
-    vouched: Option<usize>,
+    /// Who the file is about ([`file_subject`]), resolved once. The bundle's `identity` is read from
+    /// it, and it and a person's placement of the file hold only for a relative or a record that names
+    /// the same Patient, or for one that names no one in a file that names no one ([`Subject::Absent`]).
+    subject: Subject,
+    /// The caller supplied the identity: it holds for every record that names no other Patient of
+    /// the file ([`Run::identity_of`]).
+    caller_vouched: bool,
     /// A person placed the file on this profile ([`family::intake::mark_placed`]).
     placed: bool,
 }
@@ -1449,6 +1491,7 @@ impl Run<'_> {
         };
         let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let src = self.src(reference, row.effective_at);
+        let identity = self.identity_of(e);
         let mut extra = Map::new();
         extra.insert("json_pointer".into(), json!(e.pointer));
         extra.insert("resource_type".into(), json!("Observation"));
@@ -1458,7 +1501,7 @@ impl Run<'_> {
             RouteFact {
                 provisional: resource.get("status").and_then(Value::as_str) == Some("preliminary"),
                 extra_payload: Some(extra),
-                ..RouteFact::new(&obs, &src, &checks, 1.0, allowance, self.identity)
+                ..RouteFact::new(&obs, &src, &checks, 1.0, allowance, &identity)
             },
         )
         .await?;
@@ -1587,7 +1630,8 @@ impl Run<'_> {
             "structured_partial"
         };
         let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
-        let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
+        let identity = self.identity_of(e);
+        let decision = auto_accept(1.0, &checks, allowance, &identity, DEFAULT_THRESHOLD);
         let src = self.src(reference, record.common().effective_at);
         if decision.auto {
             add_record(conn, record, &SrcRef::New(src), RecordOptions::new("import")).await?;
@@ -1601,7 +1645,7 @@ impl Run<'_> {
             "src": serde_json::to_value(&src)?,
             "supersedes": previous.map(|p| p.to_string()),
             "checks": serde_json::to_value(&checks)?,
-            "identity": self.identity,
+            "identity": identity,
             "why_not": decision.why_not,
             "resource_type": e.rtype(),
             "json_pointer": e.pointer,
@@ -1629,16 +1673,22 @@ impl Run<'_> {
     }
 }
 
-/// What a relative's `patient.reference` names among the bundle's Patients ([`named_patient`]).
-#[derive(Debug, PartialEq, Eq)]
-enum Named {
-    /// The Patient at this index of the bundle's Patients.
-    Patient(usize),
-    /// No reference, and the file holds no Patient: the relative is the file's own person.
-    FileWide,
-    /// No Patient of the bundle: a reference that matches none or several, names another resource
-    /// type, or is absent while the bundle has several Patients. The relative is held.
-    Nothing,
+/// Who a file, a relative or a record names as its patient, among the file's Patients (#328 review
+/// round 5). [`file_subject`] computes it once for the file and [`resolve_patient`] for each resource
+/// that names its own; every reader matches on all four cases, so an unresolved subject can never
+/// pass for an absent one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subject {
+    /// Nothing names a patient, and the file holds no Patient: the file's own person.
+    Absent,
+    /// A patient is named, and no Patient of the file is it: a reference, an identifier or a
+    /// `fullUrl` that matches none, a display alone, a contained or another type's reference.
+    Unresolved,
+    /// Exactly this Patient: an index in [`Patients`].
+    Resolved(usize),
+    /// More than one Patient could be it: a key several Patients share, no subject in a file with
+    /// several Patients, or a file whose Compositions disagree.
+    Ambiguous,
 }
 
 /// The bundle's Patients, indexed once per bundle (#305 review round 5): by `fullUrl` and by id, each
@@ -1733,63 +1783,99 @@ fn unversioned(reference: &str) -> Option<&str> {
     }
 }
 
-/// The Patient the file is about, as an index in `patients`, resolved once for both the bundle's
-/// identity and the relatives it vouches for (#328 review round 4). The first Composition's `subject`
-/// names it by exact match ([`name_patient`], read against the Composition's own base): a reference,
-/// or an identifier that exactly one Patient carries. A file with no Composition, or a Composition with
-/// no subject, is about its only Patient, and about no one when it holds several or none. Nothing
-/// falls back to the first Patient, and nothing matches by suffix.
-fn file_subject(entries: &[Entry], patients: &Patients<'_>) -> Option<usize> {
-    let composition = entries.iter().find(|e| e.rtype() == "Composition");
-    let subject = composition.and_then(|c| c.resource.get("subject"));
-    match name_patient(subject, composition.and_then(full_url_base), patients) {
-        Named::Patient(i) => Some(i),
-        Named::FileWide | Named::Nothing => None,
+/// Who the file is about, resolved once for both the bundle's identity and what it vouches for
+/// (#328 review rounds 4 and 5). Each Composition's `subject` is resolved exactly
+/// ([`resolve_patient`], read against the Composition's own base); a Composition with no subject, or
+/// a file with none, is about the file's only Patient, about no one when it holds several
+/// ([`Subject::Ambiguous`]), and [`Subject::Absent`] when it holds none. Several Compositions must
+/// all name the same: any disagreement, including one with no subject beside one that names a
+/// Patient the file does not hold, is [`Subject::Ambiguous`]. Nothing falls back to the first
+/// Composition or the first Patient, and nothing matches by suffix.
+fn file_subject(entries: &[Entry], patients: &Patients<'_>) -> Subject {
+    let mut named = entries
+        .iter()
+        .filter(|e| e.rtype() == "Composition")
+        .map(|c| resolve_patient(c, "subject", patients));
+    let Some(first) = named.next() else {
+        return unnamed(patients);
+    };
+    if named.all(|s| s == first) {
+        first
+    } else {
+        Subject::Ambiguous
     }
 }
 
-/// The Patient a relative's `patient` names, by exact match only (#305 review rounds 4 to 6), total
-/// over every reference shape. A reference that is a Patient's `fullUrl` names that Patient; an
-/// absolute, `urn:` or `resource:n` reference names nothing else. A relative `Patient/id` resolves
-/// against the base of the relative's own `fullUrl`, as FHIR resolves a relative reference inside a
-/// bundle: when the relative has a base it names the Patient whose `fullUrl` is `{base}/Patient/id`
-/// and whose id is `id`, never one at another base (another server's), even when one Patient alone has
-/// that id; a Patient with no `fullUrl` stands for it only when it is the one Patient with that id.
-/// Without a base it names the one Patient with that id. A version suffix is ignored only as
-/// `/_history/<one non-empty segment>`; any other `/_history/` names nothing. Nothing ever matches by
-/// suffix, so `https://two.example/fhir/Patient/p` never names `https://one.example/fhir/Patient/p`,
-/// and a reference to a Patient the file left out names nothing even when the file holds no Patient
-/// at all. A `patient.identifier` with no reference names the one Patient that carries that
-/// identifier, and nothing when none or several do. Only a relative with neither names the only
-/// Patient.
-fn named_patient(relative: &Entry, patients: &Patients<'_>) -> Named {
-    name_patient(relative.resource.get("patient"), full_url_base(relative), patients)
+/// Who a resource that names no patient is about: the file's only Patient, no one when it holds
+/// several, and the file's own person when it holds none.
+fn unnamed(patients: &Patients<'_>) -> Subject {
+    match patients.len() {
+        0 => Subject::Absent,
+        1 => Subject::Resolved(0),
+        _ => Subject::Ambiguous,
+    }
 }
 
-/// [`named_patient`] for any Reference to a Patient (`subject`), read against `base`: the base of the
-/// `fullUrl` of the resource that holds it.
-fn name_patient(subject: Option<&Value>, base: Option<String>, patients: &Patients<'_>) -> Named {
+/// Whether a Reference value names someone: a non-empty `reference`, an `identifier`, or a
+/// non-empty `display`. An absent, null or empty one names no one.
+fn names_someone(subject: Option<&Value>) -> bool {
+    let Some(subject) = subject.filter(|s| !s.is_null()) else {
+        return false;
+    };
+    let text = |key: &str| {
+        subject
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.trim().is_empty())
+    };
+    text("reference") || text("display") || subject.get("identifier").is_some_and(|i| !i.is_null())
+}
+
+/// The Patient that `referrer`'s `field` (a relative's `patient`, a Composition's or a record's
+/// `subject`) names, by exact match only (#305 review rounds 4 to 6, #328 review rounds 4 and 5),
+/// total over every reference shape. The referrer's own base is read here ([`entry_base`]), so no
+/// caller can resolve a reference without it.
+///
+/// - A reference that is a Patient's `fullUrl` names that Patient; an absolute, `urn:` or
+///   `resource:n` reference names nothing else.
+/// - A relative `Patient/id` resolves against the referrer's base, as FHIR resolves a relative
+///   reference inside a bundle. From a RESTful `fullUrl` it names the Patient at `{base}/Patient/id`
+///   with that id, never one at another base, even when one Patient alone has that id; a Patient with
+///   no `fullUrl` stands for it only when it is the one Patient with that id. From a referrer with no
+///   `fullUrl` it names the one Patient with that id. From a `urn:` `fullUrl`, which names no server,
+///   it names the one Patient with that id that sits at no server either (no `fullUrl`, or a `urn:`).
+///   From a RESTful `fullUrl` that does not end with the referrer's type and id, whose server we
+///   cannot read, it names only a Patient with no `fullUrl` (#328 review round 5).
+/// - A version suffix is ignored only as `/_history/<one non-empty segment>`; any other `/_history/`
+///   names nothing. Nothing ever matches by suffix, so `https://two.example/fhir/Patient/p` never
+///   names `https://one.example/fhir/Patient/p`, and a Patient the file left out is never named.
+/// - An `identifier` with no reference names the one Patient that carries it.
+/// - A `display` alone names someone the file cannot tell apart: [`Subject::Unresolved`].
+/// - Only a value that names no one is about the file's only Patient ([`unnamed`]).
+fn resolve_patient(referrer: &Entry, field: &str, patients: &Patients<'_>) -> Subject {
+    let subject = referrer.resource.get(field).filter(|s| !s.is_null());
+    let one = |hits: &[usize]| match hits {
+        [] => Subject::Unresolved,
+        [i] => Subject::Resolved(*i),
+        _ => Subject::Ambiguous,
+    };
+    if !names_someone(subject) {
+        return unnamed(patients);
+    }
     let reference = subject
         .and_then(|p| p.get("reference"))
         .and_then(Value::as_str)
         .filter(|r| !r.is_empty());
-    let one = |hits: &[usize]| match hits {
-        [i] => Named::Patient(*i),
-        _ => Named::Nothing,
-    };
     let Some(r) = reference else {
         // an identifier is an identity: it names the Patient that carries it, never "the only one"
         if let Some(identifier) = subject.and_then(|p| p.get("identifier")).filter(|i| !i.is_null()) {
-            return identifier_key(identifier).map_or(Named::Nothing, |key| one(patients.identified(&key)));
+            return identifier_key(identifier).map_or(Subject::Unresolved, |key| one(patients.identified(&key)));
         }
-        return match patients.len() {
-            0 => Named::FileWide,
-            1 => Named::Patient(0),
-            _ => Named::Nothing,
-        };
+        // a display alone (#328 review round 5, Gemini 7)
+        return Subject::Unresolved;
     };
     let Some(r) = unversioned(r) else {
-        return Named::Nothing;
+        return Subject::Unresolved;
     };
     let by_url = patients.url(r);
     // an absolute, `urn:` or SMART Health Card `resource:n` reference names a `fullUrl` and nothing else
@@ -1800,34 +1886,71 @@ fn name_patient(subject: Option<&Value>, base: Option<String>, patients: &Patien
         .strip_prefix("Patient/")
         .filter(|id| !id.is_empty() && !id.contains('/'))
     else {
-        return Named::Nothing;
+        return Subject::Unresolved;
     };
     let same_id = patients.id(id);
-    match base {
-        // the reference against the relative's own base: the Patient at that `fullUrl`, never one at
+    let base_of = |i: &usize| entry_base(&patients[*i]);
+    // the one Patient with the id among those `fits` admits; several when any of them could be it
+    let only = |fits: &dyn Fn(&EntryBase) -> bool| match same_id {
+        [i] if fits(&base_of(i)) => Subject::Resolved(*i),
+        ids if ids.len() > 1 && ids.iter().any(|i| fits(&base_of(i))) => Subject::Ambiguous,
+        _ => Subject::Unresolved,
+    };
+    match entry_base(referrer) {
+        // the reference against the referrer's own base: the Patient at that `fullUrl`, never one at
         // another base, even when it is the only one with the id; a Patient with no `fullUrl` sits at
-        // no base, so it stands only when no other Patient has the id (#305 review round 6: beside a
-        // Patient at another base, nothing says which one the relative meant)
-        Some(base) => match patients.at(&format!("{base}/{r}"), id) {
-            [] => match same_id {
-                [i] if patients[*i].full_url.is_none() => Named::Patient(*i),
-                _ => Named::Nothing,
-            },
+        // no base, so it stands only when no other Patient has the id (#305 review round 6)
+        EntryBase::Rest(base) => match patients.at(&format!("{base}/{r}"), id) {
+            [] => only(&|b| *b == EntryBase::Unplaced),
             hits => one(hits),
         },
-        None => one(same_id),
+        // no `fullUrl`: the one Patient with the id
+        EntryBase::Unplaced => one(same_id),
+        // a `urn:` names no server: never a Patient at one (#328 review round 5, Gemini 2)
+        EntryBase::Urn => only(&|b| matches!(b, EntryBase::Unplaced | EntryBase::Urn)),
+        // a server whose base the file does not let us read: only a Patient that sits nowhere
+        EntryBase::Unreadable => only(&|b| *b == EntryBase::Unplaced),
     }
 }
 
 impl Run<'_> {
-    /// Whose family history the relative `e` is, from its own `patient.reference` (#305 review round
-    /// 2, finding 1): the bundle's identity holds only for a relative of the Patient the file is
-    /// about, resolved exactly (`vouched`, #305 review round 6). A relative of another Patient in the bundle is checked against the profile on its own,
-    /// and its stream lives under that Patient's identifier. [`named_patient`] reads the reference
-    /// by exact match; one that names no Patient of the bundle, or none when the bundle has several,
-    /// is held (`missing`), whether the file was uploaded or a person moved it here; a pull's
-    /// relative of another patient than the granted one is a `mismatch`. Only a relative that names
-    /// no Patient, in a file that holds none, keeps the bundle's identity.
+    /// The identity a record or a reading of `e` is accepted under (#328 review round 5): the
+    /// file's, for one that names no patient or names the Patient the file is about. One that names
+    /// another Patient of the file is matched against the profile on its own, as a relative of that
+    /// Patient is ([`Run::family_subject`]), so the file's match never carries another person's
+    /// record. One whose patient the file cannot resolve, or resolves ambiguously, is held
+    /// (`missing`), unless the caller supplied the identity: a connector's grant or Apple Health's
+    /// check vouches for the file's records, whose Patient a pull need not carry.
+    fn identity_of(&self, e: &Entry) -> String {
+        let field = ["subject", "patient"]
+            .into_iter()
+            .find(|f| names_someone(e.resource.get(*f)));
+        let Some(field) = field else {
+            return self.identity.to_string();
+        };
+        match resolve_patient(e, field, &self.patients) {
+            Subject::Resolved(i) if self.subject == Subject::Resolved(i) => self.identity.to_string(),
+            Subject::Resolved(i) => mapping::match_patient(
+                Some(&self.patients[i].resource),
+                &self.profile.display_name,
+                self.profile.birth_date,
+            )
+            .to_string(),
+            Subject::Absent => self.identity.to_string(),
+            Subject::Unresolved | Subject::Ambiguous if self.caller_vouched => self.identity.to_string(),
+            Subject::Unresolved | Subject::Ambiguous => "missing".to_string(),
+        }
+    }
+
+    /// Whose family history the relative `e` is, from its own `patient` (#305 review round 2,
+    /// finding 1), resolved by [`resolve_patient`]. The bundle's identity holds only for a relative of
+    /// the Patient the file is about (#305 review round 6), and for a relative that names no one in a
+    /// file that holds no Patient and names no one either ([`Subject::Absent`], #328 review round 5:
+    /// a file whose summary names a Patient it does not hold is not about its own person). A relative
+    /// of another Patient in the bundle is checked against the profile on its own, and its stream
+    /// lives under that Patient's identifier. A relative whose Patient is unresolved or ambiguous, or
+    /// that names no one in a file that names someone it cannot resolve, is held (`missing`), whether
+    /// the file was uploaded or a person moved it here; a pull's is a `mismatch`.
     fn family_subject(&self, e: &Entry) -> FamilySubject {
         let held = |identity: &str| FamilySubject {
             identity: identity.into(),
@@ -1838,21 +1961,24 @@ impl Run<'_> {
             FamilyNs::Connector { patient: Some(g), .. } => Some(g.as_str()),
             _ => None,
         };
-        let (index, subject) = match named_patient(e, &self.patients) {
-            Named::Patient(i) => (i, &self.patients[i].resource),
-            // a file with no Patient and a relative that names none: the file's own person
-            Named::FileWide => {
-                return FamilySubject {
-                    identity: self.identity.into(),
-                    patient: self.family_patient.clone(),
-                    bundle: true,
-                };
-            }
-            // a pull's relative that names no Patient of the pull is not the granted patient's
-            Named::Nothing if granted.is_some() => return held("mismatch"),
-            Named::Nothing => return held("missing"),
+        let unresolved = if granted.is_some() { "mismatch" } else { "missing" };
+        let (index, subject) = match resolve_patient(e, "patient", &self.patients) {
+            Subject::Resolved(i) => (i, &self.patients[i].resource),
+            Subject::Absent => match self.subject {
+                // a file with no Patient that names no one, and a relative that names no one: the
+                // file's own person
+                Subject::Absent => {
+                    return FamilySubject {
+                        identity: self.identity.into(),
+                        patient: self.family_patient.clone(),
+                        bundle: true,
+                    };
+                }
+                Subject::Unresolved | Subject::Ambiguous | Subject::Resolved(_) => return held(unresolved),
+            },
+            Subject::Unresolved | Subject::Ambiguous => return held(unresolved),
         };
-        let bundle = self.vouched == Some(index);
+        let bundle = self.subject == Subject::Resolved(index);
         let identity = if bundle {
             self.identity.to_string()
         } else {
@@ -2491,130 +2617,136 @@ mod inherit_tests {
         let rel_one = format!("{one}/FamilyMemberHistory/r");
         let rel_two = format!("{two}/FamilyMemberHistory/r");
         // what the case shows, the relative's fullUrl, its reference, the file's Patients, the answer
-        type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Vec<&'a Entry>, Named);
+        type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Vec<&'a Entry>, Subject);
         let cases: Vec<Case<'_>> = vec![
-            ("relative", None, Some("Patient/b"), vec![&bare], Named::Patient(0)),
+            ("relative", None, Some("Patient/b"), vec![&bare], Subject::Resolved(0)),
             (
                 "relative, versioned",
                 None,
                 Some("Patient/b/_history/3"),
                 vec![&bare],
-                Named::Patient(0),
+                Subject::Resolved(0),
             ),
             (
                 "relative, other id",
                 None,
                 Some("Patient/c"),
                 vec![&bare],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "absolute",
                 None,
                 Some("https://one.example/fhir/Patient/p"),
                 vec![&p1, &q],
-                Named::Patient(0),
+                Subject::Resolved(0),
             ),
             (
                 "absolute, another server",
                 None,
                 Some("https://two.example/fhir/Patient/p"),
                 vec![&p1],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "absolute, versioned",
                 None,
                 Some("https://one.example/fhir/Patient/p/_history/1"),
                 vec![&p1],
-                Named::Patient(0),
+                Subject::Resolved(0),
             ),
             (
                 "urn:uuid",
                 None,
                 Some("urn:uuid:7d1c0a52-1f0e-4c1a-9a8e-2b8c1f0e4c1a"),
                 vec![&p1, &q],
-                Named::Patient(1),
+                Subject::Resolved(1),
             ),
             (
                 "urn:uuid, absent",
                 None,
                 Some("urn:uuid:00000000-0000-4000-8000-000000000000"),
                 vec![&q],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "absent from a file with no Patient",
                 None,
                 Some("Patient/absent"),
                 vec![],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "absent absolute, no Patient",
                 None,
                 Some("https://one.example/fhir/Patient/p"),
                 vec![],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "other resource type",
                 None,
                 Some("Group/b"),
                 vec![&bare],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "other type, same tail",
                 None,
                 Some("Practitioner/p"),
                 vec![&p1],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
-            ("no reference, one Patient", None, None, vec![&bare], Named::Patient(0)),
-            ("no reference, no Patient", None, None, vec![], Named::FileWide),
+            (
+                "no reference, one Patient",
+                None,
+                None,
+                vec![&bare],
+                Subject::Resolved(0),
+            ),
+            ("no reference, no Patient", None, None, vec![], Subject::Absent),
             (
                 "no reference, several Patients",
                 None,
                 None,
                 vec![&p1, &q],
-                Named::Nothing,
+                Subject::Ambiguous,
             ),
             (
                 "several share the id, no base",
                 None,
                 Some("Patient/p"),
                 vec![&p1, &p2],
-                Named::Nothing,
+                Subject::Ambiguous,
             ),
             (
                 "several share the id, base picks",
                 Some(rel_one.as_str()),
                 Some("Patient/p"),
                 vec![&p1, &p2],
-                Named::Patient(0),
+                Subject::Resolved(0),
             ),
-            ("empty reference", None, Some(""), vec![&bare], Named::Patient(0)),
+            ("empty reference", None, Some(""), vec![&bare], Subject::Resolved(0)),
             (
                 "health card resource:n",
                 None,
                 Some("resource:0"),
                 vec![&card],
-                Named::Patient(0),
+                Subject::Resolved(0),
             ),
             (
                 "health card, another entry",
                 None,
                 Some("resource:1"),
                 vec![&card],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "a fullUrl two Patients share",
                 None,
                 Some("https://one.example/fhir/Patient/p"),
                 vec![&p1, &p1],
-                Named::Nothing,
+                Subject::Ambiguous,
             ),
             // round 5: a relative reference binds across bases only when the bases match
             (
@@ -2622,21 +2754,21 @@ mod inherit_tests {
                 Some(rel_one.as_str()),
                 Some("Patient/p"),
                 vec![&p2],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "one Patient with the id, at the relative's base",
                 Some(rel_one.as_str()),
                 Some("Patient/p"),
                 vec![&p1],
-                Named::Patient(0),
+                Subject::Resolved(0),
             ),
             (
                 "one Patient with the id and no fullUrl, relative with a base",
                 Some(rel_one.as_str()),
                 Some("Patient/b"),
                 vec![&bare],
-                Named::Patient(0),
+                Subject::Resolved(0),
             ),
             // round 6: the no-`fullUrl` fallback stands only for the one Patient with the id
             (
@@ -2644,42 +2776,42 @@ mod inherit_tests {
                 Some(rel_one.as_str()),
                 Some("Patient/p"),
                 vec![&p2, &unplaced],
-                Named::Nothing,
+                Subject::Ambiguous,
             ),
             (
                 "one with no fullUrl beside one at another base, the other order",
                 Some(rel_one.as_str()),
                 Some("Patient/p"),
                 vec![&unplaced, &p2],
-                Named::Nothing,
+                Subject::Ambiguous,
             ),
             (
                 "one with no fullUrl beside one at the relative's base",
                 Some(rel_one.as_str()),
                 Some("Patient/p"),
                 vec![&unplaced, &p1],
-                Named::Patient(1),
+                Subject::Resolved(1),
             ),
             (
                 "two with the id and no fullUrl",
                 Some(rel_one.as_str()),
                 Some("Patient/p"),
                 vec![&unplaced, &unplaced],
-                Named::Nothing,
+                Subject::Ambiguous,
             ),
             (
                 "several share the id, none at the relative's base",
                 Some(rel_two.as_str()),
                 Some("Patient/p"),
                 vec![&p1, &p3],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "versioned, at the relative's base",
                 Some(rel_one.as_str()),
                 Some("Patient/p/_history/2"),
                 vec![&p2, &p1],
-                Named::Patient(1),
+                Subject::Resolved(1),
             ),
             // round 5: only `/_history/<one non-empty segment>` is a version
             (
@@ -2687,50 +2819,127 @@ mod inherit_tests {
                 None,
                 Some("Patient/b/_history/"),
                 vec![&bare],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "version with more segments",
                 None,
                 Some("Patient/b/_history/1/extra"),
                 vec![&bare],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "absolute, empty version",
                 None,
                 Some("https://one.example/fhir/Patient/p/_history/"),
                 vec![&p1],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "absolute, version with more segments",
                 None,
                 Some("https://one.example/fhir/Patient/p/_history/1/x"),
                 vec![&p1],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "history without a version",
                 None,
                 Some("Patient/b/_history"),
                 vec![&bare],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
-            ("trailing slash", None, Some("Patient/b/"), vec![&bare], Named::Nothing),
-            ("contained", None, Some("#b"), vec![&bare], Named::Nothing),
+            (
+                "trailing slash",
+                None,
+                Some("Patient/b/"),
+                vec![&bare],
+                Subject::Unresolved,
+            ),
+            ("contained", None, Some("#b"), vec![&bare], Subject::Unresolved),
             // round 6: the reference's `fullUrl` holds a Patient with another id
             (
                 "a Patient at the reference's fullUrl with another id",
                 Some(rel_one.as_str()),
                 Some("Patient/p"),
                 vec![&misfiled],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
         ];
         for (shape, url, reference, patients, want) in cases {
             assert_eq!(
-                named_patient(&relative(url, reference), &Patients::of(patients)),
+                resolve_patient(&relative(url, reference), "patient", &Patients::of(patients)),
+                want,
+                "{shape}"
+            );
+        }
+        // #328 review round 5 (Gemini 2): base isolation belongs to the resolver. A referrer whose
+        // `fullUrl` is a `urn:` sits at no server, and one whose RESTful `fullUrl` does not end with
+        // its id sits at a server we cannot read: neither binds a Patient at a base by `Patient/<id>`
+        let urn_rel = relative(Some("urn:uuid:5b0f2d1e-8f3a-4d2b-9c1e-0a7b6c5d4e3f"), Some("Patient/p"));
+        let mut no_id = relative(Some(&rel_one), Some("Patient/p"));
+        no_id.resource.as_object_mut().expect("an object").remove("id");
+        let urn_p = patient(Some("urn:uuid:3c2b1a09-8765-4f43-a210-fedcba987654"), "p");
+        let plain_rel = relative(None, Some("Patient/p"));
+        let urn_to_urn = relative(
+            Some("urn:uuid:5b0f2d1e-8f3a-4d2b-9c1e-0a7b6c5d4e3f"),
+            Some("urn:uuid:3c2b1a09-8765-4f43-a210-fedcba987654"),
+        );
+        let isolated: Vec<(&str, &Entry, Vec<&Entry>, Subject)> = vec![
+            (
+                "a urn:uuid referrer, a Patient at a base",
+                &urn_rel,
+                vec![&p2],
+                Subject::Unresolved,
+            ),
+            (
+                "a referrer whose resource has no id, a Patient at another base",
+                &no_id,
+                vec![&p2],
+                Subject::Unresolved,
+            ),
+            (
+                "a referrer whose resource has no id, a Patient at its base",
+                &no_id,
+                vec![&p1],
+                Subject::Unresolved,
+            ),
+            // controls: a Patient that sits nowhere, or at no server either; a referrer with no
+            // fullUrl, which crosses no base, binds the one Patient with the id wherever it sits
+            (
+                "a urn:uuid referrer, a Patient with no fullUrl",
+                &urn_rel,
+                vec![&unplaced],
+                Subject::Resolved(0),
+            ),
+            (
+                "a urn:uuid referrer, a urn:uuid Patient",
+                &urn_rel,
+                vec![&urn_p],
+                Subject::Resolved(0),
+            ),
+            (
+                "a referrer with no fullUrl, a urn:uuid Patient",
+                &plain_rel,
+                vec![&urn_p],
+                Subject::Resolved(0),
+            ),
+            (
+                "a referrer with no fullUrl, a Patient at a base",
+                &plain_rel,
+                vec![&p1],
+                Subject::Resolved(0),
+            ),
+            (
+                "a urn:uuid referrer, the Patient's urn:uuid",
+                &urn_to_urn,
+                vec![&urn_p],
+                Subject::Resolved(0),
+            ),
+        ];
+        for (shape, referrer, patients, want) in isolated {
+            assert_eq!(
+                resolve_patient(referrer, "patient", &Patients::of(patients)),
                 want,
                 "{shape}"
             );
@@ -2765,86 +2974,95 @@ mod inherit_tests {
             Some(system) => json!({"identifier": {"system": system, "value": value}}),
             None => json!({"identifier": {"value": value}}),
         };
-        type Case<'a> = (&'a str, Value, Vec<&'a Entry>, Named);
+        type Case<'a> = (&'a str, Value, Vec<&'a Entry>, Subject);
         let cases: Vec<Case<'_>> = vec![
             (
                 "another person's identifier, one Patient",
                 by(Some(reg), "ben"),
                 vec![&ana],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "its own identifier, one Patient",
                 by(Some(reg), "ana"),
                 vec![&ana],
-                Named::Patient(0),
+                Subject::Resolved(0),
             ),
             (
                 "the identifier of the second Patient",
                 by(Some(reg), "ben"),
                 vec![&ana, &ben],
-                Named::Patient(1),
+                Subject::Resolved(1),
             ),
             (
                 "any identifier the Patient carries",
                 by(Some("urn:other"), "x"),
                 vec![&ana, &ben],
-                Named::Patient(1),
+                Subject::Resolved(1),
             ),
             (
                 "two Patients carry it",
                 by(Some(reg), "ana"),
                 vec![&ana, &twin],
-                Named::Nothing,
+                Subject::Ambiguous,
             ),
             (
                 "the value under another system",
                 by(Some("urn:other"), "ana"),
                 vec![&ana],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "no system is not a wildcard",
                 by(None, "ana"),
                 vec![&ana],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "an identifier with no value",
                 json!({"identifier": {"system": reg}}),
                 vec![&ana],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "an identifier, no Patient in the file",
                 by(Some(reg), "ana"),
                 vec![],
-                Named::Nothing,
+                Subject::Unresolved,
             ),
             (
                 "a `|` in the system is not a `|` in the value",
                 by(Some("a|b"), "c"),
                 vec![&pipe_value, &pipe_system],
-                Named::Patient(1),
+                Subject::Resolved(1),
             ),
             (
                 "a `|` in the value is not a `|` in the system",
                 by(Some("a"), "b|c"),
                 vec![&pipe_value, &pipe_system],
-                Named::Patient(0),
+                Subject::Resolved(0),
+            ),
+            // #328 review round 5 (Gemini 7): a display alone names someone the file cannot tell
+            // apart, never the file's only Patient
+            (
+                "a display alone, one Patient",
+                json!({"display": "Someone Else"}),
+                vec![&ana],
+                Subject::Unresolved,
             ),
             // controls: with no identity at all, the file's only Patient, or the file's own person
+            ("no identity, one Patient", json!({}), vec![&ana], Subject::Resolved(0)),
             (
-                "no identity, one Patient",
-                json!({"display": "Ana"}),
+                "an empty display, one Patient",
+                json!({"display": " "}),
                 vec![&ana],
-                Named::Patient(0),
+                Subject::Resolved(0),
             ),
-            ("no identity, no Patient", json!({}), vec![], Named::FileWide),
+            ("no identity, no Patient", json!({}), vec![], Subject::Absent),
         ];
         for (shape, subject, patients, want) in cases {
             assert_eq!(
-                named_patient(&relative(subject), &Patients::of(patients)),
+                resolve_patient(&relative(subject), "patient", &Patients::of(patients)),
                 want,
                 "{shape}"
             );
@@ -2855,6 +3073,8 @@ mod inherit_tests {
     /// and the relatives it vouches for read it (#328 review round 4). Each case is one the two used to
     /// answer apart: an identifier-only subject, the same `Patient.id` at two bases, and a file with no
     /// Composition subject and several Patients, which is about no one rather than its first Patient.
+    /// Round 5: a subject the file does not hold stays unresolved, never absent; every Composition
+    /// counts; a display alone resolves no one.
     #[test]
     fn a_file_is_about_the_one_patient_its_subject_names() {
         let entry = |url: Option<&str>, resource: Value| Entry {
@@ -2898,8 +3118,8 @@ mod inherit_tests {
             entry(url, c)
         };
         let at_one = format!("{one}/Composition/c");
-        // what the case shows, the file's entries, the answer as an index in its Patients
-        type Case<'a> = (&'a str, Vec<&'a Entry>, Option<usize>);
+        // what the case shows, the file's entries, the answer
+        type Case<'a> = (&'a str, Vec<&'a Entry>, Subject);
         let by_identifier = composition(
             None,
             Some(json!({"identifier": {"system": "urn:mrn", "value": "alex-1"}})),
@@ -2909,39 +3129,84 @@ mod inherit_tests {
         let no_subject = composition(None, None);
         let null_subject = composition(None, Some(Value::Null));
         let pipe = composition(None, Some(json!({"identifier": {"system": "a|b", "value": "c"}})));
+        let of_lucia = composition(None, Some(json!({"reference": "Patient/lucia"})));
+        let of_alex = composition(None, Some(json!({"reference": "Patient/alex"})));
+        let display = composition(None, Some(json!({"display": "Someone Else"})));
         let cases: Vec<Case<'_>> = vec![
             (
                 "an identifier-only subject",
                 vec![&lucia, &alex, &by_identifier],
-                Some(1),
+                Subject::Resolved(1),
             ),
             (
                 "the same Patient.id at two bases, read at the Composition's base",
                 vec![&p_one, &p_two, &by_reference],
-                Some(0),
+                Subject::Resolved(0),
             ),
             (
                 "the same Patient.id at two bases, the Composition at the other",
                 vec![&p_two, &p_one, &by_reference],
-                Some(1),
+                Subject::Resolved(1),
             ),
-            ("no Composition, two Patients", vec![&alex, &lucia], None),
+            ("no Composition, two Patients", vec![&alex, &lucia], Subject::Ambiguous),
             (
                 "a Composition with no subject, two Patients",
                 vec![&alex, &lucia, &no_subject],
-                None,
+                Subject::Ambiguous,
             ),
-            ("a null subject, two Patients", vec![&alex, &lucia, &null_subject], None),
-            ("a subject the file does not hold", vec![&lucia, &absent], None),
-            ("a `|` inside a system", vec![&pipe_value, &pipe_system, &pipe], Some(1)),
-            // controls: the only Patient of a file with no subject; no Patient at all
-            ("no Composition, one Patient", vec![&alex], Some(0)),
+            (
+                "a null subject, two Patients",
+                vec![&alex, &lucia, &null_subject],
+                Subject::Ambiguous,
+            ),
+            (
+                "a subject the file does not hold",
+                vec![&lucia, &absent],
+                Subject::Unresolved,
+            ),
+            (
+                "a `|` inside a system",
+                vec![&pipe_value, &pipe_system, &pipe],
+                Subject::Resolved(1),
+            ),
+            // #328 review round 5: an unresolved subject is not an absent one, even with no Patient
+            (
+                "a subject the file does not hold, no Patient",
+                vec![&absent],
+                Subject::Unresolved,
+            ),
+            // Gemini 1: every Composition counts, not the first
+            (
+                "two Compositions naming two Patients",
+                vec![&lucia, &alex, &of_lucia, &of_alex],
+                Subject::Ambiguous,
+            ),
+            (
+                "a Composition with no subject, then one naming a Patient the file does not hold",
+                vec![&lucia, &no_subject, &absent],
+                Subject::Ambiguous,
+            ),
+            // Gemini 7: a display alone
+            (
+                "a display alone, one Patient",
+                vec![&lucia, &display],
+                Subject::Unresolved,
+            ),
+            // controls: two Compositions that agree; the only Patient of a file with no subject; no
+            // Patient at all
+            (
+                "two Compositions naming the same Patient",
+                vec![&lucia, &alex, &of_alex, &of_alex],
+                Subject::Resolved(1),
+            ),
+            ("no Composition, one Patient", vec![&alex], Subject::Resolved(0)),
             (
                 "a Composition with no subject, one Patient",
                 vec![&no_subject, &lucia],
-                Some(0),
+                Subject::Resolved(0),
             ),
-            ("no Patient", vec![&no_subject], None),
+            ("no Patient", vec![&no_subject], Subject::Absent),
+            ("no Patient, no Composition", vec![], Subject::Absent),
         ];
         for (shape, entries, want) in cases {
             let entries: Vec<Entry> = entries.into_iter().cloned().collect();

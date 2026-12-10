@@ -2133,6 +2133,27 @@ async fn a_composition_subject_the_file_does_not_hold_vouches_for_no_relative_af
     Ok(())
 }
 
+/// Whether the file `doc` holds the relative `rel` in review for its identity: an open
+/// `fhir_unmapped` item for that relative whose reasons say the identity does not match (#328 review
+/// round 5: not routing is not enough, an importer that kept the relative as a local row on the
+/// profile would not route it either).
+async fn held_for_identity(conn: &mut PgConnection, doc: Uuid, rel: &str) -> anyhow::Result<bool> {
+    let items = review::list_items(
+        conn,
+        &ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        },
+    )
+    .await?;
+    Ok(items.iter().any(|i| {
+        i.kind == "fhir_unmapped"
+            && i.payload.to_string().contains(rel)
+            && i.reasons.iter().any(|r| r == "identity_mismatch")
+    }))
+}
+
 /// A Patient as the file states `slug`'s person, under `id`, with one identifier.
 async fn patient_of(
     conn: &mut PgConnection,
@@ -2220,7 +2241,9 @@ async fn a_relative_of_another_patient_never_takes_the_files_identity() -> R {
         summary(json!({"identifier": {"system": "urn:mrn", "value": "alex-1"}}), None),
     ]});
     let (doc, _) = upload_file(&mut tx, &env, &fam, "lucia", file).await?;
-    if routed(&mut tx, doc, lucia, "alex-by-identifier").await? {
+    if routed(&mut tx, doc, lucia, "alex-by-identifier").await?
+        || !held_for_identity(&mut tx, doc, "alex-by-identifier").await?
+    {
         took.push("an identifier-only Composition subject");
     }
     assert!(
@@ -2241,7 +2264,9 @@ async fn a_relative_of_another_patient_never_takes_the_files_identity() -> R {
         summary(json!({"reference": "Patient/p"}), Some(format!("{one}/Composition/c"))),
     ]});
     let (doc, _) = upload_file(&mut tx, &env, &fam, "lucia", file).await?;
-    if routed(&mut tx, doc, lucia, "alex-two-bases").await? {
+    if routed(&mut tx, doc, lucia, "alex-two-bases").await?
+        || !held_for_identity(&mut tx, doc, "alex-two-bases").await?
+    {
         took.push("the same Patient.id at two bases");
     }
     assert!(
@@ -2897,5 +2922,396 @@ async fn a_typed_value_is_checked_and_stored_in_its_canonical_form() -> R {
         "the stored value is the validated one"
     );
     assert_eq!(the_shared(&mut tx, alex).await?.death_date.as_deref(), Some("1950"));
+    Ok(())
+}
+
+/// Whether the tagged relative `rel` of the file `doc` reached `profile`: it published there, or a
+/// link decision asks about it there.
+async fn routed_on(conn: &mut PgConnection, doc: Uuid, profile: Uuid, rel: &str) -> anyhow::Result<bool> {
+    let published: i64 = sqlx::query_scalar(
+        "select count(*) from family_publication p
+           join family_source_observation o on o.id = p.observation_id
+          where p.document_id = $1 and p.profile_id = $2 and o.tagged_ancestor = $3",
+    )
+    .bind(doc)
+    .bind(profile)
+    .bind(rel)
+    .fetch_one(&mut *conn)
+    .await?;
+    let asks = open_items(conn, doc)
+        .await?
+        .into_iter()
+        .any(|i| i.profile_id == Some(profile) && i.kind == intake::LINK && i.payload.to_string().contains(rel));
+    Ok(published > 0 || asks)
+}
+
+/// A person moves the file `doc` from `from` to `to`, and the import runs again there.
+async fn move_by_person(conn: &mut PgConnection, env: &Env, fam: &Family, doc: Uuid, from: Uuid, to: Uuid) -> R {
+    shared::lock_history(conn, fam.household_id).await?;
+    intake::close(conn, doc, "moved").await?;
+    retract_document_facts(conn, doc, "document moved to another profile").await?;
+    sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
+        .bind(to)
+        .bind(doc)
+        .execute(&mut *conn)
+        .await?;
+    ownhealth_core::documents::rekey_document(conn, &env.blobs, doc, Some(from), Some(to)).await?;
+    intake::mark_placed(conn, doc, to).await?;
+    import_fhir(conn, &env.blobs, doc).await?;
+    Ok(())
+}
+
+/// A file vouches only for the subject it resolves (#328 review round 5). Each file is Alex's, holds
+/// one tagged relative and is moved to Lucía by a person; the move stands in for the identity check
+/// only when the file's subject resolves to the relative's Patient, or when the file names no one and
+/// holds no Patient. In every other shape the relative waits for review on Lucía:
+///
+/// - two Compositions that name two Patients (Gemini 1: the first one alone decided);
+/// - a Composition with no subject beside one that names a Patient the file does not hold (Gemini 1);
+/// - a Composition whose `fullUrl` is a `urn:uuid:`, or a RESTful one without its id, naming
+///   `Patient/p` beside the one Patient with that id at a server (Gemini 2: base isolation);
+/// - a file with no Patient whose Composition names one it does not hold, and a relative that names
+///   no one (CodeRabbit r4864809631: an unresolved subject passed for an absent one);
+/// - a Composition subject that is a display alone (Gemini 7).
+#[tokio::test]
+async fn a_moved_file_vouches_only_for_the_subject_it_resolves() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
+    let two = "https://two.example/fhir";
+    let tagged = |id: &str, patient: Option<&str>, url: Option<String>| {
+        let mut r = relative(Rel {
+            id,
+            tag: Some(id),
+            ..TOMAS
+        });
+        match patient {
+            Some(p) => r["patient"] = json!({"reference": p}),
+            None => {
+                r.as_object_mut().expect("an object").shift_remove("patient");
+            }
+        }
+        let mut e = json!({"resource": r});
+        if let Some(url) = url {
+            e["fullUrl"] = json!(url);
+        }
+        e
+    };
+    let summary = |id: &str, subject: Option<Value>, url: Option<&str>| {
+        let mut c = json!({"resourceType": "Composition", "status": "final", "type": {"text": "Summary"},
+            "date": "2026-01-01", "title": "Summary", "author": [{"display": "Synthetic clinic"}]});
+        if !id.is_empty() {
+            c["id"] = json!(id);
+        }
+        if let Some(subject) = subject {
+            c["subject"] = subject;
+        }
+        let mut e = json!({"resource": c});
+        if let Some(url) = url {
+            e["fullUrl"] = json!(url);
+        }
+        e
+    };
+    let alex_p = patient_of(&mut tx, &fam, "alex", "alex", (REGISTER, "alex-r5")).await?;
+    let mut alex_at_two = alex_p.clone();
+    alex_at_two["id"] = json!("p");
+    let bruno = json!({"resourceType": "Patient", "id": "bruno", "name": [{"text": "Bruno Synthetic"}],
+                       "birthDate": "1950-01-01"});
+    let reference = |r: &str| Some(json!({"reference": r}));
+    // (what the shape shows, the file's entries, whether the move vouches for the relative)
+    let shapes: Vec<(&str, Vec<Value>, bool)> = vec![
+        (
+            "r5-two-summaries",
+            vec![
+                json!({"resource": alex_p.clone()}),
+                json!({"resource": bruno.clone()}),
+                summary("c1", reference("Patient/alex"), None),
+                summary("c2", reference("Patient/bruno"), None),
+                tagged("r5-two-summaries", Some("Patient/alex"), None),
+            ],
+            false,
+        ),
+        (
+            "r5-unnamed-then-absent",
+            vec![
+                json!({"resource": alex_p.clone()}),
+                summary("c1", None, None),
+                summary("c2", reference("Patient/nobody"), None),
+                tagged("r5-unnamed-then-absent", Some("Patient/alex"), None),
+            ],
+            false,
+        ),
+        (
+            "r5-urn-summary",
+            vec![
+                json!({"fullUrl": format!("{two}/Patient/p"), "resource": alex_at_two.clone()}),
+                summary(
+                    "c",
+                    reference("Patient/p"),
+                    Some("urn:uuid:0b6f4c1e-2d3a-4e5f-8a9b-1c2d3e4f5a6b"),
+                ),
+                tagged(
+                    "r5-urn-summary",
+                    Some("Patient/p"),
+                    Some(format!("{two}/FamilyMemberHistory/r5-urn-summary")),
+                ),
+            ],
+            false,
+        ),
+        (
+            "r5-idless-summary",
+            vec![
+                json!({"fullUrl": format!("{two}/Patient/p"), "resource": alex_at_two.clone()}),
+                summary(
+                    "",
+                    reference("Patient/p"),
+                    Some("https://one.example/fhir/Composition/c"),
+                ),
+                tagged(
+                    "r5-idless-summary",
+                    Some("Patient/p"),
+                    Some(format!("{two}/FamilyMemberHistory/r5-idless-summary")),
+                ),
+            ],
+            false,
+        ),
+        (
+            "r5-no-patient",
+            vec![
+                summary("c", reference("Patient/nobody"), None),
+                tagged("r5-no-patient", None, None),
+            ],
+            false,
+        ),
+        (
+            "r5-display",
+            vec![
+                json!({"resource": alex_p.clone()}),
+                summary("c", Some(json!({"display": "Someone Else"})), None),
+                tagged("r5-display", Some("Patient/alex"), None),
+            ],
+            false,
+        ),
+        // controls: the summary names the relative's Patient; the file names no one and holds no
+        // Patient, and neither does its relative
+        (
+            "r5-named",
+            vec![
+                json!({"resource": alex_p.clone()}),
+                summary("c", reference("Patient/alex"), None),
+                tagged("r5-named", Some("Patient/alex"), None),
+            ],
+            true,
+        ),
+        ("r5-file-wide", vec![tagged("r5-file-wide", None, None)], true),
+    ];
+    let mut wrong = Vec::new();
+    for (shape, entries, vouched) in shapes {
+        let file = json!({"resourceType": "Bundle", "type": "collection", "entry": entries});
+        let (doc, _) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
+        move_by_person(&mut tx, &env, &fam, doc, alex, lucia).await?;
+        let routed = routed_on(&mut tx, doc, lucia, shape).await?;
+        let held = review::list_items(
+            &mut tx,
+            &ItemQuery {
+                document_id: Some(doc),
+                status: Some("open".into()),
+                ..ItemQuery::default()
+            },
+        )
+        .await?
+        .iter()
+        .any(|i| i.kind == "fhir_unmapped" && i.profile_id == Some(lucia) && i.payload.to_string().contains(shape));
+        if routed != vouched || held == vouched {
+            wrong.push(format!("{shape}: routed {routed}, held {held}, want vouched {vouched}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a move vouched for the wrong relatives: {wrong:#?}");
+    Ok(())
+}
+
+/// The file's identity match holds only for what names the file's subject (CodeRabbit r4864809631's
+/// sibling r4864809617): in a file about Lucía (an identifier-only summary) whose first Patient is
+/// Alex, a Condition and an Observation that name Alex are matched as Alex's and wait for review,
+/// while Lucía's own are accepted.
+#[tokio::test]
+async fn a_record_of_another_patient_never_takes_the_files_identity() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let lucia = fam.profile("lucia");
+    let alex_p = patient_of(&mut tx, &fam, "alex", "alex", ("urn:mrn", "alex-r5")).await?;
+    let lucia_p = patient_of(&mut tx, &fam, "lucia", "lucia", (REGISTER, "lucia-r5")).await?;
+    let condition = |id: &str, subject: &str| {
+        json!({"resource": {"resourceType": "Condition", "id": id,
+            "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
+            "verificationStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-ver-status", "code": "confirmed"}]},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "195967001", "display": "Asthma"}]},
+            "subject": {"reference": subject}}})
+    };
+    let ferritin = |id: &str, subject: &str| {
+        json!({"resource": {"resourceType": "Observation", "id": id, "status": "final",
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2276-4", "display": "Ferritin"}]},
+            "subject": {"reference": subject}, "effectiveDateTime": "2026-06-02T09:00:00+02:00",
+            "valueQuantity": {"value": 85, "unit": "ng/mL", "system": "http://unitsofmeasure.org", "code": "ng/mL"}}})
+    };
+    let file = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"resource": alex_p}, {"resource": lucia_p},
+        {"resource": {"resourceType": "Composition", "id": "c", "status": "final", "type": {"text": "Summary"},
+            "date": "2026-01-01", "title": "Summary", "author": [{"display": "Synthetic clinic"}],
+            "subject": {"identifier": {"system": REGISTER, "value": "lucia-r5"}}}},
+        condition("asthma-alex", "Patient/alex"),
+        condition("asthma-lucia", "Patient/lucia"),
+        ferritin("ferritin-alex", "Patient/alex"),
+        ferritin("ferritin-lucia", "Patient/lucia"),
+    ]});
+    let (doc, _) = upload_file(&mut tx, &env, &fam, "lucia", file).await?;
+    let conditions: Vec<String> = sqlx::query_scalar(
+        "select c.fhir->>'id' from condition c join src s on s.id = c.src_id
+          where s.document_id = $1 and c.profile_id = $2 order by 1",
+    )
+    .bind(doc)
+    .bind(lucia)
+    .fetch_all(&mut *tx)
+    .await?;
+    let readings: i64 = sqlx::query_scalar(
+        "select count(*) from observation o left join src s on s.id = o.src_id
+          where (o.document_id = $1 or s.document_id = $1) and o.profile_id = $2",
+    )
+    .bind(doc)
+    .bind(lucia)
+    .fetch_one(&mut *tx)
+    .await?;
+    let items = review::list_items(
+        &mut tx,
+        &ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        },
+    )
+    .await?;
+    // by the entry's place in the file: a held record and a held reading both keep their pointer
+    let held = |entry: usize| {
+        let pointer = format!("\"/entry/{entry}/resource\"");
+        items
+            .iter()
+            .any(|i| i.payload.to_string().contains(&pointer) && i.reasons.iter().any(|r| r == "identity_mismatch"))
+    };
+    assert_eq!(
+        conditions,
+        ["asthma-lucia"],
+        "only Lucía's Condition is accepted on Lucía"
+    );
+    assert_eq!(readings, 1, "only Lucía's Observation is accepted on Lucía");
+    assert!(
+        held(3) && held(5),
+        "Alex's Condition and Observation wait for review: {items:#?}"
+    );
+    Ok(())
+}
+
+/// Two Patients whose identifiers join to the same `system|value` (`("a", "b|c")` and `("a|b", "c")`)
+/// keep two streams (#328 review round 5, CodeRabbit outside-diff on `identifier_of`): the second
+/// file's relative is not a new version of the first file's, and each becomes its own ancestor.
+#[tokio::test]
+async fn identifiers_that_join_alike_keep_two_streams() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut ancestors_ = Vec::new();
+    for (tag, died, system, value) in [("pipe-value", "1951", "a", "b|c"), ("pipe-system", "1960", "a|b", "c")] {
+        let rel = Rel {
+            tag: Some(tag),
+            died,
+            ..TOMAS
+        };
+        let mut file = bundle(&mut tx, &fam, "alex", Some("placeholder"), &[rel]).await?;
+        file["entry"][0]["resource"]["identifier"] = json!([{"system": system, "value": value}]);
+        let (doc, summary) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
+        assert_eq!(summary.queued, 0, "{tag}: {summary:?}");
+        let stream: Option<String> =
+            sqlx::query_scalar("select patient from family_source_observation where document_id = $1")
+                .bind(doc)
+                .fetch_one(&mut *tx)
+                .await?;
+        ancestors_.push(stream);
+    }
+    assert_ne!(ancestors_[0], ancestors_[1], "the two streams share a patient key");
+    assert_eq!(count(&mut tx, "select count(*) from family_ancestor").await?, 2);
+    Ok(())
+}
+
+/// An adoption says which parent links it drops (#328 review round 5, Gemini 4): the preview lists the
+/// link that would close a cycle before the reviewer approves, and the accepted item keeps the same
+/// list, which the accept answer returns. An adoption that drops nothing lists nothing.
+#[tokio::test]
+async fn an_adoption_shows_the_parent_links_it_drops() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let env = Env::new().await?;
+    let mut wrong = Vec::new();
+    for closes in [true, false] {
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+        upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+        let endpoint = the_shared(&mut tx, alex).await?.id;
+        let plain = Rel { tag: None, ..TOMAS };
+        let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex-b"), &[plain]).await?;
+        let adopt = one_item(&mut tx, doc, intake::ADOPT).await?;
+        let local: Uuid = adopt.payload["member_id"]
+            .as_str()
+            .expect("the local relative")
+            .parse()?;
+        let src = SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(user))
+        });
+        let middle = family::add(
+            &mut tx,
+            &family::MemberIn::new(alex, "PGRFTH"),
+            &src,
+            "person",
+            None,
+            None,
+        )
+        .await?
+        .id;
+        let edge = |from: Uuid, to: Uuid| family::EdgeIn {
+            profile_id: alex,
+            from_member_id: from,
+            to_member_id: Some(to),
+            relationship: "parent_of".into(),
+        };
+        // the endpoint is the parent of `middle`; the local relative is `middle`'s child, which would
+        // make the endpoint its own grandparent, or (the control) `middle`'s parent too
+        family::add_edge(&mut tx, &edge(endpoint, middle), &src, "person", None).await?;
+        let moved = if closes {
+            edge(middle, local)
+        } else {
+            edge(local, middle)
+        };
+        let moved = family::add_edge(&mut tx, &moved, &src, "person", None).await?.id;
+        let preview = intake::preview(&mut tx, &adopt, user, None).await?;
+        let shown: Vec<Value> = preview[intake::DROPPED_EDGES].as_array().cloned().unwrap_or_default();
+        let shown: Vec<&str> = shown.iter().filter_map(|e| e["id"].as_str()).collect();
+        let want: Vec<String> = if closes { vec![moved.to_string()] } else { Vec::new() };
+        if shown != want {
+            wrong.push(format!(
+                "closes {closes}: the preview showed {shown:?}, want {want:?}: {preview}"
+            ));
+        }
+        approve(&mut tx, &adopt, user, json!({})).await?;
+        let kept = review::get_item(&mut tx, adopt.id).await?.expect("the item");
+        let reported = &kept.payload[intake::DROPPED_EDGES];
+        if *reported != json!(want) {
+            wrong.push(format!(
+                "closes {closes}: the accepted item reports {reported}, want {want:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "an adoption hid the links it drops: {wrong:#?}");
     Ok(())
 }
