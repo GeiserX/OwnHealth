@@ -113,6 +113,17 @@ const SOURCES: &[(&str, Source)] = &[
             Ok(words)
         })
     }),
+    ("notes_and_directives", |_| {
+        Box::pin(async {
+            let mut words = dict_words("notes_")?;
+            words.extend(dict_words("dr_")?);
+            use ownhealth_mcp::tools::notes::{DIRECTIVES_SPEC, GET_SPEC, LIST_SPEC};
+            for tool in [&LIST_SPEC, &GET_SPEC, &DIRECTIVES_SPEC] {
+                words.push(json!({"title": tool.title, "description": tool.description}));
+            }
+            Ok(words)
+        })
+    }),
     ("mcp_v2_profiles", |_| {
         Box::pin(async {
             let tool = &ownhealth_mcp::tools::profiles::SPEC;
