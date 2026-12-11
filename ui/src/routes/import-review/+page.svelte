@@ -622,7 +622,7 @@
 			{/if}
 		</div>
 
-		{#if doc.data?.id === docId && (doc.data.flags?.clinical_archive || (doc.data.flags?.reviewed_ingest && doc.data.mime === 'application/pdf'))}
+		{#if doc.data?.id === docId && (doc.data.flags?.clinical_archive || doc.data.flags?.archive_source)}
 			{#key docId}
 				<ArchiveReview id={docId} name={plain(doc.data.filename)} person={app.me?.profiles.find((profile) => profile.id === doc.data?.profile_id)?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
 			{/key}

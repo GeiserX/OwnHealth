@@ -103,7 +103,10 @@
 		if (i.duplicate) return { word: t('i2_up_dup'), cls: 'p-stale' };
 		if (i.attached_to) return { word: t('i2_up_attached'), cls: 'p-stale' };
 		const j = i.job_id != null ? jobs[i.job_id] : undefined;
-		if (!j) return { word: t(i.document_id ? 'i2_imported' : 'i2_job_queued'), cls: i.document_id ? 'p-ok' : 'p-info' };
+		if (!j) {
+			const stored = i.job_id == null && i.document_id != null;
+			return { word: t(stored ? 'i2_imported' : 'i2_job_queued'), cls: stored ? 'p-ok' : 'p-info' };
+		}
 		if (exportNothing(j)) return { word: t('i2_garmin_nothing'), cls: 'p-stale' };
 		return { word: t('i2_job_' + j.state), cls: j.state === 'done' ? 'p-ok' : j.state === 'failed' || j.state === 'dead' ? 'p-out' : 'p-info' };
 	}
@@ -138,11 +141,13 @@
 		<button class="btn" onclick={() => dirEl?.click()} disabled={busy}>{t('i2_up_folder')}</button>
 		{#if archiveAllowed}
 			<button class="btn" onclick={() => archiveEl?.click()} disabled={busy}>{t('arc_upload')}</button>
-			<input bind:this={archiveEl} type="file" multiple hidden accept=".pdf,image/*,.jsonl,.ndjson,.json,.xml,.txt,.md,.html,.htm" onchange={(e) => send(files(e), false, true)} />
 		{/if}
 		<span class="muted" style="font-size:12px">{t('i2_up_drop')}</span>
 		<input bind:this={fileEl} type="file" multiple hidden accept=".pdf,image/*,.heic,.zip,.json,.ndjson,.fit,.gz,.bgz,.tbi,.db,.sqlite,.sqlite3,.csv,text/csv,.xml,text/xml,application/xml,application/vnd.sqlite3,application/x-sqlite3,application/octet-stream" onchange={(e) => send(files(e))} />
 		<input bind:this={dirEl} type="file" hidden {...{ webkitdirectory: true }} onchange={(e) => send(files(e), true)} />
+		{#if archiveAllowed}
+			<input bind:this={archiveEl} type="file" multiple hidden accept=".pdf,image/*,.jsonl,.ndjson,.json,.xml,.txt,.md,.html,.htm" onchange={(e) => send(files(e), false, true)} />
+		{/if}
 	</div>
 	<div class="note" style="margin-top:8px">
 		<span>{t('i2_up_genome')} <a href="https://github.com/GeiserX/OwnGenome" target="_blank" rel="noopener">OwnGenome</a> (https://github.com/GeiserX/OwnGenome).</span>

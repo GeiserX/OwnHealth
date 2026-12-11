@@ -343,10 +343,16 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
 
 /// Archive rows keep the same candidate and page evidence as other PDF review.
 pub fn archive_pdf(item: &ReviewItem) -> bool {
-    item.kind == "candidate_row" && item.payload.get("archive_pdf").is_some()
+    item.kind == "candidate_row" && item.payload["archive_pdf"] == true
 }
 
-pub async fn accept_archive_link(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, target: Uuid) -> Result<()> {
+pub async fn accept_archive_link(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    item: &ReviewItem,
+    user: Uuid,
+    target: Uuid,
+) -> Result<Option<String>> {
     let locked = lock_item(conn, item.id, "open").await?;
     if !archive_pdf(&locked) || locked.payload != item.payload {
         return Err(Error::Review("The source row changed. Refresh the preview.".into()));
@@ -354,7 +360,13 @@ pub async fn accept_archive_link(conn: &mut PgConnection, item: &ReviewItem, use
     let mut source: SrcIn = serde_json::from_value(locked.payload["src"].clone())?;
     source.actor_kind = "user".into();
     source.actor_id = Some(user);
-    crate::archive::link(conn, crate::archive::RecordKind::Observation, target, source).await?;
+    source.import_ref = Some(format!("archive:review:{}", locked.id));
+    let mut linked = crate::archive::link_many(
+        conn,
+        Some(perm),
+        vec![(crate::archive::RecordKind::Observation, target, source)],
+    )
+    .await?;
     sqlx::query("update candidate_row set state = 'confirmed', observation_id = $1 where id = $2")
         .bind(target)
         .bind(locked.candidate_row_id)
@@ -362,7 +374,7 @@ pub async fn accept_archive_link(conn: &mut PgConnection, item: &ReviewItem, use
         .await?;
     sqlx::query("update review_item set status = 'accepted', decided_by = $1, decided_at = now(), result_ids = $2 where id = $3")
         .bind(user).bind([target].as_slice()).bind(locked.id).execute(conn).await?;
-    Ok(())
+    Ok(linked.pop())
 }
 
 /// Store a candidate row from a document and route it (auto-accept or review).

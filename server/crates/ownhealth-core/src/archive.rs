@@ -1,5 +1,6 @@
 //! Review archive evidence against immutable versions of existing clinical facts.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
@@ -10,9 +11,9 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::access::Permission;
-use crate::dedup::link_observation;
+use crate::dedup::{DrawMatch, DrawTime, compare_draw};
 use crate::observations::ObservationIn;
-use crate::provenance::{SrcIn, create_src, region_label};
+use crate::provenance::{SrcIn, create_sources, region_label_text};
 use crate::{Error, Result};
 
 pub const FORMAT: &str = "clinical_archive_jsonl";
@@ -34,7 +35,7 @@ pub(crate) fn valid_archive(mut reader: impl Read + Seek) -> Result<bool> {
     Ok(parse(&bytes).is_ok())
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordKind {
     Observation,
@@ -246,31 +247,51 @@ pub struct Row {
     pub record_id: Option<Uuid>,
 }
 
-impl Row {
-    fn valid(&self) -> bool {
-        self.source.valid()
-            && match self.kind {
-                RecordKind::Observation => self.fields.is_none() && self.lab.as_ref().is_some_and(Lab::valid),
-                kind => {
-                    self.lab.is_none()
-                        && self.fields.as_ref().is_some_and(|f| {
-                            f.get(kind.label_field())
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| !s.trim().is_empty())
-                                && f.keys().all(|k| kind.fields().contains(&k.as_str()))
-                                && (!matches!(kind, RecordKind::MedicationStatement)
-                                    || matches!(
-                                        f.get("kind").and_then(Value::as_str),
-                                        Some("medication" | "supplement")
-                                    ))
-                        })
-                }
-            }
+fn parse_row(line: &str) -> std::result::Result<Row, &'static str> {
+    let value: Value = serde_json::from_str(line).map_err(|_| "invalid_line")?;
+    let fields = value.as_object().ok_or("invalid_line")?;
+    if fields
+        .keys()
+        .any(|key| !["source", "kind", "lab", "fields", "record_id"].contains(&key.as_str()))
+    {
+        return Err("unknown_field");
     }
+    let source: Locator = serde_json::from_value(value["source"].clone()).map_err(|_| "bad_source")?;
+    if !source.valid() {
+        return Err("bad_source");
+    }
+    let row: Row = serde_json::from_value(value).map_err(|_| "invalid_line")?;
+    if row.kind == RecordKind::Observation {
+        return if row.fields.is_none() && row.lab.as_ref().is_some_and(Lab::valid) {
+            Ok(row)
+        } else {
+            Err("invalid_line")
+        };
+    }
+    let fields = row.fields.as_ref().ok_or("invalid_line")?;
+    if fields.keys().any(|key| !row.kind.fields().contains(&key.as_str())) {
+        return Err("unknown_field");
+    }
+    if row.lab.is_some()
+        || !fields
+            .get(row.kind.label_field())
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || (row.kind == RecordKind::MedicationStatement
+            && !matches!(
+                fields.get("kind").and_then(Value::as_str),
+                Some("medication" | "supplement")
+            ))
+    {
+        return Err("invalid_line");
+    }
+    Ok(row)
 }
 
 /// Preserve the input as a document blob. Invalid lines stay in place and get a skip result.
-pub fn parse(bytes: &[u8]) -> Result<Vec<(usize, Option<Row>)>> {
+pub type ParsedRow = (usize, std::result::Result<Row, &'static str>);
+
+pub fn parse(bytes: &[u8]) -> Result<Vec<ParsedRow>> {
     let input = std::str::from_utf8(bytes).ok();
     if bytes.len() > MAX_BYTES || input.is_none() || !has_header(bytes) {
         return Err(Error::Upload(
@@ -284,7 +305,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<(usize, Option<Row>)>> {
         .skip(1)
         .filter(|(_, line)| !line.trim().is_empty())
         .take(MAX_ROWS + 1)
-        .map(|(index, line)| (index + 1, serde_json::from_str::<Row>(line).ok().filter(Row::valid)))
+        .map(|(index, line)| (index + 1, parse_row(line)))
         .collect();
     if rows.len() > MAX_ROWS || rows.is_empty() {
         return Err(Error::Upload(
@@ -319,6 +340,8 @@ pub struct Fact {
     pub exact: bool,
     #[serde(skip)]
     fields: Value,
+    #[serde(skip)]
+    provider: Option<String>,
 }
 
 #[derive(Debug)]
@@ -355,7 +378,7 @@ fn number(text: &str) -> Option<Decimal> {
         .ok()
 }
 
-fn lab_match(lab: &Lab, saved: &Value) -> (bool, bool) {
+fn lab_value_matches(lab: &Lab, saved: &Value) -> bool {
     let field = |key: &str| saved[key].as_str();
     let cmp = field("value_cmp");
     let value = field("printed_value").unwrap_or_default();
@@ -374,15 +397,7 @@ fn lab_match(lab: &Lab, saved: &Value) -> (bool, bool) {
             .zip(stored)
             .is_none_or(|(value, stored)| fold(value) == fold(stored))
     };
-    let printed_at = field("effective_at").and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-    let saved_date_only = field("effective_precision") == Some("date")
-        || (field("effective_precision") == Some("unspecified")
-            && printed_at.is_some_and(|at| at.time() == chrono::NaiveTime::MIN));
-    let same_time = lab
-        .at
-        .map_or(saved_date_only, |at| !saved_date_only && printed_at == Some(at));
-    let compatible_time = same_time || lab.at.is_none() || saved_date_only;
-    let same_reading = same_value
+    same_value
         && lab.comparator.as_deref() == cmp
         && units.into_iter().any(|unit| match (lab.unit.as_deref(), unit) {
             (Some(a), Some(b)) => a.trim() == b.trim(),
@@ -392,142 +407,291 @@ fn lab_match(lab: &Lab, saved: &Value) -> (bool, bool) {
         && optional_same(lab.range.as_deref(), field("printed_ref_range"))
         && optional_same(lab.flag.as_deref(), field("printed_flag"))
         && optional_same(lab.specimen.as_deref(), field("specimen"))
-        && optional_same(lab.method.as_deref(), field("method"));
-    (same_reading && compatible_time, same_time)
+        && lab.method.as_deref().map(fold) == field("method").map(fold)
 }
 
-pub async fn compare(
-    conn: &mut PgConnection,
-    perm: &Permission,
-    kind: RecordKind,
-    lab: Option<&Lab>,
-    fields: Option<&Map<String, Value>>,
-    record_id: Option<Uuid>,
-) -> Result<Match> {
-    if !perm.has(kind.scope()) {
-        return Ok(Match {
-            outcome: Outcome::Skipped,
-            matches: Vec::new(),
-        });
-    }
-    let match_filter = if lab.is_some() {
-        "f.category = 'laboratory' and f.alias_group = $4
-         and coalesce(f.effective_date, (f.effective_at at time zone 'UTC')::date) = $5"
-    } else {
-        "($2::uuid is not null or lower(regexp_replace(btrim(to_jsonb(f)->>($4::text)), '\\s+', ' ', 'g')) = $5::text)"
-    };
-    let sql = format!(
-        "select f.id, to_jsonb(f)->>'{label}' as label, to_jsonb(f)->>'printed_value' as value,
-         to_jsonb(f)->>'printed_unit' as unit, coalesce(to_jsonb(f)->>'effective_date', to_jsonb(f)->>'{date}') as date,
-         to_jsonb(f)->>'{detail}' as detail, to_jsonb(f) as fields from {table} f
-         where f.profile_id = $1 and ($2::uuid is null or f.id = $2) and f.status in ('current', 'provisional')
-         and ($3 or cardinality(f.sensitivity) = 0) and {match_filter}
-         order by f.id",
-        label = kind.label_field(),
-        date = kind.date_field(),
-        detail = kind.detail_field(),
-        table = kind.table(),
-    );
-    let query = sqlx::query_as::<_, Fact>(AssertSqlSafe(sql))
-        .bind(perm.profile.id)
-        .bind(record_id)
-        .bind(perm.may_read_sensitive(kind.scope()));
-    let mut matches = match lab {
-        Some(lab) => query.bind(&lab.alias_group).bind(lab.date).fetch_all(conn).await?,
-        None => {
-            query
-                .bind(kind.label_field())
-                .bind(
-                    fields
-                        .and_then(|f| f.get(kind.label_field()))
-                        .and_then(Value::as_str)
-                        .map(fold),
-                )
-                .fetch_all(conn)
-                .await?
-        }
-    };
+fn draw_time(lab: &Lab) -> DrawTime {
+    lab.at.map_or(DrawTime::Date(lab.date), DrawTime::Timed)
+}
+
+fn saved_draw(fields: &Value) -> Option<DrawTime> {
+    let at = DateTime::parse_from_rfc3339(fields["effective_at"].as_str()?).ok()?;
+    Some(match fields["effective_precision"].as_str() {
+        Some("date") => DrawTime::Date(
+            fields["effective_date"]
+                .as_str()
+                .and_then(|date| date.parse().ok())
+                .unwrap_or(at.date_naive()),
+        ),
+        Some("exact") => DrawTime::Timed(at),
+        _ => DrawTime::legacy(at.to_utc()),
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct ComparisonInput<'a> {
+    pub kind: RecordKind,
+    pub lab: Option<&'a Lab>,
+    pub provider: Option<&'a str>,
+    pub fields: Option<&'a Map<String, Value>>,
+    pub record_id: Option<Uuid>,
+}
+
+fn classify(input: ComparisonInput<'_>, matches: Vec<Fact>) -> Match {
     let mut exact_count = 0;
-    for fact in &mut matches {
-        let (compatible, same_time) = match lab {
-            Some(lab) => lab_match(lab, &fact.fields),
-            None => (
-                fields.is_some_and(|fields| fields.iter().all(|(key, value)| same_field(value, &fact.fields[key]))),
-                true,
-            ),
-        };
-        fact.exact = compatible;
-        exact_count += usize::from(compatible && same_time);
+    let mut needs_decision = false;
+    let mut results = Vec::new();
+    for mut fact in matches {
+        if let Some(lab) = input.lab {
+            let Some(stored) = saved_draw(&fact.fields) else {
+                continue;
+            };
+            let draw = compare_draw(draw_time(lab), stored, input.provider, fact.provider.as_deref());
+            let date = fact.date.as_deref().and_then(|date| date.get(..10));
+            if draw == DrawMatch::DifferentDayOrTime && date != Some(lab.date.to_string().as_str()) {
+                continue;
+            }
+            let same_value = lab_value_matches(lab, &fact.fields);
+            needs_decision |= draw == DrawMatch::DifferentLab
+                || (draw == DrawMatch::Possible && (same_value || stored.utc_day() != draw_time(lab).utc_day()));
+            fact.exact = same_value && matches!(draw, DrawMatch::SameDate | DrawMatch::SameTime | DrawMatch::Possible);
+            exact_count += usize::from(fact.exact && matches!(draw, DrawMatch::SameDate | DrawMatch::SameTime));
+        } else {
+            fact.exact = input
+                .fields
+                .is_some_and(|fields| fields.iter().all(|(key, value)| same_field(value, &fact.fields[key])));
+            exact_count += usize::from(fact.exact);
+        }
+        results.push(fact);
     }
-    let count = matches.iter().filter(|f| f.exact).count();
-    let strong_key = lab.is_some()
-        || record_id.is_some()
-        || fields.is_some_and(|fields| {
+    let same = results.iter().any(|f| f.exact);
+    let strong_key = input.lab.is_some()
+        || input.record_id.is_some()
+        || input.fields.is_some_and(|fields| {
             fields
                 .iter()
-                .any(|(key, value)| key != kind.label_field() && key != "kind" && !value.is_null())
+                .any(|(key, value)| key != input.kind.label_field() && key != "kind" && !value.is_null())
         });
-    let (outcome, matches) = match (matches.len(), count) {
-        (0, _) => (Outcome::Unmatched, matches),
-        (1, 1) if strong_key && exact_count == 1 => (Outcome::Exact, matches),
-        (_, 0) => (Outcome::Conflict, matches),
-        _ => (Outcome::Ambiguous, matches),
+    let outcome = match results.len() {
+        0 => Outcome::Unmatched,
+        1 if strong_key && exact_count == 1 => Outcome::Exact,
+        _ if same || needs_decision => Outcome::Ambiguous,
+        _ => Outcome::Conflict,
     };
-    Ok(Match { outcome, matches })
+    Match {
+        outcome,
+        matches: results,
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct IndexedFact {
+    row_index: i32,
+    #[sqlx(flatten)]
+    fact: Fact,
+}
+
+/// Compare all rows of a preview with one query per record kind. SQL narrows the candidates
+/// by key and date window. The same draw rule runs here and during ordinary deduplication.
+pub async fn compare_many(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    inputs: &[ComparisonInput<'_>],
+) -> Result<Vec<Match>> {
+    let mut facts = vec![Vec::new(); inputs.len()];
+    for kind in RECORD_KINDS.iter().copied().filter(|kind| perm.has(kind.scope())) {
+        let mut keys = Vec::new();
+        for (index, input) in inputs.iter().enumerate().filter(|(_, input)| input.kind == kind) {
+            let (alias, day, date) = input.lab.map_or((None, None, None), |lab| {
+                (Some(&lab.alias_group), Some(draw_time(lab).utc_day()), Some(lab.date))
+            });
+            let label = input
+                .fields
+                .and_then(|fields| fields.get(kind.label_field()))
+                .and_then(Value::as_str)
+                .map(fold);
+            keys.push(serde_json::json!({
+                "row_index": index, "id": input.record_id, "alias": alias, "day": day, "date": date, "label": label,
+            }));
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        let (provider, join, filter) = if kind == RecordKind::Observation {
+            (
+                "d.provider_name",
+                "left join document d on d.id = f.document_id and d.profile_id = f.profile_id",
+                "f.category = 'laboratory' and f.alias_group = k.alias
+                   and ((f.effective_at at time zone 'UTC')::date between k.day - 1 and k.day + 1
+                     or f.effective_date = k.date)",
+            )
+        } else {
+            (
+                "null::text",
+                "",
+                "k.id is not null or lower(regexp_replace(btrim(to_jsonb(f)->>($3::text)), '\\s+', ' ', 'g')) = k.label",
+            )
+        };
+        let sql = format!(
+            "select k.row_index, f.id, to_jsonb(f)->>($3::text) as label, to_jsonb(f)->>'printed_value' as value,
+             to_jsonb(f)->>'printed_unit' as unit,
+             coalesce(to_jsonb(f)->>'effective_date', to_jsonb(f)->>'{date}') as date,
+             to_jsonb(f)->>'{detail}' as detail, to_jsonb(f) as fields, {provider} as provider
+             from jsonb_to_recordset($4) as k(row_index int, id uuid, alias text, day date, date date, label text)
+             join {table} f on f.profile_id = $1 and (k.id is null or f.id = k.id)
+               and f.status in ('current', 'provisional') and ($2 or cardinality(f.sensitivity) = 0) and ({filter})
+             {join}
+             order by k.row_index, f.id",
+            date = kind.date_field(),
+            detail = kind.detail_field(),
+            table = kind.table(),
+        );
+        for row in sqlx::query_as::<_, IndexedFact>(AssertSqlSafe(sql))
+            .bind(perm.profile.id)
+            .bind(perm.may_read_sensitive(kind.scope()))
+            .bind(kind.label_field())
+            .bind(sqlx::types::Json(keys))
+            .fetch_all(&mut *conn)
+            .await?
+        {
+            facts[row.row_index as usize].push(row.fact);
+        }
+    }
+    Ok(inputs
+        .iter()
+        .zip(facts)
+        .map(|(input, matches)| {
+            if perm.has(input.kind.scope()) {
+                classify(*input, matches)
+            } else {
+                Match {
+                    outcome: Outcome::Skipped,
+                    matches,
+                }
+            }
+        })
+        .collect())
+}
+
+pub async fn compare(conn: &mut PgConnection, perm: &Permission, input: ComparisonInput<'_>) -> Result<Match> {
+    Ok(compare_many(conn, perm, &[input]).await?.remove(0))
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Page {
     pub id: Uuid,
     pub identity_match: Option<String>,
+    pub provider_name: Option<String>,
     width_pt: f32,
     height_pt: f32,
-}
-
-pub async fn resolve_page(conn: &mut PgConnection, perm: &Permission, source: &Locator) -> Result<Option<Page>> {
-    let page = sqlx::query_as::<_, Page>(
-        "select d.id, d.identity_match, p.width_pt, p.height_pt from document d
-         join document_page p on p.document_id = d.id and p.page_no = $3
-         where d.profile_id = $1 and d.blob_sha256 = decode($2, 'hex') and d.status = 'active'
-         and d.identity_match is distinct from 'mismatch'",
-    )
-    .bind(perm.profile.id)
-    .bind(&source.sha256)
-    .bind(source.page)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some(page) = page
-        && source
-            .bbox
-            .is_none_or(|[_, _, x2, y2]| x2 <= f64::from(page.width_pt) && y2 <= f64::from(page.height_pt))
-        && crate::documents::file_opens(conn, perm, page.id).await?
-    {
-        return Ok(Some(page));
-    }
-    Ok(None)
-}
-
-pub async fn already_linked(
-    conn: &mut PgConnection,
-    kind: RecordKind,
-    target: Uuid,
-    id: Uuid,
+    sha: String,
     page: i32,
-) -> Result<bool> {
+}
+
+#[derive(Default)]
+pub struct Pages(HashMap<(String, i32), Page>);
+
+impl Pages {
+    pub fn get(&self, source: &Locator) -> Option<&Page> {
+        self.0.get(&(source.sha256.clone(), source.page)).filter(|page| {
+            source
+                .bbox
+                .is_none_or(|[_, _, x2, y2]| x2 <= f64::from(page.width_pt) && y2 <= f64::from(page.height_pt))
+        })
+    }
+}
+
+/// Load each requested page once and check file access as a set. Approval holds the source
+/// documents until the transaction ends, so moved and retracted originals cannot be cited.
+pub async fn resolve_pages<'a>(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    sources: impl Iterator<Item = &'a Locator>,
+    approving: bool,
+) -> Result<Pages> {
+    let keys: HashSet<_> = sources.map(|source| (source.sha256.as_str(), source.page)).collect();
+    if keys.is_empty() {
+        return Ok(Pages::default());
+    }
+    let (shas, numbers): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
+    let lock = if approving { " for share of d, p" } else { "" };
     let sql = format!(
-        "select exists (select 1 from src s where s.document_id = $1 and s.page_no = $2
-           and (exists (select 1 from {table} f where f.id = $3 and f.src_id = s.id)
-                or exists (select 1 from corroborated_fact c where c.src_id = s.id
-                  and c.record_kind = $4 and c.record_id = $3)))",
-        table = kind.table(),
+        "select d.id, d.identity_match, d.provider_name, p.width_pt, p.height_pt,
+                k.sha, k.page
+         from unnest($2::text[], $3::int[]) k(sha, page)
+         join document d on d.blob_sha256 = decode(k.sha, 'hex')
+         join document_page p on p.document_id = d.id and p.page_no = k.page
+         where d.profile_id = $1 and d.status = 'active' and d.identity_match is distinct from 'mismatch'
+         order by d.id, p.page_no{lock}"
     );
-    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
-        .bind(id)
-        .bind(page)
-        .bind(target)
-        .bind(kind.table())
-        .fetch_one(conn)
-        .await?)
+    let pages: Vec<Page> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(perm.profile.id)
+        .bind(&shas)
+        .bind(&numbers)
+        .fetch_all(&mut *conn)
+        .await?;
+    let ids: Vec<_> = pages
+        .iter()
+        .map(|page| page.id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let open = crate::documents::files_open(conn, perm, &ids).await?;
+    Ok(Pages(
+        pages
+            .into_iter()
+            .filter(|page| open.contains(&page.id))
+            .map(|page| ((page.sha.clone(), page.page), page))
+            .collect(),
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct PageTarget {
+    pub kind: RecordKind,
+    pub target: Uuid,
+    pub document: Uuid,
+    pub page: i32,
+}
+
+pub async fn linked_pages(conn: &mut PgConnection, keys: &[PageTarget]) -> Result<HashSet<PageTarget>> {
+    let mut linked = HashSet::new();
+    for kind in RECORD_KINDS.iter().copied() {
+        let keys: Vec<_> = keys
+            .iter()
+            .filter(|key| key.kind == kind)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "select k.target, k.document, k.page
+             from jsonb_to_recordset($1) k(target uuid, document uuid, page int)
+             where exists (
+                select 1 from src s where s.document_id = k.document and s.page_no = k.page
+                and (exists (select 1 from {table} f where f.id = k.target and f.src_id = s.id)
+                    or exists (select 1 from corroborated_fact c where c.src_id = s.id
+                      and c.record_kind = $2 and c.record_id = k.target))
+             )",
+            table = kind.table(),
+        );
+        let rows: Vec<(Uuid, Uuid, i32)> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(sqlx::types::Json(keys))
+            .bind(kind.table())
+            .fetch_all(&mut *conn)
+            .await?;
+        for (target, document, page) in rows {
+            linked.insert(PageTarget {
+                kind,
+                target,
+                document,
+                page,
+            });
+        }
+    }
+    Ok(linked)
 }
 
 pub async fn lock_profile(conn: &mut PgConnection, profile: Uuid) -> Result<()> {
@@ -538,80 +702,158 @@ pub async fn lock_profile(conn: &mut PgConnection, profile: Uuid) -> Result<()> 
     Ok(())
 }
 
-async fn lock_target(conn: &mut PgConnection, kind: RecordKind, profile: Uuid, target: Uuid) -> Result<bool> {
-    let sql = format!(
-        "select cardinality(sensitivity) > 0 from {}
-         where profile_id = $1 and id = $2 and status in ('current', 'provisional') for share",
-        kind.table(),
-    );
-    sqlx::query_scalar(AssertSqlSafe(sql))
-        .bind(profile)
-        .bind(target)
-        .fetch_optional(conn)
-        .await?
-        .ok_or_else(|| Error::Review("The saved record changed. Refresh the preview.".into()))
+struct Citation {
+    key: PageTarget,
+    profile: Uuid,
+    source: SrcIn,
 }
 
-pub async fn link(conn: &mut PgConnection, kind: RecordKind, target: Uuid, source: SrcIn) -> Result<()> {
-    let id = source
-        .document_id
-        .ok_or_else(|| Error::Review("Source document is unavailable.".into()))?;
-    let page = source
-        .page_no
-        .ok_or_else(|| Error::Review("Source page is unavailable.".into()))?;
-    let profile = source
-        .profile_id
-        .ok_or_else(|| Error::Review("Source profile is unavailable.".into()))?;
-    if lock_target(conn, kind, profile, target).await? {
+impl Citation {
+    fn new(kind: RecordKind, target: Uuid, source: SrcIn) -> Result<Self> {
+        let document = source
+            .document_id
+            .ok_or_else(|| Error::Review("Source document is unavailable.".into()))?;
+        let page = source
+            .page_no
+            .ok_or_else(|| Error::Review("Source page is unavailable.".into()))?;
+        let profile = source
+            .profile_id
+            .ok_or_else(|| Error::Review("Source profile is unavailable.".into()))?;
+        Ok(Self {
+            key: PageTarget {
+                kind,
+                target,
+                document,
+                page,
+            },
+            profile,
+            source,
+        })
+    }
+}
+
+pub async fn link(conn: &mut PgConnection, kind: RecordKind, target: Uuid, source: SrcIn) -> Result<Option<String>> {
+    Ok(link_many(conn, None, vec![(kind, target, source)]).await?.pop())
+}
+
+/// Add one citation per target and page. Lock the facts and check for existing citations before
+/// inserting, within the profile's archive approval transaction.
+pub async fn link_many(
+    conn: &mut PgConnection,
+    permission: Option<&Permission>,
+    sources: Vec<(RecordKind, Uuid, SrcIn)>,
+) -> Result<Vec<String>> {
+    let citations = sources
+        .into_iter()
+        .map(|(kind, target, source)| Citation::new(kind, target, source))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(profile) = citations.first().map(|cite| cite.profile) else {
+        return Ok(Vec::new());
+    };
+    if permission.is_some_and(|perm| perm.profile.id != profile) || citations.iter().any(|cite| cite.profile != profile)
+    {
+        return Err(Error::Review("Archive sources must be on the same profile.".into()));
+    }
+    let mut sensitive_documents = HashSet::new();
+    for kind in RECORD_KINDS.iter().copied() {
+        let ids: HashSet<_> = citations
+            .iter()
+            .filter(|cite| cite.key.kind == kind)
+            .map(|cite| cite.key.target)
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "select id, cardinality(sensitivity) > 0 from {}
+             where profile_id = $1 and id = any($2) and status in ('current', 'provisional') order by id for share",
+            kind.table(),
+        );
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(profile)
+            .bind(ids.iter().copied().collect::<Vec<_>>())
+            .fetch_all(&mut *conn)
+            .await?;
+        if rows.len() != ids.len() {
+            return Err(Error::Review("The saved record changed. Refresh the preview.".into()));
+        }
+        let sensitive: HashSet<_> = rows
+            .into_iter()
+            .filter_map(|(id, sensitive)| sensitive.then_some(id))
+            .collect();
+        if !sensitive.is_empty() && permission.is_some_and(|perm| !perm.may_read_sensitive(kind.scope())) {
+            return Err(Error::Review("The saved record changed. Refresh the preview.".into()));
+        }
+        sensitive_documents.extend(
+            citations
+                .iter()
+                .filter(|cite| cite.key.kind == kind && sensitive.contains(&cite.key.target))
+                .map(|cite| cite.key.document),
+        );
+    }
+    if !sensitive_documents.is_empty() {
         // The page can still hold sensitive material after the corroborated fact is revised.
         sqlx::query(
-            "update document set flags = flags || '{\"sensitive\":true}'::jsonb where id = $1 and profile_id = $2",
+            "update document set flags = flags || '{\"sensitive\":true}' where profile_id = $1 and id = any($2)",
         )
-        .bind(id)
         .bind(profile)
+        .bind(sensitive_documents.into_iter().collect::<Vec<_>>())
         .execute(&mut *conn)
         .await?;
     }
-    if already_linked(conn, kind, target, id, page).await? {
-        return Ok(());
+    let keys: Vec<_> = citations.iter().map(|cite| cite.key).collect();
+    let mut linked = linked_pages(conn, &keys).await?;
+    let (keys, inputs): (Vec<_>, Vec<_>) = citations
+        .into_iter()
+        .filter_map(|cite| linked.insert(cite.key).then_some((cite.key, cite.source)))
+        .unzip();
+    let sources = create_sources(conn, inputs).await?;
+    for kind in RECORD_KINDS.iter().copied() {
+        let citations: Vec<_> = keys
+            .iter()
+            .zip(&sources)
+            .filter(|(key, _)| key.kind == kind)
+            .map(|(key, src)| serde_json::json!({"target": key.target, "src": src, "document": key.document}))
+            .collect();
+        if citations.is_empty() {
+            continue;
+        }
+        let sql = if kind == RecordKind::Observation {
+            "insert into observation_link (observation_id, src_id, document_id)
+             select target, src, document from jsonb_to_recordset($1) as k(target uuid, src text, document uuid)"
+        } else {
+            "insert into archive_record_source (src_id, profile_id, record_kind, record_id)
+             select src, $2, $3, target from jsonb_to_recordset($1) as k(target uuid, src text)"
+        };
+        let query = sqlx::query(sql).bind(sqlx::types::Json(citations));
+        if kind == RecordKind::Observation {
+            query.execute(&mut *conn).await?;
+        } else {
+            query.bind(profile).bind(kind.table()).execute(&mut *conn).await?;
+        }
     }
-    let src_id = create_src(conn, &source).await?;
-    if matches!(kind, RecordKind::Observation) {
-        link_observation(conn, target, &src_id, Some(id)).await?;
-    } else {
-        sqlx::query(
-            "insert into archive_record_source (src_id, profile_id, record_kind, record_id) values ($1,$2,$3,$4)",
-        )
-        .bind(src_id)
-        .bind(profile)
-        .bind(kind.table())
-        .bind(target)
-        .execute(conn)
-        .await?;
-    }
-    Ok(())
+    Ok(sources)
 }
 
-pub async fn manifest_citation(
-    conn: &mut PgConnection,
+pub fn manifest_citation(
     profile_id: Uuid,
     actor_id: Uuid,
-    document_id: Uuid,
+    page: &Page,
     locator: &Locator,
     manifest_sha: &str,
     line: usize,
-) -> Result<SrcIn> {
-    Ok(SrcIn {
+) -> SrcIn {
+    SrcIn {
         profile_id: Some(profile_id),
-        document_id: Some(document_id),
+        document_id: Some(page.id),
         page_no: Some(locator.page),
         bbox: locator.bbox,
-        label: Some(region_label(conn, document_id, locator.page, None).await?),
+        label: Some(region_label_text(page.provider_name.as_deref(), locator.page, None)),
         import_ref: Some(format!("archive:{manifest_sha}#L{line}")),
         actor_id: Some(actor_id),
         actor_kind: "user".into(),
         ..SrcIn::new("document_region")
-    })
+    }
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -681,7 +923,7 @@ pub async fn visible_corroborations(
         "select c.src_id, c.record_id, c.profile_id, s.document_id, c.category, c.sensitivity
          from corroborated_fact c join src s on s.id = c.src_id
          join document d on d.id = s.document_id and d.profile_id = c.profile_id and d.status = 'active'
-         where c.profile_id = $1 and s.profile_id = $1 and c.record_id = any($2) and ($3::timestamptz is null or s.created_at <= $3)
+         where c.profile_id = $1 and s.profile_id = $1 and s.import_ref like 'archive:%' and c.record_id = any($2) and ($3::timestamptz is null or s.created_at <= $3)
          order by c.record_id, s.created_at, c.src_id",
     ).bind(perm.profile.id).bind(record_ids).bind(at).fetch_all(&mut *conn).await?;
     let docs: Vec<_> = rows.iter().filter_map(|r| r.document_id).collect();

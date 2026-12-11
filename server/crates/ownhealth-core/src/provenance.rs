@@ -225,6 +225,35 @@ pub async fn create_src(conn: &mut PgConnection, src: &SrcIn) -> Result<String> 
     Ok(sid)
 }
 
+/// Insert a batch of validated sources against the current schema, in input order.
+pub(crate) async fn create_sources(conn: &mut PgConnection, sources: Vec<SrcIn>) -> Result<Vec<String>> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sources = sources
+        .into_iter()
+        .map(|source| {
+            let mut source = source.validate()?;
+            let id = source.id.get_or_insert_with(new_src_id).clone();
+            Ok((id, source))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (ids, sources): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
+    sqlx::query(
+        "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id,
+           candidate_row_id, import_ref, label, actor_kind, actor_id, fhir_bundle_key)
+         select id, profile_id, kind, document_id, page_no, bbox, extraction_run_id,
+           candidate_row_id, import_ref, label, actor_kind, actor_id, fhir_bundle_key
+         from jsonb_to_recordset($1) as s(id text, profile_id uuid, kind text, document_id uuid, page_no int,
+           bbox real[], extraction_run_id uuid, candidate_row_id uuid, import_ref text, label text,
+           actor_kind text, actor_id uuid, fhir_bundle_key text)",
+    )
+    .bind(sqlx::types::Json(sources))
+    .execute(conn)
+    .await?;
+    Ok(ids)
+}
+
 /// Accept an existing src id or create one from a `SrcIn`.
 ///
 /// With `profile_id` (the citing fact's profile), an existing src scoped to another profile is
@@ -270,17 +299,25 @@ pub async fn region_label(
         .bind(document_id)
         .fetch_optional(conn)
         .await?;
+    Ok(region_label_text(provider.flatten().as_deref(), page_no, effective_at))
+}
+
+pub(crate) fn region_label_text(
+    provider: Option<&str>,
+    page_no: i32,
+    effective_at: Option<&DateTime<FixedOffset>>,
+) -> String {
     let mut parts = vec![
         provider
-            .flatten()
             .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| crate::issuer::NO_ISSUER.into()),
+            .unwrap_or(crate::issuer::NO_ISSUER)
+            .to_owned(),
     ];
     if let Some(at) = effective_at {
         parts.push(py_date(&at.date_naive()));
     }
     parts.push(format!("p{page_no}"));
-    Ok(parts.join(" · "))
+    parts.join(" · ")
 }
 
 pub async fn get_src(conn: &mut PgConnection, src_id: &str) -> Result<Option<Map<String, Value>>> {
@@ -373,8 +410,9 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
         }
     }
     for row in sqlx::query(
-        "select src_id, record_kind as \"table\", record_id as id, profile_id, status, status_reason
-         from corroborated_fact where src_id = any($1)",
+        "select c.src_id, c.record_kind as \"table\", c.record_id as id, c.profile_id, c.status, c.status_reason
+         from corroborated_fact c join src s on s.id = c.src_id
+         where c.src_id = any($1) and s.import_ref like 'archive:%'",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)

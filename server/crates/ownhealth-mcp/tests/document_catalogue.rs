@@ -731,3 +731,120 @@ async fn existing_record_reads_show_corroboration_only_while_source_is_visible()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn corrected_pdf_source_remains_visible_with_just_lab_scope() -> R {
+    use ownhealth_core::observations::{
+        CommitOptions, EffectivePrecision, ObservationIn, commit_observation, correct_observation, get_observation,
+    };
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let w = world().await?;
+    let profile_id = w.pid("alex");
+    let user = w.user("alex");
+    let doc = document(
+        &w,
+        "alex",
+        "Synthetic corrected PDF",
+        "lab_report",
+        json!({"sensitive": true}),
+    )
+    .await?;
+    let mut observation = ObservationIn::from_json(json!({
+        "profile_id": profile_id, "document_id": doc, "category": "laboratory", "source_kind": "clinical",
+        "printed_name": "Glucose", "printed_value": "92", "alias_group": "glucose",
+        "derivation_version": "test", "effective_at": "2026-09-14T00:00:00Z",
+    }))?;
+    let mut tx = w.db.pool.begin().await?;
+    let old = commit_observation(
+        &mut tx,
+        &observation,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0., 0., 1., 1.]),
+            ..SrcIn::new("document_region")
+        }),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let previous = get_observation(&mut tx, old.id).await?.context("previous reading")?;
+    observation.printed_value = "94".into();
+    correct_observation(
+        &mut tx,
+        &previous,
+        observation,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        "synthetic correction",
+        user,
+        EffectivePrecision::Date,
+    )
+    .await?;
+    tx.commit().await?;
+
+    let reader = w.connect(&w.tok_scopes(scopes(&["read:labs"])).await?).await?;
+    let evidence = reader.call_tool("get_source", json!({"src_id":old.src_id})).await?.ok();
+    assert_eq!(evidence["data"]["status"], "superseded", "{evidence}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sensitive_archive_corroboration_requires_sensitive_scope() -> R {
+    use ownhealth_core::archive::{RecordKind, link};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let w = world().await?;
+    let profile_id = w.pid("alex");
+    let doc = document(&w, "alex", "Synthetic sensitive archive", "lab_report", json!({})).await?;
+    let observation = ObservationIn::from_json(json!({
+        "profile_id": profile_id, "category": "laboratory", "source_kind": "self_reported",
+        "printed_name": "Glucose", "printed_value": "92", "alias_group": "glucose",
+        "derivation_version": "test", "effective_at": "2026-09-14T00:00:00Z", "sensitivity": ["mental_health"],
+    }))?;
+    let mut tx = w.db.pool.begin().await?;
+    let fact = commit_observation(
+        &mut tx,
+        &observation,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    link(
+        &mut tx,
+        RecordKind::Observation,
+        fact.id,
+        SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(doc),
+            page_no: Some(1),
+            import_ref: Some("archive:synthetic#L2".into()),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let src: String = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(fact.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    // Exercise the fact's sensitivity even when the origin document itself can be opened.
+    sqlx::query("update document set flags = '{}' where id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let args = json!({"src_id":src});
+    let restricted = w.connect(&w.tok_scopes(scopes(&["read:labs"])).await?).await?;
+    assert_eq!(
+        restricted.call_tool("get_source", args.clone()).await?.err()["code"],
+        "unknown"
+    );
+    let allowed = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "read:sensitive"])).await?)
+        .await?;
+    assert_eq!(
+        allowed.call_tool("get_source", args).await?.ok()["data"]["status"],
+        "current"
+    );
+    Ok(())
+}

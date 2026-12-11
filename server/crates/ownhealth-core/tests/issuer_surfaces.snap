@@ -11,6 +11,26 @@ Self::Encounter => &["reason_text", "class", "provider_name", "period_start", "p
 -- the label is the analyte or record name, never the document's issuer
 "select f.id, $3::text as kind, to_jsonb(f)->>'{label}' as label, to_jsonb(f)->>'printed_value' as value,
 
+-- the keys only validate submitted JSON and bind the record name in the comparison query
+.any(|key| !["source", "kind", "lab", "fields", "record_id"].contains(&key.as_str()))
+"row_index": index, "id": input.record_id, "alias": alias, "day": day, "date": date, "label": label,
+-- the issuer is used in the server comparison. Fact omits it from serialization and Page stays internal
+"d.provider_name",
+pub provider_name: Option<String>,
+"select d.id, d.identity_match, d.provider_name, p.width_pt, p.height_pt,
+-- the citation label is stored in provenance. Source reads call ResolvedSrc::hide_issuer
+label: Some(region_label_text(page.provider_name.as_deref(), locator.page, None)),
+
+== ownhealth-api/src/routes/archive.rs
+-- the refreshed document and page metadata stay inside the archive comparison
+doc.row.insert("provider_name".into(), json!(provider));
+"select flags, identity_match, provider_name from document
+provider: page.provider_name.as_deref(),
+let provider = doc.row["provider_name"].as_str();
+provider: doc.row["provider_name"].as_str(),
+-- the string names an allowed edit field
+.any(|key| !["value_num", "unit_ucum", "loinc", "alias_group"].contains(&key.as_str())))
+
 == ownhealth-api/src/routes/core.rs
 -- GET /sources/{id}: the label comes from the resolved source after ResolvedSrc::hide_issuer
 "label": field("label"),

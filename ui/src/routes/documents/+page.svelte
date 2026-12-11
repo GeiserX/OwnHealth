@@ -162,7 +162,7 @@
 							<td class="acts-cell" style="text-align:right">
 								{#if d.status === 'active'}
 									<button class="btn sm" aria-expanded={showingFacts === d.id} onclick={() => (showingFacts = showingFacts === d.id ? null : d.id)}>{t('arc_facts')}</button>
-									{#if canWrite && (d.flags?.clinical_archive || d.flags?.reviewed_ingest)}
+									{#if canWrite && (d.flags?.clinical_archive || d.flags?.archive_source)}
 										<a class="btn sm" href="/import-review?doc={d.id}">{t('arc_review')}</a>
 									{/if}
 								{/if}

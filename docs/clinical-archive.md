@@ -2,7 +2,9 @@
 
 In **Import & review**, choose the profile and open **Upload**. **Upload clinical archive** saves originals and holds extracted PDF rows for review. Open an uploaded file to preview its rows. If a scan has no readable table, open its entry in the review queue and check the original.
 
-**Accept exact matches** links the displayed version of each saved record to its source page. Open an ambiguous row to see the stored candidates and the original page. A value conflict stays open. A PDF row with a clear identity and no matching reading can be saved on its own. In **Documents**, **Accepted facts** shows the current facts cited by the original.
+**Accept exact matches** links each saved record to its source page and keeps its value. Open a row to compare the saved record with the page. If a PDF row belongs to a separate reading, you can edit and save it on its own. In **Documents**, **Accepted facts** shows the current facts cited by the original.
+
+The preview shows how many rows match, differ or need more information. Open a skipped row to see what needs checking. You can upload a retracted sidecar again to reopen its preview.
 
 ## JSONL sidecar format
 
@@ -16,7 +18,7 @@ This synthetic sidecar contains one lab row and one condition. The sample checks
 {"kind":"condition","source":{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","page":2},"fields":{"text":"Dermatitis de contacto","onset":"2026-09-14"}}
 ```
 
-A lab row can also include an RFC 3339 `at` with the printed UTC offset, a `comparator` of `<`, `<=`, `>` or `>=`, and the printed `flag`. Leave `at` out for a date-only report. Use the saved analyte's `alias_group`. A single row cites one page. Repeat the row for each additional source.
+A lab row can also include an RFC 3339 `at` with the printed UTC offset, a `comparator` of `<`, `<=`, `>` or `>=`, and the printed `flag`. Leave `at` out for a date-only report. Use the saved analyte's `alias_group`. Matching compares the units as written. For example, mmol/L and mg/dL appear as different values. A different issuing lab or uncertain collection time needs a separate review. A single row cites one page. Repeat the row for each additional source.
 
 | Record kind | Required fields | Other matching fields |
 | --- | --- | --- |

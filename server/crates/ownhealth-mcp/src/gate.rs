@@ -212,7 +212,7 @@ pub(crate) async fn hidden_reasons_for(
         "select c.src_id, c.record_id, c.profile_id, d.id as document_id, c.category, c.sensitivity
          from corroborated_fact c join src s on s.id = c.src_id
          left join document d on d.id = s.document_id and d.profile_id = c.profile_id and d.status = 'active'
-         where c.src_id = any($1) and (s.document_id is not null or s.import_ref like 'archive:%')",
+         where c.src_id = any($1) and s.import_ref like 'archive:%'",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)

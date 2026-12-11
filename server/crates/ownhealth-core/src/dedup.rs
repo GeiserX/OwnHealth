@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::json;
@@ -442,6 +442,62 @@ fn fold(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// The reported date, or the collection instant with its original offset.
+#[derive(Clone, Copy)]
+pub(crate) enum DrawTime {
+    Date(NaiveDate),
+    Timed(DateTime<FixedOffset>),
+}
+
+impl DrawTime {
+    pub(crate) fn utc_day(self) -> NaiveDate {
+        match self {
+            Self::Date(date) => date,
+            Self::Timed(at) => at.with_timezone(&Utc).date_naive(),
+        }
+    }
+
+    pub(crate) fn legacy(at: DateTime<Utc>) -> Self {
+        if at.time() == NaiveTime::MIN {
+            Self::Date(at.date_naive())
+        } else {
+            Self::Timed(at.fixed_offset())
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrawMatch {
+    DifferentDayOrTime,
+    DifferentLab,
+    Possible,
+    SameDate,
+    SameTime,
+}
+
+/// A date-only draw can fall a UTC day away from an instant. When the incoming time retains
+/// its offset, compare it to the stored printed date in that offset, as the importer does.
+pub(crate) fn compare_draw(
+    incoming: DrawTime,
+    stored: DrawTime,
+    lab: Option<&str>,
+    stored_lab: Option<&str>,
+) -> DrawMatch {
+    let close = (incoming.utc_day() - stored.utc_day()).num_days().abs() <= 1;
+    let timing = match (incoming, stored) {
+        (DrawTime::Date(a), DrawTime::Date(b)) if a == b => DrawMatch::SameDate,
+        (DrawTime::Timed(a), DrawTime::Timed(b)) if a == b => DrawMatch::SameTime,
+        (DrawTime::Date(_), DrawTime::Timed(_)) if close => DrawMatch::Possible,
+        (DrawTime::Timed(at), DrawTime::Date(date)) if close && at.date_naive() == date => DrawMatch::Possible,
+        _ => return DrawMatch::DifferentDayOrTime,
+    };
+    if lab.zip(stored_lab).is_some_and(|(a, b)| fold(a) != fold(b)) {
+        DrawMatch::DifferentLab
+    } else {
+        timing
+    }
+}
+
 /// Level 3 for one incoming fact. `lab` is the issuing lab of the incoming row when known (the
 /// document's provider); `time_known` is false when the source printed only a date.
 pub async fn match_observation(
@@ -463,19 +519,23 @@ pub async fn match_observation(
     .bind(obs.effective_at)
     .fetch_all(conn)
     .await?;
-    // A date with no time is stored as midnight UTC of the printed date, while the same draw entered
-    // elsewhere with its local time can fall on the UTC day before or after. So a date-only fact and a
-    // timed one are compared one UTC day either side, in both orders; two date-only facts, or two timed
-    // ones, only on their own date or instant.
-    let date_only = |at: DateTime<Utc>| at.time() == chrono::NaiveTime::MIN;
-    let mine = obs.effective_at.with_timezone(&Utc);
+    let mine = if time_known {
+        DrawTime::Timed(obs.effective_at)
+    } else {
+        DrawTime::Date(obs.effective_at.with_timezone(&Utc).date_naive())
+    };
     let my_titre = crate::titre::parse_titre(&obs.printed_value);
     let mut titre_review = None;
     for r in &rows {
         let their_lab: Option<String> = r.try_get("provider_name")?;
-        if let (Some(a), Some(b)) = (lab, their_lab.as_deref())
-            && fold(a) != fold(b)
-        {
+        let at: DateTime<Utc> = r.try_get("effective_at")?;
+        let stored = if time_known && at == obs.effective_at {
+            DrawTime::Timed(at.fixed_offset())
+        } else {
+            DrawTime::legacy(at)
+        };
+        let timing = compare_draw(mine, stored, lab, their_lab.as_deref());
+        if matches!(timing, DrawMatch::DifferentDayOrTime | DrawMatch::DifferentLab) {
             continue;
         }
         let canon = same_number(obs.value_canonical, r.try_get("value_canonical")?).filter(|_| {
@@ -503,20 +563,7 @@ pub async fn match_observation(
         if method.as_deref().map(fold) != obs.method.as_deref().map(fold) {
             continue;
         }
-        let at: DateTime<Utc> = r.try_get("effective_at")?;
-        let same_time = time_known && at == mine;
-        let maybe_same_draw = match (time_known, date_only(at)) {
-            // date-only against date-only: the same printed date
-            (false, true) => at.date_naive() == mine.date_naive(),
-            // date-only against a stored time: one UTC day either side (the query's window)
-            (false, false) => true,
-            // a time against a stored date-only fact: the printed date is the local date of the time
-            (true, true) => at.date_naive() == obs.effective_at.date_naive(),
-            (true, false) => false,
-        };
-        if !same_time && !maybe_same_draw {
-            continue;
-        }
+        let same_time = timing == DrawMatch::SameTime;
         let id: Uuid = r.try_get("id")?;
         let cmp: Option<String> = r.try_get("value_cmp")?;
         let their_cmp = cmp

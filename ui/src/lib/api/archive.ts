@@ -26,6 +26,7 @@ export interface ArchiveRow {
 	document_id: string | null;
 	outcome: ArchiveOutcome;
 	matches: ArchiveMatch[];
+	can_edit: boolean;
 }
 
 interface ArchivePreview {
@@ -44,7 +45,7 @@ export interface AcceptedDocumentFact {
 }
 
 export const previewArchive = (id: string) => get<ArchivePreview>(`/documents/${encodeURIComponent(id)}/archive`);
-export const approveArchive = (id: string, version: string, key?: string, target?: string) =>
-	post<{ accepted: number }>(`/documents/${encodeURIComponent(id)}/archive`, { version, key, target });
+export const approveArchive = (id: string, version: string, key?: string, target?: string, edits?: Record<string, unknown>) =>
+	post<{ accepted: number }>(`/documents/${encodeURIComponent(id)}/archive`, { version, key, target, edits });
 export const documentFacts = (id: string) =>
 	get<{ facts: AcceptedDocumentFact[] }>(`/documents/${encodeURIComponent(id)}/facts`);

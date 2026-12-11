@@ -1056,7 +1056,7 @@ pub(super) async fn dispatch_upload_with_policy(
                 } else {
                     "application/octet-stream"
                 };
-                let r = create_document_without_reactivation(
+                let r = create_document(
                     &mut *conn,
                     &NewDocument {
                         filename: Some(&f.filename),
@@ -1073,7 +1073,7 @@ pub(super) async fn dispatch_upload_with_policy(
                         .await?;
                 }
                 item.insert("document_id".into(), json!(r.id));
-                item.insert("duplicate".into(), json!(!r.created));
+                item.insert("duplicate".into(), json!(!(r.created || r.reactivated)));
             }
             "pdf" | "image" => {
                 let m = mime(kind).unwrap_or(if f.filename.to_lowercase().ends_with(".png") {
@@ -1095,6 +1095,12 @@ pub(super) async fn dispatch_upload_with_policy(
                 if r.created || r.reactivated {
                     if reviewed {
                         mark_reviewed_ingest(&mut *conn, r.id).await?;
+                    }
+                    if matches!(policy, IntakePolicy::Archive) && *kind == "pdf" {
+                        sqlx::query("update document set flags = flags || '{\"archive_source\":true}' where id = $1")
+                            .bind(r.id)
+                            .execute(&mut *conn)
+                            .await?;
                     }
                     let mut payload = json!({
                         "document_id": r.id.to_string(),
@@ -1121,6 +1127,10 @@ pub(super) async fn dispatch_upload_with_policy(
                 });
                 if reviewed {
                     payload["reviewed_ingest"] = json!(true);
+                    if job == "import.fhir_bundle" {
+                        // An unbound reviewed job checks the file before publishing its document.
+                        payload["document_id"] = Value::Null;
+                    }
                 }
                 if *kind == "fhir_ndjson" {
                     payload["format"] = json!("ndjson");

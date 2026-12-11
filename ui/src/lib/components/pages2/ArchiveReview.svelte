@@ -1,13 +1,23 @@
 <script lang="ts">
-	import { approveArchive, previewArchive, type ArchiveRow } from '#lib/api/archive';
-	import { documentFileUrl } from '#lib/api';
+	import { approveArchive, previewArchive, type ArchiveRow, type ArchiveOutcome } from '#lib/api/archive';
+	import { documentFileUrl, getReviewItem } from '#lib/api';
 	import { Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
+	import ReviewRowEditor from './ReviewRowEditor.svelte';
 
 	let { id, name, person, ondone }: { id: string; name: string; person: string; ondone: () => void } = $props();
 	const data = new Loader<Awaited<ReturnType<typeof previewArchive>>>();
 	const rows = $derived(data.data?.rows ?? []);
-	const exact = $derived(rows.filter((row) => row.outcome === 'exact').length);
+	const outcomes: ArchiveOutcome[] = ['exact', 'linked', 'ambiguous', 'conflict', 'unmatched', 'identity', 'source_unavailable', 'skipped'];
+	const counts = $derived.by(() => {
+		const counts = new Map<ArchiveOutcome, number>();
+		for (const row of rows) counts.set(row.outcome, (counts.get(row.outcome) ?? 0) + 1);
+		return counts;
+	});
+	const exact = $derived(counts.get('exact') ?? 0);
+	const candidate = new Loader<Awaited<ReturnType<typeof getReviewItem>>>();
+	let editing = $state<string>();
+	const observation = $derived(candidate.data?.payload.observation as Record<string, string | number | null> | undefined);
 	let selected = $state<string>();
 	let busy = $state(false);
 	let error = $state(false);
@@ -15,15 +25,16 @@
 	function load() { return data.run(() => previewArchive(id), id); }
 	$effect(() => { void id; void load(); });
 
-	async function approve(row?: ArchiveRow, target?: string) {
+	async function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>) {
 		const version = data.data?.version;
 		if (busy || !version) return;
 		busy = true;
 		error = false;
 		try {
-			const result = await approveArchive(id, version, row?.key, target);
+			const result = await approveArchive(id, version, row?.key, target, edits);
 			accepted = result.accepted;
 			selected = undefined;
+			editing = undefined;
 			await load();
 			ondone();
 		} catch {
@@ -32,6 +43,22 @@
 		} finally {
 			busy = false;
 		}
+	}
+
+	function openEditor(key: string) {
+		editing = key;
+		void candidate.run(() => getReviewItem(key), key);
+	}
+
+	function toggle(row: ArchiveRow) {
+		editing = undefined;
+		selected = selected === row.key ? undefined : row.key;
+	}
+
+	function reasonText(reason: string) {
+		return ['invalid_line', 'unknown_field', 'needs_scope', 'bad_source', 'check_row'].includes(reason)
+			? t('arc_reason_' + reason)
+			: t('i2_reason_' + reason);
 	}
 
 	function values(value: string | null, unit: string | null) {
@@ -51,29 +78,39 @@
 	{#if !data.loading && !data.error && !rows.length}
 		<p>{t('arc_empty')}</p>
 	{/if}
+	{#if rows.length}
+		<ul class="archive-summary" aria-label={t('arc_summary')}>
+			{#each outcomes as outcome (outcome)}
+				{#if counts.has(outcome)}
+					<li>{counts.get(outcome)} · {t('arc_' + outcome)}</li>
+				{/if}
+			{/each}
+		</ul>
+	{/if}
 	{#if exact}
 		<button class="btn pri" onclick={() => approve()} disabled={busy || data.loading}>
 			{tf('arc_batch', { n: exact })}
 		</button>
+		<p class="dim">{t('arc_batch_help')}</p>
 	{/if}
 	{#if rows.length}
 		<ul class="archive-rows">
 			{#each rows as row (row.key)}
 				<li>
 					<button class="btn sm row-toggle" aria-expanded={selected === row.key}
-						onclick={() => (selected = selected === row.key ? undefined : row.key)}>
+						aria-controls={`arc-row-${id}-${row.key}`} onclick={() => toggle(row)}>
 						<span>{row.label ?? (row.line == null ? t('arc_row') : tf('arc_line', { n: row.line }))}</span>
 						<span class="dim">{t('arc_' + row.outcome)}</span>
 					</button>
-					{#if selected === row.key}
-						<div class="archive-detail">
+					<div class="archive-detail" id={`arc-row-${id}-${row.key}`} hidden={selected !== row.key}>
+						{#if selected === row.key}
 							{#if row.kind}<div class="dim">{t('arc_kind_' + row.kind)}</div>{/if}
 							{#if row.line != null}<div class="dim">{tf('arc_line', { n: row.line })}</div>{/if}
 							{#if row.value || row.detail || row.date}
 								<p>{[values(row.value, row.unit), row.detail, row.date].filter(Boolean).join(' · ')}</p>
 							{/if}
 							{#if row.reasons.length}
-								<p class="dim">{row.reasons.map((reason) => t('i2_reason_' + reason)).join(' · ')}</p>
+								<p class="dim">{row.reasons.map(reasonText).join(' · ')}</p>
 							{/if}
 							{#if row.document_id && row.page}
 								<a href="{documentFileUrl(row.document_id)}#page={row.page}" target="_blank" rel="noopener">
@@ -83,11 +120,15 @@
 							{#if row.matches.length}
 								<p>{t('arc_saved')}</p>
 								<ul>
-									{#each row.matches as fact (fact.id)}
+									{#each row.matches as fact, index (fact.id)}
 										<li>
 											{[fact.label, values(fact.value, fact.unit), fact.detail, fact.date].filter(Boolean).join(' · ')}
 											{#if fact.exact && ['exact', 'ambiguous', 'identity'].includes(row.outcome)}
-												<button class="btn sm" disabled={busy || data.loading} onclick={() => approve(row, fact.id)}>
+												<button class="btn sm" disabled={busy || data.loading} onclick={() => approve(row, fact.id)}
+													aria-label={tf('arc_link_to', {
+														n: index + 1,
+														record: [fact.label, values(fact.value, fact.unit), fact.date].filter(Boolean).join(' · ')
+													})}>
 													{t('arc_link')}
 												</button>
 											{/if}
@@ -100,8 +141,26 @@
 									{t(row.outcome === 'linked' ? 'arc_close' : 'arc_add')}
 								</button>
 							{/if}
-						</div>
-					{/if}
+							{#if row.outcome === 'conflict'}
+								<p>{t(row.can_edit ? 'arc_conflict_edit' : 'arc_conflict_check')}</p>
+							{/if}
+							{#if row.can_edit}
+								{#if editing === row.key}
+									{#if candidate.error}
+										<p role="alert">{t('arc_error')}</p>
+										<button class="btn sm" onclick={() => openEditor(row.key)}>{t('arc_refresh')}</button>
+									{:else if candidate.loading}
+										<p role="status">{t('loading')}</p>
+									{:else if observation}
+										<ReviewRowEditor obs={observation} {busy} onsave={(edits) => approve(row, undefined, edits)}
+											oncancel={() => (editing = undefined)} />
+									{/if}
+								{:else}
+									<button class="btn sm" disabled={busy || data.loading} onclick={() => openEditor(row.key)}>{t('i2_edit')}</button>
+								{/if}
+							{/if}
+						{/if}
+					</div>
 				</li>
 			{/each}
 		</ul>
@@ -112,6 +171,7 @@
 	.clinical-review { min-width: 0; align-self: start; }
 	h2 { font-size: 1rem; margin: 0; }
 	p { margin: .45rem 0; }
+	.archive-summary { display: flex; flex-wrap: wrap; gap: .25rem .85rem; list-style: none; padding: 0; }
 	.archive-rows { list-style: none; padding: 0; margin: .65rem 0 0; }
 	.archive-rows > li { border-top: 1px solid var(--line); padding: .35rem 0; }
 	.row-toggle { width: 100%; justify-content: space-between; display: flex; flex-wrap: wrap; gap: .3rem; text-align: left; white-space: normal; }

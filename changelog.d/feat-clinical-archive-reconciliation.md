@@ -1,1 +1,1 @@
-- Added clinical archive review for report PDFs and JSONL sidecars. Reviewers can link original pages to saved facts, compare conflicts and see accepted facts in Documents.
+Link original lab report pages to saved readings in clinical archive review. The preview explains skipped rows and lets you edit PDF readings that need a decision.

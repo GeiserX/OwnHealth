@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, lock_own_permission};
-use ownhealth_core::archive::{self, Fact, Lab, Locator, Outcome, RecordKind};
+use ownhealth_core::archive::{self, ComparisonInput, Fact, Lab, Locator, Outcome, Page, PageTarget, RecordKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::observations::ObservationIn;
@@ -44,6 +44,11 @@ struct Entry {
     document_id: Option<Uuid>,
     outcome: Outcome,
     matches: Vec<Fact>,
+    can_edit: bool,
+    #[serde(skip)]
+    identity_confirmed: bool,
+    #[serde(skip)]
+    source_page: Option<Page>,
     #[serde(skip)]
     pdf: Option<ReviewItem>,
     #[serde(skip)]
@@ -66,6 +71,9 @@ impl Entry {
             document_id: None,
             outcome: Outcome::Skipped,
             matches: Vec::new(),
+            can_edit: false,
+            identity_confirmed: false,
+            source_page: None,
             pdf: None,
             locator: None,
         }
@@ -83,7 +91,7 @@ async fn review_document(
     id: Uuid,
     approving: bool,
 ) -> R<(Doc, Permission)> {
-    let doc = visible_document(conn, principal, id, None, true).await?;
+    let mut doc = visible_document(conn, principal, id, None, true).await?;
     let permission = lock_own_permission(conn, principal, doc.perm.profile.id).await?;
     if !permission.can("review") || principal.user_id.is_none() || principal.token_id.is_some() {
         return Err(Error::NotFound("Archive review is unavailable.".into()).into());
@@ -91,93 +99,147 @@ async fn review_document(
     if approving {
         archive::lock_profile(conn, permission.profile.id).await?;
     }
-    lock_active(conn, &permission, id).await?;
+    let (flags, identity, provider) = lock_active(conn, &permission, id).await?;
+    doc.row.insert("flags".into(), flags);
+    doc.row.insert("identity_match".into(), json!(identity));
+    doc.row.insert("provider_name".into(), json!(provider));
     Ok((doc, permission))
 }
 
-async fn lock_active(conn: &mut PgConnection, permission: &Permission, id: Uuid) -> R<()> {
-    let active: Option<Uuid> =
-        sqlx::query_scalar("select id from document where id = $1 and profile_id = $2 and status = 'active' for share")
-            .bind(id)
-            .bind(permission.profile.id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if active.is_none() || !ownhealth_core::documents::file_opens(conn, permission, id).await? {
-        return Err(Error::NotFound("Archive source is unavailable.".into()).into());
+async fn lock_active(
+    conn: &mut PgConnection,
+    permission: &Permission,
+    id: Uuid,
+) -> R<(Value, Option<String>, Option<String>)> {
+    let active: Option<(Value, Option<String>, Option<String>)> = sqlx::query_as(
+        "select flags, identity_match, provider_name from document
+         where id = $1 and profile_id = $2 and status = 'active' for share",
+    )
+    .bind(id)
+    .bind(permission.profile.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((flags, identity, provider)) = active
+        && (flags["clinical_archive"] == true || flags["archive_source"] == true)
+        && ownhealth_core::documents::file_opens(conn, permission, id).await?
+    {
+        return Ok((flags, identity, provider));
     }
-    Ok(())
+    Err(Error::NotFound("Archive source is unavailable.".into()).into())
 }
 
-async fn mark_linked(conn: &mut PgConnection, entry: &mut Entry, kind: RecordKind, identity: Option<&str>) -> R<()> {
-    let (Some(id), Some(page)) = (entry.document_id, entry.page) else {
-        return Ok(());
-    };
-    if entry.outcome == Outcome::Exact {
-        if archive::already_linked(conn, kind, entry.matches[0].id, id, page).await? {
+async fn mark_linked(conn: &mut PgConnection, entries: &mut [Entry]) -> R<()> {
+    let keys: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            if entry.outcome != Outcome::Exact {
+                return None;
+            }
+            let key = PageTarget {
+                kind: entry.kind?,
+                target: entry.matches.first()?.id,
+                document: entry.document_id?,
+                page: entry.page?,
+            };
+            Some((index, key))
+        })
+        .collect();
+    let linked = archive::linked_pages(conn, &keys.iter().map(|(_, key)| *key).collect::<Vec<_>>()).await?;
+    for (index, key) in keys {
+        let entry = &mut entries[index];
+        if linked.contains(&key) {
             entry.outcome = Outcome::Linked;
-        } else if identity != Some("matched") {
+        } else if !entry.identity_confirmed {
             entry.outcome = Outcome::Identity;
         }
     }
     Ok(())
 }
 
-async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permission) -> R<Vec<Entry>> {
+async fn sidecar(
+    conn: &mut PgConnection,
+    rt: &Runtime,
+    doc: &Doc,
+    perm: &Permission,
+    approving: bool,
+) -> R<Vec<Entry>> {
     let blobs = rt.blobs.clone();
     let owner = BlobOwner::Profile(perm.profile.id);
     let sha = doc.blob_sha256.clone();
     let rows = tokio::task::spawn_blocking(move || archive::parse(&blobs.get_bytes(owner, &sha)?))
         .await
         .map_err(|err| Error::Other(err.into()))??;
+    let pages = archive::resolve_pages(
+        conn,
+        perm,
+        rows.iter()
+            .filter_map(|(_, row)| row.as_ref().ok())
+            .filter(|row| perm.has(row.kind.scope()))
+            .map(|row| &row.source),
+        approving,
+    )
+    .await?;
     let mut entries = Vec::with_capacity(rows.len());
-    for (line, row) in rows {
-        let mut entry = Entry::skipped(line.to_string(), Some(line));
-        if let Some(row) = row
-            && perm.has(row.kind.scope())
-        {
-            entry.kind = Some(row.kind);
-            entry.label = row.lab.as_ref().map(|lab| lab.name.clone()).or_else(|| {
-                row.fields
-                    .as_ref()?
-                    .get(row.kind.label_field())?
-                    .as_str()
-                    .map(str::to_string)
-            });
-            if let Some(lab) = &row.lab {
-                entry.value = Some(lab.value.clone());
-                entry.unit = lab.unit.clone();
-                entry.detail = lab.range.clone();
-                entry.date = Some(lab.at.map_or_else(|| lab.date.to_string(), |time| time.to_rfc3339()));
-            } else if let Some(fields) = &row.fields {
-                entry.detail = fields
-                    .get(row.kind.detail_field())
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                entry.date = fields
-                    .get(row.kind.date_field())
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-            }
-            entry.outcome = Outcome::SourceUnavailable;
-            if let Some(page) = archive::resolve_page(conn, perm, &row.source).await? {
-                let comparison = archive::compare(
-                    conn,
-                    perm,
-                    row.kind,
-                    row.lab.as_ref(),
-                    row.fields.as_ref(),
-                    row.record_id,
-                )
-                .await?;
-                entry.outcome = comparison.outcome;
-                entry.matches = comparison.matches;
-                entry.page = Some(row.source.page);
-                entry.document_id = Some(page.id);
-                entry.locator = Some(row.source);
-                mark_linked(conn, &mut entry, row.kind, page.identity_match.as_deref()).await?;
+    let mut comparisons = Vec::new();
+    let mut indices = Vec::new();
+    for (line, row) in &rows {
+        let mut entry = Entry::skipped(line.to_string(), Some(*line));
+        match row {
+            Err(reason) => entry.reasons.push((*reason).into()),
+            Ok(row) if !perm.has(row.kind.scope()) => entry.reasons.push("needs_scope".into()),
+            Ok(row) => {
+                entry.kind = Some(row.kind);
+                entry.label = row.lab.as_ref().map(|lab| lab.name.clone()).or_else(|| {
+                    row.fields
+                        .as_ref()?
+                        .get(row.kind.label_field())?
+                        .as_str()
+                        .map(str::to_string)
+                });
+                if let Some(lab) = &row.lab {
+                    entry.value = Some(lab.value.clone());
+                    entry.unit = lab.unit.clone();
+                    entry.detail = lab.range.clone();
+                    entry.date = Some(lab.at.map_or_else(|| lab.date.to_string(), |time| time.to_rfc3339()));
+                } else if let Some(fields) = &row.fields {
+                    entry.detail = fields
+                        .get(row.kind.detail_field())
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    entry.date = fields
+                        .get(row.kind.date_field())
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                if let Some(page) = pages.get(&row.source) {
+                    indices.push(entries.len());
+                    comparisons.push(ComparisonInput {
+                        kind: row.kind,
+                        lab: row.lab.as_ref(),
+                        provider: page.provider_name.as_deref(),
+                        fields: row.fields.as_ref(),
+                        record_id: row.record_id,
+                    });
+                    entry.page = Some(row.source.page);
+                    entry.document_id = Some(page.id);
+                    entry.locator = Some(row.source.clone());
+                    entry.source_page = Some(page.clone());
+                    entry.identity_confirmed = page.identity_match.as_deref() == Some("matched");
+                } else {
+                    entry.outcome = Outcome::SourceUnavailable;
+                    entry.reasons.push("bad_source".into());
+                }
             }
         }
         entries.push(entry);
+    }
+    for (index, comparison) in indices
+        .into_iter()
+        .zip(archive::compare_many(conn, perm, &comparisons).await?)
+    {
+        entries[index].outcome = comparison.outcome;
+        entries[index].matches = comparison.matches;
     }
     Ok(entries)
 }
@@ -191,12 +253,12 @@ pub(super) fn is_sidecar(doc: &Doc) -> bool {
 }
 
 async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) -> R<Vec<Entry>> {
-    if !perm.has("read:labs") {
+    if doc.row["flags"]["archive_source"] != true || !perm.has("read:labs") {
         return Ok(Vec::new());
     }
     let items: Vec<ReviewItem> = sqlx::query_as(
         "select * from review_item where document_id = $1 and profile_id = $2
-         and kind = 'candidate_row' and status = 'open' and payload ? 'archive_pdf'
+         and kind = 'candidate_row' and status = 'open' and payload->'archive_pdf' = 'true'::jsonb
          order by (payload->>'page_no')::integer, created_at, id",
     )
     .bind(id)
@@ -204,7 +266,9 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
     .fetch_all(&mut *conn)
     .await?;
     let identity = doc.row.get("identity_match").and_then(Value::as_str);
+    let provider = doc.row["provider_name"].as_str();
     let mut entries = Vec::new();
+    let mut candidates = Vec::new();
     for item in items {
         if !ownhealth_mcp::review_shown::visible(&item, perm) {
             continue;
@@ -226,29 +290,69 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
         if identity == Some("mismatch") {
             entry.outcome = Outcome::SourceUnavailable;
         } else if item.reasons.iter().all(|reason| reason == "identity_missing") {
-            let comparison = archive::compare(conn, perm, RecordKind::Observation, Some(&lab), None, None).await?;
-            entry.outcome = comparison.outcome;
-            entry.matches = comparison.matches;
-            let clean_identity = identity.filter(|_| item.row_conf.is_some_and(|confidence| confidence >= 0.95));
-            mark_linked(conn, &mut entry, RecordKind::Observation, clean_identity).await?;
-            if entry.outcome == Outcome::Unmatched
-                && (clean_identity != Some("matched") || !perm.may_read_sensitive("read:labs"))
-            {
-                entry.outcome = Outcome::Skipped;
-            }
+            entry.identity_confirmed =
+                identity == Some("matched") && item.row_conf.is_some_and(|confidence| confidence >= 0.95);
+            candidates.push((entries.len(), lab));
         }
         entry.pdf = Some(item);
         entries.push(entry);
     }
+    let comparisons: Vec<_> = candidates
+        .iter()
+        .map(|(_, lab)| ComparisonInput {
+            kind: RecordKind::Observation,
+            lab: Some(lab),
+            provider,
+            fields: None,
+            record_id: None,
+        })
+        .collect();
+    for ((index, _), comparison) in candidates
+        .iter()
+        .zip(archive::compare_many(conn, perm, &comparisons).await?)
+    {
+        let entry = &mut entries[*index];
+        entry.outcome = comparison.outcome;
+        entry.matches = comparison.matches;
+        if entry.outcome == Outcome::Unmatched {
+            if !perm.may_read_sensitive("read:labs") {
+                entry.outcome = Outcome::Skipped;
+                entry.reasons.push("needs_scope".into());
+            } else if !entry.identity_confirmed {
+                entry.outcome = Outcome::Skipped;
+                if entry.reasons.is_empty() {
+                    entry.reasons.push("check_row".into());
+                }
+            }
+        }
+    }
     Ok(entries)
 }
 
-async fn entries(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permission, id: Uuid) -> R<Vec<Entry>> {
-    if is_sidecar(doc) {
-        sidecar(conn, rt, doc, perm).await
+async fn entries(
+    conn: &mut PgConnection,
+    rt: &Runtime,
+    doc: &Doc,
+    perm: &Permission,
+    id: Uuid,
+    approving: bool,
+) -> R<Vec<Entry>> {
+    let mut entries = if is_sidecar(doc) {
+        sidecar(conn, rt, doc, perm, approving).await?
     } else {
-        pdf(conn, doc, perm, id).await
+        pdf(conn, doc, perm, id).await?
+    };
+    mark_linked(conn, &mut entries).await?;
+    for entry in &mut entries {
+        entry.can_edit = entry.pdf.is_some()
+            && perm.may_read_sensitive("read:labs")
+            && matches!(
+                entry.outcome,
+                Outcome::Skipped | Outcome::Conflict | Outcome::Identity | Outcome::Ambiguous
+            )
+            && !entry.reasons.iter().any(|r| r == "possible_injection");
     }
+    Ok(entries)
 }
 
 fn version(entries: &[Entry]) -> R<String> {
@@ -267,6 +371,7 @@ async fn audit(
     profile: Uuid,
     action: &str,
     count: usize,
+    src_ids: Vec<String>,
 ) -> R<()> {
     let mut event = AuditEvent::new(principal.actor_kind(), "ui", action);
     event.actor_id = principal.user_id;
@@ -274,6 +379,7 @@ async fn audit(
     event.resource_type = Some("document".into());
     event.resource_ids = Some(vec![id.to_string()]);
     event.rows_out = i32::try_from(count).ok();
+    event.src_ids = (!src_ids.is_empty()).then_some(src_ids);
     write_audit(conn, &event).await?;
     Ok(())
 }
@@ -281,7 +387,7 @@ async fn audit(
 async fn preview(State(rt): State<Runtime>, Caller(principal): Caller, Path(id): Path<Uuid>) -> R<Response> {
     let mut tx = rt.pool.begin().await?;
     let (doc, perm) = review_document(&mut tx, &principal, id, false).await?;
-    let entries = entries(&mut tx, &rt, &doc, &perm, id).await?;
+    let entries = entries(&mut tx, &rt, &doc, &perm, id, false).await?;
     let version = version(&entries)?;
     audit(
         &mut tx,
@@ -290,6 +396,7 @@ async fn preview(State(rt): State<Runtime>, Caller(principal): Caller, Path(id):
         perm.profile.id,
         "archive_preview",
         entries.len(),
+        Vec::new(),
     )
     .await?;
     tx.commit().await?;
@@ -301,6 +408,7 @@ struct Decision {
     version: String,
     key: Option<String>,
     target: Option<Uuid>,
+    edits: Option<serde_json::Map<String, Value>>,
 }
 
 async fn approve(
@@ -309,25 +417,49 @@ async fn approve(
     Path(id): Path<Uuid>,
     Json(decision): Json<Decision>,
 ) -> R<Response> {
+    if let Some(edits) = &decision.edits
+        && (decision.key.is_none()
+            || decision.target.is_some()
+            || edits
+                .keys()
+                .any(|key| !["value_num", "unit_ucum", "loinc", "alias_group"].contains(&key.as_str())))
+    {
+        return Err(Error::Invalid("Select one archive row and edit its value, unit, LOINC or group.".into()).into());
+    }
     let user = principal
         .user_id
         .ok_or_else(|| Error::NotFound("Archive review is unavailable.".into()))?;
     let mut tx = rt.pool.begin().await?;
     let (doc, perm) = review_document(&mut tx, &principal, id, true).await?;
-    let entries = entries(&mut tx, &rt, &doc, &perm, id).await?;
+    let entries = entries(&mut tx, &rt, &doc, &perm, id, true).await?;
     if version(&entries)? != decision.version {
         return Err(Error::Review("The archive preview changed. Refresh it before approving.".into()).into());
     }
     let mut n = 0;
+    let mut citations = Vec::new();
+    let mut src_ids = Vec::new();
     for entry in entries {
-        let target = match (&decision.key, decision.target) {
+        let is_selected = decision.key.as_deref() == Some(entry.key.as_str());
+        if let Some(edits) = &decision.edits {
+            if is_selected
+                && entry.can_edit
+                && decision.target.is_none()
+                && let Some(item) = entry.pdf
+            {
+                let edits = Value::Object(edits.clone());
+                review::accept(&mut tx, item.id, user, Some(&edits)).await?;
+                n += 1;
+            }
+            continue;
+        }
+        let target = match (decision.key.as_ref(), decision.target) {
             (None, None) if entry.outcome == Outcome::Exact => Some(entry.matches[0].id),
-            (Some(key), Some(target)) if *key == entry.key && entry.can_link(target) => Some(target),
-            (Some(key), None) if *key == entry.key && entry.outcome == Outcome::Linked => {
+            (Some(_), Some(target)) if is_selected && entry.can_link(target) => Some(target),
+            (Some(_), None) if is_selected && entry.outcome == Outcome::Linked && entry.pdf.is_some() => {
                 // An already cited PDF row can be closed with the original version as its result.
                 entry.matches.first().map(|fact| fact.id)
             }
-            (Some(key), None) if *key == entry.key && entry.outcome == Outcome::Unmatched && entry.pdf.is_some() => {
+            (Some(_), None) if is_selected && entry.outcome == Outcome::Unmatched && entry.pdf.is_some() => {
                 if let Some(item) = &entry.pdf
                     && perm.may_read_sensitive("read:labs")
                 {
@@ -335,11 +467,14 @@ async fn approve(
                     ownhealth_core::dedup::lock_manual_entry(&mut tx, perm.profile.id, &observation.alias_group)
                         .await?;
                     let lab = Lab::from_pdf(&observation, item.payload["archive_time_known"] == true);
-                    if archive::compare(&mut tx, &perm, RecordKind::Observation, Some(&lab), None, None)
-                        .await?
-                        .outcome
-                        != Outcome::Unmatched
-                    {
+                    let input = ComparisonInput {
+                        kind: RecordKind::Observation,
+                        lab: Some(&lab),
+                        provider: doc.row["provider_name"].as_str(),
+                        fields: None,
+                        record_id: None,
+                    };
+                    if archive::compare(&mut tx, &perm, input).await?.outcome != Outcome::Unmatched {
                         return Err(Error::Review("The saved records changed. Refresh the preview.".into()).into());
                     }
                     review::accept(&mut tx, item.id, user, None).await?;
@@ -349,37 +484,29 @@ async fn approve(
             }
             _ => None,
         };
-        let (Some(target), Some(kind), Some(source_id)) = (target, entry.kind, entry.document_id) else {
+        let (Some(target), Some(kind)) = (target, entry.kind) else {
             continue;
         };
-        lock_active(&mut tx, &perm, source_id).await?;
         if let Some(item) = entry.pdf {
-            review::accept_archive_link(&mut tx, &item, user, target).await?;
-        } else if let (Some(locator), Some(line)) = (entry.locator, entry.line) {
-            let page = archive::resolve_page(&mut tx, &perm, &locator).await?;
-            if page.as_ref().is_none_or(|page| {
-                page.id != source_id || (decision.key.is_none() && page.identity_match.as_deref() != Some("matched"))
-            }) {
-                return Err(Error::Review("The source changed. Refresh the preview.".into()).into());
+            if let Some(src) = review::accept_archive_link(&mut tx, &perm, &item, user, target).await? {
+                src_ids.push(src);
+                n += 1;
+            } else if is_selected {
+                // Closing one reviewed row remains a decision, even when the page was already linked.
+                n += 1;
             }
-            let source = archive::manifest_citation(
-                &mut tx,
-                perm.profile.id,
-                user,
-                source_id,
-                &locator,
-                &doc.blob_sha256,
-                line,
-            )
-            .await?;
-            archive::link(&mut tx, kind, target, source).await?;
+        } else if let (Some(page), Some(locator), Some(line)) = (entry.source_page, entry.locator, entry.line) {
+            let source = archive::manifest_citation(perm.profile.id, user, &page, &locator, &doc.blob_sha256, line);
+            citations.push((kind, target, source));
         }
-        n += 1;
     }
-    if decision.key.is_some() && n == 0 {
+    if decision.key.is_some() && n == 0 && citations.is_empty() {
         return Err(Error::Review("This source row cannot be approved with that selection.".into()).into());
     }
-    audit(&mut tx, &principal, id, perm.profile.id, "archive_approve", n).await?;
+    let linked = archive::link_many(&mut tx, Some(&perm), citations).await?;
+    n += linked.len();
+    src_ids.extend(linked);
+    audit(&mut tx, &principal, id, perm.profile.id, "archive_approve", n, src_ids).await?;
     tx.commit().await?;
     Ok(response(json!({"accepted": n})))
 }
@@ -399,6 +526,7 @@ async fn document_facts(State(rt): State<Runtime>, Caller(principal): Caller, Pa
         doc.perm.profile.id,
         "document_facts",
         facts.len(),
+        Vec::new(),
     )
     .await?;
     tx.commit().await?;
