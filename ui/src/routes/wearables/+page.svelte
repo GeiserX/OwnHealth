@@ -18,7 +18,7 @@
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
-	import { chartDays, staleLatest, DEFAULT_DAYS, keepWindow, measurementDays, needsWindowRead, shownDayBeforeWindow, windowChoices, windowEntry, windowWordKey } from './scores';
+	import { chartDays, staleLatest, DEFAULT_DAYS, historyEntry, keepWindow, measurementDays, needsWindowRead, shownDayBeforeWindow, windowChoices, windowEntry, windowWordKey } from './scores';
 
 	// How each known metric draws, as in the mockup. Unknown metrics get a plain line.
 	// `max` and `minSpan` keep an axis honest: SpO2 never passes 100 %, and a 1 bpm change is not a cliff.
@@ -223,7 +223,8 @@
 	<div class="wg">
 		{#each metrics as m0 (m0.metric)}
 			{@const card = windowEntry(m0, mDays, win)}
-			{@const m = card.data}
+			{@const hist = historyEntry(m0, mDays, win)}
+			{@const m = card.data ?? (hist && upTo[m0.metric] ? hist : null)}
 			{@const c = m && chart(m)}
 			<div class="card">
 				<h3>
@@ -256,13 +257,14 @@
 					/>
 				{:else}
 					<!-- an empty window with older values says when the latest one was, and offers those days -->
-					{@const stale = m ? staleLatest(m.series, mDays) : null}
+					{@const shown = m ?? hist}
+					{@const stale = shown ? staleLatest(shown.series, mDays) : null}
 					<div class="empty" role="status">
 						{#if stale}
 							{tf('h1_w_stale', { n: mDays, date: stale })}<br />
 							<button class="btn sm" style="margin-top:8px" onclick={() => (upTo = { ...upTo, [m0.metric]: true })}>{tf('h1_w_show_last', { n: mDays })}</button>
-						{:else if m?.latest_date}
-							{tf('h1_w_stale_old', { n: mDays, date: m.latest_date })}
+						{:else if shown?.latest_date}
+							{tf('h1_w_stale_old', { n: mDays, date: shown.latest_date })}
 						{:else}
 							{t('h1_nomark')}
 						{/if}
