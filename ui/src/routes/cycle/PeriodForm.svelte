@@ -5,9 +5,10 @@
 		type CyclePeriod, type DateBasis, type Precision
 	} from '#lib/api/cycle';
 	import { ApiError } from '#lib/api/core';
-	import { errText } from '#lib/components/pages1/util.svelte';
-	import { t } from '#lib/i18n/index.svelte';
-	import { storedBound } from './cycle';
+	import { errText, tf } from '#lib/components/pages1/util.svelte';
+	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { intlLocale } from '#lib/i18n/langs';
+	import { codedText, storedBound } from './cycle';
 
 	let {
 		profile, row, retracting, onsaved, oncancel
@@ -79,7 +80,9 @@
 			}
 			onsaved();
 		} catch (err) {
-			error = err instanceof ApiError && err.status === 409 ? t('cy_period_overlap') + ' ' + err.message : errText(err);
+			// the stored period it overlaps, in the person's language (never the server's English)
+			const coded = err instanceof ApiError ? codedText(err.code, err.details, { t, tf, locale: intlLocale(i18n.lang) }) : null;
+			error = coded ?? (err instanceof ApiError && err.code === 'period_overlap' ? t('cy_period_overlap') : errText(err));
 		} finally {
 			busy = false;
 		}

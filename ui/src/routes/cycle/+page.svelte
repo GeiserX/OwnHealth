@@ -6,7 +6,7 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { app, currentProfile } from '#lib/state/app.svelte';
-	import { bound, dayState, entriesByDay, iso, monthGrid, monthOf, parseIso, periodCycles, shiftMonth } from './cycle';
+	import { bound, dayState, entriesByDay, iso, monthGrid, monthOf, parseIso, periodCycles, stepMonth } from './cycle';
 	import CycleImport from './CycleImport.svelte';
 	import EntryForm from './EntryForm.svelte';
 	import PeriodForm from './PeriodForm.svelte';
@@ -53,6 +53,18 @@
 		return periods.run(async () => (await listPeriods(slug)).items, slug);
 	}
 
+	// Another profile: no editor opened for the previous one stays open (the import keys itself on
+	// the profile below).
+	let editorsFor: string | undefined;
+	$effect.pre(() => {
+		const slug = profile?.slug;
+		if (slug !== editorsFor) {
+			editorsFor = slug;
+			entryEditor = null;
+			periodEditor = null;
+		}
+	});
+
 	$effect(() => {
 		if (readable) void loadMonth();
 	});
@@ -61,8 +73,7 @@
 	});
 
 	function go(by: number) {
-		month = shiftMonth(month, by);
-		selected = by === 0 ? today : month + '-01';
+		({ month, selected } = stepMonth(month, by, today));
 		entryEditor = null;
 	}
 
@@ -277,7 +288,9 @@
 				{/if}
 			</section>
 
-			<CycleImport profile={profile.slug} {canWrite} onimported={saved} />
+			{#key profile.slug}
+				<CycleImport profile={profile.slug} {canWrite} onimported={saved} />
+			{/key}
 		</div>
 	{/if}
 {/if}
@@ -293,9 +306,13 @@
 		gap: 12px;
 		align-items: start;
 	}
+	/* a long preview row must not widen the track past the screen: it scrolls in its own box */
+	.cycle > :global(*) {
+		min-width: 0;
+	}
 	@media (max-width: 1100px) {
 		.cycle {
-			grid-template-columns: 1fr;
+			grid-template-columns: minmax(0, 1fr);
 		}
 	}
 	.head {

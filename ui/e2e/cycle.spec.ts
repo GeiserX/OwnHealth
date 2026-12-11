@@ -1,6 +1,7 @@
 // The Cycle page: a day picked with the keyboard is logged, a period known only by its first and last
 // day is stored, and days with nothing recorded stay unknown instead of being filled in. The page fits
 // a phone in the dark theme. Synthetic profile and values only.
+import { Buffer } from 'node:buffer';
 import { expect, test as base, type Page } from '@playwright/test';
 
 async function create(page: Page, url: string, data: Record<string, unknown>) {
@@ -66,4 +67,78 @@ test('a day picked with the keyboard is logged, a period is stored, and other da
 	await page.setViewportSize({ width: 390, height: 844 });
 	await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(12, 20, 28)');
 	expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+test('This month brings back the month of today with today as the calendar tab stop', async ({ page, profile }) => {
+	void profile;
+	await page.goto('/?lang=en');
+	await page.getByRole('link', { name: 'Cycle', exact: true }).click();
+	const calendar = page.locator('table.cal');
+	await expect(calendar).toHaveAttribute('aria-busy', 'false');
+	const month = await page.locator('#cy-month').textContent();
+	await page.getByRole('button', { name: 'Previous month' }).click();
+	await expect(page.locator('#cy-month')).not.toHaveText(month ?? '');
+	await page.getByRole('button', { name: 'This month', exact: true }).click();
+	await expect(page.locator('#cy-month')).toHaveText(month ?? '');
+	const stop = calendar.locator('button[tabindex="0"]');
+	await expect(stop).toHaveCount(1);
+	await expect(stop).toHaveClass(/today/);
+	await stop.focus();
+	await expect(stop).toBeFocused();
+});
+
+// A file whose rows are long and differ from what is stored: a phone still fits the page, the
+// conflict choices and the reason stay reachable, and every value shows on both sides.
+test('a long import preview with conflicts fits a phone', async ({ page, profile }) => {
+	await create(page, profile + '/cycle/intervals', {
+		start_on: '2025-09-01', end_on: '2025-09-30', start_precision: 'month', end_precision: 'month', classification: 'reported'
+	});
+	await create(page, profile + '/cycle', { date: '2025-10-02', flow: 'light', pain: null, symptoms: [], note: 'Note A' });
+	const long = 'Synthetic-note-without-spaces-'.repeat(30);
+	const csv = ['record,date,flow,note,start,end,date_basis']
+		.concat(['day,2025-10-02,light,Note B,,,'])
+		.concat(['period,,,,2025-09-03,2025-09-07,recorded'])
+		.concat(Array.from({ length: 40 }, (_, i) => `day,2025-11-${String(i % 28 + 1).padStart(2, '0')},medium,${long}${i},,,`).slice(0, 28))
+		.join('\n');
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto('/?lang=en');
+	await page.getByRole('link', { name: 'Cycle', exact: true }).click();
+	const card = page.getByRole('region', { name: 'Import and download' });
+	await card.locator('input[type=file]').setInputFiles({ name: 'synthetic-cycle.csv', mimeType: 'text/csv', buffer: Buffer.from(csv, 'utf8') });
+	await expect(card.getByText('Note: Note B', { exact: true })).toBeVisible();
+	await expect(card.getByText('Note: Note A', { exact: true })).toBeVisible();
+	await expect(card.getByText(/September 2025/).first()).toBeVisible();
+
+	const choice = card.getByRole('group', { name: /line 2/i });
+	await choice.getByRole('radio', { name: "The file's values replace it" }).check();
+	await card.getByRole('group', { name: /line 3/i }).getByRole('radio', { name: 'The stored record stays' }).check();
+	const confirm = card.getByRole('button', { name: 'Import', exact: true });
+	await expect(confirm).toBeDisabled();
+	await card.getByRole('textbox', { name: 'Why the stored values are replaced' }).fill('Synthetic correction');
+	await expect(confirm).toBeEnabled();
+	await confirm.scrollIntoViewIfNeeded();
+	await expect(confirm).toBeInViewport();
+	expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+	const box = await card.boundingBox();
+	expect(box && box.x + box.width).toBeLessThanOrEqual(390);
+});
+
+test('another profile never keeps the previous profile\'s file', async ({ page, profile }) => {
+	void profile;
+	const other = 'cycle-' + crypto.randomUUID().slice(0, 8);
+	await create(page, '/api/household/profiles', { slug: other, display_name: 'Robin Demo', role: 'guardian', relationship: 'other' });
+	try {
+		await page.goto('/?lang=en');
+		await page.getByRole('link', { name: 'Cycle', exact: true }).click();
+		const card = page.getByRole('region', { name: 'Import and download' });
+		await card.locator('input[type=file]').setInputFiles({ name: 'synthetic-cycle.csv', mimeType: 'text/csv', buffer: Buffer.from('date,flow\n2025-10-02,light\n', 'utf8') });
+		await expect(card.getByRole('button', { name: 'Import', exact: true })).toBeVisible();
+		await page.getByRole('button', { name: 'Robin Demo', exact: true }).click();
+		await expect(page.locator('.sub')).toHaveText('Robin Demo');
+		await expect(card.getByText('synthetic-cycle.csv')).toHaveCount(0);
+		await expect(card.getByRole('button', { name: 'Import', exact: true })).toHaveCount(0);
+	} finally {
+		const deleted = await page.request.delete('/api/profiles/' + other, { params: { confirm: other } });
+		expect(deleted.ok(), await deleted.text()).toBe(true);
+	}
 });

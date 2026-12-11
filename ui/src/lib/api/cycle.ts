@@ -90,6 +90,9 @@ export interface ImportRow {
 	existing: Record<string, unknown> | null;
 	problems: { code: string; field: string | null; message: string }[];
 	ignored: string[];
+	/** Other lines that would write to the same stored record (the first few), and how many more. */
+	same_record?: number[];
+	same_record_more?: number;
 }
 
 export interface ImportPlan {

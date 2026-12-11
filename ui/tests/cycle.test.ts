@@ -4,6 +4,7 @@ import type { CycleEntry, CyclePeriod, ImportPlan } from '../src/lib/api/cycle.t
 import {
 	addDays,
 	bound,
+	codedText,
 	conflictLines,
 	dayState,
 	entriesByDay,
@@ -13,7 +14,10 @@ import {
 	monthOf,
 	painIsValid,
 	periodCycles,
+	replaceClashes,
+	rowValues,
 	shiftMonth,
+	stepMonth,
 	storedBound,
 	writes
 } from '../src/routes/cycle/cycle.ts';
@@ -120,4 +124,65 @@ test('cycles run between period starts, newest first, and a long stretch is a ga
 			['2026-01-01', 215, true, true]
 		]
 	);
+});
+
+// Fake words: a key shows as itself, with its values, so a test sees which label was chosen.
+const words = {
+	// a key with no words comes back as itself, as the i18n module does
+	t: (k: string) => (k === 'cy_err_not_a_code' ? k : `[${k}]`),
+	tf: (k: string, v: Record<string, string | number>) => `${k}(${Object.entries(v).map(([a, b]) => `${a}=${b}`).join(';')})`,
+	locale: 'en-US'
+};
+
+test('This month shows today\'s month with today selected, so the calendar keeps its tab stop', () => {
+	assert.deepEqual(stepMonth('2026-07', 0, '2026-09-14'), { month: '2026-09', selected: '2026-09-14' });
+	assert.deepEqual(stepMonth('2026-07', -1, '2026-09-14'), { month: '2026-06', selected: '2026-06-01' });
+	assert.deepEqual(stepMonth('2026-12', 1, '2026-09-14'), { month: '2027-01', selected: '2027-01-01' });
+});
+
+test('a preview row shows every value in the page\'s words, the note included', () => {
+	const day = rowValues({ date: '2026-09-02', flow: 'medium', pain: 3, symptoms: ['cramps'], note: 'Note B' }, words);
+	assert.deepEqual(day, ['Sep 2, 2026', '[cy_flow_medium]', 'cy_pain_value(n=3)', '[cy_sym_cramps]', 'cy_note_value(text=Note B)']);
+	const stored = rowValues({ id: 'x', date: '2026-09-02', flow: 'medium', pain: 3, symptoms: ['cramps'], note: 'Note A' }, words);
+	assert.notDeepEqual(day, stored, 'a change of note alone shows on both sides');
+	const period = rowValues(
+		{ start_on: '2026-09-01', end_on: '2026-09-30', start_precision: 'month', end_precision: 'month', classification: 'reported' },
+		words
+	);
+	assert.deepEqual(period, ['cy_period_range(start=September 2026;end=September 2026)', '[cy_basis_reported]']);
+	assert.deepEqual(rowValues({ start_on: '2019-01-01', end_on: null, start_precision: 'year', end_precision: null, classification: 'recorded' }, words), [
+		'cy_period_open(start=2019)',
+		'[cy_basis_recorded]'
+	]);
+	assert.deepEqual(rowValues(null, words), []);
+});
+
+test('coded refusals read in the page\'s words, with the values they name', () => {
+	assert.equal(
+		codedText('period_overlap', { start_on: '2026-09-01', end_on: null, start_precision: 'month', end_precision: null }, words),
+		'cy_period_overlap_at(range=cy_period_open(start=September 2026))'
+	);
+	assert.equal(codedText('csv_too_large', { max_kb: 1024 }, words), 'cy_err_csv_too_large(kb=1024;rows=0;line=0;column=;lines=)');
+	assert.equal(codedText('one_replacement', { lines: [3, 5] }, words), 'cy_err_one_replacement(kb=0;rows=0;line=0;column=;lines=3, 5)');
+	assert.equal(codedText('not_a_code', {}, words), null);
+});
+
+test('two rows may not both change one stored record', () => {
+	const row = (line: number, action: 'conflict' | 'corroborate' | 'new', id?: string) => ({
+		line,
+		record: 'period' as const,
+		item_id: null,
+		action,
+		values: {},
+		existing: id ? { id } : null,
+		problems: [],
+		ignored: [],
+		same_record: id ? [] : undefined
+	});
+	const plan = { sha256: '', columns: [], unknown_columns: [], fingerprint: '', counts: {} as ImportPlan['counts'],
+		rows: [row(2, 'conflict', 'p1'), row(3, 'conflict', 'p1'), row(4, 'corroborate', 'p2'), row(5, 'conflict', 'p2'), row(6, 'new')] } as ImportPlan;
+	assert.deepEqual(replaceClashes(plan, { 2: 'replace', 3: 'keep' }), []);
+	assert.deepEqual(replaceClashes(plan, { 2: 'replace', 3: 'replace' }), [[2, 3]]);
+	assert.deepEqual(replaceClashes(plan, { 5: 'replace' }), [[4, 5]]);
+	assert.deepEqual(replaceClashes(plan, { 5: 'keep' }), []);
 });
