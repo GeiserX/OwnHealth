@@ -68,6 +68,23 @@ async function addRelative(page: Page, c: (typeof CASES)[number], name: string, 
 	await expect(form).toBeHidden();
 }
 
+// Every profile a test adds is deleted after it. Left in place, they piled up (about 80 after a few
+// repeats), and the Settings and Home pages grew too slow to answer under load. The run uses one
+// worker, so a profile that was not there before the test is one this test added.
+const householdSlugs = async (page: Page) =>
+	((await (await page.request.get('/api/household')).json()) as { profiles: { slug: string }[] }).profiles.map((p) => p.slug);
+let existing = new Set<string>();
+test.beforeEach(async ({ page }) => {
+	existing = new Set(await householdSlugs(page));
+});
+test.afterEach(async ({ page }) => {
+	for (const slug of await householdSlugs(page)) {
+		if (existing.has(slug)) continue;
+		const res = await page.request.delete(`/api/profiles/${slug}`, { params: { confirm: slug } });
+		expect(res.ok(), await res.text()).toBe(true);
+	}
+});
+
 for (const c of CASES) {
 	test(`the Add relative form explains the name, offers a sister or brother and starts over, in ${c.lang}`, async ({ page }) => {
 		const errors: string[] = [];
