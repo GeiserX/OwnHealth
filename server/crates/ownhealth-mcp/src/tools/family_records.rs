@@ -27,8 +27,9 @@ pub static SPEC: ToolSpec = ToolSpec {
     name: "get_family_history",
     title: "Family history",
     description: "Read a profile's family history: relatives, parent-link pedigree edges, or derived \
-clinical family patterns. Use staged_evidence to find files you uploaded for an ancestor. Sensitive branches and evidence \
-are visible only with read:sensitive.",
+clinical family patterns. Use staged_evidence to find files you uploaded for an ancestor. For one shared relative \
+(id from members), evidence says where each fact comes from, whether files disagree, and the claims that report, document or \
+dispute it; revisions lists its change sets, newest first. Sensitive branches and evidence are visible only with read:sensitive.",
     input_schema,
     any_scope: &["read:records"],
     all_scopes: &[],
@@ -42,7 +43,7 @@ fn input_schema() -> Value {
         ("profile".into(), v2::id_schema()),
         (
             "view".into(),
-            json!({"enum": ["members", "pedigree", "patterns", "staged_evidence"], "default": "members"}),
+            json!({"enum": ["members", "pedigree", "patterns", "staged_evidence", "evidence", "revisions"], "default": "members"}),
         ),
         ("id".into(), v2::id_schema()),
         (
@@ -63,7 +64,7 @@ pub fn data_schema() -> Value {
         "type": "object",
         "required": ["view", "items"],
         "properties": {
-            "view": {"enum": ["members", "pedigree", "patterns", "staged_evidence"]},
+            "view": {"enum": ["members", "pedigree", "patterns", "staged_evidence", "evidence", "revisions"]},
             "items": {
                 "type": "array",
                 "items": {"type": "object"},
@@ -256,7 +257,7 @@ fn member_version(secret: &str, principal: &access::Principal, row: &Member) -> 
     }
 }
 
-fn evidence_handle(secret: &str, principal: &access::Principal, id: Uuid) -> String {
+pub(super) fn evidence_handle(secret: &str, principal: &access::Principal, id: Uuid) -> String {
     v2::record_handle(secret, principal, "family_ancestor_document", id)
 }
 
@@ -462,7 +463,7 @@ fn strip_page_keys(mut data: Map<String, Value>) -> Map<String, Value> {
     data
 }
 
-fn page<K: Ord + Serialize + DeserializeOwned>(
+pub(super) fn page<K: Ord + Serialize + DeserializeOwned>(
     call: &Call<'_>,
     view: &str,
     mut items: Vec<(K, Value)>,
@@ -537,7 +538,7 @@ async fn staged_evidence(call: &mut Call<'_>, cutoff: DateTime<Utc>) -> ToolResu
 
 pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     let view = call.arg_str("view").unwrap_or("members").to_string();
-    if call.args.contains_key("id") && view != "members" {
+    if call.args.contains_key("id") && view != "members" && !super::family_shared::VIEWS.contains(&view.as_str()) {
         return Err(v2::bad_input().into());
     }
     if call.args.contains_key("depth") && view != "pedigree" {
@@ -546,6 +547,9 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     let cutoff = call.as_of.at_utc().unwrap_or_else(Utc::now);
     if view == "staged_evidence" {
         return staged_evidence(call, cutoff).await;
+    }
+    if super::family_shared::VIEWS.contains(&view.as_str()) {
+        return super::family_shared::view(call, &view).await;
     }
     let depth = match call.args.get("depth") {
         Some(v) => {

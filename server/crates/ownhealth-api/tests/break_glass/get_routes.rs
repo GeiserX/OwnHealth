@@ -69,6 +69,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/family/documents",
     "/profiles/{p}/family/evidence",
     "/profiles/{p}/family/{id}/documents/{doc}",
+    "/profiles/{p}/family/{id}/shared",
+    "/profiles/{p}/family/{id}/shared/history",
     "/profiles/{p}/gaps",
     "/profiles/{p}/gaps/{key}/letter.pdf",
     "/profiles/{p}/genome",

@@ -84,6 +84,7 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
         .map(|domain| (domain.kind, *domain))
         .collect();
     domains.insert("appointment", &super::care_plans::APPOINTMENT);
+    domains.insert("family_claim", &super::family_shared::CLAIM_DOMAIN);
     domains.insert("family_edge", &super::family_records::EDGE_DOMAIN);
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
     domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);

@@ -18,6 +18,7 @@ pub mod due;
 pub mod export;
 pub mod family;
 pub mod family_history;
+pub mod family_shared;
 pub mod gaps;
 pub mod genome;
 pub mod ice;
@@ -63,6 +64,7 @@ pub fn all() -> Router<Runtime> {
         .merge(export::router())
         .merge(family::router())
         .merge(family_history::router())
+        .merge(family_shared::router())
         .merge(gaps::router())
         .merge(genome::router())
         .merge(genome::couple::router())

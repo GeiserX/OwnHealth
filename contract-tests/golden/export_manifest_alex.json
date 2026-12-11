@@ -14,6 +14,7 @@
     "ownhealth/cycle_entry": "int",
     "ownhealth/document": "int",
     "ownhealth/family_ancestor_document": "int",
+    "ownhealth/family_claim": "int",
     "ownhealth/family_edge": "int",
     "ownhealth/family_member_document": "int",
     "ownhealth/genome_dataset": "int",

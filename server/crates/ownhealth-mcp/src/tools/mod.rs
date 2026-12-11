@@ -14,6 +14,7 @@ pub mod care_plans;
 pub mod change;
 pub mod drug;
 pub mod family_records;
+pub mod family_shared;
 pub mod genome;
 pub mod genome_comparisons;
 pub mod observations;

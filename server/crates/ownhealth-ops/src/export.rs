@@ -615,6 +615,39 @@ pub async fn export_profile<W: Write + Seek>(
     }
     counts.insert("DocumentReference".into(), json!(docs.len() + shared_docs.len()));
     counts.insert("ownhealth/family_ancestor_document".into(), json!(shared_docs.len()));
+    // what supports or disputes each fact of the shared relatives this profile shows; a claim on a
+    // withdrawn file goes with the file
+    let claims = sqlx::query(
+        "select c.id, c.ancestor_id, m.member_id, c.unit, c.assertion, c.document_id, c.note, c.added_at
+         from family_claim c
+         join family_link_visible m on m.ancestor_id = c.ancestor_id
+         join family_ancestor a on a.id = m.ancestor_id
+         join profile p on p.id = m.profile_id and p.household_id = a.household_id
+         left join family_ancestor_document d on d.id = c.document_id
+         where m.profile_id = $1 and c.withdrawn_in is null and (c.document_id is null or d.revoked_at is null)
+         order by c.added_in, c.id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let claim_lines = "ownhealth/family_claim.ndjson";
+    w.touch(claim_lines);
+    for row in &claims {
+        w.line(
+            claim_lines,
+            &json!({
+                "id": row.try_get::<Uuid, _>("id")?,
+                "ancestor_id": row.try_get::<Uuid, _>("ancestor_id")?,
+                "family_member_id": row.try_get::<Uuid, _>("member_id")?,
+                "field": row.try_get::<String, _>("unit")?,
+                "assertion": row.try_get::<String, _>("assertion")?,
+                "document_id": row.try_get::<Option<Uuid>, _>("document_id")?,
+                "note": row.try_get::<Option<String>, _>("note")?,
+                "added_at": py_isoformat_utc(&row.try_get::<DateTime<Utc>, _>("added_at")?),
+            }),
+        )?;
+    }
+    counts.insert("ownhealth/family_claim".into(), json!(claims.len()));
     let exported_docs: HashSet<Uuid> = docs.iter().map(|d| d.0).collect();
     // A family proposal can name shared evidence as well as the profile's own documents.
     let mut exported_evidence = exported_docs.clone();
