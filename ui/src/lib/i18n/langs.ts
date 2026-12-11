@@ -40,6 +40,14 @@ export const LANGS = [
 
 export type Lang = (typeof LANGS)[number]['code'];
 
+/** The registry languages written right to left (none yet). The page's `dir` follows it. */
+export const RTL: readonly string[] = [];
+
+/** The writing direction of a language, for `<html dir>`. */
+export function dirOf(lang: string): 'ltr' | 'rtl' {
+	return RTL.includes(lang) ? 'rtl' : 'ltr';
+}
+
 /** The languages MCP speaks (`api_token.lang`), es and en whatever LANGS holds (server `MCP_LANGS`). */
 export type McpLang = 'es' | 'en';
 

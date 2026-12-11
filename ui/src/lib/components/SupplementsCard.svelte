@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Mockup screen #drug-check, the Supplements card: every supplement with a photo of its label and the
 	// decision the person recorded on it (keep, stop, do not buy again) with their reason. The decision is
 	// the person's own choice, stored as a new version of the record; the app never suggests one.
@@ -155,8 +156,8 @@
 						</button>
 					</div>
 					{#if deciding?.id === r.id}
-						<form class="p2form decide" onsubmit={(e) => saveDecision(e, r)}>
-							<label>{t('med_sup_reason')}<input class="p2in" bind:this={reasonInput} bind:value={reason} maxlength="500" onkeydown={(e) => e.key === 'Escape' && (deciding = null)} /></label>
+						<form use:appForm class="p2form decide" onsubmit={(e) => saveDecision(e, r)}>
+							<label>{t('med_sup_reason')}<input autocomplete="off" class="p2in" bind:this={reasonInput} bind:value={reason} maxlength="500" onkeydown={(e) => e.key === 'Escape' && (deciding = null)} /></label>
 							<div class="p2row">
 								<button class="btn pri sm" type="submit" disabled={!!busy[r.id]}>{t('med_sup_save')}</button>
 								<button class="btn sm" type="button" onclick={() => (deciding = null)}>{t('i2_cancel')}</button>

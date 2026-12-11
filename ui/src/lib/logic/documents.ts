@@ -19,3 +19,21 @@ export function documentYears<D extends { evidence_day?: string | null }>(rows: 
 	}
 	return [...out];
 }
+
+/**
+ * Whether the import-review page opens its upload panel now for the profile on screen. It opens once
+ * per profile, when that profile's own queue has come back empty: a queue still on its way, or the one
+ * of the profile before (shown until the new one arrives), decides nothing. `shown` holds the profiles
+ * already decided, so coming back to one never opens its panel again; a profile is added to it here.
+ */
+export function uploadStartsOpen(
+	shown: Set<string>,
+	slug: string,
+	queue: { slug: string; items: readonly unknown[] } | null,
+	loading: boolean,
+	openingDocument: boolean
+): boolean {
+	if (!slug || shown.has(slug) || !queue || loading || queue.slug !== slug) return false;
+	shown.add(slug);
+	return !queue.items.length && !openingDocument;
+}

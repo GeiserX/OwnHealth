@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Settings: the household's weekly ClinVar check (source kind `clinvar`). On by itself once a genome
 	// is imported; the switch turns it on or off, and a local file serves a server without internet.
 	// It is one inbox source, so its health also shows on the Inbox screen.
@@ -102,7 +103,7 @@
 			</div>
 			{#if status === 'out' && src.last_error}<div class="err" role="status">{errText(new Error(src.last_error))}</div>{/if}
 		{/if}
-		<form class="path" onsubmit={save}>
+		<form use:appForm class="path" onsubmit={save}>
 			<label for="cvs-path" style="font-size:12px">{t('gen_cv_set_path')}</label>
 			<div class="p2row">
 				<input id="cvs-path" class="p2in mono" bind:value={path} disabled={busy} oninput={() => ((typed = true), (saved = false))} placeholder="/srv/clinvar/clinvar.vcf.gz" autocomplete="off" spellcheck="false" aria-describedby="cvs-path-d" aria-invalid={error?.raw === path.trim() ? true : undefined} />

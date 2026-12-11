@@ -71,7 +71,7 @@
 	<div class="copy-field">
 		<label for={id}>{label}</label>
 		<div class="copy-row">
-			<textarea {id} class="mono" rows="2" {value} readonly spellcheck="false"></textarea>
+			<textarea autocomplete="off" {id} class="mono" rows="2" {value} readonly spellcheck="false"></textarea>
 			<button class="btn sm" aria-label={copyLabel} onclick={() => {
 				const field = document.getElementById(id);
 				if (field instanceof HTMLTextAreaElement) void copy(field);

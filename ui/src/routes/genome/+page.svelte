@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Mockup screen #genome: findings imported from OwnGenome, with evidence levels, call_state, and
 	// sensitive findings behind the profile's consent switch. OwnHealth runs no genome engine.
 	import '#lib/components/pages2/pages2.css';
@@ -166,9 +167,9 @@
 </div>
 
 {#if lookupOpen && prof}
-	<form class="card p2row" style="margin-bottom:12px" onsubmit={(e) => { e.preventDefault(); lookup.run(() => lookupVariant(prof.slug, rsid.trim()) as Promise<Lookup>); }} use:focusOnOpen={{ oncancel: () => (lookupOpen = false) }}>
+	<form use:appForm class="card p2row" style="margin-bottom:12px" onsubmit={(e) => { e.preventDefault(); lookup.run(() => lookupVariant(prof.slug, rsid.trim()) as Promise<Lookup>); }} use:focusOnOpen={{ oncancel: () => (lookupOpen = false) }}>
 		<label for="rsid" class="dim">rsID</label>
-		<input id="rsid" class="p2in mono" bind:value={rsid} placeholder="rs4244285" required pattern="rs\d+" />
+		<input id="rsid" class="p2in mono" bind:value={rsid} placeholder="rs4244285" required pattern="rs\d+" data-hint="fv_rsid" autocomplete="off" spellcheck="false" />
 		<button class="btn sm pri" type="submit" disabled={lookup.loading}>{t('i2_lookup_go')}</button>
 		<span class="dim" style="font-size:11.5px">{t('i2_lookup_d')}</span>
 		{#if lookup.error}
@@ -241,7 +242,8 @@
 	{#if grid.length}
 		<section class="card pgxgrid" aria-labelledby="pgx-grid-h">
 			<div class="gh"><h2 id="pgx-grid-h">{t('gen_grid_t')}</h2><span class="dim">{t('gen_grid_d')}</span></div>
-			{#if staleNote}<div class="stalenote" role="note"><span class="pill p-stale"><i aria-hidden="true"></i>{t('gen_stale')}</span><span class="muted">{staleNote} {staleStepsText[0]}{#if staleStepsText.length > 1}<code class="mono">{RECHECK}</code>{staleStepsText.slice(1).join(RECHECK)}{/if} {#each staleSteps as s, i (s.step)}{i ? ', ' : ''}<a href={s.cite} target="_blank" rel="noopener">{s.step} {s.name}</a>{/each}.</span></div>{/if}
+			<!-- The plain sentence first; which release, the OwnGenome command and its steps under "How". -->
+			{#if staleNote}<div class="stalenote" role="note"><span class="pill p-stale"><i aria-hidden="true"></i>{t('gen_stale')}</span><span class="muted">{t('gen_stale_plain')}<details class="stalehow"><summary>{t('gen_stale_how')}</summary>{staleNote} {staleStepsText[0]}{#if staleStepsText.length > 1}<code class="mono">{RECHECK}</code>{staleStepsText.slice(1).join(RECHECK)}{/if} {#each staleSteps as s, i (s.step)}{i ? ', ' : ''}<a href={s.cite} target="_blank" rel="noopener">{s.step} {s.name}</a>{/each}.</details></span></div>{/if}
 			{#if grid.some((r) => r.actionable)}<div class="glegend dim"><span class="swatch" aria-hidden="true"></span>{t('gen_grid_legend')}</div>{/if}
 			<ul class="ggrid">
 				{#each grid as r (r.gene)}
@@ -431,6 +433,10 @@
 	}
 	.stalenote .pill {
 		flex: none;
+	}
+	.stalehow summary {
+		cursor: pointer;
+		color: var(--accent);
 	}
 	.stalenote code {
 		white-space: nowrap;
