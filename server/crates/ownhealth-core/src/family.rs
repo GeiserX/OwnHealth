@@ -26,6 +26,7 @@ use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
 use crate::provenance::{SrcIn, SrcRef, ensure_src};
 
 pub mod ancestors;
+pub mod claims;
 pub mod gate;
 pub mod intake;
 pub mod resolve;
