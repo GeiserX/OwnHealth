@@ -19,8 +19,8 @@ export const FIELDS: Record<EntryKind, Field[]> = {
 		['strength', 'me_f_strength', 'text', false],
 		['dose_text', 'me_f_dose', 'text', false],
 		['schedule_text', 'med_f_schedule', 'text', false],
-		['started', 'me_f_start', 'date', false],
-		['stopped', 'me_f_stop', 'date', false],
+		['started', 'me_f_start_lbl', 'date', false],
+		['stopped', 'me_f_stop_lbl', 'date', false],
 		['prescriber', 'med_f_prescriber', 'text', false],
 		['reason_text', 'med_f_reason', 'text', false]
 	],

@@ -88,6 +88,11 @@
 	});
 	// The days the measurement charts really show: a year opened by the scores is cut to the longest series.
 	const mDays = $derived(measurementDays(days, span));
+	// The newest sample of any device, and whether it is older than the window on screen: then every
+	// chart is empty although the devices have data, and the page says where the data is.
+	const newest = $derived(devices.map((d) => d.last_sample as string).sort().at(-1) ?? null);
+	const windowEmpty = $derived(newest != null && Date.now() - Date.parse(newest) > mDays * 86_400_000);
+	const dayText = (iso: string) => new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium' }).format(new Date(iso));
 	// An HRV chart of fewer days than the summary read may have another best source (scores.ts
 	// needsWindowRead): one more summary read of those days, keyed so an older answer is never drawn.
 	const wv = new Loader<WearableMetric[]>();
@@ -180,8 +185,17 @@
 {:else if w.error}
 	<div class="card"><NotReady error={w.error} onretry={load} /></div>
 {:else if w.data && !w.data.metrics.length}
-	<div class="card"><div class="empty">{t('h1_w_none')}</div></div>
+	<div class="card">
+		<div class="empty">
+			{t('h1_w_none')}
+			<div class="p2row" style="justify-content:center;margin-top:10px">
+				<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
+				<a class="btn sm" href="/connections/wearables">{t('h1_w_connect')}</a>
+			</div>
+		</div>
+	</div>
 {:else if w.data}
+	{#if windowEmpty && newest}<div class="banner" role="status">{tf('h1_w_old', { n: mDays, d: dayText(newest) })}</div>{/if}
 	<div class="devs">
 		{#each devices as d (d.source_id)}
 			<div class="dev">

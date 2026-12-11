@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Family (mockup screen #family): the household's profiles, the profile switcher and the grant matrix.
 	// Profiles come from GET /me; the full matrix from GET /household (lane G). Pedigree and hints are
 	// v0.3. Break-glass (v1.0): the owner of the profile on screen names emergency contacts and decides
@@ -168,12 +169,12 @@
 </div>
 
 {#if form === 'relative'}
-	<form class="card p2form" style="margin-bottom:12px" onsubmit={saveRelative} aria-labelledby="fm-rel-h" use:focusOnOpen={{ oncancel: closeForm }}>
+	<form use:appForm class="card p2form" style="margin-bottom:12px" onsubmit={saveRelative} aria-labelledby="fm-rel-h" use:focusOnOpen={{ oncancel: closeForm }}>
 		<h3 id="fm-rel-h">{t('fm_add')}<span class="r">{t('fm_add_d')}</span></h3>
 		<!-- the name and its hints stay one column, so they stay together when the row wraps on a narrow screen -->
 		<div class="p2row" style="align-items:flex-start">
 			<div style="flex:1;min-width:180px;display:grid;gap:4px">
-				<label>{t('fm_name')}<input class="p2in" bind:value={nr.display_name} required maxlength="80" aria-describedby={sameName ? 'fm-name-d fm-same' : 'fm-name-d'} /></label>
+				<label>{t('fm_name')}<input autocomplete="off" class="p2in" bind:value={nr.display_name} required maxlength="80" aria-describedby={sameName ? 'fm-name-d fm-same' : 'fm-name-d'} /></label>
 				<div class="note" id="fm-name-d">{t('pid_hint_rel')}</div>
 				{#if sameName}<div class="note" id="fm-same" style="color:var(--watch)">{t('fm_same_name')}</div>{/if}
 			</div>
@@ -196,17 +197,17 @@
 					<option value="">—</option><option value="female">{t('i2_sex_f')}</option><option value="male">{t('i2_sex_m')}</option><option value="unknown">{t('i2_sex_u')}</option>
 				</select>
 			</label>
-			<label>{t('i2_country')}<input class="p2in" bind:value={nr.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
+			<label>{t('i2_country')}<input autocomplete="off" class="p2in" bind:value={nr.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
 		</div>
 		<div class="note">{t('fm_role_d')}</div>
 		{#if error?.where === 'relative'}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
 		<div class="p2row"><button class="btn pri" type="submit" disabled={busy}>{t('fm_add_save')}</button><button class="btn" type="button" onclick={closeForm}>{t('i2_cancel')}</button></div>
 	</form>
 {:else if form === 'invite'}
-	<form class="card p2form" style="margin-bottom:12px" onsubmit={sendInvite} aria-labelledby="fm-inv-h" use:focusOnOpen={{ oncancel: closeForm }}>
+	<form use:appForm class="card p2form" style="margin-bottom:12px" onsubmit={sendInvite} aria-labelledby="fm-inv-h" use:focusOnOpen={{ oncancel: closeForm }}>
 		<h3 id="fm-inv-h">{t('fm_invite')}<span class="r">{t('fm_inv_d')}</span></h3>
 		<div class="p2row">
-			<label style="flex:1;min-width:180px">{t('fm_name')}<input class="p2in" bind:value={inv.display_name} required maxlength="80" /></label>
+			<label style="flex:1;min-width:180px">{t('fm_name')}<input autocomplete="off" class="p2in" bind:value={inv.display_name} required maxlength="80" /></label>
 			<label>{t('fm_lang')}
 				<select class="p2in" bind:value={inv.locale}>{#each LANGS as l (l.code)}<option value={l.code}>{l.name}</option>{/each}</select>
 			</label>

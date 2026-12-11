@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Enter a value or a record by hand (observation, current medication, condition, allergy, vaccine, visit,
 	// procedure), or correct a record: a correction is stored as a new version with a reason, the old one stays.
 	// A form that offers several kinds keeps what was typed in each while the person switches between them.
@@ -271,7 +272,7 @@
 	}
 </script>
 
-<form class="p2form" onsubmit={save} use:focusOnOpen={{ oncancel }} aria-label={stopping ? t('me_no_longer') : correcting ? t('me_correct') : t('me_add')}>
+<form use:appForm class="p2form" onsubmit={save} use:focusOnOpen={{ oncancel }} aria-label={stopping ? t('me_no_longer') : correcting ? t('me_correct') : t('me_add')}>
 	{#if !correcting && kinds.length > 1}
 		<div class="seg" role="group" aria-label={t('me_kind')}>
 			{#each kinds as k (k)}<button type="button" class:on={k === kind} aria-pressed={k === kind} disabled={busy} onclick={() => pick(k)}>{kindName(k)}</button>{/each}
@@ -295,7 +296,7 @@
 			{@const timeInvalid = k === 'time' && observationTime === null}
 			<div>
 				<label
-					>{t(key)}{#if isValue(k)}<input
+					>{t(key)}{#if isValue(k)}<input autocomplete="off"
 							bind:this={valueInput}
 							class="p2in"
 							type="text"
@@ -304,7 +305,7 @@
 							maxlength={MANUAL_RESULT_MAX_LENGTH}
 							oninput={checkValue}
 							aria-describedby="{uid}-val-hint"
-						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+						/>{:else}<input autocomplete="off" class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
 				{#if isValue(k)}
 					<div class="dim mehint" id="{uid}-val-hint">{t('me_val_hint')}</div>
@@ -351,24 +352,24 @@
 		<div class="mefields">
 			{#if refMode === 'number'}
 				<div>
-					<label>{t('me_f_ref_low')}<input class="p2in" type="text" inputmode="decimal" bind:value={f.ref_low} aria-invalid={Boolean(refLowErr) || undefined} aria-describedby={refLowErr ? `${uid}-ref-low-err` : undefined} /></label>
+					<label>{t('me_f_ref_low')}<input autocomplete="off" class="p2in" type="text" inputmode="decimal" bind:value={f.ref_low} aria-invalid={Boolean(refLowErr) || undefined} aria-describedby={refLowErr ? `${uid}-ref-low-err` : undefined} /></label>
 					{#if refLowErr}<div class="p2err" id="{uid}-ref-low-err" role="alert">{refLowErr}</div>{/if}
 				</div>
 				<div>
-					<label>{t('me_f_ref_high')}<input class="p2in" type="text" inputmode="decimal" bind:value={f.ref_high} aria-invalid={Boolean(refHighErr) || undefined} aria-describedby={refHighErr ? `${uid}-ref-high-err` : undefined} /></label>
+					<label>{t('me_f_ref_high')}<input autocomplete="off" class="p2in" type="text" inputmode="decimal" bind:value={f.ref_high} aria-invalid={Boolean(refHighErr) || undefined} aria-describedby={refHighErr ? `${uid}-ref-high-err` : undefined} /></label>
 					{#if refHighErr}<div class="p2err" id="{uid}-ref-high-err" role="alert">{refHighErr}</div>{/if}
 				</div>
 			{:else}
 				<div>
-					<label>{t('me_f_ref_text')}<input class="p2in" type="text" bind:value={f.ref_text} placeholder={t('me_ref_text_ph')} maxlength={MANUAL_RESULT_MAX_LENGTH} aria-invalid={Boolean(refTextErr) || undefined} aria-describedby={refTextErr ? `${uid}-ref-text-err` : undefined} /></label>
+					<label>{t('me_f_ref_text')}<input autocomplete="off" class="p2in" type="text" bind:value={f.ref_text} placeholder={t('me_ref_text_ph')} maxlength={MANUAL_RESULT_MAX_LENGTH} aria-invalid={Boolean(refTextErr) || undefined} aria-describedby={refTextErr ? `${uid}-ref-text-err` : undefined} /></label>
 					{#if refTextErr}<div class="p2err" id="{uid}-ref-text-err" role="alert">{refTextErr}</div>{/if}
 				</div>
 			{/if}
 		</div>
-		<label>{t('me_f_note')}<input class="p2in" bind:value={f.note} maxlength="4000" /></label>
+		<label>{t('me_f_note')}<input autocomplete="off" class="p2in" bind:value={f.note} maxlength="4000" /></label>
 	{/if}
 	{#if correcting}
-		<label>{t('me_reason')}<input class="p2in" bind:value={reason} required maxlength="500" /></label>
+		<label>{t('me_reason')}<input autocomplete="off" class="p2in" bind:value={reason} required maxlength="500" /></label>
 	{/if}
 	{#if error}<div class="p2err" role="alert">{error}</div>{/if}
 	<div class="p2row">

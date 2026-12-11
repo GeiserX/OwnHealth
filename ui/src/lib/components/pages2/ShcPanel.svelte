@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// SMART Health Card receive (slice 22): pasted shc:/ text, a .smart-health-card file or a photo of
 	// the QR code. The server fetches an issuer's keys only for a host the person said yes to here, and
 	// a verified card shows who signed it ("signed by <iss>"), never that the signer deserves trust.
@@ -126,7 +127,7 @@
 <section class="card shc" aria-label={t('shc_title')} bind:this={panel}>
 	<h3>{tf('shc_t', { name: profileName })}<span class="r">{t('shc_kinds')}</span></h3>
 	<label class="dim" for="shc-text" style="font-size:11.5px">{t('shc_paste_l')}</label>
-	<textarea id="shc-text" class="mono" rows="3" bind:value={text} placeholder="shc:/5676290952432060346029243740446031… · shlink:/eyJ1cmwiOi…" disabled={busy}></textarea>
+	<textarea autocomplete="off" id="shc-text" class="mono" rows="3" bind:value={text} placeholder="shc:/5676290952432060346029243740446031… · shlink:/eyJ1cmwiOi…" disabled={busy}></textarea>
 	<div class="p2row" style="margin-top:8px">
 		<button class="btn pri" onclick={read} disabled={busy || !text.trim()}>{isLink(text) ? t('shlr_read') : t('shc_read')}</button>
 		<button class="btn" onclick={() => fileEl?.click()} disabled={busy}>{t('shc_file')}</button>
@@ -138,7 +139,7 @@
 
 	{#if askingLink && link}
 		{#each asking as i (i.host)}
-			<form class="ask" aria-label={t('shlr_ask_t')} tabindex="-1" data-focus onsubmit={(e) => submitLink(e, i.host)}>
+			<form use:appForm class="ask" aria-label={t('shlr_ask_t')} tabindex="-1" data-focus onsubmit={(e) => submitLink(e, i.host)}>
 				<div style="font-weight:600">{t('shlr_ask_t')}</div>
 				{#if link.label}<div class="muted">{t('shlr_ask_label')} <span class="mono">{link.label}</span></div>{/if}
 				<div class="muted" style="margin-top:4px">{tf('shlr_ask_d', { host: i.host })}</div>
@@ -146,7 +147,7 @@
 				{#if retry}<div class="p2err" role="alert" style="margin-top:8px">{retry}</div>{/if}
 				{#if link.passcode}
 					<label class="dim" for="shl-passcode" style="font-size:11.5px;display:block;margin-top:8px">{t('shlr_passcode_l')}</label>
-					<input id="shl-passcode" type="password" autocomplete="off" bind:value={passcode} disabled={busy} />
+					<input id="shl-passcode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" bind:value={passcode} disabled={busy} />
 				{/if}
 				<div class="p2row" style="margin-top:8px">
 					<button class="btn pri" type="submit" disabled={busy || (link.passcode && !passcode)}>{tf('shlr_approve', { host: i.host })}</button>
@@ -181,7 +182,7 @@
 				<div class="dim" style="font-size:11.5px">{tf('shc_issued', { date: day(c.issued) })}{#if c.expires} · {tf('shc_expires', { date: day(c.expires) })}{/if}</div>
 			{/each}
 			<div style="margin-top:6px">{tf('shc_summary', { accepted: answer.summary.accepted, queued: answer.summary.queued, skipped: answer.summary.skipped })}</div>
-			{#if answer.link && receivedBefore(answer.documents)}<div class="dim" style="font-size:11.5px">{t('shlr_again')}{#if countsFromFirstImport(answer.documents)} {t('shlr_again_first')}{/if}</div>{/if}
+			{#if answer.link && receivedBefore(answer.documents)}<div class="dim" style="font-size:11.5px">{t('shlr_again')}{#if countsFromFirstImport(answer.documents)}{' '}{t('shlr_again_first')}{/if}</div>{/if}
 			{#each answer.not_imported ?? [] as n, k (k)}
 				<div class="dim" style="font-size:11.5px">{tf(notImportedKey(n.reason), { type: n.content_type })}</div>
 			{/each}
