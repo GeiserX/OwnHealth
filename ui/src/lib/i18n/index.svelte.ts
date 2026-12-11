@@ -1,12 +1,13 @@
 const browser = typeof window !== 'undefined';
 import type { Key } from './dict';
 import { dirOf, intlLocale, pickLang, tableOf, type Lang } from './langs';
+import { saved } from '#lib/storage';
 
 export type { Key, Lang };
 
 function initialLang(): Lang {
 	if (!browser) return 'en';
-	return pickLang(new URLSearchParams(location.search).get('lang'), localStorage.getItem('oh.lang'), navigator.language);
+	return pickLang(new URLSearchParams(location.search).get('lang'), saved.getItem('oh.lang'), navigator.language);
 }
 
 /** Current UI language. Read `i18n.lang`; change it with `setLang`. */
@@ -15,7 +16,7 @@ export const i18n = $state<{ lang: Lang }>({ lang: initialLang() });
 export function setLang(lang: Lang): void {
 	i18n.lang = lang;
 	if (browser) {
-		localStorage.setItem('oh.lang', lang);
+		saved.setItem('oh.lang', lang);
 		markPage(lang);
 	}
 }

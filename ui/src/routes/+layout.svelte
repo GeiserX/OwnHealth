@@ -17,6 +17,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import NotificationOutbox from '#lib/components/NotificationOutbox.svelte';
 	import { NOTICES_SHOWN } from '#lib/logic/breakglass';
+	import { saved } from '#lib/storage';
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
 	let { children }: { children: Snippet } = $props();
@@ -50,7 +51,7 @@
 	// No session, found by this load or by any call of a page (api/core.ts): the next login opens the
 	// unread notices again.
 	$effect(() => {
-		if (app.unauthenticated) localStorage.removeItem(NOTICES_SHOWN);
+		if (app.unauthenticated) saved.removeItem(NOTICES_SHOWN);
 	});
 
 	onMount(() => {
