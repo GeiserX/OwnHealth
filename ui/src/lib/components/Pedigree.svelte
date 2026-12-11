@@ -11,12 +11,16 @@
 		type FamilyCatalog,
 		type FamilyCondition,
 		type FamilyMember,
+		type FieldValue,
 		type MemberIn,
 		type Pedigree,
 		type Sex
 	} from '#lib/api/family';
 	import type { ProfileSummary } from '#lib/api/types';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
+	import SharedAncestor from '#lib/components/SharedAncestor.svelte';
+	import { compareEdits, composeDate, dateIsReal, editFieldKey, editValueText, factsOf, mergeEdits, monthNames, precisionOf, splitDate, type EditClash, type EditFacts, type EditField } from '#lib/logic/sharedAncestor';
+	import { intlLocale } from '#lib/i18n/langs';
 	import FamilyPatterns from '#lib/components/FamilyPatterns.svelte';
 	import FamilyHints from '#lib/components/FamilyHints.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
@@ -98,7 +102,19 @@
 		linkSession: ParentLinkSession;
 		conditions: FamilyCondition[];
 		sensitivity: string[];
+		// a date is kept as exact as the person knows it: a year, a month or a day
+		born_month: string;
+		born_day: number | null;
+		born_place: string;
+		death_year: number | null;
+		death_month: string;
+		death_day: number | null;
+		death_place: string;
+		notes: string;
+		/** Create (or turn this relative into) a shared ancestor of the household. */
+		shared: boolean;
 	}
+	const blankDetails = { born_month: '', born_day: null, born_place: '', death_year: null, death_month: '', death_day: null, death_place: '', notes: '', shared: false };
 	let editing = $state<FamilyMember | null>(null);
 	let draft = $state<Draft | null>(null);
 	let busy = $state(false);
@@ -107,7 +123,7 @@
 	let staleSharedDraft = $state(false);
 	const rels = $derived(catalog?.relationships ?? []);
 	// a new relative starts as a father, so the sex the relationship says is filled before anyone answers
-	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', selectedEdgeId: '', memberEdges: [], initialMemberId: null, addingLink: false, linkSession: { edgeId: null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null }, conditions: [], sensitivity: [] });
+	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', selectedEdgeId: '', memberEdges: [], initialMemberId: null, addingLink: false, linkSession: { edgeId: null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null }, conditions: [], sensitivity: [], ...blankDetails });
 	// The relationship says the sex of a father, a sister or a son: the form asks it only for one that
 	// does not (a sibling, a cousin), or when a stored value differs from what the relationship says.
 	// what the row being edited holds, when it keeps its relationship: a stored value the relationship
@@ -168,12 +184,49 @@
 				};
 			})(),
 			conditions: m.conditions.map((c) => ({ ...c })),
-			sensitivity: [...m.sensitivity]
+			sensitivity: [...m.sensitivity],
+			...detailsOf(m)
 		};
 		error = null;
 		confirming = false;
 	}
+	function detailsOf(m: FamilyMember) {
+		const b = splitDate(m.born_date, m.born_year);
+		const dd = splitDate(m.death_date);
+		return { born_month: b.month, born_day: b.day, born_place: m.born_place ?? '', death_year: dd.year, death_month: dd.month, death_day: dd.day, death_place: m.death_place ?? '', notes: m.notes ?? '', shared: !!m.shared };
+	}
+	const months = $derived(monthNames(intlLocale(lang)));
+	const bornDate = (d: Draft) => composeDate(d.born_year, d.born_month, d.born_day);
+	const deathDate = (d: Draft) => (d.deceased ? composeDate(d.death_year, d.death_month, d.death_day) : null);
+	/** The draft as the facts a clash compares. */
+	const draftFacts = (d: Draft): EditFacts =>
+		factsOf({
+			display_name: d.display_name,
+			sex_at_birth: d.sex_at_birth || null,
+			born_year: d.born_year,
+			born_date: bornDate(d),
+			born_place: d.born_place,
+			death_date: deathDate(d),
+			death_age: d.deceased ? d.death_age : null,
+			death_place: d.deceased ? d.death_place : '',
+			notes: d.notes,
+			conditions: d.conditions
+		});
+	// a shared relative may only be edited by its editors: everyone else reads it
+	const readOnly = $derived(!!editing?.shared && !editing.can_edit_shared);
+	// A save refused because someone else saved first: the fields both changed, to choose between.
+	let clash = $state<{ fresh: FamilyMember; mine: EditFacts; before: EditFacts; clashes: EditClash[]; theirsOnly: EditField[]; keepMine: Partial<Record<EditField, boolean>> } | null>(null);
+	// a new shared relative opens again once saved, so its files, links and claims can follow
+	let openAfterLoad = $state<string | null>(null);
+	$effect(() => {
+		const id = openAfterLoad;
+		if (id && fam.data?.items.some((i) => i.id === id)) {
+			openAfterLoad = null;
+			untrack(() => openEdit(id));
+		}
+	});
 	function close() {
+		clash = null;
 		draft = null;
 		staleSharedDraft = false;
 		editing = null;
@@ -198,42 +251,76 @@
 	}
 	function save(e: SubmitEvent) {
 		e.preventDefault();
+		submit(e.currentTarget as HTMLFormElement);
+	}
+	function submit(form: HTMLFormElement | null) {
 		const d = draft;
-		if (!d || staleSharedDraft) return;
+		if (!d || staleSharedDraft || readOnly) return;
 		// "required" only rejects an empty box: a detail that only repeats the kind's name says nothing either
 		const bad = d.conditions.findIndex((c) => detailMissing(c.kind, c.text, condNames(c.kind)));
 		if (bad >= 0) {
 			error = { text: t('fam_cond_name_only'), raw: '' };
-			(e.currentTarget as HTMLFormElement).querySelectorAll<HTMLInputElement>('.cond input.detail')[bad]?.focus();
+			form?.querySelectorAll<HTMLInputElement>('.cond input.detail')[bad]?.focus();
 			return;
 		}
+		if ((d.born_day != null && !d.born_month) || (d.deceased && d.death_day != null && !d.death_month)) {
+			error = { text: t('sa_day_needs_month'), raw: '' };
+			return;
+		}
+		if (!dateIsReal(bornDate(d)) || !dateIsReal(deathDate(d))) {
+			error = { text: t('sa_day_not_real'), raw: '' };
+			return;
+		}
+		const born = bornDate(d);
+		const death = deathDate(d);
+		const m = editing;
+		const shared = !!m?.shared;
 		const body: MemberIn = {
 			relationship: d.relationship,
 			display_name: d.display_name.trim() || null,
 			sex_at_birth: d.sex_at_birth || null,
 			born_year: d.born_year ?? null,
+			born_date: born,
+			born_precision: precisionOf(born),
+			born_place: d.born_place.trim() || null,
 			deceased: d.deceased,
 			death_age: d.deceased ? (d.death_age ?? null) : null,
+			death_date: death,
+			death_precision: precisionOf(death),
+			death_place: d.deceased ? d.death_place.trim() || null : null,
+			notes: d.notes.trim() || null,
 			conditions: d.conditions.map((c) => ({ ...c, text: c.text?.trim() || null, onset_age: c.onset_age ?? null })),
 			sensitivity: d.sensitivity,
-			linked_profile: d.linked_profile || null
+			// a shared relative has its own record: it never links to a profile
+			...(shared ? {} : { linked_profile: d.linked_profile || null }),
+			// a new shared ancestor, or this profile's own relative made shared
+			...(!shared && d.shared && d.deceased ? { shared: true, linked_profile: null } : {})
 		};
+		const opensAfter = !m && !!body.shared;
 		const slug = profile.slug;
-		const m = editing;
 		const wantParentOf = canEditEdges ? d.parent_of : d.linkSession.confirmedParentOf;
 		const memberKey = JSON.stringify(body);
 		act(
-			() =>
-				saveMemberAndParentLink(d.linkSession, m, memberKey, wantParentOf, {
+			async () => {
+				const saved = await saveMemberAndParentLink(d.linkSession, m, memberKey, wantParentOf, {
 					createMember: () => addFamilyMember(slug, body),
 					updateMember: async (id) => {
 						try {
 							return await updateFamilyMember(slug, id, { ...body, shared_revision: m?.shared_revision ?? undefined });
 						} catch (e) {
 							if (draft === d && m?.shared_revision && e instanceof ApiError && e.code === 'stale_version') {
-								staleSharedDraft = true;
+								// someone saved first: compare their version with this draft, field by field
+								const fresh = (await listFamily(slug)).items.find((i) => i.id === id && i.shared);
 								load();
-								throw new Error(t('fam_shared_stale'));
+								if (!fresh || draft !== d) {
+									staleSharedDraft = true;
+									throw new Error(t('fam_shared_stale'));
+								}
+								const before = factsOf(m);
+								const mine = draftFacts(d);
+								const cmp = compareEdits(before, mine, factsOf(fresh));
+								clash = { fresh, mine, before, clashes: cmp.clashes, theirsOnly: cmp.theirsOnly, keepMine: Object.fromEntries(cmp.clashes.map((c) => [c.field, true])) };
+								throw new Error(t('sa_clash_title'));
 							}
 							throw e;
 						}
@@ -251,9 +338,67 @@
 						if (draft === d) reconcileParentLinks(d, fresh, memberId);
 					},
 					onConflict: () => load()
-				}),
+				});
+				if (opensAfter) openAfterLoad = saved.id;
+			},
 			d
 		);
+	}
+	/** Save again on the version that won, with the person's choice on each field both changed. */
+	function resolveClash() {
+		const c = clash;
+		const d = draft;
+		if (!c || !d) return;
+		const theirs = factsOf(c.fresh);
+		const merged = mergeEdits(c.before, c.mine, theirs, c.keepMine);
+		const b = splitDate(merged.born_date);
+		const dd = splitDate(merged.death_date);
+		d.display_name = merged.display_name;
+		d.sex_at_birth = merged.sex_at_birth as Draft['sex_at_birth'];
+		d.born_year = b.year;
+		d.born_month = b.month;
+		d.born_day = b.day;
+		d.born_place = merged.born_place;
+		d.death_year = dd.year;
+		d.death_month = dd.month;
+		d.death_day = dd.day;
+		d.death_age = merged.death_age === '' ? null : Number(merged.death_age);
+		d.death_place = merged.death_place;
+		d.notes = merged.notes;
+		if (merged.conditions !== c.mine.conditions) d.conditions = c.fresh.conditions.map((x) => ({ ...x }));
+		editing = c.fresh;
+		clash = null;
+		error = null;
+		submit(null);
+	}
+	function dropMine() {
+		const id = clash?.fresh.id ?? null;
+		clash = null;
+		openEdit(id);
+	}
+	/** A file's value from the shared view, put in the form; saving keeps it. */
+	function useValue(field: string, value: FieldValue) {
+		const d = draft;
+		if (!d || value === null) return;
+		const v = value as Record<string, unknown>;
+		if (field === 'born') {
+			const b = splitDate(typeof v.date === 'string' ? v.date : null, typeof v.year === 'number' ? v.year : null);
+			d.born_year = b.year;
+			d.born_month = b.month;
+			d.born_day = b.day;
+		} else if (field === 'death') {
+			const dd = splitDate(typeof v.date === 'string' ? v.date : null);
+			d.death_year = dd.year;
+			d.death_month = dd.month;
+			d.death_day = dd.day;
+			d.death_age = typeof v.age === 'number' ? v.age : null;
+		} else if (field === 'display_name' && typeof value === 'string') d.display_name = value;
+		else if (field === 'sex_at_birth' && typeof value === 'string') d.sex_at_birth = value as Draft['sex_at_birth'];
+		else if (field === 'born_place' && typeof value === 'string') d.born_place = value;
+		else if (field === 'death_place' && typeof value === 'string') d.death_place = value;
+		else if (field === 'notes' && typeof value === 'string') d.notes = value;
+		else if (field.startsWith('condition:') && typeof v.kind === 'string') d.conditions.push({ ...(v as unknown as FamilyCondition) });
+		error = null;
 	}
 	function remove() {
 		const m = editing;
@@ -277,6 +422,7 @@
 		c.code = null;
 		c.code_system = null;
 	}
+	const word = (k: string, v?: Record<string, string | number>) => (v ? tf(k, v) : t(k));
 	const condName = (kind: string) => {
 		const k = catalog?.conditions.find((x) => x.kind === kind);
 		return k ? k[lang] : kind;
@@ -321,6 +467,7 @@
 		const head = cap(relLabel(m.relationship)) + (!hideNames && m.name ? ` · ${m.name}` : '');
 		if (m.masked) return `${head} · ${t('fam_masked')}`;
 		const bits: string[] = [];
+		if (m.shared) bits.push(t('sa_badge'));
 		if (m.deceased) bits.push(m.death_age == null ? '†' : `† ${m.death_age}`);
 		else if (m.born_year != null) bits.push(String(m.born_year));
 		for (const c of m.conditions) bits.push(condLabel(c) + (c.onset_age == null ? '' : ` (${c.onset_approx ? '~' : ''}${c.onset_age})`));
@@ -405,8 +552,9 @@
 
 	{#if draft && catalog}
 		<form class="p2form drawer" onsubmit={save} aria-labelledby="fam-h" use:focusOnOpen={{ oncancel: close }}>
-			<h3 id="fam-h">{editing ? tf('fam_edit', { rel: relLabel(editing.relationship) }) : t('fam_new')}</h3>
-			<fieldset class="p2fields" disabled={busy}>
+			<h3 id="fam-h">{editing ? tf('fam_edit', { rel: relLabel(editing.relationship) }) : t('fam_new')}{#if editing?.shared}<span class="r">{t('sa_badge')}</span>{/if}</h3>
+			{#if readOnly}<p class="note" role="note">{t('sa_readonly')}</p>{/if}
+			<fieldset class="p2fields" disabled={busy || readOnly}>
 			<div class="p2row">
 				<label>{t('fam_rel')}
 					<select class="p2in" value={draft.relationship} onchange={(e) => draft && setRel(draft, e.currentTarget.value)}>
@@ -421,15 +569,22 @@
 				</label>{/if}
 			</div>
 			<div class="p2row">
-				<label>{t('fam_born')}<input class="p2in num" type="number" min="1800" max={new Date().getFullYear()} bind:value={draft.born_year} /></label>
-				<label class="check"><input type="checkbox" bind:checked={draft.deceased} /> {t('fam_deceased')}</label>
+				<label>{t('fam_born')}<input class="p2in num" type="number" min="1" max={new Date().getFullYear()} bind:value={draft.born_year} /></label>
+				<label>{t('sa_month')}
+					<select class="p2in" bind:value={draft.born_month} disabled={draft.born_year == null}>
+						<option value="">{t('sa_month_unknown')}</option>
+						{#each months as name, i (i)}<option value={String(i + 1).padStart(2, '0')}>{name}</option>{/each}
+					</select>
+				</label>
+				<label>{t('sa_day')}<input class="p2in day" type="number" min="1" max="31" bind:value={draft.born_day} disabled={!draft.born_month} /></label>
+				<label class="check"><input type="checkbox" bind:checked={draft.deceased} disabled={!!editing?.shared} /> {t('fam_deceased')}</label>
 				{#if draft.deceased}<label>{t('fam_death_age')}<input class="p2in num" type="number" min="0" max="130" bind:value={draft.death_age} /></label>{/if}
-				<label>{t('fam_link')}
+				{#if !editing?.shared && !draft.shared}<label>{t('fam_link')}
 					<select class="p2in" bind:value={draft.linked_profile}>
 						<option value="">{t('fam_link_none')}</option>
 						{#each linkable as p (p.slug)}<option value={p.slug}>{p.display_name}</option>{/each}
 					</select>
-				</label>
+				</label>{/if}
 				{#if canEditEdges}
 					{#if draft.memberEdges.length > 1 || draft.addingLink}
 						<label>Parent link
@@ -451,6 +606,31 @@
 					{/if}
 				{/if}
 			</div>
+			<div class="note">{t('sa_dates_d')}</div>
+			{#if draft.deceased}
+				<div class="p2row">
+					<label>{t('sa_death_year')}<input class="p2in num" type="number" min="1" max={new Date().getFullYear()} bind:value={draft.death_year} /></label>
+					<label>{t('sa_month')}
+						<select class="p2in" bind:value={draft.death_month} disabled={draft.death_year == null}>
+							<option value="">{t('sa_month_unknown')}</option>
+							{#each months as name, i (i)}<option value={String(i + 1).padStart(2, '0')}>{name}</option>{/each}
+						</select>
+					</label>
+					<label>{t('sa_day')}<input class="p2in day" type="number" min="1" max="31" bind:value={draft.death_day} disabled={!draft.death_month} /></label>
+				</div>
+			{/if}
+			<details class="more" open={!!(draft.born_place || draft.death_place || draft.notes)}>
+				<summary>{t('sa_more')}</summary>
+				<div class="p2row">
+					<label class="wide">{t('i2_fs_f_born_place')}<input class="p2in" bind:value={draft.born_place} maxlength="200" /></label>
+					{#if draft.deceased}<label class="wide">{t('i2_fs_f_death_place')}<input class="p2in" bind:value={draft.death_place} maxlength="200" /></label>{/if}
+				</div>
+				<label class="block">{t('i2_fs_f_notes')}<textarea class="p2in" rows="3" bind:value={draft.notes} maxlength="4000"></textarea></label>
+			</details>
+			{#if draft.deceased && !editing?.shared && !editing?.linked}
+				<label class="check share"><input type="checkbox" bind:checked={draft.shared} /> {t('sa_share')}</label>
+				<div class="note">{t('sa_share_d')}</div>
+			{/if}
 			<fieldset>
 				<legend>{t('fam_conds')}</legend>
 				{#each draft.conditions as c, i (i)}
@@ -470,17 +650,39 @@
 				<button class="btn" type="button" onclick={() => draft?.conditions.push({ kind: 'mi', text: null, onset_age: null, onset_approx: false })}>{t('fam_cond_add')}</button>
 			</fieldset>
 			</fieldset>
-			{#if error}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
+			{#if clash}
+				<section class="clash" role="alert" aria-labelledby="fam-clash-h">
+					<h4 id="fam-clash-h">{t('sa_clash_title')}</h4>
+					<p class="note">{t('sa_clash_d')}</p>
+					{#each clash.clashes as c (c.field)}
+						<fieldset class="choice">
+							<legend>{t(editFieldKey(c.field))}</legend>
+							<label class="check"><input type="radio" name="clash-{c.field}" checked={!clash.keepMine[c.field]} onchange={() => clash && (clash.keepMine[c.field] = false)} /> {tf('sa_clash_theirs', { value: editValueText(c.field, c.theirs, word, intlLocale(lang)) })}</label>
+							<label class="check"><input type="radio" name="clash-{c.field}" checked={!!clash.keepMine[c.field]} onchange={() => clash && (clash.keepMine[c.field] = true)} /> {tf('sa_clash_mine', { value: editValueText(c.field, c.mine, word, intlLocale(lang)) })}</label>
+						</fieldset>
+					{:else}
+						<p class="note">{t('sa_clash_none')}</p>
+					{/each}
+					{#if clash.theirsOnly.length}<p class="note">{tf('sa_clash_also', { fields: clash.theirsOnly.map((f) => t(editFieldKey(f))).join(', ') })}</p>{/if}
+					<div class="p2row">
+						<button class="btn pri" type="button" disabled={busy} onclick={resolveClash}>{t('sa_clash_save')}</button>
+						<button class="btn" type="button" disabled={busy} onclick={dropMine}>{t('sa_clash_drop')}</button>
+					</div>
+				</section>
+			{:else if error}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
 			{#if confirming && editing}
 				<ConfirmRow text={tf('fam_remove_q', { rel: cap(relLabel(editing.relationship)) })} confirmLabel={t('fam_remove_ok')} onconfirm={remove} oncancel={() => (confirming = false)} {busy} />
 			{:else}
 				<div class="p2row">
-					<button class="btn pri" type="submit" disabled={busy || staleSharedDraft}>{t('fam_save')}</button>
+					{#if !readOnly}<button class="btn pri" type="submit" disabled={busy || staleSharedDraft || !!clash}>{t('fam_save')}</button>{/if}
 					<button class="btn" type="button" onclick={close}>{t('i2_cancel')}</button>
 					{#if editing}<span class="grow"></span><button class="btn danger" type="button" disabled={busy} onclick={() => (confirming = true)}>{t('fam_remove')}</button>{/if}
 				</div>
 			{/if}
 		</form>
+		{#if editing?.shared}
+			{#key editing.id}<SharedAncestor profile={profile.slug} member={editing.id} {catalog} revision={editing.shared_revision} onusevalue={useValue} onchanged={load} />{/key}
+		{/if}
 	{:else if editing?.masked}
 		<div class="p2form drawer" role="group" aria-labelledby="fam-h" use:focusOnOpen={{ oncancel: close }}>
 			<h3 id="fam-h">{cap(relLabel(editing.relationship))} · {t('fam_masked')}</h3>
@@ -696,6 +898,38 @@
 	}
 	.danger {
 		color: var(--out);
+	}
+	.day {
+		width: 64px;
+	}
+	.more summary {
+		cursor: pointer;
+		font-size: 12.5px;
+		color: var(--muted);
+		width: max-content;
+	}
+	.more {
+		display: grid;
+		gap: 6px;
+	}
+	label.block {
+		display: grid;
+		gap: 4px;
+	}
+	.clash {
+		border: 1px solid var(--watch);
+		border-radius: 8px;
+		padding: 8px 10px;
+		display: grid;
+		gap: 6px;
+	}
+	.clash h4 {
+		margin: 0;
+		color: var(--watch);
+	}
+	.choice {
+		display: grid;
+		gap: 4px;
 	}
 	@media (max-width: 760px) {
 		.hint {

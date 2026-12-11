@@ -1,5 +1,5 @@
 // Family history and the pedigree (v0.3 Insight): server/crates/ownhealth-api/src/routes/family_history.rs.
-import { ApiError, del, get, p, post, put } from './core';
+import { ApiError, del, get, p, post, put, request } from './core';
 import { app } from '#lib/state/app.svelte';
 import type { Uuid } from './types';
 import type { Localized, Suffixed } from '../i18n/langs';
@@ -34,7 +34,22 @@ export interface FamilyMember {
 	masked: boolean;
 	/** A shared correction source can be unavailable on this profile. */
 	src: string | null;
+	/** Dates keep the precision they were given: '1931', '1931-05' or '1931-05-02'. */
+	born_date?: string | null;
+	born_precision?: DatePrecision | null;
+	born_place?: string | null;
+	death_date?: string | null;
+	death_precision?: DatePrecision | null;
+	death_place?: string | null;
+	notes?: string | null;
+	/** A deceased ancestor several profiles of the household share. */
+	shared?: boolean;
+	/** The caller may edit the shared ancestor. */
+	can_edit_shared?: boolean;
+	documents?: { id: Uuid; filename: string | null }[];
 }
+
+export type DatePrecision = 'year' | 'month' | 'day';
 
 export interface FamilyCatalog {
 	version: string;
@@ -176,6 +191,17 @@ export interface MemberIn {
 	/** Sent back unchanged on an edit, so a new version keeps the row's sensitivity. */
 	sensitivity?: string[];
 	linked_profile?: string | null;
+	born_date?: string | null;
+	born_precision?: DatePrecision | null;
+	born_place?: string | null;
+	death_date?: string | null;
+	death_precision?: DatePrecision | null;
+	death_place?: string | null;
+	notes?: string | null;
+	/** Create a shared ancestor instead of a relative only this profile holds. */
+	shared?: boolean;
+	/** Files staged for a shared ancestor (POST /family/evidence), attached with this save. */
+	attach_document_ids?: Uuid[];
 }
 
 export const listFamily = (profile: string) => get<{ items: FamilyMember[]; catalog: FamilyCatalog }>(`${p(profile)}/family`);
@@ -236,3 +262,106 @@ async function gedcomSend<T>(path: string, file: File, me?: number): Promise<T |
 
 export const previewGedcom = (profile: string, file: File) => gedcomSend<GedcomPreview>(`${p(profile)}/family/gedcom/preview`, file);
 export const importGedcom = (profile: string, file: File, me: number) => gedcomSend<GedcomImported>(`${p(profile)}/family/gedcom`, file, me);
+
+// ---- shared ancestors: who edits, who sees, where each fact comes from (routes/family_shared.rs) ----
+
+export type Assertion = 'reported' | 'documented' | 'disputed';
+
+export interface SharedClaim {
+	id: Uuid;
+	/** The field it qualifies, as `fields[].field` names it. */
+	unit: string;
+	assertion: Assertion;
+	document_id: Uuid | null;
+	filename: string | null;
+	note: string | null;
+	added_by_name: string | null;
+	added_at: string;
+}
+
+/** A born or death value keeps its date and precision; a condition keeps its catalog fields. */
+export type FieldValue = string | { date?: string; precision?: DatePrecision; year?: number; age?: number } | FamilyCondition | null;
+
+export interface SharedField {
+	/** `display_name`, `sex_at_birth`, `born`, `born_place`, `death`, `death_place`, `notes` or `condition:<slot>`. */
+	field: string;
+	value: FieldValue;
+	/** Who the shown value comes from: a person's edit, the relative's files, or nobody. */
+	from: 'person' | 'files' | 'none';
+	files: number;
+	/** The values the files disagree on; `shown` marks the one on screen. */
+	conflict: { values: { value: FieldValue; files: number; shown: boolean }[]; withheld_by: { field: string; value: FieldValue } | null } | null;
+	/** A file's value dropped because it cannot be true with the other dates. */
+	withheld: boolean;
+	claims: SharedClaim[];
+}
+
+export interface SharedHistoryEntry {
+	change_set: Uuid;
+	seq: number;
+	at: string;
+	by: string | null;
+	you: boolean;
+	reason: string | null;
+	reviewed: boolean;
+	ops: { field: string; op: 'set' | 'clear' | 'release' | 'choose'; value: FieldValue }[];
+}
+
+export interface SharedHistory {
+	items: SharedHistoryEntry[];
+	/** The `before` of the next page, or null on the last. */
+	next: number | null;
+}
+
+export interface SharedAncestor {
+	id: Uuid;
+	relationship: string;
+	shared_revision: Uuid;
+	sensitive: boolean;
+	can_edit: boolean;
+	/** The caller created it, and so decides who else edits. */
+	creator: boolean;
+	editors: { name: string; creator: boolean; you: boolean }[];
+	/** The profiles that show it and that the caller can read. */
+	descendants: {
+		profile: { slug: string; display_name: string };
+		relationship: string;
+		has_login: boolean;
+		editor: boolean;
+		creator: boolean;
+		you: boolean;
+		this_profile: boolean;
+	}[];
+	/** Profiles with a login it can still be linked to (editors only). */
+	link_choices: { slug: string; display_name: string }[];
+	fields: SharedField[];
+	documents: { id: Uuid; filename: string | null }[];
+	history: SharedHistory;
+}
+
+const fam = (profile: string, id: Uuid) => `${p(profile)}/family/${encodeURIComponent(id)}`;
+export const getSharedAncestor = (profile: string, id: Uuid) => get<SharedAncestor>(`${fam(profile, id)}/shared`);
+export const getSharedHistory = (profile: string, id: Uuid, before: number) =>
+	get<SharedHistory>(`${fam(profile, id)}/shared/history`, { before: String(before) });
+export const addClaim = (profile: string, id: Uuid, body: { field: string; assertion: Assertion; document_id?: Uuid | null; note?: string | null }) =>
+	post<{ id: Uuid }>(`${fam(profile, id)}/claims`, body);
+export const withdrawClaim = (profile: string, id: Uuid, claim: Uuid) => del<{ id: Uuid; status: 'withdrawn' }>(`${fam(profile, id)}/claims/${encodeURIComponent(claim)}`);
+export const setEditor = (profile: string, id: Uuid, target: string, editor: boolean) =>
+	put<{ profile: string; editor: boolean }>(`${fam(profile, id)}/editors`, { profile: target, editor });
+/** Show the shared relative on another profile of the household; `editor` lets its login edit too. */
+export const linkDescendant = (profile: string, id: Uuid, target: string, relationship: string, editor: boolean) =>
+	post<void>(`${fam(profile, id)}/descendants`, { profile: target, relationship, editor });
+/** Upload one file as evidence of the shared relative; `sensitive` keeps it from readers without read:sensitive. */
+export function uploadAncestorFile(profile: string, id: Uuid, file: File, sensitive: boolean) {
+	const form = new FormData();
+	form.set('file', file, file.name);
+	return request<{ id: Uuid; filename: string | null }>('POST', `${fam(profile, id)}/documents`, { body: form, query: sensitive ? { sensitive: 'true' } : undefined });
+}
+/** Stage a file before the shared relative exists; the create sends its id in `attach_document_ids`. */
+export function stageAncestorFile(profile: string, file: File, sensitive: boolean) {
+	const form = new FormData();
+	form.set('file', file, file.name);
+	return request<{ id: Uuid; filename: string | null }>('POST', `${p(profile)}/family/evidence`, { body: form, query: sensitive ? { sensitive: 'true' } : undefined });
+}
+/** The address that downloads one of the shared relative's files. */
+export const ancestorFileUrl = (profile: string, id: Uuid, doc: Uuid) => `/api${fam(profile, id)}/documents/${encodeURIComponent(doc)}`;
