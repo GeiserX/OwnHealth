@@ -526,7 +526,7 @@ export const fr: Table = {
 	i2_transfer_details: "Voir les détails du fichier",
 	i2_transfer_loading: "Chargement des détails du fichier…",
 	i2_transfer_failed: "Les détails du fichier sont indisponibles. Vous pouvez réessayer.",
-	i2_transfer_size: "{n} octets",
+	i2_transfer_sender: "Envoyé par {name}",
 	i2_mc_add: "Ajouter {kind}",
 	i2_mc_correct: "Corriger {kind}",
 	i2_mc_retract: "Retirer {kind}",

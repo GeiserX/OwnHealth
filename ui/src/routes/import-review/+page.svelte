@@ -49,7 +49,7 @@
 	import GarminResult from '#lib/components/pages2/GarminResult.svelte';
 	import { exportSummary } from '#lib/logic/garmin_import';
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
-	import { day, plain } from '#lib/components/pages2/fmt';
+	import { day, fileSize, plain } from '#lib/components/pages2/fmt';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
@@ -736,7 +736,10 @@
 									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
 								{:else if isTransfer}
 									{#if transferFile}
-										<p style="overflow-wrap:anywhere">{plain(transferFile.filename)}{transferFormat ? ` · ${transferFormat}` : ''} · {tf('i2_transfer_size', { n: fmtNum(transferFile.bytes) })}</p>
+										<p style="overflow-wrap:anywhere">{plain(transferFile.filename)}{transferFormat ? ` · ${transferFormat}` : ''} · {fileSize(transferFile.bytes)}</p>
+										{#if transferFile.token_label}
+											<p style="overflow-wrap:anywhere">{tf('i2_transfer_sender', { name: plain(transferFile.token_label) })}</p>
+										{/if}
 									{:else if inspectingTransfer === it.id && transfer.loading}
 										<p role="status">{t('i2_transfer_loading')}</p>
 									{:else if inspectingTransfer === it.id && transfer.error}

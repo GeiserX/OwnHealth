@@ -96,7 +96,7 @@ export interface SenderRuleOut {
 
 /** The file behind a proposal, visible to its reviewer while the proposal is open. */
 export const getImportReview = (id: Uuid) =>
-	get<{ proposal_id: Uuid; filename: UntrustedText; bytes: number }>(`/imports/review/${id}`);
+	get<{ proposal_id: Uuid; filename: UntrustedText; bytes: number; token_label: UntrustedText | null }>(`/imports/review/${id}`);
 
 export const listInboxes = () => list<InboxSource>('/inboxes');
 export const createInbox = (body: SourceIn) => post<InboxSource>('/inboxes', body);
