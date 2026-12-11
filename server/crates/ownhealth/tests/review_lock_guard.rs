@@ -1163,7 +1163,7 @@ fn a_line_continuation_joins_its_lines_without_a_space() -> anyhow::Result<()> {
     let found = scan.source_locks(source);
     assert_eq!(found.len(), 1, "{found:#?}");
     assert_eq!(found[0].1, "select id from document for update");
-    assert_eq!(found[0].2, "names a table of the review order");
+    assert_eq!(found[0].2, LOCKED_GUARDED);
     Ok(())
 }
 

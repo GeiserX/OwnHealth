@@ -108,41 +108,34 @@ async fn test_upload_pdf_enqueues_import_and_job_list() -> R {
     Ok(())
 }
 
-/// An upload refused after its files landed (one file of it is no kind we import) names none of them in
-/// a row: their removal is queued, and each removal then takes its file.
+/// An upload with a file no importer takes is refused before it lands any file: nothing of it is on
+/// disk, so it leaves no removal to queue.
 #[tokio::test]
-async fn an_upload_refused_after_its_files_landed_queues_their_removal() -> R {
-    use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB, Removed, remove_queued_upload};
+async fn an_upload_refused_for_a_file_no_importer_takes_lands_nothing() -> R {
+    use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB, sha256_of};
     let a = app().await?;
     let alex = a.family.profile("alex");
     let pdf = glucose_pdf("LN-REFUSED");
+    let text: &[u8] = b"hola, no es un informe";
     let (s, v) = a
         .upload(
             "alex",
             &[("profile", "alex")],
-            &[("informe.pdf", &pdf[..]), ("notas.txt", &b"hola, no es un informe"[..])],
+            &[("informe.pdf", &pdf[..]), ("notas.txt", text)],
         )
         .await?;
     assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{v}");
-    let queued: Vec<(i64, String)> = sqlx::query_as(
-        "select id, payload->>'blob' from job where kind = $1 and payload->>'profile_id' = $2 order by id",
-    )
-    .bind(REMOVE_UPLOAD_JOB)
-    .bind(alex.to_string())
-    .fetch_all(&a.rt.pool)
-    .await?;
-    assert_eq!(
-        queued.len(),
-        2,
-        "the landed files of a refused upload were left with no removal"
-    );
-    for (job, sha) in &queued {
-        assert!(a.rt.blobs.exists(BlobOwner::Profile(alex), sha), "{sha} never landed");
-        let mut tx = a.rt.pool.begin().await?;
-        let removed = remove_queued_upload(&mut tx, &a.rt.blobs, *job, alex, sha).await?;
-        tx.commit().await?;
-        assert_eq!(removed, Removed::Done(true));
-        assert!(!a.rt.blobs.exists(BlobOwner::Profile(alex), sha), "{sha} stayed");
+    let queued: i64 = sqlx::query_scalar("select count(*) from job where kind = $1 and payload->>'profile_id' = $2")
+        .bind(REMOVE_UPLOAD_JOB)
+        .bind(alex.to_string())
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(queued, 0, "a refused upload queued removals");
+    for sha in [sha256_of(&pdf), sha256_of(text)] {
+        assert!(
+            !a.rt.blobs.exists(BlobOwner::Profile(alex), &sha),
+            "{sha} landed although the upload was refused"
+        );
     }
     Ok(())
 }
@@ -4185,12 +4178,12 @@ async fn fhir_transfer_token(a: &App) -> anyhow::Result<uuid::Uuid> {
     Ok(token)
 }
 
-/// A removal of the same bytes (a duplicate arrival's, queued while a backup copied) that runs after an
-/// upload stored its file but before the upload's locks takes that file: no row names it yet. The upload
-/// stores it again under its locks, which the removal takes too, so the import it queues names a file
-/// that exists.
+/// A removal of the same bytes (a duplicate arrival's, queued while a backup copied) that runs while an
+/// upload waits for its locks finds nothing of the upload on disk: the upload lands its file only under
+/// its claim, after the locks, which the removal takes too. So the import it queues names a file that
+/// exists.
 #[tokio::test]
-async fn an_upload_whose_file_a_queued_removal_took_stores_it_again_under_its_locks() -> R {
+async fn an_upload_lands_its_file_under_its_locks_where_a_queued_removal_cannot_take_it() -> R {
     use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB};
 
     let a = app().await?;
@@ -4199,7 +4192,7 @@ async fn an_upload_whose_file_a_queued_removal_took_stores_it_again_under_its_lo
     let owner = BlobOwner::Profile(alex);
     let pdf = glucose_pdf("LN-REMOVED-BEFORE-LOCK");
     let sha = transfer_digest(&pdf);
-    // a write that holds Alex's profile row: the upload stores its file, then waits for this row
+    // a write that holds Alex's profile row: the upload waits for it before it lands its file
     let mut blocker = a.rt.pool.begin().await?;
     sqlx::query("select id from profile where id = $1 for no key update")
         .bind(alex)
@@ -4211,18 +4204,14 @@ async fn an_upload_whose_file_a_queued_removal_took_stores_it_again_under_its_lo
     let race = async {
         transfer_lock_waiter(&a.rt.pool, blocker_pid).await?;
         anyhow::ensure!(
-            a.rt.blobs.exists(owner, &sha),
-            "the upload waited before it stored its file"
+            !a.rt.blobs.exists(owner, &sha),
+            "the upload landed its file before its locks"
         );
         let mut conn = a.rt.pool.acquire().await?;
         let payload = json!({"household_id": a.family.household_id, "profile_id": alex, "blob": sha});
         ownhealth_core::jobs::enqueue(&mut conn, REMOVE_UPLOAD_JOB, &payload, Default::default()).await?;
         let kinds = [REMOVE_UPLOAD_JOB.to_string()];
         ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
-        anyhow::ensure!(
-            !a.rt.blobs.exists(owner, &sha),
-            "the removal kept a file no row names yet"
-        );
         blocker.commit().await?;
         Ok::<_, anyhow::Error>(())
     };
