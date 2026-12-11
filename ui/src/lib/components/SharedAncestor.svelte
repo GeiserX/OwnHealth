@@ -26,7 +26,7 @@
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
-	import { assertionChoices, claimText, fieldLabel, sourceText, standing, valueText } from '#lib/logic/sharedAncestor';
+	import { assertionChoices, claimText, fieldLabel, linkEditor, sourceText, standing, valueText } from '#lib/logic/sharedAncestor';
 
 	let {
 		profile,
@@ -69,12 +69,13 @@
 
 	let busy = $state(false);
 	let error = $state<{ where: string; text: string; raw: string } | null>(null);
-	async function act(where: string, fn: () => Promise<unknown>, changed = false) {
+	/** Run one action; `reload` reads the relative again after it (a page of older history only adds to the list). */
+	async function act(where: string, fn: () => Promise<unknown>, changed = false, reload = true) {
 		busy = true;
 		error = null;
 		try {
 			await fn();
-			load();
+			if (reload) load();
 			if (changed) onchanged();
 			return true;
 		} catch (e) {
@@ -92,7 +93,9 @@
 	async function doLink() {
 		const l = link;
 		if (!l.profile || !l.relationship) return;
-		if (await act('link', () => linkDescendant(profile, member, l.profile, l.relationship, l.editor))) link = { profile: '', relationship: '', editor: false };
+		// only the creator grants editing; anyone else's link leaves the login's right as it is
+		const editor = linkEditor(!!d?.creator, l.editor);
+		if (await act('link', () => linkDescendant(profile, member, l.profile, l.relationship, editor))) link = { profile: '', relationship: '', editor: false };
 	}
 
 	// ---- claims ----
@@ -124,11 +127,16 @@
 	async function more() {
 		const before = next;
 		if (before == null) return;
-		await act('history', async () => {
-			const page = await getSharedHistory(profile, member, before);
-			older = [...older, ...page.items];
-			next = page.next;
-		});
+		await act(
+			'history',
+			async () => {
+				const page = await getSharedHistory(profile, member, before);
+				older = [...older, ...page.items];
+				next = page.next;
+			},
+			false,
+			false
+		);
 	}
 
 	const relWord = (code: string) => {
@@ -163,7 +171,7 @@
 			<h5>{t('sa_editors')}</h5>
 			{#if d.editors.length}
 				<ul class="plain">
-					{#each d.editors as e (e.name + e.creator)}
+					{#each d.editors as e, i (i)}
 						<li>{e.name}{#if e.you}<span class="dim"> · {t('sa_editor_you')}</span>{/if}{#if e.creator}<span class="dim"> · {t('sa_editor_creator')}</span>{/if}</li>
 					{/each}
 				</ul>
@@ -179,7 +187,7 @@
 					<li class="row">
 						<span>{x.profile.display_name} <span class="dim">· {relWord(x.relationship)}</span></span>
 						{#if d.creator && x.has_login && !x.creator}
-							<label class="check"><input type="checkbox" checked={x.editor} disabled={busy} onchange={(e) => act('editor', () => setEditor(profile, member, x.profile.slug, e.currentTarget.checked))} /> {t('sa_can_edit')}</label>
+							<label class="check"><input type="checkbox" aria-label={tf('sa_can_edit_who', { name: x.profile.display_name })} checked={x.editor} disabled={busy} onchange={(e) => act('editor', () => setEditor(profile, member, x.profile.slug, e.currentTarget.checked))} /> {t('sa_can_edit')}</label>
 						{:else if !x.has_login}
 							<span class="dim">{t('sa_no_login')}</span>
 						{/if}

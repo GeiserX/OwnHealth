@@ -37,6 +37,17 @@ export function dateIsReal(date: string | null): boolean {
 	return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d;
 }
 
+/**
+ * The parts of a date a person is typing, kept consistent: no month without a year, no day without a
+ * month. Clearing the year clears the month and day; clearing the month clears the day, so a full
+ * date can always be cut back to a month or a year.
+ */
+export function dateParts(year: number | null | undefined, month: string, day: number | null | undefined): { year: number | null; month: string; day: number | null } {
+	const y = year == null || Number.isNaN(year) ? null : year;
+	const m = y == null ? '' : month;
+	return { year: y, month: m, day: m ? (day ?? null) : null };
+}
+
 /** A date as a person reads it, never more exact than it was given: '1879', 'March 1879', '2 March 1879'. */
 export function dateText(date: string | null | undefined, locale: string): string {
 	const { year, month, day } = splitDate(date);
@@ -179,8 +190,62 @@ export function mergeEdits(before: EditFacts, mine: EditFacts, theirs: EditFacts
 	return out;
 }
 
-/** A value of an edit field as a person reads it in the clash list. */
-export function editValueText(f: EditField, v: string, word: Word, locale: string): string {
+/** The draft keys that hold each edit field: a date is its year, month and day. */
+export const EDIT_FIELD_KEYS: Record<EditField, readonly string[]> = {
+	display_name: ['display_name'],
+	sex_at_birth: ['sex_at_birth'],
+	born_date: ['born_year', 'born_month', 'born_day'],
+	born_place: ['born_place'],
+	death_date: ['death_year', 'death_month', 'death_day'],
+	death_age: ['death_age'],
+	death_place: ['death_place'],
+	notes: ['notes'],
+	conditions: ['conditions']
+};
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/**
+ * The values to save after a clash, built on the version that won (`theirs`, a draft made from the
+ * server's fresh record). Only what this person changed since the form opened (`mine` against
+ * `before`) is laid on top; a field both changed takes their choice in `keepMine`. A value the clash
+ * list does not compare (a sensitivity label, the relationship) is compared as it is: one this person
+ * left alone keeps theirs, so nothing the form does not show is ever turned back.
+ */
+export function rebaseEdit<D extends Record<string, unknown>>(
+	before: D,
+	mine: D,
+	theirs: D,
+	facts: (d: D) => EditFacts,
+	keepMine: Partial<Record<EditField, boolean>>
+): D {
+	const out = { ...theirs } as Record<string, unknown>;
+	const fb = facts(before);
+	const fm = facts(mine);
+	const ft = facts(theirs);
+	const covered = new Set<string>();
+	for (const f of EDIT_FIELDS) {
+		for (const k of EDIT_FIELD_KEYS[f]) covered.add(k);
+		const iChanged = fm[f] !== fb[f];
+		const theyChanged = ft[f] !== fb[f];
+		if (iChanged && (!theyChanged || keepMine[f])) for (const k of EDIT_FIELD_KEYS[f]) out[k] = mine[k];
+	}
+	for (const k of Object.keys(theirs)) {
+		if (!covered.has(k) && !same(mine[k], before[k])) out[k] = mine[k];
+	}
+	// plain copies: the caller assigns them into its own draft
+	return JSON.parse(JSON.stringify(out)) as D;
+}
+
+/**
+ * The `editor` of a request that shows a shared relative on another profile: only its creator decides
+ * who else edits, so only the creator sends it, and only to grant. Anyone else leaves it out, which
+ * keeps whatever right the profile's login already has.
+ */
+export const linkEditor = (creator: boolean, editor: boolean): true | undefined => (creator && editor ? true : undefined);
+
+/** A value of an edit field as a person reads it in the clash list; `condName` words a catalog condition. */
+export function editValueText(f: EditField, v: string, word: Word, locale: string, condName: (kind: string) => string = (k) => k): string {
 	if (!v) return word('i2_mc_empty');
 	if (f === 'born_date' || f === 'death_date') {
 		const p = precisionOf(v);
@@ -188,7 +253,7 @@ export function editValueText(f: EditField, v: string, word: Word, locale: strin
 	}
 	if (f === 'conditions') {
 		const list = JSON.parse(v) as string[];
-		return list.length ? list.map((k) => (JSON.parse(k) as [string, string | null])).map(([kind, text]) => text || kind).join(', ') : word('i2_mc_empty');
+		return list.length ? list.map((k) => (JSON.parse(k) as [string, string | null])).map(([kind, text]) => text || condName(kind)).join(', ') : word('i2_mc_empty');
 	}
 	return v;
 }

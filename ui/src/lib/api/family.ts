@@ -348,9 +348,12 @@ export const addClaim = (profile: string, id: Uuid, body: { field: string; asser
 export const withdrawClaim = (profile: string, id: Uuid, claim: Uuid) => del<{ id: Uuid; status: 'withdrawn' }>(`${fam(profile, id)}/claims/${encodeURIComponent(claim)}`);
 export const setEditor = (profile: string, id: Uuid, target: string, editor: boolean) =>
 	put<{ profile: string; editor: boolean }>(`${fam(profile, id)}/editors`, { profile: target, editor });
-/** Show the shared relative on another profile of the household; `editor` lets its login edit too. */
-export const linkDescendant = (profile: string, id: Uuid, target: string, relationship: string, editor: boolean) =>
-	post<void>(`${fam(profile, id)}/descendants`, { profile: target, relationship, editor });
+/**
+ * Show the shared relative on another profile of the household. `editor: true` (its creator only) lets
+ * that profile's login edit too; leaving it out keeps whatever right the login already has.
+ */
+export const linkDescendant = (profile: string, id: Uuid, target: string, relationship: string, editor?: true) =>
+	post<void>(`${fam(profile, id)}/descendants`, editor ? { profile: target, relationship, editor } : { profile: target, relationship });
 /** Upload one file as evidence of the shared relative; `sensitive` keeps it from readers without read:sensitive. */
 export function uploadAncestorFile(profile: string, id: Uuid, file: File, sensitive: boolean) {
 	const form = new FormData();

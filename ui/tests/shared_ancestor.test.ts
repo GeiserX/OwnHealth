@@ -12,12 +12,15 @@ import {
 	compareEdits,
 	composeDate,
 	dateIsReal,
+	dateParts,
 	dateText,
 	editFieldKey,
 	editValueText,
 	factsOf,
+	linkEditor,
 	mergeEdits,
 	precisionOf,
+	rebaseEdit,
 	sourceText,
 	splitDate,
 	standing,
@@ -143,5 +146,68 @@ test('the drawer sends dates with their precision, shares a new relative only wh
 	assert.match(src, /death_precision: precisionOf\(death\)/);
 	assert.match(src, /d\.shared && d\.deceased \? \{ shared: true/);
 	assert.match(src, /shared_revision: m\?\.shared_revision/);
-	assert.match(src, /compareEdits\(before, mine, factsOf\(fresh\)\)/);
+	assert.match(src, /compareEdits\(draftFacts\(before\), draftFacts\(draftData\(d\)\), draftFacts\(dataOf\(fresh\)\)\)/);
+	// the save after a clash starts from the fresh record, never from the form's stale copy
+	assert.match(src, /rebaseEdit\(c\.before, draftData\(d\), dataOf\(c\.fresh\), draftFacts, c\.keepMine\)/);
+});
+
+// A draft as the drawer holds it: the facts a clash compares, and values it does not compare.
+type Draft = { relationship: string; display_name: string; born_date: string; notes: string; sensitivity: string[]; conditions: { kind: string }[] };
+const draftFacts = (d: Draft) => factsOf({ display_name: d.display_name, sex_at_birth: null, born_year: null, born_date: d.born_date, death_age: null, notes: d.notes, conditions: d.conditions });
+
+test('the save after a clash keeps what the other person changed outside the clash list, such as a sensitivity label', () => {
+	const before: Draft = { relationship: 'GGRFTH', display_name: 'Ansel Valegrove', born_date: '1879', notes: 'Register.', sensitivity: [], conditions: [] };
+	// I renamed him and wrote a note; they renamed him too and marked him sensitive
+	const mine: Draft = { ...before, display_name: 'Ansel M. Valegrove', notes: 'Register and census.' };
+	const theirs: Draft = { ...before, display_name: 'Ansel Vale', sensitivity: ['mental_health'], conditions: [{ kind: 'mi' }] };
+	const keepMine = rebaseEdit(before, mine, theirs, draftFacts, { display_name: true });
+	assert.deepEqual(keepMine.sensitivity, ['mental_health'], 'a label the form never shows is never turned back');
+	assert.deepEqual(keepMine.conditions, [{ kind: 'mi' }], 'their other change stays');
+	assert.equal(keepMine.notes, 'Register and census.', 'my other change stays');
+	assert.equal(keepMine.display_name, 'Ansel M. Valegrove', 'my choice on the clash');
+	const keepTheirs = rebaseEdit(before, mine, theirs, draftFacts, { display_name: false });
+	assert.equal(keepTheirs.display_name, 'Ansel Vale');
+	assert.deepEqual(keepTheirs.sensitivity, ['mental_health']);
+	// a value outside the clash list that I changed is mine
+	const relabelled = rebaseEdit(before, { ...before, relationship: 'GGRMTH' }, theirs, draftFacts, {});
+	assert.equal(relabelled.relationship, 'GGRMTH');
+	assert.deepEqual(relabelled.sensitivity, ['mental_health']);
+	// the result is a copy: changing it never changes the fresh record
+	keepMine.sensitivity.push('other');
+	assert.deepEqual(theirs.sensitivity, ['mental_health']);
+});
+
+test('a date can always be cut back: a cleared month clears the day, a cleared year clears both', () => {
+	assert.deepEqual(dateParts(1879, '', 2), { year: 1879, month: '', day: null });
+	assert.deepEqual(dateParts(null, '03', 2), { year: null, month: '', day: null });
+	assert.deepEqual(dateParts(Number.NaN, '03', null), { year: null, month: '', day: null });
+	assert.deepEqual(dateParts(1879, '03', 2), { year: 1879, month: '03', day: 2 });
+	const cut = dateParts(1879, '', 2);
+	assert.equal(composeDate(cut.year, cut.month, cut.day), '1879');
+	const src = readFileSync(new URL('../src/lib/components/Pedigree.svelte', import.meta.url), 'utf8');
+	assert.match(src, /clearBelow\(draft, 'born', 'month', e\.currentTarget\.value\)/);
+	assert.match(src, /clearBelow\(draft, 'death', 'month', e\.currentTarget\.value\)/);
+	assert.match(src, /clearBelow\(draft, 'born', 'year', e\.currentTarget\.value\)/);
+	assert.doesNotMatch(src, /sa_day_needs_month/, 'no error a person cannot get out of');
+});
+
+test('only the creator sends an edit right when linking a profile, and only to grant it', () => {
+	assert.equal(linkEditor(true, true), true);
+	assert.equal(linkEditor(true, false), undefined, 'an unchecked box never takes a right away');
+	assert.equal(linkEditor(false, true), undefined);
+	assert.equal(linkEditor(false, false), undefined);
+	const api = readFileSync(new URL('../src/lib/api/family.ts', import.meta.url), 'utf8');
+	assert.match(api, /editor \? \{ profile: target, relationship, editor \} : \{ profile: target, relationship \}/);
+});
+
+test('the clash list names a condition from the catalog, not by its code', () => {
+	const v = factsOf({ ...base, conditions: [{ kind: 'mi', text: null }] }).conditions;
+	assert.equal(editValueText('conditions', v, word, 'en-GB', (k) => (k === 'mi' ? 'Heart attack' : k)), 'Heart attack');
+});
+
+test('the panel keeps older history on screen and names every control', () => {
+	const src = readFileSync(new URL('../src/lib/components/SharedAncestor.svelte', import.meta.url), 'utf8');
+	assert.match(src, /getSharedHistory\(profile, member, before\);[\s\S]*?false,\s*false\s*\);/, 'a page of older history does not reload the panel');
+	assert.match(src, /\{#each d\.editors as e, i \(i\)\}/, 'two editors with one name never collide');
+	assert.match(src, /aria-label=\{tf\('sa_can_edit_who', \{ name: x\.profile\.display_name \}\)\}/);
 });

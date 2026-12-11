@@ -465,11 +465,11 @@ test('a save that lost a race keeps both edits and asks only about the field bot
 		await relatives.getByRole('button', { name: /Synthetic relative before conflict/ }).click();
 		const form = page.locator('form.drawer');
 		await form.getByLabel('Name (optional)').fill('My synthetic draft');
-		// someone else renames the relative and adds a note while the drawer is open
+		// someone else renames the relative, adds a note and marks it sensitive while the drawer is open
 		const concurrent = await page.request.put(`${url}/${member.id}`, {
 			data: {
 				relationship: 'GGRFTH', deceased: true, display_name: 'Concurrent synthetic correction',
-				notes: 'Concurrent synthetic note', shared_revision: member.shared_revision,
+				notes: 'Concurrent synthetic note', sensitivity: ['mental_health'], shared_revision: member.shared_revision,
 			},
 		});
 		expect(concurrent.ok()).toBe(true);
@@ -488,6 +488,72 @@ test('a save that lost a race keeps both edits and asks only about the field bot
 		const listed = await (await page.request.get(url)).json();
 		const row = listed.items.find((m: { id: string }) => m.id === member.id);
 		expect([row.display_name, row.notes]).toEqual(['My synthetic draft', 'Concurrent synthetic note']);
+		// a label the form never shows is never turned back by the merge
+		expect(row.sensitivity).toEqual(['mental_health']);
+	} finally {
+		await page.request.delete(`${url}/${member.id}`, { timeout: 5000 });
+	}
+});
+
+test('a full date can be cut back to its year: choosing no month empties the day', async ({ page }) => {
+	const url = '/api/profiles/alex/family';
+	const created = await page.request.post(url, {
+		data: { relationship: 'GGRFTH', display_name: 'Synthetic dated relative', deceased: true, shared: true, born_date: '1879-03-02' },
+	});
+	expect(created.ok()).toBe(true);
+	const member = await created.json();
+	try {
+		await page.goto('/family?lang=en');
+		await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+		await page.getByRole('checkbox', { name: 'Hide names' }).uncheck();
+		await page.getByRole('list', { name: 'Family members' }).getByRole('button', { name: /Synthetic dated relative/ }).click();
+		const form = page.locator('form.drawer');
+		const day = form.getByRole('spinbutton', { name: 'Day of birth' });
+		await expect(day).toHaveValue('2');
+		await form.getByRole('combobox', { name: 'Month of birth' }).selectOption({ label: 'Not known' });
+		await expect(day).toBeDisabled();
+		await expect(day).toHaveValue('');
+		const saved = page.waitForResponse((r) => r.url().endsWith(`${url}/${member.id}`) && r.request().method() === 'PUT');
+		await form.getByRole('button', { name: 'Save', exact: true }).click();
+		expect((await saved).ok()).toBe(true);
+		await expect(form).toHaveCount(0);
+		const listed = await (await page.request.get(url)).json();
+		const row = listed.items.find((m: { id: string }) => m.id === member.id);
+		expect([row.born_date, row.born_precision]).toEqual(['1879', 'year']);
+	} finally {
+		await page.request.delete(`${url}/${member.id}`, { timeout: 5000 });
+	}
+});
+
+test('older changes of a shared relative stay on screen below the newest twenty', async ({ page }) => {
+	const url = '/api/profiles/alex/family';
+	const created = await page.request.post(url, {
+		data: { relationship: 'GGRFTH', display_name: 'Synthetic busy relative', deceased: true, shared: true },
+	});
+	expect(created.ok()).toBe(true);
+	let member = await created.json();
+	try {
+		// 21 saves after the creation: 22 change sets, one more page than the first
+		for (let n = 1; n <= 21; n++) {
+			const saved = await page.request.put(`${url}/${member.id}`, {
+				data: { relationship: 'GGRFTH', deceased: true, display_name: 'Synthetic busy relative', notes: `Synthetic note ${n}`, shared_revision: member.shared_revision },
+			});
+			expect(saved.ok()).toBe(true);
+			member = await saved.json();
+		}
+		await page.goto('/family?lang=en');
+		await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+		await page.getByRole('checkbox', { name: 'Hide names' }).uncheck();
+		await page.getByRole('list', { name: 'Family members' }).getByRole('button', { name: /Synthetic busy relative/ }).click();
+		const panel = page.getByRole('region', { name: 'Shared with the household' });
+		const entries = panel.locator('ol.hist > li');
+		await expect(entries).toHaveCount(20);
+		await panel.getByRole('button', { name: 'Show older changes' }).click();
+		await expect(entries).toHaveCount(22);
+		await expect(panel.getByRole('button', { name: 'Show older changes' })).toHaveCount(0);
+		// still there a moment later: nothing reloads the panel behind the person's back
+		await page.waitForTimeout(500);
+		await expect(entries).toHaveCount(22);
 	} finally {
 		await page.request.delete(`${url}/${member.id}`, { timeout: 5000 });
 	}

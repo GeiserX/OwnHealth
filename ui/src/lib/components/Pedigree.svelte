@@ -19,7 +19,7 @@
 	import type { ProfileSummary } from '#lib/api/types';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import SharedAncestor from '#lib/components/SharedAncestor.svelte';
-	import { compareEdits, composeDate, dateIsReal, editFieldKey, editValueText, factsOf, mergeEdits, monthNames, precisionOf, splitDate, type EditClash, type EditFacts, type EditField } from '#lib/logic/sharedAncestor';
+	import { compareEdits, composeDate, dateIsReal, dateParts, editFieldKey, editValueText, factsOf, monthNames, precisionOf, rebaseEdit, splitDate, type EditClash, type EditFacts, type EditField } from '#lib/logic/sharedAncestor';
 	import { intlLocale } from '#lib/i18n/langs';
 	import FamilyPatterns from '#lib/components/FamilyPatterns.svelte';
 	import FamilyHints from '#lib/components/FamilyHints.svelte';
@@ -195,11 +195,72 @@
 		const dd = splitDate(m.death_date);
 		return { born_month: b.month, born_day: b.day, born_place: m.born_place ?? '', death_year: dd.year, death_month: dd.month, death_day: dd.day, death_place: m.death_place ?? '', notes: m.notes ?? '', shared: !!m.shared };
 	}
+	/** What a save of a relative sends: the draft without its parent-link state. */
+	type DraftData = Pick<
+		Draft,
+		'relationship' | 'display_name' | 'sex_at_birth' | 'born_year' | 'born_month' | 'born_day' | 'born_place' | 'deceased' | 'death_age' | 'death_year' | 'death_month' | 'death_day' | 'death_place' | 'notes' | 'conditions' | 'sensitivity'
+	>;
+	/** A relative as the form holds it, for comparing versions after a clash. */
+	function dataOf(m: FamilyMember): DraftData {
+		const x = detailsOf(m);
+		return {
+			relationship: m.relationship,
+			display_name: m.display_name ?? '',
+			sex_at_birth: m.sex_at_birth ?? '',
+			born_year: m.born_year,
+			born_month: x.born_month,
+			born_day: x.born_day,
+			born_place: x.born_place,
+			deceased: m.deceased,
+			death_age: m.death_age,
+			death_year: x.death_year,
+			death_month: x.death_month,
+			death_day: x.death_day,
+			death_place: x.death_place,
+			notes: x.notes,
+			conditions: m.conditions.map((c) => ({ ...c })),
+			sensitivity: [...m.sensitivity]
+		};
+	}
+	const draftData = (d: Draft): DraftData =>
+		$state.snapshot({
+			relationship: d.relationship,
+			display_name: d.display_name,
+			sex_at_birth: d.sex_at_birth,
+			born_year: d.born_year,
+			born_month: d.born_month,
+			born_day: d.born_day,
+			born_place: d.born_place,
+			deceased: d.deceased,
+			death_age: d.death_age,
+			death_year: d.death_year,
+			death_month: d.death_month,
+			death_day: d.death_day,
+			death_place: d.death_place,
+			notes: d.notes,
+			conditions: d.conditions,
+			sensitivity: d.sensitivity
+		}) as DraftData;
+	/** Keep a date's parts consistent as they are typed: a cleared year clears its month and day, a cleared month its day. */
+	function tidyDates(d: Draft) {
+		const b = dateParts(d.born_year, d.born_month, d.born_day);
+		const dd = dateParts(d.death_year, d.death_month, d.death_day);
+		d.born_month = b.month;
+		d.born_day = b.day;
+		d.death_month = dd.month;
+		d.death_day = dd.day;
+	}
+	/** A part of a date the person just emptied empties the parts below it: no month without a year, no day without a month. */
+	function clearBelow(d: Draft, which: 'born' | 'death', part: 'year' | 'month', value: string) {
+		if (value !== '') return;
+		if (part === 'year') d[`${which}_month`] = '';
+		d[`${which}_day`] = null;
+	}
 	const months = $derived(monthNames(intlLocale(lang)));
-	const bornDate = (d: Draft) => composeDate(d.born_year, d.born_month, d.born_day);
-	const deathDate = (d: Draft) => (d.deceased ? composeDate(d.death_year, d.death_month, d.death_day) : null);
+	const bornDate = (d: DraftData) => composeDate(d.born_year, d.born_month, d.born_day);
+	const deathDate = (d: DraftData) => (d.deceased ? composeDate(d.death_year, d.death_month, d.death_day) : null);
 	/** The draft as the facts a clash compares. */
-	const draftFacts = (d: Draft): EditFacts =>
+	const draftFacts = (d: DraftData): EditFacts =>
 		factsOf({
 			display_name: d.display_name,
 			sex_at_birth: d.sex_at_birth || null,
@@ -215,7 +276,8 @@
 	// a shared relative may only be edited by its editors: everyone else reads it
 	const readOnly = $derived(!!editing?.shared && !editing.can_edit_shared);
 	// A save refused because someone else saved first: the fields both changed, to choose between.
-	let clash = $state<{ fresh: FamilyMember; mine: EditFacts; before: EditFacts; clashes: EditClash[]; theirsOnly: EditField[]; keepMine: Partial<Record<EditField, boolean>> } | null>(null);
+	// `before` is the relative as the form opened it: the save after the clash keeps only what changed since.
+	let clash = $state<{ fresh: FamilyMember; before: DraftData; clashes: EditClash[]; theirsOnly: EditField[]; keepMine: Partial<Record<EditField, boolean>> } | null>(null);
 	// a new shared relative opens again once saved, so its files, links and claims can follow
 	let openAfterLoad = $state<string | null>(null);
 	$effect(() => {
@@ -263,10 +325,8 @@
 			form?.querySelectorAll<HTMLInputElement>('.cond input.detail')[bad]?.focus();
 			return;
 		}
-		if ((d.born_day != null && !d.born_month) || (d.deceased && d.death_day != null && !d.death_month)) {
-			error = { text: t('sa_day_needs_month'), raw: '' };
-			return;
-		}
+		// a day without its month, or a month without its year, is not known: it is left out
+		tidyDates(d);
 		if (!dateIsReal(bornDate(d)) || !dateIsReal(deathDate(d))) {
 			error = { text: t('sa_day_not_real'), raw: '' };
 			return;
@@ -316,10 +376,9 @@
 									staleSharedDraft = true;
 									throw new Error(t('fam_shared_stale'));
 								}
-								const before = factsOf(m);
-								const mine = draftFacts(d);
-								const cmp = compareEdits(before, mine, factsOf(fresh));
-								clash = { fresh, mine, before, clashes: cmp.clashes, theirsOnly: cmp.theirsOnly, keepMine: Object.fromEntries(cmp.clashes.map((c) => [c.field, true])) };
+								const before = dataOf(m);
+								const cmp = compareEdits(draftFacts(before), draftFacts(draftData(d)), draftFacts(dataOf(fresh)));
+								clash = { fresh, before, clashes: cmp.clashes, theirsOnly: cmp.theirsOnly, keepMine: Object.fromEntries(cmp.clashes.map((c) => [c.field, true])) };
 								throw new Error(t('sa_clash_title'));
 							}
 							throw e;
@@ -344,28 +403,16 @@
 			d
 		);
 	}
-	/** Save again on the version that won, with the person's choice on each field both changed. */
+	/**
+	 * Save again on the version that won: the fresh record, with only what this person changed since
+	 * the form opened laid on top, and their choice on each field both changed. A value the form does
+	 * not show (a sensitivity label) keeps what the other person saved.
+	 */
 	function resolveClash() {
 		const c = clash;
 		const d = draft;
 		if (!c || !d) return;
-		const theirs = factsOf(c.fresh);
-		const merged = mergeEdits(c.before, c.mine, theirs, c.keepMine);
-		const b = splitDate(merged.born_date);
-		const dd = splitDate(merged.death_date);
-		d.display_name = merged.display_name;
-		d.sex_at_birth = merged.sex_at_birth as Draft['sex_at_birth'];
-		d.born_year = b.year;
-		d.born_month = b.month;
-		d.born_day = b.day;
-		d.born_place = merged.born_place;
-		d.death_year = dd.year;
-		d.death_month = dd.month;
-		d.death_day = dd.day;
-		d.death_age = merged.death_age === '' ? null : Number(merged.death_age);
-		d.death_place = merged.death_place;
-		d.notes = merged.notes;
-		if (merged.conditions !== c.mine.conditions) d.conditions = c.fresh.conditions.map((x) => ({ ...x }));
+		Object.assign(d, rebaseEdit(c.before, draftData(d), dataOf(c.fresh), draftFacts, c.keepMine));
 		editing = c.fresh;
 		clash = null;
 		error = null;
@@ -569,14 +616,14 @@
 				</label>{/if}
 			</div>
 			<div class="p2row">
-				<label>{t('fam_born')}<input class="p2in num" type="number" min="1" max={new Date().getFullYear()} bind:value={draft.born_year} /></label>
+				<label>{t('fam_born')}<input class="p2in num" type="number" min="1" max={new Date().getFullYear()} bind:value={draft.born_year} oninput={(e) => draft && clearBelow(draft, 'born', 'year', e.currentTarget.value)} /></label>
 				<label>{t('sa_month')}
-					<select class="p2in" bind:value={draft.born_month} disabled={draft.born_year == null}>
+					<select class="p2in" aria-label={t('sa_born_month')} bind:value={draft.born_month} onchange={(e) => draft && clearBelow(draft, 'born', 'month', e.currentTarget.value)} disabled={draft.born_year == null}>
 						<option value="">{t('sa_month_unknown')}</option>
 						{#each months as name, i (i)}<option value={String(i + 1).padStart(2, '0')}>{name}</option>{/each}
 					</select>
 				</label>
-				<label>{t('sa_day')}<input class="p2in day" type="number" min="1" max="31" bind:value={draft.born_day} disabled={!draft.born_month} /></label>
+				<label>{t('sa_day')}<input class="p2in day" type="number" min="1" max="31" aria-label={t('sa_born_day')} bind:value={draft.born_day} disabled={!draft.born_month} /></label>
 				<label class="check"><input type="checkbox" bind:checked={draft.deceased} disabled={!!editing?.shared} /> {t('fam_deceased')}</label>
 				{#if draft.deceased}<label>{t('fam_death_age')}<input class="p2in num" type="number" min="0" max="130" bind:value={draft.death_age} /></label>{/if}
 				{#if !editing?.shared && !draft.shared}<label>{t('fam_link')}
@@ -609,14 +656,14 @@
 			<div class="note">{t('sa_dates_d')}</div>
 			{#if draft.deceased}
 				<div class="p2row">
-					<label>{t('sa_death_year')}<input class="p2in num" type="number" min="1" max={new Date().getFullYear()} bind:value={draft.death_year} /></label>
+					<label>{t('sa_death_year')}<input class="p2in num" type="number" min="1" max={new Date().getFullYear()} bind:value={draft.death_year} oninput={(e) => draft && clearBelow(draft, 'death', 'year', e.currentTarget.value)} /></label>
 					<label>{t('sa_month')}
-						<select class="p2in" bind:value={draft.death_month} disabled={draft.death_year == null}>
+						<select class="p2in" aria-label={t('sa_death_month')} bind:value={draft.death_month} onchange={(e) => draft && clearBelow(draft, 'death', 'month', e.currentTarget.value)} disabled={draft.death_year == null}>
 							<option value="">{t('sa_month_unknown')}</option>
 							{#each months as name, i (i)}<option value={String(i + 1).padStart(2, '0')}>{name}</option>{/each}
 						</select>
 					</label>
-					<label>{t('sa_day')}<input class="p2in day" type="number" min="1" max="31" bind:value={draft.death_day} disabled={!draft.death_month} /></label>
+					<label>{t('sa_day')}<input class="p2in day" type="number" min="1" max="31" aria-label={t('sa_death_day')} bind:value={draft.death_day} disabled={!draft.death_month} /></label>
 				</div>
 			{/if}
 			<details class="more" open={!!(draft.born_place || draft.death_place || draft.notes)}>
@@ -657,8 +704,8 @@
 					{#each clash.clashes as c (c.field)}
 						<fieldset class="choice">
 							<legend>{t(editFieldKey(c.field))}</legend>
-							<label class="check"><input type="radio" name="clash-{c.field}" checked={!clash.keepMine[c.field]} onchange={() => clash && (clash.keepMine[c.field] = false)} /> {tf('sa_clash_theirs', { value: editValueText(c.field, c.theirs, word, intlLocale(lang)) })}</label>
-							<label class="check"><input type="radio" name="clash-{c.field}" checked={!!clash.keepMine[c.field]} onchange={() => clash && (clash.keepMine[c.field] = true)} /> {tf('sa_clash_mine', { value: editValueText(c.field, c.mine, word, intlLocale(lang)) })}</label>
+							<label class="check"><input type="radio" name="clash-{c.field}" checked={!clash.keepMine[c.field]} onchange={() => clash && (clash.keepMine[c.field] = false)} /> {tf('sa_clash_theirs', { value: editValueText(c.field, c.theirs, word, intlLocale(lang), condName) })}</label>
+							<label class="check"><input type="radio" name="clash-{c.field}" checked={!!clash.keepMine[c.field]} onchange={() => clash && (clash.keepMine[c.field] = true)} /> {tf('sa_clash_mine', { value: editValueText(c.field, c.mine, word, intlLocale(lang), condName) })}</label>
 						</fieldset>
 					{:else}
 						<p class="note">{t('sa_clash_none')}</p>
