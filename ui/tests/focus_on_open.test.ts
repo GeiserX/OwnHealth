@@ -58,3 +58,16 @@ test('a panel whose top is off screen scrolls to its top', async () => {
 	assert.deepEqual(r.scrolled, ['panel']);
 	assert.ok(r.focused);
 });
+
+test('a field on screen keeps the page still even when the panel top is near the bottom', async () => {
+	// panel top at 700 of 768 (inside the bottom 80 px), field at 710-740: fully visible
+	const r = await open(700, 710);
+	assert.deepEqual(r.scrolled, []);
+	assert.ok(r.focused);
+});
+
+test('a field on screen keeps the page still even when the panel top is above the screen', async () => {
+	const r = await open(-50, 100);
+	assert.deepEqual(r.scrolled, []);
+	assert.ok(r.focused);
+});
