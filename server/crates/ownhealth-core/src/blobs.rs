@@ -809,22 +809,24 @@ pub async fn land_all(claim: Claim, staged: Vec<Staged>) -> crate::Result<Vec<(S
     Ok(out)
 }
 
-/// Land a report file of a DICOM import under its claim. The import job holds its upload's row (key
-/// share) and files each report after it, so this claim is a file lock after a row that closes the
-/// order: taken out of order on purpose, as `documents::create_document_on_locked_profile` takes it for
-/// the document that names the report, and for the same reason. A key-share upload row conflicts only
-/// with a removal or a retraction of that upload, and those claim the upload zip's file, never the
-/// report's, so no cycle closes on it.
+/// Land a report file of a DICOM import under its claim. The import job holds its upload's and its
+/// study's rows and only then learns the report's bytes, so this claim comes after rows, out of the
+/// order. Waiting there could close a cycle (an upload holding this file exclusively can wait for a
+/// document that a retraction holds while the retraction waits for the study), so the claim is tried,
+/// never waited for, as `documents::create_document_on_locked_profile` takes the file lock for the
+/// document that names the report: a removal or a write that holds the file sends the import to run
+/// again.
 pub async fn land_imaging_report(
     conn: &mut sqlx::PgConnection,
     profile: Uuid,
     staged: Staged,
 ) -> crate::Result<(String, u64)> {
-    let sha = staged.sha.clone();
-    let mut set = crate::lock_set::LockSet::new();
-    set.blob(profile, &sha, crate::lock_set::BlobMode::Shared);
-    set.acquire_out_of_order(conn).await?;
-    let claim = Claim::of_set(&set, [(BlobOwner::Profile(profile), sha.as_str())])?;
+    let owner = BlobOwner::Profile(profile);
+    let Some(claim) = try_claim_writes(conn, owner, std::slice::from_ref(&staged.sha)).await? else {
+        return Err(crate::Error::Lifecycle(
+            "another write holds the report's file; the import runs again".into(),
+        ));
+    };
     let mut landed = land_all(claim, vec![staged]).await?;
     Ok(landed.remove(0))
 }
