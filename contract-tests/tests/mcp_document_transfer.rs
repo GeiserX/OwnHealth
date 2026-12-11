@@ -341,3 +341,79 @@ async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::R
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn submit_and_approve_fhir_json_with_a_late_resource_type() -> anyhow::Result<()> {
+    let api = Client::new()?;
+    let profile = api.new_relative().await?;
+    let mcp = api
+        .mcp(&["read:records", "write:propose"], &[&profile])
+        .await?;
+    let narrative = format!(
+        r#"<div xmlns="http://www.w3.org/1999/xhtml">{}</div>"#,
+        "x".repeat(5000)
+    );
+    let bundle = serde_json::to_vec(&json!({
+        "id": "synthetic-late-type",
+        "type": "collection",
+        "entry": [{"resource": {
+            "id": "synthetic-patient",
+            "text": {"status": "generated", "div": narrative},
+            "resourceType": "Patient"
+        }}],
+        "resourceType": "Bundle"
+    }))?;
+    let filename = "Synthetic late resource type.json";
+    let staged = mcp
+        .ok(
+            "begin_import",
+            json!({
+                "profile": profile, "purpose": "document", "format": "fhir_json",
+                "filename": filename, "bytes": bundle.len(),
+                "sha256": sha256_hex(&bundle)?, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0fd01",
+            }),
+        )
+        .await?;
+    let transfer = &staged["data"]["transfer_id"];
+    mcp.ok(
+        "append_import_chunk",
+        json!({
+            "profile": profile, "transfer_id": transfer, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0fd02",
+            "offset": 0, "bytes_base64": STANDARD.encode(&bundle),
+        }),
+    )
+    .await?;
+    let queued = mcp
+        .ok(
+            "submit_import",
+            json!({
+                "profile": profile, "transfer_id": transfer, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0fd03",
+            }),
+        )
+        .await?;
+    let proposal = queued["data"]["proposal_id"]
+        .as_str()
+        .context("proposal id")?;
+    api.post(&format!("/api/review/{proposal}/accept"), &json!({}))
+        .await?
+        .expect(200)?;
+    let status = mcp
+        .ok(
+            "get_import_status",
+            json!({"profile": profile, "transfer_id": transfer}),
+        )
+        .await?;
+    assert_eq!(status["data"]["status"], "accepted");
+    let jobs = api.get("/api/jobs?limit=200").await?.expect(200)?.json;
+    let job_id = jobs["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|job| job["filename"] == filename && job["kind"] == "import.fhir_bundle")
+        .and_then(|job| job["id"].as_i64())
+        .context("FHIR job for the approved file")?;
+    let jobs = api.wait_jobs(&[job_id]).await?;
+    assert_eq!(jobs[0]["state"], "done", "{jobs:?}");
+    Ok(())
+}

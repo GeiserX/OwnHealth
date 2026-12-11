@@ -334,3 +334,270 @@ async fn submit_verification_does_not_block_status_for_the_same_token() -> R {
     assert_eq!(submitted?.ok()["data"]["status"], "queued_for_review");
     Ok(())
 }
+
+async fn stage_pdf(mcp: &Client) -> anyhow::Result<(Uuid, Value, Value)> {
+    let bytes = b"%PDF-1.7 synthetic staged report";
+    let staged = mcp
+        .call_tool(
+            "begin_import",
+            json!({
+                "profile": "alex", "purpose": "document", "format": "pdf", "filename": "synthetic.pdf",
+                "bytes": bytes.len(), "sha256": hex::encode(Sha256::digest(bytes)), "request_id": Uuid::new_v4(),
+            }),
+        )
+        .await?
+        .ok();
+    let id = serde_json::from_value(staged["data"]["transfer_id"].clone())?;
+    let chunk = json!({
+        "profile": "alex", "transfer_id": id, "request_id": Uuid::new_v4(),
+        "offset": 0, "bytes_base64": STANDARD.encode(bytes),
+    });
+    let progress = mcp.call_tool("append_import_chunk", chunk.clone()).await?.ok();
+    Ok((id, chunk, progress["data"].clone()))
+}
+
+#[tokio::test]
+async fn append_replay_normalizes_transfer_uuid() -> R {
+    let w = world().await?;
+    let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let mcp = w.connect(&token).await?;
+    let (id, mut chunk, receipt) = stage_pdf(&mcp).await?;
+    chunk["transfer_id"] = json!(id.to_string().to_uppercase());
+    assert_eq!(
+        mcp.call_tool("append_import_chunk", chunk.clone()).await?.ok()["data"],
+        receipt
+    );
+
+    let (other, _, _) = stage_pdf(&mcp).await?;
+    chunk["transfer_id"] = json!(other);
+    assert_eq!(
+        mcp.call_tool("append_import_chunk", chunk.clone()).await?.err()["code"],
+        "idempotency_conflict"
+    );
+    chunk["transfer_id"] = json!(id);
+    chunk["bytes_base64"] = json!(STANDARD.encode(b"different synthetic bytes"));
+    assert_eq!(
+        mcp.call_tool("append_import_chunk", chunk).await?.err()["code"],
+        "idempotency_conflict"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn append_replays_after_expiry_and_cleanup() -> R {
+    let w = world().await?;
+    let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let mcp = w.connect(&token).await?;
+    let (id, chunk, receipt) = stage_pdf(&mcp).await?;
+    sqlx::query("update import_transfer set expires_at = clock_timestamp() where id = $1")
+        .bind(id)
+        .execute(&w.db.pool)
+        .await?;
+    let mut conn = w.conn().await?;
+    ownhealth_core::documents::import_transfer::clear_expired(&mut conn, None).await?;
+    let count: i64 = sqlx::query_scalar("select count(*) from import_transfer_chunk where transfer_id = $1")
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(count, 0);
+    assert_eq!(
+        mcp.call_tool("append_import_chunk", chunk.clone()).await?.ok()["data"],
+        receipt
+    );
+
+    let foreign = w
+        .connect(&w.tok_scopes(scopes(&["read:records", "write:propose"])).await?)
+        .await?;
+    assert_eq!(
+        foreign.call_tool("append_import_chunk", chunk.clone()).await?.err()["code"],
+        "unknown"
+    );
+    let mut fresh = chunk.clone();
+    fresh["request_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        mcp.call_tool("append_import_chunk", fresh).await?.err()["code"],
+        "unknown"
+    );
+    sqlx::query("update profile_grant set role = 'viewer' where profile_id = $1 and user_id = $2")
+        .bind(w.pid("alex"))
+        .bind(w.user("alex"))
+        .execute(&mut *conn)
+        .await?;
+    assert_eq!(
+        mcp.call_tool("append_import_chunk", chunk).await?.err()["code"],
+        "scope_missing"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_status_writes_one_audit_row_per_read() -> R {
+    let w = world().await?;
+    let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let mcp = w.connect(&token).await?;
+    let (id, _, _) = stage_pdf(&mcp).await?;
+    let status = json!({"profile": "alex", "transfer_id": id});
+    assert_eq!(
+        mcp.call_tool("get_import_status", status.clone()).await?.ok()["data"]["status"],
+        "staging"
+    );
+    let submitted = mcp
+        .call_tool(
+            "submit_import",
+            json!({
+                "profile": "alex", "transfer_id": id, "request_id": Uuid::new_v4(),
+            }),
+        )
+        .await?
+        .ok();
+    let proposal = submitted["data"]["proposal_id"].as_str().context("proposal id")?;
+    assert_eq!(
+        mcp.call_tool("get_import_status", status).await?.ok()["data"]["status"],
+        "queued_for_review"
+    );
+    let audits: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "select coalesce(resource_type, ''), coalesce(resource_ids, '{}') from audit_event
+         where token_id = $1 and action in ('import_status', 'tools/call:get_import_status') order by id",
+    )
+    .bind(w.token_id(&token).await?)
+    .fetch_all(&w.db.pool)
+    .await?;
+    assert_eq!(
+        audits,
+        [
+            ("import_transfer".into(), vec![id.to_string()]),
+            ("import_transfer".into(), vec![id.to_string(), proposal.to_string()]),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_egress_checks_usage_after_taking_the_token_lock() -> R {
+    use ownhealth_mcp::limits;
+    let w = world().await?;
+    let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let mcp = w.connect(&token).await?;
+    let (id, _, _) = stage_pdf(&mcp).await?;
+    let token_id = w.token_id(&token).await?;
+    let mut blocker = w.db.pool.begin().await?;
+    ownhealth_core::mcp_receipts::lock_token(&mut blocker, token_id).await?;
+    let day = limits::today(&mut blocker).await?;
+    let cap = limits::limits_of(&mut blocker, Some(token_id))
+        .await?
+        .egress_bytes_per_day;
+    let bytes_left = cap - limits::usage(&mut blocker, token_id, day).await?.bytes;
+    let (response, budget) = tokio::join!(
+        mcp.call_tool("get_import_status", json!({"profile": "alex", "transfer_id": id})),
+        async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists (select 1 from pg_locks waiting, pg_locks held
+                         where waiting.locktype = 'advisory' and held.locktype = 'advisory'
+                           and waiting.database = held.database and waiting.classid = held.classid
+                           and waiting.objid = held.objid and waiting.objsubid = held.objsubid
+                           and held.pid = pg_backend_pid() and not waiting.granted)",
+                    )
+                    .fetch_one(&mut *blocker)
+                    .await?;
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                limits::add_usage(
+                    &mut blocker,
+                    token_id,
+                    day,
+                    limits::Usage {
+                        bytes: bytes_left,
+                        ..limits::Usage::default()
+                    },
+                )
+                .await?;
+                Ok::<_, ownhealth_core::Error>(())
+            })
+            .await??;
+            blocker.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        }
+    );
+    budget?;
+    assert_eq!(response?.err()["code"], "egress_budget_exhausted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_submit_retries_leave_a_connection_available() -> R {
+    let mut w = world().await?;
+    w.rt.pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&w.db.url)
+        .await?;
+    let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let mcp = w.connect(&token).await?;
+    let observer = w.connect(&token).await?;
+    let token_id = w.token_id(&token).await?;
+    let (id, _, _) = stage_pdf(&mcp).await?;
+    let mut blocker = w.db.pool.begin().await?;
+    sqlx::query("lock table import_transfer_chunk in access exclusive mode")
+        .execute(&mut *blocker)
+        .await?;
+    let submit = json!({"profile": "alex", "transfer_id": id, "request_id": Uuid::new_v4()});
+    let (submitted, observed) = tokio::join!(mcp.call_tool("submit_import", submit.clone()), async {
+        let race = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let verifying: bool = sqlx::query_scalar(
+                    "select exists (
+                       select 1 from pg_locks
+                       where relation = 'import_transfer_chunk'::regclass and database = (
+                         select oid from pg_database where datname = current_database()
+                       ) and mode = 'AccessShareLock' and not granted
+                     )",
+                )
+                .fetch_one(&w.db.pool)
+                .await?;
+                if verifying {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let last: chrono::DateTime<chrono::Utc> =
+                sqlx::query_scalar("select updated_at from mcp_rate where token_id = $1")
+                    .bind(token_id)
+                    .fetch_one(&w.db.pool)
+                    .await?;
+            Ok::<_, sqlx::Error>(last)
+        })
+        .await;
+        let last = race.context("submit never reached the blocked chunk read")??;
+        let (replayed, status) = tokio::join!(mcp.call_tool("submit_import", submit), async {
+            let status = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let entered: bool = sqlx::query_scalar("select updated_at > $2 from mcp_rate where token_id = $1")
+                        .bind(token_id)
+                        .bind(last)
+                        .fetch_one(&w.db.pool)
+                        .await?;
+                    if entered {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                observer
+                    .call_tool("get_import_status", json!({"profile": "alex", "transfer_id": id}))
+                    .await
+            })
+            .await;
+            blocker.commit().await?;
+            let data = status.context("overlapping submit used the last connection")??.ok();
+            assert_eq!(data["data"]["status"], "staging");
+            Ok::<_, anyhow::Error>(())
+        });
+        status?;
+        Ok::<_, anyhow::Error>(replayed?.ok()["data"].clone())
+    });
+    assert_eq!(observed?, submitted?.ok()["data"]);
+    Ok(())
+}

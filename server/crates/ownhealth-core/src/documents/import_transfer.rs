@@ -1,7 +1,7 @@
 //! Encrypted staging for reviewed imports. Callers commit each mutation with its audit and
 //! MCP receipt. Staging never creates a document or starts a job.
 
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -149,45 +149,27 @@ impl DocumentFormat {
     }
 
     fn matches(self, filename: &str, mut reader: impl Read + Seek) -> Result<bool> {
-        if super::sniff_reader(filename, &mut reader)? != self.name() {
-            return Ok(false);
-        }
-        reader.rewind()?;
         match self {
+            Self::FhirJson | Self::FhirNdjson => {
+                let ndjson = matches!(self, Self::FhirNdjson);
+                match crate::fhir::file::read(BufReader::new(reader), ndjson, |_, _| {}) {
+                    Ok(()) => Ok(true),
+                    Err(Error::Invalid(_)) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            Self::Pdf | Self::Ccda => Ok(super::sniff_reader(filename, reader)? == self.name()),
             Self::Image => {
+                if super::sniff_reader(filename, &mut reader)? != self.name() {
+                    return Ok(false);
+                }
+                reader.rewind()?;
                 let mut head = Vec::with_capacity(8);
                 reader.take(8).read_to_end(&mut head)?;
                 let name = filename.to_ascii_lowercase();
                 Ok((name.ends_with(".png") && head.starts_with(b"\x89PNG\r\n\x1a\n"))
                     || ((name.ends_with(".jpg") || name.ends_with(".jpeg")) && head.starts_with(b"\xff\xd8\xff")))
             }
-            Self::FhirJson | Self::FhirNdjson => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Resource {
-                    resource_type: String,
-                }
-                let valid = |r: Resource| {
-                    !r.resource_type.is_empty() && r.resource_type.bytes().all(|byte| byte.is_ascii_alphabetic())
-                };
-                let reader = BufReader::new(reader);
-                if matches!(self, Self::FhirJson) {
-                    return Ok(serde_json::from_reader(reader).is_ok_and(valid));
-                }
-                let mut found = false;
-                for line in reader.split(b'\n') {
-                    let line = line?;
-                    let line = line.trim_ascii();
-                    if !line.is_empty() {
-                        if !serde_json::from_slice(line).is_ok_and(valid) {
-                            return Ok(false);
-                        }
-                        found = true;
-                    }
-                }
-                Ok(found)
-            }
-            Self::Pdf | Self::Ccda => Ok(true),
         }
     }
 }
@@ -453,7 +435,7 @@ async fn begin_with_format(
     })
 }
 
-async fn owned(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<Transfer> {
+async fn authorized_transfer(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<Transfer> {
     let transfer = sqlx::query_as::<_, Transfer>(
         "select t.*, (t.expires_at <= clock_timestamp()) as expired, r.status as review_status
          from import_transfer t left join review_item r on r.id = t.proposal_id
@@ -468,6 +450,16 @@ async fn owned(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> Tr
     .await?
     .ok_or(TransferError::Unknown)?;
     access.scope(ImportKind::parse(&transfer.kind)?)?;
+    Ok(transfer)
+}
+
+/// Authorize an append receipt even after its staging bytes were cleared.
+pub async fn check_owner(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<()> {
+    authorized_transfer(conn, access, id).await.map(|_| ())
+}
+
+async fn owned(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<Transfer> {
+    let transfer = authorized_transfer(conn, access, id).await?;
     if transfer.proposal_id.is_none() && transfer.expired {
         return Err(TransferError::Expired);
     }
@@ -552,7 +544,7 @@ pub async fn append(
     })
 }
 
-/// Recheck ownership and scope before the MCP caller looks up a write receipt.
+/// Read the state after checking ownership, scope and staging expiry. The caller writes the audit.
 pub async fn inspect(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<TransferStatus> {
     owned(conn, access, id).await?.status()
 }
@@ -915,14 +907,14 @@ pub async fn approve(
     .await?
     .ok_or_else(approval_conflict)?;
     let kind = ImportKind::parse(&transfer.kind)?;
-    let format = item
+    let proposal_format = item
         .payload
         .pointer("/draft/fields/format")
         .and_then(Value::as_str)
         .ok_or_else(approval_conflict)?;
-    if ImportKind::for_format(format) != Some(kind)
-        || format_scope(format, kind, &proposer_permission).is_none()
-        || format_scope(format, kind, &reviewer_permission).is_none()
+    if ImportKind::for_format(proposal_format) != Some(kind)
+        || format_scope(proposal_format, kind, &proposer_permission).is_none()
+        || format_scope(proposal_format, kind, &reviewer_permission).is_none()
     {
         return Err(approval_conflict());
     }
@@ -931,7 +923,8 @@ pub async fn approve(
     let upload = verify(conn, blobs, &transfer, &key, profile_id, &metadata)
         .await
         .map_err(verify_error)?;
-    if upload.format(&key, profile_id, &metadata).await.map_err(verify_error)? != format {
+    let format = upload.format(&key, profile_id, &metadata).await.map_err(verify_error)?;
+    if format != proposal_format {
         return Err(verify_error(TransferError::Unsupported));
     }
     let sha = hex::encode(upload.sha);
@@ -962,7 +955,7 @@ pub async fn approve(
             profile_id,
             &[stored],
             metadata.timezone.as_deref(),
-            IntakePolicy::Reviewed { existing },
+            IntakePolicy::Reviewed { existing, format },
         )
         .await
         .map_err(|error| match error {
@@ -1099,6 +1092,23 @@ mod format_tests {
     use std::io::Cursor;
 
     #[test]
+    fn declared_fhir_json_accepts_a_late_resource_type() -> anyhow::Result<()> {
+        let bundle = format!(
+            r#"{{"id":"synthetic","text":"{}","resourceType":"Bundle"}}"#,
+            "x".repeat(5000)
+        );
+        assert!(FhirJson.matches("synthetic.json", Cursor::new(bundle))?);
+        Ok(())
+    }
+
+    #[test]
+    fn declared_fhir_ndjson_rejects_an_array_line() -> anyhow::Result<()> {
+        let input = b"{\"resourceType\":\"Patient\"}\n[\"Patient\"]\n";
+        assert!(!FhirNdjson.matches("synthetic.ndjson", Cursor::new(input))?);
+        Ok(())
+    }
+
+    #[test]
     fn document_formats_match_both_declaration_and_content() -> anyhow::Result<()> {
         let png = b"\x89PNG\r\n\x1a\n";
         let bundle = br#"{"resourceType":"Bundle"}"#;
@@ -1122,6 +1132,12 @@ mod format_tests {
                 false,
             ),
             (FhirNdjson, "report.ndjson", b"", false),
+            (
+                FhirNdjson,
+                "report.ndjson",
+                b"{\"resourceType\":\"Patient\"}\r\n\r{\"resourceType\":\"Observation\"}\n",
+                true,
+            ),
             (
                 FhirJson,
                 "report.json",
