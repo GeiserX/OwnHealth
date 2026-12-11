@@ -357,6 +357,63 @@ async fn stage_pdf(mcp: &Client) -> anyhow::Result<(Uuid, Value, Value)> {
 }
 
 #[tokio::test]
+async fn submit_refuses_a_token_that_expires_during_verification() -> R {
+    let w = world().await?;
+    let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let token_id = w.token_id(&token).await?;
+    let mcp = w.connect(&token).await?;
+    let (id, _, _) = stage_pdf(&mcp).await?;
+    let mut blocker = w.db.pool.begin().await?;
+    sqlx::query("lock table import_transfer_chunk in access exclusive mode")
+        .execute(&mut *blocker)
+        .await?;
+    let request_id = Uuid::new_v4();
+    let submit = json!({"profile": "alex", "transfer_id": id, "request_id": request_id});
+    let (submitted, expired) = tokio::join!(mcp.call_tool("submit_import", submit), async {
+        let expired = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let verifying: bool = sqlx::query_scalar(
+                    "select exists (
+                       select 1 from pg_locks
+                       where relation = 'import_transfer_chunk'::regclass and database = (
+                         select oid from pg_database where datname = current_database()
+                       ) and mode = 'AccessShareLock' and not granted
+                     )",
+                )
+                .fetch_one(&w.db.pool)
+                .await?;
+                if verifying {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            sqlx::query("update api_token set expires_at = clock_timestamp() where id = $1")
+                .bind(token_id)
+                .execute(&w.db.pool)
+                .await
+        })
+        .await;
+        blocker.commit().await?;
+        expired.context("submit never reached verification or held the token lock")??;
+        Ok::<_, anyhow::Error>(())
+    });
+    expired?;
+    assert_eq!(submitted?.err()["code"], "scope_missing");
+    let (queued, receipt): (bool, bool) = sqlx::query_as(
+        "select proposal_id is not null, exists (
+            select 1 from mcp_receipt where token_id = $2 and request_id = $3
+         ) from import_transfer where id = $1",
+    )
+    .bind(id)
+    .bind(token_id)
+    .bind(request_id)
+    .fetch_one(&w.db.pool)
+    .await?;
+    assert_eq!((queued, receipt), (false, false));
+    Ok(())
+}
+
+#[tokio::test]
 async fn append_replay_normalizes_transfer_uuid() -> R {
     let w = world().await?;
     let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
