@@ -498,7 +498,7 @@ async fn probe_rest(
             if !leaks.is_empty() {
                 found.add(format!("{method} {hidden}: {} shows {leaks:?}", h.status));
             }
-            let (hb, mb) = (masked(&h.text, &[id.clone()]), masked(&m.text, &[other]));
+            let (hb, mb) = (masked(&h.text, std::slice::from_ref(id)), masked(&m.text, &[other]));
             if h.status != m.status || strip_volatile(&hb) != strip_volatile(&mb) {
                 found.add(format!(
                     "{method} {route} with a hidden {kind}: {} {} / with a missing one: {} {}",
@@ -615,7 +615,7 @@ async fn walk_mcp(a: &App, s: &Seeded, token: &str, found: &mut Findings) -> R {
                 if !leaks.is_empty() {
                     found.add(format!("MCP {} with a hidden {kind}: shows {leaks:?}", spec.name));
                 }
-                if mcp_shape(&masked(&h, &[id.clone()])) != mcp_shape(&masked(&m, &[other])) {
+                if mcp_shape(&masked(&h, std::slice::from_ref(id))) != mcp_shape(&masked(&m, &[other])) {
                     found.add(format!(
                         "MCP {} with a hidden {kind}: {h} / with a missing one: {m}",
                         spec.name
@@ -653,7 +653,7 @@ async fn walk_mcp(a: &App, s: &Seeded, token: &str, found: &mut Findings) -> R {
                 if !leaks.is_empty() {
                     found.add(format!("MCP read {t} with a hidden src: shows {leaks:?}"));
                 }
-                if masked(&h.to_string(), &[id.clone()]) != masked(&m.to_string(), &[other]) {
+                if masked(&h.to_string(), std::slice::from_ref(id)) != masked(&m.to_string(), &[other]) {
                     found.add(format!("MCP read {t}: {h} / with a missing src: {m}"));
                 }
             }
