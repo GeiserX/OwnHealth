@@ -1638,9 +1638,10 @@ pub async fn add_note(
                 check_predecessor_quotes(&mut *conn, perm, row.id, allow_genome_quotes).await?;
                 previous = Some(row);
             }
-            (None, None) if may_start_singleton(perm) => {}
-            // What the writer sees decides the answer, never a version hidden from them.
-            (None, None) => return Err(singleton_needs_sensitive(&input.kind)),
+            // What the writer sees decides the answer, never a version hidden from them: with no
+            // version in sight, only a writer who may start one gets further, whatever they name.
+            (None, _) if !may_start_singleton(perm) => return Err(singleton_needs_sensitive(&input.kind)),
+            (None, None) => {}
             _ => return Err(changed_singleton(&input.kind)),
         }
     }

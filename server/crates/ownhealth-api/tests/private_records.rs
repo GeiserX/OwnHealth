@@ -2333,8 +2333,10 @@ async fn limited_writer_cannot_distinguish_hidden_current_state_from_no_head() -
     let wrong_id = req_as(&a, "sam", Method::POST, uri, Some(body(Some(unlinked_id)))).await?;
     let exact_id = req_as(&a, "sam", Method::POST, uri, Some(body(Some(hidden_id)))).await?;
 
+    // Sam cannot start one (no read:sensitive), and a hidden one reads as none: every answer is
+    // the same refusal, which says why.
     assert_eq!(absent, hidden_without_id);
-    assert_eq!(absent.0, StatusCode::CONFLICT);
+    assert_eq!(absent.0, StatusCode::FORBIDDEN, "{}", absent.1);
     assert_eq!(absent, absent_with_id);
     assert_eq!(absent, wrong_id);
     assert_eq!(absent, exact_id);
@@ -5464,7 +5466,16 @@ async fn starting_a_singleton_needs_read_sensitive() -> R {
         )
         .await?;
         assert_eq!(s, StatusCode::FORBIDDEN, "{refused}");
-        assert!(refused.to_string().contains("read:sensitive"), "{refused}");
+        let what = if kind == "current_state" {
+            "the current-state note"
+        } else {
+            "the profile narrative"
+        };
+        assert_eq!(refused["detail"]["code"], "insufficient_scope", "{refused}");
+        assert_eq!(
+            refused["detail"]["message"],
+            format!("Starting {what} needs read:sensitive, because an earlier version may hold sensitive text."),
+        );
         let (s, started) = req_as(
             &a,
             "alex",

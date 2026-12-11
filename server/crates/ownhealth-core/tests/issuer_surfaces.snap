@@ -221,10 +221,6 @@ let Some(source) = ownhealth_core::provenance::resolve_src(&mut *conn, id).await
 -- the observation category names
 .filter(|category| matches!(*category, "lab" | "vital" | "wearable"))
 
-== ownhealth-mcp/src/tools/notes.rs
--- counts which cited sources belong to the profile; reads no label
-let owned: i64 = sqlx::query_scalar("select count(*) from src where id = any($1) and profile_id = $2")
-
 == ownhealth-mcp/src/tools/observations.rs
 -- group comes from RowView::groups, built by issuer::shown_groups, through GroupsShown::group_shown
 insert_some(&mut out, "group", json!(group));

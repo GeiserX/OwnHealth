@@ -90,10 +90,11 @@ fn core_fail(error: Error) -> Fail {
         Error::Invalid(message) => ToolError::fix("bad_input", message, "Check the tool's input schema.").into(),
         Error::Lifecycle(_) => v2::stale_version().into(),
         Error::NotFound(_) => unknown_change_target().into(),
-        Error::AccessDenied { message, .. } if message.contains("read:sensitive") => ToolError::fix(
+        // The notes module names the scope a refused change needs; pass that on.
+        Error::AccessDenied { code, message, .. } if code == "insufficient_scope" => ToolError::fix(
             v2::SCOPE_MISSING,
             message,
-            "Ask someone whose token has read:sensitive, or propose a correction of a version this token can read.",
+            "Ask someone whose access includes that scope, or propose a change this token can make.",
         )
         .into(),
         Error::AccessDenied { .. } => v2::scope_missing().into(),
