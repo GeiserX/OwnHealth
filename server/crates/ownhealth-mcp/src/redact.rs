@@ -62,7 +62,8 @@ static ISO_DATE: LazyLock<Regex> =
 /// handles and src ids never match.
 #[allow(clippy::unwrap_used)] // literal pattern
 static EMBEDDED_DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:19|20)\d{2}-[01]\d-[0-3]\d|(?:^|[^0-9A-Za-z_])((?:19|20)\d{2}[01]\d[0-3]\d)(?:$|[^0-9A-Za-z_])").unwrap()
+    Regex::new(r"(?:19|20)\d{2}-[01]\d-[0-3]\d|(?:^|[^0-9A-Za-z_])((?:19|20)\d{2}[01]\d[0-3]\d)(?:$|[^0-9A-Za-z_])")
+        .unwrap()
 });
 #[allow(clippy::unwrap_used)] // literal pattern
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d$").unwrap());
@@ -312,7 +313,11 @@ const REFERENCE_KEYS: [&str; 6] = [
 /// Whether `value` is an analyte group that names a lab (`ldl_c@labnorte`): two slugs around one
 /// `@`, so an email address (its domain has a dot) is not one.
 fn names_lab(value: &str) -> bool {
-    let slug = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let slug = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
     value
         .split_once('@')
         .is_some_and(|(name, lab)| slug(name) && slug(lab) && lab != ownhealth_core::issuer::NO_ISSUER_SLUG)

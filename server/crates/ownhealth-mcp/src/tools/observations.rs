@@ -782,11 +782,21 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
             let mut row = obs_row(r, &docs, &view);
             row.insert(
                 "id".into(),
-                json!(crate::v2_contract::record_handle(secret, call.principal, "observation", r.id)),
+                json!(crate::v2_contract::record_handle(
+                    secret,
+                    call.principal,
+                    "observation",
+                    r.id
+                )),
             );
             row.insert(
                 "version".into(),
-                json!(crate::v2_contract::record_version(secret, call.principal, "observation", r.id)),
+                json!(crate::v2_contract::record_version(
+                    secret,
+                    call.principal,
+                    "observation",
+                    r.id
+                )),
             );
             Value::Object(row)
         })

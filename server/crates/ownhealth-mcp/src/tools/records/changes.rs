@@ -367,7 +367,11 @@ async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Cha
         || has_labels(draft.fields.as_ref().and_then(|fields| fields.get("sensitivity")));
     if !perm.has(scope) || (sensitive && !perm.may_read_sensitive(scope)) {
         // a sensitive record or label needs read:sensitive on top of the category's scope
-        let needs: &[&str] = if sensitive { &[scope, "read:sensitive"] } else { &[scope] };
+        let needs: &[&str] = if sensitive {
+            &[scope, "read:sensitive"]
+        } else {
+            &[scope]
+        };
         return Err(v2::scope_missing_on(perm, needs).into());
     }
     let label = label_document(conn, ctx, draft).await?;

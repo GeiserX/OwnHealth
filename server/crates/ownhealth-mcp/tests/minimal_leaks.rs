@@ -16,19 +16,26 @@ use uuid::Uuid;
 /// A calendar date written with dashes, or as 8 digits on its own (`LN-20260914-AL9`).
 #[allow(clippy::unwrap_used)]
 static DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:19|20)\d{2}-[01]\d-[0-3]\d|(?:^|[^0-9A-Za-z_])(?:19|20)\d{2}[01]\d[0-3]\d(?:$|[^0-9A-Za-z_])").unwrap()
+    Regex::new(r"(?:19|20)\d{2}-[01]\d-[0-3]\d|(?:^|[^0-9A-Za-z_])(?:19|20)\d{2}[01]\d[0-3]\d(?:$|[^0-9A-Za-z_])")
+        .unwrap()
 });
 /// The synthetic household, its lab and the initials of the fixture's report key.
 #[allow(clippy::unwrap_used)]
-static WHO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)rivera|ortega|\balex\b|luc[ií]a|carmen|labnorte|\bLN-|AL9").unwrap()
-});
+static WHO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)rivera|ortega|\balex\b|luc[ií]a|carmen|labnorte|\bLN-|AL9").unwrap());
 
 const REPORT_KEY: &str = "LN-20260914-AL9";
 
 /// Fields that hold the release of shipped reference data (ClinVar, the rule pack): a date there is
 /// no fact about the person. The same keys `redact` leaves alone.
-const REFERENCE: [&str; 6] = ["db_versions", "facts_release", "release_from", "release_to", "rules_version", "clinvar"];
+const REFERENCE: [&str; 6] = [
+    "db_versions",
+    "facts_release",
+    "release_from",
+    "release_to",
+    "rules_version",
+    "clinvar",
+];
 
 /// Whether the date at `start` of `s` (or the field at `at`) is a reference release.
 fn reference(s: &str, start: usize, at: &str) -> bool {
@@ -63,11 +70,19 @@ fn leaks(v: &Value, today: &str, at: &str, out: &mut Vec<String>) {
             for m in DATE.find_iter(s) {
                 let own_clock = m.as_str().contains(today) || m.as_str().contains(&today.replace('-', ""));
                 if !own_clock && !reference(s, m.start(), at) {
-                    out.push(format!("date {:?} at {at}: …{}…", m.as_str(), around(s, m.start(), m.end())));
+                    out.push(format!(
+                        "date {:?} at {at}: …{}…",
+                        m.as_str(),
+                        around(s, m.start(), m.end())
+                    ));
                 }
             }
             for m in WHO.find_iter(s) {
-                out.push(format!("identity {:?} at {at}: …{}…", m.as_str(), around(s, m.start(), m.end())));
+                out.push(format!(
+                    "identity {:?} at {at}: …{}…",
+                    m.as_str(),
+                    around(s, m.start(), m.end())
+                ));
             }
         }
         _ => {}
@@ -85,11 +100,22 @@ async fn no_minimal_mode_answer_carries_a_name_a_lab_or_a_date() -> R {
         .printed("report_key", json!(REPORT_KEY))
         .doc(w.doc_id);
     add_obs(&mut c, alex, o, None).await?;
-    let o = obs("Ferritina", "80", Some("ng/mL"), "ferritin@labnorte", Some("2276-4"), "2026-09-14").doc(w.doc_id);
+    let o = obs(
+        "Ferritina",
+        "80",
+        Some("ng/mL"),
+        "ferritin@labnorte",
+        Some("2276-4"),
+        "2026-09-14",
+    )
+    .doc(w.doc_id);
     add_obs(&mut c, alex, o, None).await?;
     drop(c);
-    w.exec(&format!("update document set doc_type = 'lab_report' where id = '{}'", w.doc_id))
-        .await?;
+    w.exec(&format!(
+        "update document set doc_type = 'lab_report' where id = '{}'",
+        w.doc_id
+    ))
+    .await?;
     let mut c = w.conn().await?;
     add_record_json(
         &mut c,
@@ -124,10 +150,22 @@ async fn no_minimal_mode_answer_carries_a_name_a_lab_or_a_date() -> R {
     let mut calls: Vec<(&str, Value)> = vec![
         ("list_profiles", json!({})),
         ("get_health_status", json!({"profile": p})),
-        ("search_observations", json!({"profile": p, "query": "LDL", "detail": "full"})),
-        ("search_observations", json!({"profile": p, "query": "Vitamina D", "group_by": "draw"})),
-        ("search_observations", json!({"profile": p, "query": "HbA1c", "group_by": "draw", "detail": "full"})),
-        ("search_observations", json!({"profile": p, "query": "ferritin@labnorte", "detail": "full"})),
+        (
+            "search_observations",
+            json!({"profile": p, "query": "LDL", "detail": "full"}),
+        ),
+        (
+            "search_observations",
+            json!({"profile": p, "query": "Vitamina D", "group_by": "draw"}),
+        ),
+        (
+            "search_observations",
+            json!({"profile": p, "query": "HbA1c", "group_by": "draw", "detail": "full"}),
+        ),
+        (
+            "search_observations",
+            json!({"profile": p, "query": "ferritin@labnorte", "detail": "full"}),
+        ),
         ("get_trend", json!({"profile": p, "code": "ferritin@labnorte"})),
         (
             "search_observations",
@@ -141,12 +179,18 @@ async fn no_minimal_mode_answer_carries_a_name_a_lab_or_a_date() -> R {
         ("list_pending_documents", json!({"profile": p})),
         ("get_timeline", json!({"profile": handle})),
         ("get_timeline", json!({"profile": p, "kinds": ["document", "lab"]})),
-        ("get_wearables", json!({"profile": p, "from": "2026-01-01", "to": today})),
+        (
+            "get_wearables",
+            json!({"profile": p, "from": "2026-01-01", "to": today}),
+        ),
         ("get_family_history", json!({"profile": p})),
         ("get_family_history", json!({"profile": p, "view": "pedigree"})),
         ("list_genome_comparisons", json!({"profile": p})),
         ("list_genome_comparisons", json!({"profile": p, "view": "events"})),
-        ("propose", json!({"profile": p, "kind": "note", "payload": {"text": "Synthetic reminder"}})),
+        (
+            "propose",
+            json!({"profile": p, "kind": "note", "payload": {"text": "Synthetic reminder"}}),
+        ),
         (
             "propose_change",
             json!({"profile": p, "request_id": Uuid::new_v4(), "record_kind": "condition", "op": "add",

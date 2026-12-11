@@ -358,10 +358,13 @@ impl Filter {
     /// an analyte group (`ldl_c@labnorte`), which a reader may not be allowed to see.
     fn matches_observation(&self, row: &Observation) -> bool {
         let group = row.alias_group.split('@').next().unwrap_or_default();
-        self.loinc.as_deref().is_none_or(|code| row.loinc.as_deref() == Some(code))
-            && self.query.as_deref().is_none_or(|q| {
-                row.printed_name.to_lowercase().contains(q) || group.to_lowercase().contains(q)
-            })
+        self.loinc
+            .as_deref()
+            .is_none_or(|code| row.loinc.as_deref() == Some(code))
+            && self
+                .query
+                .as_deref()
+                .is_none_or(|q| row.printed_name.to_lowercase().contains(q) || group.to_lowercase().contains(q))
     }
 
     fn keeps(&self, id: &str, recorded: &str, current: bool, date: Option<NaiveDate>) -> bool {

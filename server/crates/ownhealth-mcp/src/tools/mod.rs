@@ -940,7 +940,9 @@ async fn run(
         let instance = Value::Object(args.clone());
         if let Some(e) = v.iter_errors(&instance).next() {
             if v2 {
-                return Err(v2_schema_error(v, &instance).unwrap_or_else(v2_contract::bad_input).into());
+                return Err(v2_schema_error(v, &instance)
+                    .unwrap_or_else(v2_contract::bad_input)
+                    .into());
             }
             let (place, message) = pyschema::python_error(args, &(spec.input_schema)()).unwrap_or_else(|| {
                 let segs: Vec<String> = e
