@@ -396,10 +396,8 @@ fn tokens(code: &str) -> Vec<Token> {
             // up to its closing quote, with `""` for a quote; one never closed runs to the end
             let mut name = String::new();
             while let Some(c) = chars.next() {
-                if c == '"' {
-                    if chars.next_if_eq(&'"').is_none() {
-                        break;
-                    }
+                if c == '"' && chars.next_if_eq(&'"').is_none() {
+                    break;
                 }
                 name.push(c);
             }
