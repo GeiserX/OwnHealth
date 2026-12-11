@@ -117,6 +117,25 @@ export function windowEntry<M extends Entry>(m: M, mDays: number, win: LoadState
 	};
 }
 
+/**
+ * The empty-window day of what the charts really draw: each card's resolved entry (an HRV card can take
+ * another source from its shorter window read, with its own newest day), else null. While a window read
+ * runs or after it fails the page cannot know the charts are empty, so it gives no day then. A window
+ * read that leaves the metric out has no samples in the window, so that card keeps its summary day.
+ */
+export function shownDayBeforeWindow<M extends Entry & { latest_date: string | null; series: readonly { date: string }[] }>(
+	metrics: readonly M[],
+	days: number,
+	win: LoadState<M[]> | null
+): string | null {
+	const cards = metrics.map((m) => ({ m, c: windowEntry(m, days, win) }));
+	if (cards.some(({ c }) => c.loading || c.error)) return null;
+	return newestDayBeforeWindow(
+		cards.map(({ m, c }) => ({ latest_date: c.data ? c.data.latest_date : m.latest_date, series: m.series })),
+		days
+	);
+}
+
 /** The server's categories (ownhealth-devices scores::CATEGORIES), in the order the card lists them. */
 export const CATEGORIES = ['readiness', 'recovery', 'sleep', 'activity', 'stress', 'strain', 'body_battery'] as const;
 
