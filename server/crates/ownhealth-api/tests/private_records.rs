@@ -5528,8 +5528,8 @@ async fn mcp_call_once(a: &App, token: &str, tool: &str, args: Value) -> anyhow:
 fn mcp_seen(result: &Value) -> Value {
     let mut seen = result["structuredContent"].clone();
     if let Some(map) = seen.as_object_mut() {
-        map.remove("generated_at");
-        map.remove("as_of");
+        map.shift_remove("generated_at");
+        map.shift_remove("as_of");
     }
     json!({"error": result["isError"], "content": seen})
 }
@@ -5946,7 +5946,11 @@ async fn a_reader_learns_nothing_hidden_from_any_notes_route_or_tool() -> R {
         .iter()
         .map(id_of)
         .collect();
-    assert_eq!(shown, [v3_id.clone()], "a history never jumps over a hidden version");
+    assert_eq!(
+        shown,
+        std::slice::from_ref(&v3_id),
+        "a history never jumps over a hidden version"
+    );
     assert_eq!(history["items"][0]["supersedes"], Value::Null);
     let (_, read) = req_as(
         &a,
