@@ -185,7 +185,8 @@ pub static SPEC: super::ToolSpec = super::ToolSpec {
     description: "Propose, for a person to review, a new record (op add), a correction (op correct) or a \
 retraction (op retract) of a condition, medication, allergy, immunization, procedure, visit, observation, \
 appointment, supplement plan or family history entry. A correction or retraction names the target's id \
-and version from list_records (or, for an observation, from search_observations). fields follow the \
+and version from list_records (or, for an observation, from search_observations; for a family_member, \
+from get_family_history view members; for a family_edge, from get_family_history view pedigree). fields follow the \
 record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a \
 repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it \
 in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off \
@@ -262,8 +263,9 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     // one LOINC form in the receipt, the review card and the record: `8480-6`
     if draft.record_kind == "observation"
         && let Some(fields) = draft.fields.as_mut()
-        && let Some(code) = fields.get("loinc").and_then(Value::as_str).and_then(v2::loinc)
+        && let Some(given) = fields.get("loinc").and_then(Value::as_str)
     {
+        let code = v2::loinc(given).ok_or_else(|| v2::bad_input_at("fields.loinc", "is not a LOINC code", None))?;
         fields.insert("loinc".into(), Value::String(code));
     }
     draft.based_on.sort_unstable();

@@ -1029,8 +1029,11 @@ async fn run(
         if !v2_contract::can_discover(spec, &profiles, &Scopes::new()) {
             return Err(spec_scope_missing(spec, None).into());
         }
-    } else if !v2 && !spec.visible(&union_scopes(&mut *conn, principal).await?) {
-        return Err(spec_scope_missing(spec, None).into());
+    } else if !v2 {
+        let held = union_scopes(&mut *conn, principal).await?;
+        if !spec.visible(&held) {
+            return Err(spec_scope_missing(spec, Some(&held)).into());
+        }
     }
     validate_args(spec, args)?;
 

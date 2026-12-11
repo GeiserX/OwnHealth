@@ -467,7 +467,11 @@ async fn resolve(
     };
     if let Some(code) = loinc_code {
         let found: Vec<String> =
-            sqlx::query_scalar("select distinct alias_group from observation where profile_id = $1 and loinc = $2")
+            // a stored code may keep the prefix it was imported with (`LOINC:13457-7`)
+            sqlx::query_scalar(
+                "select distinct alias_group from observation where profile_id = $1 \
+                 and btrim(regexp_replace(loinc, '^\\s*loinc:\\s*', '', 'i')) = $2",
+            )
                 .bind(pid)
                 .bind(&code)
                 .fetch_all(&mut *call.conn)

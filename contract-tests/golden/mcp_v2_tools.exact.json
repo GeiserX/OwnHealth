@@ -1115,7 +1115,7 @@
   {
     "name": "propose_change",
     "title": "Propose a record change",
-    "description": "Propose, for a person to review, a new record (op add), a correction (op correct) or a retraction (op retract) of a condition, medication, allergy, immunization, procedure, visit, observation, appointment, supplement plan or family history entry. A correction or retraction names the target's id and version from list_records (or, for an observation, from search_observations). fields follow the record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off a document page, notes and genome finding statuses go through propose.",
+    "description": "Propose, for a person to review, a new record (op add), a correction (op correct) or a retraction (op retract) of a condition, medication, allergy, immunization, procedure, visit, observation, appointment, supplement plan or family history entry. A correction or retraction names the target's id and version from list_records (or, for an observation, from search_observations; for a family_member, from get_family_history view members; for a family_edge, from get_family_history view pedigree). fields follow the record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off a document page, notes and genome finding statuses go through propose.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -2055,7 +2055,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 100,
-                    "description": "The value as printed, as a string: \"124\", \"<5\", \"positive\"."
+                    "description": "The value as printed, as a string: \"124\", \"<5\"."
                   },
                   "unit": {
                     "type": [

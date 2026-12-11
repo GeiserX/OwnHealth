@@ -146,7 +146,7 @@ fn observation_schema() -> Value {
         "properties": {
             "name": text_schema(200, false),
             "value": {"type": "string", "minLength": 1, "maxLength": 100,
-                      "description": "The value as printed, as a string: \"124\", \"<5\", \"positive\"."},
+                      "description": "The value as printed, as a string: \"124\", \"<5\"."},
             "unit": text_schema(50, true),
             "category": {"enum": ["lab", "vital", "wearable"]},
             "timing": {"description": "When it was measured: {\"date\": \"YYYY-MM-DD\"} or {\"effective_at\": \"RFC 3339 date-time\"}.", "oneOf": [

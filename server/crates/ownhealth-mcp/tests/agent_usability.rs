@@ -542,3 +542,210 @@ async fn the_two_write_tools_say_which_is_for_what() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_stored_loinc_with_its_prefix_matches_the_bare_code() -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    // a reviewed import can keep the code as it arrived
+    add_obs(
+        &mut c,
+        w.pid("alex"),
+        obs(
+            "Colesterol total",
+            "190",
+            Some("mg/dL"),
+            "chol_total",
+            Some("LOINC:2093-3"),
+            "2026-10-02",
+        ),
+        None,
+    )
+    .await?;
+    drop(c);
+    let cl = w.connect(&token(&w, Tok::default()).await?).await?;
+    for code in ["2093-3", "LOINC:2093-3"] {
+        let l = cl
+            .call(
+                "list_records",
+                json!({"profile": "alex", "kind": "observation", "loinc": code}),
+            )
+            .await?
+            .ok();
+        let records = l["data"]["records"].as_array().cloned().unwrap_or_default();
+        assert_eq!(records.len(), 1, "{code}: {l}");
+        // the stored code is shown as stored
+        assert_eq!(records[0]["fields"]["loinc"]["text"], "LOINC:2093-3", "{l}");
+        let s = cl
+            .call(
+                "search_observations",
+                json!({"profile": "alex", "loinc": code, "detail": "full"}),
+            )
+            .await?
+            .ok();
+        assert!(
+            s["data"]["results"].as_array().is_some_and(|r| !r.is_empty()),
+            "{code}: {s}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_loinc_code_is_read_with_the_whitespace_its_schema_allows() -> R {
+    let w = world().await?;
+    let cl = w.connect(&token(&w, Tok::default()).await?).await?;
+    let request_id = Uuid::new_v4();
+    let systolic = |loinc: &str| {
+        json!({"profile": "alex", "request_id": request_id, "record_kind": "observation", "op": "add",
+               "fields": {"name": "Systolic", "value": "124", "unit": "mm[Hg]", "category": "vital",
+                          "loinc": loinc, "timing": {"effective_at": "2026-11-01T08:15:00+01:00"}}})
+    };
+    let first = cl.call("propose_change", systolic("8480-6\u{feff}")).await?;
+    assert!(!first.is_error, "{}", first.raw);
+    let stored: Value = sqlx::query_scalar(
+        "select payload->'draft'->'fields'->'loinc' from review_item where kind = 'mcp_change' and profile_id = $1",
+    )
+    .bind(w.pid("alex"))
+    .fetch_one(&w.db.pool)
+    .await?;
+    assert_eq!(stored, json!("8480-6"));
+    // the same request with the bare code is the same change
+    let again = cl.call("propose_change", systolic("8480-6")).await?;
+    assert!(!again.is_error, "{}", again.raw);
+    assert_eq!(again.ok()["data"], first.ok()["data"]);
+    Ok(())
+}
+
+/// The examples the observation `value` field gives, as quoted in its description.
+fn value_examples(schema: &Value, out: &mut Vec<String>) {
+    match schema {
+        Value::Object(m) => {
+            if let Some(d) = m.get("description").and_then(Value::as_str)
+                && d.starts_with("The value as printed")
+            {
+                #[allow(clippy::unwrap_used)]
+                let quoted = regex::Regex::new(r#""([^"]+)""#).unwrap();
+                out.extend(quoted.captures_iter(d).map(|c| c[1].to_string()));
+            }
+            m.values().for_each(|v| value_examples(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| value_examples(v, out)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn every_value_the_observation_schema_shows_enters_review() -> R {
+    let w = world().await?;
+    let cl = w.connect(&token(&w, Tok::default()).await?).await?;
+    let tools = cl.list_tools().await?;
+    let mut examples = Vec::new();
+    value_examples(&tool(&tools, "propose_change")["inputSchema"], &mut examples);
+    assert!(!examples.is_empty(), "the value field shows examples");
+    for value in examples {
+        let r = cl
+            .call(
+                "propose_change",
+                json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "add",
+                       "fields": {"name": "Systolic", "value": value, "unit": "mm[Hg]", "category": "vital",
+                                  "loinc": "8480-6", "timing": {"date": "2026-11-01"}}}),
+            )
+            .await?;
+        assert!(!r.is_error, "{value}: {}", r.raw);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn propose_change_sends_family_targets_to_the_family_history_tool() -> R {
+    let w = world().await?;
+    let cl = w.connect(&token(&w, Tok::default()).await?).await?;
+    let tools = cl.list_tools().await?;
+    let change = tool(&tools, "propose_change")["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(change.contains("get_family_history"), "{change}");
+    assert!(change.contains("members") && change.contains("pedigree"), "{change}");
+    // list_records does not list family history, so it cannot be where those ids come from
+    for kind in ["family_member", "family_edge"] {
+        let e = cl
+            .call("list_records", json!({"profile": "alex", "kind": kind}))
+            .await?
+            .err();
+        assert_eq!(e["code"], "bad_input", "{kind}: {e}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_document_handle_two_documents_share_names_neither() -> R {
+    let w = world().await?;
+    let cl = w.connect(&token(&w, Tok::default()).await?).await?;
+    let prefix = w.doc_id.simple().to_string()[..8].to_string();
+    let handle = format!("doc_redacted_{prefix}");
+    let context = |text: &'static str| {
+        let cl = &cl;
+        let handle = handle.clone();
+        let pool = w.db.pool.clone();
+        let pid = w.pid("alex");
+        async move {
+            let r = cl
+                .call(
+                    "propose",
+                    json!({"profile": "alex", "kind": "note", "based_on": [handle], "payload": {"text": text}}),
+                )
+                .await?;
+            assert!(!r.is_error, "{}", r.raw);
+            let docs: Option<Vec<Uuid>> = sqlx::query_scalar(
+                "select context_documents from review_item where kind = 'agent_proposal' and profile_id = $1 \
+                 and payload->'payload'->>'text' = $2",
+            )
+            .bind(pid)
+            .bind(text)
+            .fetch_one(&pool)
+            .await?;
+            anyhow::Ok(docs.unwrap_or_default())
+        }
+    };
+    // one document behind the handle: the proposal names it
+    assert_eq!(context("Synthetic note one.").await?, vec![w.doc_id]);
+    // a second active document of the same profile whose id starts with the same 8 digits
+    let twin = Uuid::parse_str(&format!("{prefix}-ffff-4fff-bfff-ffffffffffff"))?;
+    sqlx::query(
+        "insert into document select (jsonb_populate_record(null::document, to_jsonb(d) \
+         || jsonb_build_object('id', $2::uuid, 'created_at', now() + interval '1 minute', \
+         'blob_sha256', encode(sha256(convert_to($2::text, 'UTF8')), 'hex')))).* \
+         from document d where id = $1",
+    )
+    .bind(w.doc_id)
+    .bind(twin)
+    .execute(&w.db.pool)
+    .await?;
+    // the handle no longer names one document, so the proposal names neither
+    assert_eq!(context("Synthetic note two.").await?, Vec::<Uuid>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scope_error_names_only_the_scopes_the_token_lacks() -> R {
+    let w = world().await?;
+    let tok = token(
+        &w,
+        Tok {
+            scopes: without(&["read:genome_raw"]),
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let e = w
+        .connect(&tok)
+        .await?
+        .call("lookup_variant", json!({"profile": "alex", "rsid": "rs1800562"}))
+        .await?
+        .err();
+    assert_eq!(e["code"], "scope_missing", "{e}");
+    assert_eq!(e["missing"], json!(["one of read:genome_raw"]), "{e}");
+    Ok(())
+}

@@ -183,9 +183,11 @@ pub fn invalid_field(prefix: &str, error: Error) -> crate::tools::Fail {
 /// around it) as OwnHealth stores it (`8480-6`); None when it is not a LOINC code. Every tool that
 /// takes a LOINC code reads it through this.
 pub fn loinc(value: &str) -> Option<String> {
-    let v = value.trim();
+    // the white space `\s` matches in [`LOINC_PATTERN`] (ECMA-262: Unicode White_Space and U+FEFF)
+    let space = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let v = value.trim_matches(space);
     let bare = match v.get(..6) {
-        Some(head) if head.eq_ignore_ascii_case("loinc:") => v[6..].trim_start(),
+        Some(head) if head.eq_ignore_ascii_case("loinc:") => v[6..].trim_start_matches(space),
         _ => v,
     };
     let (num, check) = bare.split_once('-')?;

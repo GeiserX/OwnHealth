@@ -527,14 +527,19 @@ async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<D
             .await?
         }
         (None, Some(m)) => {
-            sqlx::query_as(
+            // a handle names 8 hex digits: it names a document only when exactly one matches
+            let rows: Vec<Row> = sqlx::query_as(
                 "select id, pages, collected_at, reported_at from document where status = 'active' and profile_id = $1 \
-                 and replace(id::text, '-', '') like $2 order by created_at limit 1",
+                 and replace(id::text, '-', '') like $2 order by created_at limit 2",
             )
             .bind(pid)
             .bind(format!("{m}%"))
-            .fetch_optional(&mut *call.conn)
-            .await?
+            .fetch_all(&mut *call.conn)
+            .await?;
+            match rows.as_slice() {
+                [one] => Some(*one),
+                _ => None,
+            }
         }
         (None, None) => None,
     };

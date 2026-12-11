@@ -360,7 +360,7 @@ impl Filter {
         let group = row.alias_group.split('@').next().unwrap_or_default();
         self.loinc
             .as_deref()
-            .is_none_or(|code| row.loinc.as_deref() == Some(code))
+            .is_none_or(|code| row.loinc.as_deref().and_then(v2::loinc).as_deref() == Some(code))
             && self
                 .query
                 .as_deref()
