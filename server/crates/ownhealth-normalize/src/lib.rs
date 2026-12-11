@@ -408,8 +408,11 @@ pub fn bounds_judge(
 /// status of years of labs judges thousands of rows in a handful of units.
 #[derive(Debug, Default)]
 pub struct BoundsJudge {
-    scales: std::collections::HashMap<(Option<String>, Option<String>, Option<String>), bool>,
+    scales: std::collections::HashMap<ScaleUnits, bool>,
 }
+
+/// The units one scale decision reads: the basis unit, the value's code and its display unit.
+type ScaleUnits = (Option<String>, Option<String>, Option<String>);
 
 impl BoundsJudge {
     /// [`bounds_judge`] of one row.
