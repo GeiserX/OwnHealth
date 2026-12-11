@@ -223,6 +223,26 @@ pub async fn can_edit(conn: &mut PgConnection, ancestor: Uuid, user: Uuid) -> Re
     .await?)
 }
 
+/// Who may edit `ancestor` now, by the rule [`can_edit`] applies: its creator and the listed
+/// editors, open accounts only, each while they hold the relative (`holds_relative`). Creator first.
+pub async fn editors(conn: &mut PgConnection, ancestor: Uuid) -> Result<Vec<super::claims::Editor>> {
+    Ok(sqlx::query_as(concat!(
+        "select u.id as user_id, u.display_name, h.creator
+         from family_ancestor a
+         join app_user creator on creator.id = a.created_by and creator.disabled_at is null
+         join app_user u on u.disabled_at is null
+           and (u.id = a.created_by or exists (
+             select 1 from family_ancestor_editor e where e.ancestor_id = a.id and e.user_id = u.id))
+         cross join lateral (select a.id as ancestor_id, u.id as user_id, u.id = a.created_by as creator) h
+         where a.id = $1 and ",
+        holds_relative!(),
+        " order by h.creator desc, u.display_name, u.id"
+    ))
+    .bind(ancestor)
+    .fetch_all(conn)
+    .await?)
+}
+
 pub async fn create(
     conn: &mut PgConnection,
     member: &MemberIn,

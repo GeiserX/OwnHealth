@@ -35,20 +35,57 @@ async fn app() -> anyhow::Result<App> {
     })
 }
 
-async fn send(a: &App, who: &str, method: &str, uri: &str, body: Option<Value>) -> anyhow::Result<(StatusCode, Value)> {
+async fn request(a: &App, who: &str, method: &str, uri: &str, body: Option<Value>) -> anyhow::Result<Request<Body>> {
     let mut c = a.rt.pool.acquire().await?;
     let secret = create_session(&mut c, a.family.user(who), None, None, "passkey").await?;
     drop(c);
-    let req = Request::builder()
+    Ok(Request::builder()
         .method(method)
         .uri(uri)
         .header(header::COOKIE, format!("{COOKIE}={secret}"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))?;
-    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))?)
+}
+
+async fn answer(rt: Runtime, req: Request<Body>) -> anyhow::Result<(StatusCode, Value)> {
+    let res = ownhealth_api::router().with_state(rt).oneshot(req).await?;
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
     Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+async fn send(a: &App, who: &str, method: &str, uri: &str, body: Option<Value>) -> anyhow::Result<(StatusCode, Value)> {
+    let req = request(a, who, method, uri, body).await?;
+    answer(a.rt.clone(), req).await
+}
+
+/// Let `who` read Alex's records through a caregiver grant with `scopes`.
+async fn grant_on_alex(a: &App, who: &str, scopes: &[&str]) -> R {
+    use ownhealth_core::access::{scope_set, set_grant};
+    let mut c = a.db.pool.acquire().await?;
+    let cats = scope_set(scopes.iter().copied());
+    set_grant(
+        &mut c,
+        a.family.user(who),
+        a.family.profile("alex"),
+        "caregiver",
+        Some(&cats),
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Alex's current shared revision of relative `id`, for a save.
+async fn revision(a: &App, id: &str) -> anyhow::Result<Value> {
+    let (_, fam) = send(a, "alex", "GET", "/profiles/alex/family", None).await?;
+    let row = fam["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|m| m["id"] == id))
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(row["shared_revision"].clone())
 }
 
 /// A file staged by Alex on Alex's profile, ready to attach to a shared relative.
@@ -417,5 +454,284 @@ async fn a_claim_row_never_changes_and_every_write_moves_the_history_head() -> R
         .execute(&a.db.pool)
         .await;
     assert!(again.is_err(), "a claim is withdrawn once");
+    Ok(())
+}
+
+/// Wait until a statement on another connection waits for the lock on `table`.
+async fn waits_on(a: &App, table: &str) -> anyhow::Result<bool> {
+    for _ in 0..400 {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks l
+                            where not l.granted and l.relation = $1::regclass
+                              and l.database = (select oid from pg_database where datname = current_database()))",
+        )
+        .bind(table)
+        .fetch_one(&a.db.pool)
+        .await?;
+        if waiting {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Ok(false)
+}
+
+#[tokio::test]
+async fn a_relative_made_sensitive_during_a_read_never_shows_its_new_facts_to_that_reader() -> R {
+    let a = app().await?;
+    let file = staged_file(&a, "register-1879.pdf").await?;
+    let id = grandfather(&a, file).await?;
+    // Sam reads Alex's records, but not what is sensitive
+    grant_on_alex(&a, "sam", &["read:summary", "read:records"]).await?;
+    let uri = format!("/profiles/alex/family/{id}/shared");
+    assert_eq!(send(&a, "sam", "GET", &uri, None).await?.0, StatusCode::OK);
+
+    // Sam's read stops at its claims while Alex marks the relative sensitive with a new note
+    let mut held = a.db.pool.begin().await?;
+    sqlx::query("lock table family_claim in access exclusive mode")
+        .execute(&mut *held)
+        .await?;
+    let req = request(&a, "sam", "GET", &uri, None).await?;
+    let read = tokio::spawn(answer(a.rt.clone(), req));
+    assert!(waits_on(&a, "family_claim").await?, "the read never reached its claims");
+    let rev = revision(&a, &id).await?;
+    let (status, saved) = send(
+        &a,
+        "alex",
+        "PUT",
+        &format!("/profiles/alex/family/{id}"),
+        Some(json!({
+            "relationship": "GGRFTH", "deceased": true, "display_name": "Ansel Valegrove",
+            "notes": "Synthetic sensitive note", "sensitivity": ["mental_health"], "shared_revision": rev,
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    held.rollback().await?;
+
+    // the read answers the state it started on, whole: never the note that came with the label
+    let (status, d) = read.await??;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert!(!d.to_string().contains("Synthetic sensitive note"), "{d}");
+    assert_eq!(d["sensitive"], false);
+    assert_eq!(field(&d, "notes")["value"], "From the parish register.");
+    // the next read hides the relative, as a missing one
+    assert_eq!(send(&a, "sam", "GET", &uri, None).await?.0, StatusCode::NOT_FOUND);
+    let history = format!("{uri}/history?before=999999");
+    assert_eq!(send(&a, "sam", "GET", &history, None).await?.0, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn several_claims_on_a_removed_condition_show_as_one_field() -> R {
+    let a = app().await?;
+    let (status, row) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({
+            "relationship": "GGRFTH", "shared": true, "deceased": true, "display_name": "Ansel Valegrove",
+            "conditions": [{"kind": "other", "text": "a synthetic illness"}],
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{row}");
+    let id = row["id"].as_str().expect("link id").to_string();
+    let detail = format!("/profiles/alex/family/{id}/shared");
+    let (_, d) = send(&a, "alex", "GET", &detail, None).await?;
+    let condition = d["fields"]
+        .as_array()
+        .and_then(|f| f.iter().find_map(|x| x["field"].as_str().filter(|f| f.starts_with("condition:"))))
+        .expect("a condition field")
+        .to_string();
+    for assertion in ["reported", "disputed"] {
+        let (status, made) = send(
+            &a,
+            "alex",
+            "POST",
+            &format!("/profiles/alex/family/{id}/claims"),
+            Some(json!({"field": condition, "assertion": assertion})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+    }
+    // the condition goes; its claims stay, under one entry
+    let rev = revision(&a, &id).await?;
+    let (status, saved) = send(
+        &a,
+        "alex",
+        "PUT",
+        &format!("/profiles/alex/family/{id}"),
+        Some(json!({"relationship": "GGRFTH", "deceased": true, "display_name": "Ansel Valegrove", "conditions": [], "shared_revision": rev})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, d) = send(&a, "alex", "GET", &detail, None).await?;
+    let entries: Vec<&Value> = d["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .filter(|f| f["field"] == condition.as_str())
+        .collect();
+    assert_eq!(entries.len(), 1, "{d}");
+    let states: Vec<&str> = entries[0]["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .filter_map(|c| c["assertion"].as_str())
+        .collect();
+    assert_eq!(states, ["reported", "disputed"]);
+    assert_eq!(entries[0]["value"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_creator_who_no_longer_holds_the_relative_is_not_listed_as_an_editor() -> R {
+    let a = app().await?;
+    let file = staged_file(&a, "register-1879.pdf").await?;
+    let id = grandfather(&a, file).await?;
+    let (status, _) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/profiles/alex/family/{id}/descendants"),
+        Some(json!({"profile": "sam", "relationship": "PGRFTH"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(
+        &a,
+        "alex",
+        "PUT",
+        &format!("/profiles/alex/family/{id}/editors"),
+        Some(json!({"profile": "sam", "editor": true})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (_, fam) = send(&a, "sam", "GET", "/profiles/sam/family", None).await?;
+    let sam_link = fam["items"][0]["id"].as_str().expect("sam link").to_string();
+    let sam_uri = format!("/profiles/sam/family/{sam_link}/shared");
+
+    // Alex removes the relative from Alex's own profile and only reads Sam's
+    let (status, _) = send(&a, "alex", "DELETE", &format!("/profiles/alex/family/{id}"), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut c = a.db.pool.acquire().await?;
+    let cats = ownhealth_core::access::scope_set(["read:summary", "read:records"]);
+    ownhealth_core::access::set_grant(
+        &mut c,
+        a.family.user("alex"),
+        a.family.profile("sam"),
+        "viewer",
+        Some(&cats),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
+
+    // Sam still edits; Alex is no longer one of the people who may
+    let (_, d) = send(&a, "sam", "GET", &sam_uri, None).await?;
+    assert_eq!(d["can_edit"], true, "{d}");
+    let names: Vec<&str> = d["editors"]
+        .as_array()
+        .expect("editors")
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert_eq!(names, ["Sam Rivera"], "{d}");
+    // and Alex, reading Sam's profile, is offered no edit rights to hand out
+    let (status, d) = send(&a, "alex", "GET", &sam_uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert_eq!((&d["can_edit"], &d["creator"]), (&json!(false), &json!(false)), "{d}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sensitive_file_hides_its_claim_and_only_editors_withdraw_claims() -> R {
+    let a = app().await?;
+    let file = staged_file(&a, "psych-letter.pdf").await?;
+    let id = grandfather(&a, file).await?;
+    sqlx::query("update family_ancestor_document set sensitivity = true where id = $1")
+        .bind(file)
+        .execute(&a.db.pool)
+        .await?;
+    let claims = format!("/profiles/alex/family/{id}/claims");
+    let (status, documented) = send(
+        &a,
+        "alex",
+        "POST",
+        &claims,
+        Some(json!({"field": "death", "assertion": "documented", "document_id": file, "note": "Synthetic letter"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{documented}");
+
+    // a reader without read:sensitive sees neither the claim, nor its file, nor that it exists
+    grant_on_alex(&a, "sam", &["read:summary", "read:records", "write:propose"]).await?;
+    let detail = format!("/profiles/alex/family/{id}/shared");
+    let (status, d) = send(&a, "sam", "GET", &detail, None).await?;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert_eq!(field(&d, "death")["claims"], json!([]), "{d}");
+    assert_eq!(d["documents"], json!([]));
+    let text = d.to_string();
+    assert!(
+        !text.contains("psych-letter.pdf") && !text.contains("Synthetic letter"),
+        "{d}"
+    );
+    // the owner sees it
+    let (_, d) = send(&a, "alex", "GET", &detail, None).await?;
+    assert_eq!(field(&d, "death")["claims"][0]["filename"], "psych-letter.pdf");
+
+    // Sam may write on Alex's profile but is no editor of the relative: no withdrawing
+    let claim = documented["id"].as_str().expect("claim id");
+    let (status, reply) = send(&a, "sam", "DELETE", &format!("{claims}/{claim}"), None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    let open: bool = sqlx::query_scalar("select withdrawn_in is null from family_claim where id = $1::uuid")
+        .bind(claim)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert!(open, "the claim stays");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_change_history_pages_back_twenty_change_sets_at_a_time() -> R {
+    let a = app().await?;
+    let file = staged_file(&a, "register-1879.pdf").await?;
+    let id = grandfather(&a, file).await?;
+    for n in 1..=21 {
+        let rev = revision(&a, &id).await?;
+        let (status, saved) = send(
+            &a,
+            "alex",
+            "PUT",
+            &format!("/profiles/alex/family/{id}"),
+            Some(json!({
+                "relationship": "GGRFTH", "deceased": true, "display_name": "Ansel Valegrove",
+                "notes": format!("Synthetic note {n}"), "shared_revision": rev,
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+    }
+    let detail = format!("/profiles/alex/family/{id}/shared");
+    let (_, d) = send(&a, "alex", "GET", &detail, None).await?;
+    let first = d["history"]["items"].as_array().expect("history").clone();
+    assert_eq!(first.len(), 20);
+    let next = d["history"]["next"].as_i64().expect("a next page");
+    assert_eq!(first.last().and_then(|e| e["seq"].as_i64()), Some(next));
+    let (status, page) = send(&a, "alex", "GET", &format!("{detail}/history?before={next}"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let rest = page["items"].as_array().expect("items");
+    // 22 change sets: the creation and 21 saves
+    assert_eq!(rest.len(), 2, "{page}");
+    assert_eq!(page["next"], Value::Null);
+    let seqs: Vec<i64> = first
+        .iter()
+        .chain(rest)
+        .filter_map(|e| e["seq"].as_i64())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] > w[1]), "newest first, no repeats: {seqs:?}");
     Ok(())
 }

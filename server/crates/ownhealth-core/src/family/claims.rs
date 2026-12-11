@@ -81,6 +81,31 @@ pub async fn list(
     Ok(out)
 }
 
+/// `claims` grouped by the field they name, fields in the order their first claim comes, each
+/// field's claims in the order given. A reader shows one entry per field.
+pub fn group_by_unit(claims: Vec<Claim>) -> Vec<(String, Vec<Claim>)> {
+    let mut out: Vec<(String, Vec<Claim>)> = Vec::new();
+    for c in claims {
+        match out.iter_mut().find(|(unit, _)| *unit == c.unit) {
+            Some((_, list)) => list.push(c),
+            None => out.push((c.unit.clone(), vec![c])),
+        }
+    }
+    out
+}
+
+/// Whether file `document` of `ancestor` is sensitive. A claim that names a sensitive file is as
+/// sensitive as the file, whatever the relative's own facts are. A file of another relative is not.
+pub async fn document_sensitive(conn: &mut PgConnection, ancestor: Uuid, document: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select coalesce((select sensitivity from family_ancestor_document where id = $1 and ancestor_id = $2), false)",
+    )
+    .bind(document)
+    .bind(ancestor)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// A new claim, checked: a known assertion, a field of the ancestor, a note of at most
 /// [`MAX_NOTE`] characters, and a document when it is `documented`.
 #[derive(Debug, Clone)]
@@ -246,22 +271,11 @@ pub struct Editor {
     pub creator: bool,
 }
 
-/// Who may edit `ancestor`: its creator and the listed editors, open accounts only. When the
-/// creator's account is closed nobody edits it ([`super::ancestors::can_edit`]), so the list is empty.
+/// Who may edit `ancestor` now: exactly the people [`super::ancestors::can_edit`] lets edit it (its
+/// creator and the listed editors, open accounts, each while they hold the relative). When the
+/// creator's account is closed nobody edits it, so the list is empty.
 pub async fn editors(conn: &mut PgConnection, ancestor: Uuid) -> Result<Vec<Editor>> {
-    Ok(sqlx::query_as(
-        "select u.id as user_id, u.display_name, u.id = a.created_by as creator
-         from family_ancestor a
-         join app_user creator on creator.id = a.created_by and creator.disabled_at is null
-         join app_user u on u.disabled_at is null
-           and (u.id = a.created_by or exists (
-             select 1 from family_ancestor_editor e where e.ancestor_id = a.id and e.user_id = u.id))
-         where a.id = $1
-         order by (u.id = a.created_by) desc, u.display_name, u.id",
-    )
-    .bind(ancestor)
-    .fetch_all(conn)
-    .await?)
+    super::ancestors::editors(conn, ancestor).await
 }
 
 /// The creator of `ancestor`, when that account is open.
@@ -420,5 +434,37 @@ mod tests {
             .ok()
             .map(|c| c.note);
         assert_eq!(blank, Some(None), "a blank note is no note");
+    }
+
+    #[test]
+    fn claims_on_one_field_make_one_entry() {
+        let claim = |unit: &str, assertion: &str| Claim {
+            id: Uuid::new_v4(),
+            unit: unit.into(),
+            assertion: assertion.into(),
+            document_id: None,
+            filename: None,
+            note: None,
+            added_by: None,
+            added_by_name: None,
+            added_at: Utc::now(),
+            added_in: 1,
+        };
+        let grouped = group_by_unit(vec![
+            claim("born_place", "documented"),
+            claim("notes", "reported"),
+            claim("born_place", "disputed"),
+        ]);
+        let shape: Vec<(String, Vec<String>)> = grouped
+            .into_iter()
+            .map(|(unit, list)| (unit, list.into_iter().map(|c| c.assertion).collect()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("born_place".to_string(), vec!["documented".to_string(), "disputed".to_string()]),
+                ("notes".to_string(), vec!["reported".to_string()]),
+            ]
+        );
     }
 }

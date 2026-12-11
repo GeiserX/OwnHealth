@@ -27,12 +27,13 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{self, Permission, Principal, effective_permission};
-use ownhealth_core::audit::{AuditEvent, write_audit};
+use chrono::{DateTime, Utc};
+use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::family::claims::{self, ClaimIn};
 use ownhealth_core::family::resolve::{Provenance, Unit};
 use ownhealth_core::family::{self, Member, ancestors, gate, shared};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -110,6 +111,29 @@ async fn readable(
     })
 }
 
+/// A read of a shared relative in one snapshot: every query of the read sees one state of the
+/// household, so a relative made sensitive during the read cannot pair the old check with the new
+/// facts or history. Returns the transaction and the start of the read, which the audit row carries.
+async fn snapshot(rt: &Runtime) -> Result<(Transaction<'static, Postgres>, DateTime<Utc>), ApiError> {
+    let mut tx = rt.pool.begin().await?;
+    // the isolation level must be set before the first query of the transaction
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let at: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
+    Ok((tx, at))
+}
+
+/// The audit row of a snapshot read: the audit chain links a row at commit, which a repeatable read
+/// snapshot cannot do, so it goes in its own transaction, stamped with the start of the read, before
+/// any byte of the answer is sent (as the export does).
+async fn audit_read(rt: &Runtime, ev: &AuditEvent, at: DateTime<Utc>) -> Result<(), ApiError> {
+    let mut tx = rt.pool.begin().await?;
+    write_audit_at(&mut tx, ev, Some(at)).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 fn history_out(entries: Vec<claims::HistoryEntry>, me: Option<Uuid>) -> Value {
     let next = (entries.len() as i64 == HISTORY_PAGE)
         .then(|| entries.last().map(|e| e.seq))
@@ -127,8 +151,7 @@ fn history_out(entries: Vec<claims::HistoryEntry>, me: Option<Uuid>) -> Value {
 }
 
 async fn detail(State(rt): State<Runtime>, caller: Caller, Path((p, id)): Path<(String, String)>) -> Answer {
-    // read committed: the audit row needs it (each shared read takes its own snapshot of the history)
-    let mut tx = rt.pool.begin().await?;
+    let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = own(&mut tx, &caller, &p, None).await?;
     let (member, ancestor) = shared_member(&mut tx, &perm, &id).await?;
     let sensitive = perm.may_read_sensitive("read:records");
@@ -136,6 +159,10 @@ async fn detail(State(rt): State<Runtime>, caller: Caller, Path((p, id)): Path<(
     let resolved = claims::facts_of(&mut tx, &member, shared::At::Current)
         .await?
         .ok_or_else(unknown)?;
+    // the facts decide too: a relative they make sensitive is hidden, as a missing one
+    if resolved.sensitive && !sensitive {
+        return Err(unknown());
+    }
     let can_edit = match me {
         Some(user) if perm.can("write") => ancestors::can_edit(&mut tx, ancestor, user).await?,
         _ => false,
@@ -203,11 +230,12 @@ async fn detail(State(rt): State<Runtime>, caller: Caller, Path((p, id)): Path<(
             "claims": mine,
         }));
     }
-    // A claim on a field the relative no longer shows stays visible, under its field.
-    for c in claims_of {
+    // A claim on a field the relative no longer shows stays visible, under its field: one entry per
+    // field, however many claims it has.
+    for (unit, list) in claims::group_by_unit(claims_of) {
         fields.push(json!({
-            "field": c.unit.clone(), "value": Value::Null, "from": "none", "files": 0,
-            "conflict": Value::Null, "withheld": false, "claims": [c],
+            "field": unit, "value": Value::Null, "from": "none", "files": 0,
+            "conflict": Value::Null, "withheld": false, "claims": list,
         }));
     }
 
@@ -249,10 +277,10 @@ async fn detail(State(rt): State<Runtime>, caller: Caller, Path((p, id)): Path<(
         }
     }
     let history = claims::history(&mut tx, ancestor, None, None, HISTORY_PAGE).await?;
+    tx.commit().await?;
     let mut ev = event(&caller.0, &perm, "read", family::TABLE, &[member.id.to_string()]);
     ev.rows_out = Some(1);
-    write_audit(&mut tx, &ev).await?;
-    tx.commit().await?;
+    audit_read(&rt, &ev, read_at).await?;
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -261,7 +289,8 @@ async fn detail(State(rt): State<Runtime>, caller: Caller, Path((p, id)): Path<(
             "shared_revision": resolved.token(),
             "sensitive": resolved.sensitive,
             "can_edit": can_edit,
-            "creator": me.is_some() && me == creator,
+            // the creator decides who else edits only while they may edit it themselves
+            "creator": can_edit && me.is_some() && me == creator,
             "editors": editors.iter().map(|e| json!({
                 "name": e.display_name, "creator": e.creator, "you": Some(e.user_id) == me,
             })).collect::<Vec<_>>(),
@@ -285,16 +314,17 @@ async fn history_page(
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<HistoryQuery>,
 ) -> Answer {
-    let mut tx = rt.pool.begin().await?;
+    let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = own(&mut tx, &caller, &p, None).await?;
     let (member, ancestor) = shared_member(&mut tx, &perm, &id).await?;
     let entries = claims::history(&mut tx, ancestor, q.before, None, HISTORY_PAGE).await?;
-    write_audit(
-        &mut tx,
+    tx.commit().await?;
+    audit_read(
+        &rt,
         &event(&caller.0, &perm, "read", family::TABLE, &[member.id.to_string()]),
+        read_at,
     )
     .await?;
-    tx.commit().await?;
     Ok((StatusCode::OK, Json(history_out(entries, caller.0.user_id))))
 }
 
