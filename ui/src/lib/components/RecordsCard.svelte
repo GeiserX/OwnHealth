@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// The profile's records by kind, each with Correct (a new version with a reason; a medicine's correction
 	// also says "I no longer take this") and Retract (with a reason), and a form to add one by hand. The forms
 	// open in a dialog wide enough for their fields, since this card sits in a narrow column; the add form
@@ -131,11 +132,11 @@
 					{/if}
 				</div>
 				{#if retracting === r.id}
-					<form class="p2row" style="margin-top:4px" onsubmit={(e) => retract(e, r)} use:focusOnOpen={{ oncancel: () => (retracting = null) }}>
+					<form use:appForm class="p2row" style="margin-top:4px" onsubmit={(e) => retract(e, r)} use:focusOnOpen={{ oncancel: () => (retracting = null) }}>
 						<span class="muted" style="font-size:12px;flex-basis:100%">{t('me_retract_d')}</span>
-						<input class="p2in" style="flex:1;min-width:140px" bind:value={reason} required maxlength="500" placeholder={t('me_reason')} aria-label={t('me_reason')} />
-						<!-- the two buttons stay together when the line wraps on a phone -->
-						<span style="display:inline-flex;gap:6px;white-space:nowrap">
+						<input autocomplete="off" class="p2in" style="flex:1;min-width:140px" bind:value={reason} required maxlength="500" placeholder={t('me_reason')} aria-label={t('me_reason')} />
+						<!-- the two buttons wrap together, never one beside the box and one under it -->
+						<span class="p2row" style="flex:none;flex-wrap:nowrap">
 							<button class="btn sm" type="button" onclick={() => (retracting = null)}>{t('i2_cancel')}</button>
 							<button class="btn sm no" type="submit" disabled={busy}>{t('me_retract')}</button>
 						</span>

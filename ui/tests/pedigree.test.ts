@@ -889,20 +889,23 @@ test('an onset age above the relative\'s age is caught before saving', () => {
 	assert.equal(onsetTooOld([{ onset_age: 99 }], null), null);
 });
 
-// The drawing writes short names (IAM, MI); the legend gives each one's full name in the reader's
-// language, once, and leaves out a short name that is the full name already.
-test('the legend spells out the drawing\'s abbreviations in the reader\'s language', () => {
-	const t2d = { ...mi, kind: 't2d', en: 'type 2 diabetes', es: 'diabetes tipo 2', short_en: 'T2D', short_es: 'DM2' };
-	const same = { ...mi, kind: 'stroke', en: 'stroke', es: 'ictus', short_en: 'Stroke', short_es: 'ictus' };
-	const nodes = [{ conditions: [mi, t2d] }, { conditions: [mi, same] }] as Pick<PedigreeNode, 'conditions'>[];
-	assert.deepEqual(abbreviations(nodes, 'es'), [{ short: 'DM2', full: 'diabetes tipo 2' }, { short: 'IAM', full: 'infarto de miocardio' }]);
-	assert.deepEqual(abbreviations(nodes, 'en'), [{ short: 'MI', full: 'heart attack' }, { short: 'T2D', full: 'type 2 diabetes' }]);
-	assert.deepEqual(abbreviations([], 'en'), []);
+// Walkthrough W54: a pedigree with only the profile showed a lone generation mark "I" beside it.
+test('generation numbers show only once there are two generations', () => {
+	const alone: Pedigree = { ...rivera, nodes: [] };
+	assert.deepEqual(layout(alone, 'en', false, words).gens, []);
+	const siblings: Pedigree = { ...rivera, nodes: rivera.nodes.filter((n) => n.generation === 0) };
+	assert.deepEqual(layout(siblings, 'en', false, words).gens, []);
+	assert.deepEqual(layout(rivera, 'en', false, words).gens.map((g) => g.label), ['I', 'II', 'III']);
 });
 
-// A drawing of one generation has no generation numbers: a lone "I" beside the proband reads as broken.
-test('a single generation is drawn without generation numbers', () => {
-	const alone: Pedigree = { ...rivera, nodes: [] };
-	assert.deepEqual(layout(alone, 'en', true, words).gens, []);
-	assert.ok(layout(rivera, 'en', true, words).gens.length > 1);
+// Walkthrough W52, W71: the drawing shows "IAM 99" and "MI 52"; the legend spells each short name out.
+test('the legend spells out every short condition name the drawing shows, once', () => {
+	const two = [mi, { ...mi, onset_age: 60 }];
+	const nodes = [node({ id: 'a', relationship: 'FTH', generation: -1, slot: 1, conditions: two as PedigreeNode['conditions'] }), node({ id: 'b', relationship: 'MTH', generation: -1, slot: 2, conditions: [mi] as PedigreeNode['conditions'] })];
+	assert.deepEqual(abbreviations(nodes, 'es'), [['IAM', 'infarto de miocardio']]);
+	assert.deepEqual(abbreviations(nodes, 'en'), [['MI', 'heart attack']]);
+	// a short name that is the full name, or a masked relative, adds nothing
+	const same = { ...mi, short_en: 'Heart attack' };
+	assert.deepEqual(abbreviations([node({ id: 'c', relationship: 'SIS', generation: 0, slot: 3, conditions: [same] as PedigreeNode['conditions'] })], 'en'), []);
+	assert.deepEqual(abbreviations([node({ id: 'd', relationship: 'SIS', generation: 0, slot: 3, masked: true, conditions: [mi] as PedigreeNode['conditions'] })], 'en'), []);
 });

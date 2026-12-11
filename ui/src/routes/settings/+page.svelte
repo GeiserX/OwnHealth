@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Settings: your passkeys and recovery codes, and for each profile you manage its personal details
 	// (name, birth date, sex at birth, country), its locks, the two sensitive-genome switches, and who has
 	// access (grants). Changes that widen access, and corrections of the personal details, need step-up.
@@ -355,7 +356,7 @@
 				</table>
 				</div>
 				{#if managed.length && others.length}
-					<form class="p2row" style="padding:8px" onsubmit={addGrant} aria-label={t('st_grant_new')}>
+					<form use:appForm class="p2row" style="padding:8px" onsubmit={addGrant} aria-label={t('st_grant_new')}>
 						<b style="font-size:12px">{t('st_grant_new')}</b>
 						<select class="p2in" bind:value={ng.user_id} required aria-label={t('i2_person')} onchange={() => (ng.profile = '')}>
 							<option value="">{t('i2_person')}…</option>
@@ -391,8 +392,8 @@
 				{@render fail(p.slug)}
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:2px">{t('pid_title')}</div>
 				{#if editing === p.slug}
-					<form class="p2form" style="margin:4px 0 6px" onsubmit={(e) => saveIdentity(e, p.slug)} aria-label="{t('pid_title')} · {p.display_name}" use:focusOnOpen={{ oncancel: () => (editing = null) }}>
-						<label>{t('fm_name')}<input class="p2in" bind:value={idf.display_name} required maxlength="80" aria-describedby={idSameName ? `pid-d-${p.slug} pid-same-${p.slug}` : `pid-d-${p.slug}`} /></label>
+					<form use:appForm class="p2form" style="margin:4px 0 6px" onsubmit={(e) => saveIdentity(e, p.slug)} aria-label="{t('pid_title')} · {p.display_name}" use:focusOnOpen={{ oncancel: () => (editing = null) }}>
+						<label>{t('fm_name')}<input autocomplete="off" class="p2in" bind:value={idf.display_name} required maxlength="80" aria-describedby={idSameName ? `pid-d-${p.slug} pid-same-${p.slug}` : `pid-d-${p.slug}`} /></label>
 						<div class="note" id="pid-d-{p.slug}">{t(p.is_self ? 'pid_hint_self' : 'pid_hint_rel')}</div>
 						{#if idSameName}<div class="note" id="pid-same-{p.slug}" style="color:var(--watch)">{t('pid_same_name')}</div>{/if}
 						<div class="p2row">
@@ -402,7 +403,7 @@
 									<option value="">—</option><option value="female">{t('i2_sex_f')}</option><option value="male">{t('i2_sex_m')}</option><option value="unknown">{t('i2_sex_u')}</option>
 								</select>
 							</label>
-							<label>{t('i2_country')}<input class="p2in" bind:value={idf.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
+							<label>{t('i2_country')}<input autocomplete="off" class="p2in" bind:value={idf.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
 						</div>
 						<label class="check"><input type="checkbox" bind:checked={idf.deceased} /> {t('fam_deceased')}</label>
 						<div class="note">{tf('pid_slug', { slug: p.slug })} {t('pid_not_rechecked')}</div>
@@ -460,27 +461,15 @@
 					<button class="btn sm no" disabled={busy} onclick={() => ((deleting = deleting === p.slug ? null : p.slug), (confirmSlug = ''))} aria-expanded={deleting === p.slug}>{t('st_delete_btn')}</button>
 				</div>
 				{#if deleting === p.slug}
-					<form class="delrow" onsubmit={(e) => removeProfile(e, p.slug)} use:focusOnOpen={{ oncancel: () => (deleting = null) }}>
+					<form use:appForm class="delrow" onsubmit={(e) => removeProfile(e, p.slug)} use:focusOnOpen={{ oncancel: () => (deleting = null) }}>
 						{#if p.is_self}<div class="note" style="color:var(--watch)">{t('st_delete_self')}</div>{/if}
-						<!-- what a delete does, in short lines; the details fold away -->
-						<div style="font-size:12px">
-							<b>{t('st_del_what')}</b>
-							<ul class="delwhat">
-								<li>{t('st_del_b_records')}</li>
-								<li>{t('st_del_b_links')}</li>
-								<li>{t('st_del_b_backups')}</li>
-							</ul>
-							<details class="muted">
-								<summary>{t('st_del_more')}</summary>
-								<ul class="delwhat">
-									<li>{t('st_del_m_inbox')}</li>
-									<li>{t('st_del_m_scans')}</li>
-									<li>{t('st_del_m_tokens')}</li>
-									<li>{t('st_del_m_backups')}</li>
-									<li>{t('st_del_m_keyring')}</li>
-								</ul>
-							</details>
-						</div>
+						<!-- what happens, in three lines; the whole story one click away -->
+						<ul class="delwhat">
+							<li>{t('st_del_b1')}</li>
+							<li>{t('st_del_b2')}</li>
+							<li>{t('st_del_b3')}</li>
+						</ul>
+						<details class="dim delmore"><summary>{t('st_del_more_t')}</summary>{t('st_delete_more')}</details>
 						<label class="muted" style="font-size:12px" for="del-{p.slug}">{t('st_delete_type')} <b class="mono">{p.slug}</b></label>
 						<div class="p2row">
 							<input id="del-{p.slug}" class="p2in mono" style="flex:1;min-width:160px" bind:value={confirmSlug} required autocomplete="off" />
@@ -501,14 +490,20 @@
 </footer>
 
 <style>
+	.delwhat {
+		margin: 0 0 4px;
+		padding-left: 18px;
+		font-size: 12px;
+	}
+	.delmore {
+		font-size: 11.5px;
+		margin-bottom: 6px;
+	}
+	.delmore summary {
+		cursor: pointer;
+	}
 	.settings-footer {
 		margin-block: 16px;
-	}
-	.delwhat {
-		margin: 4px 0 6px;
-		padding-left: 18px;
-		display: grid;
-		gap: 3px;
 	}
 	.settings-footer a {
 		color: var(--muted);

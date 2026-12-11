@@ -14,6 +14,7 @@
 	import { intlLocale } from '#lib/i18n/langs';
 	import { groupNotices, noticeLoader, unreadGroups, when, type NoticeView } from '#lib/logic/breakglass';
 	import { app } from '#lib/state/app.svelte';
+	import { saved } from '#lib/storage';
 	import { shareLinksHref } from '../../routes/links/logic';
 
 	/** A tab that comes back reads the notices again, at most once a minute (each read writes an audit row). */
@@ -43,7 +44,6 @@
 	const groups = $derived(groupNotices(data?.items ?? [], data?.uses, data?.ice));
 	const badge = $derived(unreadGroups(groups));
 	const loc = $derived(intlLocale(i18n.lang));
-	const store = { getItem: (k: string) => localStorage.getItem(k), setItem: (k: string, v: string) => localStorage.setItem(k, v) };
 	const load = noticeLoader(
 		view,
 		signedIn,
@@ -51,7 +51,7 @@
 			lastLoad = Date.now();
 			return getNotices();
 		},
-		store
+		saved
 	);
 
 	// Who is signed in decides whose notices show; a new login reads them and, with news, opens the panel.

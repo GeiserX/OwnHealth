@@ -4,7 +4,7 @@
 	import '#lib/components/pages2/pages2.css';
 	import { addManualObservation, retractObservation, searchObservations } from '#lib/api';
 	import type { ObservationOut, TrendPoint } from '#lib/api/types';
-	import { appValidity } from '#lib/actions/appValidity';
+	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
@@ -84,18 +84,18 @@
 	const uid = $props.id();
 </script>
 
-<form class="p2row" style="margin:4px 0" onsubmit={submit} use:focusOnOpen={{ oncancel }} use:appValidity>
+<form use:appForm class="p2row" style="margin:4px 0" onsubmit={submit} use:focusOnOpen={{ oncancel }}>
 	{#if mode === 'correct'}
 		<b style="flex-basis:100%;font-size:13px">{tf('bio_fix_t', { date: point.date })}</b>
 		<span class="muted" style="font-size:12px;flex-basis:100%">{t('bio_fix_d')}</span>
 		<label class="p2lbl" for="{uid}-v">{t('me_f_value')}</label>
-		<input id="{uid}-v" class="p2in" style="width:8em" bind:value required maxlength="200" disabled={!row} />
+		<input autocomplete="off" id="{uid}-v" class="p2in" style="width:8em" bind:value required maxlength="200" disabled={!row} />
 		<label class="p2lbl" for="{uid}-u">{t('me_f_unit')}</label>
-		<input id="{uid}-u" class="p2in" style="width:7em" bind:value={unit} maxlength="40" disabled={!row} />
+		<input autocomplete="off" id="{uid}-u" class="p2in" style="width:7em" bind:value={unit} maxlength="40" disabled={!row} />
 	{:else}
 		<span class="muted" style="font-size:12px;flex-basis:100%">{t('me_retract_d')}</span>
 	{/if}
-	<input class="p2in" style="flex:1;min-width:140px" bind:value={reason} required maxlength="500" placeholder={t('me_reason')} aria-label={t('me_reason')} />
+	<input autocomplete="off" class="p2in" style="flex:1;min-width:140px" bind:value={reason} required maxlength="500" placeholder={t('me_reason')} aria-label={t('me_reason')} />
 	<span style="display:inline-flex;gap:6px;white-space:nowrap">
 		<button class="btn sm" type="button" onclick={oncancel}>{t('i2_cancel')}</button>
 		{#if mode === 'retract'}

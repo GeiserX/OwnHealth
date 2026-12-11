@@ -29,7 +29,7 @@ test('a diagnosis can be resolved with no date and marked as suspected, and an a
 	await dialog.getByLabel('Diagnóstico').fill('Bronquitis sintética');
 	await dialog.getByLabel('Inicio', { exact: true }).fill('2019-02-01');
 	await expect(pressed('Estado', 'Activo')).toHaveAttribute('aria-pressed', 'true');
-	await expect(pressed('Certeza', 'Confirmado')).toHaveAttribute('aria-pressed', 'true');
+	await expect(pressed('Certeza', 'Seguro, sin informe médico')).toHaveAttribute('aria-pressed', 'true');
 	await pressed('Certeza', 'Confirmado por un médico').click();
 	await pressed('Estado', 'Resuelto').click();
 	await expect(dialog.getByText('Déjala vacía si no la sabes.')).toBeVisible();
@@ -71,7 +71,7 @@ test('a diagnosis can be resolved with no date and marked as suspected, and an a
 	await card.getByRole('button', { name: 'Alergia', exact: true }).click();
 	await card.getByRole('button', { name: 'Añadir a mano' }).click();
 	await dialog.getByLabel('Sustancia').fill('Látex sintético');
-	await expect(pressed('Certeza', 'Confirmada')).toHaveAttribute('aria-pressed', 'true');
+	await expect(pressed('Certeza', 'Segura, sin informe médico')).toHaveAttribute('aria-pressed', 'true');
 	await pressed('Certeza', 'Sospecha, sin confirmar').click();
 	await pressed('Gravedad', 'Alta').click();
 	await expect(pressed('Gravedad', 'Alta')).toHaveAttribute('aria-pressed', 'true');
@@ -108,8 +108,8 @@ test.describe('record status on a narrow screen', () => {
 	test.use({ viewport: { width: 390, height: 844 }, colorScheme: 'dark' });
 
 	for (const [lang, words] of Object.entries({
-		en: { records: 'Records', condition: 'Condition', allergy: 'Allergy', certainty: 'Certainty', confirmed: 'Confirmed', doctor: 'Confirmed by a doctor', inactive: 'inactive', remission: 'in remission', end: 'Ended on', correct: 'Correct', status: 'Status', active: 'Active', reason: 'Reason for the change', save: 'Save as new version' },
-		es: { records: 'Registros', condition: 'Diagnóstico', allergy: 'Alergia', certainty: 'Certeza', confirmed: 'Confirmada', doctor: 'Confirmada por un médico', inactive: 'inactivo', remission: 'en remisión', end: 'Finalizó el', correct: 'Corregir', status: 'Estado', active: 'Activo', reason: 'Motivo del cambio', save: 'Guardar como versión nueva' }
+		en: { records: 'Records', condition: 'Condition', allergy: 'Allergy', certainty: 'Certainty', confirmed: "Sure, without a doctor's report", doctor: 'Confirmed by a doctor', inactive: 'inactive', remission: 'in remission', end: 'Ended on', correct: 'Correct', status: 'Status', active: 'Active', reason: 'Reason for the change', save: 'Save as new version' },
+		es: { records: 'Registros', condition: 'Diagnóstico', allergy: 'Alergia', certainty: 'Certeza', confirmed: 'Segura, sin informe médico', doctor: 'Confirmada por un médico', inactive: 'inactivo', remission: 'en remisión', end: 'Finalizó el', correct: 'Corregir', status: 'Estado', active: 'Activo', reason: 'Motivo del cambio', save: 'Guardar como versión nueva' }
 	})) {
 		test(`${lang}: a dated diagnosis keeps its status in Records and Timeline`, async ({ page }) => {
 			for (const status of ['inactive', 'remission'] as const) {
@@ -207,13 +207,14 @@ test.describe('record status on a narrow screen', () => {
 				const save = async () => {
 					await dialog.getByLabel(words.reason).fill('Synthetic correction');
 					const response = page.waitForResponse((r) => r.url().includes(`${url}/`) && r.url().endsWith('/correct'));
-					// the list reloads after a save; the next Correct must not open the version just replaced
-					const reloaded = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === url);
+					// the card closes the dialog first and reloads its list after: wait for the reload, or
+					// the next Correct can land on the row this save just replaced
+					const reload = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === url);
 					await dialog.getByRole('button', { name: words.save }).click();
 					const saved = await response;
 					expect(saved.ok()).toBe(true);
 					await expect(dialog).toBeHidden();
-					await (await reloaded).finished();
+					await (await reload).finished();
 					return saved.request().postDataJSON();
 				};
 

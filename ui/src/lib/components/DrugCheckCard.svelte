@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// The check-a-drug box of the Medications screen (mockup #drug-check): gene × drug from OwnGenome
 	// findings, phenoconversion by current medicines, relevant labs and allergies, with CPIC guidance
 	// quoted verbatim, and DPWG text from the genome file beside it. Quotes, never advice. The drug
@@ -60,8 +61,7 @@
 		return { n, near };
 	});
 	const relTone = (r: string): 'watch' | 'info' | 'stale' => (r.startsWith('inhibitor') || r.startsWith('inducer') ? 'watch' : r === 'same_drug' ? 'info' : 'stale');
-	// The example drugs by their name in the reader's language; the table knows them in English and Spanish.
-	const EXAMPLES = $derived(['clopidogrel', t('i2_ex_codeine'), t('i2_ex_warfarin'), t('i2_ex_simvastatin')]);
+	const EXAMPLES = ['clopidogrel', 'codeine', 'warfarin', 'simvastatin'];
 	// The answer names a lab value by its date; the chip opens the source, which shows the lab and page.
 	const labSrc = (l: DrugCheckView['relevant_labs'][number]) => l.date ?? '—';
 	// The API names a withheld scope with or without 'read:'.
@@ -78,7 +78,7 @@
 </script>
 
 <h2 class="medh" id="check">{t('med_check')}</h2>
-<form class="search big" role="search" onsubmit={submit}>
+<form use:appForm class="search big" role="search" onsubmit={submit}>
 	<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9aa3b2" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
 	<input bind:value={query} placeholder={t('i2_drug_ph_in')} aria-label={t('i2_drug_ph_in')} autocomplete="off" />
 	{#if c}
@@ -92,7 +92,8 @@
 		<div class="empty">
 			{t('i2_drug_empty')}
 			<div class="p2row" style="justify-content:center;margin-top:8px">
-				{#each EXAMPLES as ex (ex)}<a class="chip" href="?drug={encodeURIComponent(ex)}">{ex}</a>{/each}
+				<!-- the drug's name in the reader's language; the link asks for the table's own name -->
+				{#each EXAMPLES as ex (ex)}<a class="chip" href="?drug={ex}">{t('dc_ex_' + ex)}</a>{/each}
 			</div>
 		</div>
 	</div>
@@ -249,13 +250,8 @@
 <div class="disc">
 	<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#3cbadd" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 8v.5M12 11v5" /></svg>
 	<div style="flex:1 1 300px"><b>{t('i2_disc_b')}</b> {t('i2_disc')}</div>
-	{#if drug && prof}
-		<!-- the same check for an AI agent, folded away: most readers never need it -->
-		<details class="mcp-snip" style="margin-left:auto;font-size:11px;color:var(--muted)">
-			<summary>{t('i2_for_agents')}</summary>
-			<span class="mono">check_drug(profile="{prof.slug}", drug="{drug}")</span>
-		</details>
-	{/if}
+	<!-- The same check for an agent, folded: most readers have no use for it. -->
+	{#if drug && prof}<details class="mcp-snip"><summary>{t('dc_for_agents')}</summary><span class="mono">MCP: check_drug(profile="{prof.slug}", drug="{drug}")</span></details>{/if}
 </div>
 
 <style>
@@ -285,7 +281,16 @@
 		border-top: 0;
 	}
 	.mcp-snip {
-		white-space: nowrap;
+		margin-left: auto;
+		font-size: 11px;
+		color: var(--muted);
+	}
+	.mcp-snip summary {
+		cursor: pointer;
+	}
+	.mcp-snip .mono {
+		font-size: 11px;
+		overflow-wrap: anywhere;
 	}
 	.dpwg {
 		margin-top: 10px;
@@ -305,7 +310,7 @@
 		}
 		.mcp-snip {
 			flex-basis: 100%;
-			margin-left: 0 !important;
+			margin-left: 0;
 		}
 	}
 	@media (max-width: 760px) {
@@ -320,10 +325,6 @@
 		.search.big input {
 			flex: 1 1 60%;
 			min-width: 0;
-		}
-		.mcp-snip {
-			white-space: normal;
-			overflow-wrap: anywhere;
 		}
 	}
 </style>

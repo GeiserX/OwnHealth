@@ -164,26 +164,24 @@ export function onsetTooOld(conditions: readonly { onset_age?: number | null }[]
 	return index < 0 ? null : { index, onset: conditions[index].onset_age!, age: limit };
 }
 
-/**
- * The short names the drawing uses (IAM, T2D), each with its full name in the reader's language, for the
- * legend under the drawing. A short name that is already the full name needs no line.
- */
-export function abbreviations(nodes: readonly Pick<PedigreeNode, 'conditions'>[], lang: Lang): { short: string; full: string }[] {
-	const out = new Map<string, string>();
-	for (const n of nodes) {
-		for (const c of n.conditions) {
-			const short = c[`short_${lang}`];
-			const full = c[lang];
-			if (typeof short !== 'string' || typeof full !== 'string' || !short || out.has(short)) continue;
-			if (short.toLocaleLowerCase() !== full.toLocaleLowerCase()) out.set(short, full);
-		}
-	}
-	return [...out].map(([short, full]) => ({ short, full })).sort((a, b) => a.short.localeCompare(b.short));
-}
-
 function conditionLine(c: PedigreeNode['conditions'][number], lang: Lang): string {
 	const name = conditionLabel(c[`short_${lang}`] ?? c.kind, c.kind, c.text, kindNames(c));
 	return c.onset_age == null ? name : `${name} ${c.onset_approx ? '~' : ''}${c.onset_age}`;
+}
+
+/** The short condition names the drawing shows, each with its full name, once each, in drawing order:
+ *  the legend spells them out ("IAM" alone means nothing to most readers). */
+export function abbreviations(nodes: Pick<PedigreeNode, 'conditions' | 'masked'>[], lang: Lang): [string, string][] {
+	const seen = new Map<string, string>();
+	for (const n of nodes) {
+		if (n.masked) continue;
+		for (const c of n.conditions) {
+			const short = c[`short_${lang}`];
+			const full = c[lang];
+			if (typeof short === 'string' && typeof full === 'string' && short.trim() && short.toLocaleLowerCase() !== full.toLocaleLowerCase() && !seen.has(short)) seen.set(short, full);
+		}
+	}
+	return [...seen];
 }
 
 function conditionFull(c: PedigreeNode['conditions'][number], lang: Lang): string {
@@ -445,7 +443,7 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 	return {
 		width: maxX + 90,
 		height: yOf(gens[gens.length - 1]) + HALF + 14 + maxLines * 14,
-		// generation numbers only mean something once there are two generations to tell apart
+		// Generation numbers only once there are two: a lone "I" beside one person reads as a stray mark.
 		gens: gens.length > 1 ? gens.map((g, i) => ({ y: yOf(g), label: ROMAN[i] ?? String(i + 1) })) : [],
 		// reading order, so the Tab key walks the tree generation by generation, left to right
 		nodes: [...nodes].sort((a, b) => a.y - b.y || a.x - b.x),

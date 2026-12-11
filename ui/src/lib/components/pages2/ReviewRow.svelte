@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm, fieldError } from '#lib/actions/appForm';
 	// One extracted row waiting in the review queue: the mockup's `.xr` grid, with accept, edit,
 	// reject (with a reason), "add alias" for unknown names, and quarantine for untrusted text.
 	import type { Check, ReviewItem } from '#lib/api/types';
@@ -110,7 +111,7 @@
 	}
 	function checkDecimal(e: Event) {
 		const el = e.currentTarget as HTMLInputElement;
-		el.setCustomValidity(el.value.trim() && decimalText(el.value) == null ? t('err_decimal') : '');
+		fieldError(el, el.value.trim() && decimalText(el.value) == null ? 'err_decimal' : null);
 	}
 	// The translated reason is the line; the backend's detail (English, with specifics) is the tooltip,
 	// and in English a dim second part. A detail that is only a code never stands in for the reason.
@@ -184,25 +185,27 @@
 	{#if mode === 'view'}
 		<div class="why"><pre class="p2untrusted">{rowText}</pre><span class="dim" style="font-size:10.5px">trust: untrusted_text</span></div>
 	{:else if mode === 'reject'}
-		<form class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onreject(reason.trim())); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
-			<input class="p2in" style="flex:1" bind:value={reason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
+		<form use:appForm class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onreject(reason.trim())); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
+			<input autocomplete="off" class="p2in" style="flex:1" bind:value={reason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
 			<button class="btn sm no" type="submit" disabled={busy}>{t('i2_reject')}</button>
 			<button class="btn sm" type="button" onclick={() => (mode = '')}>{t('i2_cancel')}</button>
 		</form>
 	{:else if mode === 'edit'}
-		<form class="why p2row" onsubmit={saveEdit} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
-			<input class="p2in num" style="width:80px" inputmode="decimal" bind:value={ed.value_num} oninput={checkDecimal} aria-label={t('i2_value')} placeholder={t('i2_value')} />
-			<input class="p2in" style="width:90px" bind:value={ed.unit_ucum} aria-label={t('i2_unit')} placeholder={t('i2_unit')} />
-			<input class="p2in mono" style="width:90px" bind:value={ed.loinc} aria-label="LOINC" placeholder="LOINC" />
-			<input class="p2in mono" style="width:120px" bind:value={ed.alias_group} aria-label={t('i2_group')} placeholder={t('i2_group')} required />
+		<!-- Every box has its visible name; the printed name says which row this is. -->
+		<form use:appForm class="why p2row rform" onsubmit={saveEdit} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
+			<span class="dim rname">“{obs.printed_name}”</span>
+			<label class="rf">{t('i2_value')}<input autocomplete="off" class="p2in num" style="width:80px" inputmode="decimal" bind:value={ed.value_num} oninput={checkDecimal} /></label>
+			<label class="rf">{t('i2_unit')}<input autocomplete="off" class="p2in" style="width:90px" bind:value={ed.unit_ucum} /></label>
+			<label class="rf">{t('i2_loinc_code')}<input autocomplete="off" class="p2in mono" style="width:90px" bind:value={ed.loinc} /></label>
+			<label class="rf" title={t('i2_group_key_d')}>{t('i2_group_key')}<input autocomplete="off" class="p2in mono" style="width:120px" bind:value={ed.alias_group} required /></label>
 			<button class="btn sm ok" type="submit" disabled={busy}>{t('i2_save_accept')}</button>
 			<button class="btn sm" type="button" onclick={() => (mode = '')}>{t('i2_cancel')}</button>
 		</form>
 	{:else if mode === 'alias'}
-		<form class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onalias({ alias_group: alias.alias_group.trim(), loinc: alias.loinc.trim() || null })); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
+		<form use:appForm class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onalias({ alias_group: alias.alias_group.trim(), loinc: alias.loinc.trim() || null })); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
 			<span class="dim">“{obs.printed_name}” →</span>
-			<input class="p2in mono" style="width:130px" bind:value={alias.alias_group} required aria-label={t('i2_group')} placeholder={t('i2_group')} />
-			<input class="p2in mono" style="width:90px" bind:value={alias.loinc} aria-label="LOINC" placeholder="LOINC" />
+			<label class="rf" title={t('i2_group_key_d')}>{t('i2_group_key')}<input autocomplete="off" class="p2in mono" style="width:130px" bind:value={alias.alias_group} required /></label>
+			<label class="rf">{t('i2_loinc_code')}<input autocomplete="off" class="p2in mono" style="width:90px" bind:value={alias.loinc} /></label>
 			<button class="btn sm" type="submit" disabled={busy}>{t('i2_add_alias')}</button>
 			<button class="btn sm" type="button" onclick={() => (mode = '')}>{t('i2_cancel')}</button>
 		</form>
@@ -229,6 +232,17 @@
 	.why {
 		grid-column: 2/-1;
 		font-size: 11px;
+	}
+	.rform {
+		align-items: end;
+	}
+	.rname {
+		flex-basis: 100%;
+	}
+	.rf {
+		display: grid;
+		gap: 2px;
+		color: var(--muted);
 	}
 	.sel {
 		box-shadow: inset 3px 0 0 var(--accent);

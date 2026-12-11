@@ -692,7 +692,8 @@ test('a stored active diagnosis with an end before its start can have that end c
 	await dialog.getByLabel('Motivo del cambio').fill('Corrección del nombre');
 	// kept as it is, the end is refused on the field, in the page's language
 	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
-	await expect.poll(() => end.evaluate((el) => (el as HTMLInputElement).validationMessage)).toBe('Elige una fecha igual o posterior al 2020-02-01.');
+	await expect(dialog.locator('.fv-tip')).toHaveText('Usa una fecha a partir del 2020-02-01.');
+	await expect(end).toHaveAttribute('aria-invalid', 'true');
 	await expect(dialog).toBeVisible();
 	await end.fill('');
 	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();

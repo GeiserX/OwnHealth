@@ -18,7 +18,7 @@
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
-	import { chartDays, staleLatest, DEFAULT_DAYS, keepWindow, measurementDays, needsWindowRead, windowChoices, windowEntry, windowWordKey } from './scores';
+	import { chartDays, staleLatest, DEFAULT_DAYS, keepWindow, measurementDays, needsWindowRead, shownDayBeforeWindow, windowChoices, windowEntry, windowWordKey } from './scores';
 
 	// How each known metric draws, as in the mockup. Unknown metrics get a plain line.
 	// `max` and `minSpan` keep an axis honest: SpO2 never passes 100 %, and a 1 bpm change is not a cliff.
@@ -91,6 +91,7 @@
 	});
 	// The days the measurement charts really show: a year opened by the scores is cut to the longest series.
 	const mDays = $derived(measurementDays(days, span));
+	const dayText = (day: string) => new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(day));
 	// An HRV chart of fewer days than the summary read may have another best source (scores.ts
 	// needsWindowRead): one more summary read of those days, keyed so an older answer is never drawn.
 	const wv = new Loader<WearableMetric[]>();
@@ -121,6 +122,11 @@
 	}
 	$effect(loadWindow);
 	const win = $derived(winKey != null && requestedWinKey === winKey ? wv : null);
+	// The charts' newest measurement day when it is before the window on screen: then every chart is
+	// empty although the devices have data, and the page says where the data is. Read from the entries
+	// the charts draw (an HRV card may take another source from its window read), never while that read
+	// runs or failed. A day is a calendar date (YYYY-MM-DD), so it is formatted in UTC.
+	const oldDay = $derived(shownDayBeforeWindow(metrics, mDays, win));
 	const fmtDay = (d: string) => new Intl.DateTimeFormat(intlLocale(i18n.lang), { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(d));
 
 	function chart(m: WearableMetric) {
@@ -186,8 +192,17 @@
 {:else if w.error}
 	<div class="card"><NotReady error={w.error} onretry={load} /></div>
 {:else if w.data && !w.data.metrics.length}
-	<div class="card"><div class="empty">{t('h1_w_none')}</div></div>
+	<div class="card">
+		<div class="empty">
+			{t('h1_w_none')}
+			<div class="p2row" style="justify-content:center;margin-top:10px">
+				<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
+				<a class="btn sm" href="/connections/wearables">{t('h1_w_connect')}</a>
+			</div>
+		</div>
+	</div>
 {:else if w.data}
+	{#if oldDay}<div class="banner" role="status">{tf('h1_w_old', { n: mDays, d: dayText(oldDay) })}</div>{/if}
 	<div class="devs">
 		{#each devices as d (d.source_id)}
 			<div class="dev">
