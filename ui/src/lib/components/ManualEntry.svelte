@@ -3,7 +3,7 @@
 </script>
 
 <script lang="ts">
-	import { appForm } from '#lib/actions/appForm';
+	import { appForm, fieldError } from '#lib/actions/appForm';
 	// Enter a value or a record by hand (observation, current medication, condition, allergy, vaccine, visit,
 	// procedure), or correct a record: a correction is stored as a new version with a reason, the old one stays.
 	// A form that offers several kinds keeps what was typed in each while the person switches between them.
@@ -161,7 +161,7 @@
 	const refTextErr = $derived(showRangeErr && !rangeCheck.ok && rangeCheck.field === 'ref_text' ? t(rangeCheck.errKey) : null);
 	$effect(() => {
 		if (!valueInput || kind !== 'observation' || correcting) return;
-		valueInput.setCustomValidity(rawObs.trim() && parsedObs == null ? t('err_obs_value') : '');
+		fieldError(valueInput, rawObs.trim() && parsedObs == null ? 'err_obs_value' : null);
 	});
 	function pickCmp(c: Comparator | '') {
 		const stripped = stripInlineComparator(rawObs);
@@ -182,7 +182,7 @@
 		const p = parseManualValue(raw, normalizeComparator(fieldText(f.value_cmp)));
 		if (p && (p.kind === 'qualitative' || p.kind === 'titre')) f.ref_mode = 'text';
 		else if (p?.kind === 'number' && !fieldText(f.ref_text)) f.ref_mode = 'number';
-		el.setCustomValidity(raw.trim() && p == null ? t('err_obs_value') : '');
+		fieldError(el, raw.trim() && p == null ? 'err_obs_value' : null);
 	}
 	let destroyed = false;
 	onDestroy(() => (destroyed = true));

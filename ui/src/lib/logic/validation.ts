@@ -21,6 +21,8 @@ export interface FieldFacts {
 	maxLength: number;
 	/** The app's own message, set with setCustomValidity (already translated). */
 	custom: string;
+	/** The dict key of the app's own message (setFieldError): looked up when the message shows. */
+	customKey?: string | null;
 	/** A dict key that says the expected format (`data-hint`), for pattern and type errors. */
 	hint: string | null;
 	/** The field's title, which the app writes as a format hint when it has a pattern. */
@@ -36,6 +38,7 @@ const DATE_TYPES = new Set(['date', 'datetime-local', 'month', 'week', 'time']);
 export function fieldMessage(f: FieldFacts): FieldMessage | null {
 	const v = f.validity;
 	const isDate = DATE_TYPES.has(f.type);
+	if (v.customError && f.customKey) return { key: f.customKey };
 	if (v.customError && f.custom) return { text: f.custom };
 	if (v.badInput) return { key: isDate ? 'fv_date' : f.type === 'number' ? 'fv_number' : 'fv_format' };
 	if (v.valueMissing) {

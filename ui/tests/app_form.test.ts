@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Window } from 'happy-dom';
-import { attachFormCheck, tipPlace } from '../src/lib/actions/formCheck.ts';
+import { attachFormCheck, setFieldError, tipPlace } from '../src/lib/actions/formCheck.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { pt } from '../src/lib/i18n/pt.ts';
 
@@ -104,7 +104,7 @@ test('tipPlace: below by default, above only when it fits there, never off the l
 	assert.equal(tipPlace({ top: 100, bottom: 130, left: 380, width: 100 }, 40, view).left, 400 - 220 - 8);
 });
 
-test('the message leaves when the field is fixed, and the field is as it was', () => {
+test('the message leaves when the field is fixed, and the field is as it was', async () => {
 	const p = page('<form><input id="a" aria-describedby="a-hint" pattern="[0-9]{4}"><span id="a-hint">x</span></form>');
 	const a = p.$('#a');
 	a.value = 'ab';
@@ -113,47 +113,52 @@ test('the message leaves when the field is fixed, and the field is as it was', (
 	assert.equal(a.getAttribute('aria-describedby'), `${p.tip.id} a-hint`);
 	a.value = '123';
 	a.dispatchEvent(new p.win.Event('input', { bubbles: true }) as unknown as Event);
+	await p.tick();
 	assert.ok(p.open(), 'still wrong: the message stays');
 	a.value = '1234';
 	a.dispatchEvent(new p.win.Event('input', { bubbles: true }) as unknown as Event);
+	await p.tick();
 	assert.ok(!p.open(), 'fixed: the message leaves');
 	assert.equal(a.getAttribute('aria-invalid'), null);
 	assert.equal(a.getAttribute('aria-describedby'), 'a-hint');
 });
 
-test('typing into an empty required field clears its message', () => {
+test('typing into an empty required field clears its message', async () => {
 	const p = page('<form><input id="a" required></form>');
 	const a = p.$('#a');
 	p.submit();
 	assert.ok(p.open());
 	a.value = 'x';
 	a.dispatchEvent(new p.win.Event('input', { bubbles: true }) as unknown as Event);
+	await p.tick();
 	assert.ok(!p.open());
 	assert.equal(a.getAttribute('aria-invalid'), null);
 	assert.equal(a.getAttribute('aria-describedby'), null);
 });
 
-test('a field that said aria-invalid="false" is marked invalid, and says "false" again once fixed', () => {
+test('a field that said aria-invalid="false" is marked invalid, and says "false" again once fixed', async () => {
 	const p = page('<form><input id="a" required aria-invalid="false"></form>');
 	const a = p.$('#a');
 	p.submit();
 	assert.equal(a.getAttribute('aria-invalid'), 'true');
 	a.value = 'x';
 	a.dispatchEvent(new p.win.Event('input', { bubbles: true }) as unknown as Event);
+	await p.tick();
 	assert.equal(a.getAttribute('aria-invalid'), 'false');
 });
 
-test('a field the page already marked invalid keeps its mark after the message leaves', () => {
+test('a field the page already marked invalid keeps its mark after the message leaves', async () => {
 	const p = page('<form><input id="a" required aria-invalid="true"></form>');
 	const a = p.$('#a');
 	p.submit();
 	a.value = 'x';
 	a.dispatchEvent(new p.win.Event('input', { bubbles: true }) as unknown as Event);
+	await p.tick();
 	assert.ok(!p.open());
 	assert.equal(a.getAttribute('aria-invalid'), 'true', 'the page owns that mark');
 });
 
-test('choosing another radio of a required group clears the message', () => {
+test('choosing another radio of a required group clears the message', async () => {
 	const p = page('<form><label><input type="radio" name="g" id="r1" value="1" required>One</label><label><input type="radio" name="g" id="r2" value="2">Two</label></form>');
 	p.submit();
 	assert.ok(p.open(), 'no choice: the group is invalid');
@@ -161,6 +166,7 @@ test('choosing another radio of a required group clears the message', () => {
 	const r2 = p.$('#r2');
 	r2.checked = true;
 	r2.dispatchEvent(new p.win.Event('change', { bubbles: true }) as unknown as Event);
+	await p.tick();
 	assert.ok(!p.open(), 'a choice in the group fixes it');
 	assert.equal(p.$('#r1').getAttribute('aria-invalid'), null);
 });
@@ -188,6 +194,91 @@ test('an open message follows a change of the page language', async () => {
 	p.doc.documentElement.lang = 'pt';
 	await p.tick();
 	assert.equal(p.tip.textContent, pt.fv_required);
+});
+
+test("the page's own check of a field, run after this one on the same input, is what the message follows", async () => {
+	// ManualEntry and ReviewRow set the field's own error in their oninput, which Svelte runs from the
+	// app's root, after the form's listener: the message must read the field once that has run.
+	const p = page('<form><input id="a"></form>');
+	const a = p.$('#a');
+	const own = () => setFieldError(a, a.value && !/^\d+$/.test(a.value) ? 'err_decimal' : null, (k) => dict.en[k as keyof typeof dict.en] ?? k);
+	p.doc.addEventListener('input', own);
+	a.value = 'abc';
+	own();
+	p.submit();
+	assert.ok(p.open(), 'the own error stops the form');
+	a.value = '12';
+	a.dispatchEvent(new p.win.Event('input', { bubbles: true }) as unknown as Event);
+	await p.tick();
+	assert.ok(!p.open(), 'the own handler cleared the error: the message leaves');
+	assert.equal(a.getAttribute('aria-invalid'), null);
+	p.submit();
+	assert.equal(p.own(), 1, 'and the form sends');
+});
+
+test("an open message of the page's own check follows a change of language", async () => {
+	const p = page('<form><input id="a"></form>');
+	const a = p.$('#a');
+	setFieldError(a, 'err_decimal', (k) => dict.en[k as keyof typeof dict.en] ?? k);
+	p.submit();
+	assert.equal(p.tip.textContent, dict.en.err_decimal);
+	p.doc.documentElement.lang = 'es';
+	await p.tick();
+	assert.equal(p.tip.textContent, dict.es.err_decimal);
+	p.doc.documentElement.lang = 'pt';
+	await p.tick();
+	assert.equal(p.tip.textContent, pt.err_decimal);
+	setFieldError(a, null, (k) => k);
+	assert.equal(a.validity.customError, false, 'null clears the error');
+	assert.equal(a.dataset.fvError, undefined);
+});
+
+test('with a phone keyboard open, the message stays in the part of the page the reader sees', () => {
+	// Chrome can shrink only the visual viewport for the keyboard: innerHeight stays 768 here.
+	const p = page('<form><input id="a" required></form>');
+	const seen = Object.assign(new p.win.EventTarget(), { width: 1024, height: 420, offsetTop: 0, offsetLeft: 0 });
+	Object.defineProperty(p.win, 'visualViewport', { configurable: true, value: seen });
+	p.action.destroy();
+	const action = attachFormCheck(p.form, { t: (k) => dict.en[k as keyof typeof dict.en] ?? k, num: String });
+	const tip = p.form.querySelector('.fv-tip') as HTMLElement;
+	Object.defineProperty(tip, 'offsetHeight', { configurable: true, get: () => 40 });
+	const a = p.$('#a');
+	at(a, 380); // bottom 410: on screen, but no room for 40 px under it above the keyboard at 420
+	p.submit();
+	assert.equal(tip.dataset.side, 'above');
+	assert.equal(tip.style.top, `${380 - 4 - 40}px`);
+	// the keyboard closes: the seen part grows, and the message goes back below
+	seen.height = 768;
+	seen.dispatchEvent(new p.win.Event('resize'));
+	assert.equal(tip.dataset.side, 'below');
+	assert.equal(tip.style.top, `${380 + 30 + 4}px`);
+	action.destroy();
+});
+
+test('the height that decides below or above is read after the message moved to its new left', () => {
+	const p = page('<form><input id="a" required></form>');
+	Object.defineProperty(p.tip, 'offsetHeight', {
+		configurable: true,
+		// a message that starts far right has little room and wraps to more lines
+		get: () => (parseInt(p.tip.style.left || '0', 10) > 500 ? 80 : 40)
+	});
+	const a = p.$('#a');
+	at(a, 100, 30, 700, 300);
+	p.submit();
+	assert.equal(p.tip.style.left, '700px');
+	at(a, 680, 30, 10, 300); // moved left and down: 40 px fit under it (714 + 40 <= 760), 80 would not
+	p.win.dispatchEvent(new p.win.Event('scroll'));
+	assert.equal(p.tip.style.left, '10px');
+	assert.equal(p.tip.dataset.side, 'below', 'measured at its old left it would have flipped above');
+	assert.equal(p.tip.style.top, `${680 + 30 + 4}px`);
+});
+
+test('tipPlace keeps the message inside a seen part that starts lower or further right', () => {
+	const view = { width: 400, height: 300, top: 200, left: 50 };
+	// bottom of the seen part is 500: a field at 450 has no room below, room above
+	assert.equal(tipPlace({ top: 450, bottom: 480, left: 60, width: 300 }, 40, view).above, true);
+	// never left of the seen part
+	assert.equal(tipPlace({ top: 250, bottom: 280, left: 0, width: 300 }, 40, view).left, 58);
 });
 
 test('a valid form passes through to its own submit handler, and a reset clears the message', () => {

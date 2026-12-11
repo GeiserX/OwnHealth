@@ -147,7 +147,7 @@
 				{#if retry}<div class="p2err" role="alert" style="margin-top:8px">{retry}</div>{/if}
 				{#if link.passcode}
 					<label class="dim" for="shl-passcode" style="font-size:11.5px;display:block;margin-top:8px">{t('shlr_passcode_l')}</label>
-					<input id="shl-passcode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" bind:value={passcode} disabled={busy} />
+					<input id="shl-passcode" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" bind:value={passcode} disabled={busy} />
 				{/if}
 				<div class="p2row" style="margin-top:8px">
 					<button class="btn pri" type="submit" disabled={busy || (link.passcode && !passcode)}>{tf('shlr_approve', { host: i.host })}</button>
