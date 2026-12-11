@@ -219,15 +219,19 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
     assert_eq!(
         n,
         [
+            "append_import_chunk",
+            "begin_import",
             "check_drug",
             "get_document_page",
             "get_family_history",
             "get_genome_findings",
             "get_health_status",
+            "get_import_status",
             "get_source",
             "get_timeline",
             "get_trend",
             "get_wearables",
+            "list_documents",
             "list_genome_comparisons",
             "list_pending_documents",
             "list_profiles",
@@ -235,14 +239,24 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             "lookup_variant",
             "propose",
             "propose_change",
-            "search_observations"
+            "search_observations",
+            "submit_import",
         ]
     );
     for t in &tools {
         assert_eq!(t["annotations"]["openWorldHint"], false);
         assert_eq!(
             t["annotations"]["readOnlyHint"],
-            json!(t["name"] != "propose" && t["name"] != "propose_change")
+            json!(!matches!(
+                t["name"].as_str(),
+                Some(
+                    "append_import_chunk"
+                        | "begin_import"
+                        | "propose"
+                        | "propose_change"
+                        | "submit_import"
+                )
+            ))
         );
         assert_eq!(t["outputSchema"]["type"], "object");
         let blob = format!("{}{}", t["name"], t["inputSchema"]).to_lowercase();
@@ -322,6 +336,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
                 "get_source",
                 "get_timeline",
                 "get_trend",
+                "list_documents",
                 "list_profiles",
                 "list_records",
                 "search_observations",
@@ -341,14 +356,19 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
         (
             &["read:records", "write:propose"],
             &[
+                "append_import_chunk",
+                "begin_import",
                 "check_drug",
                 "get_family_history",
+                "get_import_status",
                 "get_source",
                 "get_timeline",
+                "list_documents",
                 "list_pending_documents",
                 "list_records",
                 "propose",
                 "propose_change",
+                "submit_import",
             ],
         ),
         // v0.2: reading a page needs both document text and propose
@@ -363,6 +383,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
                 "get_timeline",
                 "get_trend",
                 "get_wearables",
+                "list_documents",
                 "list_records",
                 "search_observations",
             ],
