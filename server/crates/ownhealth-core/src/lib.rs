@@ -15,6 +15,7 @@ pub mod connector_oauth;
 pub mod connector_profiles;
 pub mod cycle_csv;
 pub mod cycle_history;
+pub mod cycle_reach;
 pub mod dedup;
 pub mod demo;
 pub mod demo_pdf;

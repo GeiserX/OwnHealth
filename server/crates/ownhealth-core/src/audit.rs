@@ -127,50 +127,6 @@ pub async fn write_audit_at(conn: &mut PgConnection, e: &AuditEvent, at: Option<
     .await?)
 }
 
-/// The tools whose every call reads or writes the cycle history: the REST cycle routes and the
-/// daily log's own routes (`private_records`, resource type `cycle_entry`), and the MCP cycle tools.
-pub const CYCLE_AUDIT_TOOLS: [&str; 3] = ["cycle", "list_cycle_entries", "get_cycle_history"];
-
-/// Whether the audit row `e` (a table alias) is a trace of the cycle history, as a SQL boolean. The
-/// rule reads what the writer stored: a `cycle_*` resource type, a cycle tool, a `record_kind=cycle_*`
-/// argument, or a resource ID that names a cycle record, a cycle CSV original or a proposed cycle
-/// change. So it holds for rows written before it, by any writer, and the append-only log is never
-/// updated. A row with none of these fields set is no trace: the test is never NULL, so `not` keeps
-/// it. A reader that shows audit rows keeps such a row only on a profile where the person reads
-/// the cycle history ([`crate::access::CYCLE_DATA`]): [`cycle_audit_visible_sql`].
-pub fn cycle_audit_sql(e: &str) -> String {
-    let tools = CYCLE_AUDIT_TOOLS.join("', '");
-    format!(
-        "coalesce(({e}.resource_type like 'cycle\\_%' or {e}.tool in ('{tools}') \
-         or {e}.args_summary ~ '(^| )record_kind=cycle_' \
-         or exists (select 1 from unnest({e}.resource_ids) as r(v) \
-           where v ~ '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$' and ( \
-             exists (select 1 from cycle_entry x where x.id = v::uuid) \
-             or exists (select 1 from cycle_interval x where x.id = v::uuid) \
-             or exists (select 1 from document x where x.id = v::uuid and x.doc_type = '{doc}') \
-             or exists (select 1 from review_item x where x.id = v::uuid \
-               and x.payload #>> '{{draft,record_kind}}' like 'cycle\\_%')))), false)",
-        doc = crate::documents::CYCLE_DOC_TYPE,
-    )
-}
-
-/// The audit row `e` may show to a reader who reads the cycle history on the profiles in the SQL
-/// parameter `readers` (a uuid array, [`cycle_readers`]): it is no trace of the cycle history, or it
-/// is one on such a profile.
-pub fn cycle_audit_visible_sql(e: &str, readers: &str) -> String {
-    format!("({e}.profile_id = any({readers}) or not {})", cycle_audit_sql(e))
-}
-
-/// The profiles among `perms` where the caller's own grant reads the cycle history: the ones whose
-/// cycle audit rows the caller may see.
-pub fn cycle_readers(perms: &[crate::access::Permission]) -> Vec<Uuid> {
-    perms
-        .iter()
-        .filter(|p| p.own_has(crate::access::CYCLE_DATA))
-        .map(|p| p.profile.id)
-        .collect()
-}
-
 /// Newest first. Filter by the profiles the caller may see, or by actor.
 pub async fn list_audit(
     conn: &mut PgConnection,

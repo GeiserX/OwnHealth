@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::accessible_profiles;
-use ownhealth_core::audit::{cycle_audit_visible_sql, cycle_readers};
+use ownhealth_core::cycle_reach::{audit_rows_sql, readers};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -71,7 +71,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
         .filter(|perm| can_manage(perm))
         .map(|perm| perm.profile.id)
         .collect();
-    let cycle_readers = cycle_readers(&perms);
+    let cycle_readers = readers(&perms);
     let profile = validate::param(&q, "profile").filter(|s| !s.is_empty());
     // One channel only ('mcp', 'ui', 'api'): what agents did is not buried under page views.
     let via = validate::param(&q, "via").filter(|s| !s.is_empty()).map(str::to_owned);
@@ -93,12 +93,12 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
         "select e.id, e.ts, e.actor_kind, e.via, e.action, e.tool, e.resource_type, e.resource_ids, e.src_ids, \
          e.args_summary, e.rows_out, e.bytes_out, e.result_kind, e.withheld, u.display_name as user_name, \
          t.label as token_label, e.client, p.slug as profile_slug \
-         from audit_event e left join app_user u on u.id = e.actor_id \
+         from {} left join app_user u on u.id = e.actor_id \
          left join api_token t on t.id = e.token_id left join profile p on p.id = e.profile_id \
          where (e.profile_id = any($1) or e.actor_id = $2) and ($3::uuid is null or e.profile_id = $3) \
-         and ($4::bigint is null or e.id < $4) and ($6::text is null or e.via = $6) and {} \
+         and ($4::bigint is null or e.id < $4) and ($6::text is null or e.via = $6) \
          order by e.id desc limit $5",
-        cycle_audit_visible_sql("e", "$7")
+        audit_rows_sql("e", "$7")
     );
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&managed)
@@ -192,16 +192,16 @@ async fn audit_who(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     let sql = format!(
         "select e.actor_kind, e.via, count(*) as events, min(e.ts) as first_ts, max(e.ts) as last_ts, \
          min(u.display_name) as user_name, min(t.label) as token_label, min(e.client) as client \
-         from audit_event e left join app_user u on u.id = e.actor_id left join api_token t on t.id = e.token_id \
-         where e.profile_id = $1 and ($2 or e.actor_id = $3) and {} \
+         from {} left join app_user u on u.id = e.actor_id left join api_token t on t.id = e.token_id \
+         where e.profile_id = $1 and ($2 or e.actor_id = $3) \
          group by e.actor_kind, e.actor_id, e.token_id, e.client, e.via order by max(e.id) desc",
-        cycle_audit_visible_sql("e", "$4")
+        audit_rows_sql("e", "$4")
     );
     let rows: Vec<WhoRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(pid)
         .bind(everyone)
         .bind(p.user_id)
-        .bind(cycle_readers(std::slice::from_ref(&perm)))
+        .bind(readers(std::slice::from_ref(&perm)))
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;

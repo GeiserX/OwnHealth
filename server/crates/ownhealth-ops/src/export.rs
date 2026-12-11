@@ -22,6 +22,7 @@ use std::io::{self, Read, Seek, Write};
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use futures::TryStreamExt;
 use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
+use ownhealth_core::cycle_reach::ProfileIds;
 use ownhealth_core::family::{self, FamilyCondition};
 use ownhealth_core::pyjson::{py_date, py_isoformat_utc};
 use ownhealth_core::{Error, Result};
@@ -122,25 +123,33 @@ struct Lines {
     bytes: u64,
 }
 
-/// Writes zip entries and remembers sha256, size and line count for the manifest.
+/// Writes zip entries and remembers sha256, size and line count for the manifest. Every line passes
+/// the reader's cycle reach: a line that names an id of the cycle history the reader may not see is
+/// never written ([`ownhealth_core::cycle_reach::ProfileIds`]), whichever table or file it is for.
 struct Writer<W: Write + Seek> {
     zip: ZipWriter<W>,
     files: Vec<Value>,
     paths: HashSet<String>,
     open: BTreeMap<String, Lines>,
+    hidden: ProfileIds,
 }
 
 impl<W: Write + Seek> Writer<W> {
-    fn new(out: W) -> Self {
+    fn new(out: W, hidden: ProfileIds) -> Self {
         Writer {
             zip: ZipWriter::new(out),
             files: Vec::new(),
             paths: HashSet::new(),
             open: BTreeMap::new(),
+            hidden,
         }
     }
 
-    fn line(&mut self, path: &str, obj: &Value) -> Result<()> {
+    /// Write one line; false when the line names a hidden id and was left out (count only written lines).
+    fn line(&mut self, path: &str, obj: &Value) -> Result<bool> {
+        if self.hidden.names(obj) {
+            return Ok(false);
+        }
         let mut data = serde_json::to_vec(obj)?;
         data.push(b'\n');
         let l = self.open.entry(path.to_string()).or_insert_with(|| Lines {
@@ -153,7 +162,7 @@ impl<W: Write + Seek> Writer<W> {
         l.hash.update(&data);
         l.lines += 1;
         l.bytes += data.len() as u64;
-        Ok(())
+        Ok(true)
     }
 
     /// Make sure the file exists in the zip even when no line is written (Python opened it eagerly).
@@ -337,8 +346,9 @@ fn safe_resource_type(s: &str) -> bool {
 pub struct ExportReach {
     /// The cycle history: its rows ([`CYCLE_TABLES`]), the originals of its CSV imports, the sources
     /// behind them, and the proposed cycle changes. Only for a caller whose own grant reads it
-    /// (`access::CYCLE_DATA`). Without it the archive looks as if the profile held none: the files and
-    /// counts are there, empty, and nothing else names it.
+    /// (`access::CYCLE_DATA`). Without it the archive looks as if the profile held none: the cycle
+    /// tables' files are left out, and no line of any other file names an id of the history
+    /// (`cycle_reach::ProfileIds`, applied by the writer to every line).
     pub cycle: bool,
 }
 
@@ -349,33 +359,6 @@ impl ExportReach {
 
 /// The tables of the cycle history.
 pub const CYCLE_TABLES: [&str; 3] = ["cycle_entry", "cycle_interval", "cycle_source_link"];
-
-/// The sources of the profile that belong to its cycle history: the ones its rows and links cite,
-/// the ones of a cycle CSV original, and the ones an approved cycle proposal wrote.
-async fn cycle_sources(conn: &mut PgConnection, profile_id: Uuid) -> Result<HashSet<String>> {
-    let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "select src_id from cycle_entry where profile_id = $1 \
-         union select src_id from cycle_interval where profile_id = $1 \
-         union select src_id from cycle_source_link where profile_id = $1 \
-         union select s.id from src s join document d on d.id = s.document_id \
-           where d.profile_id = $1 and d.doc_type = '{doc}' \
-         union select s.id from src s join review_item r on s.import_ref = 'proposal#' || r.id::text \
-           where s.profile_id = $1 and r.profile_id = $1 and r.payload #>> '{{draft,record_kind}}' like 'cycle\\_%'",
-        doc = ownhealth_core::documents::CYCLE_DOC_TYPE
-    )))
-    .bind(profile_id)
-    .fetch_all(conn)
-    .await?;
-    Ok(ids.into_iter().collect())
-}
-
-/// Whether a review row proposes a change to the cycle history.
-fn cycle_proposal(row: &Map<String, Value>) -> bool {
-    row.get("payload")
-        .and_then(|p| p.pointer("/draft/record_kind"))
-        .and_then(Value::as_str)
-        .is_some_and(|k| k.starts_with("cycle_"))
-}
 
 /// The export runs several queries (FHIR tables, documents, sources). For a consistent archive
 /// the caller passes a connection inside a `repeatable read` transaction, so a concurrent import
@@ -420,7 +403,8 @@ pub async fn export_profile_for<W: Write + Seek>(
     let Some((pid, slug, display_name, birth, sex, deceased, country)) = prof else {
         return Err(Error::NotFound("profile not found".into()));
     };
-    let mut w = Writer::new(out);
+    let hidden = ProfileIds::hidden(&mut *conn, profile_id, reach.cycle).await?;
+    let mut w = Writer::new(out, hidden.clone());
     let mut patient = Map::new();
     patient.insert("resourceType".into(), json!("Patient"));
     patient.insert("id".into(), json!(pid.to_string()));
@@ -440,30 +424,6 @@ pub async fn export_profile_for<W: Write + Seek>(
     w.line("fhir/Patient.ndjson", &Value::Object(patient))?;
     let patient_ref = json!({"reference": format!("Patient/{pid}")});
     let (fhir_tables, raw_tables) = tables(conn).await?;
-    let (hidden_sources, hidden_docs) = if reach.cycle {
-        (HashSet::new(), HashSet::new())
-    } else {
-        let docs: Vec<String> =
-            sqlx::query_scalar("select id::text from document where profile_id = $1 and doc_type = $2")
-                .bind(profile_id)
-                .bind(ownhealth_core::documents::CYCLE_DOC_TYPE)
-                .fetch_all(&mut *conn)
-                .await?;
-        (
-            cycle_sources(&mut *conn, profile_id).await?,
-            docs.into_iter().collect::<HashSet<_>>(),
-        )
-    };
-    // A row of another table that names a cycle CSV original: the document itself, its pages, its
-    // arrivals.
-    let names_hidden_doc = |table: &str, row: &Value| {
-        let named = |key: &str| {
-            row.get(key)
-                .and_then(Value::as_str)
-                .is_some_and(|d| hidden_docs.contains(d))
-        };
-        (table == "document" && named("id")) || named("document_id")
-    };
     let mut cites: HashMap<String, Vec<String>> = HashMap::new();
     let mut counts = Map::new();
     type FhirRow = (
@@ -581,8 +541,9 @@ pub async fn export_profile_for<W: Write + Seek>(
                 };
                 res.insert(field.into(), patient_ref.clone());
             }
-            w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))?;
-            bump(&mut counts, &rtype, 1);
+            if w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))? {
+                bump(&mut counts, &rtype, 1);
+            }
         }
     }
 
@@ -602,13 +563,16 @@ pub async fn export_profile_for<W: Write + Seek>(
     );
     let docs: Vec<DocRow> = sqlx::query_as(
         "select id, blob_sha256, filename, mime, size_bytes, doc_type, status, collected_at, created_at \
-         from document where profile_id = $1 and ($2 or doc_type is distinct from $3) order by created_at, id",
+         from document where profile_id = $1 order by created_at, id",
     )
     .bind(profile_id)
-    .bind(reach.cycle)
-    .bind(ownhealth_core::documents::CYCLE_DOC_TYPE)
     .fetch_all(&mut *conn)
     .await?;
+    // the original of a cycle CSV import, without the cycle reach: neither its entry nor its file
+    let docs: Vec<DocRow> = docs
+        .into_iter()
+        .filter(|d| !hidden.contains(&d.0.to_string()))
+        .collect();
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
         let sha = hex::encode(sha);
         let path = format!("files/{sha}/{}", safe_name(filename.as_deref()));
@@ -686,7 +650,7 @@ pub async fn export_profile_for<W: Write + Seek>(
         .fetch(&mut *conn);
         while let Some(s) = rows.try_next().await? {
             let id: String = s.try_get("id")?;
-            if hidden_sources.contains(&id) {
+            if hidden.contains(&id) {
                 continue;
             }
             let kind: String = s.try_get("kind")?;
@@ -725,8 +689,9 @@ pub async fn export_profile_for<W: Write + Seek>(
             if let Some(e) = entity {
                 entry.insert("entity".into(), e);
             }
-            w.line("fhir/Provenance.ndjson", &Value::Object(entry))?;
-            bump(&mut counts, "Provenance", 1);
+            if w.line("fhir/Provenance.ndjson", &Value::Object(entry))? {
+                bump(&mut counts, "Provenance", 1);
+            }
         }
     }
 
@@ -757,40 +722,32 @@ pub async fn export_profile_for<W: Write + Seek>(
         }
         let path = format!("ownhealth/{table}.ndjson");
         w.touch(&path);
-        // ... nor keep an audit row that traces the cycle history.
-        let hide_audit = if !reach.cycle && table == "audit_event" {
-            format!(" and not {}", ownhealth_core::audit::cycle_audit_sql("t"))
+        // ... nor keep an audit row that traces the cycle history: the log is read as every reader
+        // of it reads it.
+        let from = if table == "audit_event" && !reach.cycle {
+            ownhealth_core::cycle_reach::audit_rows_sql("t", "array[]::uuid[]")
         } else {
-            String::new()
+            format!("{} t", quote(table))
         };
         // `t.*`, not `t`: in a table with a column named t (wearable_sample, wearable_rollup,
         // vendor_score), `to_jsonb(t)` reads that column and each line would be a bare timestamp
-        let q = format!(
-            "select to_jsonb(t.*) from {} t where profile_id = $1{hide_audit}",
-            quote(table)
-        );
+        let q = format!("select to_jsonb(t.*) from {from} where t.profile_id = $1");
         let mut rows = sqlx::query_scalar::<_, Value>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(mut row) = rows.try_next().await? {
-            if names_hidden_doc(table, &row) {
-                continue;
-            }
-            if table == "src"
-                && row
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| hidden_sources.contains(id))
-            {
-                continue;
+            // a review item shows without the hidden ids its agent read, or not at all when it is
+            // about hidden data itself; any other row that names a hidden id the writer leaves out
+            if table == "review_item" {
+                let Some(shown) = hidden.review_row(row) else {
+                    continue;
+                };
+                row = shown;
             }
             if table == "review_item"
                 && let Some(obj) = row.as_object()
             {
-                if !reach.cycle && cycle_proposal(obj) {
-                    continue;
-                }
                 let doc_moved = obj
                     .get("document_id")
                     .and_then(Value::as_str)
@@ -830,8 +787,9 @@ pub async fn export_profile_for<W: Write + Seek>(
                     obj.shift_remove("label");
                 }
             }
-            w.line(&path, &row)?;
-            n += 1;
+            if w.line(&path, &row)? {
+                n += 1;
+            }
         }
         counts.insert(format!("ownhealth/{table}"), json!(n));
     }
@@ -865,8 +823,9 @@ pub async fn export_profile_for<W: Write + Seek>(
             {
                 continue;
             }
-            w.line(&path, &row)?;
-            n += 1;
+            if w.line(&path, &row)? {
+                n += 1;
+            }
         }
         counts.insert(format!("ownhealth/{table}"), json!(n));
     }
@@ -885,8 +844,9 @@ pub async fn export_profile_for<W: Write + Seek>(
         .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
-            w.line(path, &row)?;
-            n += 1;
+            if w.line(path, &row)? {
+                n += 1;
+            }
         }
         counts.insert("ownhealth/family_member_document".into(), json!(n));
     }

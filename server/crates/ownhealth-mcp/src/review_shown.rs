@@ -167,6 +167,9 @@ pub async fn opens_review_documents(
     perm: &Permission,
     allow_detach_receipt: bool,
 ) -> Result<bool> {
+    if !shows_cycle_traces(&mut *conn, item, perm).await? {
+        return Ok(false);
+    }
     match (item.kind.as_str(), item.document_id) {
         (ownhealth_core::review::MCP_CHANGE_KIND, _) => {
             let perm = perm.own_only();
@@ -208,6 +211,16 @@ pub async fn opens_review_documents(
     }
 }
 
+/// An item that names the cycle history outside the ids its agent read shows only to who reads that
+/// history on its profile ([`ownhealth_core::cycle_reach::review_item`]): the list, every count and
+/// every decision ask it here, before any other rule.
+async fn shows_cycle_traces(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<bool> {
+    let reads = ownhealth_core::cycle_reach::reads(perm);
+    Ok(ownhealth_core::cycle_reach::review_item(conn, reads, item)
+        .await?
+        .is_some())
+}
+
 /// [`opens_document`] decided once per document and profile within one count: many grouped items of
 /// one bundle cost one lookup.
 type Opens = HashMap<(Uuid, Uuid), bool>;
@@ -222,7 +235,7 @@ async fn opens_document_once(
         return opens_document(conn, item, perm).await;
     }
     let Some(doc) = item.document_id.filter(|_| item.kind == "fhir_unmapped_summary") else {
-        return Ok(true);
+        return shows_cycle_traces(conn, item, perm).await;
     };
     if let Some(opens) = decided.get(&(perm.profile.id, doc)) {
         return Ok(*opens);

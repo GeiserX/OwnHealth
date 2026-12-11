@@ -60,7 +60,7 @@ pub type Scopes = BTreeSet<String>;
 /// `read:records` and `read:sensitive` from one permission source before anything about the data
 /// shows, its existence included. It is no scope a grant or a token holds: a generic reader
 /// classifies its rows (`documents::scope_for` gives it to a document of type `cycle`,
-/// `audit::cycle_audit_sql` to an audit row) and asks [`Permission::has`] as for any scope, so a
+/// `cycle_reach` to an audit row, a review item and an archive row) and asks [`Permission::has`] as for any scope, so a
 /// reader that does not know the key leaves the data out.
 pub const CYCLE_DATA: &str = "read:records+read:sensitive";
 
