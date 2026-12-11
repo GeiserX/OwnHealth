@@ -211,6 +211,11 @@ impl Rebuilt {
 #[serde(transparent)]
 pub struct Received {
     sent: Value,
+    /// `sent` is known to be the resource as sent, so the row stores it as `source_fhir`. Only a
+    /// row stored before migration 1395 whose resource as sent could not be recovered reads its
+    /// own stored resource in its place, and never stores it as sent ([`Received::of_row`]).
+    #[serde(skip, default = "known")]
+    evidence: bool,
     /// The resource a stored row carries (its reviewer's edits included), which a row stored
     /// again from it continues; none for a resource just received.
     #[serde(skip)]
@@ -219,30 +224,49 @@ pub struct Received {
     rebuilt: Rebuilt,
 }
 
+fn known() -> bool {
+    true
+}
+
 impl Received {
     /// A resource as a source sent it.
     pub fn new(sent: Value) -> Self {
         Received {
             sent,
+            evidence: true,
             stored: None,
             rebuilt: Rebuilt::default(),
         }
     }
 
-    /// A stored row's resource, to store the row again (rederive): as sent (`source_fhir`, else for
-    /// a row stored before migration 1395 its `fhir`), continuing the resource the row is stored
-    /// with, so a reviewer's earlier edit stays.
-    pub fn of_row(o: &Observation) -> Self {
+    /// A stored row's resource, to store the row again (rederive), continuing the resource the row
+    /// is stored with, so a reviewer's earlier edit stays. As sent: its `source_fhir`. A row stored
+    /// before migration 1395 has none, and its `fhir` may hold a reviewer's edit, so it is never
+    /// taken as sent: `recovered` is the resource as sent when its writer's evidence still holds it
+    /// (the accepted review item, or an import that stored it unedited); without it the row's own
+    /// resource is read in its place and the new row stores no `source_fhir`.
+    pub fn of_row(o: &Observation, recovered: Option<Value>) -> Self {
+        let (sent, evidence) = match (&o.source_fhir, recovered) {
+            (Some(sent), _) => (sent.clone(), true),
+            (None, Some(sent)) => (sent, true),
+            (None, None) => (o.fhir.clone(), false),
+        };
         Received {
-            sent: o.source_resource().clone(),
+            sent,
+            evidence,
             stored: Some(o.fhir.clone()),
             rebuilt: Rebuilt::default(),
         }
     }
 
-    /// The resource as its source sent it.
+    /// The resource as its source sent it (see [`Received::evidence`]).
     pub fn sent(&self) -> &Value {
         &self.sent
+    }
+
+    /// The resource as sent, when it is known to be: what the row stores as `source_fhir`.
+    pub fn evidence(&self) -> Option<&Value> {
+        self.evidence.then_some(&self.sent)
     }
 
     /// This resource with `parts` built from the row when it is stored, as a reviewer edited them.
@@ -920,6 +944,17 @@ pub fn loinc_of(concept: Option<&Value>) -> Option<String> {
     })
 }
 
+/// The part of a received Observation a row's value came from: the resource, or the component its
+/// importer named; told as the row's judgment is written on it ([`locate`]). None when it cannot be
+/// told. What the row's value was sent with (its unit, its ranges) is read on this part only.
+pub fn value_part<'r>(resource: &'r Value, part: ValuePart, loinc: Option<&str>) -> Option<&'r Map<String, Value>> {
+    let resource = resource.as_object()?;
+    match locate(resource, part, loinc).ok()? {
+        None => Some(resource),
+        Some(i) => resource.get("component")?.as_array()?.get(i)?.as_object(),
+    }
+}
+
 /// The UCUM code a received Observation sent with the value of the part a row's value came from:
 /// that part's `valueQuantity.code` when its `system` is UCUM. The part is the one the row's
 /// judgment is written on ([`locate`], from the part its importer named and the row's `loinc`), so
@@ -927,12 +962,7 @@ pub fn loinc_of(concept: Option<&Value>) -> Option<String> {
 /// Rows read it only through `ownhealth_normalize::value_ucum`, which also reads a reviewer's
 /// correction (a scan in `ownhealth-api/tests/value_unit_readers.rs` refuses any other reader).
 pub fn sent_ucum(resource: &Value, part: ValuePart, loinc: Option<&str>) -> Option<String> {
-    let resource = resource.as_object()?;
-    let valued = match locate(resource, part, loinc).ok()? {
-        None => resource,
-        Some(i) => resource.get("component")?.as_array()?.get(i)?.as_object()?,
-    };
-    let q = valued.get("valueQuantity")?.as_object()?;
+    let q = value_part(resource, part, loinc)?.get("valueQuantity")?.as_object()?;
     let has_value = q.get("value").is_some_and(|v| !v.is_null());
     let is_ucum = q.get("system").and_then(Value::as_str) == Some(UCUM);
     (has_value && is_ucum)

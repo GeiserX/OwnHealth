@@ -920,6 +920,17 @@ pub fn pick_range<'r>(ranges: &'r [RefRange], sex: Option<&str>, age_years: Opti
 /// [`pick_range`] with the age at every precision, so a band whose age is given in months or days
 /// is placed by the age in months or days.
 pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<&Age>) -> Option<&'r RefRange> {
+    pick_range_by(ranges, sex, age, |_, _| true)
+}
+
+/// [`pick_range_at`], where two equally specific bands that read the same are one band only when
+/// `same` also says so (a structured source's bands in two units, [`crate::pick_sent_range`]).
+pub fn pick_range_by<'r>(
+    ranges: &'r [RefRange],
+    sex: Option<&str>,
+    age: Option<&Age>,
+    same: impl Fn(&RefRange, &RefRange) -> bool,
+) -> Option<&'r RefRange> {
     let empty = Map::new();
     let applies = |r: &'r RefRange| r.applies_to.as_object().unwrap_or(&empty).clone();
     let mut fits: Vec<(&RefRange, usize)> = Vec::new();
@@ -944,9 +955,10 @@ pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<
     let bounds = |r: &RefRange| (r.low, r.high, r.low_inclusive, r.high_inclusive);
     let first_titre = range_titre(&first.text);
     // a band with no numbers and no code judges by its text, read as a range is typed (`< 50`);
-    // text that does not read as one is compared as written
+    // text that does not read as one is compared as written, unless it reads as a titre, which
+    // the titre reading compares (`<1/80 (IFI)` is `<1:80 (IFI)`)
     let text_reading = |r: &RefRange| {
-        (r.low.is_none() && r.high.is_none() && r.text_code.is_none()).then(|| match parse_manual_range(&r.text) {
+        (r.low.is_none() && r.high.is_none() && r.text_code.is_none() && range_titre(&r.text).is_none()).then(|| match parse_manual_range(&r.text) {
             Some(p) => Ok((bounds(&p), p.text_code)),
             None => Err(r.text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()),
         })
@@ -957,6 +969,7 @@ pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<
             || r.text_code != first.text_code
             || range_titre(&r.text) != first_titre
             || text_reading(r) != first_reading
+            || !same(r, first)
     }) {
         return None;
     }

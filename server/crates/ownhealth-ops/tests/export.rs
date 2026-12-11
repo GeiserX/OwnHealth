@@ -439,6 +439,79 @@ async fn every_raw_line_is_the_whole_row() -> R {
     Ok(())
 }
 
+/// A FHIR panel is stored on each of its component rows, each with only its own component judged:
+/// the ZIP exports each row with only its own part, so no component is exported twice with two
+/// judgments. The resource as sent stays in `source_fhir`.
+#[tokio::test]
+async fn a_panel_row_exports_only_its_own_component() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (panel export)").await?;
+    let pid = family.profile("alex");
+    let flag = |code: &str| json!([{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": code}]}]);
+    let glucose = |value: f64| json!({"value": value, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
+    let panel = json!({
+        "resourceType": "Observation", "id": "synthetic-panel-export", "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "24323-8"}]},
+        "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+        "component": [
+            {"code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]}, "valueQuantity": glucose(120.0),
+             "referenceRange": [{"low": glucose(70.0), "high": glucose(100.0)}], "interpretation": flag("N")},
+            {"code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]}, "valueQuantity": glucose(80.0),
+             "referenceRange": [{"low": glucose(70.0), "high": glucose(100.0)}], "interpretation": flag("H")},
+        ],
+    });
+    let mut srcs = Vec::new();
+    for (n, (loinc, value, judged)) in [("2345-7", "120", "H"), ("2339-0", "80", "N")].into_iter().enumerate() {
+        let mut row = obs(pid, value, "2026-11-06")?;
+        row.loinc = Some(loinc.into());
+        row.ref_low = Some(70.into());
+        row.ref_high = Some(100.into());
+        row.printed_ref_range = Some("70 - 100".into());
+        row.interpretation = Some(judged.into());
+        row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(format!("synthetic-bundle/Observation/synthetic-panel-export#component{n}")),
+            ..SrcIn::new("fhir_import")
+        };
+        let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+        let sent: Value = sqlx::query_scalar("select source_fhir from observation where id = $1")
+            .bind(committed.id)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(sent, panel, "source_fhir is not the panel as sent");
+        srcs.push(committed.src_id);
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    let mut judged = std::collections::BTreeMap::new();
+    for (n, src) in srcs.iter().enumerate() {
+        let source = format!("urn:ownhealth:src:{src}");
+        let resource = exported
+            .iter()
+            .find(|r| r["meta"]["source"] == source.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing exported row of component {n}"))?;
+        let components = resource["component"].as_array().expect("the row's component");
+        assert_eq!(components.len(), 1, "component {n} row exported other parts: {resource}");
+        assert_eq!(components[0]["code"], panel["component"][n]["code"]);
+        for c in components {
+            let code = c["code"]["coding"][0]["code"].to_string();
+            let flag = c["interpretation"][0]["coding"][0]["code"].clone();
+            if let Some(other) = judged.insert(code.clone(), flag.clone()) {
+                assert_eq!(other, flag, "{code} exported as both {other} and {flag}");
+            }
+        }
+    }
+    assert_eq!(judged.values().map(Value::to_string).collect::<Vec<_>>(), ["\"N\"", "\"H\""]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
     let db = TestDb::new().await?;

@@ -46,8 +46,8 @@ pub mod units;
 pub use store::{
     AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
     ValueSource, add_alias, age_at, has_fhir_bounds, judge, known_sex, normalize_correction, normalize_pdf_row,
-    normalize_received_row, normalize_row, range_language, read_basis, rederive, register, report_provider,
-    resolve_stored_range, resource_language, stored_basis, value_ucum,
+    normalize_received_row, normalize_row, range_language, read_basis, rederive, register, register_sent_ranges,
+    report_provider, resolve_stored_range, resource_language, stored_basis, value_ucum,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
@@ -201,6 +201,71 @@ pub struct Received {
     /// The sex and age the sent range applies to, when the source sent several ranges and one was
     /// picked for this row by them.
     pub ref_applies: Option<Value>,
+}
+
+/// One FHIR `referenceRange` as sent, read by the FHIR importer
+/// (`ownhealth_ingest_structured::fhir::mapping`) and installed with [`register_sent_ranges`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SentRange {
+    /// The range text, else one written from the bounds.
+    pub text: Option<String>,
+    pub low: Option<Decimal>,
+    pub high: Option<Decimal>,
+    /// The unit of the bounds as the scale rule reads it ([`units::unit_of`] of each endpoint's
+    /// UCUM code and display unit). The two endpoints share it: a pair on two scales is sent no
+    /// numeric bounds here (they stay in the stored resource).
+    pub unit: Option<String>,
+    /// What the range applies to, as `ref_applies` keys (`sex`, `age_min`, `age_max` in years);
+    /// empty for everyone. None when it applies to something the importer cannot read (an
+    /// `appliesTo` other than a sex, an age in an unknown unit), so it can never be picked.
+    pub applies: Option<serde_json::Map<String, Value>>,
+    /// The range is a normal range: it has no `type`, or the type `normal`.
+    pub normal: bool,
+}
+
+/// The range a FHIR row is judged and stored with, of the ranges its part of the resource sent
+/// (`sent`): the one picker of a sent range, for the importer and for a review accept that moves the
+/// row's date. A single range for everyone is that range. When the source sent several normal
+/// ranges, or a range for a sex or an age, the one that applies to the profile on the row's date
+/// (`ctx`) is picked, with what it applies to; the rule is the one printed bands are picked with
+/// ([`pick_range_at`]), and two equally specific ranges in units on two scales disagree. When none
+/// applies, or one applies to something we cannot read, the row stores no range and the flag the
+/// source sent stands. The ranges as sent stay in the stored resource.
+pub fn pick_sent_range(sent: &[SentRange], ctx: &JudgingContext) -> SentRange {
+    let normal: Vec<&SentRange> = sent.iter().filter(|r| r.normal).collect();
+    let candidates: Vec<&SentRange> = if normal.is_empty() && sent.len() == 1 {
+        sent.iter().collect()
+    } else {
+        normal
+    };
+    if let [only] = candidates.as_slice()
+        && only.applies.as_ref().is_some_and(serde_json::Map::is_empty)
+    {
+        return (*only).clone();
+    }
+    if candidates.iter().any(|r| r.applies.is_none()) {
+        return SentRange::default();
+    }
+    let bands: Vec<RefRange> = candidates
+        .iter()
+        .map(|r| RefRange {
+            low: r.low,
+            high: r.high,
+            text: r.text.clone().unwrap_or_default(),
+            applies_to: Value::Object(r.applies.clone().unwrap_or_default()),
+            low_inclusive: true,
+            high_inclusive: true,
+            text_code: None,
+        })
+        .collect();
+    let index = |band: &RefRange| bands.iter().position(|b| std::ptr::eq(b, band));
+    let unit = |band: &RefRange| index(band).and_then(|i| candidates[i].unit.as_deref());
+    // placed by the age at the precision each range gives its ages in (years, months or days)
+    text::pick_range_by(&bands, ctx.sex(), ctx.age_at_precision(), |a, b| {
+        units::same_scale(unit(a), unit(b))
+    })
+    .and_then(index)
+    .map_or_else(SentRange::default, |i| candidates[i].clone())
 }
 
 // --------------------------------------------------------------------- values ----
@@ -972,5 +1037,51 @@ mod tests {
         assert_eq!(timing_only.unit_ucum.as_deref(), Some("mg/dL"));
         assert_eq!(timing_only.value_canonical, Some(Decimal::new(527, 2)));
         assert_eq!(timing_only.unit_canonical.as_deref(), Some("mmol/L"));
+    }
+
+    fn sent(low: i64, high: i64, unit: &str) -> SentRange {
+        SentRange {
+            text: Some(format!("{low} - {high}")),
+            low: Some(Decimal::from(low)),
+            high: Some(Decimal::from(high)),
+            unit: Some(unit.into()),
+            applies: Some(serde_json::Map::new()),
+            normal: true,
+        }
+    }
+
+    /// Two ranges for everyone with the same numbers in units on two scales disagree, whatever
+    /// order they come in: none judges the row. The same range sent twice in one unit is that range.
+    #[test]
+    fn equally_applicable_sent_ranges_in_two_units_disagree() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00").expect("instant");
+        let ctx = JudgingContext::new(ownhealth_core::observations::EffectiveTiming::exact(at), None, None);
+        let mmol = sent(70, 100, "mmol/L");
+        let mgdl = sent(70, 100, "mg/dL");
+        for ranges in [[mmol.clone(), mgdl.clone()], [mgdl.clone(), mmol.clone()]] {
+            assert_eq!(pick_sent_range(&ranges, &ctx), SentRange::default(), "{ranges:?}");
+        }
+        assert_eq!(pick_sent_range(&[mgdl.clone(), mgdl.clone()], &ctx), mgdl);
+    }
+
+    /// Two equally specific titre bands with one reading are one band, however the dilution is
+    /// written beside its method (`1/80` and `1:80`); two readings still disagree.
+    #[test]
+    fn annotated_titre_bands_with_one_reading_agree() {
+        let band = |text: &str| RefRange {
+            low: None,
+            high: None,
+            text: text.into(),
+            applies_to: Value::Object(serde_json::Map::new()),
+            low_inclusive: true,
+            high_inclusive: true,
+            text_code: None,
+        };
+        let same = [band("<1/80 (IFI)"), band("<1:80 (IFI)")];
+        assert_eq!(pick_range_at(&same, None, None).map(|r| r.text.as_str()), Some("<1/80 (IFI)"));
+        let different = [band("<1/80 (IFI)"), band("<1/160 (IFI)")];
+        assert_eq!(pick_range_at(&different, None, None), None);
+        let words = [band("negative"), band("not detected")];
+        assert_eq!(pick_range_at(&words, None, None), None);
     }
 }

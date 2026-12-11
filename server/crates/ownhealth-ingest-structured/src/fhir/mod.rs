@@ -1824,43 +1824,10 @@ pub(crate) fn accept_fhir_boxed<'c>(
     Box::pin(accept_fhir_item(conn, item, user_id, edits))
 }
 
-/// The reference range a FHIR row is judged and stored with. A single range for everyone is that
-/// range. When the source sent several normal ranges, or a range for a sex or an age, the one that
-/// applies to the profile on the row's date is picked, with what it applies to; the rule is the one
-/// printed bands are picked with (`normalize::pick_range`). When none applies, or one applies to
-/// something we cannot read, the row stores no range and the flag the source sent stands. The
-/// ranges as sent stay in the stored resource.
+/// The reference range a FHIR row is judged and stored with: the one `normalize::pick_sent_range`
+/// picks of the ranges its part of the resource sent, for the profile on the row's date.
 fn sent_range(row: &mapping::ObsRow, ctx: &normalize::JudgingContext) -> mapping::SentRange {
-    let normal: Vec<&mapping::SentRange> = row.ref_ranges.iter().filter(|r| r.normal).collect();
-    let candidates: Vec<&mapping::SentRange> = if normal.is_empty() && row.ref_ranges.len() == 1 {
-        row.ref_ranges.iter().collect()
-    } else {
-        normal
-    };
-    if let [only] = candidates.as_slice()
-        && only.applies.as_ref().is_some_and(serde_json::Map::is_empty)
-    {
-        return (*only).clone();
-    }
-    if candidates.iter().any(|r| r.applies.is_none()) {
-        return mapping::SentRange::default();
-    }
-    let bands: Vec<normalize::RefRange> = candidates
-        .iter()
-        .map(|r| normalize::RefRange {
-            low: r.low,
-            high: r.high,
-            text: r.text.clone().unwrap_or_default(),
-            applies_to: Value::Object(r.applies.clone().unwrap_or_default()),
-            low_inclusive: true,
-            high_inclusive: true,
-            text_code: None,
-        })
-        .collect();
-    // placed by the age at the precision each range gives its ages in (years, months or days)
-    normalize::pick_range_at(&bands, ctx.sex(), ctx.age_at_precision())
-        .and_then(|picked| bands.iter().position(|b| std::ptr::eq(b, picked)))
-        .map_or_else(mapping::SentRange::default, |i| candidates[i].clone())
+    normalize::pick_sent_range(&row.ref_ranges, ctx)
 }
 
 #[cfg(test)]

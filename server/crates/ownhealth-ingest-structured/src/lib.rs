@@ -37,6 +37,7 @@ pub fn register() {
     });
     register_handler(ccda::JOB, |ctx, job| Box::pin(ccda::import_ccda_job(ctx, job)));
     ownhealth_core::review::register_accept_handler("fhir_unmapped", fhir::accept_fhir_boxed);
+    ownhealth_normalize::register_sent_ranges(fhir::mapping::ref_ranges);
     smart::register();
     bluebutton::register();
     ownhealth_core::demo::register_demo_hook("apple_fhir", demo::ORDER, demo::seed_boxed);

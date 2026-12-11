@@ -369,7 +369,7 @@ fn take_part(into: &mut Map<String, Value>, from: &Value, part: &str) {
 
 /// A panel's parts the sheet shows (`component<n>`, or "" for the panel's own value): the others
 /// leave its stored FHIR. False when no value is left, so the panel has no entry.
-fn only_shown(fhir: &mut Map<String, Value>, parts: &[String]) -> bool {
+pub(crate) fn only_shown(fhir: &mut Map<String, Value>, parts: &[String]) -> bool {
     let Some(Value::Array(components)) = fhir.get_mut("component") else {
         return true; // one value, one row
     };

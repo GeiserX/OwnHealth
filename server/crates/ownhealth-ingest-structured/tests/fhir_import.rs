@@ -3112,12 +3112,24 @@ async fn an_exported_long_form_unit_imports_again_with_its_flag() -> R {
         );
         assert_eq!(q["system"], "http://unitsofmeasure.org", "{q}");
     }
+    // imported again with no flag of its own: only the range it carries can judge it
     let mut again = exported.clone();
     again["id"] = json!("synthetic-glucose-reexport");
+    again
+        .as_object_mut()
+        .expect("an Observation")
+        .shift_remove("interpretation");
     let held = hold_reviewed_rows(&mut tx, &env, &fam, "reexport", "urn:synthetic-lab-b", &again).await?;
     let second = review::accept(&mut tx, held[0].id, reviewer, None).await?[0];
     let (flag, _, _, _, _) = stored_row(&mut tx, second).await?;
     assert_eq!(flag.as_deref(), Some("H"), "the exported range lost its unit on import");
+    let (low, high, basis): (Option<f64>, Option<f64>, Option<Value>) =
+        sqlx::query_as("select ref_low::float8, ref_high::float8, ref_basis from observation where id = $1")
+            .bind(second)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!((low, high), (Some(70.0), Some(100.0)));
+    assert_eq!(basis.as_ref().map(|b| &b["unit"]), Some(&json!("mg/dL")), "{basis:?}");
     Ok(())
 }
 
@@ -3428,5 +3440,221 @@ async fn a_reviewed_unit_over_an_unreadable_code_survives_rederive() -> R {
     let successor = current_successor(&mut tx, id).await?;
     let rederived = canonical(&mut tx, successor).await?;
     assert_eq!(rederived, accepted, "rederive dropped the reviewer's unit");
+    Ok(())
+}
+
+/// Run `sql` on row `id` with the triggers that keep rows immutable bypassed: a row as an older
+/// release stored it.
+async fn as_stored_before(conn: &mut PgConnection, sql: &'static str, id: Uuid) -> R {
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(sql).bind(id).execute(&mut *conn).await?;
+    sqlx::query("set local session_replication_role = origin")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+fn glucose(id: &str, value: f64, range: Value) -> Value {
+    json!({
+        "resourceType": "Observation", "id": id, "status": "final",
+        "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
+        "code": lab_coded("2345-7"),
+        "effectiveDateTime": "2026-05-12T09:00:00+02:00",
+        "valueQuantity": ucum(value, "mg/dL", "mg/dL"),
+        "referenceRange": range,
+    })
+}
+
+fn mgdl_range() -> Value {
+    json!([{"low": ucum(70.0, "mg/dL", "mg/dL"), "high": ucum(100.0, "mg/dL", "mg/dL")}])
+}
+
+fn mmol_range() -> Value {
+    json!([{"low": ucum(3.9, "mmol/L", "mmol/L"), "high": ucum(5.5, "mmol/L", "mmol/L")}])
+}
+
+async fn bounds(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<(Option<String>, Option<f64>, Option<f64>, Value)> {
+    let (flag, low, high, basis): (Option<String>, Option<f64>, Option<f64>, Option<Value>) = sqlx::query_as(
+        "select interpretation, ref_low::float8, ref_high::float8, ref_basis from observation where id = $1",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?;
+    Ok((flag, low, high, basis.unwrap_or(Value::Null)))
+}
+
+/// A row stored before migration 1395 has no `source_fhir`, and an edit accepted then rewrote its
+/// `fhir`: rederive stores as sent the resource its accepted review item holds, never the edited
+/// one, and none when no evidence holds it.
+#[tokio::test]
+async fn a_legacy_edited_row_never_stores_its_edit_as_sent() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let edit = json!({"value_num": "130"});
+    let mut stored = Vec::new();
+    for id in ["synthetic-legacy-reviewed", "synthetic-legacy-unknown"] {
+        let sent = glucose(id, 120.0, mgdl_range());
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let row = review::accept(&mut tx, held[0].id, reviewer, Some(&edit)).await?[0];
+        // as an older release stored it: the edited resource in `fhir`, nothing as sent, no basis
+        as_stored_before(
+            &mut tx,
+            "update observation set source_fhir = null, ref_basis = null where id = $1",
+            row,
+        )
+        .await?;
+        let (_, _, fhir, _, _) = stored_row(&mut tx, row).await?;
+        assert_eq!(fhir["valueQuantity"]["value"].as_f64(), Some(130.0), "{fhir}");
+        stale_flag(&mut tx, row).await?;
+        stored.push((sent, held[0].id, row));
+    }
+    // the second row's accept left no evidence: its review item names no row
+    sqlx::query("update review_item set result_ids = '{}' where id = $1")
+        .bind(stored[1].1)
+        .execute(&mut *tx)
+        .await?;
+    assert!(ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await? >= 2);
+    let reviewed = current_successor(&mut tx, stored[0].2).await?;
+    let (_, _, fhir, as_sent, _) = stored_row(&mut tx, reviewed).await?;
+    assert_eq!(as_sent, stored[0].0, "the edited resource was stored as sent");
+    assert_eq!(fhir["valueQuantity"]["value"].as_f64(), Some(130.0), "{fhir}");
+    let unknown = current_successor(&mut tx, stored[1].2).await?;
+    let (_, _, _, as_sent, _) = stored_row(&mut tx, unknown).await?;
+    assert_eq!(as_sent, Value::Null, "a resource of unknown origin was stored as sent");
+    Ok(())
+}
+
+/// A reviewer who sends both bounds types both, also one sent unchanged: neither is kept from the
+/// received range, so neither is checked against the received range's unit.
+#[tokio::test]
+async fn a_bound_sent_unchanged_beside_a_new_one_is_typed() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let sent = glucose("synthetic-resent-bound", 100.0, mmol_range());
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "resent", "urn:labnorte", &sent).await?;
+    let edit = json!({"ref_low": "3.9", "ref_high": "99"});
+    let id = review::accept(&mut tx, held[0].id, reviewer, Some(&edit)).await?[0];
+    let (flag, low, high, basis) = bounds(&mut tx, id).await?;
+    assert_eq!((low, high), (Some(3.9), Some(99.0)));
+    assert_eq!(basis["source"], "typed", "{basis}");
+    assert_eq!(flag.as_deref(), Some("H"));
+    Ok(())
+}
+
+/// An item queued before its range's basis was stored keeps a bound beside a typed one only in the
+/// unit its source sent that bound with: a bound sent in another unit, or one no sent range has, is
+/// refused, as for an item queued now.
+#[tokio::test]
+async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let queued_before = |item: Uuid| {
+        sqlx::query("update review_item set payload = payload #- '{observation,ref_basis}' where id = $1").bind(item)
+    };
+    let other = glucose("synthetic-legacy-mmol", 100.0, mmol_range());
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-mmol", "urn:labnorte", &other).await?;
+    queued_before(held[0].id).execute(&mut *tx).await?;
+    let refused = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "1"}))).await;
+    assert!(
+        matches!(&refused, Err(Error::Invalid(m)) if m.contains("mmol/L")),
+        "{refused:?}"
+    );
+
+    let same = glucose("synthetic-legacy-mgdl", 100.0, mgdl_range());
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-mgdl", "urn:labnorte", &same).await?;
+    queued_before(held[0].id).execute(&mut *tx).await?;
+    let kept = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await?;
+    let (_, low, high, _) = bounds(&mut tx, kept[0]).await?;
+    assert_eq!((low, high), (Some(60.0), Some(100.0)));
+
+    let unknown = glucose("synthetic-legacy-unknown-bound", 100.0, mgdl_range());
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-unknown", "urn:labnorte", &unknown).await?;
+    queued_before(held[0].id).execute(&mut *tx).await?;
+    sqlx::query("update review_item set payload = jsonb_set(payload, '{observation,ref_high}', '\"90\"') where id = $1")
+        .bind(held[0].id)
+        .execute(&mut *tx)
+        .await?;
+    let refused = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await;
+    assert!(
+        matches!(&refused, Err(Error::Invalid(m)) if m.contains("cannot be told")),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+/// A range a source sent for an age is picked again when a reviewer moves the row's date, as the
+/// import picks it on that date; bounds the reviewer typed stay theirs.
+#[tokio::test]
+async fn a_moved_date_picks_the_sent_range_for_the_age_on_it() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    sqlx::query("update profile set birth_date = '2010-01-15' where id = $1")
+        .bind(fam.profile("alex"))
+        .execute(&mut *tx)
+        .await?;
+    let years = |n: i64| json!({"value": n, "unit": "years", "system": "http://unitsofmeasure.org", "code": "a"});
+    let by_age = json!([
+        {"high": ucum(40.0, "mg/dL", "mg/dL"), "age": {"low": years(0), "high": years(17)}},
+        {"high": ucum(80.0, "mg/dL", "mg/dL"), "age": {"low": years(18), "high": years(120)}},
+    ]);
+    let moved = json!({"effective_at": "2029-05-12T09:00:00+02:00"});
+    let mut stored = Vec::new();
+    for (id, typed) in [("synthetic-by-age", false), ("synthetic-by-age-typed", true)] {
+        let sent = glucose(id, 60.0, by_age.clone());
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let queued = held[0].payload["observation"]["ref_high"].as_str().map(str::parse::<f64>);
+        assert_eq!(queued, Some(Ok(40.0)), "{}", held[0].payload);
+        let mut edit = moved.clone();
+        if typed {
+            edit["ref_high"] = json!("50");
+        }
+        let row = review::accept(&mut tx, held[0].id, reviewer, Some(&edit)).await?[0];
+        stored.push(bounds(&mut tx, row).await?);
+    }
+    let (flag, low, high, basis) = &stored[0];
+    assert_eq!((*low, *high), (None, Some(80.0)), "the pediatric range stayed: {basis}");
+    assert_eq!(flag.as_deref(), Some("N"));
+    assert_eq!(basis["source"], "received", "{basis}");
+    let (flag, _, high, basis) = &stored[1];
+    assert_eq!(*high, Some(50.0), "the typed bound was replaced");
+    assert_eq!(basis["source"], "typed", "{basis}");
+    assert_eq!(flag.as_deref(), Some("H"));
+    Ok(())
+}
+
+/// Two ranges for everyone with the same numbers in units on two scales disagree: the order they
+/// are sent in never decides the judgment.
+#[tokio::test]
+async fn equally_applicable_ranges_in_two_units_judge_nothing() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let mgdl = json!({"low": ucum(70.0, "mg/dL", "mg/dL"), "high": ucum(100.0, "mg/dL", "mg/dL")});
+    let mmol = json!({"low": ucum(70.0, "mmol/L", "mmol/L"), "high": ucum(100.0, "mmol/L", "mmol/L")});
+    let mut flags = Vec::new();
+    for (id, ranges) in [
+        ("synthetic-tie-mgdl-first", json!([mgdl, mmol])),
+        ("synthetic-tie-mmol-first", json!([mmol, mgdl])),
+    ] {
+        let sent = glucose(id, 120.0, ranges);
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let row = review::accept(&mut tx, held[0].id, reviewer, None).await?[0];
+        let (flag, low, high, _) = bounds(&mut tx, row).await?;
+        flags.push((id, flag, low, high));
+    }
+    for (id, flag, low, high) in &flags {
+        assert_eq!((flag, low, high), (&None, &None, &None), "{id} was judged on one of two ranges");
+    }
     Ok(())
 }

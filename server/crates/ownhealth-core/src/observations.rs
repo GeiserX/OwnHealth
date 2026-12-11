@@ -522,10 +522,23 @@ pub struct Edited {
     pub range: bool,
     /// Numeric bounds were typed (stored as a typed range).
     pub bounds: bool,
-    /// One bound was typed and the other kept: the unit of the basis the kept bound was read in
-    /// (`Some(None)` for unitless bounds). The judge refuses the pair when that unit is not on the
-    /// value's scale, since the kept bound would be stored and judged in the value's unit.
-    pub kept_bound_unit: Option<Option<String>>,
+    /// One bound was typed and the other kept. The judge refuses the pair when the kept bound's
+    /// unit is not on the value's scale, since it would be stored and judged in the value's unit.
+    pub kept_bound: Option<KeptBound>,
+    /// The date changed: a range a structured source sent for an age is picked again for it.
+    pub date: bool,
+}
+
+/// A stored bound a reviewer left beside one they typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptBound {
+    /// The kept bound is the upper one.
+    pub high: bool,
+    pub value: Decimal,
+    /// The unit of the basis it was read in (`Some(None)` for unitless bounds); none when the row
+    /// carries no basis (an item queued before migration 1394), so the judge reads it from the
+    /// range its source sent.
+    pub unit: Option<Option<String>>,
 }
 
 /// The columns of a lab row a reviewer may change when accepting it from the review queue or as an
@@ -671,6 +684,7 @@ impl ObservationEdit {
             return Err(Error::Invalid(format!("value_cmp: unknown value {c:?}")));
         }
         // the date: the same instant is no edit, except an exact row's new offset
+        let mut date_edited = false;
         if let Some(edit) = &self.effective_at {
             let text = edit
                 .as_deref()
@@ -682,13 +696,17 @@ impl ObservationEdit {
             };
             if !same {
                 obs.effective_at = at;
+                date_edited = true;
                 mark("effective_at");
             }
         }
+        let mut edited = Edited {
+            date: date_edited,
+            ..Edited::default()
+        };
         // the unit: a code alone is the value's unit, so the display follows it
         let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);
-        let mut edited = Edited::default();
         if ucum.is_some() || display.is_some() {
             edited.unit = true;
             // the code the reviewer sent with the edit, changed or not: the judge checks the pair
@@ -709,14 +727,18 @@ impl ObservationEdit {
         let low = changed(&self.ref_low, &obs.ref_low);
         let high = changed(&self.ref_high, &obs.ref_high);
         if low.is_some() || high.is_some() {
-            // a bound kept beside a typed one was read in its basis's unit
-            let kept = if low.is_none() { obs.ref_low } else { obs.ref_high };
-            if (low.is_none() || high.is_none())
-                && kept.is_some()
-                && let Some(basis) = &obs.ref_basis
-            {
-                edited.kept_bound_unit = Some(basis.unit.clone());
-            }
+            // a bound the reviewer sent is typed, also when they sent it unchanged; a bound they
+            // left out is kept, read in its basis's unit
+            let kept = match (self.ref_low.is_some(), self.ref_high.is_some()) {
+                (true, true) => None,
+                (false, _) => obs.ref_low.map(|v| (false, v)),
+                (_, false) => obs.ref_high.map(|v| (true, v)),
+            };
+            edited.kept_bound = kept.map(|(high, value)| KeptBound {
+                high,
+                value,
+                unit: obs.ref_basis.as_ref().map(|b| b.unit.clone()),
+            });
             obs.ref_low = low.unwrap_or(obs.ref_low);
             obs.ref_high = high.unwrap_or(obs.ref_high);
             if let (Some(lo), Some(hi)) = (obs.ref_low, obs.ref_high)
@@ -923,7 +945,7 @@ pub async fn commit_observation(
     .bind(
         obs.fhir
             .as_ref()
-            .map(crate::fhir::Received::sent)
+            .and_then(crate::fhir::Received::evidence)
             .filter(|r| r.is_object()),
     )
     .fetch_one(conn)

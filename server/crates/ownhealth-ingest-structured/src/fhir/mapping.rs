@@ -543,24 +543,8 @@ fn value(src: &Value) -> Option<ValueFields> {
     None
 }
 
-/// One FHIR `referenceRange` as sent.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct SentRange {
-    /// The range text, else one written from the bounds.
-    pub text: Option<String>,
-    pub low: Option<Decimal>,
-    pub high: Option<Decimal>,
-    /// The unit of the bounds as the scale rule reads it (`normalize::units::unit_of` of each
-    /// endpoint's UCUM code and display unit). The two endpoints share it: a pair on two scales is
-    /// sent no numeric bounds here (they stay in the stored resource).
-    pub unit: Option<String>,
-    /// What the range applies to, as `ref_applies` keys (`sex`, `age_min`, `age_max` in years);
-    /// empty for everyone. None when it applies to something the importer cannot read (an
-    /// `appliesTo` other than a sex, an age in an unknown unit), so it can never be picked.
-    pub applies: Option<serde_json::Map<String, Value>>,
-    /// The range is a normal range: it has no `type`, or the type `normal`.
-    pub normal: bool,
-}
+/// One FHIR `referenceRange` as sent: read here, picked by `normalize::pick_sent_range`.
+pub use normalize::SentRange;
 
 /// The unit of a range endpoint: its UCUM code when `system` is UCUM, else its display unit
 /// (`unit`, else `code`), as `normalize::units::unit_of` reads them.
@@ -607,7 +591,9 @@ fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
     Some(applies)
 }
 
-fn ref_ranges(src: &Value) -> Vec<SentRange> {
+/// The `referenceRange`s of `src`, an Observation or one of its components, as sent. Installed in
+/// lane A with `normalize::register_sent_ranges`, so a review accept reads them as the import did.
+pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
     list(Some(src), "referenceRange")
         .iter()
         .filter(|r| truthy(Some(r)))

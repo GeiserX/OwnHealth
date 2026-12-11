@@ -1432,6 +1432,51 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
     Ok(Some(derived))
 }
 
+/// The reader of the `referenceRange`s of an Observation or one of its components, as the FHIR
+/// importer reads them (lane C installs it, [`register_sent_ranges`]).
+pub type SentRanges = fn(&Value) -> Vec<crate::SentRange>;
+
+static SENT_RANGES: std::sync::RwLock<Option<SentRanges>> = std::sync::RwLock::new(None);
+
+/// Install the FHIR importer's reader of sent ranges, so a review accept reads a queued row's
+/// ranges as its import did.
+pub fn register_sent_ranges(reader: SentRanges) {
+    if let Ok(mut r) = SENT_RANGES.write() {
+        *r = Some(reader);
+    }
+}
+
+/// The ranges `resource` sent with the part a row's value came from ([`ValuePart`]); none when the
+/// part cannot be told.
+fn sent_ranges(resource: &Value, part: ValuePart, loinc: Option<&str>) -> Result<Vec<crate::SentRange>> {
+    let reader = SENT_RANGES
+        .read()
+        .ok()
+        .and_then(|r| *r)
+        .ok_or(Error::NotImplemented("reading a FHIR row's sent ranges: the FHIR importer is not registered"))?;
+    Ok(ownhealth_core::fhir::value_part(resource, part, loinc)
+        .map(|p| reader(&Value::Object(p.clone())))
+        .unwrap_or_default())
+}
+
+/// The unit a source sent the kept bound with: that of every sent range with that bound, when they
+/// agree (a range sent with no unit is on the value's scale, as the importer reads it); none when
+/// no sent range has it, or they disagree.
+fn kept_sent_unit(
+    ranges: &[crate::SentRange],
+    kept: &ownhealth_core::observations::KeptBound,
+    value_unit: Option<&str>,
+) -> Option<Option<String>> {
+    let mut units = ranges
+        .iter()
+        .filter(|r| if kept.high { r.high } else { r.low } == Some(kept.value))
+        .map(|r| r.unit.clone().or_else(|| value_unit.map(str::to_string)));
+    let first = units.next()?;
+    units
+        .all(|u| crate::units::same_scale(u.as_deref(), first.as_deref()))
+        .then_some(first)
+}
+
 /// The judge every lab writer that commits through core runs a row through (registered with
 /// [`register_judge`]; the demo seeder calls it directly): the row as rederive would store it.
 pub fn judge<'c>(
@@ -1477,15 +1522,37 @@ pub fn judge<'c>(
         // source sent with the row's part; a new display unit alone is read as printed
         let source = value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Edit(edited));
         let value_unit = crate::units::unit_of(source.as_deref(), obs.printed_unit.as_deref());
+        // the resource a FHIR source sent the row in, read on the part the row's value came from
+        let sent = part.and(obs.fhir.as_ref().map(Received::sent));
+        let part = part.unwrap_or_default();
         // a bound kept beside a typed one is stored and judged in the value's unit with it: it must
         // have been read on the value's scale
-        if let Some(kept) = &edited.kept_bound_unit
-            && !crate::units::same_scale(kept.as_deref(), value_unit.as_deref())
-        {
-            return Err(Error::Invalid(format!(
-                "The kept reference bound is in {}, not in the value's unit: type both bounds, or clear the other one.",
-                kept.as_deref().unwrap_or("no unit")
-            )));
+        if let Some(kept) = &edited.kept_bound {
+            let unit = match (&kept.unit, sent) {
+                (Some(unit), _) => Some(unit.clone()),
+                // a row queued before its basis was stored: the unit its source sent the bound with
+                (None, Some(resource)) => {
+                    let ranges = sent_ranges(resource, part, obs.loinc.as_deref())?;
+                    kept_sent_unit(&ranges, kept, value_unit.as_deref())
+                }
+                // printed or typed bounds of a row with no basis were read in the value's unit
+                (None, None) => Some(value_unit.clone()),
+            };
+            match unit {
+                Some(unit) if crate::units::same_scale(unit.as_deref(), value_unit.as_deref()) => {}
+                Some(unit) => {
+                    return Err(Error::Invalid(format!(
+                        "The kept reference bound is in {}, not in the value's unit: type both bounds, or clear the other one.",
+                        unit.as_deref().unwrap_or("no unit")
+                    )));
+                }
+                None => {
+                    return Err(Error::Invalid(
+                        "The unit of the kept reference bound cannot be told: type both bounds, or clear the other one."
+                            .into(),
+                    ));
+                }
+            }
         }
         // the language the range is read in: the one its basis names, else its resource's or report's
         let resource = obs
@@ -1498,6 +1565,29 @@ pub fn judge<'c>(
             (None, Some(resource)) => resource_language(resource),
             (None, None) => doc_lang,
         };
+        let ctx = JudgingContext::load(&mut *conn, obs.profile_id, timing).await?;
+        // a received range picked for a sex or an age is picked again, as the importer picks it, when
+        // a reviewer moves the row's date: the age it applies to is the age on the new date. Bounds
+        // or a range text a reviewer gave stay theirs
+        if edited.date
+            && !edited.bounds
+            && !edited.range
+            && let Some(resource) = sent
+            && obs
+                .ref_basis
+                .as_ref()
+                .is_none_or(|b| b.source == BoundsSource::Received)
+        {
+            let picked = crate::pick_sent_range(&sent_ranges(resource, part, obs.loinc.as_deref())?, &ctx);
+            let bounds = picked.low.is_some() || picked.high.is_some();
+            // received bounds are on the scale of the unit sent with them, else on the value's
+            let unit = picked.unit.clone().filter(|_| bounds).or_else(|| value_unit.clone());
+            obs.ref_low = picked.low;
+            obs.ref_high = picked.high;
+            obs.printed_ref_range = picked.text;
+            obs.ref_applies = picked.applies.filter(|a| !a.is_empty()).map(Value::Object);
+            obs.ref_basis = Some(read_basis(BoundsSource::Received, unit.as_deref(), lang));
+        }
         let reread_printed = edited.unit
             && match &obs.ref_basis {
                 Some(b) => b.source == BoundsSource::Printed,
@@ -1538,7 +1628,6 @@ pub fn judge<'c>(
                 ));
             }
         }
-        let ctx = JudgingContext::load(&mut *conn, obs.profile_id, timing).await?;
         let input = if edited.bounds || edited.range || reread_printed {
             RangeInput::fresh(
                 obs.printed_ref_range.as_deref(),
@@ -1725,7 +1814,11 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             report_key: r.report_key.clone(),
             sensitivity: r.sensitivity.clone(),
             // the resource its source sent; the stored one is built from it and this row
-            fhir: received.then(|| Received::of_row(r)),
+            fhir: if received {
+                Some(Received::of_row(r, legacy_sent(&mut *conn, r).await?))
+            } else {
+                None
+            },
         };
         let committed = supersede_observation_with_options(
             &mut *conn,
@@ -1775,6 +1868,35 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         .await?;
     }
     Ok(total)
+}
+
+/// The resource a row stored before migration 1395 (no `source_fhir`) was sent as, from its
+/// writer's evidence, on the row or else the nearest row it replaces: the observation of the review
+/// item whose accept stored that row, or that row's own `fhir` when a writer committed it unedited
+/// (`auto`, `import`: stored as received), or its `source_fhir`. None for a row that has
+/// `source_fhir`, and when no evidence holds it: a person's accept or correction may have
+/// rewritten `fhir`, so that is never taken as sent.
+async fn legacy_sent(conn: &mut PgConnection, r: &Observation) -> Result<Option<Value>> {
+    if r.source_fhir.is_some() {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "with recursive chain(id, supersedes, depth) as ( \
+           select id, supersedes, 0 from observation where id = $1 \
+           union all select o.id, o.supersedes, c.depth + 1 from observation o join chain c on o.id = c.supersedes) \
+         select e.sent from chain c join observation o on o.id = c.id \
+         cross join lateral (select coalesce(o.source_fhir, \
+           (select ri.payload #> '{observation,fhir}' from review_item ri \
+             where ri.profile_id = $2 and ri.status = 'accepted' and o.id = any(ri.result_ids) \
+               and jsonb_typeof(ri.payload #> '{observation,fhir}') = 'object' \
+             order by ri.decided_at desc nulls last limit 1), \
+           case when o.accepted_by in ('auto', 'import') then o.fhir end) as sent) e \
+         where e.sent is not null order by c.depth limit 1",
+    )
+    .bind(r.id)
+    .bind(r.profile_id)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 /// Job `normalize.rederive`: re-derive one profile's observations, or every profile's, with the
