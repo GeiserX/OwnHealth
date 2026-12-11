@@ -727,6 +727,8 @@ test('a lab value corrected from its table keeps its draw time, and a reason of 
 	// the corrected value keeps 08:00 in Madrid, not the day alone
 	expect(sql(`select effective_precision || ' ' || to_char(effective_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI') from observation where supersedes = '${first.id}'`)).toBe('exact 2025-03-04T07:00');
 
+	// the row is withdrawn once the table shows the new version: before the reload it is still the one replaced
+	await expect(page.locator('tr', { hasText: '2025-03-04' }).locator('td').nth(1)).toContainText('95');
 	await page.locator('tr', { hasText: '2025-03-04' }).getByRole('button', { name: 'Retirar' }).click();
 	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('   ');
 	await form.getByRole('button', { name: 'Retirar' }).click();
@@ -734,6 +736,8 @@ test('a lab value corrected from its table keeps its draw time, and a reason of 
 	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('current');
 	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Muestra equivocada');
 	await form.getByRole('button', { name: 'Retirar' }).click();
+	// that was the marker's last value: once the reload leaves no table, the confirmation still shows
+	await expect(page.getByText('No hay valores para este biomarcador.')).toBeVisible();
 	await expect(page.getByRole('status').filter({ hasText: 'Retirado.' })).toBeVisible();
 	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('retracted');
 });

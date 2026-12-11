@@ -51,6 +51,11 @@
 		fixing = fixing?.id === id && fixing.mode === mode ? null : { id, mode };
 		fixed = '';
 	}
+	// what the last change did belongs to this marker: another marker's page opens without it
+	$effect.pre(() => {
+		void code;
+		fixed = '';
+	});
 	// the calculators card's smoking status form, opened from a risk result that waits for it
 	let smoking = $state(false);
 
@@ -244,6 +249,12 @@
 	};
 </script>
 
+<!-- What the last change did stays until the next change, also when it took the marker's last value and
+	 the reload leaves no chart or table to show it beside. -->
+{#snippet fixedNote()}
+	{#if fixed}<div class="note" role="status" style="margin-top:12px">{fixed}</div>{/if}
+{/snippet}
+
 {#if !code}
 	<div class="ph">
 		<div>
@@ -318,10 +329,12 @@
 	{#if trends.loading && !trends.data}
 		<div class="card"><div class="empty">{t('loading')}</div></div>
 	{:else if unknown}
+		{@render fixedNote()}
 		<div class="card"><div class="empty">{tf('h1_code_unknown', { code: code ?? '' })}</div></div>
 	{:else if trends.error}
 		<div class="card"><NotReady error={trends.error} onretry={load} /></div>
 	{:else if tr && !pts.length}
+		{@render fixedNote()}
 		<div class="card"><div class="empty">{t('h1_trend_none')}</div></div>
 	{:else if tr && last}
 		<div class="bm">
@@ -440,7 +453,7 @@
 					{/if}
 				</div>
 
-				{#if fixed}<div class="note" role="status" style="margin-top:12px">{fixed}</div>{/if}
+				{@render fixedNote()}
 				<div class="card" style="margin-top:12px;padding:6px 6px 2px;overflow-x:auto">
 					<table class="t nw">
 						<thead>
