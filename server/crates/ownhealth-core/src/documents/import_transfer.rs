@@ -152,7 +152,7 @@ impl DocumentFormat {
         match self {
             Self::FhirJson | Self::FhirNdjson => {
                 let ndjson = matches!(self, Self::FhirNdjson);
-                match crate::fhir::file::read(BufReader::new(reader), ndjson, |_, _| {}) {
+                match crate::fhir::file::verify(BufReader::new(reader), ndjson) {
                     Ok(()) => Ok(true),
                     Err(Error::Invalid(_)) => Ok(false),
                     Err(error) => Err(error),
@@ -1089,7 +1089,29 @@ pub async fn review_details(
 #[cfg(test)]
 mod format_tests {
     use super::DocumentFormat::{FhirJson, FhirNdjson, Image};
-    use std::io::Cursor;
+    use super::FHIR_BYTES_MAX;
+    use std::io::{Cursor, Seek, Write};
+
+    #[test]
+    #[ignore = "run in isolation to measure peak memory on a 64 MiB file"]
+    fn declared_fhir_matches_max_size_array() -> anyhow::Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let head = b"{\"entry\":[";
+        let tail = b"null],\"resourceType\":\"Bundle\"}";
+        let block = b"null,".repeat(1024);
+        let remaining = FHIR_BYTES_MAX as usize - head.len() - tail.len();
+        file.write_all(head)?;
+        for _ in 0..remaining / block.len() {
+            file.write_all(&block)?;
+        }
+        file.write_all(&vec![b' '; remaining % block.len()])?;
+        file.write_all(tail)?;
+        file.rewind()?;
+        assert!(FhirJson.matches("synthetic.json", &mut file)?);
+        file.rewind()?;
+        assert!(FhirNdjson.matches("synthetic.ndjson", &mut file)?);
+        Ok(())
+    }
 
     #[test]
     fn declared_fhir_json_accepts_a_late_resource_type() -> anyhow::Result<()> {
