@@ -2,6 +2,7 @@
 	// Write a note, save a new version of one, or retract it. A version keeps the sources this person
 	// cannot see; the server adds them back.
 	import { untrack } from 'svelte';
+	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import type { Appointment } from '#lib/api/care-plans';
 	import { ApiError } from '#lib/api/core';
@@ -16,11 +17,13 @@
 	import { mergeSources } from '#lib/logic/notes';
 
 	let {
-		profile, row, kind: firstKind, appointment: firstAppointment, retracting, taken, appointments, known, citable, labels,
-		busy = $bindable(), onstale, onsaved, oncancel
+		profile, row, from = null, kind: firstKind, appointment: firstAppointment, retracting, taken, startSingleton, appointments,
+		known, citable, labels, busy = $bindable(), onstale, onsaved, oncancel
 	}: {
 		profile: string;
 		row: NoteDetail | null;
+		/** A retracted note whose text a new note starts from. */
+		from?: NoteDetail | null;
 		/** The kind a new note starts as. */
 		kind: string;
 		/** The appointment a new note starts linked to. */
@@ -28,6 +31,8 @@
 		retracting: boolean;
 		/** Singleton kinds that already have a current version: a new one is written as an edit of it. */
 		taken: string[];
+		/** Whether this person may start a current state or narrative where they see none. */
+		startSingleton: boolean;
 		/** Current appointments, the ones a note can newly link. */
 		appointments: Appointment[];
 		/** Every appointment version this person can see, to name a link to an earlier version. */
@@ -42,20 +47,25 @@
 	} = $props();
 
 	const draft = $state(
-		untrack(() => ({
-			kind: row?.kind ?? firstKind,
-			title: row?.title ?? '',
-			body: row?.body ?? '',
-			appointment: row?.appointment_id ?? firstAppointment ?? '',
-			sources: [...(row?.sources ?? [])]
-		}))
+		untrack(() => {
+			const base = row ?? from;
+			// A restored note links its appointment only while that appointment is current.
+			const linked = row ? row.appointment_id : from && appointments.some((item) => item.id === from.appointment_id) ? from.appointment_id : null;
+			return {
+				kind: base?.kind ?? firstKind,
+				title: base?.title ?? '',
+				body: base?.body ?? '',
+				appointment: linked ?? firstAppointment ?? '',
+				sources: [...(base?.sources ?? [])]
+			};
+		})
 	);
 	let pick = $state('');
 	let reason = $state('');
 	let error = $state<string | null>(null);
 	let stale = $state(false);
 
-	const kinds = $derived(NOTE_KINDS.filter((kind) => !SINGLETON_KINDS.includes(kind) || !taken.includes(kind)));
+	const kinds = $derived(NOTE_KINDS.filter((kind) => !SINGLETON_KINDS.includes(kind) || (startSingleton && !taken.includes(kind))));
 	const long = $derived(draft.kind !== 'note' && (NOTE_KINDS as readonly string[]).includes(draft.kind));
 	const max = $derived(long ? NARRATIVE_MAX : SHORT_MAX);
 	const chars = $derived(Array.from(draft.body).length);
@@ -113,7 +123,7 @@
 							appointment_id: linkable && draft.appointment ? draft.appointment : null,
 							visit_id: row?.visit_id ?? null,
 							relative_ids: row?.relative_ids ?? [],
-							sensitivity: row?.sensitivity ?? [],
+							sensitivity: (row ?? from)?.sensitivity ?? [],
 							sources: draft.sources,
 							...(row && { quotes: keepQuotes(row.quotes), reason: reason.trim() })
 						},
@@ -136,13 +146,13 @@
 	}
 </script>
 
-<form class="p2form" onsubmit={submit} use:focusOnOpen={{ oncancel }}>
+<form use:appForm class="p2form" onsubmit={submit} use:focusOnOpen={{ oncancel }}>
 	<fieldset disabled={busy}>
 		{#if retracting}
 			<p class="muted">{t('cp_retract_note')}</p>
-			<label>{t('me_reason')}<input class="p2in" bind:value={reason} maxlength={TITLE_MAX} required /></label>
+			<label>{t('me_reason')}<input class="p2in" autocomplete="off" bind:value={reason} maxlength={TITLE_MAX} required /></label>
 		{:else}
-			{#if !row}
+			{#if !row && !from}
 				<label>
 					{t('notes_kind')}
 					<select class="p2in" bind:value={draft.kind}>
@@ -151,10 +161,10 @@
 				</label>
 			{/if}
 			{#if SINGLETON_KINDS.includes(draft.kind)}<p class="dim">{t('notes_singleton_hint')}</p>{/if}
-			<label>{t('notes_title')}<input class="p2in" bind:value={draft.title} maxlength={TITLE_MAX} /></label>
+			<label>{t('notes_title')}<input class="p2in" autocomplete="off" bind:value={draft.title} maxlength={TITLE_MAX} /></label>
 			<label>
 				{t('notes_body')}
-				<textarea class="p2in" rows="12" bind:value={draft.body} aria-describedby="nt-count" required></textarea>
+				<textarea class="p2in" autocomplete="off" rows="12" bind:value={draft.body} aria-describedby="nt-count" required></textarea>
 				<span id="nt-count" class:p2err={chars > max} class:dim={chars <= max} aria-live="polite">
 					{tf('notes_chars', { n: chars, max })}
 				</span>
@@ -208,7 +218,7 @@
 				{/if}
 				<span class="dim">{tf('notes_cite_max', { max: MAX_SOURCES })} {row ? t('notes_cite_hidden') : ''}</span>
 			</fieldset>
-			{#if row}<label>{t('me_reason')}<input class="p2in" bind:value={reason} maxlength={TITLE_MAX} required /></label>{/if}
+			{#if row}<label>{t('me_reason')}<input class="p2in" autocomplete="off" bind:value={reason} maxlength={TITLE_MAX} required /></label>{/if}
 		{/if}
 	</fieldset>
 	{#if error}<div class="p2err" role="alert">{error}</div>{/if}

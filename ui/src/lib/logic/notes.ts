@@ -53,14 +53,16 @@ export function diffCounts(lines: DiffLine[]): { added: number; removed: number 
 }
 
 /** The Notes screen: the current state and the profile narrative open first; every other current note
- * follows, newest first. Earlier versions appear only in a note's history. */
+ * follows, newest first. Retracted notes come last, newest first, so their text can be read and
+ * written again. Earlier versions appear only in a note's history. */
 export function groupNotes(rows: NoteSummary[]) {
 	const current = rows.filter((row) => row.status === 'current');
 	const newest = (a: NoteSummary, b: NoteSummary) => b.written_at.localeCompare(a.written_at) || a.id.localeCompare(b.id);
 	return {
 		currentState: current.find((row) => row.kind === 'current_state') ?? null,
 		narrative: current.find((row) => row.kind === 'profile_narrative') ?? null,
-		others: current.filter((row) => row.kind !== 'current_state' && row.kind !== 'profile_narrative').sort(newest)
+		others: current.filter((row) => row.kind !== 'current_state' && row.kind !== 'profile_narrative').sort(newest),
+		retracted: rows.filter((row) => row.status === 'retracted').sort(newest)
 	};
 }
 

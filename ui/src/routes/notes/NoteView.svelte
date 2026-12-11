@@ -11,7 +11,7 @@
 	import { diffCounts, lineDiff } from '#lib/logic/notes';
 
 	let {
-		profile, id, labels, editable, onedit, onretract
+		profile, id, labels, editable, onedit, onretract, onrestore
 	}: {
 		profile: ProfileSummary;
 		id: string;
@@ -20,6 +20,8 @@
 		editable: boolean;
 		onedit: (note: NoteDetail) => void;
 		onretract: (note: NoteDetail) => void;
+		/** Write a retracted note's text again as a new note; absent when this person cannot. */
+		onrestore?: (note: NoteDetail) => void;
 	} = $props();
 
 	const note = new Loader<NoteDetail>();
@@ -112,6 +114,18 @@
 			</label>
 		{/if}
 	</section>
+
+	{#if detail.status === 'retracted'}
+		{#if detail.status_reason}<p class="dim">{tf('notes_retracted_reason', { reason: detail.status_reason })}</p>{/if}
+		{#if onrestore}
+			<div class="p2row">
+				<button type="button" class="btn sm" aria-haspopup="dialog" aria-describedby={'nt-restore-' + detail.id} onclick={() => onrestore(detail)}>
+					{t('notes_restore')}
+				</button>
+				<span id={'nt-restore-' + detail.id} class="dim">{t('notes_restore_hint')}</span>
+			</div>
+		{/if}
+	{/if}
 
 	{#if editable && detail.status === 'current'}
 		<div class="p2row">

@@ -3,6 +3,7 @@
 	// retiring one keeps it in the history.
 	import { untrack } from 'svelte';
 	import '#lib/components/pages2/pages2.css';
+	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { ApiError } from '#lib/api/core';
 	import {
@@ -189,15 +190,15 @@
 	{#if editor}
 		<div class="card">
 			<h3 id="dr-editor">{editor.row ? t(editor.retracting ? 'me_retract' : 'me_correct') + ' · ' + editor.row.title : t('dr_add')}</h3>
-			<form class="p2form" onsubmit={submit} use:focusOnOpen={{ oncancel: close }}>
+			<form use:appForm class="p2form" onsubmit={submit} use:focusOnOpen={{ oncancel: close }}>
 				<fieldset disabled={busy}>
 					{#if editor.retracting}
 						<p class="muted">{t('cp_retract_note')}</p>
 					{:else}
-						<label>{t('dr_name')}<input class="p2in" bind:value={draft.title} maxlength={TITLE_MAX} required /></label>
+						<label>{t('dr_name')}<input class="p2in" autocomplete="off" bind:value={draft.title} maxlength={TITLE_MAX} required /></label>
 						<label>
 							{t('dr_text')}
-							<textarea class="p2in" rows="6" bind:value={draft.body} maxlength={DIRECTIVE_MAX} required></textarea>
+							<textarea class="p2in" autocomplete="off" rows="6" bind:value={draft.body} maxlength={DIRECTIVE_MAX} required></textarea>
 							<span class="dim">{tf('cp_preparation_limit', { max: DIRECTIVE_MAX })}</span>
 						</label>
 						<div class="fields">
@@ -210,7 +211,7 @@
 							<label>{t('dr_effective')}<input class="p2in" type="date" bind:value={draft.effective_on} /></label>
 						</div>
 					{/if}
-					{#if editor.row}<label>{t('me_reason')}<input class="p2in" bind:value={reason} maxlength={TITLE_MAX} required /></label>{/if}
+					{#if editor.row}<label>{t('me_reason')}<input class="p2in" autocomplete="off" bind:value={reason} maxlength={TITLE_MAX} required /></label>{/if}
 				</fieldset>
 				{#if error}<div class="p2err" role="alert">{error}</div>{/if}
 				<div class="p2row actions">

@@ -24,6 +24,9 @@
 	const readable = $derived(!!profile && profile.scopes.includes('read:records'));
 	const writable = $derived(readable && profile?.role !== 'viewer' && app.me?.auth.kind !== 'token');
 	const editSensitive = $derived(!!profile && profile.scopes.includes('read:sensitive') && !profile.break_glass);
+	// A current state or narrative this person cannot see may exist, so only someone who sees every
+	// version may start one (the server answers alike either way).
+	const startSingleton = $derived(writable && editSensitive);
 	const notes = new Loader<NoteSummary[]>();
 	const appointments = new Loader<Appointment[]>();
 	const records = new Loader<RecordOut[]>();
@@ -36,7 +39,7 @@
 	const when = $derived(new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium' }));
 
 	let opened = $state<string | null>(null);
-	let editor = $state<{ row: NoteDetail | null; kind: string; retracting?: boolean } | null>(null);
+	let editor = $state<{ row: NoteDetail | null; kind: string; retracting?: boolean; from?: NoteDetail } | null>(null);
 	let busy = $state(false);
 	let dialog: HTMLDialogElement | undefined = $state();
 	let viewKey = $state(0);
@@ -45,7 +48,8 @@
 		if (!profile) return;
 		const slug = profile.slug;
 		const filter = appointmentFilter;
-		void notes.run(async () => (await listNotes(slug, filter ? { appointment_id: filter } : {})).items, slug + (filter ?? ''));
+		const query = { lifecycle: 'all' as const, ...(filter ? { appointment_id: filter } : {}) };
+		void notes.run(async () => (await listNotes(slug, query)).items, slug + (filter ?? ''));
 	}
 
 	function loadLinks() {
@@ -86,6 +90,13 @@
 	function noteName(row: NoteSummary) {
 		return row.title || t('notes_kind_' + row.kind);
 	}
+
+	/** Whether this person can write a retracted note's text again: a sensitive one needs sensitive
+	 * access, and a current state or narrative is either replaced (one they see) or started. */
+	function restorable(row: NoteSummary) {
+		if (!writable || (!editSensitive && row.sensitivity.length > 0)) return false;
+		return !SINGLETON_KINDS.includes(row.kind) || startSingleton || taken.includes(row.kind);
+	}
 </script>
 
 {#snippet viewer(row: NoteSummary)}
@@ -98,9 +109,30 @@
 				editable={writable && (editSensitive || row.sensitivity.length === 0)}
 				onedit={(note) => (editor = { row: note, kind: note.kind })}
 				onretract={(note) => (editor = { row: note, kind: note.kind, retracting: true })}
+				onrestore={restorable(row) ? (note) => (editor = { row: null, kind: note.kind, from: note }) : undefined}
 			/>
 		{/key}
 	{/if}
+{/snippet}
+
+{#snippet entry(row: NoteSummary)}
+	<article class="entry" aria-labelledby={'nt-row-' + row.id}>
+		<div class="entry-head">
+			<strong id={'nt-row-' + row.id}>{noteName(row)}</strong>
+			{#if row.title}<span class="chip">{t('notes_kind_' + row.kind)}</span>{/if}
+			{#if row.sensitivity.length}<span class="chip">{t('i2_sens_chip')}</span>{/if}
+			<span class="dim">{when.format(new Date(row.written_at))}</span>
+			<button
+				type="button"
+				class="btn sm open"
+				aria-expanded={opened === row.id}
+				aria-controls={'nt-view-' + row.id}
+				onclick={() => (opened = opened === row.id ? null : row.id)}>{t('notes_open')}</button>
+		</div>
+		{#if opened === row.id}
+			<div id={'nt-view-' + row.id} class="view">{@render viewer(row)}</div>
+		{/if}
+	</article>
 {/snippet}
 
 {#snippet pinned(row: NoteSummary | null, kind: string, empty: string)}
@@ -112,7 +144,11 @@
 			{@render viewer(row)}
 		{:else}
 			<p class="dim">{t(empty)}</p>
-			{#if writable}<button type="button" class="btn sm pri" aria-haspopup="dialog" onclick={() => write(kind)}>{t('notes_write')}</button>{/if}
+			{#if startSingleton}
+				<button type="button" class="btn sm pri" aria-haspopup="dialog" onclick={() => write(kind)}>{t('notes_write')}</button>
+			{:else if writable}
+				<p class="dim">{t('notes_start_needs_sensitive')}</p>
+			{/if}
 		{/if}
 	</section>
 {/snippet}
@@ -150,27 +186,19 @@
 		<section class="card" aria-labelledby="nt-other">
 			<h2 id="nt-other">{appointmentFilter ? t('notes_nav') : t('notes_other')}</h2>
 			{#each groups.others as row (row.id)}
-				<article class="entry" aria-labelledby={'nt-row-' + row.id}>
-					<div class="entry-head">
-						<strong id={'nt-row-' + row.id}>{noteName(row)}</strong>
-						{#if row.title}<span class="chip">{t('notes_kind_' + row.kind)}</span>{/if}
-						{#if row.sensitivity.length}<span class="chip">{t('i2_sens_chip')}</span>{/if}
-						<span class="dim">{when.format(new Date(row.written_at))}</span>
-						<button
-							type="button"
-							class="btn sm open"
-							aria-expanded={opened === row.id}
-							aria-controls={'nt-view-' + row.id}
-							onclick={() => (opened = opened === row.id ? null : row.id)}>{t('notes_open')}</button>
-					</div>
-					{#if opened === row.id}
-						<div id={'nt-view-' + row.id} class="view">{@render viewer(row)}</div>
-					{/if}
-				</article>
+				{@render entry(row)}
 			{:else}
 				<div class="dim">{t('notes_none')}</div>
 			{/each}
 		</section>
+		{#if groups.retracted.length}
+			<details class="card retracted">
+				<summary><h2>{t('notes_retracted')} ({groups.retracted.length})</h2></summary>
+				{#each groups.retracted as row (row.id)}
+					{@render entry(row)}
+				{/each}
+			</details>
+		{/if}
 	{/if}
 {/if}
 
@@ -187,12 +215,18 @@
 		{#key editor}
 			<div class="card">
 				<h3 id="nt-editor">
-					{editor.row ? t(editor.retracting ? 'me_retract' : 'me_correct') + ' · ' + (editor.row.title || t('notes_kind_' + editor.row.kind)) : t('notes_add')}
+					{editor.row
+						? t(editor.retracting ? 'me_retract' : 'me_correct') + ' · ' + (editor.row.title || t('notes_kind_' + editor.row.kind))
+						: editor.from
+							? t('notes_restore') + ' · ' + (editor.from.title || t('notes_kind_' + editor.from.kind))
+							: t('notes_add')}
 				</h3>
 				<NoteForm
 					profile={profile.slug}
 					row={editor.row}
+					from={editor.from ?? null}
 					kind={editor.kind}
+					{startSingleton}
 					appointment={appointmentFilter}
 					retracting={editor.retracting ?? false}
 					{taken}
@@ -259,6 +293,15 @@
 	}
 	.view {
 		margin-top: 8px;
+	}
+	.retracted {
+		margin-top: 12px;
+	}
+	.retracted summary {
+		cursor: pointer;
+	}
+	.retracted summary h2 {
+		display: inline;
 	}
 	.editor {
 		width: min(720px, 94vw);

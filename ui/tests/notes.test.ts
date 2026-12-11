@@ -52,9 +52,23 @@ test('the current state and the narrative open first; older versions stay in his
 	assert.deepEqual(groupNotes([oldState, prep, state, narrative, brief]), {
 		currentState: state,
 		narrative,
-		others: [brief, prep]
+		others: [brief, prep],
+		retracted: []
 	});
-	assert.deepEqual(groupNotes([oldState]), { currentState: null, narrative: null, others: [] });
+	assert.deepEqual(groupNotes([oldState]), { currentState: null, narrative: null, others: [], retracted: [] });
+});
+
+test('retracted notes stay listed, newest first, apart from the current ones', () => {
+	const kept = note('k', 'note', '2030-01-01T00:00:00Z');
+	const gone = note('g', 'note', '2030-01-02T00:00:00Z', 'retracted');
+	const goneState = note('gs', 'current_state', '2030-01-03T00:00:00Z', 'retracted');
+	const replaced = note('r', 'note', '2030-01-04T00:00:00Z', 'superseded');
+	assert.deepEqual(groupNotes([gone, kept, replaced, goneState]), {
+		currentState: null,
+		narrative: null,
+		others: [kept],
+		retracted: [goneState, gone]
+	});
 });
 
 test('directives split into active, retired and history', () => {
