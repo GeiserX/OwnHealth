@@ -1,7 +1,7 @@
-//! Encrypted staging for reviewed imports. Callers hold a transaction across each operation,
-//! its audit, and its MCP receipt. Staging never creates a document or starts a job.
+//! Encrypted staging for reviewed imports. Callers commit each mutation with its audit and
+//! MCP receipt. Staging never creates a document or starts a job.
 
-use std::io::SeekFrom;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,6 +25,9 @@ use super::{IntakePolicy, StoredFile, dispatch_upload_with_policy, file_opens, l
 
 pub const CHUNK_BYTES_MAX: usize = 512 * 1024;
 pub const FILE_BYTES_MAX: i64 = 4 * 1024 * 1024 * 1024;
+pub const DOCUMENT_BYTES_MAX: i64 = 256 * 1024 * 1024;
+/// FHIR verification and the importer parse JSON, so these transfers have a lower memory bound.
+pub const FHIR_BYTES_MAX: i64 = 64 * 1024 * 1024;
 pub const TRANSFERS_PER_TOKEN: i64 = 4;
 pub const TRANSFERS_PER_HOUSEHOLD: i64 = 12;
 pub const STAGED_BYTES_PER_TOKEN: i64 = 6 * 1024 * 1024 * 1024;
@@ -118,6 +121,57 @@ struct Metadata {
     filename: String,
     timezone: Option<String>,
     sha256: [u8; 32],
+    #[serde(default)]
+    format: Option<DocumentFormat>,
+}
+
+/// Formats accepted by the MCP document import. The loader still parses and reviews the
+/// contents after approval.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentFormat {
+    Pdf,
+    Image,
+    FhirJson,
+    FhirNdjson,
+    Ccda,
+}
+
+impl DocumentFormat {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Image => "image",
+            Self::FhirJson => "fhir_json",
+            Self::FhirNdjson => "fhir_ndjson",
+            Self::Ccda => "ccda",
+        }
+    }
+
+    fn matches(self, filename: &str, mut reader: impl Read + Seek) -> Result<bool> {
+        match self {
+            Self::FhirJson | Self::FhirNdjson => {
+                let ndjson = matches!(self, Self::FhirNdjson);
+                match crate::fhir::file::verify(BufReader::new(reader), ndjson) {
+                    Ok(()) => Ok(true),
+                    Err(Error::Invalid(_)) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            Self::Pdf | Self::Ccda => Ok(super::sniff_reader(filename, reader)? == self.name()),
+            Self::Image => {
+                if super::sniff_reader(filename, &mut reader)? != self.name() {
+                    return Ok(false);
+                }
+                reader.rewind()?;
+                let mut head = Vec::with_capacity(8);
+                reader.take(8).read_to_end(&mut head)?;
+                let name = filename.to_ascii_lowercase();
+                Ok((name.ends_with(".png") && head.starts_with(b"\x89PNG\r\n\x1a\n"))
+                    || ((name.ends_with(".jpg") || name.ends_with(".jpeg")) && head.starts_with(b"\xff\xd8\xff")))
+            }
+        }
+    }
 }
 
 pub struct BeginImport<'a> {
@@ -168,6 +222,7 @@ pub enum TransferStatus {
     Staging { next_offset: i64 },
     QueuedForReview { proposal_id: Uuid },
     Rejected { proposal_id: Uuid },
+    Accepted { proposal_id: Uuid },
 }
 
 /// A live token and its locked, ordinary grant. Resolve this before consulting a receipt.
@@ -175,6 +230,7 @@ pub struct TransferAccess {
     principal: Principal,
     permission: Permission,
     token_id: Uuid,
+    document_only: bool,
 }
 
 impl TransferAccess {
@@ -188,7 +244,24 @@ impl TransferAccess {
             principal,
             permission,
             token_id,
+            document_only: false,
         })
+    }
+
+    pub fn can_stage_document(permission: &Permission) -> bool {
+        permission.has_ordinary_grant
+            && permission.can("import")
+            && permission.own_scopes.contains("write:propose")
+            && permission.own_scopes.contains("read:records")
+    }
+
+    pub async fn for_document_token(conn: &mut PgConnection, token_id: Uuid, profile_id: Uuid) -> Result<Self> {
+        let mut access = Self::for_token(conn, token_id, profile_id).await?;
+        if !Self::can_stage_document(&access.permission) {
+            return Err(missing_scope());
+        }
+        access.document_only = true;
+        Ok(access)
     }
 
     pub fn scope(&self, kind: ImportKind) -> Result<&'static str> {
@@ -273,6 +346,36 @@ pub async fn begin(
     access: &TransferAccess,
     input: BeginImport<'_>,
 ) -> TransferResult<Staging> {
+    begin_with_format(conn, blobs, access, input, None).await
+}
+
+pub async fn begin_document(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    access: &TransferAccess,
+    input: BeginImport<'_>,
+    format: DocumentFormat,
+) -> TransferResult<Staging> {
+    if !access.document_only || input.kind != ImportKind::Document || input.timezone.is_some() {
+        return Err(TransferError::BadInput);
+    }
+    let max_bytes = match format {
+        DocumentFormat::FhirJson | DocumentFormat::FhirNdjson => FHIR_BYTES_MAX,
+        _ => DOCUMENT_BYTES_MAX,
+    };
+    if input.bytes > max_bytes {
+        return Err(TransferError::TooLarge);
+    }
+    begin_with_format(conn, blobs, access, input, Some(format)).await
+}
+
+async fn begin_with_format(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    access: &TransferAccess,
+    input: BeginImport<'_>,
+    format: Option<DocumentFormat>,
+) -> TransferResult<Staging> {
     access.scope(input.kind)?;
     let digest = declaration(&input)?;
     let profile = &access.permission.profile;
@@ -302,6 +405,7 @@ pub async fn begin(
         filename: input.filename.into(),
         timezone: input.timezone.map(str::to_string),
         sha256: digest,
+        format,
     };
     let plaintext = serde_json::to_vec(&metadata).map_err(Error::from)?;
     let key = profile_key(blobs, profile.id, true).await?;
@@ -331,19 +435,31 @@ pub async fn begin(
     })
 }
 
-async fn owned(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<Transfer> {
+async fn authorized_transfer(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<Transfer> {
     let transfer = sqlx::query_as::<_, Transfer>(
         "select t.*, (t.expires_at <= clock_timestamp()) as expired, r.status as review_status
          from import_transfer t left join review_item r on r.id = t.proposal_id
-         where t.id = $1 and t.token_id = $2 and t.profile_id = $3 for update of t",
+         where t.id = $1 and t.token_id = $2 and t.profile_id = $3
+           and (not $4 or t.kind = 'document') for update of t",
     )
     .bind(id)
     .bind(access.token_id)
     .bind(access.permission.profile.id)
+    .bind(access.document_only)
     .fetch_optional(conn)
     .await?
     .ok_or(TransferError::Unknown)?;
     access.scope(ImportKind::parse(&transfer.kind)?)?;
+    Ok(transfer)
+}
+
+/// Authorize an append receipt even after its staging bytes were cleared.
+pub async fn check_owner(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<()> {
+    authorized_transfer(conn, access, id).await.map(|_| ())
+}
+
+async fn owned(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<Transfer> {
+    let transfer = authorized_transfer(conn, access, id).await?;
     if transfer.proposal_id.is_none() && transfer.expired {
         return Err(TransferError::Expired);
     }
@@ -362,6 +478,18 @@ impl Transfer {
     fn metadata(&self, key: &Dek) -> Result<Metadata> {
         let plaintext = key.open_value(&self.metadata, associated_data(self.id, None).as_bytes())?;
         Ok(serde_json::from_slice(&plaintext)?)
+    }
+
+    fn status(&self) -> TransferResult<TransferStatus> {
+        Ok(match (self.proposal_id, self.review_status.as_deref()) {
+            (None, _) => TransferStatus::Staging {
+                next_offset: self.next_offset,
+            },
+            (Some(proposal_id), Some("open")) => TransferStatus::QueuedForReview { proposal_id },
+            (Some(proposal_id), Some("rejected" | "dismissed")) => TransferStatus::Rejected { proposal_id },
+            (Some(proposal_id), Some("accepted")) => TransferStatus::Accepted { proposal_id },
+            _ => return Err(TransferError::Unknown),
+        })
     }
 }
 
@@ -416,44 +544,96 @@ pub async fn append(
     })
 }
 
+/// Read the state after checking ownership, scope and staging expiry. The caller writes the audit.
+pub async fn inspect(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<TransferStatus> {
+    owned(conn, access, id).await?.status()
+}
+
 pub async fn status(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<TransferStatus> {
     let transfer = owned(conn, access, id).await?;
-    let status = match (transfer.proposal_id, transfer.review_status.as_deref()) {
-        (None, _) => TransferStatus::Staging {
-            next_offset: transfer.next_offset,
-        },
-        (Some(proposal_id), Some("open")) => TransferStatus::QueuedForReview { proposal_id },
-        (Some(proposal_id), Some("rejected" | "dismissed")) => TransferStatus::Rejected { proposal_id },
-        _ => return Err(TransferError::Unknown),
-    };
+    let status = transfer.status()?;
     audit(conn, access, id, "import_status", &transfer.kind, transfer.proposal_id).await?;
     Ok(status)
 }
 
-/// Verify the file before creating a proposal. Approval must claim it and recheck the detected
-/// category under the same transaction as dispatch.
+/// A complete transfer captured while checking access. From this point its declaration and
+/// chunks cannot change. Expiry, deletion or a review decision can still remove the chunks.
+pub struct CompleteImport {
+    transfer: Transfer,
+    profile_id: Uuid,
+}
+
+pub async fn prepare_queue(
+    conn: &mut PgConnection,
+    access: &TransferAccess,
+    id: Uuid,
+) -> TransferResult<CompleteImport> {
+    let transfer = owned(conn, access, id).await?;
+    transfer.check_staging()?;
+    if transfer.next_offset != transfer.expected_bytes {
+        return Err(TransferError::Incomplete);
+    }
+    Ok(CompleteImport {
+        transfer,
+        profile_id: access.permission.profile.id,
+    })
+}
+
+/// The result of checking the immutable bytes, safe to pass into a new write transaction.
+pub struct VerifiedImport {
+    id: Uuid,
+    format: &'static str,
+    declared_format: bool,
+}
+
+impl CompleteImport {
+    pub async fn verify(self, conn: &mut PgConnection, blobs: &BlobStore) -> TransferResult<VerifiedImport> {
+        let Self { transfer, profile_id } = self;
+        let key = profile_key(blobs, profile_id, false).await?;
+        let metadata = transfer.metadata(&key)?;
+        let upload = verify(conn, blobs, &transfer, &key, profile_id, &metadata).await?;
+        let format = upload.format(&key, profile_id, &metadata).await?;
+        if ImportKind::for_format(format) != Some(ImportKind::parse(&transfer.kind)?) {
+            return Err(TransferError::Unsupported);
+        }
+        Ok(VerifiedImport {
+            id: transfer.id,
+            format,
+            declared_format: metadata.format.is_some(),
+        })
+    }
+}
+
 pub async fn queue(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     access: &TransferAccess,
     id: Uuid,
 ) -> TransferResult<QueuedImport> {
-    let transfer = owned(conn, access, id).await?;
-    transfer.check_staging()?;
-    if transfer.next_offset != transfer.expected_bytes {
-        return Err(TransferError::Incomplete);
-    }
+    let verified = prepare_queue(conn, access, id).await?.verify(conn, blobs).await?;
+    queue_verified(conn, access, verified).await
+}
+
+/// Recheck the current transfer under lock before publishing the verified result.
+pub async fn queue_verified(
+    conn: &mut PgConnection,
+    access: &TransferAccess,
+    verified: VerifiedImport,
+) -> TransferResult<QueuedImport> {
+    let VerifiedImport {
+        id,
+        format,
+        declared_format,
+    } = verified;
+    let CompleteImport { transfer, .. } = prepare_queue(conn, access, id).await?;
     let kind = ImportKind::parse(&transfer.kind)?;
-    access.scope(kind)?;
     let profile = &access.permission.profile;
-    let key = profile_key(blobs, profile.id, false).await?;
-    let metadata = transfer.metadata(&key)?;
-    let upload = verify(conn, blobs, &transfer, &key, profile.id, &metadata).await?;
-    let format = upload.format(&key, profile.id, &metadata.filename).await?;
-    if ImportKind::for_format(format) != Some(kind) {
-        return Err(TransferError::Unsupported);
+    let category = if declared_format {
+        access.permission.has("read:records").then_some("read:records")
+    } else {
+        format_scope(format, kind, &access.permission)
     }
-    let category = format_scope(format, kind, &access.permission).ok_or_else(missing_scope)?;
+    .ok_or_else(missing_scope)?;
     // Serialize publication with new reservations. A transfer that expired during sniffing
     // cannot become an open proposal after its reserved size was released.
     lock_household(conn, profile.household_id).await?;
@@ -525,16 +705,22 @@ struct VerifiedFile {
 }
 
 impl VerifiedFile {
-    async fn format(&self, key: &Arc<Dek>, profile_id: Uuid, filename: &str) -> TransferResult<&'static str> {
-        let (path, key, sha, filename) = (self.path.0.clone(), key.clone(), self.sha, filename.to_owned());
+    async fn format(&self, key: &Arc<Dek>, profile_id: Uuid, metadata: &Metadata) -> TransferResult<&'static str> {
+        let (path, key, sha, filename) = (self.path.0.clone(), key.clone(), self.sha, metadata.filename.clone());
+        let declared = metadata.format;
         tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(path)?;
-            let reader = SealedReader::open(file, &key, profile_id, &sha)?;
-            super::sniff_reader(&filename, reader)
+            let file = std::fs::File::open(path).map_err(Error::from)?;
+            let reader = SealedReader::open(file, &key, profile_id, &sha).map_err(Error::from)?;
+            if let Some(format) = declared {
+                if !format.matches(&filename, reader)? {
+                    return Err(TransferError::Unsupported);
+                }
+                return Ok(format.name());
+            }
+            Ok(super::sniff_reader(&filename, reader)?)
         })
         .await
         .map_err(|error| Error::Other(error.into()))?
-        .map_err(Into::into)
     }
 
     async fn store(self, blobs: &BlobStore, key: Arc<Dek>, profile_id: Uuid) -> Result<()> {
@@ -721,14 +907,14 @@ pub async fn approve(
     .await?
     .ok_or_else(approval_conflict)?;
     let kind = ImportKind::parse(&transfer.kind)?;
-    let format = item
+    let proposal_format = item
         .payload
         .pointer("/draft/fields/format")
         .and_then(Value::as_str)
         .ok_or_else(approval_conflict)?;
-    if ImportKind::for_format(format) != Some(kind)
-        || format_scope(format, kind, &proposer_permission).is_none()
-        || format_scope(format, kind, &reviewer_permission).is_none()
+    if ImportKind::for_format(proposal_format) != Some(kind)
+        || format_scope(proposal_format, kind, &proposer_permission).is_none()
+        || format_scope(proposal_format, kind, &reviewer_permission).is_none()
     {
         return Err(approval_conflict());
     }
@@ -737,12 +923,8 @@ pub async fn approve(
     let upload = verify(conn, blobs, &transfer, &key, profile_id, &metadata)
         .await
         .map_err(verify_error)?;
-    if upload
-        .format(&key, profile_id, &metadata.filename)
-        .await
-        .map_err(verify_error)?
-        != format
-    {
+    let format = upload.format(&key, profile_id, &metadata).await.map_err(verify_error)?;
+    if format != proposal_format {
         return Err(verify_error(TransferError::Unsupported));
     }
     let sha = hex::encode(upload.sha);
@@ -773,7 +955,7 @@ pub async fn approve(
             profile_id,
             &[stored],
             metadata.timezone.as_deref(),
-            IntakePolicy::Reviewed { existing },
+            IntakePolicy::Reviewed { existing, format },
         )
         .await
         .map_err(|error| match error {
@@ -843,6 +1025,7 @@ pub struct ReviewTransfer {
     pub kind: ImportKind,
     pub bytes: i64,
     pub filename: String,
+    pub token_label: Option<String>,
 }
 
 /// The browser can inspect an open proposal from its own grant. Unknown and hidden proposals have
@@ -884,6 +1067,10 @@ pub async fn review_details(
     };
     let key = profile_key(blobs, profile_id, false).await?;
     let metadata = transfer.metadata(&key)?;
+    let token_label = sqlx::query_scalar("select label from api_token where id = $1")
+        .bind(item.proposed_by_token)
+        .fetch_optional(&mut *conn)
+        .await?;
     let mut event = AuditEvent::new(reviewer.actor_kind(), "ui", "import_review_details");
     event.actor_id = reviewer.user_id;
     event.profile_id = Some(profile_id);
@@ -895,5 +1082,99 @@ pub async fn review_details(
         kind: ImportKind::parse(&transfer.kind)?,
         bytes: transfer.expected_bytes,
         filename: metadata.filename,
+        token_label,
     }))
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::DocumentFormat::{FhirJson, FhirNdjson, Image};
+    use super::FHIR_BYTES_MAX;
+    use std::io::{Cursor, Seek, Write};
+
+    #[test]
+    #[ignore = "run in isolation to measure peak memory on a 64 MiB file"]
+    fn declared_fhir_matches_max_size_array() -> anyhow::Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let head = b"{\"entry\":[";
+        let tail = b"null],\"resourceType\":\"Bundle\"}";
+        let block = b"null,".repeat(1024);
+        let remaining = FHIR_BYTES_MAX as usize - head.len() - tail.len();
+        file.write_all(head)?;
+        for _ in 0..remaining / block.len() {
+            file.write_all(&block)?;
+        }
+        file.write_all(&vec![b' '; remaining % block.len()])?;
+        file.write_all(tail)?;
+        file.rewind()?;
+        assert!(FhirJson.matches("synthetic.json", &mut file)?);
+        file.rewind()?;
+        assert!(FhirNdjson.matches("synthetic.ndjson", &mut file)?);
+        Ok(())
+    }
+
+    #[test]
+    fn declared_fhir_json_accepts_a_late_resource_type() -> anyhow::Result<()> {
+        let bundle = format!(
+            r#"{{"id":"synthetic","text":"{}","resourceType":"Bundle"}}"#,
+            "x".repeat(5000)
+        );
+        assert!(FhirJson.matches("synthetic.json", Cursor::new(bundle))?);
+        Ok(())
+    }
+
+    #[test]
+    fn declared_fhir_ndjson_rejects_an_array_line() -> anyhow::Result<()> {
+        let input = b"{\"resourceType\":\"Patient\"}\n[\"Patient\"]\n";
+        assert!(!FhirNdjson.matches("synthetic.ndjson", Cursor::new(input))?);
+        Ok(())
+    }
+
+    #[test]
+    fn document_formats_match_both_declaration_and_content() -> anyhow::Result<()> {
+        let png = b"\x89PNG\r\n\x1a\n";
+        let bundle = br#"{"resourceType":"Bundle"}"#;
+        let cases = [
+            (Image, "report.png", png.as_slice(), true),
+            (Image, "report.jpg", png.as_slice(), false),
+            (Image, "report.png", b"\x89PNGnot-the-full-signature", false),
+            (FhirJson, "report.json", bundle.as_slice(), true),
+            (FhirJson, "report.json", br#"{"resourceType":"Bundle""#, false),
+            (FhirJson, "report.json", br#"{"resourceType":"Bundle9"}"#, false),
+            (
+                FhirNdjson,
+                "report.ndjson",
+                b"{\"resourceType\":\"Bundle\"}\n\n{\"resourceType\":\"Patient\"}\n",
+                true,
+            ),
+            (
+                FhirNdjson,
+                "report.ndjson",
+                b"{\"resourceType\":\"Bundle\"}\n{\"resourceType\":",
+                false,
+            ),
+            (FhirNdjson, "report.ndjson", b"", false),
+            (
+                FhirNdjson,
+                "report.ndjson",
+                b"{\"resourceType\":\"Patient\"}\r\n\r{\"resourceType\":\"Observation\"}\n",
+                true,
+            ),
+            (
+                FhirJson,
+                "report.json",
+                br#"{"schema":"ownhealth.genome-facts/1","resourceType":"Bundle"}"#,
+                false,
+            ),
+        ];
+        for (format, filename, bytes, expected) in cases {
+            assert_eq!(
+                format.matches(filename, Cursor::new(bytes))?,
+                expected,
+                "{} with {bytes:?}",
+                format.name()
+            );
+        }
+        Ok(())
+    }
 }

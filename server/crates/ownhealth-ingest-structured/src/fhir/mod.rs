@@ -97,10 +97,6 @@ impl Entry {
     }
 }
 
-fn not_readable(e: impl std::fmt::Display) -> Error {
-    Error::Invalid(e.to_string())
-}
-
 /// What a FHIR file holds: the Bundle.id of a JSON Bundle, its entries, and how many of its Bundles
 /// carry a sensitive `meta.security` label. A labelled Bundle counts whether or not it holds an entry,
 /// since the stored file keeps the label ([`import_read`]).
@@ -119,39 +115,25 @@ pub fn read_entries(data: &[u8], ndjson: bool) -> Result<(Option<String>, Vec<En
 /// A JSON file or an NDJSON file, read as FHIR.
 pub fn read(data: &[u8], ndjson: bool) -> Result<Read> {
     let mut out = Read::default();
-    if ndjson {
-        for (n, line) in py::splitlines(data).into_iter().enumerate() {
-            if line.trim_ascii().is_empty() {
-                continue;
-            }
-            let v: Value = serde_json::from_slice(line).map_err(not_readable)?;
-            expand(v, &format!("L{}", n + 1), &mut out)?;
+    ownhealth_core::fhir::file::read(data, ndjson, |line, resource| {
+        if line.is_none() && resource["resourceType"] == "Bundle" {
+            out.bundle_id = py::get_truthy(Some(&resource), "id").map(|id| py::py_str(Some(id)));
         }
-        return Ok(out);
-    }
-    let doc: Value = serde_json::from_slice(data).map_err(not_readable)?;
-    out.bundle_id = (doc.get("resourceType").and_then(Value::as_str) == Some("Bundle"))
-        .then(|| py::get_truthy(Some(&doc), "id").map(|v| py::py_str(Some(v))))
-        .flatten();
-    expand(doc, "", &mut out)?;
+        let prefix = line.map_or_else(String::new, |number| format!("L{number}"));
+        expand(resource, &prefix, &mut out);
+    })?;
     Ok(out)
 }
 
-fn expand(res: Value, prefix: &str, out: &mut Read) -> Result<()> {
+fn expand(res: Value, prefix: &str, out: &mut Read) {
     let at = if prefix.is_empty() { "/" } else { prefix };
-    let Some(rtype) = res.get("resourceType") else {
-        return Err(Error::Invalid(format!("not a FHIR resource at {at}")));
-    };
-    if !res.is_object() {
-        return Err(Error::Invalid(format!("not a FHIR resource at {at}")));
-    }
-    if rtype.as_str() != Some("Bundle") {
+    if res["resourceType"] != "Bundle" {
         out.entries.push(Entry {
             pointer: at.to_string(),
             resource: res,
             full_url: None,
         });
-        return Ok(());
+        return;
     }
     // A sensitive label on the Bundle covers every entry in it: each entry takes the Bundle's labels
     // into its own `meta.security`, so its facts, its held review item and the document's
@@ -177,7 +159,6 @@ fn expand(res: Value, prefix: &str, out: &mut Read) -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 /// Add `labels` (a Bundle's sensitivity labels, one per code) to an entry resource's own
@@ -232,8 +213,9 @@ pub(crate) async fn import_fhir_for_profile(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
-    approved_profile: Option<Uuid>,
+    reviewed: Option<(Uuid, bool)>,
 ) -> Result<ImportSummary> {
+    let approved_profile = reviewed.map(|(profile, _)| profile);
     // Read and parse the file before the locks: a large bundle must not hold the household's
     // history head while it parses (#305 review, finding 9). The locked row is checked against it.
     let hint: Option<DocHint> = sqlx::query_as(
@@ -244,7 +226,7 @@ pub(crate) async fn import_fhir_for_profile(
     .await?;
     let prepared = match hint {
         Some((Some(profile), sha, mime, filename, false)) => {
-            let ndjson = is_ndjson(&mime, filename.as_deref());
+            let ndjson = reviewed.map_or_else(|| is_ndjson(&mime, filename.as_deref()), |(_, ndjson)| ndjson);
             match blobs.get_bytes(BlobOwner::Profile(profile), &sha) {
                 Ok(bytes) => read(&bytes, ndjson).ok().map(|file| (profile, sha, ndjson, file)),
                 Err(_) => None,
@@ -284,7 +266,7 @@ pub(crate) async fn import_fhir_for_profile(
         .ok_or_else(|| Error::NotFound(format!("unknown profile {profile_id}")))?;
     // the file read before the locks, when the document still holds the same bytes on the same
     // profile; otherwise it is read again here
-    let ndjson = is_ndjson(&mime, filename.as_deref());
+    let ndjson = reviewed.map_or_else(|| is_ndjson(&mime, filename.as_deref()), |(_, ndjson)| ndjson);
     let file = match prepared {
         Some((profile, prepared_sha, prepared_ndjson, file))
             if profile == profile_id && prepared_sha == sha && prepared_ndjson == ndjson =>

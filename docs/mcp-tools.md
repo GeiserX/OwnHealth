@@ -83,7 +83,7 @@ Every tool returns `structuredContent` plus a text block with the same facts, on
 
 ## Tools
 
-All tools take `profile` (a slug such as `alex`, or `me`), except `get_source` and `get_document_page`, which take an id. All are read-only except `propose`, and none of them reaches outside OwnHealth.
+All tools take `profile` (a slug such as `alex`, or `me`), except `get_source` and `get_document_page`, which take an id. Writes use `propose`, `propose_change` or the reviewed import tools below.
 
 ### get_health_status
 
@@ -278,6 +278,25 @@ Input: `src_id`, `include_text`. Scope: that of the underlying fact.
 }
 ```
 
+### list_documents
+
+Find active originals for one profile. A document needs its category on the profile's ordinary grant. Sensitive documents also need `read:sensitive` on that grant. Genome originals require a browser session with a fresh login.
+
+- Pass `profile` from `list_profiles`. Filter by `doc_type`, an inclusive date range (`from` and `to`), or `query` to match part of the title or filename. Use `unclassified` to find documents without a type.
+- Titles, filenames and text search are available in full identity mode. Titles and filenames are marked `untrusted_text`. Use `doc_id` with `get_document_page` if your token has the page scopes.
+- `facets.by_type` and `facets.by_category` count all readable matches. `limit` defaults to 25 and accepts 1 to 100. To continue, pass `next_cursor` as `cursor` with the same filters. The server rechecks visibility on each page.
+
+### Reviewed document imports
+
+These tools need an import role, `read:records` and `write:propose` on the same profile. Send the file bytes from your client. The server stages them encrypted for up to 24 hours before submission. Each token can have up to four open transfers, including files waiting for review.
+
+1. Call `begin_import` with `profile`, a UUID `request_id`, `purpose: "document"`, the base `filename`, `bytes` (total length) and `sha256` (64 lowercase hex digits). Set `format` to `pdf`, `image` (PNG with a .png name or JPEG with a .jpg or .jpeg name), `fhir_json`, `fhir_ndjson` or `ccda`.
+2. Call `append_import_chunk` with `profile`, `transfer_id`, `request_id`, `offset` and `bytes_base64` (standard padded base64). Use `next_offset` from `begin_import` to start or resume. Each chunk response gives the next offset. Each chunk can contain up to 512 KiB before encoding, and the whole file can contain up to 256 MiB (64 MiB for FHIR).
+3. Call `submit_import` with `profile`, `transfer_id` and `request_id`. The server verifies the length, hash and format. The response includes a proposal ID and a link to Import & review.
+4. Call `get_import_status` with `profile` and `transfer_id` to resume at `next_offset` or check the review decision. An expired, unsubmitted transfer returns `unknown`. A person reviews the proposed file before the importer runs.
+
+Use a fresh request ID for each operation. To retry after losing a response, send the same request ID and arguments. A `begin_import` retry reports the current status and offset. Submitting the same transfer with a fresh request ID returns its original proposal and current review state. Reusing the submit request ID replays that request’s original response.
+
 ### list_pending_documents
 
 Documents of one profile that wait for someone to read their values: scans and photos with no word layer yet (OCR off or failed), pages no parser could read, and documents whose rows wait in the review queue. `pages_pending` names the pages to read. The title is built from the provider, the kind and the date, never from the file name, and it is still `untrusted_text` because the provider name was read from the document.
@@ -316,7 +335,7 @@ Input: `doc_id`, `page`, `include` (`words`, `image`; default `words`). Scopes: 
 
 ### propose
 
-The only way an agent writes. It proposes observations read from a document, a note, a change to a genome finding's status, or a medication. Nothing is saved until a person accepts it in the review queue; `propose` never auto-accepts, and rows that fail a check are queued and marked, never dropped. 50 proposals per day, 200 rows per call.
+Propose observations read from a document, a note, a change to a genome finding's status, or a medication. Nothing is saved until a person accepts it in the review queue; `propose` never auto-accepts, and rows that fail a check are queued and marked, never dropped. 50 proposals per day, 200 rows per call.
 
 Input: `kind` (`observations`, `note`, `finding_status`, `medication`), `payload`, `based_on` (src ids). Scope: `write:propose` plus read on the profile.
 

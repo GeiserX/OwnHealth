@@ -79,9 +79,37 @@ async fn argument_errors_read_as_python_jsonschema_wrote_them() -> R {
 #[test]
 fn every_tool_schema_is_walked() {
     use ownhealth_mcp::tools::{REGISTRY, pyschema};
-    for spec in REGISTRY.into_iter().filter(|spec| spec.name != "propose_change") {
+    for spec in REGISTRY
+        .into_iter()
+        .filter(|spec| !matches!(spec.name, "propose_change" | "begin_import"))
+    {
         let schema = (spec.input_schema)();
         let walked = pyschema::iter_errors(&json!({"profile": 1, "unexpected": [1.5, null]}), &schema);
         assert!(walked.is_some_and(|e| !e.is_empty()), "{}", spec.name);
     }
+}
+
+/// Conditional limits in the import schema use the v2 JSON Schema validator.
+#[test]
+fn begin_import_schema_enforces_the_fhir_limit() -> R {
+    let schema = (ownhealth_mcp::tools::imports::BEGIN.input_schema)();
+    let validator = jsonschema::validator_for(&schema)?;
+    let maximum = ownhealth_core::documents::import_transfer::FHIR_BYTES_MAX;
+    let mut arguments = json!({
+        "profile": "alex",
+        "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f771",
+        "purpose": "document",
+        "format": "fhir_json",
+        "filename": "synthetic.json",
+        "bytes": maximum,
+        "sha256": "0".repeat(64)
+    });
+    assert!(validator.is_valid(&arguments));
+    arguments["bytes"] = json!(maximum + 1);
+    assert!(!validator.is_valid(&arguments));
+    arguments["format"] = json!("fhir_ndjson");
+    assert!(!validator.is_valid(&arguments));
+    arguments["format"] = json!("pdf");
+    assert!(validator.is_valid(&arguments));
+    Ok(())
 }

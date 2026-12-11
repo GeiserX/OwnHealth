@@ -33,3 +33,7 @@ export const int = (n: number | null | undefined): string =>
 
 /** Text of an untrusted field, for display as plain text (Svelte escapes it). */
 export const plain = (v: { text: string } | string | null | undefined): string => (v == null ? '' : typeof v === 'string' ? v : v.text);
+
+/** The compact size label used for files in review and inbox attachments. */
+export const fileSize = (n: number): string =>
+	n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;

@@ -5,9 +5,10 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 
-pub const ORIGINS: [&str; 7] = [
+pub const ORIGINS: [&str; 8] = [
     "pdf_text_layer",
     "ocr",
+    "document_metadata",
     "email_subject",
     "fhir_note",
     "agent_note",

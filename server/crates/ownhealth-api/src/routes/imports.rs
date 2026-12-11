@@ -71,6 +71,7 @@ async fn transfer_review(
             "kind": details.kind,
             "bytes": details.bytes,
             "filename": crate::routes::documents::untrusted(Some(&details.filename), "filename"),
+            "token_label": crate::routes::documents::untrusted(details.token_label.as_deref(), "token_label"),
         })),
     ))
 }
