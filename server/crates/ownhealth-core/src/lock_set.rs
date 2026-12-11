@@ -431,12 +431,14 @@ impl LockSet {
             if found.is_none() {
                 found = sqlx::query_scalar(nowait).bind(id).fetch_optional(&mut *conn).await?;
             }
-            // only a row the statements found is locked, so only that one goes on record
+            // A profile that is gone goes on record too, unlike a missing grant or row: no transaction can
+            // hold it, so no exclusive file lock gated by it can be held either, and a plan that finds its
+            // profile deleted still takes its file and row locks on the way to its "gone" answer.
+            order.record(rank, lock.mode as u8);
             if found.is_none() {
                 held.missing_profiles.insert(id);
                 continue;
             }
-            order.record(rank, lock.mode as u8);
             for &user in &lock.grants {
                 let rank = Rank::Profile(id, Some(user));
                 order.check(&rank, 0)?;
