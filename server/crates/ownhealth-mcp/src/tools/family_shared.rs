@@ -3,9 +3,10 @@
 //! relative stands (`reported`, `documented` with one of its files, or `disputed`).
 //!
 //! Both views take `id`, a shared relative from the members view, and read it on the caller's own
-//! grant, as the household page does. A claim on a file the caller cannot open does not show. A
-//! `family_claim` proposal needs the proposer to be one of the people who may edit the relative,
-//! when it is made and again when it is approved.
+//! grant, as the household page does, as it stands now: they take no `as_of`. A claim on a file the
+//! caller cannot open does not show. A `family_claim` proposal needs the proposer to be one of the
+//! people who may edit the relative, when it is made and again when it is approved. A claim that
+//! names a sensitive file is a sensitive proposal, and its reviewer must be able to open the file.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -121,6 +122,16 @@ pub(super) async fn view(call: &mut Call<'_>, view: &str) -> ToolResult<Answer> 
         )
         .into());
     };
+    // A read at a past time needs the history version of that time, which only a captured history
+    // (a current read, or its cursor) carries: say so rather than answer with today's facts.
+    if call.args.get("as_of").is_some_and(|v| !v.is_null()) {
+        return Err(bad_field(
+            "as_of",
+            "the evidence and revisions views read the relative as it stands now",
+            "Leave as_of out; the revisions view lists every earlier change with its time.",
+        )
+        .into());
+    }
     let secret = call.rt.settings.secret_key.clone();
     let cutoff = call
         .family_history
@@ -202,9 +213,10 @@ pub(super) async fn view(call: &mut Call<'_>, view: &str) -> ToolResult<Answer> 
         });
         fields.push((key, mine, facts));
     }
-    for c in claims_of {
+    // a claim on a field the relative no longer shows: one item per field, however many claims
+    for (unit, list) in claims::group_by_unit(claims_of) {
         let facts = json!({"from": "none", "files": 0, "disagreeing_values": 0, "withheld": false});
-        fields.push((c.unit.clone(), vec![c], facts));
+        fields.push((unit, list, facts));
     }
     let mut items = Vec::with_capacity(fields.len());
     for (index, (field, field_claims, mut item)) in fields.into_iter().enumerate() {
@@ -267,7 +279,8 @@ pub static CLAIM_DOMAIN: ChangeDomain = ChangeDomain {
                     checks: Vec::new(),
                     previous_fields: claim.before,
                     next_fields: claim.next,
-                    required_documents: Vec::new(),
+                    // the reviewer must be able to open the file the claim names
+                    required_documents: claim.document.into_iter().collect(),
                 },
                 document: None,
                 sources: Vec::new(),
@@ -309,6 +322,9 @@ struct ClaimChange {
     /// For an add: the claim to write. For a retract: the open claim to withdraw.
     add: Option<ClaimIn>,
     withdraw: Option<Uuid>,
+    /// The file the claim names, if any.
+    document: Option<Uuid>,
+    /// The relative is sensitive, or the file is.
     sensitive: bool,
     before: Map<String, Value>,
     next: Option<Map<String, Value>>,
@@ -405,11 +421,16 @@ async fn prepare_claim(
             if let Some(note) = text("note") {
                 next.insert("note".into(), json!(note));
             }
+            let file_sensitive = match document {
+                Some(doc) => claims::document_sensitive(&mut *conn, ancestor, doc).await?,
+                None => false,
+            };
             Ok(ClaimChange {
                 ancestor,
                 add: Some(claim),
                 withdraw: None,
-                sensitive: member.is_sensitive(),
+                document,
+                sensitive: member.is_sensitive() || file_sensitive,
                 before: Map::new(),
                 next: Some(next),
             })
@@ -446,11 +467,16 @@ async fn prepare_claim(
                 ("field".into(), json!(claim.unit)),
                 ("assertion".into(), json!(claim.assertion)),
             ]);
+            let file_sensitive = match claim.document_id {
+                Some(doc) => claims::document_sensitive(&mut *conn, ancestor, doc).await?,
+                None => false,
+            };
             Ok(ClaimChange {
                 ancestor,
                 add: None,
                 withdraw: Some(claim.id),
-                sensitive: member.is_sensitive(),
+                document: claim.document_id,
+                sensitive: member.is_sensitive() || file_sensitive,
                 before,
                 next: None,
             })

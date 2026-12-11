@@ -237,17 +237,172 @@ async fn only_the_people_who_may_edit_a_shared_relative_can_propose_claims_on_it
     assert_eq!(refused["code"], "unknown", "{refused}");
 
     // once the creator lets sam edit, the same proposal is accepted
-    family::ancestors::set_editor(
+    let ancestor = relative.ancestor_id.context("ancestor")?;
+    family::ancestors::set_editor(&mut conn, ancestor, w.user("alex"), sam, true).await?;
+    let proposed = proposal(&agent, claim_change("sam", "add", fields, None)).await?;
+
+    // and an edit right taken back before the review stops the approval
+    family::ancestors::set_editor(&mut conn, ancestor, w.user("alex"), sam, false).await?;
+    drop(conn);
+    let owner = Principal::session(w.user("sam"), w.family.household_id);
+    let refused = review(&w, &owner, proposed).await?;
+    assert!(refused.is_err(), "{refused:?}");
+    let written: i64 = sqlx::query_scalar("select count(*) from family_claim where ancestor_id = $1")
+        .bind(ancestor)
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(written, 0, "nothing was written");
+    Ok(())
+}
+
+/// A shared relative with one file that only readers with read:sensitive may open.
+async fn sensitive_file(w: &World, relative: &family::Member) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "insert into family_ancestor_document (ancestor_id, blob_sha256, filename, mime, size_bytes, sensitivity)
+         select $1, blob_sha256, 'psych-letter.pdf', mime, size_bytes, true from document where id = $2 returning id",
+    )
+    .bind(relative.ancestor_id)
+    .bind(w.doc_id)
+    .fetch_one(&w.db.pool)
+    .await?)
+}
+
+async fn payload(w: &World, proposal: Uuid) -> anyhow::Result<Value> {
+    Ok(sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(proposal)
+        .fetch_one(&w.db.pool)
+        .await?)
+}
+
+#[tokio::test]
+async fn a_claim_on_a_sensitive_file_is_reviewed_only_by_someone_who_can_open_the_file() -> R {
+    let w = world().await?;
+    let relative = shared_relative(&w).await?;
+    assert!(!relative.is_sensitive(), "the relative itself is not sensitive");
+    let file = sensitive_file(&w, &relative).await?;
+    let id = relative.id.to_string();
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    // Sam reviews on Alex's profile as a caregiver, without read:sensitive
+    let mut conn = w.conn().await?;
+    ownhealth_core::access::set_grant(
         &mut conn,
-        relative.ancestor_id.context("ancestor")?,
-        w.user("alex"),
-        sam,
-        true,
+        w.user("sam"),
+        w.pid("alex"),
+        "caregiver",
+        None,
+        None,
+        None,
     )
     .await?;
-    agent
-        .call("propose_change", claim_change("sam", "add", fields, None))
+    drop(conn);
+    let sam = Principal::session(w.user("sam"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+
+    let fields = json!({
+        "relative": id, "field": "born", "assertion": "documented", "document": file.to_string(),
+        "note": "Confirms a synthetic diagnosis",
+    });
+    let added = proposal(&agent, claim_change("alex", "add", fields, None)).await?;
+    let stored = payload(&w, added).await?;
+    assert_eq!(stored["sensitive"], true, "{stored}");
+    assert_eq!(stored["required_documents"], json!([file]), "{stored}");
+    let refused = review(&w, &sam, added).await?;
+    assert!(refused.is_err(), "a reviewer who cannot open the file approved it: {refused:?}");
+    let claim = review(&w, &owner, added)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+
+    // withdrawing it is as sensitive as adding it
+    let evidence = agent
+        .call(
+            "get_family_history",
+            json!({"profile": "alex", "view": "evidence", "id": id}),
+        )
         .await?
         .ok();
+    let shown = &field(&evidence, "born")["claims"][0];
+    assert_eq!(shown["id"], json!(claim), "{evidence}");
+    let retract = proposal(&agent, claim_change("alex", "retract", Value::Null, Some(shown))).await?;
+    let stored = payload(&w, retract).await?;
+    assert_eq!(stored["sensitive"], true, "{stored}");
+    assert_eq!(stored["required_documents"], json!([file]), "{stored}");
+    assert!(review(&w, &sam, retract).await?.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn claims_on_a_removed_condition_make_one_evidence_item() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut input = MemberIn::new(alex, "GGRFTH");
+    input.deceased = true;
+    input.display_name = Some("Ansel Valegrove".into());
+    input.conditions = vec![serde_json::from_value(json!({"kind": "other", "text": "a synthetic illness"}))?];
+    let mut conn = w.conn().await?;
+    let added = family::ancestors::create(&mut conn, &input, &manual_src(alex), "person", Some(w.user("alex"))).await?;
+    let relative = family::get(&mut conn, added.id).await?.context("shared relative")?;
+    drop(conn);
+    let id = relative.id.to_string();
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let evidence = json!({"profile": "alex", "view": "evidence", "id": id});
+    let before = agent.call("get_family_history", evidence.clone()).await?.ok();
+    let condition = before["data"]["items"]
+        .as_array()
+        .and_then(|items| items.iter().find_map(|i| i["field"].as_str().filter(|f| f.starts_with("condition:"))))
+        .context("a condition item")?
+        .to_string();
+    for assertion in ["reported", "disputed"] {
+        let fields = json!({"relative": id, "field": condition, "assertion": assertion});
+        let proposed = proposal(&agent, claim_change("alex", "add", fields, None)).await?;
+        review(&w, &owner, proposed)
+            .await?
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    }
+    // the condition goes; both claims stay, under one item with one id
+    let mut conn = w.conn().await?;
+    let mut without = input.clone();
+    without.conditions = Vec::new();
+    family::ancestors::correct(&mut conn, &relative, &without, w.user("alex")).await?;
+    drop(conn);
+    let after = agent.call("get_family_history", evidence).await?.ok();
+    let items: Vec<&Value> = after["data"]["items"]
+        .as_array()
+        .context("items")?
+        .iter()
+        .filter(|i| i["field"] == condition.as_str())
+        .collect();
+    assert_eq!(items.len(), 1, "{after}");
+    assert_eq!(items[0]["claims"].as_array().map(Vec::len), Some(2), "{after}");
+    let ids: Vec<&Value> = after["data"]["items"]
+        .as_array()
+        .context("items")?
+        .iter()
+        .map(|i| &i["id"])
+        .collect();
+    let unique: std::collections::BTreeSet<String> = ids.iter().map(|v| v.to_string()).collect();
+    assert_eq!(unique.len(), ids.len(), "every item has its own id: {after}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn evidence_and_revisions_refuse_a_past_as_of_and_name_it() -> R {
+    let w = world().await?;
+    let relative = shared_relative(&w).await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    for view in ["evidence", "revisions"] {
+        let refused = agent
+            .call(
+                "get_family_history",
+                json!({"profile": "alex", "view": view, "id": relative.id, "as_of": "2020-01-01"}),
+            )
+            .await?
+            .err();
+        assert_eq!(refused["code"], "bad_input", "{view}: {refused}");
+        assert!(
+            refused["message"].as_str().unwrap_or_default().contains("as_of"),
+            "{view}: {refused}"
+        );
+    }
     Ok(())
 }

@@ -29,7 +29,7 @@ pub static SPEC: ToolSpec = ToolSpec {
     description: "Read a profile's family history: relatives, parent-link pedigree edges, or derived \
 clinical family patterns. Use staged_evidence to find files you uploaded for an ancestor. For one shared relative \
 (id from members), evidence says where each fact comes from, whether files disagree, and the claims that report, document or \
-dispute it; revisions lists its change sets, newest first. Sensitive branches and evidence are visible only with read:sensitive.",
+dispute it; revisions lists its change sets, newest first. Both read the relative as it stands now and take no as_of. Sensitive branches and evidence are visible only with read:sensitive.",
     input_schema,
     any_scope: &["read:records"],
     all_scopes: &[],
