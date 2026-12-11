@@ -12,6 +12,7 @@ import {
 	bytesText,
 	canSave,
 	problemText,
+	reviewFits,
 	reviewProblemText,
 	roleText,
 	storageText,
@@ -73,4 +74,13 @@ test('review problems name the file by label, then role; only refused problems b
 	assert.equal(canSave([{ code: 'unknown_root' }]), false);
 	assert.equal(canSave([{ code: 'already_imported' }]), false);
 	assert.deepEqual(suggestedDatasets([{ id: 'a', suggested: true }, { id: 'b', suggested: false }]), ['a']);
+});
+
+test('a review stands only for the exact manifest text it checked', () => {
+	const m = '{"schema":"ownhealth.genome-delivery/v1","subject":{"sample_id":"LN-1"}}';
+	assert.equal(reviewFits(m, m), true);
+	assert.equal(reviewFits(null, m), false, 'no review yet');
+	assert.equal(reviewFits(m, m.replace('LN-1', 'LN-2')), false, 'edited after the review');
+	assert.equal(reviewFits(m, m + ' '), false, 'even a trailing space is another manifest');
+	assert.equal(reviewFits(m, ''), false);
 });

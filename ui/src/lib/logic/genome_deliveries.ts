@@ -78,3 +78,6 @@ export const suggestedDatasets = (datasets: { id: string; suggested: boolean }[]
 
 /** The review can be saved: no problem the server would refuse. */
 export const canSave = (problems: { code: string }[]) => !problems.some((p) => BLOCKING.has(p.code));
+
+/** A review stands for exactly the manifest text it checked: any other text needs a new review. */
+export const reviewFits = (reviewedFor: string | null, manifest: string) => reviewedFor !== null && reviewedFor === manifest;

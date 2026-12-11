@@ -11,7 +11,7 @@
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
-	import { assayText, bytesText, canSave, problemText, reviewProblemText, roleText, storageText, suggestedDatasets } from '#lib/logic/genome_deliveries';
+	import { assayText, bytesText, canSave, problemText, reviewFits, reviewProblemText, roleText, storageText, suggestedDatasets } from '#lib/logic/genome_deliveries';
 
 	let { profile }: { profile: string } = $props();
 
@@ -49,34 +49,52 @@
 	let adding = $state(false);
 	let manifest = $state('');
 	let review = $state<GenomeDeliveryReview | null>(null);
+	// The exact manifest text `review` checked: the review shows, and saves, only while the input is
+	// still that text. Any change (typing, another file, a failed review) needs a new review.
+	let reviewedFor = $state<string | null>(null);
+	const current = $derived(review && reviewFits(reviewedFor, manifest) ? review : null);
 	let chosen = $state<string[]>([]);
 	let busy = $state(false);
 	let addError = $state<string | null>(null);
 	let saved = $state(false);
 	let fileEl = $state<HTMLInputElement>();
 
+	function forget() {
+		review = null;
+		reviewedFor = null;
+		chosen = [];
+	}
+
 	function reset() {
 		adding = false;
 		manifest = '';
-		review = null;
-		chosen = [];
+		forget();
 		addError = null;
 	}
 
 	async function picked() {
+		forget();
 		const f = fileEl?.files?.[0];
 		if (f) manifest = await f.text();
+	}
+
+	function edited() {
+		if (!reviewFits(reviewedFor, manifest)) forget();
 	}
 
 	async function runReview(e: SubmitEvent) {
 		e.preventDefault();
 		if (!manifest.trim()) return;
+		const text = manifest;
+		forget();
 		busy = true;
 		addError = null;
 		saved = false;
 		try {
-			review = await withStepUp(() => reviewGenomeDelivery(profile, manifest));
-			chosen = suggestedDatasets(review.datasets);
+			const r = await withStepUp(() => reviewGenomeDelivery(profile, text));
+			review = r;
+			reviewedFor = text;
+			chosen = suggestedDatasets(r.datasets);
 		} catch (err) {
 			addError = errText(err);
 		} finally {
@@ -85,10 +103,12 @@
 	}
 
 	async function save() {
+		const text = reviewedFor;
+		if (!current || text === null) return;
 		busy = true;
 		addError = null;
 		try {
-			await withStepUp(() => importGenomeDelivery(profile, manifest, chosen));
+			await withStepUp(() => importGenomeDelivery(profile, text, chosen));
 			reset();
 			saved = true;
 			attempt++;
@@ -121,7 +141,7 @@
 				</label>
 				<label class="lbl">
 					<span>{t('gdl_imp_paste')}</span>
-					<textarea rows="4" bind:value={manifest} spellcheck="false"></textarea>
+					<textarea rows="4" bind:value={manifest} oninput={edited} spellcheck="false"></textarea>
 				</label>
 				<div class="row">
 					<button class="btn sm pri" type="submit" disabled={busy || !manifest.trim()}>{t('gdl_imp_review')}</button>
@@ -130,40 +150,40 @@
 				{#if addError}<div class="err" role="alert">{addError}</div>{/if}
 			</form>
 
-			{#if review}
+			{#if current}
 				<div class="review" role="region" aria-labelledby="gdl-rev-h">
-					<h4 id="gdl-rev-h">{tf('gdl_imp_for', { name: review.profile.display_name })}</h4>
+					<h4 id="gdl-rev-h">{tf('gdl_imp_for', { name: current.profile.display_name })}</h4>
 					<dl class="facts">
-						<dt>{t('gdl_sample')}</dt><dd class="num">{review.delivery.sample_id}</dd>
-						<dt>{t('gdl_supplier')}</dt><dd>{review.delivery.supplier}</dd>
-						<dt>{t('gdl_assay')}</dt><dd>{assayText(review.delivery.assay, t)}</dd>
-						<dt>{t('gdl_build')}</dt><dd>{review.delivery.build}</dd>
-						{#if review.received_on}<dt>{t('gdl_received_label')}</dt><dd class="num">{review.received_on}</dd>{/if}
-						{#if review.delivery.revision}<dt>{t('gdl_revision_label')}</dt><dd>{review.delivery.revision}</dd>{/if}
-						{#if review.delivery.source_ref}<dt>{t('gdl_source_ref')}</dt><dd>{review.delivery.source_ref}</dd>{/if}
+						<dt>{t('gdl_sample')}</dt><dd class="num">{current.delivery.sample_id}</dd>
+						<dt>{t('gdl_supplier')}</dt><dd>{current.delivery.supplier}</dd>
+						<dt>{t('gdl_assay')}</dt><dd>{assayText(current.delivery.assay, t)}</dd>
+						<dt>{t('gdl_build')}</dt><dd>{current.delivery.build}</dd>
+						{#if current.received_on}<dt>{t('gdl_received_label')}</dt><dd class="num">{current.received_on}</dd>{/if}
+						{#if current.delivery.revision}<dt>{t('gdl_revision_label')}</dt><dd>{current.delivery.revision}</dd>{/if}
+						{#if current.delivery.source_ref}<dt>{t('gdl_source_ref')}</dt><dd>{current.delivery.source_ref}</dd>{/if}
 					</dl>
-					<h5>{tp('gdl_files_n', review.files.length)}</h5>
+					<h5>{tp('gdl_files_n', current.files.length)}</h5>
 					<ul class="files">
-						{#each review.files as f (f.key)}
+						{#each current.files as f (f.key)}
 							<li>
 								<b>{f.label ?? roleText(f.role, t)}</b>
-								<span class="dim">{roleText(f.role, t)}</span>
+								{#if f.label}<span class="dim">{roleText(f.role, t)}</span>{/if}
 								<span class="dim">{storageText(f, t, tf)}</span>
 								{#if bytesText(f.size, locale)}<span class="dim num">{bytesText(f.size, locale)}</span>{/if}
 							</li>
 						{/each}
 					</ul>
-					{#if review.problems.length}
+					{#if current.problems.length}
 						<ul class="problems" aria-label={t('gdl_imp_problems')}>
-							{#each review.problems as pr, i (i)}
-								<li><span aria-hidden="true">{'⚠ '}</span>{reviewProblemText(pr, review.files, t, tf)}</li>
+							{#each current.problems as pr, i (i)}
+								<li><span aria-hidden="true">{'⚠ '}</span>{reviewProblemText(pr, current.files, t, tf)}</li>
 							{/each}
 						</ul>
 					{/if}
-					{#if review.datasets.length}
+					{#if current.datasets.length}
 						<fieldset>
 							<legend>{t('gdl_imp_datasets')}</legend>
-							{#each review.datasets as d (d.id)}
+							{#each current.datasets as d (d.id)}
 								<label class="pick">
 									<input type="checkbox" value={d.id} bind:group={chosen} />
 									{tf('gdl_dataset', { assay: assayText(d.assay.toLowerCase(), t), date: day(d.imported_at) })}
@@ -174,7 +194,7 @@
 						</fieldset>
 					{/if}
 					<div class="row">
-						<button class="btn sm pri" onclick={save} disabled={busy || !canSave(review.problems)}>{t('gdl_imp_save')}</button>
+						<button class="btn sm pri" onclick={save} disabled={busy || !canSave(current.problems)}>{t('gdl_imp_save')}</button>
 						<button class="btn sm" onclick={reset}>{t('i2_cancel')}</button>
 					</div>
 				</div>

@@ -136,12 +136,70 @@ test('adding a delivery confirms it is you, reviews the manifest, then saves the
 	await expect(review).toBeVisible();
 	expect(reviews).toEqual([false, true]);
 	await expect(review.getByText('2 files')).toBeVisible();
+	// a file without a label is named once, by its role
+	await expect(review.getByText('Alignment', { exact: true })).toHaveCount(1);
 	await expect(review.getByRole('list', { name: 'Things to check' })).toHaveText(/Alignment: not found in its folder\./);
 	const pick = review.getByRole('checkbox', { name: /Whole genome imported 2026-04-03/ });
 	await expect(pick).toBeChecked();
+
+	// any edit after the review takes the review and its Save away, even back to the same text
+	const text = card.getByLabel('Or paste its text');
+	await text.fill(manifest.replace('LN-SAMPLE-7', 'LN-SAMPLE-8'));
+	await expect(review).toHaveCount(0);
+	await expect(card.getByRole('button', { name: 'Save delivery' })).toHaveCount(0);
+	await text.fill(manifest);
+	await expect(review).toHaveCount(0);
+	await card.getByRole('button', { name: 'Review' }).click();
+	await expect(review).toBeVisible();
+	expect(reviews).toEqual([false, true, true]);
 	await review.getByRole('button', { name: 'Save delivery' }).click();
 	await expect(card.getByText('Delivery saved. Its files are being checked.')).toBeVisible();
 	expect(saved).toEqual({ manifest, dataset_ids: [datasetId] });
+});
+
+test('a review that fails leaves nothing to save', async ({ page }) => {
+	await deliveries(page, { deliveries: [], withheld: { raw: 0, sensitive: 0, minor_rule: 0 }, can_manage: true, roots: ['lab'] });
+	await stepUp(page);
+	const good = JSON.stringify({ schema: 'ownhealth.genome-delivery/v1', subject: { sample_id: 'LN-SAMPLE-7' } });
+	await page.route('**/api/profiles/alex/genome/deliveries/review', async (route) => {
+		if (route.request().postDataJSON().manifest !== good) {
+			return route.fulfill({ status: 422, json: { detail: { code: 'bad_input', message: 'the manifest is not a genome delivery manifest' } } });
+		}
+		await route.fulfill({
+			json: {
+				manifest_sha256: 'cd'.repeat(32),
+				profile: { slug: 'alex', display_name: 'Alex Rivera' },
+				delivery: { sample_id: 'LN-SAMPLE-7', assay: 'wgs', supplier: 'LabNorte', build: 'GRCh38', revision: null, source_ref: null },
+				received_on: null,
+				files: [],
+				datasets: [],
+				problems: []
+			}
+		});
+	});
+	let posted = false;
+	await page.route('**/api/profiles/alex/genome/deliveries', async (route) => {
+		if (route.request().method() !== 'POST') return route.fallback();
+		posted = true;
+		await route.fulfill({ status: 201, json: { id: deliveryId } });
+	});
+	await page.goto('/genome?lang=en');
+	const card = page.getByRole('region', { name: 'Lab deliveries' });
+	await card.getByRole('button', { name: 'New lab delivery' }).click();
+	const text = card.getByLabel('Or paste its text');
+	await text.fill(good);
+	await card.getByRole('button', { name: 'Review' }).click();
+	const dialog = page.getByRole('dialog', { name: 'Confirm it is you' });
+	await dialog.getByLabel('Password').fill('synthetic-pass-phrase-10');
+	await dialog.getByRole('button', { name: 'Confirm' }).click();
+	const review = card.getByRole('region', { name: 'Delivery for Alex Rivera' });
+	await expect(review).toBeVisible();
+	await text.fill('{"schema": "not a manifest"');
+	await card.getByRole('button', { name: 'Review' }).click();
+	await expect(card.getByRole('alert')).toBeVisible();
+	await expect(review).toHaveCount(0);
+	await expect(card.getByRole('button', { name: 'Save delivery' })).toHaveCount(0);
+	expect(posted).toBe(false);
 });
 
 test('a reader without raw genome access sees what is hidden, in their language, and cannot add', async ({ page }) => {
