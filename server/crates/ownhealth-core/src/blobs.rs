@@ -3856,7 +3856,7 @@ mod tests {
             seal,
             target,
         } = reviewed_spool(&store, owner, b"synthetic reviewed upload, half rolled back")?;
-        store.land_reviewed(&spool, slot, &dek, &sha)?;
+        store.land_reviewed(&Claim::unclaimed("test"), &spool, slot, &dek, &sha)?;
         let marker = store.provisional_marker(&target);
         // An earlier settle removed the file and failed before it removed the marker.
         fs::remove_file(&target)?;
