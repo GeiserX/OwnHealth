@@ -14,7 +14,9 @@
     "display_name": "string",
     "id": "uuid",
     "locale": "=es",
+    "login_name": "null",
     "oidc_linked": "bool",
+    "operator": "bool",
     "passkeys": "int",
     "recovery_codes_left": "int"
   }

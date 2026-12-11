@@ -35,7 +35,7 @@ async fn state_as_the_dev_user_and_methods_on_plain_http() -> anyhow::Result<()>
     assert_eq!(v["step_up_seconds"], 300);
     assert_eq!(v["user"]["display_name"], "Alex Rivera");
     let keys: Vec<&String> = v["user"].as_object().context("user")?.keys().collect();
-    assert_eq!(keys.len(), 6, "{keys:?}");
+    assert_eq!(keys.len(), 8, "{keys:?}");
 
     // no passkey ceremony at a plain-HTTP address that is not localhost
     for path in ["/api/auth/setup/begin", "/api/auth/login/begin"] {

@@ -765,16 +765,22 @@ async fn uploads_that_are_refused() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(r.status, 422);
-    // jobs list only the caller's profiles, newest first
+    // jobs list only the caller's profiles, newest first (a job id is random, so the time orders them)
     let jobs = c.get("/api/jobs?limit=5").await?.expect(200)?.json;
-    let ids: Vec<i64> = jobs["jobs"]
+    let added: Vec<String> = jobs["jobs"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|j| j["id"].as_i64())
+        .filter_map(|j| j["created_at"].as_str())
+        .map(|t| {
+            // seconds, then the fraction padded to microseconds, so the strings sort as times
+            let t = t.trim_end_matches('Z');
+            let (secs, frac) = t.split_once('.').unwrap_or((t, ""));
+            format!("{secs}.{frac:0<6}")
+        })
         .collect();
-    assert!(ids.windows(2).all(|w| w[0] > w[1]), "{ids:?}");
-    assert!(ids.len() <= 5);
+    assert!(added.windows(2).all(|w| w[0] >= w[1]), "{added:?}");
+    assert!(!added.is_empty() && added.len() <= 5, "{jobs}");
     let r = c.get("/api/jobs?limit=0").await?;
     assert_eq!(r.status, 422);
     Ok(())
