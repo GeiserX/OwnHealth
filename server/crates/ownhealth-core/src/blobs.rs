@@ -3398,7 +3398,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = BlobStore::new(dir.path())?;
         NO_NOCLOBBER.with(|flag| flag.set(true));
-        let written = store.write_bytes(&Claim::unclaimed("test"), owner(), b"synthetic upload on a rename-only volume");
+        let written = store.write_bytes(
+            &Claim::unclaimed("test"),
+            owner(),
+            b"synthetic upload on a rename-only volume",
+        );
         NO_NOCLOBBER.with(|flag| flag.set(false));
         written?;
         let left: Vec<_> = fs::read_dir(dir.path().join("tmp"))?
