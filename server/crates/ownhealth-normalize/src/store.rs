@@ -1449,11 +1449,9 @@ pub fn register_sent_ranges(reader: SentRanges) {
 /// The ranges `resource` sent with the part a row's value came from ([`ValuePart`]); none when the
 /// part cannot be told.
 fn sent_ranges(resource: &Value, part: ValuePart, loinc: Option<&str>) -> Result<Vec<crate::SentRange>> {
-    let reader = SENT_RANGES
-        .read()
-        .ok()
-        .and_then(|r| *r)
-        .ok_or(Error::NotImplemented("reading a FHIR row's sent ranges: the FHIR importer is not registered"))?;
+    let reader = SENT_RANGES.read().ok().and_then(|r| *r).ok_or(Error::NotImplemented(
+        "reading a FHIR row's sent ranges: the FHIR importer is not registered",
+    ))?;
     Ok(ownhealth_core::fhir::value_part(resource, part, loinc)
         .map(|p| reader(&Value::Object(p.clone())))
         .unwrap_or_default())

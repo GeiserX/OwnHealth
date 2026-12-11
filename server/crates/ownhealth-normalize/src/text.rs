@@ -958,9 +958,11 @@ pub fn pick_range_by<'r>(
     // text that does not read as one is compared as written, unless it reads as a titre, which
     // the titre reading compares (`<1/80 (IFI)` is `<1:80 (IFI)`)
     let text_reading = |r: &RefRange| {
-        (r.low.is_none() && r.high.is_none() && r.text_code.is_none() && range_titre(&r.text).is_none()).then(|| match parse_manual_range(&r.text) {
-            Some(p) => Ok((bounds(&p), p.text_code)),
-            None => Err(r.text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()),
+        (r.low.is_none() && r.high.is_none() && r.text_code.is_none() && range_titre(&r.text).is_none()).then(|| {
+            match parse_manual_range(&r.text) {
+                Some(p) => Ok((bounds(&p), p.text_code)),
+                None => Err(r.text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()),
+            }
         })
     };
     let first_reading = text_reading(first);

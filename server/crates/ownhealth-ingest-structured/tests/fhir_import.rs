@@ -3475,7 +3475,10 @@ fn mmol_range() -> Value {
     json!([{"low": ucum(3.9, "mmol/L", "mmol/L"), "high": ucum(5.5, "mmol/L", "mmol/L")}])
 }
 
-async fn bounds(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<(Option<String>, Option<f64>, Option<f64>, Value)> {
+async fn bounds(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> anyhow::Result<(Option<String>, Option<f64>, Option<f64>, Value)> {
     let (flag, low, high, basis): (Option<String>, Option<f64>, Option<f64>, Option<Value>) = sqlx::query_as(
         "select interpretation, ref_low::float8, ref_high::float8, ref_basis from observation where id = $1",
     )
@@ -3578,10 +3581,12 @@ async fn a_kept_bound_of_an_item_queued_without_a_basis_is_read_in_its_sent_unit
     let unknown = glucose("synthetic-legacy-unknown-bound", 100.0, mgdl_range());
     let held = hold_reviewed_rows(&mut tx, &env, &fam, "legacy-unknown", "urn:labnorte", &unknown).await?;
     queued_before(held[0].id).execute(&mut *tx).await?;
-    sqlx::query("update review_item set payload = jsonb_set(payload, '{observation,ref_high}', '\"90\"') where id = $1")
-        .bind(held[0].id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{observation,ref_high}', '\"90\"') where id = $1",
+    )
+    .bind(held[0].id)
+    .execute(&mut *tx)
+    .await?;
     let refused = review::accept(&mut tx, held[0].id, reviewer, Some(&json!({"ref_low": "60"}))).await;
     assert!(
         matches!(&refused, Err(Error::Invalid(m)) if m.contains("cannot be told")),
@@ -3612,7 +3617,9 @@ async fn a_moved_date_picks_the_sent_range_for_the_age_on_it() -> R {
     for (id, typed) in [("synthetic-by-age", false), ("synthetic-by-age-typed", true)] {
         let sent = glucose(id, 60.0, by_age.clone());
         let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
-        let queued = held[0].payload["observation"]["ref_high"].as_str().map(str::parse::<f64>);
+        let queued = held[0].payload["observation"]["ref_high"]
+            .as_str()
+            .map(str::parse::<f64>);
         assert_eq!(queued, Some(Ok(40.0)), "{}", held[0].payload);
         let mut edit = moved.clone();
         if typed {
@@ -3654,7 +3661,11 @@ async fn equally_applicable_ranges_in_two_units_judge_nothing() -> R {
         flags.push((id, flag, low, high));
     }
     for (id, flag, low, high) in &flags {
-        assert_eq!((flag, low, high), (&None, &None, &None), "{id} was judged on one of two ranges");
+        assert_eq!(
+            (flag, low, high),
+            (&None, &None, &None),
+            "{id} was judged on one of two ranges"
+        );
     }
     Ok(())
 }

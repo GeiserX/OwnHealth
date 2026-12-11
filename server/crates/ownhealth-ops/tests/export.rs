@@ -451,7 +451,8 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
     let family = create_rivera_family(&mut c, "Rivera (panel export)").await?;
     let pid = family.profile("alex");
     let flag = |code: &str| json!([{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": code}]}]);
-    let glucose = |value: f64| json!({"value": value, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
+    let glucose =
+        |value: f64| json!({"value": value, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
     let panel = json!({
         "resourceType": "Observation", "id": "synthetic-panel-export", "status": "final",
         "code": {"coding": [{"system": "http://loinc.org", "code": "24323-8"}]},
@@ -474,7 +475,9 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
         row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
         let src = SrcIn {
             profile_id: Some(pid),
-            import_ref: Some(format!("synthetic-bundle/Observation/synthetic-panel-export#component{n}")),
+            import_ref: Some(format!(
+                "synthetic-bundle/Observation/synthetic-panel-export#component{n}"
+            )),
             ..SrcIn::new("fhir_import")
         };
         let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
@@ -498,7 +501,11 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
             .find(|r| r["meta"]["source"] == source.as_str())
             .ok_or_else(|| anyhow::anyhow!("missing exported row of component {n}"))?;
         let components = resource["component"].as_array().expect("the row's component");
-        assert_eq!(components.len(), 1, "component {n} row exported other parts: {resource}");
+        assert_eq!(
+            components.len(),
+            1,
+            "component {n} row exported other parts: {resource}"
+        );
         assert_eq!(components[0]["code"], panel["component"][n]["code"]);
         for c in components {
             let code = c["code"]["coding"][0]["code"].to_string();
@@ -508,7 +515,10 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
             }
         }
     }
-    assert_eq!(judged.values().map(Value::to_string).collect::<Vec<_>>(), ["\"N\"", "\"H\""]);
+    assert_eq!(
+        judged.values().map(Value::to_string).collect::<Vec<_>>(),
+        ["\"N\"", "\"H\""]
+    );
     Ok(())
 }
 

@@ -1078,7 +1078,10 @@ mod tests {
             text_code: None,
         };
         let same = [band("<1/80 (IFI)"), band("<1:80 (IFI)")];
-        assert_eq!(pick_range_at(&same, None, None).map(|r| r.text.as_str()), Some("<1/80 (IFI)"));
+        assert_eq!(
+            pick_range_at(&same, None, None).map(|r| r.text.as_str()),
+            Some("<1/80 (IFI)")
+        );
         let different = [band("<1/80 (IFI)"), band("<1/160 (IFI)")];
         assert_eq!(pick_range_at(&different, None, None), None);
         let words = [band("negative"), band("not detected")];
