@@ -659,6 +659,11 @@ async fn add_links(
 }
 
 pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
+    for key in ["query", "loinc"] {
+        if call.arg_str("kind") != Some("observation") && call.args.contains_key(key) {
+            return Err(v2::bad_input_at(key, "is a filter of kind observation only", None).into());
+        }
+    }
     match call.arg_str("kind") {
         Some("appointment" | "supplement_plan") if !call.perm()?.has(CLINICAL_SCOPE) => {
             return Err(v2::scope_missing_on(call.perm()?, &[CLINICAL_SCOPE]).into());
@@ -688,11 +693,6 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
         .copied()
         .find(|kind| Some(*kind) == call.arg_str("kind"))
         .ok_or_else(v2::bad_input)?;
-    for key in ["query", "loinc"] {
-        if kind != "observation" && call.args.contains_key(key) {
-            return Err(v2::bad_input_at(key, "is a filter of kind observation only", None).into());
-        }
-    }
     let loinc = match call.arg_str("loinc") {
         Some(code) => Some(v2::loinc(code).ok_or_else(|| v2::bad_input_at("loinc", "is not a LOINC code", None))?),
         None => None,
