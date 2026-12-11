@@ -159,6 +159,12 @@ async fn setup_owner_locked(conn: &mut PgConnection, o: &OwnerIn<'_>) -> AuthRes
             "This instance already has an owner. Log in instead.",
         ));
     }
+    found_household(conn, o).await
+}
+
+/// A new household with its first login and that person's own profile, as owner: no other login,
+/// no other profile, no grant to anyone else. First run and household enrollment both make one.
+async fn found_household(conn: &mut PgConnection, o: &OwnerIn<'_>) -> AuthResult<Owner> {
     let display_name = truncate_chars(o.display_name.trim(), 80);
     if display_name.is_empty() {
         return Err(AuthError::refused("bad_input", "A name is needed."));
@@ -199,6 +205,150 @@ async fn setup_owner_locked(conn: &mut PgConnection, o: &OwnerIn<'_>) -> AuthRes
         profile_id: pid,
         slug,
     })
+}
+
+// -------------------------------------------------------- household enrollment ----
+
+/// The `auth_challenge` purpose of a household enrollment link.
+pub const HOUSEHOLD_ENROLL: &str = "household_enroll";
+pub const HOUSEHOLD_ENROLL_TTL_DAYS: i64 = 7;
+
+/// The instance's operator: the founder of its first household, the person who set the instance up.
+/// Only they issue household enrollment links. None when that login was closed.
+pub async fn instance_operator(conn: &mut PgConnection) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "select p.user_id from household h \
+         join profile p on p.household_id = h.id and p.relationship = 'self' \
+         join app_user u on u.id = p.user_id and u.disabled_at is null and u.household_id = h.id \
+         where h.created_at = (select min(created_at) from household) \
+         order by h.id limit 1",
+    )
+    .fetch_optional(conn)
+    .await?)
+}
+
+pub async fn is_instance_operator(conn: &mut PgConnection, user_id: Uuid) -> Result<bool> {
+    Ok(instance_operator(conn).await? == Some(user_id))
+}
+
+fn not_operator() -> AuthError {
+    AuthError::refused(
+        "forbidden",
+        "Only the person who set up this server can invite another household.",
+    )
+}
+
+/// One open household enrollment link, as the operator sees it (never its code).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct OpenEnrollment {
+    pub id: Uuid,
+    pub display_name: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A single-use link, valid 7 days, that lets one person found a household of their own on this
+/// instance. It creates nothing until it is redeemed; `display_name` is only the name the link
+/// suggests. Only the instance's operator issues one.
+pub async fn issue_household_enrollment(
+    conn: &mut PgConnection,
+    operator: Uuid,
+    display_name: &str,
+    locale: &str,
+) -> AuthResult<(Uuid, String)> {
+    if !is_instance_operator(&mut *conn, operator).await? {
+        return Err(not_operator());
+    }
+    let display_name = truncate_chars(display_name.trim(), 80);
+    if display_name.is_empty() {
+        return Err(AuthError::refused("bad_input", "A name is needed."));
+    }
+    let code = crate::token_urlsafe(24);
+    let mut data = Map::new();
+    data.insert("issued_by".into(), json!(operator.to_string()));
+    data.insert("display_name".into(), json!(display_name));
+    data.insert("locale".into(), json!(locale_or_es(locale)));
+    let id = challenges::issue(
+        conn,
+        HOUSEHOLD_ENROLL,
+        &sha256(&code),
+        Issue {
+            data,
+            ttl_seconds: HOUSEHOLD_ENROLL_TTL_DAYS * 86_400,
+            ..Issue::default()
+        },
+    )
+    .await?;
+    Ok((id, code))
+}
+
+/// The open household enrollment links, newest first. Operator only.
+pub async fn open_household_enrollments(conn: &mut PgConnection, operator: Uuid) -> AuthResult<Vec<OpenEnrollment>> {
+    if !is_instance_operator(&mut *conn, operator).await? {
+        return Err(not_operator());
+    }
+    Ok(sqlx::query_as(
+        "select id, coalesce(data->>'display_name', '') as display_name, created_at, expires_at \
+         from auth_challenge where purpose = $1 and used_at is null and expires_at > now() \
+         order by created_at desc, id",
+    )
+    .bind(HOUSEHOLD_ENROLL)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Cancel an open household enrollment link. Operator only; false when no open link has that id.
+pub async fn cancel_household_enrollment(conn: &mut PgConnection, operator: Uuid, id: Uuid) -> AuthResult<bool> {
+    if !is_instance_operator(&mut *conn, operator).await? {
+        return Err(not_operator());
+    }
+    let n = sqlx::query("delete from auth_challenge where id = $1 and purpose = $2 and used_at is null")
+        .bind(id)
+        .bind(HOUSEHOLD_ENROLL)
+        .execute(conn)
+        .await?
+        .rows_affected();
+    Ok(n > 0)
+}
+
+/// The live link without using it up (the consent screen).
+pub async fn peek_household_enrollment(conn: &mut PgConnection, code: &str) -> AuthResult<Option<Challenge>> {
+    challenges::peek(conn, &sha256(code), &[HOUSEHOLD_ENROLL]).await
+}
+
+fn enrollment_invalid() -> AuthError {
+    AuthError::refused("enrollment_invalid", "This link expired or was already used.")
+}
+
+/// Redeem a household enrollment link: the link is used up, and a new household, its login, that
+/// person's own profile (owner) and the profile's data key are made, all in the caller's
+/// transaction, so either everything exists or nothing does. No grant, relative or link to the issuing
+/// household is made; the household's name is the person's own unless they typed one.
+pub async fn enroll_household(
+    conn: &mut PgConnection,
+    code: &str,
+    o: &OwnerIn<'_>,
+    kek: Option<&keys::Kek>,
+) -> AuthResult<Owner> {
+    let ch = match challenges::consume(&mut *conn, &sha256(code), &[HOUSEHOLD_ENROLL]).await {
+        Ok(ch) => ch,
+        Err(AuthError::Refused { .. }) => return Err(enrollment_invalid()),
+        Err(e) => return Err(e),
+    };
+    // a link the operator issued while they were the operator; a link whose issuer no longer runs the
+    // instance (their login closed) opens nothing
+    let issuer = ch.text("issued_by").and_then(|u| Uuid::parse_str(u).ok());
+    match issuer {
+        Some(u) if is_instance_operator(&mut *conn, u).await? => {}
+        _ => return Err(enrollment_invalid()),
+    }
+    let owner = found_household(&mut *conn, o).await?;
+    if let Some(kek) = kek {
+        keys::provision(&mut *conn, kek, owner.profile_id)
+            .await
+            .map_err(Error::from)?;
+    }
+    Ok(owner)
 }
 
 // -------------------------------------------------------------------- invites ----
@@ -1307,6 +1457,16 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
     ] {
         sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
     }
+    // A household is named after its founder unless they typed a name: once its last login closes,
+    // that name goes too (an enrolled household of one person leaves no name of theirs behind).
+    sqlx::query(
+        "update household h set name = 'Closed household' from app_user u where u.id = $1 \
+         and h.id = u.household_id and not exists (select 1 from app_user o \
+         where o.household_id = h.id and o.disabled_at is null)",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
     // The creator administers the ACL. Closing that login retires the grants while leaving
     // descendants' links and the ancestor's history intact. The closed user's own grants also end.
     let ancestors: Vec<Uuid> = sqlx::query_scalar(

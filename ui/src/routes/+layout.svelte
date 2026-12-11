@@ -17,6 +17,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import NotificationOutbox from '#lib/components/NotificationOutbox.svelte';
 	import { NOTICES_SHOWN } from '#lib/logic/breakglass';
+	import { isBare, showsLogin } from '#lib/logic/bare';
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
 	let { children }: { children: Snippet } = $props();
@@ -100,15 +101,14 @@
 		if (nav.type !== 'enter' && nav.from?.url.pathname !== nav.to?.url.pathname) mainEl?.focus({ preventScroll: true });
 	});
 
-	// The pages with no app around them: signing in, an invite link, the OAuth consent.
-	const BARE = ['/login', '/enroll', '/oauth/consent'];
-	const bare = $derived(app.unauthenticated || BARE.includes(page.url.pathname));
+	const bare = $derived(isBare(page.url.pathname, app.unauthenticated));
 	const TITLES: Record<string, string> = {
 		'/settings': 'i2_settings',
 		'/documents': 'i2_docs',
 		'/share': 'fu_share',
 		'/login': 'login',
 		'/enroll': 'pt_enroll',
+		'/join': 'pt_join',
 		'/oauth/consent': 'pt_consent'
 	};
 	const pageTitle = $derived.by(() => {
@@ -139,12 +139,12 @@
 
 {#if bare}
 	<main class="bare" id="main" tabindex="-1" bind:this={mainEl}>
-		{#if app.unauthenticated && page.url.pathname !== '/enroll'}
+		{#if showsLogin(page.url.pathname, app.unauthenticated)}
 			<LoginScreen />
 		{:else if page.url.pathname === '/oauth/consent' && app.loading && !me}
 			<div class="empty">{t('loading')}</div>
 		{:else}
-			<!-- An invite link works before its person has a login. -->
+			<!-- An invite link and a household link work before their person has a login. -->
 			{@render children()}
 		{/if}
 	</main>

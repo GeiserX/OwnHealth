@@ -342,10 +342,14 @@ pub async fn import(
     let facts = arr(&doc, "facts");
     let mut summary = ImportSummary::new(document_id.to_string());
     let sha_bytes = sha256_hex_to_bytes(&sha)?;
-    let same: Option<Uuid> = sqlx::query_scalar("select profile_id from genome_dataset where facts_sha256 = $1")
-        .bind(&sha_bytes)
-        .fetch_optional(&mut *conn)
-        .await?;
+    let same: Option<Uuid> = sqlx::query_scalar(
+        "select d.profile_id from genome_dataset d join profile p on p.id = d.profile_id \
+         where d.facts_sha256 = $1 and p.household_id = $2",
+    )
+    .bind(&sha_bytes)
+    .bind(household_id)
+    .fetch_optional(&mut *conn)
+    .await?;
     if let Some(owner) = same {
         if owner != profile_id {
             return Err(import_error(format!(

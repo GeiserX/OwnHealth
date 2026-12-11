@@ -153,6 +153,30 @@ export const enrollFinish = (code: string, credential: Json, label?: string) =>
 	post<{ user_id: Uuid; recovery_codes: string[] }>('/auth/enroll/finish', { code, credential, label });
 export const enrollPassword = (code: string, password: string) =>
 	post<{ user_id: Uuid; recovery_codes: string[] }>('/auth/enroll/password', { code, password });
+// Another household on this server (backend family.py, auth.py): the operator's single-use links, and the
+// page such a link opens (/join?code=), which founds a household of its own for the person who opens it.
+export type HouseholdLink = { id: Uuid; display_name: string; created_at: string; expires_at: string };
+/** 403 `forbidden` for anyone but the person who set up the server. */
+export const listHouseholdLinks = () => get<{ enrollments: HouseholdLink[] }>('/household/enrollments');
+/** Needs a fresh step-up. */
+export const makeHouseholdLink = (body: { display_name: string; locale: Lang }) =>
+	post<{ id: Uuid; code: string; url: string; expires_in_days: number }>('/household/enrollments', body);
+export const cancelHouseholdLink = (id: Uuid) => del<{ ok: true }>(`/household/enrollments/${id}`);
+export type HouseholdLinkInfo = {
+	operator: string;
+	display_name: string;
+	locale: Lang;
+	expires_at: string;
+	passkeys_possible: boolean;
+	password_allowed: boolean;
+};
+export const getHouseholdLink = (code: string) => get<HouseholdLinkInfo>(`/auth/household-enroll/${encodeURIComponent(code)}`);
+type Joined = { user_id: Uuid; profile: string; recovery_codes: string[] };
+export const joinBegin = (code: string, body: Setup) => post<Json>('/auth/household-enroll/begin', { ...body, code });
+export const joinFinish = (code: string, credential: Json, label?: string) =>
+	post<Joined>('/auth/household-enroll/finish', { code, credential, label });
+export const joinPassword = (code: string, body: Setup & { password: string }) =>
+	post<Joined>('/auth/household-enroll/password', { ...body, code });
 export const setupBegin = (body: Setup) => post<Json>('/auth/setup/begin', body);
 export const setupFinish = (credential: Json, label?: string) =>
 	post<{ user_id: Uuid; profile: string; recovery_codes: string[] }>('/auth/setup/finish', { credential, label });

@@ -11,7 +11,7 @@ use crate::{AuthError, AuthResult};
 /// Five minutes.
 pub const TTL_SECONDS: i64 = 300;
 /// The `auth_challenge.purpose` check constraint.
-pub const PURPOSES: [&str; 8] = [
+pub const PURPOSES: [&str; 9] = [
     "setup",
     "register",
     "login",
@@ -20,6 +20,7 @@ pub const PURPOSES: [&str; 8] = [
     "invite",
     "oidc",
     "connector",
+    "household_enroll",
 ];
 
 #[derive(Debug, Clone, PartialEq)]

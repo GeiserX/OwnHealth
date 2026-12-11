@@ -17,6 +17,7 @@
 	import FamilyConsent from '#lib/components/FamilyConsent.svelte';
 	import BreakGlassContact from './BreakGlassContact.svelte';
 	import BreakGlassOwner from './BreakGlassOwner.svelte';
+	import HostHousehold from './HostHousehold.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS } from '#lib/i18n/langs';
 	import { roleCell } from '#lib/logic/grants';
@@ -281,6 +282,7 @@
 {#if gaveBack}<div class="note xfer-done" role="status">{tf('xfer_back_done', { name: gaveBack })}</div>{/if}
 
 {#if me}<BreakGlassContact />{/if}
+{#if me}<HostHousehold />{/if}
 
 <div class="mem">
 	{#each profiles as p (p.id)}

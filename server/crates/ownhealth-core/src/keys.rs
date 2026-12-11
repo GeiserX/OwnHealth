@@ -853,6 +853,36 @@ type StoredRow = (Option<Vec<u8>>, Option<Vec<u8>>);
 const WRONG_KEY: &str = "the profile keys were made with another OWNHEALTH_SECRETS_KEY: start with the key this \
      install (or this backup) was made with";
 
+/// Store a new data key for `profile` in the caller's transaction, so a profile created in that
+/// transaction gets its key with it, or neither exists (household enrollment). A profile that already
+/// has a row keeps it. Refused, like [`side_lookup`], when the stored keys were made under another KEK
+/// or the row is a shredded key.
+pub async fn provision(conn: &mut PgConnection, kek: &Kek, profile: Uuid) -> Result<(), KeyError> {
+    let slot = Slot::Profile(profile);
+    let wrapped = kek.wrap_slot(slot, &Dek::generate())?;
+    let fingerprint = kek.fingerprint();
+    let sql = format!(
+        "insert into profile_key (profile_id, wrapped_dek, kek_fingerprint) select $2, $3, $1 \
+         where not {OTHER_KEK} on conflict (profile_id) do nothing"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&fingerprint[..])
+        .bind(profile)
+        .bind(wrapped)
+        .execute(&mut *conn)
+        .await?;
+    let row: Option<StoredRow> =
+        sqlx::query_as("select wrapped_dek, kek_fingerprint from profile_key where profile_id = $1")
+            .bind(profile)
+            .fetch_optional(&mut *conn)
+            .await?;
+    match row {
+        Some((Some(_), Some(fp))) if fp == fingerprint => Ok(()),
+        Some((None, _) | (_, None)) => Err(KeyError::new(shredded(slot))),
+        _ => Err(KeyError::new(WRONG_KEY)),
+    }
+}
+
 /// Destroy `profile`'s key in the caller's transaction (the profile delete): the row stays with no
 /// key, so a key write that races the delete waits for it and then refuses ([`side_lookup`]). A
 /// profile that never stored a file gets the same row. Returns 1 when a key was there.

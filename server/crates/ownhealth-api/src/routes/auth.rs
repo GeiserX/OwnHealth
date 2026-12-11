@@ -1430,6 +1430,234 @@ async fn enroll_password(
     Ok(answer(StatusCode::OK, out, &[cookie]))
 }
 
+// ------------------------------------------------------- household enrollment ----
+//
+// A link the instance's operator issued (`POST /api/household/enrollments`): whoever opens it founds a
+// household of their own on this server. The consent screen says who runs the server and what they can
+// and cannot see; then a passkey (or the password fallback on a plain-HTTP LAN address) makes the
+// household, the login, the person's own profile and its key in one transaction.
+
+fn enrollment_invalid() -> Fail {
+    detail(
+        StatusCode::BAD_REQUEST,
+        "enrollment_invalid",
+        "This link expired or was already used.",
+    )
+}
+
+/// What the consent screen shows: who runs the server (the person who made the link), the name the link
+/// suggests, and which ways in work here. Nothing about the operator's household.
+async fn household_enroll_info(State(rt): State<Runtime>, Path(code): Path<String>) -> R {
+    let mut tx = rt.pool.begin().await?;
+    let Some(ch) = household::peek_household_enrollment(&mut tx, &code).await? else {
+        return Err(detail(
+            StatusCode::NOT_FOUND,
+            "enrollment_invalid",
+            "This link expired or was already used.",
+        ));
+    };
+    let issued_by = ch.text("issued_by").and_then(|u| Uuid::parse_str(u).ok());
+    let operator = match issued_by {
+        Some(u) if household::is_instance_operator(&mut tx, u).await? => display_name(&mut tx, u).await?,
+        _ => {
+            return Err(detail(
+                StatusCode::NOT_FOUND,
+                "enrollment_invalid",
+                "This link expired or was already used.",
+            ));
+        }
+    };
+    let expires_at: chrono::DateTime<Utc> = sqlx::query_scalar("select expires_at from auth_challenge where id = $1")
+        .bind(ch.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let possible = password::passkeys_possible(&rt.settings.base_url);
+    ok(json!({
+        "operator": operator,
+        "display_name": ch.text("display_name").unwrap_or_default(),
+        "locale": ownhealth_core::langs::lang_or_default(ch.text("locale").unwrap_or_default()),
+        "expires_at": ownhealth_core::pyjson::pydantic_datetime_utc(&expires_at),
+        "passkeys_possible": possible,
+        "password_allowed": !possible,
+    }))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HouseholdEnrollIn {
+    code: String,
+    #[serde(flatten)]
+    setup: SetupIn,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HouseholdEnrollPasswordIn {
+    code: String,
+    password: String,
+    #[serde(flatten)]
+    setup: SetupIn,
+}
+
+/// The household-enrollment form, checked as first-run setup checks its own.
+fn household_form(c: &mut Check, code: &str, setup: &mut SetupIn) -> Option<NaiveDate> {
+    setup.country = setup.country.as_ref().map(|v| v.to_ascii_uppercase());
+    c.len("code", Some(code), 10, 80);
+    c.literal("locale", Some(&setup.locale), &ownhealth_core::langs::LANGS);
+    setup.check(c)
+}
+
+/// The link's sha256 in hex, kept in the passkey ceremony so it finishes only with the same link.
+fn code_digest(code: &str) -> String {
+    ownhealth_auth::sha256(code)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn kek(rt: &Runtime) -> Option<ownhealth_core::keys::Kek> {
+    rt.blobs.keyring().map(|k| k.kek().clone())
+}
+
+async fn household_enroll_begin(
+    State(rt): State<Runtime>,
+    _: Public,
+    CodeBody(mut body): CodeBody<HouseholdEnrollIn>,
+) -> R {
+    let mut c = Check::body();
+    let birth = household_form(&mut c, &body.code, &mut body.setup);
+    c.done().map_err(hide_code)?;
+    person_fields(birth, body.setup.country.as_deref())?;
+    require_passkeys(&rt.settings)?;
+    let mut tx = rt.pool.begin().await?;
+    if household::peek_household_enrollment(&mut tx, &body.code)
+        .await?
+        .is_none()
+    {
+        return Err(enrollment_invalid());
+    }
+    let mut data = Map::new();
+    data.insert("household_enroll".into(), body.setup.dump());
+    data.insert("code_sha256".into(), json!(code_digest(&body.code)));
+    let options = passkeys::begin_registration(
+        &mut tx,
+        Uuid::new_v4(),
+        &rp(&rt.settings),
+        &body.setup.display_name,
+        "enroll",
+        data,
+    )
+    .await?;
+    tx.commit().await?;
+    ok(options)
+}
+
+async fn household_enroll_finish(
+    State(rt): State<Runtime>,
+    _: Public,
+    meta: Meta,
+    CodeBody(body): CodeBody<EnrollFinishIn>,
+) -> R {
+    let mut c = Check::body();
+    body.credential.check(&mut c);
+    c.len("code", Some(&body.code), 10, 80).done().map_err(hide_code)?;
+    let mut tx = rt.pool.begin().await?;
+    let reg =
+        passkeys::verify_registration(&mut tx, &body.credential.credential(), &rp(&rt.settings), &["enroll"]).await?;
+    // the passkey was made for this link's form, not for a member invite or another link
+    let setup: Option<SetupIn> = reg
+        .challenge
+        .data
+        .get("household_enroll")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok());
+    let same_link = reg.challenge.text("code_sha256") == Some(code_digest(&body.code).as_str());
+    let (Some(setup), true) = (setup, same_link) else {
+        return Err(AuthError::refused("enrollment_invalid", "This passkey was made for another link.").into());
+    };
+    let birth = setup
+        .birth_date
+        .as_deref()
+        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+    let user_id = reg.challenge.text("user_id").and_then(|u| Uuid::parse_str(u).ok());
+    let owner = household::enroll_household(
+        &mut tx,
+        &body.code,
+        &household::OwnerIn {
+            user_id,
+            ..setup.owner(birth)
+        },
+        kek(&rt).as_ref(),
+    )
+    .await?;
+    passkeys::store_passkey(&mut tx, owner.user_id, &reg, body.credential.label.as_deref()).await?;
+    let out = household_enrolled(&mut tx, &meta, &rt.settings, &owner, "passkey").await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+async fn household_enroll_password(
+    State(rt): State<Runtime>,
+    _: Public,
+    meta: Meta,
+    CodeBody(mut body): CodeBody<HouseholdEnrollPasswordIn>,
+) -> R {
+    let mut c = Check::body();
+    let birth = household_form(&mut c, &body.code, &mut body.setup);
+    c.len("password", Some(&body.password), password::MIN_LENGTH, 256)
+        .done()
+        .map_err(hide_code)?;
+    person_fields(birth, body.setup.country.as_deref())?;
+    require_no_passkeys(&rt.settings)?;
+    let mut tx = rt.pool.begin().await?;
+    // a password login names its person: two password logins on one server never share a name
+    let taken: bool = sqlx::query_scalar(
+        "select exists (select 1 from app_user where lower(display_name) = lower($1) and password_hash is not null)",
+    )
+    .bind(body.setup.display_name.trim())
+    .fetch_one(&mut *tx)
+    .await?;
+    if taken {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "name_taken",
+            "Another login uses this name.",
+        ));
+    }
+    let owner = household::enroll_household(&mut tx, &body.code, &body.setup.owner(birth), kek(&rt).as_ref()).await?;
+    password::set_password(&mut tx, owner.user_id, &body.password).await?;
+    let out = household_enrolled(&mut tx, &meta, &rt.settings, &owner, "password").await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// The new household's first login: recovery codes once, a session, and an audit row of the person's
+/// own (never one the operator's household sees).
+async fn household_enrolled(
+    conn: &mut PgConnection,
+    meta: &Meta,
+    settings: &Settings,
+    owner: &household::Owner,
+    method: &str,
+) -> R {
+    write_audit(
+        &mut *conn,
+        &AuditEvent {
+            actor_id: Some(owner.user_id),
+            tool: Some("POST /api/auth/household-enroll".into()),
+            profile_id: Some(owner.profile_id),
+            ..AuditEvent::new("user", "ui", "household_enroll")
+        },
+    )
+    .await?;
+    let codes = recovery::new_codes(&mut *conn, owner.user_id).await?;
+    let cookie = login(conn, meta, settings, owner.user_id, method).await?;
+    Ok(answer(
+        StatusCode::OK,
+        json!({"user_id": owner.user_id, "profile": owner.slug, "recovery_codes": codes}),
+        &[cookie],
+    ))
+}
+
 // ---------------------------------------------------------------------- OIDC ----
 
 const OIDC_COOKIE: &str = "oh_oidc";
@@ -1678,6 +1906,10 @@ pub fn router() -> Router<Runtime> {
         .route("/auth/enroll/begin", post(enroll_begin))
         .route("/auth/enroll/finish", post(enroll_finish))
         .route("/auth/enroll/password", post(enroll_password))
+        .route("/auth/household-enroll/{code}", get(household_enroll_info))
+        .route("/auth/household-enroll/begin", post(household_enroll_begin))
+        .route("/auth/household-enroll/finish", post(household_enroll_finish))
+        .route("/auth/household-enroll/password", post(household_enroll_password))
         .route("/auth/oidc/login", get(oidc_login))
         .route("/auth/oidc/callback", get(oidc_callback))
 }
