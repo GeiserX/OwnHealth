@@ -63,7 +63,8 @@
 			case 'email':
 				return [c.username, c.host].filter(Boolean).join(' · ');
 			case 'folder':
-				return `OWNHEALTH_INBOX_DIR/${where.subdir ? where.subdir + '/' : ''}`;
+				// in words: the folder's env var name means nothing to most readers
+				return `${t('fu_inbox_dir')}${where.subdir ? ' › ' + where.subdir : ''}`;
 			case 'paperless':
 				return [where.url, where.tag ? `tag: ${where.tag}` : null].filter(Boolean).join(' · ');
 			case 'nightscout':
@@ -132,7 +133,7 @@
 		<Switch on={source.enabled} label={tf('fu_enabled', { label: source.label })} words={[t('fu_sw_on'), t('fu_sw_off')]} disabled={busy} onchange={ontoggle} />
 		{#if POLL_KINDS.includes(source.kind)}<button class="btn sm" disabled={busy || !source.enabled} onclick={onsync}>{t('fu_sync')}</button>{/if}
 		<!-- Every kind gets a token: push kinds send with it, polled kinds give it to a monitor. -->
-		<button class="btn sm" disabled={busy} aria-expanded={source.token_prefix ? confirmToken : undefined} onclick={() => (source.token_prefix ? (confirmToken = !confirmToken) : ontoken())}>{t(tokenButtonKey(source.kind, !!source.token_prefix))}</button>
+		<button class="btn sm" disabled={busy} aria-expanded={source.token_prefix ? confirmToken : undefined} onclick={() => (source.token_prefix ? (confirmToken = !confirmToken) : ontoken())} title={tokenButtonKey(source.kind, false) === 'fu_mon_token' ? t('fu_mon_token_d') : undefined}>{t(tokenButtonKey(source.kind, !!source.token_prefix))}</button>
 		{#if source.kind === 'email'}<button class="btn sm" onclick={() => toggle('senders')} aria-expanded={open === 'senders'}>{t('fu_senders')}</button>{/if}
 		<button class="btn sm" onclick={() => toggle('runs')} aria-expanded={open === 'runs'}>{t('fu_runs')}</button>
 		<!-- The ClinVar check comes back by itself while the household has a genome: Settings switches it off. -->

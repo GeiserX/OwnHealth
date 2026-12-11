@@ -110,7 +110,8 @@
 		{#if dash.data?.subtitle}<div class="sub">{dash.data.subtitle}</div>{/if}
 	</div>
 	<div class="right">
-		<button class="btn" aria-disabled="true" title={t('h1_soon_btn')}>{t('ice')}</button>
+		<!-- The emergency card is made on the summary page, by the profile's owner. -->
+		{#if profile?.role === 'owner' && !profile.break_glass}<a class="btn" href="/summary#ice-title">{t('ice')}</a>{/if}
 		<a class="btn" href="/notes">{t('notes_current_state')}</a>
 		<a class="btn" href="/summary">{t('prep')}</a>
 	</div>
@@ -213,7 +214,8 @@
 					{/if}
 					<div class="ft">
 						<span>{t('newest')} {s.newest ?? '—'}</span>
-						<a style="font-size:10.5px;color:inherit" href="{RULES_URL}{s.rule_file ?? s.rule}" target="_blank" rel="noopener" title="{t('h1_rule_t')}: {s.rule}" aria-label="{t('h1_src')}: {s.name}">{t('h1_src')}</a>
+						<!-- the rule behind the card's status, on the project site: only when there is a status to explain -->
+						{#if s.markers.length}<a style="font-size:10.5px;color:inherit" href="{RULES_URL}{s.rule_file ?? s.rule}" target="_blank" rel="noopener" title="{t('h1_rule_t')}: {s.rule}" aria-label="{t('h1_src')}: {s.name}">{t('h1_src')}</a>{/if}
 					</div>
 				</div>
 			{/each}

@@ -333,3 +333,15 @@ test('a reinterpretation alert reads in the screen language', () => {
 	assert.equal(reinterpText({ ...p, summary_en: 'EN', summary_xx: 'XX' }, 'xx'), 'XX');
 	assert.equal(reinterpText({ ...p, summary_en: 'EN' }, 'en'), 'EN');
 });
+
+// The watched-folder form showed the server's env var name (OWNHEALTH_INBOX_DIR/…) where the source
+// card already says "the server's inbox folder" in the reader's language.
+test('the folder source form and card name the inbox folder in words, not by its env var', async () => {
+	const { readFileSync } = await import('node:fs');
+	for (const name of ['SourceForm.svelte', 'SourceCard.svelte']) {
+		const src = readFileSync(new URL(`../src/lib/components/inbox/${name}`, import.meta.url), 'utf8');
+		const markup = src.slice(src.indexOf('</script>'));
+		assert.ok(!markup.replace(/<!--[\s\S]*?-->/g, '').includes('OWNHEALTH_INBOX_DIR'), `${name} shows the env var name`);
+		assert.ok(src.includes("t('fu_inbox_dir')"), `${name} does not say the folder in words`);
+	}
+});

@@ -612,11 +612,16 @@ pub async fn build_dashboard(
             .and_then(parse_date)
             .map(|d| (as_of - d).num_days())
     };
+    // "today" for a count of 0 days, never "0 days ago".
+    let ago = |key: &str, n: i64| match n {
+        0 => pack.text(&format!("{key}.today"), lang, &[]),
+        _ => pack.text(key, lang, &[("n", P::I(n))]),
+    };
     if labs_ok && let Some(n) = days_since("labs") {
-        parts.push(pack.text("subtitle.lab", lang, &[("n", P::I(n))])?);
+        parts.push(ago("subtitle.lab", n)?);
     }
     if wear_ok && let Some(n) = days_since("wearables") {
-        parts.push(pack.text("subtitle.wearables", lang, &[("n", P::I(n))])?);
+        parts.push(ago("subtitle.wearables", n)?);
     }
 
     let changes_vs = match prev_draw {
