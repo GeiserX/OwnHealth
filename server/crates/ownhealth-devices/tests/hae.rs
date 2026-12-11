@@ -542,7 +542,7 @@ async fn a_queued_removal_waits_for_a_running_push_of_the_same_body() -> R {
             .map_err(|_| anyhow::anyhow!("the removal did not wait for the running push of its bytes"))?
             .map_err(anyhow::Error::from)
     };
-    let (removed, committed) = tokio::join!(run_removals(&env), commit);
+    let (removed, committed) = tokio::join!(removals(&env), commit);
     removed?;
     committed?;
     assert!(
