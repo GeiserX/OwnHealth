@@ -26,6 +26,18 @@ async fn exact(w: &World, value: &str, at: &str) -> anyhow::Result<String> {
     Ok(commit_observation(&mut c, &m, &SrcRef::New(manual(pid)), opts).await?.src_id)
 }
 
+/// Synthetic rows are written now; an answer pinned to an earlier as_of reads only rows recorded by
+/// then, so the test rows (groups `tw_*`) are dated as recorded long before.
+async fn backdate(w: &World) -> R {
+    w.exec(
+        "alter table observation disable trigger user;
+         update observation set recorded_at = '2001-01-01T00:00:00Z' where alias_group like 'tw\\_%';
+         alter table observation enable trigger user;",
+    )
+    .await?;
+    Ok(())
+}
+
 async fn rollup_days(w: &World, metric: &str, days: &[(&str, f32, f32)]) -> R {
     let pid = w.pid("alex");
     let sid: i16 = sqlx::query_scalar(
@@ -58,6 +70,7 @@ async fn a_reading_after_local_midnight_is_found_and_shown_on_its_own_day() -> R
     // 00:30 on 2 May in UTC+2 is 22:30 on 1 May in UTC; 23:30 on 3 May in UTC-5 is 04:30 on 4 May in UTC
     let east = exact(&w, "101", "2026-05-02T00:30:00+02:00").await?;
     let west = exact(&w, "103", "2026-05-03T23:30:00-05:00").await?;
+    backdate(&w).await?;
     let c = w.connect(&w.tok().await?).await?;
     let search = |from: &str, to: &str| {
         json!({"profile": "alex", "query": "Synthetic window marker", "detail": "full", "from": from, "to": to})
@@ -111,6 +124,7 @@ async fn a_trend_window_starts_on_the_calendar_day_and_reads_local_days() -> R {
     exact(&w, "101", "2026-05-02T00:30:00+02:00").await?;
     // and one taken at 23:30 on 1 May (UTC+2), still 1 May in UTC too, is outside
     exact(&w, "99", "2026-05-01T23:30:00+02:00").await?;
+    backdate(&w).await?;
     let c = w.connect(&w.tok().await?).await?;
     let trend = c
         .call(
@@ -129,6 +143,7 @@ async fn a_three_year_window_from_the_31st_keeps_its_day() -> R {
     // P3Y back from 31 March 2026 is 31 March 2023: 29 March 2023 is outside, 31 March inside
     exact(&w, "90", "2023-03-29T10:00:00+00:00").await?;
     let inside = exact(&w, "95", "2023-03-31T10:00:00+00:00").await?;
+    backdate(&w).await?;
     let c = w.connect(&w.tok().await?).await?;
     let trend = c
         .call(
@@ -197,6 +212,7 @@ async fn a_search_pinned_to_an_as_of_never_shows_a_later_day() -> R {
     )
     .await?;
     exact(&w, "101", "2026-11-06T10:00:00+00:00").await?;
+    backdate(&w).await?;
     let c = w.connect_real(&w.tok().await?).await?;
     let rollups = c
         .call(
