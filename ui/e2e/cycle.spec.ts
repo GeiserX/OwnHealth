@@ -154,10 +154,12 @@ test('the download keeps the name the server gives it: cycle.csv, or cycle.zip o
 	};
 	expect(await download()).toBe('cycle.csv');
 
-	// More days than one import file holds: the server splits the export into a zip of parts.
+	// More bytes than one import file holds (1 MB): the server splits the export into a zip of parts.
+	// Two files of 150 days with long notes stay small to import and add up to about 1.2 MB.
 	const day = (i: number) => new Date(Date.UTC(2005, 0, 1) + i * 86_400_000).toISOString().slice(0, 10);
-	for (const first of [0, 2600]) {
-		const csv = ['date,flow'].concat(Array.from({ length: 2600 }, (_, i) => `${day(first + i)},light`)).join('\n');
+	const note = 'synthetic '.repeat(390);
+	for (const first of [0, 150]) {
+		const csv = ['date,flow,note'].concat(Array.from({ length: 150 }, (_, i) => `${day(first + i)},light,${note}`)).join('\n');
 		const plan = await page.request.post(profile + '/cycle/import/preview', { data: { csv, filename: 'synthetic-days.csv' } });
 		expect(plan.status(), await plan.text()).toBe(200);
 		const { fingerprint } = await plan.json();
