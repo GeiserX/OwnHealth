@@ -420,7 +420,9 @@ async fn lock_push(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid
         .source(source.id, RowMode::KeyShare);
     let held = set.acquire(&mut *conn).await?;
     if !held.has_profile(profile) {
-        return Err(Error::NotFound("this Health Auto Export inbox's profile is gone".into()));
+        return Err(Error::NotFound(
+            "this Health Auto Export inbox's profile is gone".into(),
+        ));
     }
     if held.copy_free() {
         return Ok(true);

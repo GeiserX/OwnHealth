@@ -620,10 +620,10 @@ impl LockPlan for ExportWithFiles<'_> {
                 set.blob(self.profile, sha, BlobMode::Shared);
             }
             let filed: Vec<Uuid> = sqlx::query_scalar(DOCUMENTS_FOR_FILES)
-            .bind(self.profile)
-            .bind(self.files)
-            .fetch_all(&mut *conn)
-            .await?;
+                .bind(self.profile)
+                .bind(self.files)
+                .fetch_all(&mut *conn)
+                .await?;
             for document in filed {
                 set.document(document, RowMode::NoKeyUpdate);
             }
@@ -1036,10 +1036,10 @@ impl LockPlan for UploadFiles<'_> {
     fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, BTreeSet<Uuid>> {
         Box::pin(async move {
             let documents: Vec<Uuid> = sqlx::query_scalar(DOCUMENTS_FOR_FILES)
-            .bind(self.owner)
-            .bind(self.hashes)
-            .fetch_all(&mut *conn)
-            .await?;
+                .bind(self.owner)
+                .bind(self.hashes)
+                .fetch_all(&mut *conn)
+                .await?;
             let studies: Vec<Uuid> =
                 sqlx::query_scalar("select distinct profile_id from imaging_study where report_document_id = any($1)")
                     .bind(&documents)

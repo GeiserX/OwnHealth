@@ -305,7 +305,10 @@ fn literal_text(literal: &str) -> String {
 
 /// Lower case, one space between words.
 fn squeeze(sql: &str) -> String {
-    sql.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    sql.to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A literal as the scan audits it: the text the program sees, without SQL comments (each becomes a
