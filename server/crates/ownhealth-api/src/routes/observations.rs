@@ -18,7 +18,7 @@ use ownhealth_core::access::{Permission, Principal, PrincipalKind, accessible_pr
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
 use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_named, groups_shown, shown_groups, src_labels};
 use ownhealth_core::lifecycle;
-use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
+use ownhealth_core::observations::{CATEGORIES, Observation, ObservationQuery, category_scope, list_observations};
 use ownhealth_core::pyjson::decimal_to_f64;
 use ownhealth_core::records::list_records;
 use ownhealth_normalize::{self as normalize, AliasIn, ResolveQuery, tables};
@@ -38,13 +38,6 @@ pub fn router() -> Router<Runtime> {
         .route("/aliases", post(add_alias))
 }
 
-const CATEGORY_SCOPE: [(&str, &str); 5] = [
-    ("laboratory", "read:labs"),
-    ("vital-signs", "read:vitals"),
-    ("activity", "read:wearables"),
-    ("survey", "read:records"),
-    ("exam", "read:records"),
-];
 const UNITS: [&str; 3] = ["si", "conventional", "as_reported"];
 
 fn bad_input(message: impl Into<String>) -> ApiError {
@@ -267,19 +260,17 @@ fn docs_of<'a>(rows: impl IntoIterator<Item = &'a Observation>) -> Vec<Uuid> {
 
 fn allowed(perm: &Permission, category: Option<&str>) -> Result<Vec<&'static str>, Failure> {
     if let Some(category) = non_empty(category) {
-        let Some((cat, scope)) = CATEGORY_SCOPE.iter().find(|(c, _)| *c == category) else {
+        // one category-to-scope table for every reader and writer: ownhealth_core::observations
+        let Some(cat) = CATEGORIES.into_iter().find(|c| *c == category) else {
             return Err(bad_input(format!("Unknown category {}.", py_repr(category))).into());
         };
+        let scope = category_scope(cat);
         if !perm.has(scope) {
             return Err(Error::access_denied("insufficient_scope", format!("This needs {scope}.")).into());
         }
         return Ok(vec![cat]);
     }
-    let cats: Vec<&str> = CATEGORY_SCOPE
-        .iter()
-        .filter(|(_, s)| perm.has(s))
-        .map(|(c, _)| *c)
-        .collect();
+    let cats: Vec<&str> = CATEGORIES.into_iter().filter(|c| perm.has(category_scope(c))).collect();
     if cats.is_empty() {
         return Err(Error::access_denied(
             "insufficient_scope",
@@ -288,13 +279,6 @@ fn allowed(perm: &Permission, category: Option<&str>) -> Result<Vec<&'static str
         .into());
     }
     Ok(cats)
-}
-
-fn category_scope(category: &str) -> &'static str {
-    CATEGORY_SCOPE
-        .iter()
-        .find(|(c, _)| *c == category)
-        .map_or("read:labs", |(_, scope)| *scope)
 }
 
 /// Whether `perm` reads a row of `category` among categories `cats`, sensitive or not.

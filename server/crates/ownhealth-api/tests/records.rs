@@ -371,6 +371,64 @@ async fn a_lab_value_can_be_withdrawn_with_a_reason() -> R {
     Ok(())
 }
 
+/// One category-to-scope table for reading and withdrawing an observation: a survey answer reads
+/// with `read:vitals`, as over MCP and in the export. A caregiver granted only `read:records` can
+/// neither read it nor withdraw it; one granted `read:vitals` can do both.
+#[tokio::test]
+async fn a_survey_answer_reads_and_withdraws_with_the_same_scope() -> R {
+    let a = app().await?;
+    let body = json!({"name": "Tabaquismo", "value": "Nunca ha fumado", "loinc": "72166-2",
+                      "value_code": "266919005", "category": "survey", "effective_at": "2026-11-06T12:00:00Z"});
+    let (s, made) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap_or_default().to_string();
+    let grant = async |a: &App, scope: &str| -> anyhow::Result<()> {
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories, granted_by) \
+             values ($1, $2, 'caregiver', array[$4], $3) \
+             on conflict (user_id, profile_id) do update set role = 'caregiver', categories = array[$4]",
+        )
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(a.family.user("alex"))
+        .bind(scope)
+        .execute(&a.rt.pool)
+        .await?;
+        Ok(())
+    };
+    let listed = |v: &Value| {
+        v["items"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|o| o["id"] == json!(id)))
+    };
+    let read = "/profiles/alex/observations?category=survey";
+    let uri = format!("/profiles/alex/observations/{id}/retract");
+
+    grant(&a, "read:records").await?;
+    let (s, v) = get(&a, "sam", read).await?;
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("insufficient_scope")),
+        "{v}"
+    );
+    let (s, v) = get(&a, "sam", "/profiles/alex/observations").await?;
+    assert!(s != StatusCode::OK || !listed(&v), "{s} {v}");
+    let (s, v) = post(&a, "sam", &uri, json!({"reason": "Synthetic reason"})).await?;
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("unknown")),
+        "{v}"
+    );
+
+    grant(&a, "read:vitals").await?;
+    let (s, v) = get(&a, "sam", read).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(listed(&v), "{v}");
+    let (s, v) = post(&a, "sam", &uri, json!({"reason": "Synthetic reason"})).await?;
+    assert_eq!((s, &v["status"]), (StatusCode::OK, &json!("retracted")), "{v}");
+    Ok(())
+}
+
 /// A withdrawn value leaves every reader, not only the trend: the rules no longer weigh it, the
 /// International Patient Summary leaves it out, and an agent's trend over MCP no longer lists it.
 #[tokio::test]
