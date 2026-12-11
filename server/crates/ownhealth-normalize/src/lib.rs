@@ -400,13 +400,45 @@ pub fn bounds_judge(
     value_ucum: Option<&str>,
     value_display: Option<&str>,
 ) -> bool {
-    if let (Some(l), Some(h)) = (low, high)
-        && l >= h
-    {
-        return false;
+    BoundsJudge::default().judge(low, high, basis, value_ucum, value_display)
+}
+
+/// [`bounds_judge`] over many rows: the scale rule is read once for each set of units (the basis
+/// unit, the value's code and its display unit), since reading a unit folds and parses it. A
+/// status of years of labs judges thousands of rows in a handful of units.
+#[derive(Debug, Default)]
+pub struct BoundsJudge {
+    scales: std::collections::HashMap<(Option<String>, Option<String>, Option<String>), bool>,
+}
+
+impl BoundsJudge {
+    /// [`bounds_judge`] of one row.
+    pub fn judge(
+        &mut self,
+        low: Option<Decimal>,
+        high: Option<Decimal>,
+        basis: Option<&RefBasis>,
+        value_ucum: Option<&str>,
+        value_display: Option<&str>,
+    ) -> bool {
+        if let (Some(l), Some(h)) = (low, high)
+            && l >= h
+        {
+            return false;
+        }
+        let Some(basis) = basis else {
+            return true;
+        };
+        let key = (
+            basis.unit.clone(),
+            value_ucum.map(str::to_string),
+            value_display.map(str::to_string),
+        );
+        *self.scales.entry(key).or_insert_with(|| {
+            let value_unit = units::unit_of(value_ucum, value_display);
+            units::same_scale(basis.unit.as_deref(), value_unit.as_deref())
+        })
     }
-    let value_unit = units::unit_of(value_ucum, value_display);
-    basis.is_none_or(|b| units::same_scale(b.unit.as_deref(), value_unit.as_deref()))
 }
 
 /// HL7 ObservationInterpretation from the printed range only: L, N, H, A. None without a range.
@@ -1086,5 +1118,38 @@ mod tests {
         assert_eq!(pick_range_at(&different, None, None), None);
         let words = [band("negative"), band("not detected")];
         assert_eq!(pick_range_at(&words, None, None), None);
+    }
+
+    /// One judge over many rows reads each set of units on its own: a unit judged once never lends
+    /// its answer to another unit, another basis or bounds out of order.
+    #[test]
+    fn one_bounds_judge_over_many_rows_reads_each_unit_alone() {
+        let basis = |unit: Option<&str>| RefBasis {
+            source: BoundsSource::Received,
+            unit: unit.map(str::to_string),
+            lang: "en".into(),
+        };
+        let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
+        let mg = basis(Some("mg/dL"));
+        let mut judge = BoundsJudge::default();
+        for _ in 0..2 {
+            assert!(judge.judge(low, high, Some(&mg), Some("mg/dL"), Some("mg/dL")));
+            assert!(!judge.judge(low, high, Some(&mg), Some("mmol/L"), Some("mmol/L")));
+            assert!(judge.judge(low, high, Some(&mg), None, Some("mg/dl")));
+            assert!(!judge.judge(low, high, Some(&basis(Some("mmol/L"))), Some("mg/dL"), Some("mg/dL")));
+            assert!(!judge.judge(high, low, Some(&mg), Some("mg/dL"), Some("mg/dL")));
+            assert!(judge.judge(low, high, None, Some("mmol/L"), None));
+        }
+        for (b, code, display) in [
+            (Some(&mg), Some("mg/dL"), Some("mg/dL")),
+            (Some(&mg), Some("mmol/L"), Some("mmol/L")),
+            (Some(&mg), None, Some("mg/dl")),
+            (None, Some("mmol/L"), None),
+        ] {
+            assert_eq!(
+                judge.judge(low, high, b, code, display),
+                bounds_judge(low, high, b, code, display),
+            );
+        }
     }
 }
