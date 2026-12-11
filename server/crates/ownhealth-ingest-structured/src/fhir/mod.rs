@@ -1426,6 +1426,8 @@ impl Run<'_> {
         if !member.queued_before_dates {
             payload[VITAL_DATES] = json!(true);
         }
+        // every relative this release maps has had its onsets weighed (a late one is dropped and flagged)
+        payload[ONSET_LIMIT] = json!(true);
         create_item(
             conn,
             &ReviewItemIn {
@@ -1700,6 +1702,10 @@ fn held_src(payload: &Value, user_id: Uuid) -> Result<SrcIn> {
 /// mapper read under 1.0.4's checks, those checks.
 const VITAL_DATES: &str = "vital_dates";
 
+/// Marks a held relative queued by a release that weighs each age at onset against the relative's
+/// age. 1.0.5 wrote `vital_dates` without this check, so its items keep their onsets as they came.
+const ONSET_LIMIT: &str = "onset_limit";
+
 /// A held relative becomes a family_member version (a correction when it changed upstream).
 async fn accept_family_item(
     conn: &mut PgConnection,
@@ -1773,7 +1779,7 @@ async fn accept_family_item(
     let mut member: MemberIn =
         serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;
     member.queued_before_dates = queued_before_dates;
-    member.queued_before_onset_limit = queued_before_dates;
+    member.queued_before_onset_limit = payload.get(ONSET_LIMIT).is_none();
     member.from_file = true;
     let member = if recorded_death_age.is_some() {
         member.normalized_with_recorded_death_age(recorded_death_age)?

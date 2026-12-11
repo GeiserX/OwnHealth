@@ -2684,7 +2684,9 @@ async fn a_held_record_ending_before_it_starts_is_approved_without_the_end() -> 
 }
 
 /// A relative a release before this one held with a condition older than the relative is approved
-/// as it came; the same item queued by this release is refused, naming both ages.
+/// as it came, both from before 1.0.5 (no marker) and from 1.0.5 (`vital_dates` only, which checked
+/// the dates but never the onset); the same item queued by this release (`onset_limit` too) is
+/// refused, naming both ages.
 #[tokio::test]
 async fn a_family_item_held_before_the_onset_limit_is_approved_as_it_came() -> R {
     let env = Env::new().await?;
@@ -2694,7 +2696,7 @@ async fn a_family_item_held_before_the_onset_limit_is_approved_as_it_came() -> R
     let reviewer = fam.user("alex");
     use chrono::Datelike;
     let born = chrono::Utc::now().date_naive().year() - 68;
-    let item = async |tx: &mut PgConnection, id: &str, marked: bool| -> anyhow::Result<Uuid> {
+    let item = async |tx: &mut PgConnection, id: &str, markers: &[&str]| -> anyhow::Result<Uuid> {
         let mut payload = json!({
             "projection": "family_member",
             "member": {
@@ -2707,8 +2709,8 @@ async fn a_family_item_held_before_the_onset_limit_is_approved_as_it_came() -> R
             },
             "resource_type": "FamilyMemberHistory",
         });
-        if marked {
-            payload["vital_dates"] = json!(true);
+        for m in markers {
+            payload[*m] = json!(true);
         }
         Ok(review::create_item(
             tx,
@@ -2722,15 +2724,20 @@ async fn a_family_item_held_before_the_onset_limit_is_approved_as_it_came() -> R
         )
         .await?)
     };
-    let legacy = item(&mut tx, "synthetic-legacy-onset", false).await?;
-    let accepted = review::accept(&mut tx, legacy, reviewer, None).await?;
-    let [row] = accepted.as_slice() else {
-        anyhow::bail!("expected one relative, got {accepted:?}");
-    };
-    let row = ownhealth_core::family::get(&mut tx, *row).await?.expect("the relative");
-    assert_eq!(row.conditions.first().and_then(|c| c.onset_age), Some(99));
+    for (id, markers) in [
+        ("synthetic-legacy-onset", &[][..]),
+        ("synthetic-1-0-5-onset", &["vital_dates"][..]),
+    ] {
+        let held = item(&mut tx, id, markers).await?;
+        let accepted = review::accept(&mut tx, held, reviewer, None).await?;
+        let [row] = accepted.as_slice() else {
+            anyhow::bail!("{id}: expected one relative, got {accepted:?}");
+        };
+        let row = ownhealth_core::family::get(&mut tx, *row).await?.expect("the relative");
+        assert_eq!(row.conditions.first().and_then(|c| c.onset_age), Some(99), "{id}");
+    }
 
-    let current = item(&mut tx, "synthetic-current-onset", true).await?;
+    let current = item(&mut tx, "synthetic-current-onset", &["vital_dates", "onset_limit"]).await?;
     let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
     let refused = review::accept(&mut attempt, current, reviewer, None).await;
     attempt.rollback().await?;

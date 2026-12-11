@@ -1363,16 +1363,29 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
     m.sensitivity = tags.into_iter().collect();
     m.fhir = Some(r.clone());
     m.from_file = true;
+    // An age at onset above the relative's age is the condition's fault, not the dates': it is
+    // dropped and flagged, so the relative waits in review with every date the file holds.
+    m.drop_late_onsets = true;
     match normalized_from_file(
         m,
         completed_years(r.get("deceasedAge")),
         legacy_born_year,
         legacy_death_age,
     ) {
-        Ok(m) => Mapped::Family {
-            member: Box::new(m),
-            checks: Vec::new(),
-        },
+        Ok(m) => {
+            let checks = m
+                .late_onsets
+                .iter()
+                .map(|(onset, age)| Check {
+                    detail: Some(format!("age at onset {onset} is above the relative's age ({age})")),
+                    ..Check::fail("conditions.onset_age", "implausible")
+                })
+                .collect();
+            Mapped::Family {
+                member: Box::new(m),
+                checks,
+            }
+        }
         Err(e) => unmapped(format!("FamilyMemberHistory not readable: {e}")),
     }
 }
@@ -1562,6 +1575,44 @@ mod tests {
         assert_eq!(map_age(json!({"value": -1, "unit": "a", "code": "a"})), (true, None));
         assert_eq!(map_age(json!({"value": -6, "unit": "mo", "code": "mo"})), (true, None));
         assert_eq!(map_age(json!({"value": -10, "unit": "d", "code": "d"})), (true, None));
+    }
+
+    /// An age at onset above the age the relative reached is the condition's fault: the onset goes
+    /// and a failed check holds the relative in review, with the birth and death dates the file
+    /// holds. Dropping the death date instead would let the onset pass against today's age.
+    #[test]
+    fn an_onset_above_the_relative_s_age_is_flagged_and_keeps_the_dates() {
+        let r = json!({
+            "resourceType": "FamilyMemberHistory",
+            "status": "completed",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "FTH"}]},
+            "bornDate": "1930-06-15",
+            "deceasedDate": "2000-06-15",
+            "condition": [{"code": {"coding": [{"system": SNOMED, "code": "22298006"}]},
+                           "onsetAge": {"value": 80, "unit": "a", "code": "a"}}],
+        });
+        let Mapped::Family { member, checks } = family_member_history(&r, Uuid::nil()) else {
+            panic!("not mapped");
+        };
+        assert_eq!(member.born_date.as_deref(), Some("1930-06-15"));
+        assert_eq!(member.death_date.as_deref(), Some("2000-06-15"));
+        assert_eq!(member.death_age, Some(70));
+        assert_eq!(member.conditions.first().map(|c| c.onset_age), Some(None));
+        assert_eq!(
+            checks
+                .iter()
+                .map(|c| (c.name.as_str(), c.ok, c.reason.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![("conditions.onset_age", false, Some("implausible"))]
+        );
+        // an onset within the relative's age passes as it came, with no check
+        let mut ok = r.clone();
+        ok["condition"][0]["onsetAge"]["value"] = json!(60);
+        let Mapped::Family { member, checks } = family_member_history(&ok, Uuid::nil()) else {
+            panic!("not mapped");
+        };
+        assert_eq!(member.conditions.first().and_then(|c| c.onset_age), Some(60));
+        assert!(checks.is_empty());
     }
 
     /// FHIR R4's common age units include weeks, hours and minutes: the same age in any of them

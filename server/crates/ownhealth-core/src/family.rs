@@ -478,6 +478,14 @@ pub struct MemberIn {
     /// Kept apart from `queued_before_dates`, which every correction that keeps the dates also sets.
     #[serde(skip)]
     pub queued_before_onset_limit: bool,
+    /// A relative read from an imported file: a condition whose age at onset is above the relative's
+    /// age loses that age instead of ruling the relative out, so the dates the file holds stay. The
+    /// dropped ages land in `late_onsets` for the importer to flag; the received resource keeps them.
+    #[serde(skip)]
+    pub drop_late_onsets: bool,
+    /// The ages at onset `drop_late_onsets` dropped, each with the relative's age.
+    #[serde(skip)]
+    pub late_onsets: Vec<(i32, i32)>,
     /// A relative read from an imported file, or a correction of one that kept the file's flag
     /// ([`Member::keeps_stated_deceased`]): its deceased flag is what the file states, as in 1.0.4,
     /// so a condition that contributed to death does not set it.
@@ -507,6 +515,8 @@ impl MemberIn {
             fhir: None,
             queued_before_dates: false,
             queued_before_onset_limit: false,
+            drop_late_onsets: false,
+            late_onsets: Vec::new(),
             from_file: false,
         }
     }
@@ -654,9 +664,13 @@ impl MemberIn {
                 && onset > limit
                 && !self.queued_before_onset_limit
             {
-                return invalid(format!(
-                    "conditions: onset_age {onset} is above the relative's age ({limit})"
-                ));
+                if !self.drop_late_onsets {
+                    return invalid(format!(
+                        "conditions: onset_age {onset} is above the relative's age ({limit})"
+                    ));
+                }
+                self.late_onsets.push((onset, limit));
+                c.onset_age = None;
             }
             if c.onset_age.is_none() {
                 c.onset_approx = false;
