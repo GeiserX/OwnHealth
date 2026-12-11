@@ -116,7 +116,8 @@
 		<div class="note">{t('fu_f_authserv_d')}</div>
 	{:else if f.kind === 'folder'}
 		<label>{t('fu_f_path')}<input autocomplete="off" class="p2in mono" bind:value={f.path} placeholder="scans" /></label>
-		<div class="note mono">OWNHEALTH_INBOX_DIR/{f.path.replace(/^\/+|\/+$/g, '') ? f.path.replace(/^\/+|\/+$/g, '') + '/' : ''}{f.profile_id ? '' : '<profile>/'}… · {t('fu_f_path_d')}</div>
+		<!-- in words, as SourceCard shows it: the folder's env var name means nothing to most readers -->
+		<div class="note">{[t('fu_inbox_dir'), f.path.replace(/^\/+|\/+$/g, ''), f.profile_id ? '' : t('fu_f_profile')].filter(Boolean).join(' › ')} · {t('fu_f_path_d')}</div>
 	{:else if f.kind === 'paperless' || f.kind === 'nightscout'}
 		<label>{t('fu_f_url')}<input autocomplete="off" class="p2in mono" type="url" bind:value={f.url} required placeholder={f.kind === 'paperless' ? 'https://paperless.rivera.example' : 'https://ns.rivera.example'} /></label>
 		{#if f.kind === 'paperless'}
