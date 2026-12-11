@@ -17,6 +17,7 @@ pub mod drug;
 pub mod family_records;
 pub mod genome;
 pub mod genome_comparisons;
+pub mod genome_deliveries;
 pub mod imports;
 pub mod observations;
 pub mod page;
@@ -315,6 +316,10 @@ impl ToolSpec {
             output["properties"]["data"] = wearables::data_schema();
         } else if self.name == genome_comparisons::SPEC.name {
             output["properties"]["data"] = genome_comparisons::data_schema();
+        } else if self.name == genome_deliveries::LIST_SPEC.name {
+            output["properties"]["data"] = genome_deliveries::list_data_schema();
+        } else if self.name == genome_deliveries::ASSET_SPEC.name {
+            output["properties"]["data"] = genome_deliveries::asset_data_schema();
         } else if self.name == family_records::SPEC.name {
             output["properties"]["data"] = family_records::data_schema();
         }
@@ -336,12 +341,13 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 22] = [
+pub static REGISTRY: [&ToolSpec; 24] = [
     &imports::APPEND,
     &imports::BEGIN,
     &drug::SPEC,
     &page::SPEC,
     &family_records::SPEC,
+    &genome_deliveries::ASSET_SPEC,
     &genome::FINDINGS_SPEC,
     &status::SPEC,
     &imports::STATUS,
@@ -351,6 +357,7 @@ pub static REGISTRY: [&ToolSpec; 22] = [
     &wearables::SPEC,
     &documents::SPEC,
     &genome_comparisons::SPEC,
+    &genome_deliveries::LIST_SPEC,
     &pending::SPEC,
     &profiles::SPEC,
     &records::SPEC,
@@ -373,6 +380,8 @@ const V2_REGISTRY: &[&ToolSpec] = &[
     &activity::SPEC,
     &wearables::SPEC,
     &genome_comparisons::SPEC,
+    &genome_deliveries::LIST_SPEC,
+    &genome_deliveries::ASSET_SPEC,
     &family_records::SPEC,
 ];
 
@@ -401,6 +410,7 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
         "check_drug" => drug::check_drug(call).await,
         "get_document_page" => page::get_document_page(call).await,
         "get_family_history" => family_records::get_family_history(call).await,
+        "get_genome_asset" => genome_deliveries::get_genome_asset(call).await,
         "get_genome_findings" => genome::get_genome_findings(call).await,
         "get_health_status" => status::get_health_status(call).await,
         "get_source" => source::get_source(call).await,
@@ -408,6 +418,7 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
         "get_trend" => observations::get_trend(call).await,
         "get_wearables" => wearables::get_wearables(call).await,
         "list_genome_comparisons" => genome_comparisons::list_genome_comparisons(call).await,
+        "list_genome_deliveries" => genome_deliveries::list_genome_deliveries(call).await,
         "list_pending_documents" => pending::list_pending_documents(call).await,
         "list_profiles" => profiles::list_profiles(call).await,
         "list_records" => records::list_records(call).await,
@@ -1195,6 +1206,12 @@ async fn run(
         };
         e.resource_type = Some(kind.into());
         e.resource_ids = Some(v2_contract::returned_ids(&data, "items", "id", &audit_record_handles));
+    } else if spec.name == genome_deliveries::LIST_SPEC.name {
+        e.resource_type = Some("genome_delivery".into());
+        e.resource_ids = Some(v2_contract::returned_ids(&data, "items", "id", &audit_record_handles));
+    } else if spec.name == genome_deliveries::ASSET_SPEC.name {
+        e.resource_type = Some("genome_asset".into());
+        e.resource_ids = Some(audit_record_handles.iter().map(|(_, id)| id.to_string()).collect());
     } else if spec.name == family_records::SPEC.name {
         let view = data.get("view").and_then(Value::as_str).unwrap_or("members");
         if view == "patterns" {

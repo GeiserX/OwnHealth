@@ -116,6 +116,18 @@ const SOURCES: &[(&str, Source)] = &[
             Ok(words)
         })
     }),
+    ("genome_deliveries", |_| {
+        Box::pin(async {
+            let mut words = dict_words("gdl_")?;
+            for tool in [
+                &ownhealth_mcp::tools::genome_deliveries::LIST_SPEC,
+                &ownhealth_mcp::tools::genome_deliveries::ASSET_SPEC,
+            ] {
+                words.push(json!({"title": tool.title, "description": tool.description}));
+            }
+            Ok(words)
+        })
+    }),
     ("mcp_v2_profiles", |_| {
         Box::pin(async {
             let tool = &ownhealth_mcp::tools::profiles::SPEC;

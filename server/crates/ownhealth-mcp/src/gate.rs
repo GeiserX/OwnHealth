@@ -323,6 +323,34 @@ pub(crate) async fn hidden_reasons_for(
         need(&mut out, &sid, "read:genome");
     }
 
+    // A genome delivery needs read:genome; each of its files follows the one rule of
+    // `delivery::asset_withheld`, the rule the app applies too.
+    let rows: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(
+        "select src_id, profile_id, null::text from genome_delivery where src_id = any($1)
+         union all select src_id, profile_id, role from genome_asset where src_id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !rows.is_empty() {
+        let lane = lane_gate(perm, gate);
+        for (sid, profile_id, role) in rows {
+            if profile_id != pid {
+                hide(&mut out, &sid, Why::Foreign);
+            }
+            need(&mut out, &sid, "read:genome");
+            match role
+                .as_deref()
+                .and_then(|r| ownhealth_genome::delivery::asset_withheld(r, &lane))
+            {
+                Some(ownhealth_genome::delivery::AssetWithheld::Raw) => need(&mut out, &sid, "read:genome_raw"),
+                Some(ownhealth_genome::delivery::AssetWithheld::Sensitive) => hide(&mut out, &sid, Why::Sensitive),
+                Some(ownhealth_genome::delivery::AssetWithheld::Minor) => hide(&mut out, &sid, Why::Minor),
+                None => {}
+            }
+        }
+    }
+
     let relatives: Vec<(String, Uuid, bool, bool)> = sqlx::query_as(
         "select src_id, profile_id, sensitive, unavailable from family_member_access where src_id = any($1)
          union all
