@@ -450,7 +450,7 @@ test('editing a shared relative submits the revision loaded with the relative', 
 	}
 });
 
-test('a stale shared relative prompts the editor to reopen and review the current version', async ({ page }) => {
+test('a save that lost a race keeps both edits and asks only about the field both people changed', async ({ page }) => {
 	const url = '/api/profiles/alex/family';
 	const created = await page.request.post(url, {
 		data: { relationship: 'GGRFTH', display_name: 'Synthetic relative before conflict', deceased: true, shared: true },
@@ -464,21 +464,30 @@ test('a stale shared relative prompts the editor to reopen and review the curren
 		const relatives = page.getByRole('list', { name: 'Family members' });
 		await relatives.getByRole('button', { name: /Synthetic relative before conflict/ }).click();
 		const form = page.locator('form.drawer');
-		await form.getByLabel('Name (optional)').fill('My draft');
+		await form.getByLabel('Name (optional)').fill('My synthetic draft');
+		// someone else renames the relative and adds a note while the drawer is open
 		const concurrent = await page.request.put(`${url}/${member.id}`, {
-			data: { relationship: 'GGRFTH', deceased: true, display_name: 'Concurrent synthetic correction', shared_revision: member.shared_revision },
+			data: {
+				relationship: 'GGRFTH', deceased: true, display_name: 'Concurrent synthetic correction',
+				notes: 'Concurrent synthetic note', shared_revision: member.shared_revision,
+			},
 		});
 		expect(concurrent.ok()).toBe(true);
 		await form.getByRole('button', { name: 'Save', exact: true }).click();
-		await expect(form.getByRole('alert')).toHaveText('This shared relative changed. Reopen it to review the latest version before saving.');
+		const clash = form.locator('section.clash');
+		await expect(clash.getByRole('heading')).toHaveText('Someone else changed this relative while you were editing');
+		await expect(clash.getByRole('radio', { name: 'Yours: My synthetic draft' })).toBeChecked();
+		await expect(clash.getByRole('radio', { name: 'Theirs: Concurrent synthetic correction' })).not.toBeChecked();
+		await expect(clash).toContainText('They also changed: Notes. Those changes stay.');
 		await expect(form.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
-		await form.getByRole('button', { name: 'Cancel', exact: true }).click();
-		await relatives.getByRole('button', { name: /Concurrent synthetic correction/ }).click();
-		await expect(form.getByLabel('Name (optional)')).toHaveValue('Concurrent synthetic correction');
-		await form.getByLabel('Name (optional)').fill('Reviewed synthetic correction');
-		await form.getByRole('button', { name: 'Save', exact: true }).click();
+		const saved = page.waitForResponse((r) => r.url().endsWith(`${url}/${member.id}`) && r.request().method() === 'PUT');
+		await clash.getByRole('button', { name: 'Save with these choices' }).click();
+		expect((await saved).ok()).toBe(true);
 		await expect(form).toHaveCount(0);
-		await expect(relatives.getByRole('button', { name: /Reviewed synthetic correction/ })).toBeVisible();
+		await expect(relatives.getByRole('button', { name: /My synthetic draft/ })).toBeVisible();
+		const listed = await (await page.request.get(url)).json();
+		const row = listed.items.find((m: { id: string }) => m.id === member.id);
+		expect([row.display_name, row.notes]).toEqual(['My synthetic draft', 'Concurrent synthetic note']);
 	} finally {
 		await page.request.delete(`${url}/${member.id}`, { timeout: 5000 });
 	}
