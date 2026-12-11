@@ -121,6 +121,18 @@ pub fn valid_value(value: Option<f64>) -> bool {
     value.is_none_or(|v| v.is_finite() && v >= 0.0)
 }
 
+fn line_breaks(bytes: &[u8]) -> Vec<usize> {
+    bytes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &byte)| match byte {
+            b'\n' => Some(index + 1),
+            b'\r' if bytes.get(index + 1) != Some(&b'\n') => Some(index + 1),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn parse(bytes: &[u8]) -> std::result::Result<Preview, CsvIssue> {
     if bytes.len() > MAX_BYTES as usize {
         return Err(issue(1, "file", "at most 1 MiB"));
@@ -133,6 +145,16 @@ pub fn parse(bytes: &[u8]) -> std::result::Result<Preview, CsvIssue> {
         return Err(issue(1, "columns", "the columns in the daily CSV template"));
     }
     let indices = indices.map(|index| index.unwrap_or_default());
+    let breaks = line_breaks(bytes);
+    let physical_line = |position: Option<&csv::Position>| {
+        let offset = position.map_or(0, |p| p.byte() as usize);
+        // The reader records its position before it consumes a pending LF or skips blank lines.
+        let skipped = bytes[offset..]
+            .iter()
+            .take_while(|&&byte| matches!(byte, b'\r' | b'\n'))
+            .count();
+        1 + breaks.partition_point(|&start| start <= offset + skipped) as u64
+    };
     let mut metadata = None;
     let mut keys = BTreeSet::new();
     let mut series = Vec::new();
@@ -140,14 +162,8 @@ pub fn parse(bytes: &[u8]) -> std::result::Result<Preview, CsvIssue> {
     let mut missing = 0;
     let mut sensitive = false;
     for record in csv.records() {
-        let record = record.map_err(|err| {
-            issue(
-                err.position().map_or(1, csv::Position::line),
-                "row",
-                "one value per column",
-            )
-        })?;
-        let line = record.position().map_or(2, csv::Position::line);
+        let record = record.map_err(|err| issue(physical_line(err.position()), "row", "one value per column"))?;
+        let line = physical_line(record.position());
         if days.len() == MAX_ROWS {
             return Err(issue(line, "rows", "at most 10,000 data rows"));
         }
@@ -671,5 +687,15 @@ mod tests {
                 .line,
             3
         );
+    }
+
+    #[test]
+    fn csv_cites_physical_lines_after_crlf_and_blank_rows() {
+        let columns = COLUMNS.join(",");
+        let sample = "steps,sum,560,count,Sample phone,apple_health,step-sum,1,null,Europe/Madrid,day,0.25,18,false";
+        let file = format!("{columns}\r\n\r\n2026-03-29,{sample}\r2026-03-30,{sample}\r\n");
+        let preview = parse(file.as_bytes()).expect("CSV uses common line endings");
+        assert_eq!(preview.days[0].day.row, 3);
+        assert_eq!(preview.days[1].day.row, 4);
     }
 }
