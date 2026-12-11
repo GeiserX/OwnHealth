@@ -1139,3 +1139,111 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
     );
     Ok(())
 }
+
+/// The manifest of an export of `profile` and the rows of its `family_claim.ndjson`.
+async fn claim_export(conn: &mut PgConnection, blobs: &BlobStore, profile: Uuid) -> anyhow::Result<(Value, Vec<Value>)> {
+    let mut out = Cursor::new(Vec::new());
+    let manifest = export_profile(conn, blobs, profile, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let rows = ndjson(&read(&mut zip, "ownhealth/family_claim.ndjson")?)?;
+    Ok((manifest, rows))
+}
+
+#[tokio::test]
+async fn an_export_carries_the_open_claims_of_its_shared_relatives_but_not_those_on_withdrawn_files() -> R {
+    use ownhealth_core::family::claims::{self, ClaimIn};
+    use ownhealth_core::family::{self, MemberIn};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut conn = db.pool.acquire().await?;
+    let household = create_rivera_family(&mut conn, "Rivera (claim export)").await?;
+    let alex = household.profile("alex");
+    let actor = household.user("alex");
+    let bytes = b"%PDF-1.4\n%synthetic parish register\n";
+    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), bytes)?;
+    let new_doc = NewDocument::upload(
+        household.household_id,
+        Some(alex),
+        &sha,
+        "application/pdf",
+        bytes.len() as i64,
+    );
+    let source = create_document(&mut conn, &new_doc).await?.id;
+    let mut facts = MemberIn::new(alex, "GGRFTH");
+    facts.deceased = true;
+    facts.born_year = Some(1879);
+    facts.notes = Some("Synthetic parish register".into());
+    let link = family::ancestors::create(
+        &mut conn,
+        &facts,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(actor))
+        }),
+        "person",
+        Some(actor),
+    )
+    .await?;
+    let ancestor = family::get(&mut conn, link.id)
+        .await?
+        .and_then(|member| member.ancestor_id)
+        .expect("shared relative");
+    let file: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_document (ancestor_id, blob_sha256, mime, size_bytes)
+         select $1, blob_sha256, mime, size_bytes from document where id = $2 returning id",
+    )
+    .bind(ancestor)
+    .bind(source)
+    .fetch_one(&mut *conn)
+    .await?;
+    let reported = claims::add(
+        &mut conn,
+        ancestor,
+        &ClaimIn::parse("notes", "reported", None, Some("A synthetic cousin said so"))?,
+        Some(actor),
+        None,
+        true,
+    )
+    .await?;
+    let documented = claims::add(
+        &mut conn,
+        ancestor,
+        &ClaimIn::parse("born", "documented", Some(file), None)?,
+        Some(actor),
+        None,
+        true,
+    )
+    .await?;
+    let withdrawn = claims::add(
+        &mut conn,
+        ancestor,
+        &ClaimIn::parse("born", "disputed", None, None)?,
+        Some(actor),
+        None,
+        true,
+    )
+    .await?;
+    claims::withdraw(&mut conn, ancestor, withdrawn, Some(actor), true).await?;
+
+    let (manifest, rows) = claim_export(&mut conn, &blobs, alex).await?;
+    let ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+    assert_eq!(ids, [json!(reported), json!(documented)], "{rows:?}");
+    assert_eq!(manifest["counts"]["ownhealth/family_claim"], json!(2));
+    assert_eq!(rows[0]["family_member_id"], json!(link.id));
+    assert_eq!(rows[0]["field"], "notes");
+    assert_eq!(rows[0]["note"], "A synthetic cousin said so");
+    assert_eq!(rows[1]["document_id"], json!(file));
+
+    // a withdrawn file takes its claim out of the export
+    sqlx::query("update family_ancestor_document set revoked_at = now() where id = $1")
+        .bind(file)
+        .execute(&mut *conn)
+        .await?;
+    let (manifest, rows) = claim_export(&mut conn, &blobs, alex).await?;
+    let ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+    assert_eq!(ids, [json!(reported)], "{rows:?}");
+    assert_eq!(manifest["counts"]["ownhealth/family_claim"], json!(1));
+    Ok(())
+}
