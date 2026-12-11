@@ -221,6 +221,10 @@ let Some(source) = ownhealth_core::provenance::resolve_src(&mut *conn, id).await
 -- the observation category names
 .filter(|category| matches!(*category, "lab" | "vital" | "wearable"))
 
+== ownhealth-mcp/src/tools/notes.rs
+-- counts which cited sources belong to the profile; reads no label
+let owned: i64 = sqlx::query_scalar("select count(*) from src where id = any($1) and profile_id = $2")
+
 == ownhealth-mcp/src/tools/observations.rs
 -- group comes from RowView::groups, built by issuer::shown_groups, through GroupsShown::group_shown
 insert_some(&mut out, "group", json!(group));
@@ -315,6 +319,8 @@ alias_group: cell(&r, "alias_group").into(),
 -- the owner's export drops a quote's label; the SQL reads note quotes
 obj.shift_remove("label");
 "select to_jsonb(q.*) from note_quote q join note n on n.id = q.note_id \
+-- the SQL reads a note's citations (note, position, source id); the src join only checks the profile
+"select to_jsonb(c.*) from note_source c join note n on n.id = c.note_id \
 
 == ownhealth-ops/src/ips.rs
 -- the IPS export reads the fact row and the source's import ref, never its label

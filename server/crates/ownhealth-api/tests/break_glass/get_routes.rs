@@ -79,6 +79,7 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/next-draw.pdf",
     "/profiles/{p}/notes",
     "/profiles/{p}/notes/{note_id}",
+    "/profiles/{p}/notes/{note_id}/history",
     "/profiles/{p}/observations",
     "/profiles/{p}/pedigree",
     "/profiles/{p}/prevention-answers",
@@ -433,6 +434,7 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     assert!(changed.contains(&("read:labs", "/jobs")));
     assert!(changed.contains(&("read:labs", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}")));
+    assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}/history")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/directives/{directive_id}")));
     assert!(
         missing.is_empty(),

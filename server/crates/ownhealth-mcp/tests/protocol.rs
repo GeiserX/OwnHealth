@@ -127,7 +127,7 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
         .collect();
     reg.sort();
     assert_eq!(names, reg);
-    assert_eq!(names.len(), 22);
+    assert_eq!(names.len(), 25);
     assert!(!names.contains(&"ping".to_string()));
     for t in &tools {
         assert_eq!(t["annotations"]["openWorldHint"], json!(false));
@@ -150,14 +150,25 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
 async fn tools_list_follows_scopes() -> R {
     let w = world().await?;
     let cases: [(&[&str], &[&str]); 6] = [
-        (&["read:summary"], &["get_health_status", "get_source", "list_profiles"]),
+        (
+            &["read:summary"],
+            &[
+                "get_health_status",
+                "get_note",
+                "get_source",
+                "list_notes",
+                "list_profiles",
+            ],
+        ),
         (
             &["read:summary", "read:labs", "read:vitals"],
             &[
                 "get_health_status",
+                "get_note",
                 "get_source",
                 "get_timeline",
                 "list_documents",
+                "list_notes",
                 "list_profiles",
                 "list_records",
                 "search_observations",
@@ -184,9 +195,12 @@ async fn tools_list_follows_scopes() -> R {
                 "check_drug",
                 "get_family_history",
                 "get_import_status",
+                "get_note",
                 "get_source",
                 "get_timeline",
+                "list_care_directives",
                 "list_documents",
+                "list_notes",
                 "list_pending_documents",
                 "list_records",
                 "propose",
@@ -221,10 +235,16 @@ async fn tools_list_follows_the_grant_not_only_the_token() -> R {
     let names = c.tool_names().await?;
     assert_eq!(
         names,
-        ["get_health_status", "get_source", "list_profiles"]
-            .iter()
-            .map(|x| x.to_string())
-            .collect()
+        [
+            "get_health_status",
+            "get_note",
+            "get_source",
+            "list_notes",
+            "list_profiles"
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect()
     );
     let r = c
         .call_tool("search_observations", json!({"profile": "alex", "query": "ldl"}))
