@@ -12,6 +12,7 @@
 pub mod activity;
 pub mod care_plans;
 pub mod change;
+pub mod doc_ref;
 pub mod documents;
 pub mod drug;
 pub mod family_records;
@@ -336,9 +337,10 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 22] = [
+pub static REGISTRY: [&ToolSpec; 23] = [
     &imports::APPEND,
     &imports::BEGIN,
+    &imports::CANCEL,
     &drug::SPEC,
     &page::SPEC,
     &family_records::SPEC,
@@ -365,6 +367,7 @@ const V2_REGISTRY: &[&ToolSpec] = &[
     &documents::SPEC,
     &imports::APPEND,
     &imports::BEGIN,
+    &imports::CANCEL,
     &imports::STATUS,
     &imports::SUBMIT,
     &profiles::SPEC,

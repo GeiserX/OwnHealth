@@ -124,6 +124,17 @@ pub static SUBMIT: ToolSpec = spec(
     false,
 );
 
+pub static CANCEL: ToolSpec = spec(
+    "cancel_import",
+    "Cancel a document import",
+    "Discard a transfer you started with this token that is not submitted yet: its staged bytes are \
+     erased and its staging slot is free at once. Use it after a checksum or format error, or for a file \
+     you no longer want to send, then start again with begin_import. Cancelling twice gives the same answer. \
+     A submitted transfer stays in Import & review until a person decides it.",
+    status_schema,
+    false,
+);
+
 pub static STATUS: ToolSpec = spec(
     "get_import_status",
     "Check a document import",
@@ -137,7 +148,7 @@ pub static STATUS: ToolSpec = spec(
 pub fn is_transfer(name: &str) -> bool {
     matches!(
         name,
-        "begin_import" | "append_import_chunk" | "submit_import" | "get_import_status"
+        "begin_import" | "append_import_chunk" | "submit_import" | "get_import_status" | "cancel_import"
     )
 }
 
@@ -175,18 +186,24 @@ fn transfer_error(error: TransferError) -> super::Fail {
         }
         TransferError::BadInput => ("bad_input", "Check filename, bytes and sha256 in the input schema."),
         TransferError::TooLarge => ("bad_input", "Check the declared bytes and the bytes_base64 chunk size."),
-        TransferError::Quota => ("staging_quota", "Finish an open transfer or wait for one to expire."),
+        TransferError::Quota => (
+            "staging_quota",
+            "Each token holds four transfers. Discard an unsubmitted one with cancel_import, or submit it; \
+             an unsubmitted transfer also frees its slot 24 hours after begin_import. A submitted transfer \
+             counts until a person decides it in Import & review.",
+        ),
         TransferError::Incomplete => (
             "bad_input",
             "Send the remaining bytes from next_offset before submitting.",
         ),
         TransferError::Checksum => (
             "bad_input",
-            "Start a new transfer using the SHA-256 of the complete file.",
+            "Discard this transfer with cancel_import, then start a new one with the SHA-256 of the complete file.",
         ),
         TransferError::Unsupported => (
             "bad_input",
-            "Set format to pdf, image (PNG or JPEG), fhir_json, fhir_ndjson or ccda and send matching bytes.",
+            "Discard this transfer with cancel_import, then begin again with format pdf, image (PNG or JPEG), \
+             fhir_json, fhir_ndjson or ccda and matching bytes.",
         ),
         TransferError::Submitted => ("bad_input", "Check the submitted transfer with get_import_status."),
     };
@@ -318,6 +335,12 @@ pub(super) async fn write(
     let id = (tool != BEGIN.name)
         .then(|| uuid(&call.args, "transfer_id"))
         .transpose()?;
+    if let Some(id) = id.filter(|_| tool == CANCEL.name) {
+        import_transfer::cancel(call.conn, &access, id)
+            .await
+            .map_err(transfer_error)?;
+        return answer(json!({"transfer_id": id, "status": "cancelled"}));
+    }
     let submit = match id {
         Some(id) if tool == APPEND.name => {
             import_transfer::check_owner(call.conn, &access, id)

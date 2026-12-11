@@ -1022,6 +1022,81 @@ async fn copied_journal_notes_keep_their_recorded_time() -> R {
 }
 
 #[tokio::test]
+async fn a_note_correction_replaces_only_the_note_the_agent_saw() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let row = observation(&w, json!({"alias_group": "synthetic_two_notes"}), source.clone()).await?;
+    attach_journal(
+        &w,
+        &row.src_id,
+        "Synthetic first note",
+        Some(source.clone().into()),
+        false,
+    )
+    .await?;
+    attach_journal(
+        &w,
+        &row.src_id,
+        "Synthetic second note",
+        Some(source.clone().into()),
+        false,
+    )
+    .await?;
+    let queued = propose_correction(&mcp, row.id, json!({"note": "Synthetic fixed note"}))
+        .await?
+        .ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review");
+    let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
+    let payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(proposal)
+        .fetch_one(&w.db.pool)
+        .await?;
+    // the reviewer sees the text the replacement overwrites
+    assert_eq!(payload["previous_fields"]["note"], "Synthetic second note");
+    attach_journal(
+        &w,
+        &row.src_id,
+        "Synthetic late note",
+        Some(source.clone().into()),
+        false,
+    )
+    .await?;
+    let saved = accept_correction(&w, queued).await?;
+    let notes: Vec<String> = sqlx::query_scalar(
+        "select n.body from note n join observation o on o.src_id = n.attach_to \
+         where o.id = $1 and n.status = 'current' order by n.body",
+    )
+    .bind(saved)
+    .fetch_all(&w.db.pool)
+    .await?;
+    assert_eq!(
+        notes,
+        ["Synthetic first note", "Synthetic fixed note", "Synthetic late note"]
+    );
+
+    // the note was edited while the proposal waited: approval refuses instead of overwriting it
+    let row = observation(&w, json!({"alias_group": "synthetic_edited_note"}), source.clone()).await?;
+    attach_journal(
+        &w,
+        &row.src_id,
+        "Synthetic original note",
+        Some(source.clone().into()),
+        false,
+    )
+    .await?;
+    let queued = propose_correction(&mcp, row.id, json!({"note": null})).await?.ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review");
+    sqlx::query("update note set status = 'superseded' where attach_to = $1")
+        .bind(&row.src_id)
+        .execute(&w.db.pool)
+        .await?;
+    attach_journal(&w, &row.src_id, "Synthetic edited note", Some(source.into()), false).await?;
+    assert!(accept_correction(&w, queued).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_correction_refuses_a_number_the_report_parser_reads_otherwise() -> R {
     let w = world().await?;
     // the correction reads the value in the token's language
@@ -1949,5 +2024,70 @@ async fn a_rename_correction_with_same_value_and_unit_refreshes_canonical_units(
     assert_eq!(saved2.unit_ucum.as_deref(), Some("mg/dL"));
     assert_eq!(saved2.unit_canonical.as_deref(), Some("mg/dL"));
     assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
+    Ok(())
+}
+
+fn text_of(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| value["text"].as_str())
+}
+
+#[tokio::test]
+async fn a_catalogue_document_links_as_a_label_and_opens_from_the_record() -> R {
+    let w = world().await?;
+    let prefix = w.doc_id.simple().to_string()[..8].to_string();
+    for mode in ["full", "pseudonymous"] {
+        let mcp = w
+            .connect(
+                &w.token(Tok {
+                    identity_mode: mode,
+                    ..Tok::default()
+                })
+                .await?,
+            )
+            .await?;
+        let docs = mcp.call("list_documents", json!({"profile": "alex"})).await?.ok();
+        let doc = docs["data"]["documents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["doc_id"].as_str())
+            .find(|d| d.ends_with(&prefix))
+            .ok_or_else(|| anyhow::anyhow!("{mode}: catalogue entry in {docs}"))?
+            .to_string();
+        let name = format!("Synthetic labelled medicine {mode}");
+        let queued = mcp
+            .call(
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "medication", "op": "add",
+                    "fields": {"name": name, "label_document_id": doc}
+                }),
+            )
+            .await?
+            .ok();
+        assert_eq!(queued["data"]["status"], "queued_for_review", "{mode}");
+        accept_correction(&w, queued).await?;
+        let listed = mcp
+            .call("list_records", json!({"profile": "alex", "kind": "medication"}))
+            .await?
+            .ok();
+        let record = listed["data"]["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| text_of(&r["fields"]["name"]) == Some(name.as_str()))
+            .ok_or_else(|| anyhow::anyhow!("{mode}: new medication in {listed}"))?;
+        let label = record["fields"]["label_document_ids"][0]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("{mode}: label in {record}"))?
+            .to_string();
+        // the record's own reference opens the page, as the catalogue's does
+        for reference in [label.as_str(), doc.as_str()] {
+            let page = mcp
+                .call_tool("get_document_page", json!({"doc_id": reference, "page": 1}))
+                .await?;
+            assert!(!page.is_error, "{mode} {reference}: {}", page.text);
+        }
+    }
     Ok(())
 }

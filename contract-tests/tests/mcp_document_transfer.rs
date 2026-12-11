@@ -34,6 +34,7 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
         "append_import_chunk",
         "submit_import",
         "get_import_status",
+        "cancel_import",
     ] {
         assert!(tools.iter().any(|tool| tool == name), "{name} missing");
     }
@@ -339,6 +340,32 @@ async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::R
             .as_str()
             .is_some_and(|m| m.contains("checksum"))
     );
+
+    // The two rejected files hold two of the token's four slots. Fill the rest: the next begin is
+    // refused, and its remedy names cancel_import.
+    let mut fill = declare.clone();
+    for request in [
+        "1cda8b4d-f67c-4ecf-a384-bba5d3fccf74",
+        "1cda8b4d-f67c-4ecf-a384-bba5d3fccf75",
+    ] {
+        fill["request_id"] = json!(request);
+        mcp.ok("begin_import", fill.clone()).await?;
+    }
+    fill["request_id"] = json!("1cda8b4d-f67c-4ecf-a384-bba5d3fccf76");
+    let full = mcp.call("begin_import", fill.clone()).await?;
+    assert_eq!(full.code(), Some("staging_quota"));
+    assert!(full.sc.to_string().contains("cancel_import"), "{}", full.sc);
+    // Cancelling the checksum failure frees its slot at once; cancelling again is the same answer.
+    let cancel = json!({"profile": profile, "transfer_id": id});
+    for _ in 0..2 {
+        let cancelled = mcp.ok("cancel_import", cancel.clone()).await?;
+        assert_eq!(cancelled["data"]["status"], "cancelled");
+    }
+    assert_eq!(
+        mcp.call("get_import_status", cancel).await?.code(),
+        Some("unknown")
+    );
+    mcp.ok("begin_import", fill).await?;
     Ok(())
 }
 

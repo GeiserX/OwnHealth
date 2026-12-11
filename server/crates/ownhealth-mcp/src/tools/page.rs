@@ -22,9 +22,7 @@ use ownhealth_core::documents::document_is_sensitive;
 pub use ownhealth_core::documents::page_words::lines;
 use ownhealth_core::text::untrusted;
 use ownhealth_ingest_pdf::Word;
-use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::sync::LazyLock;
 use uuid::Uuid;
 
 use super::{Answer, Call, ToolResult, ToolSpec};
@@ -38,16 +36,12 @@ pub const IMAGE_DPI: f64 = 150.0;
 pub const IMAGE_MAX_PX: u32 = 1600;
 pub const DEFAULT_PAGES_PER_DAY: i64 = 300;
 
-#[allow(clippy::unwrap_used)] // a literal
-// The pattern is a source literal.
-static DOC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^doc_[0-9a-z-]+_([0-9a-f]{8})$").unwrap());
-
 fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "doc_id": {"type": "string", "minLength": 1, "maxLength": 64,
-                       "description": "A doc_id from list_pending_documents or any other answer."},
+                       "description": "A doc_id from list_documents, list_pending_documents or any other answer, or a record's label_document_ids entry."},
             "page": {"type": "integer", "minimum": 1, "maximum": 10000},
             "include": {"type": "array", "items": {"enum": ["words", "image"]}, "uniqueItems": true,
                         "default": ["words"]},
@@ -101,24 +95,24 @@ async fn find(call: &mut Call<'_>, raw: &str) -> ToolResult<Option<Doc>> {
         Vec<u8>,
     );
     let cols = "select id, profile_id, collected_at, pages, mime, blob_sha256 from document";
-    let rows: Vec<Row> = if let Ok(u) = Uuid::parse_str(raw) {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{cols} where id = $1 and status = 'active'"
-        )))
-        .bind(u)
-        .fetch_all(&mut *call.conn)
-        .await?
-    } else if let Some(m) = DOC_RE.captures(raw) {
-        // a handle names 8 hex digits; it must name exactly one document this token can reach
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{cols} where replace(id::text, '-', '') like $1 and status = 'active' order by created_at"
-        )))
-        .bind(format!("{}%", &m[1]))
-        .fetch_all(&mut *call.conn)
-        .await?
-    } else {
+    // every reference form another answer hands out; it must name exactly one document this token reaches
+    let Some(household) = call.principal.household_id else {
         return Ok(None);
     };
+    let ids = super::doc_ref::candidates(
+        &mut *call.conn,
+        &call.rt.settings.secret_key,
+        call.principal,
+        raw,
+        super::doc_ref::Within::Household(household),
+    )
+    .await?;
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{cols} where id = any($1) order by created_at, id"
+    )))
+    .bind(&ids)
+    .fetch_all(&mut *call.conn)
+    .await?;
     let mut reachable = Vec::new();
     for (id, profile_id, collected_at, pages, mime, blob) in rows {
         let Some(profile_id) = profile_id else { continue };

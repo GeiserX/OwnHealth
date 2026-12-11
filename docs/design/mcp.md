@@ -593,7 +593,7 @@ Purpose: the only write tool. The agent proposes; OwnHealth validates; a person 
 
 | Field | Value |
 |---|---|
-| Annotations | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` (a retry from the same token with the same resolved profile, `kind`, payload and `based_on` returns the same proposal; a call from another token, or with different `based_on`, creates its own review item; the authorization check runs first), `openWorldHint: false` |
+| Annotations | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` (with a `request_id`, a retry from the same token with the same resolved profile, `kind`, payload and `based_on` returns the first answer and the proposal's current `review_status`, after a decision too; without one, a retry matches only a proposal that is still open; a call from another token, or with different `based_on`, creates its own review item; the authorization check runs first), `openWorldHint: false` |
 | Budget | 1k |
 | Limits | Per-day and per-call caps in section 9.4 |
 
@@ -602,7 +602,7 @@ Input:
 ```json
 {"type":"object","properties":{
   "profile":{"type":"string"},
-  "kind":{"enum":["observations","note","finding_status","medication"]},
+  "kind":{"enum":["observations","note","medication"]},
   "payload":{"type":"object"},
   "based_on":{"type":"array","items":{"type":"string"},"description":"src or doc ids the agent read"}},
  "required":["kind","payload"],"additionalProperties":false}
@@ -614,7 +614,7 @@ Payload per kind:
 |---|---|---|
 | `observations` | `{doc_id, rows:[{name, value, unit, range?, date, page, bbox?}]}` | LOINC resolves; UCUM unit parses and converts; value within plausible bounds for the analyte; **value grounded in the page word layer** (fuzzy, decimal-separator tolerant; gives the bbox); date inside the document's date range |
 | `note` | `{text, attach_to?: src_id\|"status", lang}` | Length cap 4k chars; stored as `author_kind: agent` |
-| `finding_status` | `{finding_id, verification?: "confirmed"\|"provisional", lifecycle?: "retracted", reason, evidence_src?}` | Finding exists; transition allowed (verification is separate from the lifecycle, section 3) |
+| `finding_status` | Refused before the queue: no writer applies a genome finding status. Propose a note attached to the finding's src id instead. | — |
 | `medication` | `{action: "start"\|"stop"\|"change", name, kind?: "medication"\|"supplement", dose?, schedule?, prescriber?, date, reason?}` | Drug name resolves or is kept as free text with a limitation |
 
 Example:

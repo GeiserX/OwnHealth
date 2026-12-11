@@ -221,6 +221,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
         [
             "append_import_chunk",
             "begin_import",
+            "cancel_import",
             "check_drug",
             "get_document_page",
             "get_family_history",
@@ -358,6 +359,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
             &[
                 "append_import_chunk",
                 "begin_import",
+                "cancel_import",
                 "check_drug",
                 "get_family_history",
                 "get_import_status",

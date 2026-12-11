@@ -168,3 +168,81 @@ async fn change_sets_the_schedule_and_keeps_the_rest() -> R {
     assert_eq!(prev["status_reason"], "agent proposal stop: symptoms resolved");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_stop_by_name_changes_only_the_named_medication() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    for (name, kind, strength) in [
+        ("ExampleMed", "medication", "10 mg"),
+        ("ExampleMed XR", "medication", "50 mg"),
+        ("Synthetiprazole", "medication", "10 mg"),
+        ("Synthetiprazole", "medication", "20 mg"),
+        ("Samplezinc", "medication", "5 mg"),
+        ("Samplezinc", "supplement", "5 mg"),
+    ] {
+        add_record_json(
+            &mut conn,
+            "medication",
+            json!({"profile_id": alex, "kind": kind, "name": name, "strength": strength, "started": "2026-04-01"}),
+            alex,
+        )
+        .await?;
+    }
+    drop(conn);
+    let c = w.connect(&w.tok().await?).await?;
+    let stop = |name: &str, kind: Option<&str>| {
+        let mut payload = json!({"action": "stop", "name": name, "date": "2026-11-01"});
+        if let Some(kind) = kind {
+            payload["kind"] = json!(kind);
+        }
+        json!({"profile": "alex", "kind": "medication", "payload": payload})
+    };
+    let pool = &w.db.pool;
+    let current = |name: &'static str| async move {
+        sqlx::query_scalar::<_, String>(
+            "select med_status || ':' || kind from medication_statement \
+             where profile_id = $1 and name = $2 and status = 'current' order by kind, strength",
+        )
+        .bind(alex)
+        .bind(name)
+        .fetch_all(pool)
+        .await
+    };
+
+    // the exact name wins over the shorter name that sorts first
+    let xr = c.call_tool("propose", stop("ExampleMed XR", None)).await?.ok();
+    assert_eq!(xr["data"]["checks"][0]["ok"], true, "{xr}");
+    assert_eq!(xr["data"]["matched"]["name"]["text"], "ExampleMed XR", "{xr}");
+    assert!(xr["data"]["matched"]["version"].is_string(), "{xr}");
+    accept(&w, &xr).await?;
+    assert_eq!(current("ExampleMed XR").await?, ["stopped:medication"]);
+    assert_eq!(current("ExampleMed").await?, ["active:medication"]);
+
+    // two rows with the same name, or a same-name supplement, are ambiguous: nothing is picked
+    for (name, kind) in [("Synthetiprazole", None), ("Samplezinc", None)] {
+        let a = c.call_tool("propose", stop(name, kind)).await?.ok();
+        assert_eq!(a["data"]["checks"][0]["ok"], false, "{a}");
+        assert_eq!(a["data"]["checks"][0]["reason"], "conflict", "{a}");
+        assert!(a["data"]["matched"].is_null(), "{a}");
+        assert!(accept(&w, &a).await.is_err());
+    }
+    assert_eq!(
+        current("Synthetiprazole").await?,
+        ["active:medication", "active:medication"]
+    );
+
+    // the kind tells the medication from the supplement
+    let zinc = c
+        .call_tool("propose", stop("Samplezinc", Some("supplement")))
+        .await?
+        .ok();
+    assert_eq!(zinc["data"]["checks"][0]["ok"], true, "{zinc}");
+    accept(&w, &zinc).await?;
+    assert_eq!(
+        current("Samplezinc").await?,
+        ["active:medication", "stopped:supplement"]
+    );
+    Ok(())
+}
