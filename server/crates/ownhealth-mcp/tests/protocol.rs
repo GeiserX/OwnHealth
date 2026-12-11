@@ -127,13 +127,16 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
         .collect();
     reg.sort();
     assert_eq!(names, reg);
-    assert_eq!(names.len(), 17);
+    assert_eq!(names.len(), 22);
     assert!(!names.contains(&"ping".to_string()));
     for t in &tools {
         assert_eq!(t["annotations"]["openWorldHint"], json!(false));
         assert_eq!(
             t["annotations"]["readOnlyHint"],
-            json!(t["name"] != "propose" && t["name"] != "propose_change")
+            json!(!matches!(
+                t["name"].as_str(),
+                Some("append_import_chunk" | "begin_import" | "propose" | "propose_change" | "submit_import")
+            ))
         );
         let blob = format!("{}{}", t["name"].as_str().unwrap_or_default(), dumps(&t["inputSchema"])).to_lowercase();
         assert!(!FORBIDDEN_WORDS.iter().any(|w| blob.contains(w)), "{}", t["name"]);
@@ -154,6 +157,7 @@ async fn tools_list_follows_scopes() -> R {
                 "get_health_status",
                 "get_source",
                 "get_timeline",
+                "list_documents",
                 "list_profiles",
                 "list_records",
                 "search_observations",
@@ -175,14 +179,19 @@ async fn tools_list_follows_scopes() -> R {
         (
             &["read:records", "write:propose"],
             &[
+                "append_import_chunk",
+                "begin_import",
                 "check_drug",
                 "get_family_history",
+                "get_import_status",
                 "get_source",
                 "get_timeline",
+                "list_documents",
                 "list_pending_documents",
                 "list_records",
                 "propose",
                 "propose_change",
+                "submit_import",
             ],
         ),
         (
