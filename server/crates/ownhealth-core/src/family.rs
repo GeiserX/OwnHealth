@@ -1975,12 +1975,21 @@ async fn plan_edge_moves(
     new_member_id: Uuid,
     lock: bool,
 ) -> Result<Vec<(FamilyEdge, EdgeMove)>> {
-    let rows: Vec<FamilyEdge> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select {EDGE_COLUMNS} from family_edge \
-         where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) \
-         order by recorded_at, id{}",
-        if lock { " for update" } else { "" }
-    )))
+    // two whole statements, so the profile lock guard reads the lock clause where it stands
+    let sql = if lock {
+        format!(
+            "select {EDGE_COLUMNS} from family_edge \
+             where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) \
+             order by recorded_at, id for update"
+        )
+    } else {
+        format!(
+            "select {EDGE_COLUMNS} from family_edge \
+             where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) \
+             order by recorded_at, id"
+        )
+    };
+    let rows: Vec<FamilyEdge> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
     .bind(profile_id)
     .bind(old_member_id)
     .fetch_all(&mut *conn)
