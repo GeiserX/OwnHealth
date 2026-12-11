@@ -420,11 +420,11 @@ async fn load_points(
     let sql = format!(
         "select o.id, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_cmp, o.value_canonical, o.unit_canonical, \
          o.printed_value, o.printed_unit, o.unit_ucum, o.printed_ref_range, o.ref_low, o.ref_high, \
-         nullif(o.ref_basis, 'null') as ref_basis, \
+         nullif(to_jsonb(o) -> 'ref_basis', 'null') as ref_basis, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
          cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, s.import_ref, d.provider_name as lab, \
          case when s.kind = 'fhir_import' \
-              then coalesce(nullif(o.source_fhir, 'null'), o.fhir) end as source_fhir \
+              then coalesce(nullif(to_jsonb(o) -> 'source_fhir', 'null'), o.fhir) end as source_fhir \
          from observation o join src s on s.id = o.src_id left join document d on d.id = o.document_id \
          where {} order by o.effective_at, o.recorded_at, o.id",
         where_.join(" and ")
@@ -454,7 +454,8 @@ async fn load_points(
         let printed: Option<String> = r.try_get("printed_flag")?;
         let interpretation: Option<String> = r.try_get("interpretation")?;
         let effective: DateTime<Utc> = r.try_get("effective_at")?;
-        // stored bounds that cannot judge the value (another scale, out of order) assess nothing
+        // stored bounds that cannot judge the value (another scale, out of order) assess nothing; the
+        // basis is read through the row so a schema from before migration 1394 reads as no basis
         let basis: Option<sqlx::types::Json<ownhealth_normalize::RefBasis>> = r.try_get("ref_basis")?;
         // the value's unit is read as its writer read it: the code a FHIR source (or its reviewer)
         // gave, else the display
