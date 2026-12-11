@@ -1197,13 +1197,21 @@ const UP: [&str; 6] = ["up", "-d", "app", "ow-app", "ow-worker", "ow-beat"];
 /// The quickstart's step that gives the app's user (10001) its watched folder and keyring folder, run
 /// as root in the app's own container: on Linux, Docker Desktop and colima alike. Without it Docker
 /// makes `keyring/<project>` as root, and /readyz fails (`keyring_unusable`). `-R` on the keyring
-/// only: a keyring.json or lock file a restore left there as root must change owner too.
-const FOLDERS: [&str; 10] = [
+/// only: a keyring.json or lock file a restore left there as root must change owner too. The homelab
+/// app drops every capability, so root needs three back for this one run: CHOWN, FOWNER (chmod a
+/// folder 10001 owns) and DAC_OVERRIDE (walk a keyring folder that is already 0700, on a rerun).
+const FOLDERS: [&str; 16] = [
     "run",
     "--rm",
     "--no-deps",
     "--user",
     "0",
+    "--cap-add",
+    "CHOWN",
+    "--cap-add",
+    "FOWNER",
+    "--cap-add",
+    "DAC_OVERRIDE",
     "--entrypoint",
     "sh",
     "app",
@@ -1214,7 +1222,8 @@ const FOLDERS: [&str; 10] = [
 /// The docs give the same command the live test runs.
 #[test]
 fn the_quickstart_gives_the_app_its_folders_with_the_tested_command() -> R {
-    let command = format!("docker compose {} '{}'", FOLDERS[..9].join(" "), FOLDERS[9]);
+    let (script, args) = FOLDERS.split_last().expect("FOLDERS is not empty");
+    let command = format!("docker compose {} '{script}'", args.join(" "));
     for doc in ["docs/quickstart.md", "README.md"] {
         let text = std::fs::read_to_string(root().join(doc))?;
         assert!(text.contains(&command), "{doc} lacks `{command}`");
@@ -1265,6 +1274,8 @@ fn bring_up(case: &str, compose: &Path, env_file: &Path, extra: &str) -> R {
     };
     // OwnHealth runs before the profile is on
     std::fs::write(dir.join(".env"), &env)?;
+    project.ok(&FOLDERS)?;
+    // again, as after a restore or a second read of the quickstart: the keyring is now 0700 and 10001's
     project.ok(&FOLDERS)?;
     project.ok(&["up", "-d", "--wait", "app"])?;
     let before = project.service("app")?;

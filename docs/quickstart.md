@@ -20,7 +20,7 @@ openssl rand -hex 48     # paste as OWNHEALTH_SECRET_KEY in .env
 mkdir -m 700 secrets && openssl rand -base64 32 | tr -d '\n' > secrets/secrets_key && chmod 644 secrets/secrets_key
                          # seals every profile's files and inbox secrets: keep a copy with your backups
 mkdir -p inbox keyring/ownhealth   # the watched folder, and the profile keys: never version keyring/
-docker compose run --rm --no-deps --user 0 --entrypoint sh app -c 'chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring'
+docker compose run --rm --no-deps --user 0 --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE --entrypoint sh app -c 'chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring'
                          # the app runs as user 10001: this gives it both folders. It works on Linux,
                          # Docker Desktop and colima, where `sudo chown` on the Mac never reaches the VM
 docker compose up -d
@@ -80,7 +80,7 @@ To see every screen with data before you import your own, start a throwaway copy
 
 ```sh
 mkdir -p keyring/ownhealth-demo
-docker compose -p ownhealth-demo run --rm --no-deps --user 0 --entrypoint sh app -c 'chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring'
+docker compose -p ownhealth-demo run --rm --no-deps --user 0 --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE --entrypoint sh app -c 'chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring'
 OWNHEALTH_DEMO=1 OWNHEALTH_DEV_AUTH=1 OWNHEALTH_HTTP_PORT=8081 docker compose -p ownhealth-demo up -d
 ```
 
