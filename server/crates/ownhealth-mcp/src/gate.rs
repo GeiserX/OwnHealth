@@ -592,11 +592,14 @@ pub async fn page_refusal(
             GenomeDocumentRefusal::Consent => PageRefusal::Sensitive,
         }));
     }
-    let src_ids: Vec<String> = sqlx::query_scalar("select id from src where document_id = $1 and page_no = $2")
-        .bind(document_id)
-        .bind(page_no)
-        .fetch_all(&mut *conn)
-        .await?;
+    let sources: Vec<(String, bool)> = sqlx::query_as(
+        "select id, (import_ref like 'archive:%' and import_ref not like 'archive:review:%') is true
+         from src where document_id = $1 and page_no = $2",
+    )
+    .bind(document_id)
+    .bind(page_no)
+    .fetch_all(&mut *conn)
+    .await?;
     // rows read from the page that wait in the review queue are on the page too
     let queued: Vec<Option<Value>> = sqlx::query_scalar(
         "select payload->'observation' from review_item where document_id = $1 and status = 'open' \
@@ -606,7 +609,8 @@ pub async fn page_refusal(
     .bind(page_no.to_string())
     .fetch_all(&mut *conn)
     .await?;
-    let unextracted = src_ids.is_empty() && queued.is_empty();
+    // Sidecar links are evidence for their selected facts. They do not index the rest of the page.
+    let unextracted = sources.iter().all(|(_, sidecar)| *sidecar) && queued.is_empty();
     if unextracted || page_pending(&mut *conn, document_id, page_no).await? {
         let missing: Vec<String> = PAGE_ALL_SCOPES
             .iter()
@@ -622,8 +626,8 @@ pub async fn page_refusal(
         if !gate.include_sensitive {
             return Ok(Some(PageRefusal::Sensitive));
         }
-        return Ok(None);
     }
+    let src_ids: Vec<_> = sources.into_iter().map(|(id, _)| id).collect();
     let mut reasons: Vec<Why> = hidden_reasons(&mut *conn, perm, gate, &src_ids)
         .await?
         .into_values()

@@ -206,6 +206,21 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     };
     // never a refusal: a zone Postgres does not know, even by its current name, is no zone
     let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
+    if archive_permission.is_some() {
+        for file in &files {
+            let (filename, path) = (file.filename.clone(), file.path.clone());
+            let result =
+                tokio::task::spawn_blocking(move || ownhealth_core::documents::check_archive_spool(&filename, &path))
+                    .await
+                    .map_err(|error| Error::Other(error.into()))?;
+            match result {
+                Err(Error::Upload(message)) => {
+                    return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_file", message).into());
+                }
+                other => other?,
+            }
+        }
+    }
     let mut stored = Vec::with_capacity(files.len());
     for f in &files {
         let blobs = rt.blobs.clone();

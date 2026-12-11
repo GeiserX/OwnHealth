@@ -169,7 +169,7 @@
 								{#if canWrite && d.status !== 'retracted'}<button class="btn sm no" onclick={() => { retracting = retracting === d.id ? null : d.id; reason = ''; actionError = null; }} aria-expanded={retracting === d.id}>{t('i2_retract')}</button>{/if}
 							</td>
 						</tr>
-						{#if showingFacts === d.id}
+						{#if d.status === 'active' && showingFacts === d.id}
 							<tr><td colspan="7"><DocumentFacts id={d.id} name={plain(d.filename)} /></td></tr>
 						{/if}
 						{#if retracting === d.id}

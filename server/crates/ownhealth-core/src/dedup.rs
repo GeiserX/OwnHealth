@@ -650,13 +650,13 @@ pub async fn same_manual_observations(
     obs: &ObservationIn,
     precision: &str,
 ) -> Result<Vec<crate::observations::Observation>> {
+    lock_manual_entry(&mut *conn, obs.profile_id, &obs.alias_group).await?;
     let midnight = obs.effective_at.with_timezone(&Utc).time() == chrono::NaiveTime::MIN;
     if precision == crate::observations::EffectivePrecision::Date.as_str()
         || (precision == crate::observations::EffectivePrecision::Unspecified.as_str() && midnight)
     {
         return Ok(Vec::new());
     }
-    lock_manual_entry(&mut *conn, obs.profile_id, &obs.alias_group).await?;
     Ok(sqlx::query_as(
         "select * from observation where profile_id = $1 and alias_group = $2 and status = 'current' \
            and document_id is null and source_kind = 'self_reported' \

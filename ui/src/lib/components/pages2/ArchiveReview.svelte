@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { approveArchive, previewArchive, type ArchiveRow, type ArchiveOutcome } from '#lib/api/archive';
-	import { documentFileUrl, getReviewItem } from '#lib/api';
+	import { documentFileUrl, getReviewItem, rejectReview } from '#lib/api';
 	import { Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import ReviewRowEditor from './ReviewRowEditor.svelte';
+	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 
 	let { id, name, person, ondone }: { id: string; name: string; person: string; ondone: () => void } = $props();
 	const data = new Loader<Awaited<ReturnType<typeof previewArchive>>>();
@@ -19,22 +20,23 @@
 	let editing = $state<string>();
 	const observation = $derived(candidate.data?.payload.observation as Record<string, string | number | null> | undefined);
 	let selected = $state<string>();
+	let rejecting = $state(false);
+	let reason = $state('');
 	let busy = $state(false);
 	let error = $state(false);
 	let accepted = $state<number>();
 	function load() { return data.run(() => previewArchive(id), id); }
 	$effect(() => { void id; void load(); });
 
-	async function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>) {
-		const version = data.data?.version;
-		if (busy || !version) return;
+	async function decide(action: () => Promise<number | undefined>) {
+		if (busy) return;
 		busy = true;
 		error = false;
 		try {
-			const result = await approveArchive(id, version, row?.key, target, edits);
-			accepted = result.accepted;
+			accepted = await action();
 			selected = undefined;
 			editing = undefined;
+			rejecting = false;
 			await load();
 			ondone();
 		} catch {
@@ -45,18 +47,35 @@
 		}
 	}
 
+	function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>) {
+		const version = data.data?.version;
+		if (!version) return Promise.resolve();
+		return decide(async () => (await approveArchive(id, version, row?.key, target, edits)).accepted);
+	}
+
+	function reject(row: ArchiveRow) {
+		const why = reason.trim();
+		if (!why) return;
+		void decide(async () => {
+			await rejectReview(row.key, why);
+			return undefined;
+		});
+	}
+
 	function openEditor(key: string) {
+		rejecting = false;
 		editing = key;
 		void candidate.run(() => getReviewItem(key), key);
 	}
 
 	function toggle(row: ArchiveRow) {
 		editing = undefined;
+		rejecting = false;
 		selected = selected === row.key ? undefined : row.key;
 	}
 
 	function reasonText(reason: string) {
-		return ['invalid_line', 'unknown_field', 'needs_scope', 'bad_source', 'check_row'].includes(reason)
+		return ['invalid_line', 'unknown_field', 'needs_scope', 'bad_source', 'check_row', 'too_many_matches'].includes(reason)
 			? t('arc_reason_' + reason)
 			: t('i2_reason_' + reason);
 	}
@@ -123,7 +142,7 @@
 									{#each row.matches as fact, index (fact.id)}
 										<li>
 											{[fact.label, values(fact.value, fact.unit), fact.detail, fact.date].filter(Boolean).join(' · ')}
-											{#if fact.exact && ['exact', 'ambiguous', 'identity'].includes(row.outcome)}
+											{#if fact.exact && !row.matches_truncated && ['exact', 'ambiguous', 'identity'].includes(row.outcome)}
 												<button class="btn sm" disabled={busy || data.loading} onclick={() => approve(row, fact.id)}
 													aria-label={tf('arc_link_to', {
 														n: index + 1,
@@ -157,6 +176,23 @@
 									{/if}
 								{:else}
 									<button class="btn sm" disabled={busy || data.loading} onclick={() => openEditor(row.key)}>{t('i2_edit')}</button>
+								{/if}
+							{/if}
+							{#if row.line == null}
+								{#if rejecting}
+									<form class="p2row" onsubmit={(event) => { event.preventDefault(); reject(row); }}
+										use:focusOnOpen={{ oncancel: () => (rejecting = false) }}>
+										<input class="p2in" bind:value={reason} required aria-label={t('i2_reject_reason')}
+											placeholder={t('i2_reject_reason')} />
+										<button type="submit" class="btn sm no" disabled={busy || data.loading || !reason.trim()}>{t('i2_reject')}</button>
+										<button type="button" class="btn sm" onclick={() => (rejecting = false)}>{t('i2_cancel')}</button>
+									</form>
+								{:else}
+									<button class="btn sm no" disabled={busy || data.loading} onclick={() => {
+										editing = undefined;
+										reason = '';
+										rejecting = true;
+									}}>{t('i2_reject')}</button>
 								{/if}
 							{/if}
 						{/if}

@@ -2,7 +2,7 @@
 
 In **Import & review**, choose the profile and open **Upload**. **Upload clinical archive** saves originals and holds extracted PDF rows for review. Open an uploaded file to preview its rows. If a scan has no readable table, open its entry in the review queue and check the original.
 
-**Accept exact matches** links each saved record to its source page and keeps its value. Open a row to compare the saved record with the page. If a PDF row belongs to a separate reading, you can edit and save it on its own. In **Documents**, **Accepted facts** shows the current facts cited by the original.
+**Accept exact matches** links each saved record to its source page and keeps its value. Open a row to compare the saved record with the page. You can edit and save a separate PDF reading or reject a row that the importer read in error. In **Documents**, **Accepted facts** shows the current facts cited by the original.
 
 The preview shows how many rows match, differ or need more information. Open a skipped row to see what needs checking. You can upload a retracted sidecar again to reopen its preview.
 
@@ -31,10 +31,16 @@ A lab row can also include an RFC 3339 `at` with the printed UTC offset, a `comp
 | `appointment` | `title` | `starts_at`, `ends_at`, `appointment_status`, `provider`, `location` |
 | `supplement_plan` | `name` | `decision`, `starts_on`, `ends_on`, `dose_text`, `schedule_text` |
 
-Supply matching fields as recorded. Dates use ISO 8601. A row can include the optional REST record-version UUID in `record_id`. A label by itself needs individual confirmation. Unmatched sidecar rows stay in the preserved file for follow-up, so they can be reviewed after the corresponding fact is recorded.
+Supply matching fields as recorded. Dates use ISO 8601. A row can include the optional REST record-version UUID in `record_id`. A label by itself needs individual confirmation. If a sidecar row matches too many records to list, add the saved record ID and upload the revised sidecar. Unmatched sidecar rows stay in the preserved file for follow-up, so they can be reviewed after the corresponding fact is recorded.
 
 Text, Markdown and HTML supporting originals are available as downloads. The app does not render uploaded HTML.
 
 ## Agent intake
 
-An agent can stage each original and send it for approval with `begin_import`, `append_import_chunk` and `submit_import`. Use `format: "clinical_archive_jsonl"` for the sidecar. It needs `read:records`, `read:sensitive`, `write:propose` and the profile's import role. A person approves the transfer before reviewing the rows in the app. `list_records` and `search_observations` return authorized `corroborating_sources`. Each handle opens in `get_source`.
+An agent can stage PDFs, PNG and JPEG images, FHIR JSON or NDJSON, C-CDA and clinical archive sidecars. Use `begin_import`, `append_import_chunk` and `submit_import` to send a file for approval.
+
+Use `format: "clinical_archive_jsonl"` for a sidecar. The transfer needs `read:records`, `read:sensitive`, `write:propose` and the profile's import role. A person approves the transfer before reviewing the sidecar rows in the app.
+
+Agent-staged PDFs use the regular import review. Sidecar rows can cite their pages once OwnHealth indexes them. Use **Upload clinical archive** in the browser to open PDFs in archive row review or upload supporting text, Markdown or HTML.
+
+`list_records` and `search_observations` return authorized `corroborating_sources`. Each handle opens in `get_source`.

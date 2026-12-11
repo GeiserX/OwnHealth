@@ -44,6 +44,7 @@ struct Entry {
     document_id: Option<Uuid>,
     outcome: Outcome,
     matches: Vec<Fact>,
+    matches_truncated: bool,
     can_edit: bool,
     #[serde(skip)]
     identity_confirmed: bool,
@@ -71,6 +72,7 @@ impl Entry {
             document_id: None,
             outcome: Outcome::Skipped,
             matches: Vec::new(),
+            matches_truncated: false,
             can_edit: false,
             identity_confirmed: false,
             source_page: None,
@@ -80,7 +82,8 @@ impl Entry {
     }
 
     fn can_link(&self, target: Uuid) -> bool {
-        matches!(self.outcome, Outcome::Exact | Outcome::Identity | Outcome::Ambiguous)
+        !self.matches_truncated
+            && matches!(self.outcome, Outcome::Exact | Outcome::Identity | Outcome::Ambiguous)
             && self.matches.iter().any(|fact| fact.id == target && fact.exact)
     }
 }
@@ -129,28 +132,35 @@ async fn lock_active(
 }
 
 async fn mark_linked(conn: &mut PgConnection, entries: &mut [Entry]) -> R<()> {
-    let keys: Vec<_> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            if entry.outcome != Outcome::Exact {
-                return None;
+    let mut keys = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let (Some(kind), Some(document), Some(page)) = (entry.kind, entry.document_id, entry.page) else {
+            continue;
+        };
+        for fact in &entry.matches {
+            if entry.can_link(fact.id) {
+                keys.push((
+                    index,
+                    PageTarget {
+                        kind,
+                        document,
+                        page,
+                        target: fact.id,
+                    },
+                ));
             }
-            let key = PageTarget {
-                kind: entry.kind?,
-                target: entry.matches.first()?.id,
-                document: entry.document_id?,
-                page: entry.page?,
-            };
-            Some((index, key))
-        })
-        .collect();
+        }
+    }
     let linked = archive::linked_pages(conn, &keys.iter().map(|(_, key)| *key).collect::<Vec<_>>()).await?;
     for (index, key) in keys {
         let entry = &mut entries[index];
-        if linked.contains(&key) {
+        if entry.outcome != Outcome::Linked && linked.contains(&key) {
             entry.outcome = Outcome::Linked;
-        } else if !entry.identity_confirmed {
+            entry.matches.retain(|fact| fact.id == key.target);
+        }
+    }
+    for entry in entries {
+        if entry.outcome == Outcome::Exact && !entry.identity_confirmed {
             entry.outcome = Outcome::Identity;
         }
     }
@@ -240,6 +250,7 @@ async fn sidecar(
     {
         entries[index].outcome = comparison.outcome;
         entries[index].matches = comparison.matches;
+        entries[index].matches_truncated = comparison.matches_truncated;
     }
     Ok(entries)
 }
@@ -314,6 +325,7 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
         let entry = &mut entries[*index];
         entry.outcome = comparison.outcome;
         entry.matches = comparison.matches;
+        entry.matches_truncated = comparison.matches_truncated;
         if entry.outcome == Outcome::Unmatched {
             if !perm.may_read_sensitive("read:labs") {
                 entry.outcome = Outcome::Skipped;
@@ -344,6 +356,9 @@ async fn entries(
     };
     mark_linked(conn, &mut entries).await?;
     for entry in &mut entries {
+        if entry.matches_truncated {
+            entry.reasons.push("too_many_matches".into());
+        }
         entry.can_edit = entry.pdf.is_some()
             && perm.may_read_sensitive("read:labs")
             && matches!(
@@ -411,6 +426,93 @@ struct Decision {
     edits: Option<serde_json::Map<String, Value>>,
 }
 
+async fn edited_measurement(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    mut edits: serde_json::Map<String, Value>,
+) -> R<Value> {
+    use ownhealth_normalize::{canonical_unit, convert, derivation_version, interpret, parse_range, range_language};
+    if edits.is_empty() {
+        return Ok(Value::Object(edits));
+    }
+    let original = ObservationIn::from_json(item.payload["observation"].clone())?;
+    let mut data = item.payload["observation"].as_object().cloned().unwrap_or_default();
+    data.extend(edits.clone());
+    let mut updated = ObservationIn::from_json(Value::Object(data))?;
+    if let Some(code) = updated
+        .loinc
+        .as_deref()
+        .and_then(|code| ownhealth_normalize::tables::loinc_codes().get(code))
+    {
+        if edits.contains_key("loinc") && !edits.contains_key("alias_group") {
+            updated.alias_group.clone_from(&code.alias_group);
+            edits.insert("alias_group".into(), json!(updated.alias_group));
+        } else if edits.contains_key("alias_group") && updated.alias_group != code.alias_group {
+            if edits.contains_key("loinc") {
+                return Err(Error::Invalid("This LOINC code uses a different analyte group.".into()).into());
+            }
+            edits.insert("loinc".into(), Value::Null);
+        }
+    }
+    let canonical = canonical_unit(&updated.alias_group).filter(|unit| !unit.is_empty());
+    let value_canonical = match (updated.value_num, updated.unit_ucum.as_deref(), canonical.as_deref()) {
+        (Some(value), Some(from), Some(to)) => convert(value, from, to, &updated.alias_group)?,
+        _ => None,
+    };
+    let interpreted = if updated.alias_group == original.alias_group {
+        let lang = range_language(conn, original.document_id).await?;
+        let ranges = parse_range(
+            original.printed_ref_range.as_deref().unwrap_or_default(),
+            lang,
+            original.printed_unit.as_deref(),
+        )?;
+        let range = ranges
+            .iter()
+            .find(|range| (range.low, range.high) == (original.ref_low, original.ref_high));
+        let value = match (
+            updated.value_num,
+            updated.unit_ucum.as_deref(),
+            original.unit_ucum.as_deref(),
+        ) {
+            (Some(value), Some(from), Some(to)) if from != to => convert(value, from, to, &updated.alias_group)?,
+            (value, from, to) if from == to => value,
+            _ => None,
+        };
+        interpret(
+            value,
+            updated.value_code.as_deref(),
+            range,
+            updated.value_cmp.as_deref(),
+        )
+    } else {
+        None
+    };
+    edits.insert(
+        "value_canonical".into(),
+        json!(value_canonical.map(|value| value.to_string())),
+    );
+    edits.insert("unit_canonical".into(), json!(canonical));
+    edits.insert("interpretation".into(), json!(interpreted));
+    edits.insert("derivation_version".into(), json!(derivation_version()));
+    Ok(Value::Object(edits))
+}
+
+async fn save_pdf_reading(
+    conn: &mut PgConnection,
+    item: Uuid,
+    user: Uuid,
+    edits: Option<&Value>,
+    src_ids: &mut Vec<String>,
+) -> R<()> {
+    let created = review::accept(conn, item, user, edits).await?;
+    let sources: Vec<String> = sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
+        .bind(&created)
+        .fetch_all(conn)
+        .await?;
+    src_ids.extend(sources);
+    Ok(())
+}
+
 async fn approve(
     State(rt): State<Runtime>,
     Caller(principal): Caller,
@@ -446,8 +548,8 @@ async fn approve(
                 && decision.target.is_none()
                 && let Some(item) = entry.pdf
             {
-                let edits = Value::Object(edits.clone());
-                review::accept(&mut tx, item.id, user, Some(&edits)).await?;
+                let edits = edited_measurement(&mut tx, &item, edits.clone()).await?;
+                save_pdf_reading(&mut tx, item.id, user, Some(&edits), &mut src_ids).await?;
                 n += 1;
             }
             continue;
@@ -477,7 +579,7 @@ async fn approve(
                     if archive::compare(&mut tx, &perm, input).await?.outcome != Outcome::Unmatched {
                         return Err(Error::Review("The saved records changed. Refresh the preview.".into()).into());
                     }
-                    review::accept(&mut tx, item.id, user, None).await?;
+                    save_pdf_reading(&mut tx, item.id, user, None, &mut src_ids).await?;
                     n += 1;
                 }
                 continue;
@@ -490,11 +592,8 @@ async fn approve(
         if let Some(item) = entry.pdf {
             if let Some(src) = review::accept_archive_link(&mut tx, &perm, &item, user, target).await? {
                 src_ids.push(src);
-                n += 1;
-            } else if is_selected {
-                // Closing one reviewed row remains a decision, even when the page was already linked.
-                n += 1;
             }
+            n += 1;
         } else if let (Some(page), Some(locator), Some(line)) = (entry.source_page, entry.locator, entry.line) {
             let source = archive::manifest_citation(perm.profile.id, user, &page, &locator, &doc.blob_sha256, line);
             citations.push((kind, target, source));

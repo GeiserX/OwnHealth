@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { expect, test } from '@playwright/test';
 
 const docId = '19c7430c-bb62-429e-b311-92286a9ca5e1';
@@ -7,11 +8,13 @@ const document = {
 	pages: 0, pages_info: [], mime: 'application/pdf', open_review: 0
 };
 
-test('ArchiveReview identifies each link and submits the selected match', async ({ page }) => {
+test('ArchiveReview identifies each link and submits the selected match', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
 	const record = { label: 'Glucose', value: '92', unit: 'mg/dL', date: '2026-09-14', detail: null, exact: true };
 	const matches = [{ ...record, id: 'first' }, { ...record, id: 'second' }];
 	let accepted = false;
-	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: document }));
+	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
 	await page.route(`**/api/documents/${docId}/archive`, async route => {
 		if (route.request().method() === 'POST') {
 			expect(route.request().postDataJSON()).toEqual({ version: 'preview', key: 'row', target: 'second' });
@@ -91,3 +94,122 @@ for (const mime of ['application/pdf', 'image/png']) {
 		expect(accepted).toBe(true);
 	});
 }
+
+test('archive review can reject a spurious PDF row and reload the queue', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+	const key = '19c7430c-bb62-429e-b311-92286a9ca5e2';
+	let rejected = false;
+	let queueAfterReject = false;
+	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
+	await page.route('**/api/review?**', route => {
+		queueAfterReject ||= rejected;
+		return route.fulfill({ json: { items: [], open: 0 } });
+	});
+	await page.route(`**/api/review/${key}/reject`, route => {
+		rejected = true;
+		return route.fulfill({ json: { id: key, status: 'rejected' } });
+	});
+	await page.route(`**/api/documents/${docId}/archive`, route => route.fulfill({ json: {
+		version: 'preview', rows: rejected ? [] : [{
+			key, line: null, kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL',
+			date: '2026-09-14', detail: null, matches: [], outcome: 'unmatched', reasons: [],
+			page: 1, document_id: docId, can_edit: false
+		}]
+	} }));
+	await page.goto(`/import-review?lang=en&doc=${docId}`);
+	const section = page.getByRole('region', { name: 'Review archive' });
+	await section.getByRole('button', { name: /Glucose/ }).click();
+	await section.getByRole('button', { name: 'Reject', exact: true }).click();
+	await section.getByRole('textbox', { name: 'Reason', exact: true }).fill('Synthetic extraction error');
+	await section.getByRole('button', { name: 'Reject', exact: true }).click();
+	await expect(section.getByText('There are no archive rows to review for this file.')).toBeVisible();
+	await expect.poll(() => queueAfterReject).toBe(true);
+});
+
+test('archive review keeps the file available to a viewer', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+	await page.route('**/api/me', route => route.fulfill({ json: {
+		...me, profiles: [{ ...profile, role: 'viewer', scopes: ['read:labs'] }]
+	} }));
+	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id, pages: 1, pages_info: [{ page_no: 1, width_pt: 612, height_pt: 792 }] } }));
+	await page.route(`**/api/documents/${docId}/archive`, route => route.fulfill({ status: 404, json: {} }));
+	await page.goto(`/import-review?lang=en&doc=${docId}`);
+	await expect(page.locator('.dochd').getByText(documentName, { exact: true })).toBeVisible();
+	await expect(page.locator('.dochd').getByRole('button', { name: /^Zoom/ })).toBeVisible();
+	await expect(page.getByRole('region', { name: 'Review archive' })).toHaveCount(0);
+});
+
+test('archive file picker lists only supported image types', async ({ page }) => {
+	await page.goto('/import-review?lang=en');
+	await page.getByRole('button', { name: 'Upload', exact: true }).click();
+	const [chooser] = await Promise.all([
+		page.waitForEvent('filechooser'),
+		page.getByRole('button', { name: 'Upload clinical archive' }).click()
+	]);
+	const accept = (await chooser.element().getAttribute('accept'))?.split(',') ?? [];
+	expect(accept).toEqual(expect.arrayContaining(['.png', '.jpg', '.jpeg', '.heic', '.heif']));
+	expect(accept).not.toContain('image/*');
+});
+
+test('a sidecar link waits for the PDF job from the same upload', async ({ page }) => {
+	let done = false;
+	await page.route('**/api/imports', route => route.fulfill({ json: { items: [
+		{ filename: 'source.pdf', kind: 'pdf', sha256: 'source', job_id: 744 },
+		{ filename: 'synthetic.jsonl', kind: 'clinical_archive_jsonl', sha256: 'manifest', document_id: docId }
+	] } }));
+	await page.route('**/api/jobs?ids=744', route => route.fulfill({ json: { jobs: [
+		{ id: 744, kind: 'import.pdf', state: done ? 'done' : 'running' }
+	] } }));
+	await page.goto('/import-review?lang=en');
+	await page.getByRole('button', { name: 'Upload', exact: true }).click();
+	await page.locator('input[accept*=".jsonl"]').setInputFiles([
+		{ name: 'source.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-synthetic', 'utf8') },
+		{ name: 'synthetic.jsonl', mimeType: 'application/x-ndjson', buffer: Buffer.from('{}\n', 'utf8') }
+	]);
+	await expect(page.getByText('synthetic.jsonl', { exact: true })).toBeVisible();
+	const link = page.getByRole('link', { name: 'synthetic.jsonl' });
+	await expect(link).toHaveCount(0);
+	done = true;
+	await expect(link).toBeVisible();
+});
+
+test('accepted facts close when their document is retracted', async ({ page }) => {
+	let retracted = false;
+	await page.route('**/api/profiles/alex/documents?**', route => route.fulfill({ json: {
+		items: [retracted ? { ...document, status: 'retracted' } : document]
+	} }));
+	await page.route(`**/api/documents/${docId}/facts`, route => route.fulfill({ json: {
+		facts: [{ id: 'fact', label: 'Glucose', value: '92', unit: 'mg/dL' }]
+	} }));
+	await page.route(`**/api/documents/${docId}/retract`, route => {
+		retracted = true;
+		return route.fulfill({ json: { status: 'retracted' } });
+	});
+	await page.goto('/documents?lang=en&q=synthetic');
+	const row = page.getByRole('row').filter({ hasText: documentName });
+	await row.getByRole('button', { name: 'Accepted facts' }).click();
+	const facts = page.getByRole('region', { name: 'Accepted facts' });
+	await expect(facts).toBeVisible();
+	await row.getByRole('button', { name: 'Retract', exact: true }).click();
+	await page.getByRole('textbox', { name: 'Reason', exact: true }).fill('Synthetic retraction');
+	await page.getByRole('button', { name: 'Retract', exact: true }).last().click();
+	await expect(row.getByText('Retracted', { exact: true })).toBeVisible();
+	await expect(facts).toHaveCount(0);
+});
+
+test('Portuguese archive batch approval reads naturally for one match', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
+	await page.route(`**/api/documents/${docId}/archive`, route => route.fulfill({ json: {
+		version: 'preview', rows: [{
+			key: 'row', line: 2, kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL',
+			date: '2026-09-14', detail: null, matches: [], outcome: 'exact', reasons: [],
+			page: 1, document_id: docId, can_edit: false
+		}]
+	} }));
+	await page.goto(`/import-review?lang=pt&doc=${docId}`);
+	await expect(page.getByRole('button', { name: 'Correspondências exatas a aceitar: 1' })).toBeVisible();
+});

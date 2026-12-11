@@ -14,6 +14,7 @@ export const de: Table = {
 	arc_reason_needs_scope: "Dein Zugriff umfasst die Angaben für die Prüfung dieser Zeile nicht.",
 	arc_reason_bad_source: "Die Datei, die Seitennummer oder der markierte Bereich fehlt oder ist ungültig.",
 	arc_reason_check_row: "Der Name der Person oder der Messwert auf der Quellseite ist noch zu prüfen.",
+	arc_reason_too_many_matches: "Hier gibt es zu viele passende gespeicherte Einträge.",
 	arc_refresh: "Vorschau aktualisieren",
 	arc_error: "Die Vorschau oder Entscheidung konnte nicht gespeichert werden. Aktualisieren und erneut versuchen.",
 	arc_accepted: "Bestätigte Zeilen: {n}",

@@ -64,6 +64,10 @@
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
+	const documentProfile = $derived(app.me?.profiles.find((profile) => profile.id === doc.data?.profile_id));
+	const canReviewArchive = $derived(
+		documentProfile && ['owner', 'guardian', 'caregiver'].includes(documentProfile.role)
+	);
 	const transfer = new Loader<Awaited<ReturnType<typeof getImportReview>>>();
 	let inspectingTransfer = $state<string | null>(null);
 	function inspectTransfer(id: string) {
@@ -622,9 +626,9 @@
 			{/if}
 		</div>
 
-		{#if doc.data?.id === docId && (doc.data.flags?.clinical_archive || doc.data.flags?.archive_source)}
+		{#if canReviewArchive && doc.data?.id === docId && doc.data.status === 'active' && (doc.data.flags?.clinical_archive || doc.data.flags?.archive_source)}
 			{#key docId}
-				<ArchiveReview id={docId} name={plain(doc.data.filename)} person={app.me?.profiles.find((profile) => profile.id === doc.data?.profile_id)?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
+				<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
 			{/key}
 		{:else}
 		<div class="card" style="padding:0;overflow:hidden;align-self:start">

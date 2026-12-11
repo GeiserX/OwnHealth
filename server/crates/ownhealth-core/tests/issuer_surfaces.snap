@@ -13,7 +13,7 @@ Self::Encounter => &["reason_text", "class", "provider_name", "period_start", "p
 
 -- the keys only validate submitted JSON and bind the record name in the comparison query
 .any(|key| !["source", "kind", "lab", "fields", "record_id"].contains(&key.as_str()))
-"row_index": index, "id": input.record_id, "alias": alias, "day": day, "date": date, "label": label,
+"row_index": key_index, "id": input.record_id, "alias": alias, "day": day, "date": date, "label": label,
 -- the issuer is used in the server comparison. Fact omits it from serialization and Page stays internal
 "d.provider_name",
 pub provider_name: Option<String>,
@@ -30,6 +30,10 @@ let provider = doc.row["provider_name"].as_str();
 provider: doc.row["provider_name"].as_str(),
 -- the string names an allowed edit field
 .any(|key| !["value_num", "unit_ucum", "loinc", "alias_group"].contains(&key.as_str())))
+-- the LOINC table supplies the analyte group for the edited value
+if edits.contains_key("loinc") && !edits.contains_key("alias_group") {
+edits.insert("alias_group".into(), json!(updated.alias_group));
+} else if edits.contains_key("alias_group") && updated.alias_group != code.alias_group {
 
 == ownhealth-api/src/routes/core.rs
 -- GET /sources/{id}: the label comes from the resolved source after ResolvedSrc::hide_issuer

@@ -20,6 +20,7 @@ pub const FORMAT: &str = "clinical_archive_jsonl";
 pub const MIME: &str = "application/x-ndjson";
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ROWS: usize = 5000;
+const MAX_MATCH_DETAILS: usize = 10;
 const SCHEMA: &str = "ownhealth.clinical-archive/v1";
 
 pub fn has_header(head: &[u8]) -> bool {
@@ -227,7 +228,7 @@ impl Lab {
             at: time_known.then_some(obs.effective_at),
             name: obs.printed_name.clone(),
             value: obs.printed_value.clone(),
-            unit: obs.unit_ucum.clone().or_else(|| obs.printed_unit.clone()),
+            unit: obs.printed_unit.clone(),
             comparator: obs.value_cmp.clone(),
             range: obs.printed_ref_range.clone(),
             flag: obs.printed_flag.clone(),
@@ -338,16 +339,13 @@ pub struct Fact {
     pub detail: Option<String>,
     #[sqlx(default)]
     pub exact: bool,
-    #[serde(skip)]
-    fields: Value,
-    #[serde(skip)]
-    provider: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct Match {
     pub outcome: Outcome,
     pub matches: Vec<Fact>,
+    pub matches_truncated: bool,
 }
 
 fn fold(s: &str) -> String {
@@ -382,9 +380,16 @@ fn lab_value_matches(lab: &Lab, saved: &Value) -> bool {
     let field = |key: &str| saved[key].as_str();
     let cmp = field("value_cmp");
     let value = field("printed_value").unwrap_or_default();
-    let units = [field("unit_ucum"), field("printed_unit")];
+    let saved_unit = field("printed_unit").or_else(|| field("unit_ucum"));
+    let printed = number(&lab.value);
+    if printed
+        .zip(lab.numeric_value)
+        .is_some_and(|(printed, numeric)| printed != numeric)
+    {
+        return false;
+    }
     let same_value = match (
-        lab.numeric_value.or_else(|| number(&lab.value)),
+        printed.or(lab.numeric_value),
         saved["value_num"]
             .as_number()
             .and_then(|n| n.to_string().parse::<Decimal>().ok()),
@@ -399,11 +404,7 @@ fn lab_value_matches(lab: &Lab, saved: &Value) -> bool {
     };
     same_value
         && lab.comparator.as_deref() == cmp
-        && units.into_iter().any(|unit| match (lab.unit.as_deref(), unit) {
-            (Some(a), Some(b)) => a.trim() == b.trim(),
-            (None, None) => units.iter().all(Option::is_none),
-            _ => false,
-        })
+        && lab.unit.as_deref().map(str::trim) == saved_unit.map(str::trim)
         && optional_same(lab.range.as_deref(), field("printed_ref_range"))
         && optional_same(lab.flag.as_deref(), field("printed_flag"))
         && optional_same(lab.specimen.as_deref(), field("specimen"))
@@ -437,29 +438,33 @@ pub struct ComparisonInput<'a> {
     pub record_id: Option<Uuid>,
 }
 
-fn classify(input: ComparisonInput<'_>, matches: Vec<Fact>) -> Match {
+fn classify(input: ComparisonInput<'_>, matches: &[IndexedFact]) -> Match {
+    let matches_truncated = matches.len() > MAX_MATCH_DETAILS;
     let mut exact_count = 0;
     let mut needs_decision = false;
     let mut results = Vec::new();
-    for mut fact in matches {
+    for candidate in matches.iter().take(MAX_MATCH_DETAILS) {
+        let mut fact = candidate.fact.clone();
         if let Some(lab) = input.lab {
-            let Some(stored) = saved_draw(&fact.fields) else {
+            let Some(stored) = saved_draw(&candidate.fields) else {
                 continue;
             };
-            let draw = compare_draw(draw_time(lab), stored, input.provider, fact.provider.as_deref());
+            let draw = compare_draw(draw_time(lab), stored, input.provider, candidate.provider.as_deref());
             let date = fact.date.as_deref().and_then(|date| date.get(..10));
             if draw == DrawMatch::DifferentDayOrTime && date != Some(lab.date.to_string().as_str()) {
                 continue;
             }
-            let same_value = lab_value_matches(lab, &fact.fields);
+            let same_value = lab_value_matches(lab, &candidate.fields);
             needs_decision |= draw == DrawMatch::DifferentLab
                 || (draw == DrawMatch::Possible && (same_value || stored.utc_day() != draw_time(lab).utc_day()));
             fact.exact = same_value && matches!(draw, DrawMatch::SameDate | DrawMatch::SameTime | DrawMatch::Possible);
             exact_count += usize::from(fact.exact && matches!(draw, DrawMatch::SameDate | DrawMatch::SameTime));
         } else {
-            fact.exact = input
-                .fields
-                .is_some_and(|fields| fields.iter().all(|(key, value)| same_field(value, &fact.fields[key])));
+            fact.exact = input.fields.is_some_and(|fields| {
+                fields
+                    .iter()
+                    .all(|(key, value)| same_field(value, &candidate.fields[key]))
+            });
             exact_count += usize::from(fact.exact);
         }
         results.push(fact);
@@ -473,6 +478,7 @@ fn classify(input: ComparisonInput<'_>, matches: Vec<Fact>) -> Match {
                 .any(|(key, value)| key != input.kind.label_field() && key != "kind" && !value.is_null())
         });
     let outcome = match results.len() {
+        _ if matches_truncated => Outcome::Ambiguous,
         0 => Outcome::Unmatched,
         1 if strong_key && exact_count == 1 => Outcome::Exact,
         _ if same || needs_decision => Outcome::Ambiguous,
@@ -481,6 +487,7 @@ fn classify(input: ComparisonInput<'_>, matches: Vec<Fact>) -> Match {
     Match {
         outcome,
         matches: results,
+        matches_truncated,
     }
 }
 
@@ -489,6 +496,8 @@ struct IndexedFact {
     row_index: i32,
     #[sqlx(flatten)]
     fact: Fact,
+    fields: Value,
+    provider: Option<String>,
 }
 
 /// Compare all rows of a preview with one query per record kind. SQL narrows the candidates
@@ -498,9 +507,18 @@ pub async fn compare_many(
     perm: &Permission,
     inputs: &[ComparisonInput<'_>],
 ) -> Result<Vec<Match>> {
-    let mut facts = vec![Vec::new(); inputs.len()];
+    let mut results: Vec<_> = inputs
+        .iter()
+        .map(|_| Match {
+            outcome: Outcome::Skipped,
+            matches: Vec::new(),
+            matches_truncated: false,
+        })
+        .collect();
     for kind in RECORD_KINDS.iter().copied().filter(|kind| perm.has(kind.scope())) {
         let mut keys = Vec::new();
+        let mut key_indices = HashMap::new();
+        let mut rows = Vec::new();
         for (index, input) in inputs.iter().enumerate().filter(|(_, input)| input.kind == kind) {
             let (alias, day, date) = input.lab.map_or((None, None, None), |lab| {
                 (Some(&lab.alias_group), Some(draw_time(lab).utc_day()), Some(lab.date))
@@ -510,67 +528,71 @@ pub async fn compare_many(
                 .and_then(|fields| fields.get(kind.label_field()))
                 .and_then(Value::as_str)
                 .map(fold);
-            keys.push(serde_json::json!({
-                "row_index": index, "id": input.record_id, "alias": alias, "day": day, "date": date, "label": label,
-            }));
+            let key_index = *key_indices.entry((input.record_id, alias, day, date, label.clone())).or_insert_with(|| {
+                let key_index = keys.len();
+                keys.push(serde_json::json!({
+                    "row_index": key_index, "id": input.record_id, "alias": alias, "day": day, "date": date, "label": label,
+                }));
+                key_index
+            });
+            rows.push((index, key_index));
         }
         if keys.is_empty() {
             continue;
         }
+        let label = kind.label_field();
         let (provider, join, filter) = if kind == RecordKind::Observation {
             (
                 "d.provider_name",
                 "left join document d on d.id = f.document_id and d.profile_id = f.profile_id",
-                "f.category = 'laboratory' and f.alias_group = k.alias
-                   and ((f.effective_at at time zone 'UTC')::date between k.day - 1 and k.day + 1
-                     or f.effective_date = k.date)",
+                "c.category = 'laboratory' and c.alias_group = k.alias
+                   and ((c.effective_at at time zone 'UTC')::date between k.day - 1 and k.day + 1
+                     or c.effective_date = k.date)"
+                    .to_string(),
             )
         } else {
             (
                 "null::text",
                 "",
-                "k.id is not null or lower(regexp_replace(btrim(to_jsonb(f)->>($3::text)), '\\s+', ' ', 'g')) = k.label",
+                format!(r"k.id is not null or lower(regexp_replace(btrim(c.{label}), '\s+', ' ', 'g')) = k.label"),
             )
         };
+        // Select at most one extra ID to detect overflow before loading full fact details.
         let sql = format!(
-            "select k.row_index, f.id, to_jsonb(f)->>($3::text) as label, to_jsonb(f)->>'printed_value' as value,
+            "select k.row_index, f.id, f.{label} as label, to_jsonb(f)->>'printed_value' as value,
              to_jsonb(f)->>'printed_unit' as unit,
              coalesce(to_jsonb(f)->>'effective_date', to_jsonb(f)->>'{date}') as date,
-             to_jsonb(f)->>'{detail}' as detail, to_jsonb(f) as fields, {provider} as provider
-             from jsonb_to_recordset($4) as k(row_index int, id uuid, alias text, day date, date date, label text)
-             join {table} f on f.profile_id = $1 and (k.id is null or f.id = k.id)
-               and f.status in ('current', 'provisional') and ($2 or cardinality(f.sensitivity) = 0) and ({filter})
+             to_jsonb(f)->>'{detail}' as detail, to_jsonb(f) - 'fhir' as fields, {provider} as provider
+             from jsonb_to_recordset($3) as k(row_index int, id uuid, alias text, day date, date date, label text)
+             cross join lateral (
+               select c.id from {table} c where c.profile_id = $1 and (k.id is null or c.id = k.id)
+                 and c.status in ('current', 'provisional') and ($2 or cardinality(c.sensitivity) = 0)
+                 and ({filter})
+               order by c.id limit $4
+             ) candidate
+             join {table} f on f.id = candidate.id
              {join}
              order by k.row_index, f.id",
             date = kind.date_field(),
             detail = kind.detail_field(),
             table = kind.table(),
         );
+        let mut candidates: Vec<Vec<IndexedFact>> = (0..keys.len()).map(|_| Vec::new()).collect();
         for row in sqlx::query_as::<_, IndexedFact>(AssertSqlSafe(sql))
             .bind(perm.profile.id)
             .bind(perm.may_read_sensitive(kind.scope()))
-            .bind(kind.label_field())
             .bind(sqlx::types::Json(keys))
+            .bind((MAX_MATCH_DETAILS + 1) as i64)
             .fetch_all(&mut *conn)
             .await?
         {
-            facts[row.row_index as usize].push(row.fact);
+            candidates[row.row_index as usize].push(row);
+        }
+        for (input_index, key_index) in rows {
+            results[input_index] = classify(inputs[input_index], &candidates[key_index]);
         }
     }
-    Ok(inputs
-        .iter()
-        .zip(facts)
-        .map(|(input, matches)| {
-            if perm.has(input.kind.scope()) {
-                classify(*input, matches)
-            } else {
-                Match {
-                    outcome: Outcome::Skipped,
-                    matches,
-                }
-            }
-        })
-        .collect())
+    Ok(results)
 }
 
 pub async fn compare(conn: &mut PgConnection, perm: &Permission, input: ComparisonInput<'_>) -> Result<Match> {

@@ -39,6 +39,10 @@ fn begin_schema() -> Value {
         "required": ["profile", "request_id", "purpose", "format", "filename", "bytes", "sha256"],
         "if": {"properties": {"format": {"enum": ["fhir_json", "fhir_ndjson"]}}},
         "then": {"properties": {"bytes": {"maximum": FHIR_BYTES_MAX}}},
+        "else": {
+            "if": {"properties": {"format": {"const": ownhealth_core::archive::FORMAT}}},
+            "then": {"properties": {"bytes": {"maximum": ownhealth_core::archive::MAX_BYTES}}}
+        },
         "additionalProperties": false
     })
 }
@@ -332,6 +336,11 @@ pub(super) async fn write(
         ),
         None => None,
     };
+    if tool == BEGIN.name && call.arg_str("format") == Some(ownhealth_core::archive::FORMAT) {
+        access
+            .require_archive_access()
+            .map_err(|error| transfer_error(error.into()))?;
+    }
     let key = ReceiptKey {
         tool,
         profile_id,

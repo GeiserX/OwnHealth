@@ -190,6 +190,7 @@ pub struct BeginImport<'a> {
 struct Transfer {
     id: Uuid,
     kind: String,
+    archive_access_required: bool,
     metadata: Vec<u8>,
     expected_bytes: i64,
     next_offset: i64,
@@ -265,6 +266,14 @@ impl TransferAccess {
         }
         access.document_only = true;
         Ok(access)
+    }
+
+    pub fn require_archive_access(&self) -> Result<()> {
+        if self.permission.may_read_sensitive("read:records") {
+            Ok(())
+        } else {
+            Err(missing_scope())
+        }
     }
 
     pub fn scope(&self, kind: ImportKind) -> Result<&'static str> {
@@ -364,18 +373,14 @@ pub async fn begin_document(
     }
     let max_bytes = match format {
         DocumentFormat::FhirJson | DocumentFormat::FhirNdjson => FHIR_BYTES_MAX,
+        DocumentFormat::ClinicalArchiveJsonl => {
+            access.require_archive_access()?;
+            crate::archive::MAX_BYTES as i64
+        }
         _ => DOCUMENT_BYTES_MAX,
     };
     if input.bytes > max_bytes {
         return Err(TransferError::TooLarge);
-    }
-    if matches!(format, DocumentFormat::ClinicalArchiveJsonl) {
-        if !access.permission.may_read_sensitive("read:records") {
-            return Err(missing_scope().into());
-        }
-        if input.bytes > crate::archive::MAX_BYTES as i64 {
-            return Err(TransferError::TooLarge);
-        }
     }
     begin_with_format(conn, blobs, access, input, Some(format)).await
 }
@@ -425,7 +430,8 @@ async fn begin_with_format(
         .map_err(Error::from)?;
     let expires_at = sqlx::query_scalar(
         "insert into import_transfer (id, token_id, household_id, profile_id, kind, metadata,
-          expected_bytes, expires_at) values ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + interval '24 hours')
+          expected_bytes, archive_access_required, expires_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp() + interval '24 hours')
          returning expires_at",
     )
     .bind(id)
@@ -435,6 +441,7 @@ async fn begin_with_format(
     .bind(input.kind.name())
     .bind(sealed)
     .bind(input.bytes)
+    .bind(matches!(format, Some(DocumentFormat::ClinicalArchiveJsonl)))
     .fetch_one(&mut *conn)
     .await?;
     audit(conn, access, id, "import_begin", input.kind.name(), None).await?;
@@ -461,6 +468,9 @@ async fn authorized_transfer(conn: &mut PgConnection, access: &TransferAccess, i
     .await?
     .ok_or(TransferError::Unknown)?;
     access.scope(ImportKind::parse(&transfer.kind)?)?;
+    if transfer.archive_access_required {
+        access.require_archive_access()?;
+    }
     Ok(transfer)
 }
 

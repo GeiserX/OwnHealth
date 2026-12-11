@@ -44,6 +44,7 @@
 	// OwnGenome folders hold reports too; only these travel.
 	const GENOME_FILE = /(\.json|\.ndjson|\.vcf\.gz|\.vcf\.bgz|\.tbi)$/i;
 	const TERMINAL = new Set(['done', 'failed', 'dead']);
+	const batchPending = $derived(items.some((item) => item.job_id != null && !TERMINAL.has(jobs[item.job_id]?.state)));
 
 	async function send(list: File[], fromFolder = false, archive = false) {
 		// A drop does not go through the disabled buttons, so a second upload is refused here.
@@ -146,7 +147,7 @@
 		<input bind:this={fileEl} type="file" multiple hidden accept=".pdf,image/*,.heic,.zip,.json,.ndjson,.fit,.gz,.bgz,.tbi,.db,.sqlite,.sqlite3,.csv,text/csv,.xml,text/xml,application/xml,application/vnd.sqlite3,application/x-sqlite3,application/octet-stream" onchange={(e) => send(files(e))} />
 		<input bind:this={dirEl} type="file" hidden {...{ webkitdirectory: true }} onchange={(e) => send(files(e), true)} />
 		{#if archiveAllowed}
-			<input bind:this={archiveEl} type="file" multiple hidden accept=".pdf,image/*,.jsonl,.ndjson,.json,.xml,.txt,.md,.html,.htm" onchange={(e) => send(files(e), false, true)} />
+			<input bind:this={archiveEl} type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.heic,.heif,.jsonl,.ndjson,.json,.xml,.txt,.md,.html,.htm" onchange={(e) => send(files(e), false, true)} />
 		{/if}
 	</div>
 	<div class="note" style="margin-top:8px">
@@ -168,7 +169,7 @@
 					{@const fit = j?.state === 'done' ? fitLines(j.result) : null}
 					{@const archive = j && isActivityExportJob(j.kind) && TERMINAL.has(j.state) ? exportSummary(j.result) : null}
 					<tr>
-						<td class="fname">{#if d && (j?.state === 'done' || i.duplicate || i.job_id == null)}<a href="?doc={d}">{i.filename}</a>{:else}{i.filename}{/if}</td>
+						<td class="fname">{#if d && (i.kind !== 'clinical_archive_jsonl' || !batchPending) && (j?.state === 'done' || i.duplicate || i.job_id == null)}<a href="?doc={d}">{i.filename}</a>{:else}{i.filename}{/if}</td>
 						<td class="dim" title={i.kind}>{i.kind === 'clinical_archive_jsonl' ? t('arc_review') : i.kind === 'archive_support' ? t('i2_doc') : t('i2_ik_' + i.kind) !== 'i2_ik_' + i.kind ? t('i2_ik_' + i.kind) : i.kind}</td>
 						<td style="white-space:nowrap"><span class="pill {s.cls}"><i aria-hidden="true"></i>{s.word}</span>{#if n}<a class="dim" style="font-size:11.5px;margin-left:8px" href="?doc={d}">{tp('i2_up_rows', n)}</a>{/if}</td>
 						<td class="dim" style="font-size:11.5px" title={j?.last_error ?? undefined}>{j?.last_error ? errText(new Error(j.last_error)) : ''}</td>

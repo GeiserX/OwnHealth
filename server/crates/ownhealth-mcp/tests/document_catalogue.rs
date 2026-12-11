@@ -848,3 +848,68 @@ async fn sensitive_archive_corroboration_requires_sensitive_scope() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn archive_transfer_rechecks_sensitive_grant_before_begin_and_append_replays() -> R {
+    let w = world().await?;
+    let token = w
+        .tok_scopes(scopes(&["read:records", "read:sensitive", "write:propose"]))
+        .await?;
+    let client = w.connect(&token).await?;
+    let bytes = b"{\"schema\":\"ownhealth.clinical-archive/v1\"}\n{}\n";
+    let begin = json!({
+        "profile": "alex", "purpose": "document", "format": "clinical_archive_jsonl",
+        "filename": "synthetic.jsonl", "bytes": bytes.len(),
+        "sha256": hex::encode(Sha256::digest(bytes)), "request_id": Uuid::new_v4(),
+    });
+    let staged = client.call_tool("begin_import", begin.clone()).await?.ok();
+    let id = &staged["data"]["transfer_id"];
+    let chunk = json!({
+        "profile": "alex", "transfer_id": id, "offset": 0,
+        "bytes_base64": STANDARD.encode(&bytes[..1]), "request_id": Uuid::new_v4(),
+    });
+    client.call_tool("append_import_chunk", chunk.clone()).await?.ok();
+    sqlx::query("update profile_grant set categories = array_remove(categories, 'read:sensitive') where profile_id = $1 and user_id = $2")
+        .bind(w.pid("alex")).bind(w.user("alex")).execute(&w.db.pool).await?;
+    let denied = client.call_tool("begin_import", begin).await?.err();
+    assert_eq!(denied["code"], "scope_missing", "{denied}");
+    let denied = client.call_tool("append_import_chunk", chunk).await?.err();
+    assert_eq!(denied["code"], "scope_missing", "{denied}");
+    let denied = client
+        .call_tool(
+            "append_import_chunk",
+            json!({
+                "profile":"alex", "transfer_id":id, "offset":1, "bytes_base64":STANDARD.encode(&bytes[1..]),
+                "request_id":Uuid::new_v4(),
+            }),
+        )
+        .await?
+        .err();
+    assert_eq!(denied["code"], "scope_missing", "{denied}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn begin_import_schema_limits_each_document_format() -> R {
+    let w = world().await?;
+    let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let client = w.connect(&token).await?;
+    let tools = client.list_tools().await?;
+    let schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "begin_import")
+        .context("begin_import")?["inputSchema"];
+    assert_eq!(
+        schema.pointer("/else/if/properties/format/const"),
+        Some(&json!(ownhealth_core::archive::FORMAT))
+    );
+    assert_eq!(
+        schema.pointer("/else/then/properties/bytes/maximum"),
+        Some(&json!(ownhealth_core::archive::MAX_BYTES))
+    );
+    assert_eq!(
+        schema.pointer("/then/properties/bytes/maximum"),
+        Some(&json!(ownhealth_core::documents::import_transfer::FHIR_BYTES_MAX))
+    );
+    Ok(())
+}

@@ -14,6 +14,7 @@ export const it: Table = {
 	arc_reason_needs_scope: "Il tuo accesso non include le informazioni necessarie per controllare questa riga.",
 	arc_reason_bad_source: "Il file, il numero di pagina o l’area segnata non è disponibile o non è valido.",
 	arc_reason_check_row: "Il nome del paziente o il valore sulla pagina di origine richiede una verifica.",
+	arc_reason_too_many_matches: "Ci sono troppi record salvati corrispondenti da mostrare qui.",
 	arc_refresh: "Aggiorna anteprima",
 	arc_error: "Impossibile salvare l’anteprima o la decisione. Aggiorna e riprova.",
 	arc_accepted: "Righe accettate: {n}",

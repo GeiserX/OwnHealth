@@ -14,6 +14,7 @@ export const fr: Table = {
 	arc_reason_needs_scope: "Vos droits d’accès ne couvrent pas les informations nécessaires pour vérifier cette ligne.",
 	arc_reason_bad_source: "Le fichier, le numéro de page ou la zone marquée est indisponible ou non valide.",
 	arc_reason_check_row: "Le nom du patient ou le résultat sur la page source reste à vérifier.",
+	arc_reason_too_many_matches: "Trop de dossiers enregistrés correspondent pour les afficher ici.",
 	arc_refresh: "Actualiser l’aperçu",
 	arc_error: "Impossible d’enregistrer l’aperçu ou la décision. Actualisez et réessayez.",
 	arc_accepted: "Lignes acceptées : {n}",

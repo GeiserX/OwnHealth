@@ -9,6 +9,17 @@ use ownhealth_core::provenance::{SrcIn, SrcRef};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+fn sha256_hex(bytes: &[u8]) -> Result<String, std::fmt::Error> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}")?;
+    }
+    Ok(hex)
+}
+
 fn lab_observation(app: &App, value: &str) -> anyhow::Result<ObservationIn> {
     Ok(ObservationIn::from_json(json!({
         "profile_id": app.family.profile("alex"),
@@ -105,18 +116,22 @@ async fn jsonl_explains_every_row_and_preserves_originals_and_existing_versions(
     let (original, pdf) = original(&app).await?;
     let uid = app.family.user("alex");
     let pid = app.family.profile("alex");
-    let existing = Uuid::new_v4();
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+    let condition = RecordIn::from_json(
+        "condition",
+        json!({
+            "profile_id": pid, "text": "Insomnio", "onset": "2026-09-14", "sensitivity": ["mental_health"],
+        }),
+    )?;
     let mut tx = app.rt.pool.begin().await?;
-    let src = ownhealth_core::provenance::create_src(
+    let existing = add_record(
         &mut tx,
-        &SrcIn {
-            profile_id: Some(pid),
-            ..SrcIn::manual(Some(uid))
-        },
+        &condition,
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        RecordOptions::new("person"),
     )
-    .await?;
-    sqlx::query("insert into condition (id, profile_id, text, onset, src_id, sensitivity, fhir) values ($1,$2,'Insomnio','2026-09-14',$3,'{mental_health}','{\"resourceType\":\"Condition\"}')")
-        .bind(existing).bind(pid).bind(src).execute(&mut *tx).await?;
+    .await?
+    .id;
     tx.commit().await?;
 
     let original_sha = &original["sha256"];
@@ -469,19 +484,11 @@ async fn individual_decisions_require_a_compatible_target_and_can_close_a_linked
         (StatusCode::OK, json!({"accepted":1}))
     );
     let (_, preview) = app.get("alex", &path).await?;
-    assert_eq!(
-        app.post(
-            "alex",
-            &path,
-            Some(json!({"version":preview["version"],"key":"2","target":same}))
-        )
-        .await?,
-        (StatusCode::OK, json!({"accepted":0}))
-    );
-    sqlx::query("update observation set status = 'retracted' where id = $1")
-        .bind(different)
-        .execute(&app.rt.pool)
-        .await?;
+    assert_eq!(preview["rows"][0]["outcome"], "linked");
+    assert_eq!(preview["rows"][0]["matches"][0]["id"], json!(same));
+    let mut tx = app.rt.pool.begin().await?;
+    ownhealth_core::observations::retract_observation(&mut tx, different, "synthetic duplicate").await?;
+    tx.commit().await?;
     let path = format!("/documents/{doc}/archive");
     let (_, preview) = app.get("alex", &path).await?;
     assert_eq!(preview["rows"][0]["outcome"], "linked");
@@ -820,6 +827,18 @@ async fn archive_conflict_can_be_edited_and_saved_as_a_separate_pdf_reading() ->
             .await?,
         1
     );
+    let (printed, canonical, src): (String, Option<String>, String) = sqlx::query_as(
+        "select printed_value, value_canonical::text, src_id from observation where document_id is not null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
+    assert_eq!(printed, "92");
+    assert_eq!(canonical.as_deref(), Some("94"));
+    let sources: Option<Vec<String>> =
+        sqlx::query_scalar("select src_ids from audit_event where action = 'archive_approve'")
+            .fetch_one(&app.rt.pool)
+            .await?;
+    assert_eq!(sources, Some(vec![src]));
     Ok(())
 }
 
@@ -880,5 +899,328 @@ async fn sidecar_skip_reasons_explain_unknown_fields_and_missing_scope() -> R {
     assert_eq!(preview["rows"][0]["reasons"], json!(["unknown_field"]));
     assert_eq!(preview["rows"][1]["reasons"], json!(["needs_scope"]));
     assert_eq!(preview["rows"][1]["label"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sidecar_checks_the_printed_value_against_the_numeric_value() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (file, _) = original(&app).await?;
+    let mut contradictory = lab_row(&file["sha256"], "192");
+    contradictory["lab"]["numeric_value"] = json!(92);
+    let mut equivalent = lab_row(&file["sha256"], "92,0");
+    equivalent["lab"]["numeric_value"] = json!(92.0);
+    let (status, sidecar) = sidecar_upload(&app, &[contradictory, equivalent]).await?;
+    assert_eq!(status, StatusCode::OK, "{sidecar}");
+    let path = format!(
+        "/documents/{}/archive",
+        sidecar["items"][0]["document_id"].as_str().context("id")?
+    );
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "conflict", "{preview}");
+    assert_eq!(preview["rows"][0]["matches"][0]["exact"], false);
+    assert_eq!(preview["rows"][1]["outcome"], "exact");
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_candidate_details_are_bounded_and_overflow_needs_review() -> R {
+    let app = app().await?;
+    for _ in 0..25 {
+        saved_lab(&app, "92").await?;
+    }
+    let (file, _) = original(&app).await?;
+    let (status, sidecar) = sidecar_upload(&app, &[lab_row(&file["sha256"], "92")]).await?;
+    assert_eq!(status, StatusCode::OK, "{sidecar}");
+    let path = format!(
+        "/documents/{}/archive",
+        sidecar["items"][0]["document_id"].as_str().context("id")?
+    );
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["matches_truncated"], true, "{row}");
+    assert_eq!(row["matches"].as_array().context("matches")?.len(), 10);
+    assert_eq!(row["outcome"], "ambiguous");
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":0}))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_sidecar_upload_reads_the_whole_header_and_promotes_support() -> R {
+    let app = app().await?;
+    let bytes = format!(
+        "{{\"schema\":\"ownhealth.clinical-archive/v1\"{}}}\n{{}}\n",
+        " ".repeat(4096)
+    );
+    let fields = [("profile", "alex"), ("archive", "true")];
+    let (status, support) = app.upload("alex", &fields, &[("notes.txt", bytes.as_bytes())]).await?;
+    assert_eq!(status, StatusCode::OK, "{support}");
+    let id = support["items"][0]["document_id"].as_str().context("id")?;
+    let (status, sidecar) = app
+        .upload("alex", &fields, &[("notes.jsonl", bytes.as_bytes())])
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{sidecar}");
+    assert_eq!(sidecar["items"][0]["document_id"], id);
+    assert_eq!(
+        app.get("alex", &format!("/documents/{id}/archive")).await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.upload("alex", &fields, &[("notes.txt", bytes.as_bytes())]).await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.get("alex", &format!("/documents/{id}/archive")).await?.0,
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_archive_sidecar_does_not_publish_a_blob() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    let app = app().await?;
+    let mut bytes = b"{\"schema\":\"ownhealth.clinical-archive/v1\"}\n".to_vec();
+    bytes.resize(ownhealth_core::archive::MAX_BYTES + 1, b' ');
+    let sha = sha256_hex(&bytes)?;
+    let (status, response) = app
+        .upload(
+            "alex",
+            &[("profile", "alex"), ("archive", "true")],
+            &[("large.jsonl", &bytes)],
+        )
+        .await?;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{response}");
+    assert!(
+        !app.rt
+            .blobs
+            .exists(BlobOwner::Profile(app.family.profile("alex")), &sha)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_active_ordinary_pdf_cannot_be_staged_by_duplicate_archive_upload() -> R {
+    let app = app().await?;
+    let pdf = glucose_pdf("LN-DUPLICATE");
+    let files = [("ordinary.pdf", pdf.as_slice())];
+    let (status, upload) = app.upload("alex", &[("profile", "alex")], &files).await?;
+    assert_eq!(status, StatusCode::OK, "{upload}");
+    let (status, upload) = app
+        .upload("alex", &[("profile", "alex"), ("archive", "true")], &files)
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{upload}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_and_reviewed_reuploads_clear_retracted_archive_pdf_intake() -> R {
+    for reviewed in [false, true] {
+        let app = app().await?;
+        let (file, pdf) = original(&app).await?;
+        let id = file["document_id"].as_str().context("id")?;
+        assert_eq!(
+            app.post(
+                "alex",
+                &format!("/documents/{id}/retract"),
+                Some(json!({"reason":"synthetic test"}))
+            )
+            .await?
+            .0,
+            StatusCode::OK
+        );
+        if reviewed {
+            approve_reviewed_pdf(&app, &pdf).await?;
+        } else {
+            let (status, upload) = app
+                .upload("alex", &[("profile", "alex")], &[("ordinary.pdf", &pdf)])
+                .await?;
+            assert_eq!(status, StatusCode::OK, "{upload}");
+            assert_eq!(upload["items"][0]["document_id"], id);
+        }
+        let (_, doc) = app.get("alex", &format!("/documents/{id}")).await?;
+        assert_eq!(doc["status"], "active", "{doc}");
+        assert_eq!(doc["flags"]["archive_source"], Value::Null, "{doc}");
+        assert_eq!(
+            app.get("alex", &format!("/documents/{id}/archive")).await?.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    Ok(())
+}
+
+async fn approve_reviewed_pdf(app: &App, bytes: &[u8]) -> R {
+    use ownhealth_core::access::Principal;
+    use ownhealth_core::documents::import_transfer::{self, BeginImport, DocumentFormat, ImportKind, TransferAccess};
+
+    let pat = app.pat().await?;
+    let mut tx = app.rt.pool.begin().await?;
+    let token = ownhealth_auth::tokens::verify_token(&mut tx, &pat)
+        .await?
+        .and_then(|p| p.token_id)
+        .context("token id")?;
+    let access = TransferAccess::for_document_token(&mut tx, token, app.family.profile("alex")).await?;
+    let staged = import_transfer::begin_document(
+        &mut tx,
+        &app.rt.blobs,
+        &access,
+        BeginImport {
+            kind: ImportKind::Document,
+            filename: "reviewed.pdf",
+            bytes: i64::try_from(bytes.len())?,
+            sha256: &sha256_hex(bytes)?,
+            timezone: None,
+        },
+        DocumentFormat::Pdf,
+    )
+    .await?;
+    import_transfer::append(&mut tx, &app.rt.blobs, &access, staged.upload_id, 0, bytes).await?;
+    let queued = import_transfer::queue(&mut tx, &app.rt.blobs, &access, staged.upload_id).await?;
+    tx.commit().await?;
+
+    let reviewer = Principal::session(app.family.user("alex"), app.family.household_id);
+    let mut tx = app.rt.pool.begin().await?;
+    import_transfer::approve(&mut tx, &app.rt.blobs, &reviewer, queued.proposal_id, None).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn date_only_manual_match_check_holds_the_archive_lock() -> R {
+    let app = app().await?;
+    let mut manual = app.rt.pool.begin().await?;
+    let observation = lab_observation(&app, "92")?;
+    assert!(
+        ownhealth_core::dedup::same_manual_observations(&mut manual, &observation, "date")
+            .await?
+            .is_empty()
+    );
+    let mut approval = app.rt.pool.begin().await?;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        ownhealth_core::dedup::lock_manual_entry(&mut approval, observation.profile_id, &observation.alias_group),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "Archive approval acquired the lock during a date-only manual save"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pdf_archive_compares_units_as_printed() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026",
+        report_id: "LN-PRINTED-UNIT",
+        pages: vec![vec![LabRow::new("Glucosa", "92", "mg%", "")]],
+    });
+    let id = upload_archive_pdf(&app, &pdf).await?;
+    let (_, preview) = app.get("alex", &format!("/documents/{id}/archive")).await?;
+    assert_eq!(preview["rows"][0]["unit"], "mg%", "{preview}");
+    assert_eq!(preview["rows"][0]["outcome"], "conflict", "{preview}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_midnight_in_an_archive_pdf_has_exact_precision() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026 00:00",
+        report_id: "LN-MIDNIGHT",
+        pages: vec![vec![LabRow::new("Glucosa", "92", "mg/dL", "")]],
+    });
+    let id = upload_archive_pdf(&app, &pdf).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["date"], "2026-09-14T00:00:00+00:00", "{preview}");
+    assert_eq!(
+        app.post(
+            "alex",
+            &path,
+            Some(json!({"version":preview["version"],"key":preview["rows"][0]["key"]}))
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.count("select count(*) from observation where effective_precision = 'exact'")
+            .await?,
+        1
+    );
+    assert_eq!(
+        app.count("select count(*) from audit_event where action = 'archive_approve' and cardinality(src_ids) = 1")
+            .await?,
+        1
+    );
+    Ok(())
+}
+
+async fn upload_archive_pdf(app: &App, pdf: &[u8]) -> anyhow::Result<Uuid> {
+    let (status, upload) = app
+        .upload(
+            "alex",
+            &[("profile", "alex"), ("archive", "true")],
+            &[("synthetic.pdf", pdf)],
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{upload}");
+    let id = serde_json::from_value(upload["items"][0]["document_id"].clone())?;
+    let mut tx = app.rt.pool.begin().await?;
+    ownhealth_ingest_pdf::import_pdf(&mut tx, &app.rt.blobs, id, false).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn batch_approval_counts_every_pdf_row_with_only_one_citation() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026",
+        report_id: "LN-REPEATED-ROW",
+        pages: vec![vec![
+            LabRow::new("Glucosa", "92", "mg/dL", ""),
+            LabRow::new("Glucosa", "92", "mg/dL", ""),
+        ]],
+    });
+    let id = upload_archive_pdf(&app, &pdf).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(
+        preview["rows"].as_array().context("archive rows")?.len(),
+        2,
+        "{preview}"
+    );
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":2}))
+    );
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
+    assert_eq!(app.count("select count(*) from audit_event where action = 'archive_approve' and rows_out = 2 and cardinality(src_ids) = 1").await?, 1);
     Ok(())
 }

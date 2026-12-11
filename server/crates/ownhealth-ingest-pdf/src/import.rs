@@ -414,7 +414,7 @@ async fn import_inner(
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
     // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart
-    let time_known = ext.cls.collected_at.is_some_and(|t| t.time() != chrono::NaiveTime::MIN);
+    let time_known = ext.cls.collection_clock_printed;
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 

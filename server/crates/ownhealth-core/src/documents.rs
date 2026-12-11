@@ -9,7 +9,7 @@ pub mod page_words;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -301,7 +301,39 @@ pub fn sniff(filename: &str, head: &[u8], blob_path: Option<&Path>) -> UploadKin
     })
 }
 
+fn jsonl_name(filename: &str) -> bool {
+    filename
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson"))
+}
+
+fn archive_header(reader: impl Read) -> Result<bool> {
+    let mut line = Vec::new();
+    BufReader::new(reader.take(crate::archive::MAX_BYTES as u64)).read_until(b'\n', &mut line)?;
+    Ok(crate::archive::has_header(&line))
+}
+
+pub const ARCHIVE_SIDECAR_TOO_LARGE: &str = "A clinical archive sidecar can hold up to 8 MiB.";
+pub const ARCHIVE_EXISTING_PDF: &str = "This PDF is already in Documents and was not staged for archive review.";
+pub const ARCHIVE_EXISTING_SIDECAR: &str = "These sidecar bytes are already stored as another kind of document.";
+
+pub fn check_archive_spool(filename: &str, path: &Path) -> Result<()> {
+    if jsonl_name(filename) {
+        let file = std::fs::File::open(path)?;
+        if file.metadata()?.len() > crate::archive::MAX_BYTES as u64 && archive_header(file)? {
+            return Err(Error::Upload(ARCHIVE_SIDECAR_TOO_LARGE.into()));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn sniff_reader(filename: &str, mut reader: impl Read + Seek) -> Result<UploadKind> {
+    if jsonl_name(filename) {
+        if archive_header(&mut reader)? {
+            return Ok(crate::archive::FORMAT);
+        }
+        reader.rewind()?;
+    }
     let mut head = Vec::with_capacity(4096);
     (&mut reader).take(4096).read_to_end(&mut head)?;
     Ok(sniff_with_zip(filename, &head, || classify_zip(reader)))
@@ -309,7 +341,7 @@ pub(crate) fn sniff_reader(filename: &str, mut reader: impl Read + Seek) -> Resu
 
 fn sniff_with_zip(filename: &str, head: &[u8], zip_kind: impl FnOnce() -> UploadKind) -> UploadKind {
     let name = filename.to_lowercase();
-    if (name.ends_with(".jsonl") || name.ends_with(".ndjson")) && crate::archive::has_header(head) {
+    if jsonl_name(filename) && crate::archive::has_header(head) {
         return crate::archive::FORMAT;
     }
     if head.starts_with(b"%PDF-") {
@@ -1072,8 +1104,29 @@ pub(super) async fn dispatch_upload_with_policy(
                         .execute(&mut *conn)
                         .await?;
                 }
+                let mut promoted = false;
+                if !r.created && *kind == crate::archive::FORMAT {
+                    let flags: Value = sqlx::query_scalar("select flags from document where id = $1")
+                        .bind(r.id)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    if flags["clinical_archive"] != true {
+                        if flags["archive_private"] != true {
+                            return Err(Error::Lifecycle(ARCHIVE_EXISTING_SIDECAR.into()));
+                        }
+                        sqlx::query(
+                            "update document set flags = flags || '{\"clinical_archive\":true}', mime = $2, filename = $3 where id = $1",
+                        )
+                        .bind(r.id)
+                        .bind(mime)
+                        .bind(short_filename(Some(&f.filename)))
+                        .execute(&mut *conn)
+                        .await?;
+                        promoted = true;
+                    }
+                }
                 item.insert("document_id".into(), json!(r.id));
-                item.insert("duplicate".into(), json!(!(r.created || r.reactivated)));
+                item.insert("duplicate".into(), json!(!(r.created || r.reactivated || promoted)));
             }
             "pdf" | "image" => {
                 let m = mime(kind).unwrap_or(if f.filename.to_lowercase().ends_with(".png") {
@@ -1089,6 +1142,18 @@ pub(super) async fn dispatch_upload_with_policy(
                     },
                 )
                 .await?;
+                let archive_pdf = matches!(policy, IntakePolicy::Archive) && *kind == "pdf";
+                if archive_pdf && !(r.created || r.reactivated) {
+                    let archived: bool = sqlx::query_scalar(
+                        "select flags->'archive_source' is not distinct from 'true'::jsonb from document where id = $1",
+                    )
+                    .bind(r.id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    if !archived {
+                        return Err(Error::Lifecycle(ARCHIVE_EXISTING_PDF.into()));
+                    }
+                }
                 item.insert("document_id".into(), json!(r.id.to_string()));
                 item.insert("duplicate".into(), json!(!(r.created || r.reactivated)));
                 // Images too: the PDF handler files them as pending_document items.
@@ -1096,8 +1161,13 @@ pub(super) async fn dispatch_upload_with_policy(
                     if reviewed {
                         mark_reviewed_ingest(&mut *conn, r.id).await?;
                     }
-                    if matches!(policy, IntakePolicy::Archive) && *kind == "pdf" {
+                    if archive_pdf {
                         sqlx::query("update document set flags = flags || '{\"archive_source\":true}' where id = $1")
+                            .bind(r.id)
+                            .execute(&mut *conn)
+                            .await?;
+                    } else if r.reactivated && *kind == "pdf" {
+                        sqlx::query("update document set flags = flags - 'archive_source' where id = $1")
                             .bind(r.id)
                             .execute(&mut *conn)
                             .await?;

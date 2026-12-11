@@ -26,6 +26,7 @@ export interface ArchiveRow {
 	document_id: string | null;
 	outcome: ArchiveOutcome;
 	matches: ArchiveMatch[];
+	matches_truncated: boolean;
 	can_edit: boolean;
 }
 
