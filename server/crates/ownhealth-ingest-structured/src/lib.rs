@@ -23,12 +23,18 @@ use ownhealth_core::jobs::register_handler;
 /// C-CDA import's also names its sections) and whose filename names that document.
 pub const DOCUMENT_IMPORT_JOBS: [&str; 3] = [ccda::JOB, "import.fhir_bundle", "import.apple_health"];
 
+/// Register the judge every review-queue accept runs a lab row through (lane A), with the reader of a FHIR
+/// row's sent ranges it needs when a reviewer moves the date or keeps one bound of such a row.
+pub fn register_judge() {
+    ownhealth_normalize::register();
+    ownhealth_normalize::register_sent_ranges(fhir::mapping::ref_ranges);
+}
+
 /// Register lane C's job handlers (`import.fhir_bundle`, `import.apple_health`, `import.ccda`), accept handler
 /// (`fhir_unmapped`), the SMART poller (source kind `smart`), demo hook (`apple_fhir`, order 300) and the US
 /// endpoint directory poller (`brands`, no default-sources hook).
 pub fn register() {
-    // the judge every review-queue accept runs a lab row through (lane A)
-    ownhealth_normalize::register();
+    register_judge();
     register_handler("import.fhir_bundle", |ctx, job| {
         Box::pin(jobs::import_fhir_job(ctx, job))
     });
@@ -37,7 +43,6 @@ pub fn register() {
     });
     register_handler(ccda::JOB, |ctx, job| Box::pin(ccda::import_ccda_job(ctx, job)));
     ownhealth_core::review::register_accept_handler("fhir_unmapped", fhir::accept_fhir_boxed);
-    ownhealth_normalize::register_sent_ranges(fhir::mapping::ref_ranges);
     smart::register();
     bluebutton::register();
     ownhealth_core::demo::register_demo_hook("apple_fhir", demo::ORDER, demo::seed_boxed);

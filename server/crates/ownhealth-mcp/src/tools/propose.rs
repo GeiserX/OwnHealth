@@ -1371,7 +1371,7 @@ fn accept_boxed<'c>(
 pub fn register() {
     register_accept_handler("agent_proposal", accept_boxed);
     // the judge an accepted observation row runs through (lane A)
-    ownhealth_normalize::register();
+    ownhealth_ingest_structured::register_judge();
 }
 
 #[cfg(test)]

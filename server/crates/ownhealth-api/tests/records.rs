@@ -4425,7 +4425,7 @@ async fn received_bounds_kept_on_a_text_result_assess_nothing() -> R {
     // trend leaves the point unassessed
     use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
 
-    ownhealth_normalize::register();
+    ownhealth_ingest_structured::register_judge();
     let a = app().await?;
     let pid = a.family.profile("alex");
     let uid = a.family.user("alex");
@@ -6958,7 +6958,7 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
     use ownhealth_auth::tokens::{TokenIn, create_token};
     use ownhealth_core::access::all_scopes;
 
-    ownhealth_normalize::register();
+    ownhealth_ingest_structured::register_judge();
     ownhealth_ingest_pdf::register();
     // the accept handler of agent proposals
     ownhealth_mcp::register();
@@ -7096,7 +7096,7 @@ async fn an_edited_fhir_flag_is_exported_as_the_flag_the_row_stores() -> R {
     // CodeRabbit round 4: a FHIR candidate whose flag a reviewer tried to edit to H; the judge
     // stores N (15 against 10-20), and the resource the export reads says N too (round 6: the
     // stored resource is built from the row)
-    ownhealth_normalize::register();
+    ownhealth_ingest_structured::register_judge();
     let a = app().await?;
     let pid = a.family.profile("alex");
     let mut conn = a.rt.pool.acquire().await?;
@@ -7161,7 +7161,7 @@ async fn an_edited_fhir_flag_is_exported_as_the_flag_the_row_stores() -> R {
 async fn a_fhir_value_sent_with_a_ucum_code_draws_its_bounds() -> R {
     // CodeRabbit round 5: a value sent as "nanogram per millilitre" with the UCUM code ng/mL is in
     // ng/mL, so its ng/mL bounds are drawn on the trend, never dropped as another scale
-    ownhealth_normalize::register();
+    ownhealth_ingest_structured::register_judge();
     let a = app().await?;
     let pid = a.family.profile("alex");
     let mut conn = a.rt.pool.acquire().await?;
@@ -7222,7 +7222,7 @@ async fn an_amended_value_edit_stores_the_derived_layer_rederive_stores() -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::review::{ReviewItemIn, create_item};
 
-    ownhealth_normalize::register();
+    ownhealth_ingest_structured::register_judge();
     ownhealth_ingest_pdf::register();
     let a = app().await?;
     let pid = a.family.profile("alex");
@@ -7320,7 +7320,7 @@ async fn a_correction_warns_on_a_range_derive_cannot_judge() -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation_with_warnings};
 
-    ownhealth_normalize::register();
+    ownhealth_ingest_structured::register_judge();
     let a = app().await?;
     let pid = a.family.profile("alex");
     let mut conn = a.rt.pool.acquire().await?;
