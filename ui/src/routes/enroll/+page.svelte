@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	// The page an invite link opens (/enroll?code=…): who the invite is for, then a passkey (or the
 	// password fallback on a plain-HTTP LAN address, or OIDC), then the recovery codes once.
@@ -69,7 +70,9 @@
 				<button class="btn pri" onclick={withPasskey} disabled={busy}>{t('en_pk')}</button>
 			{/if}
 			{#if s.password_allowed}
-				<form class="p2form" onsubmit={withPassword}>
+				<form use:appForm class="p2form" onsubmit={withPassword}>
+					<!-- the login this password belongs to, for the browser's password manager -->
+					<input type="text" autocomplete="username" value={s.display_name} readonly hidden />
 					<label>{t('i2_pw_new')}<input class="p2in" type="password" bind:value={pw} required minlength="12" autocomplete="new-password" /></label>
 					<div class="note">{t('i2_pw_http')}</div>
 					<button class="btn pri" type="submit" disabled={busy}>{t('en_pw')}</button>
