@@ -92,6 +92,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/timeline",
     "/profiles/{p}/trend",
     "/profiles/{p}/vendor-scores",
+    "/profiles/{p}/wearables/derived",
+    "/profiles/{p}/wearables/derived/{id}",
     "/profiles/{p}/wearables/summary",
     "/profiles/{p}/wearables/{metric}",
     "/review",
@@ -294,6 +296,24 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
     assert_eq!(cycle.status, 201, "{:?}", cycle.json);
     let entry_id = cycle.json["id"].as_str().expect("cycle entry id").to_string();
 
+    // Read an existing series so the emergency grant changes the response on both wearable routes.
+    let mut upload = json!({"filename": "steps.csv", "csv": concat!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+        "2026-03-29,steps,sum,280,count,Sample phone,apple_health,step-sum,1,null,Europe/Madrid,day,0.5,10,false\n",
+    )});
+    let preview = b
+        .alex
+        .post("/api/profiles/alex/wearables/derived/preview", &upload)
+        .await?;
+    assert_eq!(preview.status, 200, "{:?}", preview.json);
+    upload["checksum"] = preview.json["checksum"].clone();
+    let saved = b
+        .alex
+        .post("/api/profiles/alex/wearables/derived/import", &upload)
+        .await?;
+    assert_eq!(saved.status, 200, "{:?}", saved.json);
+    let series = saved.json["id"].as_str().expect("derived series id");
+
     let unavailable = Uuid::nil().to_string();
     let doc = doc.to_string();
     let item = item.to_string();
@@ -315,6 +335,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{plan_id}", &supplement_plan)
             .replace("{metric}", "resting_hr")
             .replace("{file}", file)
+            .replace("wearables/derived/{id}", &format!("wearables/derived/{series}"))
             .replace("{id}", &unavailable)
             .replace("{note_id}", &note_id)
             .replace("{directive_id}", &directive_id)
@@ -333,6 +354,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             "/profiles/{p}/genome/variant" => "?rsid=rs4244285",
             "/profiles/{p}/observations" => "?category=laboratory",
             "/profiles/{p}/trend" => "?code=ldl_c",
+            "/profiles/{p}/wearables/derived/{id}" => "?metric=steps&statistic=sum&from=2026-03-29&to=2026-03-29",
             "/review" => "?profile=alex",
             "/sources/{src_id}" => "?include_text=true",
             _ => "",
@@ -430,6 +452,8 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     assert!(changed.contains(&("read:records", "/profiles/{p}/supplement-plans/{plan_id}")));
     assert!(changed.contains(&("read:documents_text", "/profiles/{p}/documents")));
     assert!(changed.contains(&("read:wearables", "/jobs")));
+    assert!(changed.contains(&("read:wearables", "/profiles/{p}/wearables/derived")));
+    assert!(changed.contains(&("read:wearables", "/profiles/{p}/wearables/derived/{id}")));
     assert!(changed.contains(&("read:labs", "/jobs")));
     assert!(changed.contains(&("read:labs", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}")));
