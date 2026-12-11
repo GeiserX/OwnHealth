@@ -1990,10 +1990,10 @@ async fn plan_edge_moves(
         )
     };
     let rows: Vec<FamilyEdge> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-    .bind(profile_id)
-    .bind(old_member_id)
-    .fetch_all(&mut *conn)
-    .await?;
+        .bind(profile_id)
+        .bind(old_member_id)
+        .fetch_all(&mut *conn)
+        .await?;
     let moving: std::collections::BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
     let mut graph: Vec<EdgeKey> = sqlx::query_as(
         "select id, from_member_id, to_member_id, relationship from family_edge \
