@@ -331,15 +331,19 @@ pub enum McpScope {
 
 /// Every MCP tool (`tool:`), resource or resource template (`resource:`) and prompt (`prompt:`).
 pub const MCP: &[(&str, McpScope)] = &[
+    ("tool:append_import_chunk", McpScope::Profile),
+    ("tool:begin_import", McpScope::Profile),
     ("tool:check_drug", McpScope::Profile),
     ("tool:get_document_page", McpScope::Row),
     ("tool:get_family_history", McpScope::Profile),
     ("tool:get_genome_findings", McpScope::Profile),
     ("tool:get_health_status", McpScope::Profile),
+    ("tool:get_import_status", McpScope::Profile),
     ("tool:get_source", McpScope::Row),
     ("tool:get_timeline", McpScope::Profile),
     ("tool:get_trend", McpScope::Profile),
     ("tool:get_wearables", McpScope::Profile),
+    ("tool:list_documents", McpScope::Profile),
     ("tool:list_genome_comparisons", McpScope::Profile),
     ("tool:list_pending_documents", McpScope::Profile),
     ("tool:list_profiles", McpScope::Listing),
@@ -348,6 +352,7 @@ pub const MCP: &[(&str, McpScope)] = &[
     ("tool:propose", McpScope::Profile),
     ("tool:propose_change", McpScope::Profile),
     ("tool:search_observations", McpScope::Profile),
+    ("tool:submit_import", McpScope::Profile),
     ("resource:ownhealth://profiles", McpScope::Listing),
     ("resource:ownhealth://rules/{version}", McpScope::Reference),
     ("resource:ownhealth://source/{src_id}", McpScope::Row),

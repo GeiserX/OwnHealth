@@ -897,6 +897,10 @@ const PNG: &[u8] = &[
     73, 69, 78, 68, 174, 66, 96, 130,
 ];
 
+/// [`PNG`]'s SHA-256 and base64, for staging it through the agent import tools.
+const PNG_SHA256: &str = "e878950f8091ec010cf5cc723bdea027a8539cf7147cfea199c2f666232dcd4e";
+const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
+
 /// The public id of a share link: the last segment of the `url` its `shlink:/` payload carries.
 fn shl_id(shlink: &str) -> Option<String> {
     let b64 = shlink.split("shlink:/").nth(1)?;
@@ -1561,10 +1565,20 @@ fn refused(v: &Value) -> bool {
     !v["error"].is_null() || v["result"]["isError"] == json!(true)
 }
 
-/// Tool arguments aimed at `h`'s rows.
-fn tool_args(name: &str, h: &Home) -> Value {
+/// Tool arguments aimed at `h`'s rows. `transfer` is an import `h`'s own token staged.
+fn tool_args(name: &str, h: &Home, transfer: &str) -> Value {
     let p = h.profile.to_string();
     match name {
+        "begin_import" => json!({
+            "profile": p, "request_id": Uuid::new_v4(), "purpose": "document", "format": "image",
+            "filename": "walk.png", "bytes": PNG.len(), "sha256": PNG_SHA256
+        }),
+        "append_import_chunk" => json!({
+            "profile": p, "transfer_id": transfer, "request_id": Uuid::new_v4(), "offset": 0,
+            "bytes_base64": PNG_BASE64
+        }),
+        "submit_import" => json!({"profile": p, "transfer_id": transfer, "request_id": Uuid::new_v4()}),
+        "get_import_status" => json!({"profile": p, "transfer_id": transfer}),
         "list_profiles" => json!({}),
         "get_source" => json!({"src_id": h.id("src_id")}),
         "get_document_page" => json!({"doc_id": h.id("document_id"), "page": 1}),
@@ -1614,6 +1628,22 @@ async fn walk_mcp(w: &World, a: &Home, b: &Home) -> anyhow::Result<(Vec<String>,
             .await?;
         anyhow::ensure!(r.status.is_success(), "sensitive: {}", r.text);
     }
+    // each household's token stages one import, which the chunk, status and submit calls then name
+    let mut transfers = BTreeMap::new();
+    for (token, h) in [(&ta, a), (&tb, b)] {
+        let (text, v) = w
+            .rpc(
+                token,
+                "tools/call",
+                json!({"name": "begin_import", "arguments": tool_args("begin_import", h, "")}),
+            )
+            .await?;
+        let id = v["result"]["structuredContent"]["data"]["transfer_id"]
+            .as_str()
+            .map(str::to_string);
+        let id = id.ok_or_else(|| anyhow::anyhow!("begin_import as {}: {}", h.label, text))?;
+        transfers.insert(h.profile, id);
+    }
     // the listings: answered, and only the caller's own
     for (token, me, other, other_canaries) in [(&ta, a, b, &cb), (&tb, b, a, &ca)] {
         for method in [
@@ -1650,7 +1680,13 @@ async fn walk_mcp(w: &World, a: &Home, b: &Home) -> anyhow::Result<(Vec<String>,
         let (kind, name) = key.split_once(':').unwrap_or_default();
         for (token, me, other, other_canaries, own_canaries) in [(&ta, a, b, &cb, &ca), (&tb, b, a, &ca, &cb)] {
             let call = |h: &Home| match kind {
-                "tool" => ("tools/call", json!({"name": name, "arguments": tool_args(name, h)})),
+                "tool" => {
+                    let transfer = transfers.get(&h.profile).map_or("", String::as_str);
+                    (
+                        "tools/call",
+                        json!({"name": name, "arguments": tool_args(name, h, transfer)}),
+                    )
+                }
                 "resource" => ("resources/read", json!({"uri": resource_uri(name, h, &rules)})),
                 _ => (
                     "prompts/get",
