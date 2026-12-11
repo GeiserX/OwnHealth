@@ -492,3 +492,34 @@ test('a save that lost a race keeps both edits and asks only about the field bot
 		await page.request.delete(`${url}/${member.id}`, { timeout: 5000 });
 	}
 });
+
+test('a shared relative shows who may edit and where its facts come from, and takes a claim by mouse at phone width', async ({ page }) => {
+	const url = '/api/profiles/alex/family';
+	const created = await page.request.post(url, {
+		data: { relationship: 'GGRFTH', display_name: 'Synthetic claim relative', deceased: true, shared: true, born_date: '1879-03' },
+	});
+	expect(created.ok()).toBe(true);
+	const member = await created.json();
+	try {
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.goto('/family?lang=en');
+		await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+		await page.getByRole('checkbox', { name: 'Hide names' }).uncheck();
+		await page.getByRole('list', { name: 'Family members' }).getByRole('button', { name: /Synthetic claim relative/ }).click();
+		const panel = page.getByRole('region', { name: 'Shared with the household' });
+		await expect(panel.getByRole('heading', { name: 'Who may edit' })).toBeVisible();
+		const born = panel.locator('ul.facts > li', { hasText: 'March 1879' });
+		await expect(born).toContainText('March 1879 · month and year only');
+		await expect(born).toContainText('entered by a person');
+		await born.getByRole('button', { name: 'Say how this fact stands' }).click();
+		await born.getByLabel('This fact is').selectOption({ label: 'Disputed (someone doubts it)' });
+		await born.getByLabel('Note (optional)').fill('A synthetic letter gives 1880.');
+		await born.getByRole('button', { name: 'Add', exact: true }).click();
+		await expect(born).toContainText('Disputed: A synthetic letter gives 1880.');
+		// nothing in the panel is wider than a phone
+		const box = await panel.boundingBox();
+		expect(box && box.x + box.width).toBeLessThanOrEqual(390);
+	} finally {
+		await page.request.delete(`${url}/${member.id}`, { timeout: 5000 });
+	}
+});
