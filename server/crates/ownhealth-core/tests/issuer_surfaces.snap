@@ -122,6 +122,11 @@ extractor: &str,
 "insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash) \
 .bind(extractor)
 
+== ownhealth-genome/src/delivery.rs
+-- a genome file's own label from its delivery manifest, shown to the profile's owner; not a document's issuer
+label: optional("label", f.label.as_deref(), 200)?,
+"label": a.label,
+
 == ownhealth-ingest-pdf/src/extract.rs
 -- names the extractor of an extraction run when it is written
 pub fn extractor(&self) -> &str {
@@ -315,6 +320,8 @@ alias_group: cell(&r, "alias_group").into(),
 -- the owner's export drops a quote's label; the SQL reads note quotes
 obj.shift_remove("label");
 "select to_jsonb(q.*) from note_quote q join note n on n.id = q.note_id \
+-- the owner's export carries a genome file's own manifest label; not a document's issuer
+if let Some(label) = a.try_get::<Option<String>, _>("label")? {
 
 == ownhealth-ops/src/ips.rs
 -- the IPS export reads the fact row and the source's import ref, never its label

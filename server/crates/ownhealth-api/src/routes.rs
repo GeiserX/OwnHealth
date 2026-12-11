@@ -67,6 +67,7 @@ pub fn all() -> Router<Runtime> {
         .merge(genome::router())
         .merge(genome::couple::router())
         .merge(genome::events::router())
+        .merge(genome::deliveries::router())
         .merge(ice::router())
         .merge(ics::router())
         .merge(imaging::router())

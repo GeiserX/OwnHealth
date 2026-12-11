@@ -114,6 +114,7 @@ services:
       OWNHEALTH_DEFAULT_LOCALE: es           # es | en
       OWNHEALTH_OIDC_ISSUER: ""              # optional: Pocket ID, Authentik, Authelia
       OWNHEALTH_GENOME_DIR: /genomes         # read-only OwnGenome output, an import source only
+      OWNHEALTH_GENOME_ROOTS: lab=/genomes   # name=/path, comma-separated: where genome delivery files may be checked in place
       OWNHEALTH_RESTIC_REPOSITORY: ""        # e.g. s3:https://garage.example.lan/ownhealth
       OWNHEALTH_RESTIC_PASSWORD_FILE: /run/secrets/restic_password
     secrets: [db_password, restic_password]

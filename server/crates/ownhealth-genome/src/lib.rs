@@ -7,6 +7,8 @@
 pub mod clinvar;
 pub mod clinvar_fetch;
 pub mod couple;
+pub mod delivery;
+pub mod delivery_verify;
 pub mod findings;
 pub mod ingest;
 pub mod lookup;
@@ -289,11 +291,12 @@ fn demo_hook<'c>(conn: &'c mut PgConnection, ctx: &'c mut DemoContext) -> BoxFut
     Box::pin(demo_seed(conn, ctx))
 }
 
-/// Register lane D's job handler (`import.genome_facts`), demo hook (`genome`, order 400) and the
-/// weekly ClinVar poller (`clinvar_fetch`).
+/// Register lane D's job handlers (`import.genome_facts`, `genome.verify_asset`), demo hook (`genome`,
+/// order 400) and the weekly ClinVar poller (`clinvar_fetch`).
 /// Python has no accept handler for `genome_reinterpretation` items, so neither does this.
 pub fn register() {
     jobs::register_handler("import.genome_facts", import_job_handler);
     demo::register_demo_hook("genome", 400, demo_hook);
     clinvar_fetch::register();
+    delivery_verify::register();
 }

@@ -14,6 +14,8 @@
 //! `get_principal`.
 
 pub mod couple;
+/// Lab deliveries, their files and integrity, and the datasets they led to.
+pub mod deliveries;
 
 use axum::Router;
 use axum::extract::{Path, Query, State};

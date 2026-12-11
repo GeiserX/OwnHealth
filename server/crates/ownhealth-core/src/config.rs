@@ -88,6 +88,11 @@ pub struct Settings {
     /// build that runs with dev auth reads it (here, and again in routes/shc.rs `issuer_route`); any
     /// other start leaves it unset and never reads the variable or its `_FILE` twin.
     pub dev_shc_issuers: Option<String>,
+    /// `OWNHEALTH_GENOME_ROOTS`: `name=/path,...`, the folders outside OwnHealth where large genome files
+    /// (reads, alignments, call sets) live. A genome delivery may point at a file under one of them by
+    /// root name and relative path; OwnHealth reads such a file only to check its size and checksum.
+    /// Unset: no external genome files.
+    pub genome_roots: Vec<(String, PathBuf)>,
 }
 
 impl Default for Settings {
@@ -125,6 +130,7 @@ impl Default for Settings {
             orthanc: None,
             keyring_dir: None,
             dev_shc_issuers: None,
+            genome_roots: Vec::new(),
         }
     }
 }
@@ -159,6 +165,7 @@ impl fmt::Debug for Settings {
             .field("orthanc", &self.orthanc)
             .field("keyring_dir", &self.keyring_dir)
             .field("dev_shc_issuers", &self.dev_shc_issuers)
+            .field("genome_roots", &self.genome_roots)
             .finish_non_exhaustive()
     }
 }
@@ -194,6 +201,32 @@ fn env_value(env: &dyn Env, name: &str) -> Result<Option<String>> {
 }
 
 /// Python's `_env(name) or default`: an empty value falls through to the default.
+/// `name=/absolute/path,...` for OWNHEALTH_GENOME_ROOTS. A name is lower-case letters, digits, `-` and
+/// `_` (up to 32), unique; a path is absolute.
+pub fn parse_genome_roots(raw: &str) -> Result<Vec<(String, PathBuf)>> {
+    let mut roots: Vec<(String, PathBuf)> = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let bad = || Error::Invalid(format!("OWNHEALTH_GENOME_ROOTS: '{part}' is not name=/absolute/path"));
+        let (name, path) = part.split_once('=').ok_or_else(bad)?;
+        let (name, path) = (name.trim(), PathBuf::from(path.trim()));
+        let name_ok = !name.is_empty()
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if !name_ok || !path.is_absolute() {
+            return Err(bad());
+        }
+        if roots.iter().any(|(n, _)| n == name) {
+            return Err(Error::Invalid(format!(
+                "OWNHEALTH_GENOME_ROOTS: '{name}' is named twice"
+            )));
+        }
+        roots.push((name.to_string(), path));
+    }
+    Ok(roots)
+}
+
 fn env_or(env: &dyn Env, name: &str) -> Result<Option<String>> {
     Ok(env_value(env, name)?.filter(|v| !v.is_empty()))
 }
@@ -506,6 +539,7 @@ impl Settings {
             orthanc: OrthancConfig::from_env(env)?,
             keyring_dir: env_or(env, "KEYRING_DIR")?.map(PathBuf::from),
             dev_shc_issuers,
+            genome_roots: parse_genome_roots(&env_or(env, "GENOME_ROOTS")?.unwrap_or_default())?,
         })
     }
 
@@ -889,6 +923,22 @@ mod tests {
                 err.contains(&format!("must be written as {canonical}")),
                 "{value}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn genome_roots_parse_names_and_absolute_paths() {
+        let roots = parse_genome_roots(" nas=/mnt/genome , cold_2=/Volumes/Archive ").unwrap_or_default();
+        assert_eq!(
+            roots,
+            vec![
+                ("nas".to_string(), PathBuf::from("/mnt/genome")),
+                ("cold_2".to_string(), PathBuf::from("/Volumes/Archive")),
+            ]
+        );
+        assert!(parse_genome_roots("").is_ok_and(|r| r.is_empty()));
+        for bad in ["nas", "nas=relative/path", "NAS=/mnt", "a=/x,a=/y", "=/mnt", "n a=/mnt"] {
+            assert!(parse_genome_roots(bad).is_err(), "{bad}");
         }
     }
 }
