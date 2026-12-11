@@ -1308,6 +1308,8 @@ async fn an_upload_stays_while_a_backup_copies_the_files_and_goes_after() -> R {
     use std::time::Duration;
 
     let env = Env::new().await?;
+    // the removal job's handler
+    ownhealth_auth::household::register();
     let run = fw::run_with_gps();
     let upload_sha = put(&env, "lucia", &run)?;
     let id = upload(&env, &run, "run.fit").await?;
