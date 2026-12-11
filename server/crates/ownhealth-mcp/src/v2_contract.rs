@@ -120,13 +120,20 @@ pub fn scope_missing_for(needs: &[&str], missing: &[&str], any: bool) -> ToolErr
 }
 
 /// `scope_missing_for` from a permission: each of `needs` the permission does not hold.
+/// `read:sensitive` is judged with the category scope beside it in `needs`, as
+/// [`Permission::may_read_sensitive`] judges it.
 pub fn scope_missing_on(perm: &Permission, needs: &[&str]) -> ToolError {
+    const SENSITIVE: &str = "read:sensitive";
+    let category = needs
+        .iter()
+        .copied()
+        .find(|scope| *scope != SENSITIVE && *scope != WRITE_GRANT);
     let missing: Vec<&str> = needs
         .iter()
         .copied()
         .filter(|scope| match *scope {
             WRITE_GRANT => !perm.can("write"),
-            "read:sensitive" => !perm.has("read:sensitive"),
+            SENSITIVE => category.is_none_or(|category| !perm.may_read_sensitive(category)),
             other => !perm.has(other),
         })
         .collect();
