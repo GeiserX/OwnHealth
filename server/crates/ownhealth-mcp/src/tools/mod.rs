@@ -669,6 +669,8 @@ pub fn tool_error_of(f: Fail, tool: &str) -> ToolError {
             Fail::Tool(t) => *t,
             Fail::Core(_) => internal(),
         },
+        // a model whose end is before its start, refused below the tool: name the two fields
+        Fail::Core(Error::DateRange { start, end }) => crate::v2_contract::date_range(start, end),
         Fail::Core(e) => {
             tracing::error!(error = %e, "tool {tool} failed");
             internal()

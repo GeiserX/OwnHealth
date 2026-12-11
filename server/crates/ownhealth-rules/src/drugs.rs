@@ -102,6 +102,61 @@ fn drug_ids(snap: &Value) -> HashMap<String, Value> {
         .collect()
 }
 
+/// Edit distance between two names, counted in characters (insert, delete, change, or swap two
+/// neighbours), so "omeprasol" is 1 from "omeprazol" and "ibuprofeon" 1 from "ibuprofeno".
+fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut d = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d = d.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = d;
+        }
+    }
+    rows[a.len()][b.len()]
+}
+
+/// What the drug table covers and the names closest to one it does not know: how many drugs it
+/// holds (each with CPIC gene-drug guidance), and up to three names, as written in the table (a
+/// generic or brand name in English or Spanish), that are one or two letters away or start the
+/// same way. One name per drug, nearest first.
+pub fn unknown_drug_help(pack: &Pack, name: &str) -> (usize, Vec<String>) {
+    let wanted = crate::engine::norm_drug(name);
+    let wanted = wanted.split_whitespace().next().unwrap_or_default().to_string();
+    let n = wanted.chars().count();
+    let near = n.div_ceil(4).clamp(1, 2);
+    let mut best: Vec<(usize, String)> = Vec::new();
+    for (key, aliases) in &pack.drugs {
+        let names = std::iter::once(key.clone()).chain(aliases.as_array().into_iter().flatten().map(text));
+        let hit = names
+            .filter_map(|shown| {
+                let norm = crate::engine::norm_drug(&shown);
+                let d = distance(&wanted, &norm);
+                let prefix = n >= 4 && norm.starts_with(&wanted);
+                (d <= near || prefix).then_some((if prefix { 0 } else { d }, shown))
+            })
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if let Some(hit) = hit {
+            best.push(hit);
+        }
+    }
+    best.sort();
+    (pack.drugs.len(), best.into_iter().take(3).map(|(_, s)| s).collect())
+}
+
 /// es/en generic or brand name, or a CPIC drug id, to `{cpic_drug_id, name}`. None when unknown.
 pub fn resolve(pack: &Pack, snap: &Value, name: &str) -> Option<Value> {
     let raw = name.trim();
@@ -767,6 +822,26 @@ pub async fn check_drug(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// A name the table does not know gets the size of the table and the nearest names: a typo or a
+    /// Spanish spelling one letter off, never a far guess, and nothing for a drug that is simply not
+    /// in it (paracetamol has no CPIC guidance).
+    #[test]
+    fn an_unknown_drug_gets_near_names_and_the_table_size() -> Result<()> {
+        let pack = load_pack()?;
+        let (size, near) = unknown_drug_help(&pack, "omeprasol");
+        assert_eq!(size, pack.drugs.len());
+        assert!(size > 30, "{size}");
+        assert_eq!(near.first().map(String::as_str), Some("omeprazol"));
+        let (_, near) = unknown_drug_help(&pack, "Clopidogrell 75 mg");
+        assert_eq!(near, ["clopidogrel"]);
+        let (_, near) = unknown_drug_help(&pack, "simva");
+        assert_eq!(near, ["simvastatin"]);
+        assert!(unknown_drug_help(&pack, "paracetamol").1.is_empty());
+        assert!(unknown_drug_help(&pack, "paracetamolx").1.is_empty());
+        assert_eq!(distance("abc", "acb"), 1);
+        Ok(())
+    }
 
     /// The texts beside the pack pass the cited-file checks: version, https cite, es and en, wording.
     #[test]

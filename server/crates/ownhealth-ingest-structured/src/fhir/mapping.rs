@@ -721,17 +721,33 @@ pub fn condition(r: &Value, profile_id: Uuid) -> Mapped {
     let Some(text) = concept_text(r.get("code")).filter(|t| !t.is_empty()) else {
         return unmapped("Condition without a code or text");
     };
-    let checks = code_check(&code);
+    let mut checks = code_check(&code);
+    let onset = parse_date(or_period(r, "onsetDateTime", "onsetPeriod", "start"));
+    let mut abatement = parse_date(or_period(r, "abatementDateTime", "abatementPeriod", "start"));
+    // an end before the start is dropped and the condition waits in review (date_range), as a visit's
+    // does; the stored resource drops it too, so the export never says a date the columns do not
+    let mut kept = r.clone();
+    if ownhealth_core::date_range::reversed(onset, abatement) {
+        abatement = None;
+        if let Value::Object(resource) = &mut kept {
+            resource.shift_remove("abatementDateTime");
+            resource.shift_remove("abatementPeriod");
+        }
+        checks.push(Check {
+            detail: Some("the condition ends before it starts".into()),
+            ..Check::fail("abatement", "date_invalid")
+        });
+    }
     record(
         RecordIn::Condition(ConditionIn {
-            common: common(profile_id, effective(r, &["recordedDate", "onsetDateTime"]), r),
+            common: common(profile_id, effective(r, &["recordedDate", "onsetDateTime"]), &kept),
             text,
             code_system,
             code,
             clinical_status: status_code(r.get("clinicalStatus"), "active"),
             verification_status: ver,
-            onset: parse_date(or_period(r, "onsetDateTime", "onsetPeriod", "start")),
-            abatement: parse_date(or_period(r, "abatementDateTime", "abatementPeriod", "start")),
+            onset,
+            abatement,
         }),
         checks,
     )
@@ -1043,9 +1059,28 @@ pub fn medication<'a>(r: &'a Value, profile_id: Uuid, resolve: impl Fn(Option<&s
     let reason_text = list(Some(r), "reasonCode")
         .iter()
         .find_map(|c| concept_text(Some(c)).filter(|t| !t.is_empty()));
-    let checks = code_check(&code);
+    let mut checks = code_check(&code);
+    // an end before the start is dropped and the medicine waits in review (date_range); the stored
+    // resource drops the end it came from, so the export never says a date the columns do not
+    let mut kept = r.clone();
+    if ownhealth_core::date_range::reversed(started, stopped) {
+        stopped = None;
+        let period = if rtype == "MedicationStatement" {
+            kept.get_mut("effectivePeriod")
+        } else {
+            kept.get_mut("dispenseRequest")
+                .and_then(|d| d.get_mut("validityPeriod"))
+        };
+        if let Some(Value::Object(period)) = period {
+            period.shift_remove("end");
+        }
+        checks.push(Check {
+            detail: Some("the medicine stops before it starts".into()),
+            ..Check::fail("stopped", "date_invalid")
+        });
+    }
     let (decision, decision_reason, decision_on) = recorded_decision(r);
-    let mut common = common(profile_id, effective_at, r);
+    let mut common = common(profile_id, effective_at, &kept);
     if let Some(medication) = named_by {
         let tags: BTreeSet<String> = common.sensitivity.drain(..).chain(sensitivity(medication)).collect();
         common.sensitivity = tags.into_iter().collect();
@@ -1926,6 +1961,59 @@ mod tests {
         let other = json!({"name": [{"family": "Ortega"}]});
         assert_eq!(match_patient(Some(&other), "Lucía Rivera", None), "mismatch");
         assert_eq!(match_patient(None, "Lucía Rivera", None), "missing");
+    }
+
+    /// An imported diagnosis or medicine whose end is before its start keeps its start, drops the end
+    /// (from the columns and from the stored resource) and waits in review, as a visit does: the
+    /// record models refuse the pair, so the import never stores it.
+    #[test]
+    fn a_reversed_condition_or_medicine_end_is_dropped_for_review() {
+        let pid = Uuid::nil();
+        let cond = json!({"resourceType": "Condition", "code": {"text": "Asthma", "coding": [{"system": SNOMED, "code": "195967001"}]},
+                          "onsetDateTime": "2020-02-01", "abatementDateTime": "2019-01-01"});
+        let Mapped::Record { record, checks } = condition(&cond, pid) else {
+            panic!("a condition")
+        };
+        let RecordIn::Condition(c) = *record else {
+            panic!("a condition")
+        };
+        assert_eq!(c.onset, NaiveDate::from_ymd_opt(2020, 2, 1));
+        assert_eq!(c.abatement, None);
+        assert!(
+            c.common
+                .fhir
+                .as_ref()
+                .is_some_and(|f| f.get("abatementDateTime").is_none())
+        );
+        assert_eq!(checks.len(), 1);
+        assert!(RecordIn::Condition(c).validate().is_ok());
+        // the same day is a range, not an error
+        let same = json!({"resourceType": "Condition", "code": {"text": "Asthma", "coding": [{"system": SNOMED, "code": "195967001"}]},
+                          "onsetDateTime": "2020-02-01", "abatementDateTime": "2020-02-01"});
+        let Mapped::Record { checks, .. } = condition(&same, pid) else {
+            panic!("a condition")
+        };
+        assert!(checks.is_empty());
+
+        let med = json!({"resourceType": "MedicationStatement", "status": "completed",
+                         "medicationCodeableConcept": {"text": "Levothyroxine", "coding": [{"system": RXNORM, "code": "10582"}]},
+                         "effectivePeriod": {"start": "2020-03-01", "end": "2020-01-01"}});
+        let Mapped::Record { record, checks } = medication(&med, pid, |_| None) else {
+            panic!("a medicine")
+        };
+        let RecordIn::Medication(m) = *record else {
+            panic!("a medicine")
+        };
+        assert_eq!(m.started, NaiveDate::from_ymd_opt(2020, 3, 1));
+        assert_eq!(m.stopped, None);
+        assert!(
+            m.common
+                .fhir
+                .as_ref()
+                .is_some_and(|f| f["effectivePeriod"].get("end").is_none())
+        );
+        assert_eq!(checks.len(), 1);
+        assert!(RecordIn::Medication(m).validate().is_ok());
     }
 
     #[test]

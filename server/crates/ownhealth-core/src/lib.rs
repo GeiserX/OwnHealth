@@ -13,6 +13,7 @@ pub mod care_plans;
 pub mod config;
 pub mod connector_oauth;
 pub mod connector_profiles;
+pub mod date_range;
 pub mod dedup;
 pub mod demo;
 pub mod demo_pdf;

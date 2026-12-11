@@ -453,6 +453,17 @@ async fn check_drug() -> R {
     assert_eq!(e["code"], "drug_unknown");
     assert!(e["message"].as_str().unwrap_or_default().contains("zzzzmab"));
     assert!(e["fix"].as_str().unwrap_or_default().contains("generic name"));
+    // the error says what the table covers and offers the names one letter away
+    assert!(e["message"].as_str().unwrap_or_default().contains("CPIC"));
+    assert!(e["drug_count"].as_u64().is_some_and(|n| n > 30), "{e}");
+    assert_eq!(e["suggestions"], json!([]));
+    let e = c
+        .call("check_drug", json!({"profile": "alex", "drug": "omeprasol"}))
+        .await?
+        .err();
+    assert_eq!(e["code"], "drug_unknown");
+    assert_eq!(e["suggestions"][0], "omeprazol");
+    assert!(e["fix"].as_str().unwrap_or_default().contains("omeprazol"), "{e}");
     Ok(())
 }
 

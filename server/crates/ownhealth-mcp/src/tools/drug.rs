@@ -84,12 +84,29 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
         .await
         .map_err(|e| match e {
             // a name outside the drug table never resolves on a retry, so say what to change
-            Error::NotFound(_) => ToolError::fix(
-                "drug_unknown",
-                format!("'{drug}' is not in the drug table."),
-                "Use the generic name (for example atorvastatin) or its RxNorm id (RxNorm:83367).",
-            )
-            .into(),
+            Error::NotFound(_) => match ownhealth_rules::unknown_drug_help(&drug) {
+                Ok((drug_count, suggestions)) => {
+                    let near = if suggestions.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Close names it knows: {}. ", suggestions.join(", "))
+                    };
+                    ToolError::fix(
+                        "drug_unknown",
+                        format!(
+                            "'{drug}' is not in the drug table. The table holds the {drug_count} drugs with CPIC \
+                             gene-drug guidance; a drug outside it has no gene-drug guidance here."
+                        ),
+                        format!(
+                            "{near}Use the generic name (for example atorvastatin) or its RxNorm id (RxNorm:83367)."
+                        ),
+                    )
+                    .with("drug_count", json!(drug_count))
+                    .with("suggestions", json!(suggestions))
+                    .into()
+                }
+                Err(other) => Fail::from(other),
+            },
             other => Fail::from(other),
         })?;
     let mut raw = match raw {

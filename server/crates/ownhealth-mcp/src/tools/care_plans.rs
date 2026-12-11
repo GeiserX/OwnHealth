@@ -837,7 +837,7 @@ async fn prepare_appointment(
     } else {
         model.insert("profile_id".into(), json!(profile_id));
         let input: AppointmentIn = serde_json::from_value(Value::Object(model)).map_err(|_| v2::bad_input())?;
-        input.validate().map_err(|_| v2::bad_input())?;
+        input.validate().map_err(v2::invalid_model)?;
         Some(input)
     };
     Ok(AppointmentChange {
@@ -1193,7 +1193,7 @@ async fn prepare_supplement_plan(
     } else {
         model.insert("profile_id".into(), json!(profile_id));
         let input: SupplementPlanIn = serde_json::from_value(Value::Object(model)).map_err(|_| v2::bad_input())?;
-        input.validate().map_err(|_| v2::bad_input())?;
+        input.validate().map_err(v2::invalid_model)?;
         Some(input)
     };
     Ok(SupplementPlanChange {

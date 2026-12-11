@@ -205,6 +205,121 @@ async fn record_validation_and_permissions() -> R {
     Ok(())
 }
 
+/// A diagnosis that ends before it began, a medicine stopped before it started, or a correction that
+/// moves either date past the other is refused with `date_range`, naming the end field and the start.
+/// The same day is a range, and an unknown end is fine.
+#[tokio::test]
+async fn an_end_before_the_start_is_refused_for_every_record_kind() -> R {
+    let a = app().await?;
+    for (kind, body, end, start) in [
+        (
+            "condition",
+            json!({"text": "Synthetic asthma", "clinical_status": "resolved", "onset": "2020-02-01", "abatement": "2019-01-01"}),
+            "abatement",
+            "onset",
+        ),
+        (
+            "medication",
+            json!({"name": "Synthetic levothyroxine", "med_status": "stopped", "started": "2020-03-01", "stopped": "2020-02-28"}),
+            "stopped",
+            "started",
+        ),
+        (
+            "visit",
+            json!({"period_start": "2026-05-12T10:00:00+00:00", "period_end": "2026-05-11T10:00:00+00:00"}),
+            "period_end",
+            "period_start",
+        ),
+    ] {
+        let uri = format!("/profiles/alex/records/{kind}");
+        let (s, refused) = post(&a, "alex", &uri, body.clone()).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {refused}");
+        assert_eq!(refused["detail"]["code"], "date_range", "{kind}: {refused}");
+        assert_eq!(refused["detail"]["field"], end, "{kind}");
+        assert_eq!(refused["detail"]["start_field"], start, "{kind}");
+    }
+    // the same day saves; a correction that moves the end before the start is refused the same way
+    let (s, saved) = post(
+        &a,
+        "alex",
+        "/profiles/alex/records/condition",
+        json!({"text": "Synthetic asthma", "clinical_status": "resolved", "onset": "2020-02-01", "abatement": "2020-02-01"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    let id = saved["id"].as_str().unwrap_or_default();
+    let (s, refused) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/records/condition/{id}/correct"),
+        json!({"text": "Synthetic asthma", "clinical_status": "resolved", "onset": "2020-02-01", "abatement": "2019-01-01", "reason": "typo"}),
+    )
+    .await?;
+    assert_eq!(
+        (s, &refused["detail"]["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("date_range")),
+        "{refused}"
+    );
+    let (s, saved) = post(
+        &a,
+        "alex",
+        "/profiles/alex/records/medication",
+        json!({"name": "Synthetic levothyroxine", "started": "2020-03-01", "stopped": null}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    Ok(())
+}
+
+/// A value typed in error is withdrawn from the biomarker screen: the row turns retracted with its
+/// reason and leaves the trend; nothing is deleted. A reason is required, another profile's value or
+/// one the writer may not read is unknown, and a viewer cannot withdraw.
+#[tokio::test]
+async fn a_lab_value_can_be_withdrawn_with_a_reason() -> R {
+    let a = app().await?;
+    let body = json!({"name": "Glucosa", "value": "105", "unit": "mg/dL", "effective_at": "2026-11-06T08:00:00+01:00"});
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let id = first["id"].as_str().unwrap_or_default().to_string();
+    let group = first["alias_group"].as_str().unwrap_or_default().to_string();
+    let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    // each point names its observation, so the screen can correct or withdraw that row
+    assert_eq!(trend["points"][0]["id"], json!(id), "{trend}");
+    let uri = format!("/profiles/alex/observations/{id}/retract");
+    let (s, refused) = post(&a, "alex", &uri, json!({})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let (s, refused) = post(
+        &a,
+        "alex",
+        &format!("/profiles/lucia/observations/{id}/retract"),
+        json!({"reason": "x"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{refused}");
+    let (s, refused) = post(&a, "sam", &uri, json!({"reason": "x"})).await?;
+    assert!(
+        s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+        "{s} {refused}"
+    );
+    let (s, out) = post(&a, "alex", &uri, json!({"reason": "typed 105 instead of 95"})).await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(
+        (out["status"].as_str(), out["status_reason"].as_str()),
+        (Some("retracted"), Some("typed 105 instead of 95"))
+    );
+    let row = get_observation(&mut *a.rt.pool.acquire().await?, Uuid::parse_str(&id)?)
+        .await?
+        .expect("kept");
+    assert_eq!(row.status, "retracted");
+    let (_, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
+    assert!(trend["points"].as_array().is_none_or(Vec::is_empty), "{trend}");
+    // a second withdrawal of the same row is a conflict, not a second change
+    let (s, _) = post(&a, "alex", &uri, json!({"reason": "again"})).await?;
+    assert_eq!(s, StatusCode::CONFLICT);
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     status: String,

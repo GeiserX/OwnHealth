@@ -13,6 +13,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::access::Permission;
+use crate::date_range;
 use crate::error::{Error, Result};
 use crate::lifecycle;
 use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
@@ -314,18 +315,21 @@ impl RecordIn {
             return Err(Error::Invalid(format!("sensitivity: unknown value {s:?}")));
         }
         match self {
-            RecordIn::Condition(c) => check(
-                "verification_status",
-                &c.verification_status,
-                &[
-                    "provisional",
-                    "confirmed",
-                    "refuted",
-                    "unconfirmed",
-                    "differential",
-                    "entered-in-error",
-                ],
-            ),
+            RecordIn::Condition(c) => {
+                check(
+                    "verification_status",
+                    &c.verification_status,
+                    &[
+                        "provisional",
+                        "confirmed",
+                        "refuted",
+                        "unconfirmed",
+                        "differential",
+                        "entered-in-error",
+                    ],
+                )?;
+                date_range::check("condition", c.onset, c.abatement)
+            }
             RecordIn::Medication(m) => {
                 check("kind", &m.kind, &["medication", "supplement"])?;
                 if m.codes.iter().flatten().any(|c| c.code.trim().is_empty()) {
@@ -338,16 +342,16 @@ impl RecordIn {
                     // the export carries a reason and a day only with their decision
                     return Err(Error::Invalid("decision: a reason or a day needs a decision".into()));
                 }
-                check("med_status", &m.med_status, &["active", "stopped", "on_hold"])
+                check("med_status", &m.med_status, &["active", "stopped", "on_hold"])?;
+                date_range::check("medication", m.started, m.stopped)
             }
             RecordIn::Allergy(a) => match &a.criticality {
                 Some(c) => check("criticality", c, &["low", "high", "unable-to-assess"]),
                 None => Ok(()),
             },
-            RecordIn::Visit(v) => match (v.period_start, v.period_end) {
-                (None, _) => Err(Error::Invalid("period_start: a visit needs the day it happened".into())),
-                (Some(s), Some(e)) if e < s => Err(Error::Invalid("period_end: before period_start".into())),
-                _ => Ok(()),
+            RecordIn::Visit(v) => match v.period_start {
+                None => Err(Error::Invalid("period_start: a visit needs the day it happened".into())),
+                start => date_range::check("visit", start, v.period_end),
             },
             _ => Ok(()),
         }
@@ -499,7 +503,11 @@ pub fn prepare_record_patch(
         merged.insert(field.clone(), value.clone());
     }
     merged.insert("profile_id".into(), serde_json::json!(profile_id));
-    RecordIn::from_json(kind, Value::Object(merged)).map_err(|_| invalid())
+    // an end before the start says which dates, so the caller can name them
+    RecordIn::from_json(kind, Value::Object(merged)).map_err(|e| match e {
+        e @ Error::DateRange { .. } => e,
+        _ => invalid(),
+    })
 }
 
 fn valid_med_code(value: &Value) -> bool {
