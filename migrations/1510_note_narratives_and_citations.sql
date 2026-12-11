@@ -34,7 +34,9 @@ create unique index note_one_profile_narrative
 -- or drop a citation without changing what an earlier version cited.
 create table note_source (
   note_id uuid not null references note(id) on delete cascade,
-  position smallint not null check (position >= 0 and position < 20),
+  -- No upper bound: a writer sends at most 20, and a new version also keeps the earlier citations
+  -- its writer cannot open, which must not count against their 20.
+  position smallint not null check (position >= 0),
   src_id text not null references src(id),
   primary key (note_id, position),
   unique (note_id, src_id)

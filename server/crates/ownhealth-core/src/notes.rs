@@ -6,12 +6,16 @@
 //! narrative kinds), visit, appointment and family-relative links, separately stored document
 //! quotes (`note_quote`) gated at read time, and version-scoped citations (`note_source`).
 //!
-//! Citations are returned unfiltered: each read surface removes the ones its caller cannot open
-//! with its own source gate (`GET /api/sources` for the browser, the MCP record gate for agents).
+//! What a caller may see of a note is decided in one section of this module ("What a caller may
+//! see"): the note itself, its earlier versions, the records it links and its citations. Every read
+//! path (REST, MCP, history, comparison, proposals) gets notes through it, and every write path asks
+//! it what its writer cannot see, so a new version keeps that. Citations pass the source gate of the
+//! surface the caller reads through ([`SourceGate`]).
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
@@ -54,7 +58,9 @@ pub const SINGLETON_KINDS: [&str; 2] = ["current_state", "profile_narrative"];
 /// Kinds that may point at the appointment they prepare for or follow up.
 pub const APPOINTMENT_KINDS: [&str; 4] = ["visit_prep", "visit_note", "doctor_brief", "records_request"];
 
-/// Ordinary citations per note version (`note_source`).
+/// Citations a writer may send for one note version (`note_source`). A new version also keeps the
+/// earlier version's citations its writer cannot open; those do not count against this limit, so the
+/// limit says nothing about them.
 pub const MAX_SOURCES: usize = 20;
 
 /// Valid quote origin labels.
@@ -225,7 +231,7 @@ pub struct NoteDetail {
     #[serde(flatten)]
     pub note: NoteRow,
     pub quotes: Vec<NoteQuote>,
-    /// Every source this version cites, in order. Not gated: see the module note.
+    /// The sources this version cites that the reader can open, in order.
     pub sources: Vec<String>,
 }
 
@@ -433,77 +439,385 @@ fn require_sensitive_write(perm: &Permission, kind: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether this caller may read a linked appointment: sensitive ones need sensitive access.
-async fn appointment_readable(conn: &mut PgConnection, perm: &Permission, appointment_id: Uuid) -> Result<bool> {
-    let sensitive: Option<bool> =
-        sqlx::query_scalar("select cardinality(sensitivity) > 0 from appointment where id = $1")
-            .bind(appointment_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let own = perm.own_only();
-    Ok(own.has("read:records")
-        && sensitive.is_some_and(|sensitive| !sensitive || own.may_read_sensitive("read:records")))
+// ------------------------------------------------------------------ what a caller may see ----
+//
+// One place decides what a caller may see of a note: the note itself (`readable_note`, and
+// `visible_version_sql` in lists), its earlier versions (`note_history`), the records it links
+// (`link_visible`), the versions of a linked appointment (`appointment_versions`) and its
+// citations (`SourceGate`, `visible_sources`). A write asks the same functions what its writer
+// cannot see (`revision_links`, `revision_sources`), and the new version keeps it. A hidden note,
+// link, version or citation answers like a missing one.
+
+/// The source gate of the surface a caller reads through (`GET /api/sources` for the browser, the
+/// record gate for agents): the sources of `ids` the caller can open.
+pub trait SourceGate: Send + Sync {
+    fn openable<'a>(&'a self, conn: &'a mut PgConnection, ids: &'a [String]) -> BoxFuture<'a, Result<HashSet<String>>>;
 }
 
-async fn validate_links(
+/// A gate that opens no source, for server code that writes no citation of its own: every earlier
+/// citation is kept, and a new one is refused.
+pub struct OpensNoSource;
+
+impl SourceGate for OpensNoSource {
+    fn openable<'a>(&'a self, _: &'a mut PgConnection, _: &'a [String]) -> BoxFuture<'a, Result<HashSet<String>>> {
+        Box::pin(async { Ok(HashSet::new()) })
+    }
+}
+
+/// A record a note can link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Visit,
+    Appointment,
+    Relative,
+}
+
+impl Link {
+    fn select(self) -> &'static str {
+        match self {
+            Link::Visit => {
+                "select t.id, t.supersedes, t.profile_id, t.status, cardinality(t.sensitivity) > 0 as sensitive, \
+                 false as shared, t.src_id from encounter t"
+            }
+            Link::Appointment => {
+                "select t.id, t.supersedes, t.profile_id, t.status, cardinality(t.sensitivity) > 0 as sensitive, \
+                 false as shared, t.src_id from appointment t"
+            }
+            // A shared relative's sensitivity is its ancestor's, which `family_member_access` reads.
+            Link::Relative => {
+                "select t.id, t.supersedes, t.profile_id, t.status, access.sensitive, \
+                 t.ancestor_id is not null as shared, t.src_id \
+                 from family_member t join family_member_access access on access.id = t.id"
+            }
+        }
+    }
+
+    fn table(self) -> &'static str {
+        match self {
+            Link::Visit => "encounter",
+            Link::Appointment => "appointment",
+            Link::Relative => "family_member",
+        }
+    }
+
+    fn unavailable(self) -> Error {
+        Error::NotFound(
+            match self {
+                Link::Visit => "Referenced visit is not available.",
+                Link::Appointment => "Referenced appointment is not available.",
+                Link::Relative => "One or more referenced relatives are not available.",
+            }
+            .into(),
+        )
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct LinkRow {
+    id: Uuid,
+    supersedes: Option<Uuid>,
+    profile_id: Uuid,
+    status: String,
+    sensitive: bool,
+    shared: bool,
+    src_id: String,
+}
+
+/// Whether `perm` may see a linked visit, appointment or relative. The one rule for a read (a hidden
+/// link reads as no link), for a new link (a hidden record is not available) and for an edit (a
+/// hidden link stays).
+fn link_visible(perm: &Permission, link: Link, row: &LinkRow) -> bool {
+    match link {
+        Link::Relative => crate::family::relative_visible(perm, row.shared, row.sensitive),
+        Link::Visit | Link::Appointment => {
+            perm.has("read:records") && (!row.sensitive || perm.may_read_sensitive("read:records"))
+        }
+    }
+}
+
+async fn link_rows(conn: &mut PgConnection, link: Link, ids: &[Uuid]) -> Result<HashMap<Uuid, LinkRow>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = format!("{} where t.id = any($1)", link.select());
+    let rows: Vec<LinkRow> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(rows.into_iter().map(|row| (row.id, row)).collect())
+}
+
+/// The linked records of `rows` that `perm` may not see. A record that no longer exists counts as
+/// hidden.
+#[derive(Default)]
+struct HiddenLinks {
+    visits: HashSet<Uuid>,
+    appointments: HashSet<Uuid>,
+    relatives: HashSet<Uuid>,
+}
+
+impl HiddenLinks {
+    async fn of(conn: &mut PgConnection, perm: &Permission, rows: &[NoteRow]) -> Result<Self> {
+        let visits: Vec<Uuid> = rows.iter().filter_map(|r| r.visit_id).collect();
+        let appointments: Vec<Uuid> = rows.iter().filter_map(|r| r.appointment_id).collect();
+        let relatives: Vec<Uuid> = rows.iter().flat_map(|r| r.relative_ids.iter().copied()).collect();
+        Ok(Self {
+            visits: hidden_of(conn, perm, Link::Visit, &visits).await?,
+            appointments: hidden_of(conn, perm, Link::Appointment, &appointments).await?,
+            relatives: hidden_of(conn, perm, Link::Relative, &relatives).await?,
+        })
+    }
+}
+
+async fn hidden_of(conn: &mut PgConnection, perm: &Permission, link: Link, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
+    let rows = link_rows(conn, link, ids).await?;
+    Ok(ids
+        .iter()
+        .filter(|id| !rows.get(id).is_some_and(|row| link_visible(perm, link, row)))
+        .copied()
+        .collect())
+}
+
+/// A link the writer adds must be a current record of this profile that they can see.
+async fn check_new_link(conn: &mut PgConnection, own: &Permission, link: Link, id: Uuid) -> Result<()> {
+    let rows = link_rows(conn, link, &[id]).await?;
+    match rows.get(&id) {
+        Some(row) if row.profile_id == own.profile.id && row.status == "current" && link_visible(own, link, row) => {
+            Ok(())
+        }
+        _ => Err(link.unavailable()),
+    }
+}
+
+/// The newest version of a kept link that the writer can see: its successors are followed while the
+/// writer sees them, so a corrected visit or relative is not an error, and a version they cannot see
+/// is never named.
+async fn newest_visible(conn: &mut PgConnection, own: &Permission, link: Link, id: Uuid) -> Result<Uuid> {
+    let sql = format!(
+        "with recursive chain(id, depth) as ( \
+           select $1::uuid, 0 \
+           union all select t.id, chain.depth + 1 from {} t join chain on t.supersedes = chain.id \
+           where chain.depth < 1000) \
+         select id from chain order by depth, id",
+        link.table()
+    );
+    let chain: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let rows = link_rows(conn, link, &chain).await?;
+    let mut newest = id;
+    for next in chain.iter().skip(1) {
+        match rows.get(next) {
+            Some(row)
+                if row.supersedes == Some(newest)
+                    && row.profile_id == own.profile.id
+                    && link_visible(own, link, row) =>
+            {
+                newest = *next;
+            }
+            _ => break,
+        }
+    }
+    Ok(newest)
+}
+
+/// The links of a new version.
+struct RevisionLinks {
+    visit_id: Option<Uuid>,
+    appointment_id: Option<Uuid>,
+    relative_ids: Vec<Uuid>,
+}
+
+/// The links of a new version of `old` (or of a new note when `old` is `None`): the links the writer
+/// sends, each kept one followed to its newest version they can see, then the links of `old` the
+/// writer cannot see, which they could not have chosen to drop. Only a link the writer adds is
+/// checked; one they cannot see is not available, whether or not `old` already had it.
+async fn revision_links(
     conn: &mut PgConnection,
     perm: &Permission,
+    old: Option<&NoteRow>,
     visit_id: Option<Uuid>,
     appointment_id: Option<Uuid>,
     relative_ids: &[Uuid],
-) -> Result<()> {
+) -> Result<RevisionLinks> {
     let own = perm.own_only();
-    if !own.has("read:records") && (visit_id.is_some() || appointment_id.is_some() || !relative_ids.is_empty()) {
-        return Err(Error::NotFound("Referenced records are not available.".into()));
+    let hidden = match old {
+        Some(old) => HiddenLinks::of(conn, &own, std::slice::from_ref(old)).await?,
+        None => HiddenLinks::default(),
+    };
+    let kept = |previous: &[Uuid], hidden: &HashSet<Uuid>, id: Uuid| previous.contains(&id) && !hidden.contains(&id);
+    let old_visit: Vec<Uuid> = old.and_then(|o| o.visit_id).into_iter().collect();
+    let old_appointment: Vec<Uuid> = old.and_then(|o| o.appointment_id).into_iter().collect();
+    let old_relatives: &[Uuid] = old.map_or(&[], |o| o.relative_ids.as_slice());
+
+    let mut out = RevisionLinks {
+        visit_id: None,
+        appointment_id: None,
+        relative_ids: Vec::with_capacity(relative_ids.len()),
+    };
+    for (link, sent, previous, hidden_set, slot) in [
+        (Link::Visit, visit_id, &old_visit, &hidden.visits, &mut out.visit_id),
+        (
+            Link::Appointment,
+            appointment_id,
+            &old_appointment,
+            &hidden.appointments,
+            &mut out.appointment_id,
+        ),
+    ] {
+        *slot = match sent {
+            Some(id) if kept(previous, hidden_set, id) => Some(newest_visible(conn, &own, link, id).await?),
+            Some(id) => {
+                check_new_link(conn, &own, link, id).await?;
+                Some(id)
+            }
+            None => previous.first().copied().filter(|id| hidden_set.contains(id)),
+        };
     }
-    let sensitive = own.may_read_sensitive("read:records");
-    if let Some(vid) = visit_id {
-        let row: Option<(Uuid, String, Vec<String>)> =
-            sqlx::query_as("select profile_id, status, sensitivity from encounter where id = $1")
-                .bind(vid)
-                .fetch_optional(&mut *conn)
-                .await?;
-        match row {
-            Some((pid, status, sens))
-                if pid == perm.profile.id && status == "current" && (sens.is_empty() || sensitive) => {}
-            _ => return Err(Error::NotFound("Referenced visit is not available.".into())),
+    for &id in relative_ids {
+        let id = if kept(old_relatives, &hidden.relatives, id) {
+            newest_visible(conn, &own, Link::Relative, id).await?
+        } else {
+            check_new_link(conn, &own, Link::Relative, id).await?;
+            id
+        };
+        if !out.relative_ids.contains(&id) {
+            out.relative_ids.push(id);
         }
     }
-    if let Some(aid) = appointment_id {
-        let row: Option<(Uuid, String, Vec<String>)> =
-            sqlx::query_as("select profile_id, status, sensitivity from appointment where id = $1")
-                .bind(aid)
-                .fetch_optional(&mut *conn)
-                .await?;
-        match row {
-            Some((pid, status, sens))
-                if pid == perm.profile.id && status == "current" && (sens.is_empty() || sensitive) => {}
-            _ => return Err(Error::NotFound("Referenced appointment is not available.".into())),
+    for id in old_relatives {
+        if hidden.relatives.contains(id) && !out.relative_ids.contains(id) {
+            out.relative_ids.push(*id);
         }
     }
-    if !relative_ids.is_empty() {
-        // A shared relative's sensitivity is its ancestor's, which `family_member_access` reads.
-        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
-            "select m.id, m.ancestor_id is not null, access.sensitive from family_member m \
-             join family_member_access access on access.id = m.id \
-             where m.profile_id = $1 and m.status = 'current' and m.id = any($2)",
-        )
+    Ok(out)
+}
+
+/// The citations of each version that the gate opens, in order.
+pub async fn visible_sources(
+    conn: &mut PgConnection,
+    gate: &dyn SourceGate,
+    note_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<String>>> {
+    let mut cited = stored_sources(&mut *conn, note_ids).await?;
+    let all: Vec<String> = cited
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if all.is_empty() {
+        return Ok(cited);
+    }
+    let open = gate.openable(&mut *conn, &all).await?;
+    for sources in cited.values_mut() {
+        sources.retain(|id| open.contains(id));
+    }
+    Ok(cited)
+}
+
+/// The citations a new version stores: the ones the writer sends (at most [`MAX_SOURCES`], each one
+/// they can open), then the citations of `previous` they cannot open, which they could not have
+/// chosen to drop. The limit counts only what the writer sends, so it says nothing about the hidden
+/// ones. With nothing sent, the earlier list stays as it is.
+///
+/// The answer can hold citations the writer cannot open: it is for storage and review checks, never
+/// for the writer.
+pub async fn revision_sources(
+    conn: &mut PgConnection,
+    gate: &dyn SourceGate,
+    previous: Option<Uuid>,
+    sent: Option<&[String]>,
+) -> Result<Vec<String>> {
+    let before = match previous {
+        Some(id) => stored_sources(&mut *conn, &[id]).await?.remove(&id).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let Some(sent) = sent else {
+        return Ok(before);
+    };
+    let mut out = validate_sources(sent)?;
+    let mut asked = out.clone();
+    asked.extend(before.iter().cloned());
+    let open = if asked.is_empty() {
+        HashSet::new()
+    } else {
+        gate.openable(&mut *conn, &asked).await?
+    };
+    if out.iter().any(|id| !open.contains(id)) {
+        return Err(Error::NotFound("One or more cited sources are not available.".into()));
+    }
+    for id in before {
+        if !open.contains(&id) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Every source a change to this version touches on the server's side: the version's own source, all
+/// its citations and the records it links, hidden ones included. For review checks only (who may
+/// approve the change, and whether it needs sensitive review); never part of an answer.
+pub async fn review_sources(conn: &mut PgConnection, note_id: Uuid) -> Result<Vec<String>> {
+    let sql = format!("select {NOTE_COLS} from note where id = $1");
+    let Some(row) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql))
+        .bind(note_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<String> = row.src_id.iter().cloned().collect();
+    out.extend(
+        stored_sources(&mut *conn, &[note_id])
+            .await?
+            .remove(&note_id)
+            .unwrap_or_default(),
+    );
+    for (link, ids) in [
+        (Link::Visit, row.visit_id.into_iter().collect::<Vec<_>>()),
+        (Link::Appointment, row.appointment_id.into_iter().collect()),
+        (Link::Relative, row.relative_ids.clone()),
+    ] {
+        out.extend(link_rows(&mut *conn, link, &ids).await?.into_values().map(|r| r.src_id));
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Whether this writer may start a current-state note or profile narrative where they see none. A
+/// current version they cannot see may exist, so only a writer who sees every version may start
+/// one; any other writer gets the same answer whether or not a hidden one exists.
+pub fn may_start_singleton(perm: &Permission) -> bool {
+    perm.own_only().may_read_sensitive("read:records")
+}
+
+/// The current version of a singleton kind that this writer sees, and so may replace.
+pub async fn visible_singleton(conn: &mut PgConnection, perm: &Permission, kind: &str) -> Result<Option<Uuid>> {
+    let sql = format!("select {NOTE_COLS} from note where profile_id = $1 and kind = $2 and status = 'current'");
+    let head: Option<NoteRow> = sqlx::query_as(AssertSqlSafe(sql))
         .bind(perm.profile.id)
-        .bind(relative_ids)
-        .fetch_all(&mut *conn)
+        .bind(kind)
+        .fetch_optional(&mut *conn)
         .await?;
-        let visible: HashSet<Uuid> = rows
-            .into_iter()
-            .filter(|(_, shared, sensitive)| crate::family::relative_visible(&own, *shared, *sensitive))
-            .map(|(id, _, _)| id)
-            .collect();
-        if relative_ids.iter().any(|id| !visible.contains(id)) {
-            return Err(Error::NotFound(
-                "One or more referenced relatives are not available.".into(),
-            ));
-        }
-    }
-    Ok(())
+    Ok(head
+        .filter(|row| readable_note(&perm.own_only(), row))
+        .map(|row| row.id))
+}
+
+fn singleton_needs_sensitive(kind: &str) -> Error {
+    let what = if kind == "profile_narrative" {
+        "the profile narrative"
+    } else {
+        "the current-state note"
+    };
+    Error::access_denied(
+        "insufficient_scope",
+        format!("Starting {what} needs read:sensitive, because an earlier version may hold sensitive text."),
+    )
 }
 
 struct ResolvedQuote {
@@ -785,7 +1099,7 @@ async fn insert_quotes(
     Ok(())
 }
 
-/// Store a version's citations. Each must be a source of this profile.
+/// Store a version's citations, from [`revision_sources`]. Each must be a source of this profile.
 async fn insert_sources(conn: &mut PgConnection, note_id: Uuid, sources: &[String]) -> Result<()> {
     if sources.is_empty() {
         return Ok(());
@@ -809,8 +1123,9 @@ async fn insert_sources(conn: &mut PgConnection, note_id: Uuid, sources: &[Strin
     Ok(())
 }
 
-/// The citations of each version, in order. Not gated: see the module note.
-pub async fn note_sources(conn: &mut PgConnection, note_ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<String>>> {
+/// The citations of each version as stored, in order, hidden ones included. Private: a caller gets
+/// citations through [`visible_sources`].
+async fn stored_sources(conn: &mut PgConnection, note_ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<String>>> {
     let mut out: HashMap<Uuid, Vec<String>> = HashMap::new();
     if note_ids.is_empty() {
         return Ok(out);
@@ -826,8 +1141,10 @@ pub async fn note_sources(conn: &mut PgConnection, note_ids: &[Uuid]) -> Result<
     Ok(out)
 }
 
-/// Every version of one appointment: its predecessors and successors. Empty when the appointment
-/// is not on this profile or the caller may not see it.
+/// Every version of one appointment the caller can see that is reachable from it through versions
+/// they can see: its predecessors and successors. The walk starts only at an appointment of this
+/// profile the caller can see and never steps through one they cannot, so a hidden version answers
+/// like a missing one and does not join the versions on either side of it.
 pub async fn appointment_versions(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -836,86 +1153,39 @@ pub async fn appointment_versions(
     if !perm.has("read:records") {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_scalar(
+    // The same rule as `link_visible` for an appointment, given read:records.
+    let visible = "a.profile_id = $2 and ($3 or cardinality(a.sensitivity) = 0)";
+    let sql = format!(
         "with recursive up(id, prev) as ( \
-           select id, supersedes from appointment where id = $1 and profile_id = $2 \
-           union select a.id, a.supersedes from appointment a join up on a.id = up.prev), \
+           select a.id, a.supersedes from appointment a where a.id = $1 and {visible} \
+           union select a.id, a.supersedes from appointment a join up on a.id = up.prev where {visible}), \
          down(id) as ( \
            select id from up \
-           union select a.id from appointment a join down on a.supersedes = down.id) \
-         select a.id from appointment a join down on down.id = a.id \
-         where a.profile_id = $2 and ($3 or cardinality(a.sensitivity) = 0)",
-    )
-    .bind(appointment_id)
-    .bind(perm.profile.id)
-    .bind(perm.may_read_sensitive("read:records"))
-    .fetch_all(conn)
-    .await?)
+           union select a.id from appointment a join down on a.supersedes = down.id where {visible}) \
+         select id from down"
+    );
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(appointment_id)
+        .bind(perm.profile.id)
+        .bind(perm.may_read_sensitive("read:records"))
+        .fetch_all(conn)
+        .await?)
 }
 
-/// Drop the linked visit and relative handles the caller could not read on their own: a sensitive
-/// visit without `read:sensitive`, and a relative the family list hides (`family::relative_visible`).
+/// Drop the linked visit, appointment and relative handles the caller may not see (`link_visible`).
 async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows: &mut [NoteRow]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    if !perm.has("read:records") {
-        for row in rows {
-            row.visit_id = None;
-            row.appointment_id = None;
-            row.relative_ids.clear();
-        }
-        return Ok(());
-    }
-    let sensitive = perm.may_read_sensitive("read:records");
-    let visit_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.visit_id).collect();
-    let hidden_visits: HashSet<Uuid> = if sensitive || visit_ids.is_empty() {
-        HashSet::new()
-    } else {
-        sqlx::query_scalar("select id from encounter where id = any($1) and cardinality(sensitivity) > 0")
-            .bind(&visit_ids)
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .collect()
-    };
-    let appointment_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.appointment_id).collect();
-    let hidden_appointments: HashSet<Uuid> = if sensitive || appointment_ids.is_empty() {
-        HashSet::new()
-    } else {
-        sqlx::query_scalar("select id from appointment where id = any($1) and cardinality(sensitivity) > 0")
-            .bind(&appointment_ids)
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .collect()
-    };
-    let rel_ids: Vec<Uuid> = rows.iter().flat_map(|r| r.relative_ids.iter().copied()).collect();
-    let hidden_rels: HashSet<Uuid> = if rel_ids.is_empty() {
-        HashSet::new()
-    } else {
-        let rels: Vec<(Uuid, bool, bool)> = sqlx::query_as(
-            "select m.id, m.ancestor_id is not null, access.sensitive from family_member m \
-             join family_member_access access on access.id = m.id where m.id = any($1)",
-        )
-        .bind(&rel_ids)
-        .fetch_all(&mut *conn)
-        .await?;
-        rels.into_iter()
-            .filter(|(_, shared, sensitive)| !crate::family::relative_visible(perm, *shared, *sensitive))
-            .map(|(id, _, _)| id)
-            .collect()
-    };
+    let hidden = HiddenLinks::of(conn, perm, rows).await?;
     for r in rows {
-        if r.visit_id.is_some_and(|id| hidden_visits.contains(&id)) {
+        if r.visit_id.is_some_and(|id| hidden.visits.contains(&id)) {
             r.visit_id = None;
         }
-        if r.appointment_id.is_some_and(|id| hidden_appointments.contains(&id)) {
+        if r.appointment_id.is_some_and(|id| hidden.appointments.contains(&id)) {
             r.appointment_id = None;
         }
-        if !r.relative_ids.is_empty() {
-            r.relative_ids.retain(|id| !hidden_rels.contains(id));
-        }
+        r.relative_ids.retain(|id| !hidden.relatives.contains(id));
     }
     Ok(())
 }
@@ -1184,10 +1454,12 @@ fn record_note_read(perm: &Permission, row: &NoteRow) {
     }
 }
 
-/// Read one note and its read-time-gated quotes. Returns `None` if hidden or missing.
+/// Read one note, its read-time-gated quotes and the citations `gate` opens. Returns `None` if hidden
+/// or missing.
 pub async fn get_note(
     conn: &mut PgConnection,
     perm: &Permission,
+    gate: &dyn SourceGate,
     note_id: Uuid,
     allow_genome_quotes: bool,
 ) -> Result<Option<NoteDetail>> {
@@ -1231,7 +1503,7 @@ pub async fn get_note(
         q.position = i16::try_from(idx).unwrap_or(i16::MAX);
     }
 
-    let sources = note_sources(&mut *conn, &[note_id])
+    let sources = visible_sources(&mut *conn, gate, &[note_id])
         .await?
         .remove(&note_id)
         .unwrap_or_default();
@@ -1242,7 +1514,9 @@ pub async fn get_note(
     }))
 }
 
-/// Walk the version chain (`supersedes`) of a note, omitting sensitive versions if unauthorized.
+/// Walk the version chain (`supersedes`) of a note, newest first. The walk stops at the first
+/// version the caller cannot read: what lies behind it is not theirs to see, and a version that
+/// jumped over a hidden one would show that one existed.
 pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: Uuid) -> Result<Vec<NoteRow>> {
     require_note_read(perm)?;
     let mut chain = Vec::new();
@@ -1261,14 +1535,11 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
         else {
             break;
         };
-        let visible = readable_note(perm, &row);
-        if id == note_id && !visible {
+        if !readable_note(perm, &row) {
             break;
         }
         current_id = row.supersedes;
-        if visible {
-            chain.push(row);
-        }
+        chain.push(row);
     }
     redact_linked_handles(&mut *conn, perm, &mut chain).await?;
     for row in &chain {
@@ -1317,11 +1588,17 @@ async fn check_predecessor_quotes(
 }
 
 /// Add a new note. For a singleton kind (`current_state`, `profile_narrative`), atomically
-/// supersedes the existing current version (verifying `expected_supersedes` when supplied).
+/// supersedes the existing current version (verifying `expected_supersedes` when supplied); the new
+/// version then keeps the links and citations of that version its writer cannot see.
+///
+/// A writer who sees no current version may start one only with [`may_start_singleton`]; any other
+/// writer gets one answer whether or not a hidden version exists.
+#[allow(clippy::too_many_arguments)]
 pub async fn add_note(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     perm: &Permission,
+    gate: &dyn SourceGate,
     input: &NoteIn,
     src: &SrcRef,
     expected_supersedes: Option<Uuid>,
@@ -1338,40 +1615,54 @@ pub async fn add_note(
         )));
     }
     let (title, sensitivity, relative_ids) = validate_note_input(input, false)?;
-    let sources = validate_sources(&input.sources)?;
+    validate_sources(&input.sources)?;
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
     }
-    validate_links(&mut *conn, perm, input.visit_id, input.appointment_id, &relative_ids).await?;
     lock_quote_profile(&mut *conn, perm.profile.id, &input.quotes).await?;
     let resolved_quotes = resolve_quote_documents(&mut *conn, blobs, perm, &input.quotes, allow_genome_quotes).await?;
 
-    let mut supersedes: Option<Uuid> = None;
+    let mut previous: Option<NoteRow> = None;
     if singleton {
-        let existing: Option<(Uuid, Vec<String>)> = sqlx::query_as(
-            "select id, sensitivity from note \
-             where profile_id = $1 and kind = $2 and status = 'current' \
-             for update",
-        )
-        .bind(perm.profile.id)
-        .bind(&input.kind)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let may_replace_sensitive = perm.own_only().may_read_sensitive("read:records");
-        match (existing, expected_supersedes) {
-            (Some((old_id, old_sens)), expected)
-                if (old_sens.is_empty() || may_replace_sensitive) && expected.is_none_or(|id| id == old_id) =>
-            {
-                check_predecessor_quotes(&mut *conn, perm, old_id, allow_genome_quotes).await?;
-                supersedes = Some(old_id);
+        let sql = format!(
+            "select {NOTE_COLS} from note where profile_id = $1 and kind = $2 and status = 'current' for update"
+        );
+        let head: Option<NoteRow> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(perm.profile.id)
+            .bind(&input.kind)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let seen = head.filter(|row| readable_note(&perm.own_only(), row));
+        match (seen, expected_supersedes) {
+            (Some(row), expected) if expected.is_none_or(|id| id == row.id) => {
+                check_predecessor_quotes(&mut *conn, perm, row.id, allow_genome_quotes).await?;
+                previous = Some(row);
             }
-            // Creating a first version and replacing a hidden head must answer alike.
-            (None, None) if may_replace_sensitive => {}
+            (None, None) if may_start_singleton(perm) => {}
+            // What the writer sees decides the answer, never a version hidden from them.
+            (None, None) => return Err(singleton_needs_sensitive(&input.kind)),
             _ => return Err(changed_singleton(&input.kind)),
         }
     }
+    let links = revision_links(
+        &mut *conn,
+        perm,
+        previous.as_ref(),
+        input.visit_id,
+        input.appointment_id,
+        &relative_ids,
+    )
+    .await?;
+    let sources = revision_sources(
+        &mut *conn,
+        gate,
+        previous.as_ref().map(|row| row.id),
+        Some(input.sources.as_slice()),
+    )
+    .await?;
 
     let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
+    let supersedes = previous.as_ref().map(|row| row.id);
     if let Some(old_id) = supersedes {
         lifecycle::mark_superseded(&mut *conn, "note", old_id, Some("superseded")).await?;
     }
@@ -1390,13 +1681,13 @@ pub async fn add_note(
     .bind(&input.lang)
     .bind(&input.attach_to)
     .bind(&input.body)
-    .bind(input.visit_id)
-    .bind(&relative_ids)
+    .bind(links.visit_id)
+    .bind(&links.relative_ids)
     .bind(effective_at)
     .bind(&src_id)
     .bind(supersedes)
     .bind(&sensitivity)
-    .bind(input.appointment_id)
+    .bind(links.appointment_id)
     .fetch_one(&mut *conn)
     .await
     .map_err(|err| {
@@ -1412,7 +1703,7 @@ pub async fn add_note(
     insert_quotes(&mut *conn, id, &input.quotes, &resolved_quotes).await?;
     insert_sources(&mut *conn, id, &sources).await?;
 
-    get_note(&mut *conn, perm, id, allow_genome_quotes)
+    get_note(&mut *conn, perm, gate, id, allow_genome_quotes)
         .await?
         .ok_or_else(|| Error::NotFound("Inserted note could not be read back.".into()))
 }
@@ -1426,8 +1717,10 @@ fn changed_singleton(kind: &str) -> Error {
 }
 
 /// Correct a current note by superseding it with a new immutable version.
-///
 pub struct NoteCorrection<'a> {
+    /// The new version as its writer sees it. Its links are what the writer sends; the links of the
+    /// current version they cannot see are kept (see [`revision_links`]). `input.sources` is not
+    /// used: see `sources`.
     pub input: &'a NoteIn,
     /// If absent, keep the prior sensitivity labels.
     pub sensitivity_override: Option<&'a [String]>,
@@ -1435,12 +1728,17 @@ pub struct NoteCorrection<'a> {
     /// Copy the predecessor's excerpts instead of `input.quotes`, which must then be empty. A
     /// reviewed agent revision uses this: it cannot quote a page, and must not drop what it saw.
     pub keep_quotes: bool,
+    /// The citations the writer sends; `None` keeps the earlier list. Citations the writer cannot
+    /// open are kept either way (see [`revision_sources`]).
+    pub sources: Option<&'a [String]>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn correct_note(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     perm: &Permission,
+    gate: &dyn SourceGate,
     note_id: Uuid,
     correction: NoteCorrection<'_>,
     src: &SrcRef,
@@ -1451,6 +1749,7 @@ pub async fn correct_note(
         sensitivity_override,
         reason,
         keep_quotes,
+        sources,
     } = correction;
     if keep_quotes && !input.quotes.is_empty() {
         return Err(Error::Invalid(
@@ -1489,32 +1788,24 @@ pub async fn correct_note(
     };
     let allow_legacy = LEGACY_NOTE_KINDS.contains(&old.kind.as_str());
     let (title, sensitivity, relative_ids) = validate_note_input(&effective_input, allow_legacy)?;
-    let sources = validate_sources(&effective_input.sources)?;
+    if let Some(sent) = sources {
+        validate_sources(sent)?;
+    }
 
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
     }
 
-    // The appointment link the version already has stays without a new check: its editor may not
-    // see it (a sensitive appointment comes back as no link), and the appointment may have a newer
-    // version by now. Only a new link is checked.
-    if effective_input.appointment_id.is_none()
-        && let Some(previous) = old.appointment_id
-        && !appointment_readable(&mut *conn, perm, previous).await?
-    {
-        effective_input.appointment_id = Some(previous);
-    }
-    let new_appointment = effective_input
-        .appointment_id
-        .filter(|id| Some(*id) != old.appointment_id);
-    validate_links(
+    let links = revision_links(
         &mut *conn,
         perm,
+        Some(&old),
         effective_input.visit_id,
-        new_appointment,
+        effective_input.appointment_id,
         &relative_ids,
     )
     .await?;
+    let sources = revision_sources(&mut *conn, gate, Some(note_id), sources).await?;
     let resolved_quotes =
         resolve_quote_documents(&mut *conn, blobs, perm, &effective_input.quotes, allow_genome_quotes).await?;
 
@@ -1539,13 +1830,13 @@ pub async fn correct_note(
     .bind(effective_input.lang.as_deref().or(old.lang.as_deref()))
     .bind(effective_input.attach_to.as_deref().or(old.attach_to.as_deref()))
     .bind(&effective_input.body)
-    .bind(effective_input.visit_id)
-    .bind(&relative_ids)
+    .bind(links.visit_id)
+    .bind(&links.relative_ids)
     .bind(effective_at)
     .bind(&src_id)
     .bind(note_id)
     .bind(&sensitivity)
-    .bind(effective_input.appointment_id)
+    .bind(links.appointment_id)
     .fetch_one(&mut *conn)
     .await?;
 
@@ -1564,7 +1855,7 @@ pub async fn correct_note(
     }
     insert_sources(&mut *conn, new_id, &sources).await?;
 
-    get_note(&mut *conn, perm, new_id, allow_genome_quotes)
+    get_note(&mut *conn, perm, gate, new_id, allow_genome_quotes)
         .await?
         .ok_or_else(|| Error::NotFound("Corrected note could not be read back.".into()))
 }

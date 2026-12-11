@@ -6,9 +6,10 @@ mod common;
 use anyhow::Context;
 use common::*;
 use ownhealth_core::access::{Principal, effective_permission};
-use ownhealth_core::notes::{NoteIn, add_note, note_sources};
+use ownhealth_core::notes::{NoteIn, add_note};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+use ownhealth_core::testing::OpensEverySource;
 use ownhealth_mcp::tools::change;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -30,10 +31,15 @@ async fn condition(w: &World, text: &str, sensitive: bool) -> anyhow::Result<Str
 }
 
 async fn person_note(w: &World, fields: Value) -> anyhow::Result<Uuid> {
+    note_on(w, "alex", fields).await
+}
+
+/// A note Alex writes on `profile`.
+async fn note_on(w: &World, profile: &str, fields: Value) -> anyhow::Result<Uuid> {
     let mut tx = w.db.pool.begin().await?;
     let owner = Principal::session(w.user("alex"), w.family.household_id);
-    let perm = effective_permission(&mut tx, &owner, w.pid("alex")).await?;
-    let mut input = json!({"profile_id": w.pid("alex")});
+    let perm = effective_permission(&mut tx, &owner, w.pid(profile)).await?;
+    let mut input = json!({"profile_id": w.pid(profile)});
     input
         .as_object_mut()
         .context("object")?
@@ -43,9 +49,10 @@ async fn person_note(w: &World, fields: Value) -> anyhow::Result<Uuid> {
         &mut tx,
         &w.rt.blobs,
         &perm,
+        &OpensEverySource,
         &input,
         &SrcRef::New(SrcIn {
-            profile_id: Some(w.pid("alex")),
+            profile_id: Some(w.pid(profile)),
             ..SrcIn::manual(Some(w.user("alex")))
         }),
         None,
@@ -68,6 +75,16 @@ async fn accept(w: &World, proposal: &Value) -> anyhow::Result<Vec<Uuid>> {
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     tx.commit().await?;
     Ok(ids)
+}
+
+/// A version's citations as stored, hidden ones included.
+async fn stored_sources(conn: &mut sqlx::PgConnection, note: Uuid) -> anyhow::Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("select src_id from note_source where note_id = $1 order by position")
+            .bind(note)
+            .fetch_all(conn)
+            .await?,
+    )
 }
 
 fn kinds(listed: &Value) -> Vec<String> {
@@ -160,10 +177,7 @@ async fn an_agent_reads_the_current_state_and_proposes_an_exact_revision() -> R 
     let ids = accept(&w, &queued).await?;
     let mut conn = w.conn().await?;
     // The citation the agent could not see stays; the one it removed is gone.
-    assert_eq!(
-        note_sources(&mut conn, &ids).await?.remove(&ids[0]),
-        Some(vec![hidden.clone()])
-    );
+    assert_eq!(stored_sources(&mut conn, ids[0]).await?, std::slice::from_ref(&hidden));
     let revised = owner
         .call("get_note", json!({"profile": "alex", "id": ids[0].to_string()}))
         .await?
@@ -404,5 +418,457 @@ async fn care_directives_are_proposed_reviewed_and_keep_their_history() -> R {
     assert_eq!(old["lifecycle"], "superseded");
     assert_eq!(old["fields"]["status"], "active");
     assert_eq!(old["status_reason"]["text"], "No longer wanted");
+    Ok(())
+}
+
+fn note_ids(listed: &Value) -> Vec<String> {
+    listed["data"]["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn agent_without_sensitive() -> Tok {
+    Tok {
+        scopes: without(&["read:sensitive"]),
+        ..Tok::default()
+    }
+}
+
+#[tokio::test]
+async fn an_agent_retracts_a_note_and_a_directive_through_review() -> R {
+    let w = world().await?;
+    let note = person_note(&w, json!({"kind": "visit_prep", "body": "Synthetic questions"})).await?;
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let added = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "care_directive", "op": "add",
+                   "fields": {"title": "Synthetic preference", "body": "Synthetic text"}}),
+        )
+        .await?
+        .ok();
+    accept(&w, &added).await?;
+    let read = mcp
+        .call("get_note", json!({"profile": "alex", "id": note.to_string()}))
+        .await?
+        .ok();
+    let directive = &mcp.call("list_care_directives", json!({"profile": "alex"})).await?.ok()["data"]["directives"][0];
+    for (kind, target) in [
+        (
+            "note",
+            json!({"id": read["data"]["note"]["id"], "version": read["data"]["note"]["version"]}),
+        ),
+        (
+            "care_directive",
+            json!({"id": directive["id"], "version": directive["version"]}),
+        ),
+    ] {
+        // A retraction carries a reason and no fields.
+        let with_fields = mcp
+            .call(
+                "propose_change",
+                json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind, "op": "retract",
+                       "target": target, "reason": "Synthetic", "fields": {"body": "Synthetic"}}),
+            )
+            .await?
+            .err();
+        assert_eq!(with_fields["code"], "bad_input", "{kind}");
+        let queued = mcp
+            .call(
+                "propose_change",
+                json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind, "op": "retract",
+                       "target": target, "reason": "Entered by mistake"}),
+            )
+            .await?
+            .ok();
+        assert_eq!(queued["data"]["status"], "queued_for_review", "{kind}");
+        accept(&w, &queued).await?;
+    }
+    let current = mcp
+        .call("list_notes", json!({"profile": "alex", "kind": "visit_prep"}))
+        .await?
+        .ok();
+    assert_eq!(
+        note_ids(&current),
+        Vec::<String>::new(),
+        "a retracted note is not current"
+    );
+    let all = mcp
+        .call(
+            "list_notes",
+            json!({"profile": "alex", "kind": "visit_prep", "lifecycle": "all"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(all["data"]["notes"][0]["id"], json!(note.to_string()));
+    assert_eq!(all["data"]["notes"][0]["lifecycle"], "retracted");
+    let directives = mcp.call("list_care_directives", json!({"profile": "alex"})).await?.ok();
+    assert_eq!(directives["data"]["directives"], json!([]));
+    let history = mcp
+        .call(
+            "list_care_directives",
+            json!({"profile": "alex", "lifecycle": "history"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(history["data"]["directives"][0]["lifecycle"], "retracted");
+    assert_eq!(
+        history["data"]["directives"][0]["status_reason"]["text"],
+        "Entered by mistake"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_lists_page_by_cursor_and_read_as_of_a_date() -> R {
+    let w = world().await?;
+    let mut written = Vec::new();
+    for day in 1..=5 {
+        written.push(
+            person_note(
+                &w,
+                json!({"kind": "visit_note", "body": format!("Synthetic visit {day}"),
+                       "effective_at": format!("2026-03-{day:02}T10:00:00Z")}),
+            )
+            .await?
+            .to_string(),
+        );
+    }
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    // Two at a time, newest first, each note once.
+    let mut paged = Vec::new();
+    let mut args = json!({"profile": "alex", "kind": "visit_note", "limit": 2});
+    let mut pages = 0;
+    loop {
+        let page = mcp.call("list_notes", args.clone()).await?.ok();
+        let ids = note_ids(&page);
+        assert!(ids.len() <= 2, "{page}");
+        paged.extend(ids);
+        pages += 1;
+        match page["next_cursor"].as_str() {
+            Some(cursor) => args["cursor"] = json!(cursor),
+            None => break,
+        }
+    }
+    let newest_first: Vec<String> = written.iter().rev().cloned().collect();
+    assert_eq!(paged, newest_first);
+    assert_eq!(pages, 3);
+    let bad = mcp
+        .call("list_notes", json!({"profile": "alex", "cursor": "not-a-cursor"}))
+        .await?
+        .err();
+    assert_eq!(bad["code"], "bad_cursor");
+
+    // The first note was recorded in January and corrected in June: read as of April, it is the
+    // current version and its correction does not exist yet.
+    let first: Uuid = written[0].parse()?;
+    let read = mcp
+        .call("get_note", json!({"profile": "alex", "id": written[0]}))
+        .await?
+        .ok();
+    let queued = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "correct",
+                   "target": {"id": read["data"]["note"]["id"], "version": read["data"]["note"]["version"]},
+                   "reason": "Synthetic", "fields": {"body": "Synthetic visit 1, corrected"}}),
+        )
+        .await?
+        .ok();
+    let corrected = accept(&w, &queued).await?[0];
+    w.exec(&format!(
+        "update note set recorded_at = '2026-01-10T00:00:00Z', superseded_at = '2026-06-01T00:00:00Z' where id = '{first}'; \
+         update note set recorded_at = '2026-06-01T00:00:00Z' where id = '{corrected}'"
+    ))
+    .await?;
+    let april = mcp
+        .call(
+            "list_notes",
+            json!({"profile": "alex", "kind": "visit_note", "as_of": "2026-04-01"}),
+        )
+        .await?
+        .ok();
+    let shown = note_ids(&april);
+    assert!(shown.contains(&written[0]), "{april}");
+    assert!(!shown.contains(&corrected.to_string()), "{april}");
+    let row = april["data"]["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|n| n["id"] == json!(written[0]))
+        .context("first note")?;
+    assert_eq!(row["lifecycle"], "current");
+    let now = mcp
+        .call("list_notes", json!({"profile": "alex", "kind": "visit_note"}))
+        .await?
+        .ok();
+    assert!(note_ids(&now).contains(&corrected.to_string()));
+    assert!(!note_ids(&now).contains(&written[0]));
+    // Before anything was written, there is nothing.
+    let before = mcp
+        .call(
+            "list_notes",
+            json!({"profile": "alex", "kind": "visit_note", "as_of": "2025-01-01"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(before["data"]["notes"], json!([]));
+    let directives = mcp
+        .call(
+            "list_care_directives",
+            json!({"profile": "alex", "as_of": "2025-01-01"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(directives["data"]["directives"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn opaque_handles_read_and_change_notes_without_a_record_id() -> R {
+    let w = world().await?;
+    let note = person_note(&w, json!({"kind": "doctor_brief", "body": "Synthetic brief"})).await?;
+    let mcp = w
+        .connect(
+            &w.token(Tok {
+                identity_mode: "pseudonymous",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    let listed = mcp
+        .call("list_notes", json!({"profile": "alex", "kind": "doctor_brief"}))
+        .await?
+        .ok();
+    let row = &listed["data"]["notes"][0];
+    let handle = row["id"].as_str().context("handle")?;
+    assert_ne!(handle, note.to_string(), "an opaque token never sees a record id");
+    assert!(!listed.to_string().contains(&note.to_string()), "{listed}");
+    let read = mcp
+        .call("get_note", json!({"profile": "alex", "id": handle}))
+        .await?
+        .ok();
+    assert_eq!(read["data"]["note"]["body"]["text"], "Synthetic brief");
+    // The record id itself opens nothing, the same as a missing one.
+    let by_id = mcp
+        .call("get_note", json!({"profile": "alex", "id": note.to_string()}))
+        .await?
+        .err();
+    let missing = mcp
+        .call("get_note", json!({"profile": "alex", "id": Uuid::new_v4().to_string()}))
+        .await?
+        .err();
+    assert_eq!(by_id, missing);
+    let queued = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "correct",
+                   "target": {"id": handle, "version": row["version"]}, "reason": "Synthetic",
+                   "fields": {"body": "Synthetic brief, revised"}}),
+        )
+        .await?
+        .ok();
+    assert!(!queued.to_string().contains(&note.to_string()), "{queued}");
+    let revised = accept(&w, &queued).await?[0];
+    let mut conn = w.conn().await?;
+    let (body, supersedes): (String, Option<Uuid>) = sqlx::query_as("select body, supersedes from note where id = $1")
+        .bind(revised)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!((body.as_str(), supersedes), ("Synthetic brief, revised", Some(note)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_guardian_token_reads_and_changes_a_minors_notes() -> R {
+    let w = world().await?;
+    let open = note_on(
+        &w,
+        "lucia",
+        json!({"kind": "visit_prep", "body": "Synthetic school check"}),
+    )
+    .await?;
+    let private = note_on(
+        &w,
+        "lucia",
+        json!({"kind": "doctor_brief", "body": "Synthetic private brief", "sensitivity": ["mental_health"]}),
+    )
+    .await?;
+    let guardian = w
+        .connect(
+            &w.token(Tok {
+                profiles: vec!["lucia"],
+                scopes: without(&["read:sensitive"]),
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    let listed = guardian.call("list_notes", json!({"profile": "lucia"})).await?.ok();
+    assert_eq!(note_ids(&listed), [open.to_string()]);
+    let hidden = guardian
+        .call("get_note", json!({"profile": "lucia", "id": private.to_string()}))
+        .await?
+        .err();
+    let missing = guardian
+        .call(
+            "get_note",
+            json!({"profile": "lucia", "id": Uuid::new_v4().to_string()}),
+        )
+        .await?
+        .err();
+    assert_eq!(hidden, missing);
+    // The token is bound to Lucia: Alex's notes are not reachable through it.
+    let elsewhere = guardian.call("list_notes", json!({"profile": "alex"})).await?.err();
+    assert_eq!(elsewhere["code"], "profile_not_granted");
+    let queued = guardian
+        .call(
+            "propose_change",
+            json!({"profile": "lucia", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "add",
+                   "fields": {"kind": "visit_prep", "body": "Synthetic vaccine questions"}}),
+        )
+        .await?
+        .ok();
+    let added = accept(&w, &queued).await?[0];
+    let listed = guardian.call("list_notes", json!({"profile": "lucia"})).await?.ok();
+    assert!(note_ids(&listed).contains(&added.to_string()), "{listed}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_proposal_on_a_legacy_note_names_the_kinds_it_can_change() -> R {
+    let w = world().await?;
+    let note = person_note(&w, json!({"kind": "visit_prep", "body": "Synthetic"})).await?;
+    w.exec(&format!("update note set kind = 'journal' where id = '{note}'"))
+        .await?;
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let read = mcp
+        .call("get_note", json!({"profile": "alex", "id": note.to_string()}))
+        .await?
+        .ok();
+    let refused = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "correct",
+                   "target": {"id": read["data"]["note"]["id"], "version": read["data"]["note"]["version"]},
+                   "reason": "Synthetic", "fields": {"body": "Synthetic, edited"}}),
+        )
+        .await?
+        .err();
+    assert_eq!(refused["code"], "bad_input", "{refused}");
+    let message = refused["message"].as_str().context("message")?;
+    assert!(
+        message.contains("journal") && message.contains("visit_prep"),
+        "{message}"
+    );
+    Ok(())
+}
+
+/// A sensitive visit on Alex's profile.
+async fn sensitive_visit(w: &World) -> anyhow::Result<Uuid> {
+    let mut conn = w.conn().await?;
+    let src_id = format!("src_vis_{}", ownhealth_core::ids::token_hex(4));
+    sqlx::query(
+        "insert into src (id, kind, profile_id, actor_kind, label) values ($1, 'manual', $2, 'user', 'visit src')",
+    )
+    .bind(&src_id)
+    .bind(w.pid("alex"))
+    .execute(&mut *conn)
+    .await?;
+    Ok(sqlx::query_scalar(
+        "insert into encounter (profile_id, reason_text, src_id, sensitivity, fhir) \
+         values ($1, 'Synthetic private visit', $2, array['mental_health'], '{}'::jsonb) returning id",
+    )
+    .bind(w.pid("alex"))
+    .bind(&src_id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+async fn relative(w: &World, relationship: &str, sensitivity: &[&str]) -> anyhow::Result<Uuid> {
+    use ownhealth_core::family::{MemberIn, add};
+    let mut member = MemberIn::new(w.pid("alex"), relationship);
+    member.sensitivity = sensitivity.iter().map(|s| (*s).to_string()).collect();
+    let mut conn = w.conn().await?;
+    Ok(add(
+        &mut conn,
+        &member,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(w.pid("alex")),
+            ..SrcIn::manual(Some(w.user("alex")))
+        }),
+        "person",
+        None,
+        None,
+    )
+    .await?
+    .id)
+}
+
+#[tokio::test]
+async fn an_agent_edit_keeps_the_links_it_cannot_see_and_follows_corrected_ones() -> R {
+    use ownhealth_core::family::{LinkChange, MemberIn, supersede};
+    let w = world().await?;
+    let visit = sensitive_visit(&w).await?;
+    let hidden_relative = relative(&w, "SIS", &["mental_health"]).await?;
+    let open_relative = relative(&w, "FTH", &[]).await?;
+    let note = person_note(
+        &w,
+        json!({"kind": "visit_note", "body": "Synthetic visit", "visit_id": visit,
+               "relative_ids": [hidden_relative, open_relative]}),
+    )
+    .await?;
+    let agent = w.connect(&w.token(agent_without_sensitive()).await?).await?;
+    let seen = agent
+        .call("get_note", json!({"profile": "alex", "id": note.to_string()}))
+        .await?
+        .ok();
+    let seen_note = &seen["data"]["note"];
+    assert!(!seen.to_string().contains(&visit.to_string()), "{seen}");
+    assert!(!seen.to_string().contains(&hidden_relative.to_string()), "{seen}");
+    // The open relative is corrected after the agent read the note.
+    let mut conn = w.conn().await?;
+    let corrected = supersede(
+        &mut conn,
+        open_relative,
+        &MemberIn::new(w.pid("alex"), "FTH"),
+        &SrcRef::New(SrcIn {
+            profile_id: Some(w.pid("alex")),
+            ..SrcIn::manual(Some(w.user("alex")))
+        }),
+        "person",
+        "Synthetic correction",
+        LinkChange::Keep,
+    )
+    .await?
+    .id;
+    drop(conn);
+    let queued = agent
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "correct",
+                   "target": {"id": seen_note["id"], "version": seen_note["version"]}, "reason": "Synthetic",
+                   "fields": {"body": "Synthetic visit, edited", "relative_ids": [open_relative]}}),
+        )
+        .await?
+        .ok();
+    assert!(!queued.to_string().contains(&visit.to_string()), "{queued}");
+    let revised = accept(&w, &queued).await?[0];
+    let mut conn = w.conn().await?;
+    let (visit_id, relative_ids): (Option<Uuid>, Vec<Uuid>) =
+        sqlx::query_as("select visit_id, relative_ids from note where id = $1")
+            .bind(revised)
+            .fetch_one(&mut *conn)
+            .await?;
+    assert_eq!(visit_id, Some(visit), "the visit the agent cannot see stays linked");
+    assert_eq!(
+        relative_ids,
+        [corrected, hidden_relative],
+        "the corrected relative is followed and the hidden one kept"
+    );
     Ok(())
 }

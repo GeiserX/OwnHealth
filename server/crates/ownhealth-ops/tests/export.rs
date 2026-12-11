@@ -621,7 +621,17 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
             "quotes": [{"src_id": citation, "page_no": 1, "quoted_text": "Synthetic excerpt"}],
             "sources": [citation]
         }))?;
-        let original = add_note(&mut tx, &blobs, &perm, &input, &source, None, true).await?;
+        let original = add_note(
+            &mut tx,
+            &blobs,
+            &perm,
+            &ownhealth_core::testing::OpensEverySource,
+            &input,
+            &source,
+            None,
+            true,
+        )
+        .await?;
         if name == "alex" {
             alex_citations.push((original.note.id, citation.clone()));
             alex_quotes.extend(original.quotes);
@@ -630,12 +640,14 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
                 &mut tx,
                 &blobs,
                 &perm,
+                &ownhealth_core::testing::OpensEverySource,
                 original.note.id,
                 NoteCorrection {
                     input: &input,
                     sensitivity_override: None,
                     reason: "Corrected excerpt",
                     keep_quotes: false,
+                    sources: None,
                 },
                 &source,
                 true,
@@ -746,7 +758,17 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
             {"src_id": cits[2], "page_no": 1, "quoted_text": "Retracted excerpt"}
         ]
     }))?;
-    let note = add_note(&mut tx, &blobs, &perm, &input, &source, None, true).await?;
+    let note = add_note(
+        &mut tx,
+        &blobs,
+        &perm,
+        &ownhealth_core::testing::OpensEverySource,
+        &input,
+        &source,
+        None,
+        true,
+    )
+    .await?;
     let staying_quote = note.quotes[0].clone();
 
     sqlx::query("update document set profile_id = $1 where id = $2")

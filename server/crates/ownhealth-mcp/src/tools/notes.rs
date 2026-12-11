@@ -3,21 +3,26 @@
 //! `list_notes` lists versions without their bodies; `get_note` returns one version's body in
 //! bounded sections, with its document excerpts and citations, and the earlier versions an agent
 //! may compare it with. `list_care_directives` lists a person's standing preferences and their
-//! history. Every row and citation passes the v2 record gate, so a citation the caller cannot open
-//! is left out, and a note whose own source is hidden is not listed.
+//! history. What a caller may see of a note is decided once, in `ownhealth_core::notes`, with the v2
+//! record gate as its source gate ([`RecordSources`]): a citation the caller cannot open is left out,
+//! a note whose own source is hidden is not listed, and a hidden note, version or link answers like a
+//! missing one.
 //!
 //! Writes go through `propose_change` (`record_kind` `note` or `care_directive`) into review. A
 //! correction names the exact version it replaces, keeps the version's document excerpts, and keeps
-//! the citations the proposer cannot open.
+//! the links and citations the proposer cannot see. The server reads those hidden parts only to
+//! decide who may review the change; the proposer's answer never carries them.
 
 use std::collections::HashSet;
+
+use futures::future::BoxFuture;
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use ownhealth_core::Error;
 use ownhealth_core::access::Permission;
 use ownhealth_core::notes::{
-    self, LifecycleFilter, MAX_SOURCES, NARRATIVE_BODY_MAX_CHARS, NOTE_KINDS, NoteCorrection, NoteIn, NoteListFilter,
-    NoteRow, SINGLETON_KINDS, TITLE_MAX_CHARS,
+    self, LEGACY_NOTE_KINDS, LifecycleFilter, MAX_SOURCES, NARRATIVE_BODY_MAX_CHARS, NOTE_KINDS, NoteCorrection,
+    NoteIn, NoteListFilter, NoteRow, SINGLETON_KINDS, SourceGate, TITLE_MAX_CHARS,
 };
 use ownhealth_core::observations::SENSITIVITY;
 use ownhealth_core::private_records::{
@@ -63,12 +68,34 @@ fn unknown_change_target() -> ToolError {
     )
 }
 
+/// The record gate as the notes source gate: the sources this token can open.
+struct RecordSources<'a>(&'a Permission);
+
+impl SourceGate for RecordSources<'_> {
+    fn openable<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        ids: &'a [String],
+    ) -> BoxFuture<'a, ownhealth_core::Result<HashSet<String>>> {
+        Box::pin(async move {
+            let hidden = gate::hidden_record_sources(conn, self.0, ids).await?;
+            Ok(ids.iter().filter(|id| !hidden.contains_key(*id)).cloned().collect())
+        })
+    }
+}
+
 /// A core validation message names the field and the allowed values; keep it for the agent.
 fn core_fail(error: Error) -> Fail {
     match error {
         Error::Invalid(message) => ToolError::fix("bad_input", message, "Check the tool's input schema.").into(),
         Error::Lifecycle(_) => v2::stale_version().into(),
         Error::NotFound(_) => unknown_change_target().into(),
+        Error::AccessDenied { message, .. } if message.contains("read:sensitive") => ToolError::fix(
+            v2::SCOPE_MISSING,
+            message,
+            "Ask someone whose token has read:sensitive, or propose a correction of a version this token can read.",
+        )
+        .into(),
         Error::AccessDenied { .. } => v2::scope_missing().into(),
         other => other.into(),
     }
@@ -373,7 +400,7 @@ pub async fn list_notes(call: &mut Call<'_>) -> ToolResult<Answer> {
         .filter(|row| cutoff.is_none_or(|cutoff| row.recorded_at <= cutoff))
         .collect();
     let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
-    let mut cited = notes::note_sources(&mut *call.conn, &ids).await?;
+    let mut cited = notes::visible_sources(&mut *call.conn, &RecordSources(&perm), &ids).await?;
     let quotes = notes::quote_counts(&mut *call.conn, &perm, &ids, false).await?;
     let srcs: Vec<String> = rows.iter().filter_map(|row| row.src_id.clone()).collect();
     let kinds = src_kinds(&mut *call.conn, &srcs).await?;
@@ -482,7 +509,7 @@ pub async fn get_note(call: &mut Call<'_>) -> ToolResult<Answer> {
     let id = resolve_handle(&mut *call.conn, &secret, call.principal, &perm, "note", "note", &handle)
         .await?
         .ok_or_else(unknown_note)?;
-    let detail = notes::get_note(&mut *call.conn, &perm, id, false)
+    let detail = notes::get_note(&mut *call.conn, &perm, &RecordSources(&perm), id, false)
         .await?
         .ok_or_else(unknown_note)?;
     let cutoff = call.as_of.at_utc();
@@ -782,7 +809,8 @@ fn require_write(ctx: &ChangeContext<'_>, labels: Option<&Value>) -> ToolResult<
     Ok(())
 }
 
-/// The target version of a correction or retraction, read through the proposer's own gates.
+/// The target version of a correction or retraction, as the proposer sees it: links and citations
+/// hidden from them are already gone from it.
 async fn note_target(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
@@ -801,18 +829,29 @@ async fn note_target(
     )
     .await?
     .ok_or_else(unknown_change_target)?;
-    let detail = notes::get_note(&mut *conn, ctx.permission, id, false)
+    let detail = notes::get_note(&mut *conn, ctx.permission, &RecordSources(ctx.permission), id, false)
         .await?
         .ok_or_else(unknown_change_target)?;
     let Some(src) = detail.note.src_id.clone() else {
         return Err(unknown_change_target().into());
     };
-    if !NOTE_KINDS.contains(&detail.note.kind.as_str())
-        || !gate::hidden_record_sources(conn, ctx.permission, &[src])
-            .await?
-            .is_empty()
+    if !gate::hidden_record_sources(conn, ctx.permission, &[src])
+        .await?
+        .is_empty()
     {
         return Err(unknown_change_target().into());
+    }
+    if LEGACY_NOTE_KINDS.contains(&detail.note.kind.as_str()) {
+        return Err(ToolError::fix(
+            "bad_input",
+            format!(
+                "A {} note cannot be changed with propose_change: only kinds {} can.",
+                detail.note.kind,
+                NOTE_KINDS.join(", ")
+            ),
+            "Change it in OwnHealth, or add a note of one of those kinds.",
+        )
+        .into());
     }
     if detail.note.status != "current" || target.version != v2::record_version(secret, ctx.principal, "note", id) {
         return Err(v2::stale_version().into());
@@ -847,25 +886,11 @@ async fn resolve_appointment(conn: &mut PgConnection, ctx: &ChangeContext<'_>, h
     Ok(id)
 }
 
-/// Each cited source must be this profile's and open for the proposer.
-async fn require_open_sources(conn: &mut PgConnection, ctx: &ChangeContext<'_>, ids: &[String]) -> ToolResult<()> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let owned: i64 = sqlx::query_scalar("select count(*) from src where id = any($1) and profile_id = $2")
-        .bind(ids)
-        .bind(ctx.permission.profile.id)
-        .fetch_one(&mut *conn)
-        .await?;
-    if owned != ids.len() as i64 || !gate::hidden_record_sources(conn, ctx.permission, ids).await?.is_empty() {
-        return Err(unknown_change_target().into());
-    }
-    Ok(())
-}
-
 struct NoteChange {
     target: Option<Uuid>,
     input: Option<NoteIn>,
+    /// The citations the proposer sends, when they send any.
+    sent_sources: Option<Vec<String>>,
     before: Map<String, Value>,
     next: Option<Map<String, Value>>,
     sensitive: bool,
@@ -884,6 +909,7 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
     let patch = draft.fields.clone().unwrap_or_default();
     require_write(ctx, patch.get("sensitivity"))?;
     let secret = &ctx.runtime.settings.secret_key;
+    let gate = RecordSources(ctx.permission);
     let old = note_target(&mut *conn, ctx, draft).await?;
     if draft.op != ChangeOp::Add && old.is_none() {
         return Err(v2::bad_input().into());
@@ -891,30 +917,15 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
 
     // What the reviewer sees as the current values: only what the proposer may read.
     let mut before = Map::new();
-    let mut hidden_citations = Vec::new();
     if let Some(old) = &old {
         let row = &old.note;
-        let open: Vec<String> = {
-            let hidden = gate::hidden_record_sources(&mut *conn, ctx.permission, &old.sources).await?;
-            hidden_citations = old
-                .sources
-                .iter()
-                .filter(|id| hidden.contains_key(*id))
-                .cloned()
-                .collect();
-            old.sources
-                .iter()
-                .filter(|id| !hidden.contains_key(*id))
-                .cloned()
-                .collect()
-        };
         before.insert("kind".into(), json!(row.kind));
         before.insert("title".into(), json!(row.title));
         before.insert("body".into(), json!(row.body));
         before.insert("effective_at".into(), json!(row.effective_at.map(instant)));
         before.insert("lang".into(), json!(row.lang));
         before.insert("sensitivity".into(), json!(row.sensitivity));
-        before.insert("sources".into(), json!(open));
+        before.insert("sources".into(), json!(old.sources));
         if let Some(handle) = link_handle(
             &mut *conn,
             secret,
@@ -930,6 +941,8 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
         }
     }
 
+    // The new version as the proposer sees it; the core keeps the links and citations hidden from
+    // them when the change is applied.
     let mut input = match &old {
         Some(old) => {
             let row = &old.note;
@@ -948,7 +961,7 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
                 effective_at: row.effective_at.map(|at| at.fixed_offset()),
                 sensitivity: row.sensitivity.clone(),
                 quotes: Vec::new(),
-                sources: old.sources.clone(),
+                sources: Vec::new(),
             }
         }
         None => NoteIn {
@@ -970,6 +983,7 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
         },
     };
     let mut new_appointment = None;
+    let mut sent_sources = None;
     for (key, value) in &patch {
         if !NOTE_FIELDS.contains(&key.as_str()) {
             return Err(v2::bad_input().into());
@@ -1011,36 +1025,36 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
             }
             "sources" => {
                 let sent: Vec<String> = serde_json::from_value(value.clone()).map_err(|_| v2::bad_input())?;
-                let sent = notes::validate_sources(&sent).map_err(core_fail)?;
-                require_open_sources(&mut *conn, ctx, &sent).await?;
-                let mut sources = sent;
-                for id in &hidden_citations {
-                    if !sources.contains(id) {
-                        sources.push(id.clone());
-                    }
-                }
-                input.sources = sources;
+                input.sources = notes::validate_sources(&sent).map_err(core_fail)?;
+                sent_sources = Some(input.sources.clone());
             }
             _ => return Err(v2::bad_input().into()),
         }
     }
-    if old.is_none() && draft.op == ChangeOp::Add {
-        // A singleton kind has one current version: revise it instead of adding a second.
-        if SINGLETON_KINDS.contains(&input.kind.as_str()) {
-            let current: Option<Uuid> =
-                sqlx::query_scalar("select id from note where profile_id = $1 and kind = $2 and status = 'current'")
-                    .bind(ctx.permission.profile.id)
-                    .bind(&input.kind)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            if current.is_some() {
-                return Err(ToolError::fix(
-                    "stale_version",
-                    format!("This profile already has a current {} note.", input.kind),
-                    "Read it with list_notes and propose a correction of that version.",
-                )
-                .into());
-            }
+    if old.is_none() && draft.op == ChangeOp::Add && SINGLETON_KINDS.contains(&input.kind.as_str()) {
+        // A singleton kind has one current version: revise the one this token sees. Where it sees
+        // none, the answer is the same whether or not a version hidden from it exists.
+        if notes::visible_singleton(&mut *conn, ctx.permission, &input.kind)
+            .await?
+            .is_some()
+        {
+            return Err(ToolError::fix(
+                "stale_version",
+                format!("This profile already has a current {} note.", input.kind),
+                "Read it with list_notes and propose a correction of that version.",
+            )
+            .into());
+        }
+        if !notes::may_start_singleton(ctx.permission) {
+            return Err(ToolError::fix(
+                v2::SCOPE_MISSING,
+                format!(
+                    "Starting a {} note needs read:sensitive, because an earlier version may hold sensitive text.",
+                    input.kind
+                ),
+                "Ask someone whose token has read:sensitive to start it.",
+            )
+            .into());
         }
     }
     if draft.op != ChangeOp::Retract {
@@ -1050,26 +1064,28 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
         }
     }
 
-    // Everything the change touches: the version, its citations, and the appointment links.
-    let mut sources: Vec<String> = old
-        .as_ref()
-        .and_then(|old| old.note.src_id.clone())
-        .into_iter()
-        .collect();
-    if let Some(old) = &old {
-        sources.extend(old.sources.iter().cloned());
-    }
-    sources.extend(input.sources.iter().cloned());
-    let links: Vec<Uuid> = old
-        .as_ref()
-        .and_then(|old| old.note.appointment_id)
-        .into_iter()
-        .chain(new_appointment)
-        .collect();
-    if !links.is_empty() {
-        let linked: Vec<String> = sqlx::query_scalar("select src_id from appointment where id = any($1)")
-            .bind(&links)
-            .fetch_all(&mut *conn)
+    // What the new version will cite: what the proposer sends, plus the earlier citations hidden
+    // from them. Checked here so a source the proposer cannot open fails now, not at review.
+    let target = old.as_ref().map(|old| old.note.id);
+    let citations = if draft.op == ChangeOp::Retract {
+        Vec::new()
+    } else {
+        notes::revision_sources(&mut *conn, &gate, target, sent_sources.as_deref())
+            .await
+            .map_err(core_fail)?
+    };
+    // Everything the change touches on the server's side, hidden parts included: the version, its
+    // citations and links, the new citations and a new appointment. Review needs all of them; the
+    // proposer's answer carries none.
+    let mut sources = match target {
+        Some(id) => notes::review_sources(&mut *conn, id).await?,
+        None => Vec::new(),
+    };
+    sources.extend(citations.iter().cloned());
+    if let Some(id) = new_appointment {
+        let linked: Option<String> = sqlx::query_scalar("select src_id from appointment where id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
             .await?;
         sources.extend(linked);
     }
@@ -1079,13 +1095,16 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
     let sensitive = was_sensitive
         || !input.sensitivity.is_empty()
         || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
-    // The citations approval stores, so the card shows the ones the proposer could not see as
-    // kept. The reviewer must be able to open all of them to approve.
-    let next = (draft.op != ChangeOp::Retract && patch.contains_key("sources") && !hidden_citations.is_empty())
-        .then(|| Map::from_iter([("sources".into(), json!(input.sources))]));
+    // The citations approval stores, so the reviewer's card shows the ones the proposer could not
+    // see as kept. The reviewer must be able to open all of them to approve.
+    let next = sent_sources
+        .as_ref()
+        .filter(|sent| draft.op != ChangeOp::Retract && citations.len() > sent.len())
+        .map(|_| Map::from_iter([("sources".into(), json!(citations))]));
     Ok(NoteChange {
-        target: old.map(|old| old.note.id),
+        target,
         input: (draft.op != ChangeOp::Retract).then_some(input),
+        sent_sources,
         before,
         next,
         sensitive,
@@ -1145,7 +1164,7 @@ async fn apply_note(conn: &mut PgConnection, ctx: &ReviewContext<'_>, change: &M
     let reason = change.draft.reason.as_deref().unwrap_or_default();
     let (id, src) = match (candidate.target, candidate.input) {
         (None, Some(input)) => {
-            let note = notes::add_note(conn, blobs, perm, &input, &source, None, false)
+            let note = notes::add_note(conn, blobs, perm, &RecordSources(perm), &input, &source, None, false)
                 .await
                 .map_err(core_fail)?;
             (note.note.id, note.note.src_id)
@@ -1155,12 +1174,14 @@ async fn apply_note(conn: &mut PgConnection, ctx: &ReviewContext<'_>, change: &M
                 conn,
                 blobs,
                 perm,
+                &RecordSources(perm),
                 id,
                 NoteCorrection {
                     input: &input,
                     sensitivity_override: Some(&input.sensitivity),
                     reason,
                     keep_quotes: true,
+                    sources: candidate.sent_sources.as_deref(),
                 },
                 &source,
                 false,
