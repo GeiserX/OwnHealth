@@ -1077,7 +1077,7 @@ impl Run<'_> {
     fn map(&self, e: &Entry) -> Option<Mapped> {
         let r = &e.resource;
         let pid = self.profile.id;
-        match e.rtype() {
+        let mapped = match e.rtype() {
             "Observation" => Some(mapping::observation(r)),
             "Condition" => Some(mapping::condition(r, pid)),
             "AllergyIntolerance" => Some(mapping::allergy(r, pid)),
@@ -1096,7 +1096,9 @@ impl Run<'_> {
             }
             "FamilyMemberHistory" => Some(mapping::family_member_history(r, pid)),
             _ => None,
-        }
+        };
+        // what our own export's tags say wins over every type's own reading, the same for each type
+        mapped.map(|m| mapping::archive_screen(r).unwrap_or(m))
     }
 
     /// Import one resource as `m` maps it. `key` is its ledger key in a pull (empty for a file).

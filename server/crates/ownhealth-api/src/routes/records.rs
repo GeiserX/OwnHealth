@@ -261,7 +261,8 @@ enum Field {
     OptStr,
     OptDate,
     OptDatetime,
-    OptInt,
+    /// A vaccine dose number: 1 to 99, or absent.
+    OptDose,
     Literal(&'static [&'static str]),
     /// A code whose old, already stored value may be kept even if it is no longer supported.
     Status(&'static [&'static str]),
@@ -338,7 +339,7 @@ fn record_fields(kind: &str) -> &'static [(&'static str, Field, bool)] {
             CODED[0],
             CODED[1],
             ("occurred", OptDate, false),
-            ("dose_number", OptInt, false),
+            ("dose_number", OptDose, false),
             ("lot", OptStr, false),
         ],
         "procedure" => &[("text", Str, true), CODED[0], CODED[1], ("performed", OptDate, false)],
@@ -383,7 +384,7 @@ fn lax_record(
             Field::OptStr
                 | Field::OptDate
                 | Field::OptDatetime
-                | Field::OptInt
+                | Field::OptDose
                 | Field::OptLiteral(_)
                 | Field::OptCodes
         );
@@ -415,7 +416,9 @@ fn lax_record(
                 Some(Some((kind, msg, _))) => fail(loc, kind, &msg),
                 None => fail(loc, "datetime_type", "Input should be a valid datetime"),
             },
-            Field::OptInt => match crate::validate::lax_int(v) {
+            Field::OptDose => match crate::validate::lax_int(v) {
+                Ok(n) if n < 1 => fail(loc, "greater_than_equal", "Input should be greater than or equal to 1"),
+                Ok(n) if n > 99 => fail(loc, "less_than_equal", "Input should be less than or equal to 99"),
                 Ok(n) => *v = json!(n),
                 Err((kind, msg)) => fail(loc, kind, msg),
             },

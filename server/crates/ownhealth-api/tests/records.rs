@@ -2728,3 +2728,64 @@ async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() 
     }
     Ok(())
 }
+
+/// A dose number is 1 to 99 or absent, on add and on correction. A row stored before the rule with
+/// another number shows no dose and has to be fixed by its next correction.
+#[tokio::test]
+async fn a_vaccine_dose_number_is_one_to_ninety_nine_or_empty() -> R {
+    let a = app().await?;
+    let uri = "/profiles/lucia/records/immunization";
+    let shot = |dose: Value| json!({"vaccine": "Synthetic flu", "occurred": "2025-10-01", "dose_number": dose});
+    for bad in [json!(-1), json!(0), json!(100)] {
+        let (s, body) = post(&a, "alex", uri, shot(bad.clone())).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        assert!(body.to_string().contains("dose_number"), "{bad}: {body}");
+    }
+    let (s, none) = post(&a, "alex", uri, shot(Value::Null)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{none}");
+    let (s, first) = post(&a, "alex", uri, shot(json!(1))).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let id = first["id"].as_str().unwrap_or_default().to_string();
+    let (s, body) = post(
+        &a,
+        "alex",
+        &format!("{uri}/{id}/correct"),
+        json!({"vaccine": "Synthetic flu", "dose_number": -1, "reason": "typo"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // a legacy row written before the rule
+    sqlx::query("alter table immunization drop constraint immunization_dose_number_range")
+        .execute(&a.rt.pool)
+        .await?;
+    sqlx::query("update immunization set dose_number = -1 where id = $1::uuid")
+        .bind(&id)
+        .execute(&a.rt.pool)
+        .await?;
+    sqlx::query(
+        "alter table immunization add constraint immunization_dose_number_range \
+         check (dose_number between 1 and 99) not valid",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    let (s, timeline) = get(&a, "alex", "/profiles/lucia/timeline?types=vaccine&lang=en").await?;
+    assert_eq!(s, StatusCode::OK, "{timeline}");
+    assert!(!timeline.to_string().contains("#-1"), "{timeline}");
+    // storage refuses the number even when a writer skips the shared check
+    let refused = sqlx::query("update immunization set dose_number = 0 where id = $1::uuid")
+        .bind(&id)
+        .execute(&a.rt.pool)
+        .await;
+    assert!(refused.is_err());
+    // the next correction gives it a valid number
+    let (s, body) = post(
+        &a,
+        "alex",
+        &format!("{uri}/{id}/correct"),
+        json!({"vaccine": "Synthetic flu", "dose_number": 2, "reason": "fixed"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(body["detail"]["dose_number"], 2);
+    Ok(())
+}

@@ -715,7 +715,7 @@ async fn records(
         );
         for r in rows(conn, &sql, pid).await? {
             let dose: Option<i32> = r.try_get("dose_number")?;
-            let dose = dose.filter(|d| *d != 0).map(|d| format!("#{d}"));
+            let dose = dose.filter(|d| (1..=99).contains(d)).map(|d| format!("#{d}"));
             let detail = joined(&[dose, text(&r, "lot")?]);
             out.push(event(
                 day(&r, "day")?,

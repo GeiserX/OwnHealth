@@ -344,6 +344,12 @@ impl RecordIn {
                 Some(c) => check("criticality", c, &["low", "high", "unable-to-assess"]),
                 None => Ok(()),
             },
+            RecordIn::Immunization(i) => match i.dose_number {
+                Some(n) if !(1..=99).contains(&n) => {
+                    Err(Error::Invalid(format!("dose_number: {n} is not a dose; give 1 to 99 or leave it empty")))
+                }
+                _ => Ok(()),
+            },
             RecordIn::Visit(v) => match (v.period_start, v.period_end) {
                 (None, _) => Err(Error::Invalid("period_start: a visit needs the day it happened".into())),
                 (Some(s), Some(e)) if e < s => Err(Error::Invalid("period_end: before period_start".into())),
@@ -488,7 +494,7 @@ pub fn prepare_record_patch(
             ("verification_status", Value::String(status)) if kind == "allergy" => {
                 crate::fhir::ALLERGY_VERIFICATION.contains(&status.as_str()) || stored(field) == Some(value)
             }
-            ("dose_number", _) => value.as_i64().is_some_and(|n| (1..=99).contains(&n)) || stored(field) == Some(value),
+            ("dose_number", _) => value.as_i64().is_some_and(|n| (1..=99).contains(&n)),
             ("codes", Value::Array(codes)) => codes.iter().all(valid_med_code),
             (_, Value::String(text)) => valid_patch_text(text),
             _ => true, // The typed model checks types, enum values and nested sensitivity.

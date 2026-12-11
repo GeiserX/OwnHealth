@@ -12,6 +12,7 @@ use crate::pyjson::{py_date, py_isoformat, py_num};
 use crate::records::{AllergyIn, ConditionIn, ImmunizationIn, MedicationIn, ProcedureIn, VisitIn};
 
 pub mod file;
+pub mod local;
 pub mod versions;
 
 pub const UCUM: &str = "http://unitsofmeasure.org";
@@ -375,7 +376,7 @@ pub fn immunization(i: &ImmunizationIn) -> Value {
         (
             "protocolApplied",
             i.dose_number
-                .filter(|n| *n != 0)
+                .filter(|n| (1..=99).contains(n))
                 .map_or(Value::Null, |n| json!([{"doseNumberPositiveInt": n}])),
         ),
     ])
@@ -477,5 +478,49 @@ pub fn received_ucum(resource: Option<&Value>, loinc: Option<&str>) -> Option<St
         found.pop().map(|(_, u)| u)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::records::RecordIn;
+
+    #[test]
+    fn a_dose_number_is_one_to_ninety_nine_or_absent_everywhere() {
+        let vaccine = |dose: Value| {
+            RecordIn::from_json(
+                "immunization",
+                json!({"profile_id": uuid::Uuid::nil(), "vaccine": "Synthetic flu", "dose_number": dose}),
+            )
+        };
+        for bad in [json!(-1), json!(0), json!(100)] {
+            let err = vaccine(bad.clone()).expect_err("refused").to_string();
+            assert!(err.contains("dose_number"), "{bad}: {err}");
+        }
+        for good in [json!(null), json!(1), json!(99)] {
+            assert!(vaccine(good.clone()).is_ok(), "{good}");
+        }
+        // a legacy row read back with a number outside the range exports no dose
+        let legacy = ImmunizationIn {
+            common: crate::records::Common {
+                profile_id: uuid::Uuid::nil(),
+                effective_at: None,
+                sensitivity: Vec::new(),
+                fhir: None,
+            },
+            vaccine: "Synthetic flu".into(),
+            code_system: None,
+            code: None,
+            occurred: None,
+            dose_number: Some(-1),
+            lot: None,
+        };
+        assert_eq!(immunization(&legacy).get("protocolApplied"), None);
+        let first = ImmunizationIn {
+            dose_number: Some(1),
+            ..legacy
+        };
+        assert_eq!(immunization(&first)["protocolApplied"], json!([{"doseNumberPositiveInt": 1}]));
     }
 }

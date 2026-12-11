@@ -33,7 +33,6 @@ pub const EDGE_PARENT_OF: &str = "parent_of";
 pub const ROLE_CODE: &str = "http://terminology.hl7.org/CodeSystem/v3-RoleCode";
 pub const GENDER: &str = "http://hl7.org/fhir/administrative-gender";
 pub const SNOMED: &str = "http://snomed.info/sct";
-const ACT_CODE: &str = "http://terminology.hl7.org/CodeSystem/v3-ActCode";
 /// Our exact sensitivity tag, kept in `meta.tag` beside the HL7 label, which is coarser.
 pub const SENSITIVITY_TAG: &str = "urn:ownhealth:sensitivity";
 /// An approximate onset age travels as `onsetString` with this prefix (`~52`): FHIR R4 Age has no
@@ -805,29 +804,11 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
         .ok_or_else(|| Error::Invalid(format!("relationship: unknown code {:?}", m.relationship)))?;
     let mut r = Map::new();
     r.insert("resourceType".into(), json!("FamilyMemberHistory"));
-    // the sensitivity travels with the export, so an import of it stays hidden without read:sensitive.
-    // HL7 SEX covers sexual and reproductive health; our exact tag rides in meta.tag for our importer.
-    let mut labels: Vec<&str> = m
-        .sensitivity
-        .iter()
-        .filter_map(|s| match s.as_str() {
-            "mental_health" => Some("PSY"),
-            "sexual_health" | "reproductive" => Some("SEX"),
-            _ => None,
-        })
-        .collect();
-    labels.sort_unstable();
-    labels.dedup();
-    if !labels.is_empty() {
-        let security: Vec<Value> = labels.iter().map(|c| json!({"system": ACT_CODE, "code": c})).collect();
-        let mut tags: Vec<&str> = m.sensitivity.iter().map(String::as_str).collect();
-        tags.sort_unstable();
-        tags.dedup();
-        let tag: Vec<Value> = tags
-            .iter()
-            .map(|t| json!({"system": SENSITIVITY_TAG, "code": t}))
-            .collect();
-        r.insert("meta".into(), json!({"security": security, "tag": tag}));
+    // the sensitivity travels with the export, so an import of it stays hidden without read:sensitive
+    let mut meta = Map::new();
+    crate::fhir::local::label_sensitivity(&mut meta, &m.sensitivity);
+    if !meta.is_empty() {
+        r.insert("meta".into(), Value::Object(meta));
     }
     r.insert("status".into(), json!("completed"));
     r.insert(
