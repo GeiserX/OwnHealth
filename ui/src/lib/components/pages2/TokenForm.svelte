@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// New personal access token for an MCP client: label, profiles, scopes, lifetime. The plaintext comes
 	// back once; the parent shows it with the Claude Code snippet and never stores it.
 	import { createToken } from '#lib/api';
@@ -68,9 +69,9 @@
 	}
 </script>
 
-<form class="card p2form" novalidate onsubmit={submit} use:focusOnOpen={{ oncancel }} aria-labelledby="tf-h">
+<form use:appForm class="card p2form" onsubmit={submit} use:focusOnOpen={{ oncancel }} aria-labelledby="tf-h">
 	<h3 id="tf-h">{t('i2_tok_new')}<span class="r">{t('i2_tok_stepup')}</span></h3>
-	<label>{t('i2_tok_label')}<input class="p2in" bind:value={label} maxlength="80" /></label>
+	<label>{t('i2_tok_label')}<input autocomplete="off" class="p2in" bind:value={label} maxlength="80" /></label>
 	<fieldset class="fs">
 		<legend>{t('i2_tok_profiles')}</legend>
 		{#each profiles as p (p.id)}
@@ -85,7 +86,7 @@
 	</fieldset>
 	{#if docsAndPropose}<div class="note" style="color:var(--watch)">{t('i2_tok_doc_propose')}</div>{/if}
 	<div class="p2row">
-		<label>{t('i2_tok_days')}<input class="p2in num" type="number" min="1" max="365" bind:value={days} style="width:90px" /></label>
+		<label>{t('i2_tok_days')}<input autocomplete="off" class="p2in num" type="number" min="1" max="365" bind:value={days} style="width:90px" /></label>
 		<label
 			>{t('i2_tok_identity')}
 			<select class="p2in" bind:value={identity}>

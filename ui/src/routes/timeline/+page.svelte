@@ -8,7 +8,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
-	import { Loader, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
+	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { openViewer } from '#lib/imaging';
 	import GapsCard from '#lib/components/GapsCard.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
@@ -120,7 +120,7 @@
 <div class="ph">
 	<div>
 		<h1>{t('title_tl')}</h1>
-		{#if tl.data}<div class="sub">{tf('h1_tl_sub', { name: profile?.display_name ?? '', n: events.length, s: sources.length })}</div>{/if}
+		{#if tl.data}<div class="sub">{tf('h1_tl_sub', { name: profile?.display_name ?? '', events: tp('h1_tl_events', events.length), sources: tp('h1_tl_sources', sources.length) })}</div>{/if}
 	</div>
 </div>
 
