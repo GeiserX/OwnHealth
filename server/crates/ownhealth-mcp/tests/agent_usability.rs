@@ -190,6 +190,43 @@ async fn scope_errors_name_what_is_missing() -> R {
     Ok(())
 }
 
+/// A v1 tool that one profile of the token may use and another may not lists what it needs and
+/// what the profile misses, as every other scope error does.
+#[tokio::test]
+async fn a_v1_scope_error_on_one_profile_lists_what_it_needs_and_misses() -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    ownhealth_core::access::set_grant(
+        &mut c,
+        w.user("alex"),
+        w.pid("sam"),
+        "viewer",
+        Some(&scopes(&["read:summary"])),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
+    let tok = token(
+        &w,
+        Tok {
+            profiles: vec!["alex", "sam"],
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let e = w
+        .connect(&tok)
+        .await?
+        .call("get_genome_findings", json!({"profile": "sam"}))
+        .await?
+        .err();
+    assert_eq!(e["code"], "scope_missing", "{e}");
+    assert_eq!(e["needs"], json!(["read:genome"]), "{e}");
+    assert_eq!(e["missing"], json!(["read:genome"]), "{e}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_sensitive_scope_error_names_read_sensitive_beside_its_category() -> R {
     let w = world().await?;
@@ -249,7 +286,8 @@ async fn a_family_member_takes_the_document_handle_any_mode_shows() -> R {
         )
         .await?;
     let attach = |handle: &str| {
-        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "family_member", "op": "add",
+        // minimal mode names a profile by its handle or `me`, never by its slug
+        json!({"profile": "me", "request_id": Uuid::new_v4(), "record_kind": "family_member", "op": "add",
                "fields": {"relationship": "MTH", "attach_document_ids": [handle]}})
     };
     for handle in [

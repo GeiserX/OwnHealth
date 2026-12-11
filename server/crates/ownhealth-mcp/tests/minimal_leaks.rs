@@ -191,6 +191,9 @@ struct Fixture {
     w: World,
     /// A minimal token on alex, lucia and sam (whose grant reads the summary only).
     tok: String,
+    /// The handles `tok` names alex and sam by: minimal mode takes no slug.
+    alex: String,
+    sam: String,
     /// The source of the value the template read.
     template_src: String,
     today: String,
@@ -251,9 +254,12 @@ async fn fixture() -> anyhow::Result<Fixture> {
     .await?;
     drop(c);
     let tok = minimal_token(&w, vec!["alex", "lucia", "sam"], all()).await?;
+    let (alex, sam) = (w.handle(&tok, "alex").await?, w.handle(&tok, "sam").await?);
     Ok(Fixture {
         w,
         tok,
+        alex,
+        sam,
         template_src,
         today: today().format("%Y-%m-%d").to_string(),
     })
@@ -279,12 +285,13 @@ async fn minimal_token(
     Ok(tok)
 }
 
-/// The document handle a minimal answer shows for the lab report file.
-async fn report_handle(cl: &Client) -> anyhow::Result<String> {
+/// The document handle a minimal answer shows for the lab report file, read on `profile` (alex's
+/// handle for the token of `cl`).
+async fn report_handle(cl: &Client, profile: &str) -> anyhow::Result<String> {
     let draws = cl
         .call(
             "search_observations",
-            json!({"profile": "alex", "loinc": "62292-8", "group_by": "draw"}),
+            json!({"profile": profile, "loinc": "62292-8", "group_by": "draw"}),
         )
         .await?
         .ok();
@@ -305,7 +312,7 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
         .find(|p| p["relationship"] == "self")
         .and_then(|p| p["profile"].as_str().map(str::to_owned))
         .expect("the token's own profile handle");
-    let p = json!("alex");
+    let p = json!(f.alex);
     let mut calls: Vec<(&str, Value)> = vec![
         ("list_profiles", json!({})),
         ("get_health_status", json!({"profile": p})),
@@ -378,7 +385,7 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
         calls.push(("get_source", json!({"src_id": w.s(key)})));
     }
     calls.push(("get_source", json!({"src_id": f.template_src})));
-    let doc = report_handle(cl).await?;
+    let doc = report_handle(cl, &f.alex).await?;
     calls.push(("get_document_page", json!({"doc_id": doc, "page": 1})));
 
     let mut called: BTreeSet<String> = BTreeSet::new();
@@ -428,10 +435,11 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         assert!(r.is_error, "{label}: {}", r.raw);
         errors.push((label.to_string(), r.raw));
     };
-    let doc = report_handle(cl).await?;
+    let doc = report_handle(cl, &f.alex).await?;
+    let alex = f.alex.as_str();
     expect_error(
         "v1 scope on one profile",
-        cl.call_tool("get_genome_findings", json!({"profile": "sam"})).await?,
+        cl.call_tool("get_genome_findings", json!({"profile": f.sam})).await?,
     );
     expect_error(
         "v1 profile not granted",
@@ -444,13 +452,13 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
     );
     expect_error(
         "v1 bad input",
-        cl.call_tool("search_observations", json!({"profile": "alex"})).await?,
+        cl.call_tool("search_observations", json!({"profile": alex})).await?,
     );
     expect_error(
         "v2 bad input",
         cl.call_tool(
             "propose_change",
-            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "condition",
+            json!({"profile": alex, "request_id": Uuid::new_v4(), "record_kind": "condition",
                    "op": "add", "fields": {"text": "x", "clinical_status": "nonsense"}}),
         )
         .await?,
@@ -462,11 +470,11 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
     );
     expect_error(
         "unknown drug",
-        cl.call_tool("check_drug", json!({"profile": "alex", "drug": "zzzunknown"}))
+        cl.call_tool("check_drug", json!({"profile": alex, "drug": "zzzunknown"}))
             .await?,
     );
     let conditions = cl
-        .call("list_records", json!({"profile": "alex", "kind": "condition"}))
+        .call("list_records", json!({"profile": alex, "kind": "condition"}))
         .await?
         .ok();
     let target = conditions["data"]["records"][0]["id"].clone();
@@ -474,7 +482,7 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         "stale version",
         cl.call_tool(
             "propose_change",
-            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "condition",
+            json!({"profile": alex, "request_id": Uuid::new_v4(), "record_kind": "condition",
                    "op": "correct", "target": {"id": target, "version": "bogus"}, "reason": "Synthetic correction",
                    "fields": {"text": "Synthetic knee sprain"}}),
         )
@@ -482,7 +490,7 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
     );
     let request = Uuid::new_v4();
     let add = |text: &str| {
-        json!({"profile": "alex", "request_id": request, "record_kind": "condition", "op": "add",
+        json!({"profile": alex, "request_id": request, "record_kind": "condition", "op": "add",
                "fields": {"text": text}})
     };
     cl.call_tool("propose_change", add("Synthetic one")).await?;
@@ -499,13 +507,14 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
     )
     .await?;
     let ncl = w.connect(&narrow).await?;
+    let nalex = w.handle(&narrow, "alex").await?;
     expect_error(
         "v1 scope on every profile",
-        ncl.call_tool("get_genome_findings", json!({"profile": "alex"})).await?,
+        ncl.call_tool("get_genome_findings", json!({"profile": nalex})).await?,
     );
     expect_error(
         "v2 scope",
-        ncl.call_tool("list_records", json!({"profile": "alex", "kind": "condition"}))
+        ncl.call_tool("list_records", json!({"profile": nalex, "kind": "condition"}))
             .await?,
     );
     expect_error(
@@ -549,6 +558,10 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         let capped = minimal_token(w, vec!["alex", "lucia"], all()).await?;
         w.set_limit(&capped, limit, i64::from(limit == "rate_per_min")).await?;
         let ccl = w.connect(&capped).await?;
+        let mut args = args;
+        if args.get("profile").is_some() {
+            args["profile"] = json!(w.handle(&capped, "alex").await?);
+        }
         if limit == "rate_per_min" {
             ccl.call_tool(tool, args.clone()).await?;
         }
@@ -685,7 +698,7 @@ async fn every_handle_minimal_mode_shows_opens_again() -> R {
     let hba1c = cl
         .call(
             "search_observations",
-            json!({"profile": "alex", "query": "HbA1c", "group_by": "draw"}),
+            json!({"profile": f.alex, "query": "HbA1c", "group_by": "draw"}),
         )
         .await?
         .ok();
@@ -708,19 +721,218 @@ async fn every_handle_minimal_mode_shows_opens_again() -> R {
         let found = cl
             .call_tool(
                 "search_observations",
-                json!({"profile": "alex", "query": g, "detail": "full"}),
+                json!({"profile": f.alex, "query": g, "detail": "full"}),
             )
             .await?;
         if !found.sc["data"]["results"].as_array().is_some_and(|r| !r.is_empty()) {
             closed.push(format!("search_observations {g}: {}", found.sc));
         }
-        let trend = cl.call_tool("get_trend", json!({"profile": "alex", "code": g})).await?;
+        let trend = cl.call_tool("get_trend", json!({"profile": f.alex, "code": g})).await?;
         if !trend.sc["data"]["points"].as_array().is_some_and(|p| !p.is_empty()) {
             closed.push(format!("get_trend {g}: {}", trend.sc));
         }
     }
     assert!(groups.contains(&"ferritin@provider".to_string()), "{groups:?}");
     assert!(closed.is_empty(), "handles that do not open:\n{}", closed.join("\n"));
+    Ok(())
+}
+
+/// Whether `text` holds `word` as a whole word.
+fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|w| w == word)
+}
+
+/// Every string in `v`.
+fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+        Value::Object(m) => m.values().for_each(|v| strings(v, out)),
+        _ => {}
+    }
+}
+
+/// A slug may be two letters or a word every answer uses ("may", "day"). Minimal mode names each
+/// profile by its handle where it names one, and changes no other word: no uri, list entry or
+/// refusal shows the slug, and the shipped words around it stay as they are.
+#[tokio::test]
+async fn a_two_letter_or_common_word_slug_shows_nowhere_and_changes_no_other_word() -> R {
+    let f = fixture().await?;
+    let w = &f.w;
+    for (slug, short) in [("sam", "yo"), ("lucia", "may"), ("alex", "day")] {
+        w.exec(&format!(
+            "update profile set slug = '{short}' where id = '{}'",
+            w.pid(slug)
+        ))
+        .await?;
+    }
+    // a value dated as_of reads "same day as as_of"
+    let mut c = w.conn().await?;
+    let o = obs(
+        "Hemoglobina",
+        "14.8",
+        Some("g/dL"),
+        "hemoglobin",
+        Some("718-7"),
+        &f.today,
+    );
+    add_obs(&mut c, w.pid("alex"), o, None).await?;
+    drop(c);
+    let cl = w.connect(&f.tok).await?;
+    // "may" and "day" are words the answers use themselves; "yo" is in none of them
+    let shows_slug = |v: &Value| {
+        let mut all = Vec::new();
+        strings(v, &mut all);
+        all.into_iter()
+            .filter(|s| has_word(s, "yo"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let list = cl
+        .rpc("resources/list", json!({}))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let entries = list["resources"].as_array().cloned().unwrap_or_default();
+    let profiles = entries
+        .iter()
+        .find(|e| e["uri"] == "ownhealth://profiles")
+        .expect("the profiles resource is listed");
+    assert_eq!(
+        profiles["description"], "Profiles this token may read: slug, relationship, age band, data freshness.",
+        "{profiles}"
+    );
+    let mut named = 0;
+    for e in &entries {
+        let uri = e["uri"].as_str().unwrap_or_default();
+        if let Some(rest) = uri.strip_prefix("ownhealth://profile/") {
+            let id = rest.split('/').next().unwrap_or_default();
+            assert!(HANDLES.is_match(id) && id.starts_with("profile_"), "{e}");
+            assert!(!has_word(e["name"].as_str().unwrap_or_default(), "yo"), "{e}");
+            named += 1;
+        }
+    }
+    assert!(named >= 3, "{list}");
+    assert!(shows_slug(&list).is_empty(), "{:?}", shows_slug(&list));
+    let read: Value = serde_json::from_str(&cl.read_text("ownhealth://profiles").await?)?;
+    for p in read["profiles"].as_array().into_iter().flatten() {
+        assert!(p["slug"].as_str().is_some_and(|s| s.starts_with("profile_")), "{p}");
+    }
+
+    let found = cl
+        .call(
+            "search_observations",
+            json!({"profile": f.alex, "query": "Hemoglobina", "detail": "full"}),
+        )
+        .await?;
+    let mut all = Vec::new();
+    strings(&found.raw, &mut all);
+    assert!(all.contains(&"same day as as_of"), "{}", found.raw);
+    assert!(shows_slug(&found.raw).is_empty(), "{:?}", shows_slug(&found.raw));
+
+    // a refusal names the profiles by handle, and names none it was asked about
+    let refused = cl.call_tool("get_health_status", json!({"profile": "nobody"})).await?;
+    assert_eq!(refused.sc["code"], "profile_not_granted", "{}", refused.raw);
+    assert!(
+        strs(&refused.sc["allowed"]).iter().all(|a| a.starts_with("profile_")),
+        "{}",
+        refused.raw
+    );
+    assert!(shows_slug(&refused.raw).is_empty(), "{}", refused.raw);
+    let scope = cl.call_tool("get_genome_findings", json!({"profile": "yo"})).await?;
+    assert!(scope.is_error, "{}", scope.raw);
+    assert!(shows_slug(&scope.raw).is_empty(), "{}", scope.raw);
+    let scope = cl.call_tool("get_genome_findings", json!({"profile": f.sam})).await?;
+    assert_eq!(scope.sc["code"], "scope_missing", "{}", scope.raw);
+    assert!(shows_slug(&scope.raw).is_empty(), "{}", scope.raw);
+    Ok(())
+}
+
+/// A slug is a first name: in minimal mode a granted profile's slug opens nothing, and answers as
+/// a name no profile has, so guessing first names neither confirms one nor binds it to a handle.
+#[tokio::test]
+async fn a_first_name_opens_nothing_and_answers_as_a_name_no_profile_has() -> R {
+    let f = fixture().await?;
+    let cl = f.w.connect(&f.tok).await?;
+    for (tool, args) in [
+        ("get_health_status", json!({})),
+        ("search_observations", json!({"query": "LDL"})),
+        ("list_records", json!({"kind": "condition"})),
+        ("get_genome_findings", json!({})),
+    ] {
+        let ask = |name: &str| {
+            let mut a = args.clone();
+            a["profile"] = json!(name);
+            a
+        };
+        let unknown = cl.call_tool(tool, ask("nobody")).await?;
+        assert!(unknown.is_error, "{tool}: {}", unknown.raw);
+        // a granted profile with every scope, one with the summary only, and a uuid
+        let uuid = f.w.pid("alex").to_string();
+        for name in ["alex", "sam", uuid.as_str()] {
+            let r = cl.call_tool(tool, ask(name)).await?;
+            assert_eq!(r.raw, unknown.raw, "{tool} {name}");
+        }
+        let opened = cl.call_tool(tool, ask(&f.alex)).await?;
+        assert!(!opened.is_error, "{tool} by handle: {}", opened.raw);
+        let me = cl.call_tool(tool, ask("me")).await?;
+        assert!(!me.is_error, "{tool} as me: {}", me.raw);
+    }
+    let unknown = cl
+        .read_resource("ownhealth://profile/nobody/status")
+        .await
+        .expect_err("no such profile");
+    let granted = cl
+        .read_resource("ownhealth://profile/alex/status")
+        .await
+        .expect_err("a first name opens nothing");
+    assert_eq!((granted.code, granted.message), (unknown.code, unknown.message));
+    cl.read_resource(&format!("ownhealth://profile/{}/status", f.alex))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
+/// Minimal mode lists profiles in handle order: slug order would tell the names' alphabetical order.
+#[tokio::test]
+async fn minimal_mode_lists_profiles_in_handle_order() -> R {
+    let w = world().await?;
+    let slugs = ["alex", "lucia", "sam"];
+    // a token whose handles do not fall in slug order, so the two orders differ
+    let mut picked = None;
+    for _ in 0..40 {
+        let tok = minimal_token(&w, slugs.to_vec(), all()).await?;
+        let mut handles = Vec::new();
+        for slug in slugs {
+            handles.push(w.handle(&tok, slug).await?);
+        }
+        if !handles.is_sorted() {
+            picked = Some((tok, handles));
+            break;
+        }
+    }
+    let (tok, mut handles) = picked.expect("a token whose handles are out of slug order");
+    handles.sort();
+    let cl = w.connect(&tok).await?;
+    let mut listed: Vec<String> = cl
+        .list_resources()
+        .await?
+        .iter()
+        .filter_map(|u| u.strip_prefix("ownhealth://profile/"))
+        .filter_map(|r| r.split('/').next().map(str::to_owned))
+        .collect();
+    // each profile's entries sit together
+    listed.dedup();
+    assert_eq!(listed, handles);
+    let read: Value = serde_json::from_str(&cl.read_text("ownhealth://profiles").await?)?;
+    let shown: Vec<String> = read["profiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["slug"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(shown, handles);
     Ok(())
 }
 
@@ -745,11 +957,11 @@ async fn a_real_lab_name_reads_as_a_lab_that_does_not_exist() -> R {
         let search = cl
             .call_tool(
                 "search_observations",
-                json!({"profile": "alex", "query": code, "detail": "full"}),
+                json!({"profile": f.alex, "query": code, "detail": "full"}),
             )
             .await?;
         let trend = cl
-            .call_tool("get_trend", json!({"profile": "alex", "code": code}))
+            .call_tool("get_trend", json!({"profile": f.alex, "code": code}))
             .await?;
         seen.push((lab, probe(&search), probe(&trend)));
     }
@@ -771,7 +983,7 @@ async fn two_labs_of_one_analyte_read_as_one_result() -> R {
     let ferritin = cl
         .call(
             "search_observations",
-            json!({"profile": "alex", "query": "ferritin@provider"}),
+            json!({"profile": f.alex, "query": "ferritin@provider"}),
         )
         .await?
         .ok();

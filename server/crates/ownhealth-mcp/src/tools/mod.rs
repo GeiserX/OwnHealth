@@ -661,6 +661,43 @@ pub fn access_error(e: Error) -> Fail {
     }
 }
 
+/// A v1 call's profile in minimal mode ([`v2_contract::by_handle_only`]): the token's default or
+/// own profile when the input names none or `me`; any other name (a slug, a uuid) meets
+/// [`v2_contract::profile_refusal_by_handle`] without a lookup, so a granted first name and an
+/// unknown one get the same answer. A handle never reaches here (`run` resolves it as v2 does).
+async fn v1_profile_by_handle(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    secret: &str,
+    name: Option<&str>,
+) -> ToolResult<Permission> {
+    let resolved = match name {
+        None | Some("" | "me") => access::require(&mut *conn, principal, ProfileRef::from(name), None, None).await,
+        Some(_) => Err(Error::access_denied(
+            v2_contract::PROFILE_NOT_GRANTED,
+            v2_contract::PROFILE_UNAVAILABLE,
+        )),
+    };
+    match resolved {
+        Ok(p) => Ok(p),
+        Err(Error::AccessDenied { code, message, .. })
+            if code == v2_contract::PROFILE_NOT_GRANTED || code == "profile_required" =>
+        {
+            let message = if code == "profile_required" {
+                message.as_str()
+            } else {
+                v2_contract::PROFILE_UNAVAILABLE
+            };
+            Err(
+                v2_contract::profile_refusal_by_handle(&mut *conn, principal, secret, message)
+                    .await?
+                    .into(),
+            )
+        }
+        Err(e) => Err(access_error(e)),
+    }
+}
+
 /// A core error as the tool error the agent sees.
 pub fn tool_error_of(f: Fail, tool: &str) -> ToolError {
     match f {
@@ -967,18 +1004,22 @@ async fn run(
     if spec.profile_bound {
         let name = args.get("profile").and_then(Value::as_str);
         let opaque = name.is_some_and(v2_contract::is_profile_handle);
+        let by_handle = v2_contract::by_handle_only(principal);
         let p = if v2 || opaque {
             let name = name
                 .filter(|name| !name.is_empty())
                 .ok_or_else(v2_contract::bad_input)?;
             v2_contract::require_profile(&mut *conn, principal, &rt.settings.secret_key, name).await?
+        } else if by_handle {
+            v1_profile_by_handle(&mut *conn, principal, &rt.settings.secret_key, name).await?
         } else {
             access::require(&mut *conn, principal, ProfileRef::from(name), None, None)
                 .await
                 .map_err(access_error)?
         };
         if !spec.visible(&p.scopes) {
-            if v2 || opaque {
+            // minimal mode names no profile: the slug is a first name
+            if v2 || opaque || by_handle {
                 return Err(spec_scope_missing(spec, Some(&p.scopes)).into());
             }
             let missing: Vec<&str> = spec
@@ -993,12 +1034,14 @@ async fn run(
             } else {
                 spec.all_scopes.join(" and ")
             };
-            return Err(ToolError::fix(
+            let mut refused = ToolError::fix(
                 "scope_missing",
                 format!("This token cannot use {} on profile '{}'.", spec.name, p.profile.slug),
                 format!("Needs {needs}; missing {}.", missing.join(", ")),
-            )
-            .into());
+            );
+            // the `needs` and `missing` lists every other scope_missing carries
+            refused.extra = spec_scope_missing(spec, Some(&p.scopes)).extra;
+            return Err(refused.into());
         }
         perm = Some(p);
     }

@@ -64,19 +64,24 @@ async fn a_minimal_token_reads_dates_relative_to_as_of() -> R {
     let read = |mode: &'static str| {
         let w = &w;
         async move {
-            let c = w
-                .connect(
-                    &w.token(Tok {
-                        identity_mode: mode,
-                        profiles: vec!["alex", "lucia"],
-                        ..Tok::default()
-                    })
-                    .await?,
-                )
+            let tok = w
+                .token(Tok {
+                    identity_mode: mode,
+                    profiles: vec!["alex", "lucia"],
+                    ..Tok::default()
+                })
                 .await?;
+            let c = w.connect(&tok).await?;
             let mut out = Vec::new();
-            for uri in [URI, "ownhealth://profile/lucia/calculators"] {
-                out.push(serde_json::from_str::<Value>(&c.read_text(uri).await?)?);
+            for slug in ["alex", "lucia"] {
+                // minimal mode opens a profile by its handle, never by its slug
+                let id = if mode == "minimal" {
+                    w.handle(&tok, slug).await?
+                } else {
+                    slug.to_string()
+                };
+                let uri = format!("ownhealth://profile/{id}/calculators");
+                out.push(serde_json::from_str::<Value>(&c.read_text(&uri).await?)?);
             }
             anyhow::Ok(out)
         }

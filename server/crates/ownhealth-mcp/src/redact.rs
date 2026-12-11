@@ -355,7 +355,7 @@ fn embedded_dates(value: &str, key: Option<&str>, as_of: NaiveDate) -> String {
 
 /// What one walk redacts: the mode, the day relative dates count from, the household names
 /// untrusted text is scrubbed of, the v2 date and drop keys, and in minimal mode the profiles whose
-/// slug (a first name) reads as the profile's opaque handle.
+/// slug (a first name) reads as the profile's opaque handle in a field that names a profile.
 struct Lens<'a> {
     mode: &'a str,
     as_of: NaiveDate,
@@ -406,6 +406,9 @@ fn go(node: &Value, key: Option<&str>, lens: &Lens<'_>) -> Value {
         }
         Value::Array(a) => Value::Array(a.iter().map(|v| go(v, key, lens)).collect()),
         Value::String(s) => {
+            if let Some(handle) = granted_handle(s, key, lens.profiles) {
+                return Value::String(handle.to_owned());
+            }
             let shown = if mode == "minimal"
                 && key.is_some_and(|k| DATE_KEYS.contains(&k) || (lens.v2 && v2_date_key(k)))
                 && ISO_DATE.is_match(s)
@@ -420,47 +423,28 @@ fn go(node: &Value, key: Option<&str>, lens: &Lens<'_>) -> Value {
             } else {
                 s.clone()
             };
-            Value::String(profile_slugs(shown, lens.profiles))
+            Value::String(shown)
         }
         other => other.clone(),
     }
 }
 
-/// Whether `c` may sit inside a slug: a slug written in a longer string (a resource URI, an error
-/// message) is a whole word of these.
-fn slug_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
-}
+/// Fields whose value names a profile.
+const PROFILE_KEYS: [&str; 3] = ["profile", "slug", "profile_slug"];
 
-/// minimal mode: a granted profile's slug, as a whole value or a whole word of a longer string
-/// (`ownhealth://profile/alex/status`, `Use one of: alex, lucia.`), reads as the profile's opaque
-/// handle, which every input that takes a profile accepts. A slug shorter than 3 characters is
-/// rewritten only as a whole value, as the name dictionary skips short parts, so a word like "me" in
-/// other text stays.
-fn profile_slugs(text: String, profiles: &[(String, String)]) -> String {
-    let mut text = text;
-    for (slug, handle) in profiles {
-        if text == *slug {
-            return handle.clone();
-        }
-        if slug.chars().count() < 3 || !text.contains(slug.as_str()) {
-            continue;
-        }
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find(slug.as_str()) {
-            let end = at + slug.len();
-            let before_ok = rest[..at].chars().next_back().is_none_or(|c| !slug_char(c))
-                && (at > 0 || out.chars().next_back().is_none_or(|c| !slug_char(c)));
-            let after_ok = rest[end..].chars().next().is_none_or(|c| !slug_char(c));
-            out.push_str(&rest[..at]);
-            out.push_str(if before_ok && after_ok { handle } else { slug });
-            rest = &rest[end..];
-        }
-        out.push_str(rest);
-        text = out;
+/// minimal mode, as a second line behind the sites that name a profile by its handle already
+/// (resources, refusals, the envelope): a granted profile's slug as the whole value of a field
+/// that names a profile reads as its handle. Nothing else is rewritten: a slug may be any word
+/// ("may", "lab", "day") or two letters, so searching text for it would change other words and
+/// tell the agent the name.
+fn granted_handle<'p>(value: &str, key: Option<&str>, profiles: &'p [(String, String)]) -> Option<&'p str> {
+    if !key.is_some_and(|k| PROFILE_KEYS.contains(&k)) {
+        return None;
     }
-    text
+    profiles
+        .iter()
+        .find(|(slug, _)| slug == value)
+        .map(|(_, handle)| handle.as_str())
 }
 
 /// A redacted copy of `data` (the envelope's data block or any part of a response).
@@ -473,7 +457,7 @@ pub(crate) fn apply_v2(data: Value, mode: &str, as_of: NaiveDate, names: &[Strin
 }
 
 /// [`apply`] or [`apply_v2`] that also writes each `(slug, handle)` of `profiles` as its handle in
-/// minimal mode ([`crate::egress`]).
+/// a field that names a profile, in minimal mode ([`crate::egress`]).
 pub(crate) fn redact(
     data: Value,
     mode: &str,
@@ -579,27 +563,35 @@ mod tests {
     }
 
     #[test]
-    fn minimal_mode_writes_a_granted_slug_as_its_handle() {
+    fn minimal_mode_writes_a_granted_slug_as_its_handle_only_where_a_field_names_a_profile() {
         let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
         let profiles = vec![
             ("alex".to_string(), "profile_aa".to_string()),
             ("yo".to_string(), "profile_bb".to_string()),
+            ("may".to_string(), "profile_cc".to_string()),
+            ("lab".to_string(), "profile_dd".to_string()),
         ];
         let data = serde_json::json!({
             "slug": "alex",
+            "profile": "yo",
+            "profile_slug": "may",
+            "kind": "lab",
+            "description": "Profiles this token may read.",
             "uri": "ownhealth://profile/alex/status",
-            "fix": "Use one of: alex, yo.",
-            "word": "alexandra and alex_2 and me-alex stay",
+            "word": "yo tengo",
             "short": "yo",
-            "text": "yo tengo",
+            "items": [{"profile": "lab", "kind": "lab"}],
         });
         let out = redact(data.clone(), "minimal", as_of, &[], false, &profiles);
         assert_eq!(out["slug"], "profile_aa");
-        assert_eq!(out["uri"], "ownhealth://profile/profile_aa/status");
-        assert_eq!(out["fix"], "Use one of: profile_aa, yo.");
-        assert_eq!(out["word"], "alexandra and alex_2 and me-alex stay");
-        assert_eq!(out["short"], "profile_bb");
-        assert_eq!(out["text"], "yo tengo");
+        assert_eq!(out["profile"], "profile_bb");
+        assert_eq!(out["profile_slug"], "profile_cc");
+        assert_eq!(out["items"][0]["profile"], "profile_dd");
+        // any other field keeps its words: the sites that name a profile name it by its handle
+        for key in ["kind", "description", "uri", "word", "short"] {
+            assert_eq!(out[key], data[key], "{key}");
+        }
+        assert_eq!(out["items"][0]["kind"], "lab");
         // pseudonymous mode names a profile by its slug
         assert_eq!(redact(data.clone(), "pseudonymous", as_of, &[], false, &profiles), data);
     }

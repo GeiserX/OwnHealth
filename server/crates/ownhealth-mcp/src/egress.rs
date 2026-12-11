@@ -55,7 +55,7 @@ pub struct Egress {
     mode: String,
     /// Household names, scrubbed from untrusted text outside full mode.
     names: Vec<String>,
-    /// minimal mode: each granted profile's slug and its opaque handle, longest slug first.
+    /// minimal mode: each granted profile's slug and its opaque handle.
     profiles: Vec<(String, String)>,
 }
 
@@ -83,7 +83,7 @@ impl Egress {
         names.sort();
         names.dedup();
         names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
-        let mut profiles: Vec<(String, String)> = if mode == "minimal" {
+        let profiles: Vec<(String, String)> = if mode == "minimal" {
             perms
                 .iter()
                 .map(|p| {
@@ -96,7 +96,6 @@ impl Egress {
         } else {
             Vec::new()
         };
-        profiles.sort_by_key(|(slug, _)| std::cmp::Reverse(slug.len()));
         Ok(Egress { mode, names, profiles })
     }
 
@@ -172,6 +171,22 @@ impl Egress {
         Sealed(v)
     }
 
+    /// The uri a read names, as the client sent it, with its profile segment
+    /// (`ownhealth://profile/<id>/...`) read as the profile's handle in minimal mode. That mode
+    /// opens a profile by its handle or `me` only, so a granted slug is not expected here.
+    fn profile_uri(&self, uri: &str) -> String {
+        let Some((id, what)) = uri
+            .strip_prefix("ownhealth://profile/")
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            return uri.to_string();
+        };
+        match self.profiles.iter().find(|(slug, _)| slug == id) {
+            Some((_, handle)) => format!("ownhealth://profile/{handle}/{what}"),
+            None => uri.to_string(),
+        }
+    }
+
     /// A resources/read result.
     pub fn resource(&self, uri: &str, read: ResourceRead) -> Sealed {
         let ResourceRead {
@@ -181,11 +196,7 @@ impl Egress {
             ttl,
             kind,
         } = read;
-        let uri = if self.full() {
-            json!(uri)
-        } else {
-            self.walk(json!(uri), access::today(), false)
-        };
+        let uri = json!(self.profile_uri(uri));
         if !self.full() {
             let after = match kind {
                 ReadKind::Reference => None,

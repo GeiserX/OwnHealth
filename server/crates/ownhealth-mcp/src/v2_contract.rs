@@ -76,10 +76,13 @@ pub fn bad_cursor() -> ToolError {
     )
 }
 
+/// What a refused profile reads as.
+pub const PROFILE_UNAVAILABLE: &str = "This profile is unavailable.";
+
 pub fn profile_not_granted() -> ToolError {
     ToolError::fix(
         PROFILE_NOT_GRANTED,
-        "This profile is unavailable.",
+        PROFILE_UNAVAILABLE,
         "Call list_profiles for the available profiles.",
     )
 }
@@ -297,9 +300,43 @@ pub(crate) fn is_profile_handle(name: &str) -> bool {
     })
 }
 
-/// The profile an input names: its slug, or a handle an answer named it by (`profile_<hex>`, the
-/// handle of either identity mode), resolved among this token's own grants only. A revoked handle,
-/// a missing profile and a foreign one have the same response.
+/// minimal mode names a profile by its opaque handle only: a slug is a first name, so a slug
+/// that opened a profile would confirm the name and bind it to the handle. An input names the
+/// profile by its handle or by `me`; any other name meets [`profile_refusal_by_handle`], without a
+/// lookup.
+pub fn by_handle_only(principal: &Principal) -> bool {
+    crate::redact::stricter(&principal.identity_mode, None) == "minimal"
+}
+
+/// `profile_not_granted` in minimal mode for a name that is not a handle: the profiles this token
+/// may name, each by its handle, in handle order (slug order would tell the names' order). The
+/// answer is the same whatever name was asked, and it is how an agent whose token cannot list
+/// profiles learns the handles.
+pub async fn profile_refusal_by_handle(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    secret: &str,
+    message: &str,
+) -> ToolResult<ToolError> {
+    let mut allowed: Vec<String> = access::accessible_profiles(conn, principal)
+        .await?
+        .iter()
+        .filter(|p| p.has_ordinary_grant)
+        .map(|p| minimal_profile_handle(secret, principal, p))
+        .collect();
+    allowed.sort();
+    let list = if allowed.is_empty() {
+        "none".to_string()
+    } else {
+        allowed.join(", ")
+    };
+    Ok(ToolError::fix(PROFILE_NOT_GRANTED, message, format!("Use one of: {list}.")).with("allowed", json!(allowed)))
+}
+
+/// The profile an input names: its slug (not in minimal mode, [`by_handle_only`]), `me`, or a
+/// handle an answer named it by (`profile_<hex>`, the handle of either identity mode), resolved
+/// among this token's own grants only. A revoked handle, a missing profile and a foreign one have
+/// the same response.
 pub async fn named_profile(
     conn: &mut PgConnection,
     principal: &Principal,
@@ -314,6 +351,11 @@ pub async fn named_profile(
                 profile_handle(secret, principal, p) == name || minimal_profile_handle(secret, principal, p) == name
             })
             .ok_or_else(|| profile_not_granted().into());
+    }
+    if by_handle_only(principal) && name != "me" {
+        return Err(profile_refusal_by_handle(conn, principal, secret, PROFILE_UNAVAILABLE)
+            .await?
+            .into());
     }
     match access::require(conn, principal, ProfileRef::Name(name), None, None).await {
         Ok(p) => Ok(p),

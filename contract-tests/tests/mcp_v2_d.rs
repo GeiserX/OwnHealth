@@ -245,10 +245,12 @@ async fn v2_family_members_pedigree_patterns_and_redaction() -> anyhow::Result<(
         // 6. minimal mode redacts display_name, born_year, and raw IDs
         let minimal = Mcp::new(&min_tok)?;
         let minimal = if modern { minimal.modern() } else { minimal };
+        // minimal mode takes no slug: it names the profile by its handle
+        let handle = minimal.only_handle().await?;
         let min_members = minimal
             .call(
                 "get_family_history",
-                json!({"profile": &slug, "view": "members"}),
+                json!({"profile": handle, "view": "members"}),
             )
             .await?;
         assert!(!min_members.is_error, "{}", min_members.sc);

@@ -12,9 +12,10 @@
 //! | ownhealth://profile/{id}/access-log   | this profile's audit entries, 30 days     | owner or guardian          |
 //! | ownhealth://profile/{id}/calculators  | ownhealth.calculators/v1, in token lang   | read:labs                  |
 //!
-//! `{id}` is a profile's slug or the opaque handle an answer showed (`profile_<hex>`). Every result
-//! leaves through the identity boundary ([`crate::egress`]): a list entry and a read say whether
-//! they hold data about a person ([`Resource`], [`ReadKind`]), and only the rule pack does not.
+//! `{id}` is a profile's slug (not in minimal mode), `me`, or the opaque handle an answer showed
+//! (`profile_<hex>`). Every result leaves through the identity boundary ([`crate::egress`]): a list
+//! entry and a read say whether they hold data about a person ([`Resource`], [`ReadKind`]), and only
+//! the rule pack does not.
 
 use std::sync::LazyLock;
 
@@ -83,11 +84,26 @@ pub enum ReadKind {
     Reference,
 }
 
+/// The profiles this token may reach, each with the name its uris and entries use: the slug, or in
+/// minimal mode the opaque handle, in handle order there (slug order would tell the names' order).
+fn named_profiles(perms: Vec<Permission>, principal: &Principal, secret: &str) -> Vec<(String, Permission)> {
+    if !v2_contract::by_handle_only(principal) {
+        return perms.into_iter().map(|p| (p.profile.slug.clone(), p)).collect();
+    }
+    let mut named: Vec<(String, Permission)> = perms
+        .into_iter()
+        .map(|p| (v2_contract::minimal_profile_handle(secret, principal, &p), p))
+        .collect();
+    named.sort_by(|(one, _), (two, _)| one.cmp(two));
+    named
+}
+
 /// The resources/list entries for this token.
 pub async fn list_resources(
     conn: &mut PgConnection,
     svc: &dyn Services,
     principal: &Principal,
+    secret: &str,
 ) -> Result<Vec<Resource>, Error> {
     let mut out = Vec::new();
     if union_scopes(&mut *conn, principal).await?.contains("read:summary") {
@@ -104,8 +120,8 @@ pub async fn list_resources(
         "mimeType": "application/json",
         "description": "The rule pack in force, to explain a flag by rule id.",
     })));
-    for perm in accessible_profiles(&mut *conn, principal).await? {
-        let slug = &perm.profile.slug;
+    let perms = accessible_profiles(&mut *conn, principal).await?;
+    for (slug, perm) in named_profiles(perms, principal, secret) {
         if perm.has("read:summary") {
             out.push(resource(
                 format!("ownhealth://profile/{slug}/status"),
@@ -223,10 +239,11 @@ async fn make_call<'c>(
     })
 }
 
-async fn profiles(conn: &mut PgConnection, principal: &Principal) -> Result<Value, Error> {
+async fn profiles(conn: &mut PgConnection, principal: &Principal, secret: &str) -> Result<Value, Error> {
     let today = limits::today(&mut *conn).await?;
     let mut items = Vec::new();
-    for perm in accessible_profiles(&mut *conn, principal).await? {
+    let perms = accessible_profiles(&mut *conn, principal).await?;
+    for (slug, perm) in named_profiles(perms, principal, secret) {
         if !perm.has("read:summary") {
             continue;
         }
@@ -263,7 +280,7 @@ async fn profiles(conn: &mut PgConnection, principal: &Principal) -> Result<Valu
         let mut scopes: Vec<&String> = perm.scopes.iter().collect();
         scopes.sort();
         let mut item = Map::new();
-        item.insert("slug".into(), json!(p.slug));
+        item.insert("slug".into(), json!(slug));
         item.insert("relationship".into(), json!(p.relationship));
         item.insert("role".into(), json!(perm.role));
         item.insert("age_band".into(), json!(redact::age_band(p.age_on(today))));
@@ -444,7 +461,7 @@ async fn read_in(
         if !union_scopes(&mut *conn, principal).await?.contains("read:summary") {
             return Err(tool_err("scope_missing", "needs read:summary"));
         }
-        content = profiles(&mut *conn, principal).await?;
+        content = profiles(&mut *conn, principal, &secret).await?;
         body = dumps(&content);
     } else if let Some(m) = RULES_RE.captures(uri) {
         if m[1] != svc.rules_version()? {

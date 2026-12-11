@@ -414,8 +414,10 @@ async fn v2_genome_comparisons_datasets_events_gating_and_audit() -> anyhow::Res
 
     // Minimal identity mode: opaque handles + relative imported_at.
     let mcp_min = Mcp::new(&minimal_plain)?.modern();
+    // minimal mode takes no slug: it names the profile by its handle
+    let min_p = mcp_min.only_handle().await?;
     let min_env = mcp_min
-        .ok("list_genome_comparisons", json!({"profile": &p}))
+        .ok("list_genome_comparisons", json!({"profile": &min_p}))
         .await?;
     assert_envelope(&min_env)?;
     assert_ne!(min_env["profile"], p);
@@ -433,14 +435,14 @@ async fn v2_genome_comparisons_datasets_events_gating_and_audit() -> anyhow::Res
     let min_by_handle = mcp_min
         .ok(
             "list_genome_comparisons",
-            json!({"profile": &p, "dataset_id": min_id}),
+            json!({"profile": &min_p, "dataset_id": min_id}),
         )
         .await?;
     assert_eq!(min_by_handle["data"]["items"][0]["id"], min_id);
     let min_by_raw = mcp_min
         .call(
             "list_genome_comparisons",
-            json!({"profile": &p, "dataset_id": &newest_ds_id}),
+            json!({"profile": &min_p, "dataset_id": &newest_ds_id}),
         )
         .await?;
     assert_eq!(min_by_raw.code(), Some("unknown"));

@@ -507,7 +507,8 @@ async fn the_family_section_names_alex_fathers_pattern_the_same_for_every_token(
     let mut seen = Vec::new();
     for (lang, mode) in [("en", "full"), ("es", "pseudonymous"), ("en", "minimal")] {
         let tok = token_as(&w, "alex", all().into_iter().collect(), lang, mode).await?;
-        let env = status(&w, &tok, "alex").await?;
+        // minimal mode takes no slug: the token's own profile is `me` in every mode
+        let env = status(&w, &tok, "me").await?;
         seen.push(env["data"]["family"].to_string());
         let fam = &env["data"]["family"];
         assert_eq!(fam["items"], json!([{"rule": "fam.ascvd", "rel": "FTH"}]), "{env}");

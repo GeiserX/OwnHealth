@@ -225,7 +225,7 @@ impl ServerHandler for OwnHealthMcp {
     ) -> Result<ListResourcesResult, ErrorData> {
         let principal = principal_of(&context)?;
         let mut conn = self.rt.pool.acquire().await.map_err(internal)?;
-        let items = resources::list_resources(&mut conn, self.svc.as_ref(), &principal)
+        let items = resources::list_resources(&mut conn, self.svc.as_ref(), &principal, &self.rt.settings.secret_key)
             .await
             .map_err(internal)?;
         drop(conn);

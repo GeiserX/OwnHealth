@@ -352,8 +352,13 @@ fn target(row: &Value) -> Value {
 }
 
 fn member_change(op: &str, row: Option<&Value>, fields: Value) -> Value {
+    member_change_on("alex", op, row, fields)
+}
+
+/// [`member_change`] on the profile named `profile` (minimal mode takes `me` or a handle only).
+fn member_change_on(profile: &str, op: &str, row: Option<&Value>, fields: Value) -> Value {
     let mut args = json!({
-        "profile": "alex", "record_kind": "family_member", "op": op, "request_id": Uuid::new_v4(),
+        "profile": profile, "record_kind": "family_member", "op": op, "request_id": Uuid::new_v4(),
     });
     if let Some(row) = row {
         args["target"] = target(row);
@@ -896,7 +901,7 @@ async fn minimal_handles_support_member_and_edge_corrections_with_cycle_validati
         })
         .await?;
     let client = w.connect(&tok).await?;
-    let members = family_view(&client, json!({"profile":"alex","view":"members"})).await?;
+    let members = family_view(&client, json!({"profile":"me","view":"members"})).await?;
     let mother_row = &members["data"]["items"][0];
     assert_ne!(mother_row["id"], json!(mother));
     assert!(mother_row["fields"].get("display_name").is_none() && mother_row["fields"].get("born_year").is_none());
@@ -908,11 +913,11 @@ async fn minimal_handles_support_member_and_edge_corrections_with_cycle_validati
         .context("grandmother")?;
     assert_ne!(ancestor["id"], json!(gm));
 
-    let pedigree = family_view(&client, json!({"profile":"alex","view":"pedigree"})).await?;
+    let pedigree = family_view(&client, json!({"profile":"me","view":"pedigree"})).await?;
     let edge_row = &pedigree["data"]["items"][0];
     assert_ne!(edge_row["id"], json!(edge));
     let mut correct = json!({
-        "profile":"alex","record_kind":"family_edge","op":"correct","target":target(edge_row),
+        "profile":"me","record_kind":"family_edge","op":"correct","target":target(edge_row),
         "reason":"Synthetic correction","request_id":Uuid::new_v4(),"fields":{"to_id":ancestor["id"]},
     });
     assert_eq!(
@@ -931,7 +936,7 @@ async fn minimal_handles_support_member_and_edge_corrections_with_cycle_validati
 
     let member_proposal = proposal(
         &client,
-        member_change("correct", Some(mother_row), json!({"deceased":true})),
+        member_change_on("me", "correct", Some(mother_row), json!({"deceased":true})),
     )
     .await?;
     let reviewer = Principal::session(w.user("alex"), w.family.household_id);
