@@ -51,11 +51,22 @@
 		fixing = fixing?.id === id && fixing.mode === mode ? null : { id, mode };
 		fixed = '';
 	}
-	// what the last change did belongs to this marker: another marker's page opens without it
+	// what the last change did belongs to this marker of this profile: another marker's page, or the
+	// same marker of another profile (the profile picker keeps ?code), opens without it
 	$effect.pre(() => {
 		void code;
+		void profile?.slug;
 		fixed = '';
 	});
+	// A save answers the editor it came from: one cancelled while its save was on the way reloads the
+	// values but leaves a newer editor open, with what is typed in it.
+	function savedFor(session: typeof fixing) {
+		return (what: string) => {
+			if (fixing === session) fixing = null;
+			fixed = what;
+			load();
+		};
+	}
 	// the calculators card's smoking status form, opened from a risk result that waits for it
 	let smoking = $state(false);
 
@@ -485,7 +496,7 @@
 									<tr>
 										<td colspan="9" style="white-space:normal">
 											{#key fixing.mode}
-												<ObservationFix profile={profile.slug} point={p} alias_group={tr.alias_group} mode={fixing.mode} oncancel={() => (fixing = null)} onsaved={(what) => ((fixing = null), (fixed = what), load())} />
+												<ObservationFix profile={profile.slug} point={p} alias_group={tr.alias_group} mode={fixing.mode} oncancel={() => (fixing = null)} onsaved={savedFor(fixing)} />
 											{/key}
 										</td>
 									</tr>

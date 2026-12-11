@@ -15,7 +15,7 @@
 	import { cap, errText } from '#lib/components/pages1/util.svelte';
 	import { endMin, rangeError, rangeFields } from '#lib/logic/date_range';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleNoLonger, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -86,6 +86,8 @@
 	const drafts: Partial<Record<EntryKind, Fields>> = {};
 	let reason = $state(untrack(() => (stopping ? t('me_no_longer') : '')));
 	let busy = $state(false);
+	// the end date the "no longer taken" box filled in, so unchecking it takes back only that day
+	let autoStopped: string | null = null;
 	let error = $state<string | null>(null);
 	let saved = $state(0);
 
@@ -334,9 +336,8 @@
 	{#if kind === 'medication' && !stopping}
 		<label class="mecheck"
 			><input type="checkbox" checked={f.no_longer === '1'} disabled={busy} onchange={(e) => {
-				f.no_longer = e.currentTarget.checked ? '1' : '';
-				// no longer taken ends today unless another day is given
-				if (f.no_longer && !fieldText(f.stopped)) f.stopped = today;
+				// no longer taken ends today unless another day is given; unchecked, that day goes again
+				autoStopped = toggleNoLonger(f, e.currentTarget.checked, today, autoStopped);
 			}} />{t('me_no_longer')}</label
 		>
 	{/if}

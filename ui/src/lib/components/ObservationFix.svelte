@@ -53,16 +53,18 @@
 		e.preventDefault();
 		if (busy) return;
 		error = null;
-		// a withdrawal's reason of spaces says nothing: asked for here, as an empty one is
-		if (mode === 'retract' && !reason.trim()) {
-			error = t('cp_reason_required');
+		// a reason of spaces says nothing: asked for here, as an empty one is, for a correction too
+		if (!reason.trim()) {
+			error = t(mode === 'retract' ? 'cp_reason_required' : 'bio_fix_reason_required');
 			return;
 		}
 		busy = true;
+		// the callback of the editor that sent this save, even if the page has moved on when it lands
+		const done = onsaved;
 		try {
 			if (mode === 'retract') {
 				await retractObservation(profile, point.id, reason.trim());
-				onsaved(t('bio_done_retract'));
+				done(t('bio_done_retract'));
 			} else if (row) {
 				await addManualObservation(profile, {
 					name: row.printed.name,
@@ -73,7 +75,7 @@
 					corrects: row.id,
 					reason: reason.trim()
 				});
-				onsaved(t('bio_done_correct'));
+				done(t('bio_done_correct'));
 			}
 		} catch (err) {
 			error = errText(err);

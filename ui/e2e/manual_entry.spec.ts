@@ -76,6 +76,34 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	const iron = (await meds(page)).find((m) => m.detail.name === 'Hierro sintético')!;
 	expect([iron.detail.started, iron.detail.stopped, iron.detail.med_status]).toEqual([null, null, 'stopped']);
 
+	// checked and unchecked again, the box takes back the end date it filled in: the medicine is still taken
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	await add.getByLabel('Medicamento o suplemento').fill('Cobre sintético');
+	await add.getByLabel('Ya no se toma').check();
+	await expect(add.getByLabel('Hasta')).toHaveValue(/^\d{4}-\d{2}-\d{2}$/);
+	await add.getByLabel('Ya no se toma').uncheck();
+	await expect(add.getByLabel('Hasta')).toHaveValue('');
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(current.locator('.medrow', { hasText: 'Cobre sintético' })).toHaveCount(1);
+	const copper = (await meds(page)).find((m) => m.detail.name === 'Cobre sintético')!;
+	expect([copper.detail.stopped, copper.detail.med_status]).toEqual([null, 'active']);
+
+	// an end before the start is refused on the end; moving only the start earlier lets it save
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	await add.getByLabel('Medicamento o suplemento').fill('Selenio sintético');
+	await add.getByLabel('Desde').fill('2020-02-01');
+	await add.getByLabel('Ya no se toma').check();
+	await add.getByLabel('Hasta').fill('2020-01-01');
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(add.getByLabel('Hasta')).toHaveAttribute('aria-invalid', 'true');
+	expect((await meds(page)).some((m) => m.detail.name === 'Selenio sintético')).toBe(false);
+	await add.getByLabel('Desde').fill('2019-01-01');
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect.poll(async () => {
+		const m = (await meds(page)).find((x) => x.detail.name === 'Selenio sintético');
+		return m && [m.detail.started, m.detail.stopped];
+	}).toEqual(['2019-01-01', '2020-01-01']);
+
 	// with a known start and no end date, the timeline shows its start and an unknown end, never one day
 	await current.getByRole('button', { name: 'Añadir a mano' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Zinc sintético');
@@ -722,6 +750,11 @@ test('a lab value corrected from its table keeps its draw time, and a reason of 
 	const form = page.locator('form.p2row');
 	await expect(form.getByLabel('Valor')).toHaveValue('105');
 	await form.getByLabel('Valor').fill('95');
+	// a correction's reason of spaces says nothing either: asked for, and nothing is saved
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('   ');
+	await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(form.getByRole('alert')).toHaveText('Hace falta un motivo para corregir este valor.');
+	expect(sql(`select count(*) from observation where supersedes = '${first.id}'`)).toBe('0');
 	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
 	await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 	await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
@@ -741,6 +774,52 @@ test('a lab value corrected from its table keeps its draw time, and a reason of 
 	await expect(page.getByText('No hay valores para este biomarcador.')).toBeVisible();
 	await expect(page.getByRole('status').filter({ hasText: 'Retirado.' })).toBeVisible();
 	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('retracted');
+});
+
+// A save answers only the editor it came from: an editor cancelled while its save was on the way
+// leaves the newer editor open with what is typed in it. The confirmation belongs to the profile it
+// was made on: the same marker on another profile (the picker keeps ?code) opens without it.
+test('a late lab correction leaves a newer editor open, and its confirmation stays on its profile', async ({ page }) => {
+	const add = async (slug: string, value: string, at: string) => {
+		const res = await page.request.post(`/api/profiles/${slug}/manual-observations`, {
+			data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value, effective_at: at }
+		});
+		expect(res.ok()).toBe(true);
+		return (await res.json()) as { id: string; alias_group: string };
+	};
+	const first = await add('lucia', '101', '2025-05-01T08:00:00+02:00');
+	await add('lucia', '102', '2025-05-02T08:00:00+02:00');
+	await add('alex', '99', '2025-05-03T08:00:00+02:00');
+	await page.goto(`/biomarkers?code=${encodeURIComponent(first.alias_group)}&lang=es`);
+	let release = () => {};
+	const held = new Promise<void>((r) => (release = r));
+	await page.route('**/api/profiles/lucia/manual-observations', async (route) => {
+		await held;
+		await route.continue();
+	});
+	const form = page.locator('form.p2row');
+	await page.locator('tr', { hasText: '2025-05-01' }).getByRole('button', { name: 'Corregir' }).click();
+	await expect(form.getByLabel('Valor')).toHaveValue('101');
+	await form.getByLabel('Valor').fill('100');
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
+	const sent = page.waitForRequest((r) => r.method() === 'POST' && r.url().includes('/manual-observations'));
+	await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await sent;
+	await form.getByRole('button', { name: 'Cancelar' }).click();
+	await page.locator('tr', { hasText: '2025-05-02' }).getByRole('button', { name: 'Corregir' }).click();
+	await expect(form.getByLabel('Valor')).toHaveValue('102');
+	await form.getByLabel('Valor').fill('103');
+	release();
+	await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
+	// the first correction is in the table, and the editor of the second is still open with 103
+	await expect(page.locator('tr', { hasText: '2025-05-01' }).locator('td').nth(1)).toContainText('100');
+	await expect(form.getByLabel('Valor')).toHaveValue('103');
+	await page.unroute('**/api/profiles/lucia/manual-observations');
+
+	await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
+	await expect(page.locator('tr', { hasText: '2025-05-03' })).toBeVisible();
+	expect(new URL(page.url()).searchParams.get('code')).toBe(first.alias_group);
+	await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toHaveCount(0);
 });
 
 // The drug check on the medicines screen asks again after each change to the medicines, so a medicine

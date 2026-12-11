@@ -139,22 +139,32 @@ function yearsSince(from: string, to: string): number | null {
 	return years < 0 ? null : years;
 }
 
+/** Today as the server counts it: the UTC calendar day, whatever the browser's time zone. */
+export function serverToday(now = new Date()): string {
+	return now.toISOString().slice(0, 10);
+}
+
+/** The highest age at onset the server takes for anyone (ownhealth-core family.rs). */
+export const ONSET_MAX = 130;
+
 /**
  * The oldest a relative is or was, so no condition starts later in life: the age at death, else the
  * whole years from the earliest birth day (the stored birth date while the birth year still matches
- * it, else 1 January of the birth year) to the latest death day or to today; null when no birth is
- * known. The server holds the same limit (ownhealth-core family.rs, `age_limit`).
+ * it, else 1 January of the birth year) to the latest death day or to today (`serverToday`), never
+ * above `ONSET_MAX`; null when no birth is known. The server holds the same limit (ownhealth-core
+ * family.rs, `age_limit`).
  */
 export function onsetLimit(
 	m: { born_year?: number | null; born_date?: string | null; deceased?: boolean; death_age?: number | null; death_date?: string | null },
 	today: string
 ): number | null {
-	if (m.deceased && m.death_age != null) return m.death_age;
+	if (m.deceased && m.death_age != null) return Math.min(m.death_age, ONSET_MAX);
 	if (m.born_year == null) return null;
 	const stored = m.born_date && m.born_date.startsWith(String(m.born_year).padStart(4, '0')) ? dayOf(m.born_date, false) : null;
 	const born = stored ?? `${String(m.born_year).padStart(4, '0')}-01-01`;
 	const died = m.deceased && m.death_date ? dayOf(m.death_date, true) : null;
-	return yearsSince(born, died && died < today ? died : today);
+	const years = yearsSince(born, died && died < today ? died : today);
+	return years == null ? null : Math.min(years, ONSET_MAX);
 }
 
 /** The first condition whose onset age is above the limit, with both ages; null when every onset fits. */

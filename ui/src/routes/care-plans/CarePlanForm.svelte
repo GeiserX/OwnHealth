@@ -169,7 +169,7 @@
 				<label>{t('cp_appointment_title')}<input autocomplete="off" class="p2in" bind:value={appointment.title} maxlength={MAX_TEXT} required /></label>
 				<div class="fields">
 					<label>{t('cp_start_time')}<input class="p2in" type="datetime-local" bind:value={appointment.start} required /></label>
-					<label>{t('cp_end_time')}<input class="p2in" type="datetime-local" bind:value={appointment.end} min={appointment.start || undefined} /></label>
+					<label>{t('cp_end_time')}<input class="p2in" type="datetime-local" bind:value={appointment.end} /></label>
 					<label>{t('cp_provider')}<input autocomplete="off" class="p2in" bind:value={appointment.provider} maxlength={MAX_TEXT} /></label>
 					<label>{t('cp_location')}<input autocomplete="off" class="p2in" bind:value={appointment.location} maxlength={MAX_TEXT} /></label>
 				</div>

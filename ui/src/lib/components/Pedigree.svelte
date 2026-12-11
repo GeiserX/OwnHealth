@@ -24,8 +24,7 @@
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { ApiError, del, p as profilePath, post, put } from '#lib/api/core';
-	import { abbreviations, onsetLimit, onsetTooOld, addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, pickParentLink, reconcileParentLinks, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
-	import { todayIso } from '#lib/logic/people';
+	import { abbreviations, onsetLimit, onsetTooOld, serverToday, ONSET_MAX, addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, pickParentLink, reconcileParentLinks, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -296,7 +295,8 @@
 		return k ? k[lang] : kind;
 	};
 	// the oldest the relative in the form is or was, the top of every onset age
-	const ageLimit = $derived(draft ? onsetLimit(draft, todayIso()) : null);
+	// the server's calendar day (UTC), so a birthday today counts as it does there
+	const ageLimit = $derived(draft ? onsetLimit(draft, serverToday()) : null);
 	// the drawing's short names with their full names, for the legend
 	const abbrs = $derived(ped.data && ped.data.profile.slug === profile.slug ? abbreviations(ped.data.nodes, lang) : []);
 	const condNames = (kind: string) => kindNames(catalog?.conditions.find((x) => x.kind === kind));
@@ -481,7 +481,7 @@
 						<input autocomplete="off" class="p2in detail" aria-label={t(detailHint(c.kind))} placeholder={t(detailHint(c.kind))} bind:value={c.text} maxlength="200" required={needsDetail(c.kind)} />
 						<!-- onset, approximate and remove wrap as one, so the ✕ never sits alone under the next row -->
 						<span class="tail">
-							<label class="inline">{t('fam_onset')}<input autocomplete="off" class="p2in num onset" type="number" min="0" max={ageLimit ?? 130} bind:value={c.onset_age} /></label>
+							<label class="inline">{t('fam_onset')}<input autocomplete="off" class="p2in num onset" type="number" min="0" max={ageLimit ?? ONSET_MAX} bind:value={c.onset_age} /></label>
 							<label class="check"><input type="checkbox" bind:checked={c.onset_approx} disabled={c.onset_age == null} /> {t('fam_approx')}</label>
 							<button class="btn" type="button" aria-label={t('fam_cond_remove')} title={t('fam_cond_remove')} onclick={() => draft?.conditions.splice(i, 1)}>✕</button>
 						</span>

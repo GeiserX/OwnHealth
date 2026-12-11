@@ -51,6 +51,7 @@ export const pt: Table = {
 	bio_fix_d: "O valor corrigido substitui-o no gráfico. O anterior fica no seu histórico com o teu motivo.",
 	bio_done_retract: "Retirado. Já não aparece no gráfico nem na tabela.",
 	bio_done_correct: "Corrigido. O valor anterior fica no seu histórico.",
+	bio_fix_reason_required: "É preciso um motivo para corrigir este valor.",
 	h1_w_stale: "Sem valores nos últimos {n} dias. O último: {date}.",
 	h1_w_show_last: "Ver os {n} dias até então",
 	h1_w_up_to: "Os {n} dias até {date}.",

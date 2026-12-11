@@ -51,6 +51,7 @@ export const it: Table = {
 	bio_fix_d: "Il valore corretto lo sostituisce nel grafico. Quello precedente resta nella sua cronologia con il tuo motivo.",
 	bio_done_retract: "Ritirato. Non compare più nel grafico né nella tabella.",
 	bio_done_correct: "Corretto. Il valore precedente resta nella sua cronologia.",
+	bio_fix_reason_required: "Serve un motivo per correggere questo valore.",
 	h1_w_stale: "Nessun valore negli ultimi {n} giorni. Ultimo: {date}.",
 	h1_w_show_last: "Mostra i {n} giorni fino ad allora",
 	h1_w_up_to: "I {n} giorni fino al {date}.",

@@ -232,3 +232,29 @@ test('a care plan card shows a link-loading error and retries', async ({ page, p
 	await expect(card.getByRole('alert')).toHaveCount(0);
 	expect(attempts).toBe(2);
 });
+
+// An appointment across the night clocks go back: in New York 05:45Z to 06:15Z on 7 November 2027
+// shows as 01:45 to 01:15. It lasts 30 minutes, so a correction of its title alone must save, with
+// the two times it had: the end's field takes no wall-clock minimum that would refuse it.
+test.describe('across the end of summer time', () => {
+	test.use({ timezoneId: 'America/New_York' });
+
+	test('an appointment whose end shows before its start on the clock still saves a correction', async ({ page, profile }) => {
+		const appointments = profile + '/appointments';
+		const made = await create(page, appointments, {
+			title: 'Synthetic night appointment', starts_at: '2027-11-07T05:45:00Z', ends_at: '2027-11-07T06:15:00Z'
+		});
+		await page.goto('/care-plans?lang=en');
+		const planned = page.getByRole('region', { name: 'Planned appointments', exact: true });
+		const dialog = page.getByRole('dialog');
+		await planned.getByRole('article', { name: 'Synthetic night appointment' }).getByRole('button', { name: 'Correct' }).click();
+		await expect(dialog.getByLabel('End date and time')).toHaveValue('2027-11-07T01:15');
+		await dialog.getByLabel('Appointment title').fill('Synthetic night appointment, renamed');
+		const sent = page.waitForRequest((r) => r.url().endsWith(`${appointments}/${made.id}/correct`) && r.method() === 'POST');
+		await dialog.getByRole('button', { name: 'Save as new version' }).click();
+		const payload = (await sent).postDataJSON();
+		expect([Date.parse(payload.starts_at), Date.parse(payload.ends_at)]).toEqual([Date.parse('2027-11-07T05:45:00Z'), Date.parse('2027-11-07T06:15:00Z')]);
+		await expect(dialog).toBeHidden();
+		await expect(planned.getByRole('article', { name: 'Synthetic night appointment, renamed' })).toBeVisible();
+	});
+});

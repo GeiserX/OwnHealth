@@ -102,6 +102,22 @@ export function statusParts(kind: string, d: Record<string, unknown>): { k: stri
 export const fieldText = (v: FieldValue) => String(v ?? '').trim() || null;
 const val = (f: Fields, k: string) => fieldText(f[k]);
 
+/**
+ * The "no longer taken" box of a medicine. Checked with no end date, the end becomes today; unchecked,
+ * only that filled-in day goes again, so a day the person typed stays. `filled` is the day the box
+ * filled in last time (null when it filled in none); the answer is the day it fills in now.
+ */
+export function toggleNoLonger(f: Fields, checked: boolean, today: string, filled: string | null): string | null {
+	f.no_longer = checked ? '1' : '';
+	if (checked) {
+		if (val(f, 'stopped')) return null;
+		f.stopped = today;
+		return today;
+	}
+	if (filled != null && val(f, 'stopped') === filled) f.stopped = '';
+	return null;
+}
+
 /** Leave an unchanged future end date valid when correcting an existing diagnosis. */
 export function conditionEndMax(end: FieldValue, today: string, storedEnd?: unknown): string | undefined {
 	return typeof storedEnd === 'string' && storedEnd > today && end === storedEnd ? undefined : today;

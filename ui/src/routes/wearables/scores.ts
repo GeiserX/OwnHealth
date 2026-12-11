@@ -106,12 +106,14 @@ export function needsWindowRead(m: Entry, mDays: number): boolean {
 	return m.metric.startsWith('hrv_') && (m.limitations?.length ?? 0) > 0 && mDays < m.series.length;
 }
 
-/** An HRV card that needs a shorter read takes its data and status from that read.
- * A successful read can omit the metric when the window has no samples. */
+/** An HRV card that needs a shorter read takes its data and status from that read. A successful read
+ * omits the metric when the window has no samples: the card then keeps its summary entry, so it can
+ * still say when the latest value was and offer the days up to it. */
 export function windowEntry<M extends Entry>(m: M, mDays: number, win: LoadState<M[]> | null): LoadState<M> {
 	if (!needsWindowRead(m, mDays)) return { data: m, error: null, loading: false };
+	const read = win?.loading || win?.error ? null : win?.data;
 	return {
-		data: win?.loading ? null : win?.data?.find((x) => x.metric === m.metric) ?? null,
+		data: read ? (read.find((x) => x.metric === m.metric) ?? m) : null,
 		error: win?.error ?? null,
 		loading: win?.loading ?? true
 	};
