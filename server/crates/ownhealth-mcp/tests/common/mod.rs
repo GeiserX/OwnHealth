@@ -961,6 +961,8 @@ pub enum StateMode {
     ManyFlags,
     /// Three 4000-character notes.
     Noted,
+    /// No flags and forty notes: more than the status budget outside its pageable list.
+    Crowded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1185,6 +1187,17 @@ impl Services for Fakes {
                         json!({"rules": "ownhealth-rules 0.1.0", "flags": flags, "notes": notes, "state_hash": "sha256:abc"}),
                     )
                 }
+                StateMode::Crowded => {
+                    let notes: Vec<Value> = (10..50)
+                        .map(|i| {
+                            json!({"author_kind": "person", "date": "2026-10-01", "text": format!("note {i} ").repeat(30),
+                                        "src": format!("src_c{i}")})
+                        })
+                        .collect();
+                    Ok(
+                        json!({"rules": "ownhealth-rules 0.1.0", "flags": [], "notes": notes, "state_hash": "sha256:abc"}),
+                    )
+                }
             }
         })
     }
@@ -1198,7 +1211,7 @@ impl Services for Fakes {
         _groups: &GroupsShown,
     ) -> Result<Value> {
         match self.state_mode() {
-            StateMode::ManyFlags | StateMode::Noted => {
+            StateMode::ManyFlags | StateMode::Noted | StateMode::Crowded => {
                 let mut b = body.clone();
                 b["rules_version"] = body["rules"].clone();
                 Ok(b)

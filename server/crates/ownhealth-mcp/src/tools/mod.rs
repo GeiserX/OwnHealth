@@ -1365,13 +1365,16 @@ async fn finish_envelope(
     };
     let pin_s = py_isoformat(&pin);
     let profile = match call.perm.as_ref() {
-        Some(p) if answer.keyset.is_some() || v2 => {
+        // a legacy tool with a keyset (list_pending_documents) keeps naming the profile by slug
+        Some(p) if v2 || (answer.keyset.is_some() && spec(&call.tool).is_some_and(ToolSpec::is_v2)) => {
             json!(v2_contract::profile_handle(secret, call.principal, p))
         }
         Some(p) => json!(p.profile.slug),
         None => json!(answer.profile_slug),
     };
 
+    // the cursor format the call's decoder reads (`spec.is_v2()`, as `call_tool` decodes it)
+    let v2_cursor = spec(&call.tool).is_some_and(ToolSpec::is_v2);
     let build = |n: usize| -> ToolResult<(Value, String, bool)> {
         let mut d = data.clone();
         let mut more = false;
@@ -1394,14 +1397,19 @@ async fn finish_envelope(
                     .as_ref()
                     .and_then(|keys| n.checked_sub(1).and_then(|i| keys.get(i)))
             {
-                Some(v2_contract::encode_page(
-                    secret,
-                    qhash,
-                    &v2_contract::Cursor {
-                        cutoff: pin,
-                        after: last.clone(),
-                    },
-                )?)
+                Some(if v2_cursor {
+                    v2_contract::encode_page(
+                        secret,
+                        qhash,
+                        &v2_contract::Cursor {
+                            cutoff: pin,
+                            after: last.clone(),
+                        },
+                    )?
+                } else {
+                    // a legacy tool keeps its cursor format; the key rides as its inner cursor
+                    encode_cursor(secret, qhash, &pin_s, &json!({"inner": last}))
+                })
             } else {
                 None
             }
@@ -1438,9 +1446,17 @@ async fn finish_envelope(
         Ok((env, body_text, fits))
     };
 
-    let (env, body_text, fits) = build(items.len())?;
-    if fits || items.is_empty() {
-        return Ok((env, body_text));
+    // An answer that cannot fit even with one item says so: an agent must not read an overrun
+    // as a whole answer that happened to be long.
+    let over = |(mut env, body_text, fits): (Value, String, bool)| {
+        if !fits && let Some(b) = env.get_mut("budget").and_then(Value::as_object_mut) {
+            b.insert("over_budget".into(), Value::Bool(true));
+        }
+        (env, body_text)
+    };
+    let first = build(items.len())?;
+    if first.2 || items.is_empty() {
+        return Ok(over(first));
     }
     // always return at least one item, so paging moves forward
     let (mut lo, mut hi) = (1usize, items.len() - 1);
@@ -1458,7 +1474,7 @@ async fn finish_envelope(
             hi = mid - 1;
         }
     }
-    Ok((best.0, best.1))
+    Ok(over(best))
 }
 
 /// Finish the envelope and record any document content before the read can commit.

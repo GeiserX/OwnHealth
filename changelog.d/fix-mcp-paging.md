@@ -1,0 +1,1 @@
+- **MCP lists page without skips or repeats.** The pending-document queue pages by a stable key while people work through it, and lists the same pending pages the page reader allows. A note cut short in a summary is whole in get_source, and an answer that cannot fit its budget says so.

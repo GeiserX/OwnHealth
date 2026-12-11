@@ -639,3 +639,23 @@ async fn the_family_section_is_on_the_first_status_page_only() -> R {
     assert!(next["data"].get("family").is_none(), "{next}");
     Ok(())
 }
+
+#[tokio::test]
+async fn an_answer_that_cannot_fit_says_so() -> R {
+    let w = world().await?;
+    w.fakes.set_state(StateMode::Crowded);
+    let c = w.connect(&w.token(carmen_tok()).await?).await?;
+    let env = c
+        .call_tool("get_health_status", json!({"profile": "carmen"}))
+        .await?
+        .ok();
+    assert_eq!(env["budget"]["over_budget"], true, "{}", env["budget"]);
+    // an answer that fits carries no such mark
+    w.fakes.set_state(StateMode::Normal);
+    let env = c
+        .call_tool("get_health_status", json!({"profile": "carmen"}))
+        .await?
+        .ok();
+    assert!(env["budget"].get("over_budget").is_none(), "{}", env["budget"]);
+    Ok(())
+}
