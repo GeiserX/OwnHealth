@@ -2878,7 +2878,7 @@ mod inherit_tests {
         // its id sits at a server we cannot read: neither binds a Patient at a base by `Patient/<id>`
         let urn_rel = relative(Some("urn:uuid:5b0f2d1e-8f3a-4d2b-9c1e-0a7b6c5d4e3f"), Some("Patient/p"));
         let mut no_id = relative(Some(&rel_one), Some("Patient/p"));
-        no_id.resource.as_object_mut().expect("an object").remove("id");
+        no_id.resource.as_object_mut().expect("an object").shift_remove("id");
         let urn_p = patient(Some("urn:uuid:3c2b1a09-8765-4f43-a210-fedcba987654"), "p");
         let plain_rel = relative(None, Some("Patient/p"));
         let urn_to_urn = relative(
