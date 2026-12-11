@@ -3,13 +3,14 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ownhealth_core::Error;
 use ownhealth_core::documents::import_transfer::{
-    self, BeginImport, CHUNK_BYTES_MAX, DocumentFormat, FHIR_BYTES_MAX, FILE_BYTES_MAX, ImportKind, TransferAccess,
-    TransferError, TransferStatus,
+    self, BeginImport, CHUNK_BYTES_MAX, DOCUMENT_BYTES_MAX, DocumentFormat, FHIR_BYTES_MAX, FILE_BYTES_MAX, ImportKind,
+    TransferAccess, TransferError, TransferStatus, VerifiedImport,
 };
 use ownhealth_core::mcp_receipts::{Receipt, ReceiptKey, TokenLock, lock_token};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use super::{Answer, Call, ToolResult, ToolSpec};
@@ -28,7 +29,7 @@ fn begin_schema() -> Value {
                        "description": "Use image for a PNG or JPEG file."},
             "filename": {"type": "string", "minLength": 1, "maxLength": 255,
                          "description": "Base filename with extension."},
-            "bytes": {"type": "integer", "minimum": 1, "maximum": FILE_BYTES_MAX},
+            "bytes": {"type": "integer", "minimum": 1, "maximum": DOCUMENT_BYTES_MAX},
             "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$",
                        "description": "Lowercase hex SHA-256 of the whole file."}
         },
@@ -92,7 +93,11 @@ const fn spec(
 pub static BEGIN: ToolSpec = spec(
     "begin_import",
     "Start a document import",
-    "Reserve encrypted staging for a document file that you will send as bytes.      Supply the filename, format, byte length and SHA-256. Use the returned transfer_id with append_import_chunk.      Requires an import role, read:records and write:propose on the profile.",
+    "Reserve encrypted staging for a document file that you will send as bytes. \
+     Set purpose to document and supply the filename, format, byte length and SHA-256. \
+     Use transfer_id with append_import_chunk. Staging expires after 24 hours. \
+     Each token can have four open transfers, including those waiting for review. \
+     Requires an import role, read:records and write:propose on the profile.",
     begin_schema,
     false,
 );
@@ -100,7 +105,8 @@ pub static BEGIN: ToolSpec = spec(
 pub static APPEND: ToolSpec = spec(
     "append_import_chunk",
     "Send a document chunk",
-    "Send a base64 chunk at the next byte offset. Use a new request_id for each chunk and reuse it      when retrying that chunk. The response gives the next offset and says when all bytes are present.",
+    "Send a base64 chunk at the next byte offset. Use a new request_id for each chunk and reuse it \
+     when retrying that chunk. The response gives the next offset and says when all bytes are present.",
     append_schema,
     false,
 );
@@ -108,7 +114,9 @@ pub static APPEND: ToolSpec = spec(
 pub static SUBMIT: ToolSpec = spec(
     "submit_import",
     "Send a document for review",
-    "Verify the staged file's format, length and SHA-256 and send it to Import & review.      Retrying returns the same proposal. A reviewer must approve the file before it enters the document store.",
+    "Verify the staged file's format, length and SHA-256 and send it to Import & review. \
+     Retrying returns the same proposal. Use a new request_id to get the current review state. \
+     A reviewer must approve the file before it enters the document store.",
     submit_schema,
     false,
 );
@@ -116,7 +124,9 @@ pub static SUBMIT: ToolSpec = spec(
 pub static STATUS: ToolSpec = spec(
     "get_import_status",
     "Check a document import",
-    "Check a transfer you started with this token. A staging transfer reports the next byte offset.      A submitted transfer reports whether it is queued for review, accepted or rejected.",
+    "Check a transfer you started with this token. A staging transfer reports the next byte offset. \
+     A submitted transfer reports whether it is queued for review, accepted or rejected. \
+     An unsubmitted transfer returns unknown after 24 hours.",
     status_schema,
     true,
 );
@@ -132,8 +142,9 @@ fn field_error(message: &'static str) -> ToolError {
     ToolError::fix("bad_input", message, "Check the tool's input schema.")
 }
 
-fn uuid(args: &Call<'_>, field: &'static str) -> ToolResult<Uuid> {
-    args.arg_str(field)
+fn uuid(args: &Map<String, Value>, field: &'static str) -> ToolResult<Uuid> {
+    args.get(field)
+        .and_then(Value::as_str)
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| v2::bad_input().into())
 }
@@ -179,14 +190,12 @@ fn transfer_error(error: TransferError) -> super::Fail {
     ToolError::fix(code, error.to_string(), fix).into()
 }
 
-async fn access(call: &mut Call<'_>) -> ToolResult<(Uuid, TransferAccess, TokenLock)> {
-    let profile = call.profile_id()?;
-    let token = call.principal.token_id.ok_or_else(v2::scope_missing)?;
-    let lock = lock_token(&mut *call.conn, token).await?;
-    let access = TransferAccess::for_document_token(call.conn, token, profile)
+async fn access(conn: &mut PgConnection, token: Uuid, profile: Uuid) -> ToolResult<(TransferAccess, TokenLock)> {
+    let lock = lock_token(conn, token).await?;
+    let access = TransferAccess::for_document_token(conn, token, profile)
         .await
         .map_err(|error| transfer_error(error.into()))?;
-    Ok((token, access, lock))
+    Ok((access, lock))
 }
 
 #[derive(Deserialize)]
@@ -197,37 +206,105 @@ struct Declaration {
     sha256: String,
 }
 
-pub async fn write(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let (token, access, lock) = access(call).await?;
-    let request_id = uuid(call, "request_id")?;
-    let mut arguments = call.args.clone();
+fn fingerprint(args: &Map<String, Value>) -> Result<[u8; 32], Error> {
+    let mut arguments = args.clone();
     arguments.shift_remove("profile");
     arguments.shift_remove("request_id");
     let normalized = v2::canonical(Value::Object(arguments));
-    let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&normalized).map_err(Error::from)?).into();
-    let tool = call.tool.as_str();
+    Ok(Sha256::digest(serde_json::to_vec(&normalized)?).into())
+}
+
+async fn check_proposal_limit(conn: &mut PgConnection, token: Uuid, max: i64) -> ToolResult<()> {
+    let day = limits::today(conn).await?;
+    if limits::usage(conn, token, day).await?.proposals >= max {
+        return Err(ToolError::fix(
+            "propose_cap",
+            "This token has reached its daily proposal limit.",
+            "Try again tomorrow.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) type Verification = Result<Option<VerifiedImport>, TransferError>;
+
+/// Release the token, grant and transfer locks before reading the chunks. The write transaction
+/// checks them again, even when verification failed or a concurrent submit already queued the file.
+pub(super) async fn verify_submit(
+    conn: &mut PgConnection,
+    rt: &super::Runtime,
+    principal: &ownhealth_core::access::Principal,
+    args: &Map<String, Value>,
+    lim: limits::Limits,
+) -> ToolResult<Verification> {
+    let profile = args.get("profile").and_then(Value::as_str).ok_or_else(v2::bad_input)?;
+    let token = principal.token_id.ok_or_else(v2::scope_missing)?;
+    let id = uuid(args, "transfer_id")?;
+    let request_id = uuid(args, "request_id")?;
+    let fingerprint = fingerprint(args)?;
+
+    let mut tx = conn.begin().await?;
+    let profile = v2::require_profile(&mut tx, principal, &rt.settings.secret_key, profile).await?;
+    let profile_id = profile.profile.id;
+    let (access, lock) = access(&mut tx, token, profile_id).await?;
+    let state = import_transfer::inspect(&mut tx, &access, id)
+        .await
+        .map_err(transfer_error)?;
     let key = ReceiptKey {
-        tool,
-        profile_id: call.profile_id()?,
+        tool: SUBMIT.name,
+        profile_id,
         request_id,
         fingerprint: &fingerprint,
     };
+    let staged = if matches!(state, TransferStatus::Staging { .. })
+        && matches!(lock.receipt(&mut tx, &key).await?, Receipt::New)
+    {
+        check_proposal_limit(&mut tx, token, lim.proposals_per_day).await?;
+        Some(import_transfer::prepare_queue(&mut tx, &access, id).await)
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok(match staged {
+        Some(Ok(staged)) => staged.verify(conn, &rt.blobs).await.map(Some),
+        Some(Err(error)) => Err(error),
+        None => Ok(None),
+    })
+}
+
+pub(super) async fn write(call: &mut Call<'_>, verification: Verification) -> ToolResult<Answer> {
+    let profile_id = call.profile_id()?;
+    let token = call.principal.token_id.ok_or_else(v2::scope_missing)?;
+    let (access, lock) = access(call.conn, token, profile_id).await?;
+    let key = ReceiptKey {
+        tool: &call.tool,
+        profile_id,
+        request_id: uuid(&call.args, "request_id")?,
+        fingerprint: &fingerprint(&call.args)?,
+    };
+    let tool = key.tool;
     let existing = if tool == BEGIN.name {
         None
     } else {
-        let id = uuid(call, "transfer_id")?;
+        let id = uuid(&call.args, "transfer_id")?;
         let state = import_transfer::inspect(call.conn, &access, id)
             .await
             .map_err(transfer_error)?;
         Some((id, state))
     };
     match lock.receipt(call.conn, &key).await? {
-        Receipt::Replay(data) => {
+        Receipt::Replay(mut data) => {
             if tool == BEGIN.name {
                 let id = serde_json::from_value(data["transfer_id"].clone()).map_err(Error::from)?;
-                import_transfer::inspect(call.conn, &access, id)
+                let state = import_transfer::inspect(call.conn, &access, id)
                     .await
                     .map_err(transfer_error)?;
+                data["next_offset"] = match state {
+                    TransferStatus::Staging { next_offset } => json!(next_offset),
+                    _ => call.args["bytes"].clone(),
+                };
+                data["status"] = serde_json::to_value(state).map_err(Error::from)?["status"].take();
             }
             return answer(data);
         }
@@ -271,30 +348,24 @@ pub async fn write(call: &mut Call<'_>) -> ToolResult<Answer> {
             json!({"transfer_id": id, "next_offset": progress.next_offset, "complete": progress.complete})
         }
         Some((id, state)) => {
-            let proposal = match state {
+            let (proposal, status) = match state {
                 TransferStatus::Staging { .. } => {
-                    let day = limits::today(call.conn).await?;
-                    let usage = limits::usage(call.conn, token, day).await?;
-                    if usage.proposals >= call.limits.proposals_per_day {
-                        return Err(ToolError::fix(
-                            "propose_cap",
-                            "This token has reached its daily proposal limit.",
-                            "Try again tomorrow.",
-                        )
-                        .into());
-                    }
-                    let queued = import_transfer::queue(call.conn, &call.rt.blobs, &access, id)
+                    check_proposal_limit(call.conn, token, call.limits.proposals_per_day).await?;
+                    let verified = verification
+                        .map_err(transfer_error)?
+                        .ok_or_else(|| Error::Other(anyhow::anyhow!("Missing submit verification")))?;
+                    let queued = import_transfer::queue_verified(call.conn, &access, verified)
                         .await
                         .map_err(transfer_error)?;
                     proposals = 1;
-                    queued.proposal_id
+                    (queued.proposal_id, "queued_for_review")
                 }
-                TransferStatus::QueuedForReview { proposal_id }
-                | TransferStatus::Accepted { proposal_id }
-                | TransferStatus::Rejected { proposal_id } => proposal_id,
+                TransferStatus::QueuedForReview { proposal_id } => (proposal_id, "queued_for_review"),
+                TransferStatus::Accepted { proposal_id } => (proposal_id, "accepted"),
+                TransferStatus::Rejected { proposal_id } => (proposal_id, "rejected"),
             };
             json!({
-                "transfer_id": id, "proposal_id": proposal, "status": "queued_for_review",
+                "transfer_id": id, "proposal_id": proposal, "status": status,
                 "review_url": format!("{}/import-review?item={proposal}", call.rt.settings.base_url.trim_end_matches('/'))
             })
         }
@@ -306,8 +377,10 @@ pub async fn write(call: &mut Call<'_>) -> ToolResult<Answer> {
 }
 
 pub async fn status(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let (_, access, _) = access(call).await?;
-    let id = uuid(call, "transfer_id")?;
+    let profile = call.profile_id()?;
+    let token = call.principal.token_id.ok_or_else(v2::scope_missing)?;
+    let (access, _) = access(call.conn, token, profile).await?;
+    let id = uuid(&call.args, "transfer_id")?;
     let status = import_transfer::status(call.conn, &access, id)
         .await
         .map_err(transfer_error)?;

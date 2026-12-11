@@ -288,14 +288,14 @@ Find active originals for one profile. A document needs its category on the prof
 
 ### Reviewed document imports
 
-These tools need an import role, `read:records` and `write:propose` on the same profile. Send the file bytes from your client. The server stages them encrypted for up to 24 hours before submission.
+These tools need an import role, `read:records` and `write:propose` on the same profile. Send the file bytes from your client. The server stages them encrypted for up to 24 hours before submission. Each token can have up to four open transfers, including files waiting for review.
 
 1. Call `begin_import` with `profile`, a UUID `request_id`, `purpose: "document"`, the base `filename`, `bytes` (total length) and `sha256` (64 lowercase hex digits). Set `format` to `pdf`, `image` (PNG with a .png name or JPEG with a .jpg or .jpeg name), `fhir_json`, `fhir_ndjson` or `ccda`.
-2. Call `append_import_chunk` with `profile`, `transfer_id`, `request_id`, `offset` and `bytes_base64` (standard padded base64). Start at offset 0. Use `next_offset` for the next chunk. Each chunk can contain up to 512 KiB before encoding, and the whole file can contain up to 4 GiB (64 MiB for FHIR).
+2. Call `append_import_chunk` with `profile`, `transfer_id`, `request_id`, `offset` and `bytes_base64` (standard padded base64). Use `next_offset` from `begin_import` to start or resume. Each chunk response gives the next offset. Each chunk can contain up to 512 KiB before encoding, and the whole file can contain up to 256 MiB (64 MiB for FHIR).
 3. Call `submit_import` with `profile`, `transfer_id` and `request_id`. The server verifies the length, hash and format. The response includes a proposal ID and a link to Import & review.
-4. Call `get_import_status` with `profile` and `transfer_id` to resume at `next_offset` or check the review decision. A person reviews the proposed file before the importer runs.
+4. Call `get_import_status` with `profile` and `transfer_id` to resume at `next_offset` or check the review decision. An expired, unsubmitted transfer returns `unknown`. A person reviews the proposed file before the importer runs.
 
-Use a fresh request ID for each operation. To retry after losing a response, send the same request ID and arguments. Repeated submission of the same transfer returns its original proposal.
+Use a fresh request ID for each operation. To retry after losing a response, send the same request ID and arguments. A `begin_import` retry reports the current status and offset. Submitting the same transfer with a fresh request ID returns its original proposal and current review state. Reusing the submit request ID replays that request’s original response.
 
 ### list_pending_documents
 

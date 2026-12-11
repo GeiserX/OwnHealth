@@ -21,8 +21,9 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
     let api = Client::new()?;
     let profile = api.new_relative().await?;
     let scopes = ["read:records", "read:labs", "write:propose"];
+    let sender = "Synthetic document sender";
     let (_, token) = api
-        .token(json!({"scopes": scopes, "profiles": [&profile], "identity_mode": "full"}))
+        .token(json!({"label": sender, "scopes": scopes, "profiles": [&profile], "identity_mode": "full"}))
         .await?;
     let legacy = Mcp::new(&token)?;
     let modern = Mcp::new(&token)?.modern();
@@ -68,6 +69,10 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
     );
     let status = modern.ok("get_import_status", query.clone()).await?;
     assert_eq!(status["data"]["next_offset"], split);
+    let resumed = modern.ok("begin_import", declaration.clone()).await?;
+    assert_eq!(resumed["data"]["transfer_id"], transfer);
+    assert_eq!(resumed["data"]["status"], "staging");
+    assert_eq!(resumed["data"]["next_offset"], split);
     chunk["request_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0f774");
     chunk["offset"] = status["data"]["next_offset"].clone();
     chunk["bytes_base64"] = json!(STANDARD.encode(&pdf[split..]));
@@ -99,6 +104,13 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
         .await?
         .expect(200)?;
     assert_eq!(staged.json["filename"]["text"], filename);
+    assert_eq!(staged.json["token_label"]["text"], sender);
+    assert_eq!(staged.json["token_label"]["trust"], "untrusted_text");
+    assert_eq!(staged.json["bytes"], pdf.len());
+    let submitted = modern.ok("begin_import", declaration.clone()).await?;
+    assert_eq!(submitted["data"]["transfer_id"], transfer);
+    assert_eq!(submitted["data"]["status"], "queued_for_review");
+    assert_eq!(submitted["data"]["next_offset"], pdf.len());
     assert_eq!(
         modern.ok("get_import_status", query.clone()).await?["data"]["status"],
         "queued_for_review"
@@ -112,7 +124,18 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
     api.post(&format!("/api/review/{proposal}/accept"), &json!({}))
         .await?
         .expect(200)?;
-    assert_eq!(modern.ok("submit_import", submit).await?["data"], *receipt);
+    assert_eq!(
+        modern.ok("submit_import", submit.clone()).await?["data"],
+        *receipt
+    );
+    submit["request_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0f775");
+    let settled = modern.ok("submit_import", submit.clone()).await?;
+    assert_eq!(settled["data"]["status"], "accepted");
+    assert_eq!(settled["data"]["proposal_id"], proposal);
+    assert_eq!(
+        legacy.ok("submit_import", submit).await?["data"],
+        settled["data"]
+    );
     assert_eq!(
         modern.ok("get_import_status", query).await?["data"]["status"],
         "accepted"
@@ -121,6 +144,95 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
     assert_envelope(&doc)?;
     assert_eq!(doc["data"]["documents"][0]["filename"]["text"], filename);
     assert_eq!(doc["data"]["facets"]["by_category"][0]["count"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn fresh_submit_reports_rejection() -> anyhow::Result<()> {
+    let api = Client::new()?;
+    let profile = api.new_relative().await?;
+    let mcp = api
+        .mcp(&["read:records", "write:propose"], &[&profile])
+        .await?;
+    let pdf = b"%PDF-1.7 synthetic staged upload";
+    let staged = mcp.ok("begin_import", json!({
+        "profile": profile, "purpose": "document", "format": "pdf", "filename": "Synthetic rejected upload.pdf",
+        "bytes": pdf.len(), "sha256": sha256_hex(pdf)?, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f780"
+    })).await?;
+    let transfer = &staged["data"]["transfer_id"];
+    mcp.ok("append_import_chunk", json!({
+        "profile": profile, "transfer_id": transfer, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f781",
+        "offset": 0, "bytes_base64": STANDARD.encode(pdf)
+    })).await?;
+    let mut submit = json!({
+        "profile": profile, "transfer_id": transfer, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f782"
+    });
+    let queued = mcp.ok("submit_import", submit.clone()).await?;
+    let proposal = queued["data"]["proposal_id"]
+        .as_str()
+        .context("queued proposal id")?;
+    submit["request_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0f783");
+    assert_eq!(
+        mcp.ok("submit_import", submit.clone()).await?["data"],
+        queued["data"]
+    );
+    api.post(
+        &format!("/api/review/{proposal}/reject"),
+        &json!({"reason": "Synthetic wrong file"}),
+    )
+    .await?
+    .expect(200)?;
+    submit["request_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0f784");
+    let settled = mcp.ok("submit_import", submit.clone()).await?;
+    assert_eq!(settled["data"]["status"], "rejected");
+    assert_eq!(settled["data"]["proposal_id"], proposal);
+    assert_eq!(
+        mcp.ok("submit_import", submit).await?["data"],
+        settled["data"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn document_transfer_applies_size_caps() -> anyhow::Result<()> {
+    let api = Client::new()?;
+    let profile = api.new_relative().await?;
+    let mcp = api
+        .mcp(&["read:records", "write:propose"], &[&profile])
+        .await?;
+    for (i, (format, filename, mib)) in [
+        ("pdf", "synthetic.pdf", 256),
+        ("image", "synthetic.png", 256),
+        ("ccda", "synthetic.xml", 256),
+        ("fhir_json", "synthetic.json", 64),
+        ("fhir_ndjson", "synthetic.ndjson", 64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cap = mib * 1024 * 1024;
+        let mut args = json!({
+            "profile": profile, "purpose": "document", "format": format, "filename": filename,
+            "bytes": cap + 1, "sha256": "0".repeat(64),
+            "request_id": format!("c52c1939-a477-4cd5-a0a8-d449a7a0f8{:02}", i)
+        });
+        assert_eq!(
+            mcp.call("begin_import", args.clone()).await?.code(),
+            Some("bad_input"),
+            "{format}"
+        );
+        if i < 4 {
+            // Failed declarations did not reserve any of this token's four staging slots.
+            args["bytes"] = json!(cap);
+            assert_eq!(
+                mcp.ok("begin_import", args).await?["data"]["status"],
+                "staging",
+                "{format}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -200,7 +312,14 @@ async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::R
             .as_str()
             .is_some_and(|m| m.contains("format"))
     );
-    assert!(invalid.sc["proposal_id"].is_null());
+    let staged = mcp
+        .ok(
+            "get_import_status",
+            json!({"profile": profile, "transfer_id": transfer}),
+        )
+        .await?;
+    assert_eq!(staged["data"]["status"], "staging");
+    assert_eq!(staged["data"]["next_offset"], bytes.len());
 
     let mut bad_hash = declare;
     bad_hash["request_id"] = json!("1cda8b4d-f67c-4ecf-a384-bba5d3fccf73");
