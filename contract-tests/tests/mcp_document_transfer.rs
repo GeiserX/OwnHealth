@@ -1,0 +1,224 @@
+//! Document discovery and reviewed file transfer through both MCP protocols.
+
+use anyhow::Context;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ownhealth_contract_tests::{Client, Mcp, assert_envelope};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+
+fn sha256_hex(bytes: &[u8]) -> Result<String, std::fmt::Error> {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}")?;
+    }
+    Ok(hex)
+}
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::Result<()> {
+    let api = Client::new()?;
+    let profile = api.new_relative().await?;
+    let scopes = ["read:records", "read:labs", "write:propose"];
+    let (_, token) = api
+        .token(json!({"scopes": scopes, "profiles": [&profile], "identity_mode": "full"}))
+        .await?;
+    let legacy = Mcp::new(&token)?;
+    let modern = Mcp::new(&token)?.modern();
+    let tools = modern.tool_names().await?;
+    for name in [
+        "list_documents",
+        "begin_import",
+        "append_import_chunk",
+        "submit_import",
+        "get_import_status",
+    ] {
+        assert!(tools.iter().any(|tool| tool == name), "{name} missing");
+    }
+
+    let pdf = include_bytes!("../../fixtures/labslips/injection/inj-metadata.pdf");
+    let filename = "Synthetic reviewed document.pdf";
+    let declaration = json!({
+        "profile": profile, "purpose": "document", "format": "pdf", "filename": filename,
+        "bytes": pdf.len(), "sha256": sha256_hex(pdf)?,
+        "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f771"
+    });
+    let (first, retry) = tokio::try_join!(
+        legacy.ok("begin_import", declaration.clone()),
+        modern.ok("begin_import", declaration.clone())
+    )?;
+    assert_envelope(&first)?;
+    assert_eq!(first["data"], retry["data"]);
+    let transfer = first["data"]["transfer_id"]
+        .as_str()
+        .context("transfer id")?;
+    let query = json!({"profile": profile, "transfer_id": transfer});
+    let mut chunk = query.clone();
+    chunk["request_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0f772");
+    chunk["offset"] = json!(0);
+    let split = pdf.len() / 2;
+    chunk["bytes_base64"] = json!(STANDARD.encode(&pdf[..split]));
+    let progress = modern.ok("append_import_chunk", chunk.clone()).await?;
+    assert_eq!(progress["data"]["next_offset"], split);
+    assert_eq!(progress["data"]["complete"], false);
+    assert_eq!(
+        legacy.ok("append_import_chunk", chunk.clone()).await?["data"],
+        progress["data"]
+    );
+    let status = modern.ok("get_import_status", query.clone()).await?;
+    assert_eq!(status["data"]["next_offset"], split);
+    chunk["request_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0f774");
+    chunk["offset"] = status["data"]["next_offset"].clone();
+    chunk["bytes_base64"] = json!(STANDARD.encode(&pdf[split..]));
+    let progress = legacy.ok("append_import_chunk", chunk).await?;
+    assert_eq!(progress["data"]["next_offset"], pdf.len());
+    assert_eq!(progress["data"]["complete"], true);
+
+    let other = api.mcp(&scopes, &[&profile]).await?;
+    let foreign = other.call("get_import_status", query.clone()).await?;
+    let mut absent = query.clone();
+    absent["transfer_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0ffff");
+    assert_eq!(
+        foreign.sc,
+        other.call("get_import_status", absent).await?.sc
+    );
+    assert_eq!(foreign.code(), Some("unknown"));
+
+    let mut submit = query.clone();
+    submit["request_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0f773");
+    let (first, retry) = tokio::try_join!(
+        legacy.ok("submit_import", submit.clone()),
+        modern.ok("submit_import", submit.clone())
+    )?;
+    let receipt = &first["data"];
+    assert_eq!(*receipt, retry["data"]);
+    let proposal = receipt["proposal_id"].as_str().context("proposal id")?;
+    let staged = api
+        .get(&format!("/api/imports/review/{proposal}"))
+        .await?
+        .expect(200)?;
+    assert_eq!(staged.json["filename"]["text"], filename);
+    assert_eq!(
+        modern.ok("get_import_status", query.clone()).await?["data"]["status"],
+        "queued_for_review"
+    );
+
+    let list = json!({"profile": profile, "query": filename});
+    assert_eq!(
+        legacy.ok("list_documents", list.clone()).await?["data"]["documents"],
+        json!([])
+    );
+    api.post(&format!("/api/review/{proposal}/accept"), &json!({}))
+        .await?
+        .expect(200)?;
+    assert_eq!(modern.ok("submit_import", submit).await?["data"], *receipt);
+    assert_eq!(
+        modern.ok("get_import_status", query).await?["data"]["status"],
+        "accepted"
+    );
+    let doc = legacy.ok("list_documents", list).await?;
+    assert_envelope(&doc)?;
+    assert_eq!(doc["data"]["documents"][0]["filename"]["text"], filename);
+    assert_eq!(doc["data"]["facets"]["by_category"][0]["count"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::Result<()> {
+    let api = Client::new()?;
+    let profile = api.new_relative().await?;
+    let mcp = api
+        .mcp(&["read:records", "write:propose"], &[&profile])
+        .await?;
+    let bytes = b"Fake image from a synthetic fixture";
+    let declare = json!({
+        "profile": profile, "purpose": "document", "format": "image", "filename": "synthetic.png",
+        "bytes": bytes.len(), "sha256": sha256_hex(bytes)?,
+        "request_id": "1cda8b4d-f67c-4ecf-a384-bba5d3fccf72"
+    });
+    for (field, value) in [
+        ("filename", json!("../synthetic.png")),
+        ("url", json!("https://example.invalid/synthetic.png")),
+        ("purpose", json!("genome")),
+    ] {
+        let mut bad = declare.clone();
+        bad[field] = value;
+        let error = mcp.call("begin_import", bad).await?;
+        assert_eq!(error.code(), Some("bad_input"));
+        assert!(!error.sc.to_string().contains("synthetic.png"));
+    }
+    let narrow = api
+        .mcp(&["read:labs", "write:propose"], &[&profile])
+        .await?;
+    assert_eq!(
+        narrow.call("begin_import", declare.clone()).await?.code(),
+        Some("scope_missing")
+    );
+
+    let transfer = mcp.ok("begin_import", declare.clone()).await?;
+    let transfer = transfer["data"]["transfer_id"]
+        .as_str()
+        .context("transfer id")?;
+    let submit = json!({
+        "profile": profile, "transfer_id": transfer, "request_id": "66bd7005-af21-4c3f-9dab-2e4274456cec"
+    });
+    let incomplete = mcp.call("submit_import", submit.clone()).await?;
+    assert_eq!(incomplete.code(), Some("bad_input"));
+    assert!(
+        incomplete.sc["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("incomplete"))
+    );
+    let mut chunk = json!({
+        "profile": profile, "transfer_id": transfer, "request_id": "6d6317fa-162e-438d-91ea-c8f0c59474b3",
+        "offset": 1, "bytes_base64": STANDARD.encode(bytes)
+    });
+    let offset = mcp.call("append_import_chunk", chunk.clone()).await?;
+    assert_eq!(offset.sc["next_offset"], 0);
+    chunk["offset"] = json!(0);
+    chunk["bytes_base64"] = json!(STANDARD.encode([bytes.as_slice(), b"!"].concat()));
+    let oversized = mcp.call("append_import_chunk", chunk.clone()).await?;
+    assert_eq!(oversized.code(), Some("bad_input"));
+    assert!(
+        oversized.sc["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("size"))
+    );
+    chunk["bytes_base64"] = json!(STANDARD.encode(bytes));
+    mcp.ok("append_import_chunk", chunk.clone()).await?;
+    chunk["bytes_base64"] = json!(STANDARD.encode(b"abc"));
+    assert_eq!(
+        mcp.call("append_import_chunk", chunk).await?.code(),
+        Some("idempotency_conflict")
+    );
+    let invalid = mcp.call("submit_import", submit).await?;
+    assert_eq!(invalid.code(), Some("bad_input"));
+    assert!(
+        invalid.sc["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("format"))
+    );
+    assert!(invalid.sc["proposal_id"].is_null());
+
+    let mut bad_hash = declare;
+    bad_hash["request_id"] = json!("1cda8b4d-f67c-4ecf-a384-bba5d3fccf73");
+    bad_hash["sha256"] = json!("0".repeat(64));
+    let transfer = mcp.ok("begin_import", bad_hash).await?;
+    let id = &transfer["data"]["transfer_id"];
+    mcp.ok("append_import_chunk", json!({
+        "profile": profile, "transfer_id": id, "request_id": "6d6317fa-162e-438d-91ea-c8f0c59474b4",
+        "offset": 0, "bytes_base64": STANDARD.encode(bytes)
+    })).await?;
+    let mismatch = mcp.call("submit_import", json!({
+        "profile": profile, "transfer_id": id, "request_id": "66bd7005-af21-4c3f-9dab-2e4274456ced"
+    })).await?;
+    assert_eq!(mismatch.code(), Some("bad_input"));
+    assert!(
+        mismatch.sc["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("checksum"))
+    );
+    Ok(())
+}

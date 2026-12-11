@@ -94,6 +94,10 @@ export interface SenderRuleOut {
 	created_at?: IsoDateTime;
 }
 
+/** The file behind a proposal, visible to its reviewer while the proposal is open. */
+export const getImportReview = (id: Uuid) =>
+	get<{ proposal_id: Uuid; filename: UntrustedText; bytes: number }>(`/imports/review/${id}`);
+
 export const listInboxes = () => list<InboxSource>('/inboxes');
 export const createInbox = (body: SourceIn) => post<InboxSource>('/inboxes', body);
 export const updateInbox = (id: Uuid, body: Partial<Omit<SourceIn, 'kind'>> & { enabled?: boolean }) =>
