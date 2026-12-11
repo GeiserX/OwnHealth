@@ -3,6 +3,7 @@
 use axum::Router;
 use ownhealth_core::Runtime;
 
+mod archive;
 pub mod audit;
 pub mod auth;
 pub mod brands;

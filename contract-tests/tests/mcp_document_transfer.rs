@@ -417,3 +417,75 @@ async fn submit_and_approve_fhir_json_with_a_late_resource_type() -> anyhow::Res
     assert_eq!(jobs[0]["state"], "done", "{jobs:?}");
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn clinical_archive_sidecar_uses_reviewed_transfer() -> anyhow::Result<()> {
+    let api = Client::new()?;
+    let profile = api.new_relative().await?;
+    let ordinary = ["read:records", "write:propose"];
+    let restricted = api.mcp(&ordinary, &[&profile]).await?;
+    let (_, token) = api
+        .token(json!({
+            "scopes": ["read:records", "read:sensitive", "write:propose"],
+            "profiles": [&profile],
+            "identity_mode": "full"
+        }))
+        .await?;
+    let agent = Mcp::new(&token)?;
+    let bytes = b"{\"schema\":\"ownhealth.clinical-archive/v1\"}\n{\"kind\":\"condition\",\"source\":{\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"page\":1},\"fields\":{\"text\":\"Synthetic diagnosis\"}}\n";
+    let filename = "synthetic-archive.jsonl";
+    let declare = json!({
+        "profile": profile, "purpose": "document", "format": "clinical_archive_jsonl", "filename": filename,
+        "bytes": bytes.len(), "sha256": sha256_hex(bytes)?,
+        "request_id": "697fa2cd-371b-4656-8c41-4affe1c42221"
+    });
+    assert_eq!(
+        restricted
+            .call("begin_import", declare.clone())
+            .await?
+            .code(),
+        Some("scope_missing")
+    );
+    let transfer = agent.ok("begin_import", declare).await?;
+    let id = &transfer["data"]["transfer_id"];
+    agent.ok("append_import_chunk", json!({
+        "profile":profile, "transfer_id":id, "request_id":"697fa2cd-371b-4656-8c41-4affe1c42222",
+        "offset":0, "bytes_base64":STANDARD.encode(bytes)
+    })).await?;
+    let submit = json!({"profile":profile, "transfer_id":id, "request_id":"697fa2cd-371b-4656-8c41-4affe1c42223"});
+    let first = agent.ok("submit_import", submit.clone()).await?;
+    let proposal = first["data"]["proposal_id"]
+        .as_str()
+        .context("proposal id")?;
+    assert_eq!(
+        first["data"],
+        agent.ok("submit_import", submit).await?["data"]
+    );
+    api.post(&format!("/api/review/{proposal}/accept"), &json!({}))
+        .await?
+        .expect(200)?;
+    let catalog = agent
+        .ok(
+            "list_documents",
+            json!({"profile":profile, "query":filename}),
+        )
+        .await?;
+    assert_eq!(
+        catalog["data"]["documents"][0]["filename"]["text"],
+        filename
+    );
+    let browser = api
+        .get(&format!("/api/profiles/{profile}/documents"))
+        .await?
+        .expect(200)?;
+    let doc = browser.json["items"][0]["id"]
+        .as_str()
+        .context("document id")?;
+    let preview = api
+        .get(&format!("/api/documents/{doc}/archive"))
+        .await?
+        .expect(200)?;
+    assert_eq!(preview.json["rows"][0]["outcome"], "source_unavailable");
+    Ok(())
+}

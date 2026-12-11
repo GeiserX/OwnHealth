@@ -1,0 +1,221 @@
+mod lane_i;
+
+use axum::body::Body;
+use http::{Request, StatusCode, header};
+use lane_i::{App, R, app, glucose_pdf};
+use ownhealth_core::observations::{CommitOptions, EffectivePrecision, ObservationIn, commit_observation};
+use ownhealth_core::provenance::{SrcIn, SrcRef};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+async fn saved_lab(app: &App, value: &str) -> anyhow::Result<Uuid> {
+    let profile = app.family.profile("alex");
+    let obs = ObservationIn::from_json(json!({
+        "profile_id": profile, "source_kind": "self_reported", "printed_name": "Glucosa",
+        "printed_value": value, "value_num": value, "printed_unit": "mg/dL", "unit_ucum": "mg/dL",
+        "derivation_version": "test", "alias_group": "glucose",
+        "effective_at": "2026-09-14T00:00:00Z",
+    }))?;
+    let mut tx = app.rt.pool.begin().await?;
+    let result = commit_observation(
+        &mut tx,
+        &obs,
+        &SrcRef::New(SrcIn::manual(Some(app.family.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(result.id)
+}
+
+async fn original(app: &App) -> anyhow::Result<(Value, Vec<u8>)> {
+    let pdf = glucose_pdf("LN-ARCHIVE");
+    let (status, uploaded) = app
+        .upload(
+            "alex",
+            &[("profile", "alex"), ("archive", "true")],
+            &[("informe.pdf", &pdf)],
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{uploaded}");
+    let item = uploaded["items"][0].clone();
+    let id = serde_json::from_value(item["document_id"].clone())?;
+    let mut tx = app.rt.pool.begin().await?;
+    ownhealth_ingest_pdf::import_pdf(&mut tx, &app.rt.blobs, id, false).await?;
+    tx.commit().await?;
+    Ok((item, pdf))
+}
+
+fn lab_row(source_sha: &Value, value: &str) -> Value {
+    json!({
+        "source": {"sha256": source_sha, "page": 1},
+        "kind": "observation",
+        "lab": {"alias_group":"glucose", "date":"2026-09-14", "name":"Glucosa", "value":value, "unit":"mg/dL"}
+    })
+}
+
+#[tokio::test]
+async fn pdf_dry_run_and_approval_corroborate_a_date_only_manual_fact() -> R {
+    let app = app().await?;
+    let target = saved_lab(&app, "92").await?;
+    let (original, _) = original(&app).await?;
+    let doc = original["document_id"].as_str().unwrap_or_default();
+    let path = format!("/documents/{doc}/archive");
+    let (status, preview) = app.get("alex", &path).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(preview["rows"][0]["page"], 1);
+    assert_eq!(preview["rows"][0]["matches"][0]["id"], json!(target));
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":1})),
+    );
+    assert_eq!(app.count("select count(*) from observation").await?, 1);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
+    let (_, detail) = app.get("alex", &format!("/documents/{doc}/facts")).await?;
+    assert_eq!(detail["facts"][0]["label"], "Glucosa", "{detail}");
+    assert_eq!(detail["facts"][0]["page"], 1);
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn jsonl_explains_every_row_and_preserves_originals_and_existing_versions() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (original, pdf) = original(&app).await?;
+    let uid = app.family.user("alex");
+    let pid = app.family.profile("alex");
+    let existing = Uuid::new_v4();
+    let mut tx = app.rt.pool.begin().await?;
+    let src = ownhealth_core::provenance::create_src(
+        &mut tx,
+        &SrcIn {
+            profile_id: Some(pid),
+            ..SrcIn::manual(Some(uid))
+        },
+    )
+    .await?;
+    sqlx::query("insert into condition (id, profile_id, text, onset, src_id, sensitivity, fhir) values ($1,$2,'Insomnio','2026-09-14',$3,'{mental_health}','{\"resourceType\":\"Condition\"}')")
+        .bind(existing).bind(pid).bind(src).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let original_sha = &original["sha256"];
+    let exact = lab_row(original_sha, "92,0");
+    let conflict = lab_row(original_sha, "103");
+    let mut unmatched = exact.clone();
+    unmatched["lab"]["date"] = json!("2026-09-15");
+    let record = json!({
+        "kind":"condition", "source":{"sha256": original_sha, "page":1}, "record_id":existing,
+        "fields":{"text":"Insomnio", "onset":"2026-09-14"}
+    });
+    let mut unavailable = exact.clone();
+    unavailable["source"]["page"] = json!(2);
+    let sidecar = format!(
+        "{}\n{}\n{}\n{}\ninvalid JSON stays in the original\n{}\n{}\n",
+        json!({"schema":"ownhealth.clinical-archive/v1"}),
+        exact,
+        conflict,
+        unmatched,
+        record,
+        unavailable,
+    );
+    let fields = [("profile", "alex"), ("archive", "true")];
+    let files = [("manifest.jsonl", sidecar.as_bytes())];
+    let upload = || app.upload("alex", &fields, &files);
+    let (status, upload_result) = upload().await?;
+    assert_eq!(status, StatusCode::OK, "{upload_result}");
+    let manifest = upload_result["items"][0]["document_id"].as_str().unwrap_or_default();
+    let id = original["document_id"].as_str().unwrap_or_default();
+    let path = format!("/documents/{manifest}/archive");
+    let (status, preview) = app.get("alex", &path).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let outcomes: Vec<_> = preview["rows"]
+        .as_array()
+        .expect("archive response field")
+        .iter()
+        .map(|r| r["outcome"].as_str().expect("archive response field"))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            "exact",
+            "conflict",
+            "unmatched",
+            "skipped",
+            "exact",
+            "source_unavailable"
+        ],
+        "{preview}"
+    );
+    assert_eq!(preview["rows"][1]["matches"][0]["value"], "92");
+    assert_eq!(preview["rows"][3]["line"], 5);
+    assert_ne!(app.get("sam", &path).await?.0, StatusCode::OK);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    assert_eq!(app.count("select count(*) from archive_record_source").await?, 0);
+
+    let approval = json!({"version":preview["version"]});
+    let (status, answer) = app.post("alex", &path, Some(approval.clone())).await?;
+    assert_eq!((status, answer), (StatusCode::OK, json!({"accepted":2})));
+    assert_eq!(app.count("select count(*) from observation").await?, 1);
+    assert_eq!(app.count("select count(*) from condition").await?, 1);
+    assert_ne!(app.post("alex", &path, Some(approval)).await?.0, StatusCode::OK);
+
+    for (id, bytes) in [(id, pdf.as_slice()), (manifest, sidecar.as_bytes())] {
+        let req = Request::get(format!("/documents/{id}/file"))
+            .header(header::COOKIE, app.cookie("alex").await?)
+            .body(Body::empty())?;
+        let (status, _, saved) = app.send_raw(req).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved, bytes);
+    }
+    let (_, stored_doc) = app.get("alex", &format!("/documents/{id}")).await?;
+    assert_eq!(stored_doc["flags"]["sensitive"], true);
+    let (_, facts) = app.get("alex", &format!("/documents/{id}/facts")).await?;
+    assert_eq!(facts["facts"].as_array().expect("archive response field").len(), 2);
+    let link = facts["facts"][0]["src_id"].as_str().unwrap_or_default();
+    let (_, source) = app.get("alex", &format!("/sources/{link}")).await?;
+    assert_eq!(source["location"]["page"], 1, "{source}");
+
+    let (_, repeat) = upload().await?;
+    assert_eq!(repeat["items"][0]["duplicate"], true);
+    assert_eq!(repeat["items"][0]["document_id"], manifest);
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "linked");
+    assert_eq!(preview["rows"][4]["outcome"], "linked");
+    let (_, result) = app
+        .post("alex", &path, Some(json!({"version":preview["version"]})))
+        .await?;
+    assert_eq!(result["accepted"], 0);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
+    assert_eq!(app.count("select count(*) from archive_record_source").await?, 1);
+    let (withdrawn, _) = app
+        .post(
+            "alex",
+            &format!("/documents/{id}/retract"),
+            Some(json!({"reason":"synthetic source withdrawn"})),
+        )
+        .await?;
+    assert_eq!(withdrawn, StatusCode::OK);
+    assert_eq!(
+        app.count("select count(*) from observation where status = 'current'")
+            .await?,
+        1
+    );
+    assert_eq!(
+        app.count("select count(*) from condition where status = 'current'")
+            .await?,
+        1
+    );
+    assert_eq!(
+        app.get("alex", &format!("/sources/{link}")).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}

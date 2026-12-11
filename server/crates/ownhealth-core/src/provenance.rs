@@ -145,7 +145,9 @@ impl SrcIn {
             return Err(Error::Invalid(format!("unknown actor_kind {}", self.actor_kind)));
         }
         if self.kind == "document_region"
-            && (self.document_id.is_none() || self.page_no.is_none() || self.bbox.is_none())
+            && (self.document_id.is_none()
+                || self.page_no.is_none()
+                || (self.bbox.is_none() && !self.import_ref.as_deref().is_some_and(|r| r.starts_with("archive:"))))
         {
             return Err(Error::Provenance(
                 "a document_region source needs document_id, page_no and bbox".into(),
@@ -368,6 +370,21 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
                 fact.shift_remove("src_id");
                 source.facts.push(fact);
             }
+        }
+    }
+    for row in sqlx::query(
+        "select src_id, record_kind as \"table\", record_id as id, profile_id, status, status_reason
+         from corroborated_fact where src_id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?
+    {
+        let id: &str = row.try_get("src_id")?;
+        if let Some(source) = sources.get_mut(id) {
+            let mut fact = row_to_json(&row)?;
+            fact.shift_remove("src_id");
+            source.facts.push(fact);
         }
     }
     // A revision source describes the link present when the correction was made. A later relink

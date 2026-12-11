@@ -157,7 +157,7 @@ export interface ReviewItem {
 
 export interface ImportItem {
 	filename: string;
-	kind: 'pdf' | 'image' | 'apple_health_zip' | 'garmin_zip' | 'strava_zip' | 'fitbit_takeout' | 'fhir_json' | 'fhir_ndjson' | 'genome_facts' | 'vcf' | 'tbi' | 'fit' | 'fit_gz' | 'libreview_csv' | 'dexcom_clarity_csv' | 'ccda';
+	kind: 'clinical_archive_jsonl' | 'archive_support' | 'pdf' | 'image' | 'apple_health_zip' | 'garmin_zip' | 'strava_zip' | 'fitbit_takeout' | 'fhir_json' | 'fhir_ndjson' | 'genome_facts' | 'vcf' | 'tbi' | 'fit' | 'fit_gz' | 'libreview_csv' | 'dexcom_clarity_csv' | 'ccda';
 	sha256: string;
 	document_id?: Uuid;
 	duplicate?: boolean;

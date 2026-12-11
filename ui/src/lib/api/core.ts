@@ -109,9 +109,10 @@ export function browserZone(): string {
 
 // The browser's zone travels with every upload: a CGM export's wall-clock times are read in it when
 // the server has no OWNHEALTH_TIMEZONE.
-export function uploadFiles(profile: string, files: File[]): Promise<{ items: ImportItem[] }> {
+export function uploadFiles(profile: string, files: File[], archive = false): Promise<{ items: ImportItem[] }> {
 	const form = new FormData();
 	form.set('profile', profile);
+	if (archive) form.set('archive', 'true');
 	const zone = browserZone();
 	if (zone) form.set('timezone', zone);
 	for (const f of files) form.append('files', f, f.name);

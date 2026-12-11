@@ -658,3 +658,76 @@ async fn overlapping_submit_retries_leave_a_connection_available() -> R {
     assert_eq!(observed?, submitted?.ok()["data"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn existing_record_reads_show_corroboration_only_while_source_is_visible() -> R {
+    use ownhealth_core::archive::{RecordKind, link};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let w = world().await?;
+    let profile_id = w.pid("alex");
+    let doc = document(&w, "alex", "Synthetic archive source", "other", json!({})).await?;
+    let observation = ObservationIn::from_json(json!({
+        "profile_id": profile_id, "category": "laboratory", "source_kind": "self_reported",
+        "printed_name": "Glucose", "printed_value": "92", "alias_group": "glucose",
+        "derivation_version": "test", "effective_at": "2026-09-14T00:00:00Z",
+    }))?;
+    let mut tx = w.db.pool.begin().await?;
+    let fact = commit_observation(
+        &mut tx,
+        &observation,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    link(
+        &mut tx,
+        RecordKind::Observation,
+        fact.id,
+        SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(doc),
+            page_no: Some(2),
+            import_ref: Some("archive:synthetic#L2".into()),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let src: String = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(fact.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let args = json!({"profile":"alex","kind":"observation","id":fact.id});
+    let limited = w.connect(&w.tok_scopes(scopes(&["read:labs"])).await?).await?;
+    let listed = limited.call("list_records", args.clone()).await?.ok();
+    assert_eq!(listed["data"]["records"][0]["src"], fact.src_id);
+    assert!(listed["data"]["records"][0].get("corroborating_sources").is_none());
+    assert_eq!(
+        limited.call("get_source", json!({"src_id":src})).await?.err()["code"],
+        "unknown"
+    );
+
+    let full = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "read:records"])).await?)
+        .await?;
+    let listed = full.call("list_records", args.clone()).await?.ok();
+    assert_eq!(listed["data"]["records"][0]["corroborating_sources"], json!([src]));
+    let evidence = full.call("get_source", json!({"src_id":src})).await?.ok();
+    assert_eq!(evidence["data"]["status"], "current");
+    assert_eq!(evidence["data"]["location"]["page"], 2, "{evidence}");
+
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    let listed = full.call("list_records", args).await?.ok();
+    assert!(listed["data"]["records"][0].get("corroborating_sources").is_none());
+    assert_eq!(
+        full.call("get_source", json!({"src_id":src})).await?.err()["code"],
+        "unknown"
+    );
+    Ok(())
+}

@@ -774,6 +774,13 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
         units: &call.units,
     };
     let mut results: Vec<Value> = rows.iter().map(|r| Value::Object(obs_row(r, &docs, &view))).collect();
+    let record_ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+    let corroborating = ownhealth_core::archive::visible_corroborations(call.conn, &perm, &record_ids, as_of).await?;
+    for (record, result) in rows.iter().zip(&mut results) {
+        if let Some(sources) = corroborating.get(&record.id) {
+            result["corroborating_sources"] = json!(sources);
+        }
+    }
     if rows
         .iter()
         .any(|r| r.value_num.is_some() && r.value_canonical.is_none())

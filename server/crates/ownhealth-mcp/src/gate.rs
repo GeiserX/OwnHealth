@@ -208,6 +208,31 @@ pub(crate) async fn hidden_reasons_for(
         }
     }
 
+    let attached = sqlx::query_as::<_, ownhealth_core::archive::Corroboration>(
+        "select c.src_id, c.record_id, c.profile_id, d.id as document_id, c.category, c.sensitivity
+         from corroborated_fact c join src s on s.id = c.src_id
+         left join document d on d.id = s.document_id and d.profile_id = c.profile_id and d.status = 'active'
+         where c.src_id = any($1) and (s.document_id is not null or s.import_ref like 'archive:%')",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let docs: Vec<_> = attached.iter().filter_map(|r| r.document_id).collect();
+    let opened = ownhealth_core::documents::files_open(conn, perm, &docs).await?;
+    for row in attached {
+        let scope = row
+            .category
+            .as_deref()
+            .map_or("read:records", ownhealth_core::observations::category_scope);
+        if row.profile_id != pid || !row.document_id.is_some_and(|d| opened.contains(&d)) {
+            hide(&mut out, &row.src_id, Why::Foreign);
+        } else if !perm.has(scope) {
+            need(&mut out, &row.src_id, scope);
+        } else if !row.sensitivity.is_empty() && !perm.may_read_sensitive(scope) {
+            hide(&mut out, &row.src_id, Why::Sensitive);
+        }
+    }
+
     // A private record's source carries the record's own scope and sensitivity rules.
     let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
         "select src_id, profile_id, sensitivity from care_directive where src_id = any($1) \

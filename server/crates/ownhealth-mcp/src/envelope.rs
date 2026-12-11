@@ -386,11 +386,11 @@ fn walk(v: &Value, f: &mut dyn FnMut(&Value)) {
 
 /// Every src id cited anywhere in `v`, in first-seen order.
 pub fn collect_src_ids(v: &Value) -> Vec<String> {
-    collect_sources(v, &["src"])
+    collect_sources(v, &["src", "corroborating_sources"])
 }
 
 pub(crate) fn collect_v2_src_ids(v: &Value) -> Vec<String> {
-    collect_sources(v, &["src", "based_on"])
+    collect_sources(v, &["src", "based_on", "corroborating_sources"])
 }
 
 fn collect_sources(v: &Value, keys: &[&str]) -> Vec<String> {

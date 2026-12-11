@@ -75,12 +75,12 @@ pub(super) async fn genome_step_up_is_fresh(conn: &mut PgConnection, principal: 
 }
 
 const COLS: &str = "d.id, d.profile_id, d.filename, d.doc_type, d.provider_name, d.collected_at, d.pages, d.status, \
-                    d.flags, d.mime, d.size_bytes, d.created_at";
+                    d.flags, d.mime, d.size_bytes, d.created_at, d.identity_match";
 
 /// The import flags that tell what a document holds that the reader may not see: the C-CDA section
 /// titles, how many sensitive or unprojected resources the import held, and the import's own summary,
 /// whose review counts take in the items the review list hides. They need read:sensitive.
-const SENSITIVE_FLAGS: [&str; 4] = ["ccda", "import", "sensitive", "unprojected"];
+const SENSITIVE_FLAGS: [&str; 5] = ["ccda", "import", "sensitive", "unprojected", "clinical_archive"];
 
 /// A SMART Health Card's rows: type, date and `name: value` of every resource on the card, so the
 /// file's own content. They show on the terms of the file ([`visible_document`] with `content`): a
@@ -298,6 +298,11 @@ async fn check_document_row(
     let doc_type = json_row.get("doc_type").and_then(Value::as_str);
     let cgm = json_row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
     let doc_scope = scope_for(doc_type, cgm);
+    if json_row.get("flags").and_then(|f| f.get("archive_private")) == Some(&Value::Bool(true))
+        && !perm.own_only().may_read_sensitive("read:records")
+    {
+        return Err(unknown_document());
+    }
     let scopes = [Some(doc_scope), scope_extra];
     for scope in scopes.into_iter().flatten() {
         if !perm.has(scope) {
@@ -331,7 +336,7 @@ async fn check_document_row(
     })
 }
 
-fn hex(b: &[u8]) -> String {
+pub(super) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -392,6 +397,9 @@ pub async fn list_for(
         "d.profile_id = $1".to_string(),
         format!("({scope}) in ('{}')", readable.join("', '")),
     ];
+    if !perm.own_only().may_read_sensitive("read:records") {
+        wh.push("not (d.flags ? 'archive_private')".into());
+    }
     wh.push("($2::text is null or d.doc_type = $2)".into());
     if fhir_newest {
         wh.push(FHIR_IMPORT.into());
@@ -636,7 +644,14 @@ async fn document_file(
     Ok((
         file_headers(mime),
         [
-            (header::CONTENT_DISPOSITION, "inline".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                if mime == ownhealth_core::archive::MIME || mime == "application/octet-stream" {
+                    "attachment".to_string()
+                } else {
+                    "inline".to_string()
+                },
+            ),
             (header::CONTENT_LENGTH, size.to_string()),
         ],
         body,

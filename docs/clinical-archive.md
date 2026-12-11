@@ -1,0 +1,38 @@
+# Clinical archive import
+
+In **Import & review**, choose the profile and open **Upload**. **Upload clinical archive** saves originals and holds extracted PDF rows for review. Open an uploaded file to preview its rows. If a scan has no readable table, open its entry in the review queue and check the original.
+
+**Accept exact matches** links the displayed version of each saved record to its source page. Open an ambiguous row to see the stored candidates and the original page. A value conflict stays open. A PDF row with a clear identity and no matching reading can be saved on its own. In **Documents**, **Accepted facts** shows the current facts cited by the original.
+
+## JSONL sidecar format
+
+An adapter can map independently staged rows to a UTF-8 `.jsonl` or `.ndjson` file. Include one header and one JSON object per row. Upload the source reports and sidecar to the same profile. References use the original file's lowercase SHA-256, a one-based page number and an optional `bbox` in PDF points from the top left. A sidecar can hold up to 5,000 rows and 8 MiB. OwnHealth keeps the input bytes, including rows it skips.
+
+This synthetic sidecar contains one lab row and one condition. The sample checksum is a placeholder.
+
+```jsonl
+{"schema":"ownhealth.clinical-archive/v1"}
+{"kind":"observation","source":{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","page":1},"lab":{"alias_group":"glucose","date":"2026-09-14","name":"Glucosa","value":"92","unit":"mg/dL","range":"70–99"}}
+{"kind":"condition","source":{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","page":2},"fields":{"text":"Dermatitis de contacto","onset":"2026-09-14"}}
+```
+
+A lab row can also include an RFC 3339 `at` with the printed UTC offset, a `comparator` of `<`, `<=`, `>` or `>=`, and the printed `flag`. Leave `at` out for a date-only report. Use the saved analyte's `alias_group`. A single row cites one page. Repeat the row for each additional source.
+
+| Record kind | Required fields | Other matching fields |
+| --- | --- | --- |
+| `condition` | `text` | `code`, `code_system`, `onset`, `abatement`, `clinical_status`, `verification_status` |
+| `medication_statement` | `name`, `kind` (`medication` or `supplement`) | `started`, `stopped`, `ingredient`, `strength`, `dose_text`, `med_status`, `code`, `code_system` |
+| `allergy` | `substance` | `code`, `code_system`, `reaction_text`, `criticality`, `clinical_status` |
+| `immunization` | `vaccine` | `code`, `code_system`, `occurred`, `dose_number`, `lot` |
+| `procedure` | `text` | `code`, `code_system`, `performed` |
+| `encounter` | `reason_text` | `class`, `provider_name`, `period_start`, `period_end` |
+| `appointment` | `title` | `starts_at`, `ends_at`, `appointment_status`, `provider`, `location` |
+| `supplement_plan` | `name` | `decision`, `starts_on`, `ends_on`, `dose_text`, `schedule_text` |
+
+Supply matching fields as recorded. Dates use ISO 8601. A row can include the optional REST record-version UUID in `record_id`. A label by itself needs individual confirmation. Unmatched sidecar rows stay in the preserved file for follow-up, so they can be reviewed after the corresponding fact is recorded.
+
+Text, Markdown and HTML supporting originals are available as downloads. The app does not render uploaded HTML.
+
+## Agent intake
+
+An agent can stage each original and send it for approval with `begin_import`, `append_import_chunk` and `submit_import`. Use `format: "clinical_archive_jsonl"` for the sidecar. It needs `read:records`, `read:sensitive`, `write:propose` and the profile's import role. A person approves the transfer before reviewing the rows in the app. `list_records` and `search_observations` return authorized `corroborating_sources`. Each handle opens in `get_source`.

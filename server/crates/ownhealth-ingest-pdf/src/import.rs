@@ -20,7 +20,7 @@ use ownhealth_core::observations::{
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
-    submit_candidate,
+    submit_archive_candidate, submit_candidate,
 };
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
@@ -565,7 +565,9 @@ async fn import_inner(
             checks,
         };
         if doc.reviewed_ingest {
-            let result = submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?;
+            let result =
+                submit_archive_candidate(&mut *conn, run_id, &cand, identity, threshold, provisional, time_known)
+                    .await?;
             summary.queued += 1;
             for reason in &result.reasons {
                 bump(&mut summary, reason);

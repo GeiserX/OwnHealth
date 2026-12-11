@@ -1,0 +1,1 @@
+- Added clinical archive review for report PDFs and JSONL sidecars. Reviewers can link original pages to saved facts, compare conflicts and see accepted facts in Documents.

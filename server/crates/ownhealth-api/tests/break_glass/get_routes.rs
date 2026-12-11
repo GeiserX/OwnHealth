@@ -32,6 +32,8 @@ const GET_ROUTES: &[&str] = &[
     "/documents/{document_id}/file",
     "/documents/{document_id}/pages/{page_no}/words",
     "/documents/{document_id}/pages/{page}",
+    "/documents/{id}/archive",
+    "/documents/{id}/facts",
     "/genome/carrier-couple",
     "/household",
     "/ics/{file}",
@@ -297,9 +299,11 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
     let unavailable = Uuid::nil().to_string();
     let doc = doc.to_string();
     let item = item.to_string();
+    let document_path = format!("/documents/{doc}/");
     let mut paths = Vec::new();
     for &route in GET_ROUTES {
         let path = route
+            .replace("/documents/{id}/", &document_path)
             .replace("{p}", "alex")
             .replace("{document_id}", &doc)
             .replace("{doc}", &doc)
@@ -430,6 +434,8 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     assert!(changed.contains(&("read:records", "/profiles/{p}/supplement-plans/{plan_id}")));
     assert!(changed.contains(&("read:documents_text", "/profiles/{p}/documents")));
     assert!(changed.contains(&("read:wearables", "/jobs")));
+    assert!(changed.contains(&("read:labs", "/documents/{id}/facts")));
+    assert!(!changed.iter().any(|(_, route)| *route == "/documents/{id}/archive"));
     assert!(changed.contains(&("read:labs", "/jobs")));
     assert!(changed.contains(&("read:labs", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}")));

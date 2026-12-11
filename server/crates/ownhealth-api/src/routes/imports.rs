@@ -31,7 +31,7 @@ use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::import_transfer::review_details;
-use ownhealth_core::documents::{StoredFile, dispatch_upload_in_zone};
+use ownhealth_core::documents::{StoredFile, dispatch_archive_upload, dispatch_upload_in_zone};
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
@@ -51,6 +51,7 @@ pub fn router() -> Router<Runtime> {
         .route("/imports", post(upload).layer(DefaultBodyLimit::disable()))
         .route("/jobs", get(jobs))
         .route("/imports/review/{proposal_id}", get(transfer_review))
+        .merge(super::archive::router())
 }
 
 async fn transfer_review(
@@ -127,6 +128,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let principal = &caller.0;
     let mut profile: Option<String> = None;
     let mut timezone: Option<String> = None;
+    let mut archive = false;
     let mut files: Vec<Spool> = Vec::new();
     // a body that is not multipart has neither field, which FastAPI reports as two missing fields
     if let Ok(mut form) = Multipart::from_request(req, &rt).await {
@@ -145,6 +147,9 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                 Some("profile") => {
                     let bytes = read_capped(&mut field).await?;
                     profile = Some(String::from_utf8(bytes).map_err(|_| bad_body())?);
+                }
+                Some("archive") if !is_file => {
+                    archive = read_capped(&mut field).await? == b"true";
                 }
                 Some("timezone") if !is_file => {
                     let bytes = read_capped(&mut field).await?;
@@ -186,6 +191,19 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
 
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
+    let archive_permission = if archive {
+        let permission = ownhealth_core::access::lock_own_permission(&mut tx, principal, perm.profile.id).await?;
+        if !permission.may_read_sensitive("read:records") {
+            return Err(Error::access_denied(
+                "insufficient_scope",
+                "Clinical archive intake needs read:records and read:sensitive.",
+            )
+            .into());
+        }
+        Some(permission)
+    } else {
+        None
+    };
     // never a refusal: a zone Postgres does not know, even by its current name, is no zone
     let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
     let mut stored = Vec::with_capacity(files.len());
@@ -204,17 +222,21 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         });
     }
     drop(files);
-    let result = match dispatch_upload_in_zone(
-        &mut tx,
-        &rt.blobs,
-        perm.profile.household_id,
-        perm.profile.id,
-        &stored,
-        principal.user_id,
-        zone.as_deref(),
-    )
-    .await
-    {
+    let dispatched = if let Some(permission) = &archive_permission {
+        dispatch_archive_upload(&mut tx, &rt.blobs, permission, &stored).await
+    } else {
+        dispatch_upload_in_zone(
+            &mut tx,
+            &rt.blobs,
+            perm.profile.household_id,
+            perm.profile.id,
+            &stored,
+            principal.user_id,
+            zone.as_deref(),
+        )
+        .await
+    };
+    let result = match dispatched {
         Ok(r) => r,
         Err(Error::Upload(m)) => {
             return Err(Fail::Api(ApiError::new(

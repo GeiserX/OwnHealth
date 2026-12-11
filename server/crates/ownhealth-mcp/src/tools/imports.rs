@@ -28,8 +28,8 @@ fn begin_schema() -> Value {
             "profile": v2::id_schema(),
             "request_id": uuid_schema(),
             "purpose": {"const": "document"},
-            "format": {"enum": ["pdf", "image", "fhir_json", "fhir_ndjson", "ccda"],
-                       "description": "Use image for a PNG or JPEG file."},
+            "format": {"enum": ["pdf", "image", "fhir_json", "fhir_ndjson", "ccda", "clinical_archive_jsonl"],
+                       "description": "Use image for PNG or JPEG. clinical_archive_jsonl uses the ownhealth.clinical-archive/v1 header, up to 8 MiB, and also needs read:sensitive."},
             "filename": {"type": "string", "minLength": 1, "maxLength": 255,
                          "description": "Base filename with extension."},
             "bytes": {"type": "integer", "minimum": 1, "maximum": DOCUMENT_BYTES_MAX},
@@ -186,7 +186,7 @@ fn transfer_error(error: TransferError) -> super::Fail {
         ),
         TransferError::Unsupported => (
             "bad_input",
-            "Set format to pdf, image (PNG or JPEG), fhir_json, fhir_ndjson or ccda and send matching bytes.",
+            "Set format to pdf, image (PNG or JPEG), fhir_json, fhir_ndjson, ccda or clinical_archive_jsonl and send matching bytes.",
         ),
         TransferError::Submitted => ("bad_input", "Check the submitted transfer with get_import_status."),
     };
