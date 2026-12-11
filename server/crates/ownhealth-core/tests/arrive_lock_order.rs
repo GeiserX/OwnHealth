@@ -126,7 +126,7 @@ async fn an_export_arrival_holds_no_file_claim_while_it_waits_for_its_export_key
     let removed = tokio::time::timeout(Duration::from_secs(5), removal)
         .await
         .with_context(|| format!("the removal (backend {removing_pid}) waited behind the arrival's claim"))???;
-    assert_eq!(removed, Removed::Done);
+    assert!(matches!(removed, Removed::Done(_)), "{removed:?}");
 
     // The move claims the file it brings, and never waits for the removal or the arrival.
     tokio::time::timeout(

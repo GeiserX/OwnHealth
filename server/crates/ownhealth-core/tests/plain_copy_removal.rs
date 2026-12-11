@@ -36,10 +36,8 @@ async fn a_removal_that_finds_the_plain_copy_claimed_runs_again_until_it_goes() 
 
     // Alex's removal holds the plain copy's claim and sees Lucía's document: the plain copy stays.
     let mut alex_removal = db.pool.begin().await?;
-    assert_eq!(
-        remove_unheld_upload(&mut alex_removal, &blobs, alex, &sha).await?,
-        Removed::Done
-    );
+    let removed = remove_unheld_upload(&mut alex_removal, &blobs, alex, &sha).await?;
+    assert!(matches!(removed, Removed::Done(_)), "{removed:?}");
     // Before it commits, Lucía's document goes, and her removal runs.
     sqlx::query("delete from document where id = $1")
         .bind(document)
@@ -58,10 +56,8 @@ async fn a_removal_that_finds_the_plain_copy_claimed_runs_again_until_it_goes() 
 
     // Its job runs again: now the plain copy goes.
     let mut again = db.pool.begin().await?;
-    assert_eq!(
-        remove_unheld_upload(&mut again, &blobs, lucia, &sha).await?,
-        Removed::Done
-    );
+    let removed = remove_unheld_upload(&mut again, &blobs, lucia, &sha).await?;
+    assert!(matches!(removed, Removed::Done(_)), "{removed:?}");
     again.commit().await?;
     assert!(!blobs.has_plain(&sha)?, "the plain copy nobody holds was left behind");
     Ok(())

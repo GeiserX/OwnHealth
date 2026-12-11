@@ -141,7 +141,7 @@ async fn an_upload_refused_after_its_files_landed_queues_their_removal() -> R {
         let mut tx = a.rt.pool.begin().await?;
         let removed = remove_queued_upload(&mut tx, &a.rt.blobs, *job, alex, sha).await?;
         tx.commit().await?;
-        assert_eq!(removed, Removed::Done);
+        assert_eq!(removed, Removed::Done(true));
         assert!(!a.rt.blobs.exists(BlobOwner::Profile(alex), sha), "{sha} stayed");
     }
     Ok(())

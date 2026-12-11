@@ -660,7 +660,7 @@ async fn review_lock_order_upload_removal_never_waits_for_a_backup() -> Result<(
     let mut tx = f.db.pool.begin().await?;
     assert_eq!(
         remove_unheld_upload(&mut tx, &f.jobs.blobs, profile, &sha).await?,
-        ownhealth_core::blobs::Removed::Done
+        ownhealth_core::blobs::Removed::Done(true)
     );
     tx.commit().await?;
     assert!(!f.jobs.blobs.exists(BlobOwner::Profile(profile), &sha));
