@@ -155,6 +155,8 @@ test('each browser check gets its own message', () => {
 	assert.deepEqual(fieldMessage(facts({ type: 'email', validity: { typeMismatch: true } })), { key: 'fv_email' });
 	assert.deepEqual(fieldMessage(facts({ type: 'url', validity: { typeMismatch: true } })), { key: 'fv_url' });
 	assert.deepEqual(fieldMessage(facts({ value: 'abcdé', minLength: 12, validity: { tooShort: true } })), { key: 'fv_too_short', vars: { n: 12, len: 5 } });
+	// the count uses minlength's own unit (UTF-16 code units): five emoji and a letter are 11, not 6
+	assert.deepEqual(fieldMessage(facts({ value: '😀😀😀😀😀a', minLength: 12, validity: { tooShort: true } })), { key: 'fv_too_short', vars: { n: 12, len: 11 } });
 	assert.deepEqual(fieldMessage(facts({ maxLength: 80, validity: { tooLong: true } })), { key: 'fv_too_long', vars: { n: 80 } });
 	assert.deepEqual(fieldMessage(facts({ type: 'number', min: '1', validity: { rangeUnderflow: true } })), { key: 'fv_min', vars: { min: '1' } });
 	assert.deepEqual(fieldMessage(facts({ type: 'number', max: '365', validity: { rangeOverflow: true } })), { key: 'fv_max', vars: { max: '365' } });
