@@ -10,6 +10,7 @@
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import FeatureOff from '#lib/components/FeatureOff.svelte';
 	import { t } from '#lib/i18n/index.svelte';
+	import { offAttrs } from '#lib/logic/features';
 	import { isOn } from '#lib/state/app.svelte';
 	import { ADDABLE, POLL_KINDS, PROFILE_KINDS, RECIPE, RECIPES_URL, SECRET_OF, TLS_MODES, emptyForm, formOf, manageable, portForTls, sourceBody, type SourceForm, type TlsMode } from '#lib/logic/inbox';
 
@@ -58,8 +59,10 @@
 	}
 	const secretKey = $derived(SECRET_OF[f.kind]);
 	const profileRequired = $derived(PROFILE_KINDS.includes(f.kind));
-	// a watched folder on an install with no inbox folder: said before the form is filled, and not saved
+	// a watched folder on an install with no inbox folder: said before the form is filled, and a new one
+	// is not added (the server refuses it too); an existing one still saves, so it can be renamed or turned off
 	const folderOff = $derived(f.kind === 'folder' && !isOn('inbox_folder'));
+	const addBlocked = $derived(folderOff && !editing);
 </script>
 
 <form class="card p2form sf" onsubmit={submit} aria-labelledby="sf-h" use:focusOnOpen={{ oncancel }}>
@@ -147,7 +150,7 @@
 	{#if error}<div class="p2err" role="alert" title={error.raw || undefined}>{error.text}</div>{/if}
 	<div class="p2row" style="justify-content:flex-end">
 		<button type="button" class="btn" onclick={oncancel}>{t('i2_cancel')}</button>
-		<button type="submit" class="btn pri" disabled={busy || folderOff}>{editing ? t('fu_save') : t('fu_add')}</button>
+		<button type="submit" class="btn pri" disabled={busy || addBlocked} {...offAttrs(!addBlocked, 'inbox_folder', t('feat_off_inbox_folder_t'))}>{editing ? t('fu_save') : t('fu_add')}</button>
 	</div>
 </form>
 

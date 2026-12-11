@@ -831,7 +831,7 @@ A benchmark job in CI runs the synthetic family and fails if a target regresses 
 Backups and the restore check run from cron outside the app, so they have no metric here; their result is in `backup.log` (deploy/README.md).
 
 - Logs: JSON lines to stdout with request id, route, status, duration, job id. No document text, values or names in logs.
-- `/healthz` says the process is up; `/readyz` checks the database, the blob directory and the migration state.
+- `/healthz` says the process is up; `/readyz` checks the database, the blob directory, the migration state and the keyring folder. The image's HEALTHCHECK (`ownhealth healthcheck`) reads `/readyz`.
 - This is operations data. Exporting health values to Prometheus is a separate, opt-in v2 feature.
 
 ## 16. Testing strategy

@@ -321,20 +321,24 @@ fn owner_fix() -> String {
     )
 }
 
-/// The probe file [`check_ready`] writes and removes. Not the name of a write's temporary copy, so a
-/// probe never races the leftover sweep of a write in progress.
-const PROBE_FILE: &str = ".keyring.probe";
+/// The prefix of the probe file [`check_ready`] writes and removes. Not the name of a write's
+/// temporary copy, so a probe never races the leftover sweep of a write in progress.
+const PROBE_PREFIX: &str = ".keyring.probe";
 
 /// Whether this process can keep profile keys: the keyring folder is a plain folder only its owner
 /// writes, this process can write in it, and `keyring.json` reads and belongs to this install. The
-/// start logs the answer, and `/healthz` and `/readyz` fail on it, so a folder with the wrong owner or
-/// mode shows before the first upload needs a key. The error names what to change.
+/// start logs the answer, and `/readyz` fails on it, so a folder with the wrong owner or mode shows
+/// before the first upload needs a key. The error names what to change, with the folder and the
+/// user: it goes to the server log, never to an unauthenticated caller. It blocks on the disk.
 pub fn check_ready(settings: &Settings) -> Result<(), KeyError> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     drop(open_lock_file(settings)?);
     let dir = settings.keyring_path();
-    let probe = dir.join(PROBE_FILE);
+    // one name per probe, so two probes (two processes on one folder) never remove each other's file
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = dir.join(format!("{PROBE_PREFIX}.{}.{seq}", std::process::id()));
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -343,7 +347,6 @@ pub fn check_ready(settings: &Settings) -> Result<(), KeyError> {
     match opts.open(&probe) {
         Ok(f) => {
             drop(f);
-            // another probe may have removed it already
             let _ = fs::remove_file(&probe);
         }
         Err(e) => {
@@ -730,6 +733,37 @@ mod tests {
         }
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         check_ready(&settings).map_err(|e| anyhow::anyhow!(e.0))?;
+        Ok(())
+    }
+
+    /// Each probe writes its own file: a probe file left by a probe that was killed, or written by
+    /// another process on the same folder, is never opened, truncated or removed by the next one.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_never_touches_another_probes_file() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir()?;
+        let dir = data.path().join("keyring");
+        let settings = Settings {
+            data_dir: data.path().to_path_buf(),
+            keyring_dir: Some(dir.clone()),
+            ..Settings::default()
+        };
+        check_ready(&settings).map_err(|e| anyhow::anyhow!(e.0))?;
+        // the name the probe used before it had one per probe, left read-only
+        let other = dir.join(PROBE_PREFIX);
+        fs::write(&other, "another probe")?;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o400))?;
+        for _ in 0..3 {
+            check_ready(&settings).map_err(|e| anyhow::anyhow!(e.0))?;
+        }
+        assert_eq!(fs::read_to_string(&other)?, "another probe");
+        let mut left: Vec<_> = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec![LOCK_FILE.to_string(), PROBE_PREFIX.to_string()]);
         Ok(())
     }
 }

@@ -19,8 +19,72 @@ const KEY: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
 async fn env() -> anyhow::Result<Env> {
     let mut env = Env::new(true).await?;
     env.settings.secrets_key = Some(KEY.into());
+    // the watched folder is on, as Compose sets it
+    env.settings.inbox_dir = Some(env.dir.path().join("inbox"));
     env.rt = Runtime::with_pool(env.settings.clone(), env.db.pool.clone())?;
     Ok(env)
+}
+
+/// With the watched folder off (no OWNHEALTH_INBOX_DIR), a new folder source is refused before it
+/// is stored, by name, as the UI says before the form: it would never read a file. A folder source
+/// made while the folder was on stays editable, so a manager can rename it or turn it off.
+#[tokio::test]
+async fn a_folder_source_needs_the_watched_folder_on() -> R {
+    let mut env = env().await?;
+    let mut on = env.as_user(env.user("alex")).await?;
+    let r = on
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "folder", "label": "Escáner", "config": {"subdir": "scanner"}}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let id = r.json["id"].as_str().unwrap_or_default().to_string();
+
+    env.settings.inbox_dir = None;
+    let mut off = env.as_user(env.user("alex")).await?;
+    let r = off
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "folder", "label": "Otro escáner", "config": {"subdir": "otro"}}),
+        )
+        .await?;
+    assert_eq!(
+        (r.status, r.json["detail"]["code"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("inbox_folder_off")),
+        "{}",
+        r.json
+    );
+    assert!(
+        r.json["detail"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("OWNHEALTH_INBOX_DIR")),
+        "{}",
+        r.json
+    );
+    assert_eq!(
+        env.scalar_i64("select count(*) from source where kind = 'folder'")
+            .await?,
+        1
+    );
+    // other kinds still add
+    let r = off.post("/api/inboxes", &mailbox()).await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    // the existing folder source still changes and turns off
+    let r = off
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{id}"),
+            Some(&json!({"label": "Escáner viejo", "enabled": false})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        (r.json["label"].as_str(), r.json["enabled"].as_bool()),
+        (Some("Escáner viejo"), Some(false))
+    );
+    Ok(())
 }
 
 fn mailbox() -> Value {

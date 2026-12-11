@@ -69,6 +69,10 @@ pub struct Settings {
     /// cannot tell whether wearables are on (Compose without `wearables` in COMPOSE_PROFILES). The
     /// guide then names the setting to correct instead of a redirect URI.
     pub ow_origin_fix: Option<OwOriginFix>,
+    /// Wearables are known to be on: `ow_url` is set, and either the app runs outside Compose or
+    /// `COMPOSE_PROFILES` names `wearables`. Compose sets `ow_url` on every install, so `ow_url` alone
+    /// does not say the sidecar runs.
+    pub ow_on: bool,
     /// `OWNHEALTH_TRUSTED_PROXIES`: comma-separated addresses or CIDR ranges of the proxies in front
     /// of the app. Only a request whose direct peer is one of them has its `X-Forwarded-For` read for
     /// the client address. Empty: the peer address is the client address.
@@ -120,6 +124,7 @@ impl Default for Settings {
             ow_url: None,
             ow_public_url: None,
             ow_origin_fix: None,
+            ow_on: false,
             trusted_proxies: Vec::new(),
             anchor_dir: None,
             orthanc: None,
@@ -450,6 +455,7 @@ impl Settings {
         let ow_url = env_or(env, "OW_URL")?
             .map(|s| ow_origin(&s, "OWNHEALTH_OW_URL"))
             .transpose()?;
+        let ow_on = ow_url.is_some() && ow_known_on;
         let (ow_public_url, ow_origin_fix) = match ow_url {
             None => (None, None),
             Some(_) => match configured_ow_public_url(env, ow_compose_fallback)? {
@@ -500,6 +506,7 @@ impl Settings {
             ow_url,
             ow_public_url,
             ow_origin_fix,
+            ow_on,
             trusted_proxies: parse_trusted_proxies(&env_or(env, "TRUSTED_PROXIES")?.unwrap_or_default())?,
             anchor_dir: env_or(env, "ANCHOR_DIR")?.map(PathBuf::from),
             // serve's viewer proxy and every worker's DICOM import read the same Orthanc

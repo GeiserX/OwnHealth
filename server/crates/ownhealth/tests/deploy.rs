@@ -1196,7 +1196,8 @@ const UP: [&str; 6] = ["up", "-d", "app", "ow-app", "ow-worker", "ow-beat"];
 
 /// The quickstart's step that gives the app's user (10001) its watched folder and keyring folder, run
 /// as root in the app's own container: on Linux, Docker Desktop and colima alike. Without it Docker
-/// makes `keyring/<project>` as root, and /healthz fails (`keyring_unusable`).
+/// makes `keyring/<project>` as root, and /readyz fails (`keyring_unusable`). `-R` on the keyring
+/// only: a keyring.json or lock file a restore left there as root must change owner too.
 const FOLDERS: [&str; 10] = [
     "run",
     "--rm",
@@ -1207,7 +1208,7 @@ const FOLDERS: [&str; 10] = [
     "sh",
     "app",
     "-c",
-    "chown 10001:10001 /inbox /keyring && chmod 700 /keyring",
+    "chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring",
 ];
 
 /// The docs give the same command the live test runs.

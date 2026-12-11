@@ -12,12 +12,15 @@
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { openViewer } from '#lib/imaging';
 	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { offAttrs } from '#lib/logic/features';
 	import { IMPORT_POLL, imagingLines, uploadRefusal } from '#lib/logic/imaging';
 	import { poller } from '#lib/logic/poll';
 	import { app, currentProfile, isOn } from '#lib/state/app.svelte';
 
 	type Err = { text: string; raw: string };
 	const profile = $derived(currentProfile());
+	// the import buttons point at the note that says imaging is off, for screen readers and on hover
+	const imagingOff = $derived(offAttrs(isOn('imaging'), 'imaging', t('feat_off_imaging_t')));
 	const tl = new Loader<Timeline>();
 	function load() {
 		const slug = profile?.slug;
@@ -137,8 +140,8 @@
 	<div class="right">
 		<input type="file" bind:this={folderInput} webkitdirectory multiple hidden onchange={() => send(folderInput)} />
 		<input type="file" bind:this={zipInput} accept=".zip,application/zip" hidden onchange={() => send(zipInput)} />
-		<button class="btn" disabled={sending != null || !profile || !isOn('imaging')} onclick={() => folderInput?.click()}>{t('h1_img_import')}</button>
-		<button class="btn" disabled={sending != null || !profile || !isOn('imaging')} onclick={() => zipInput?.click()}>{t('img_import_zip')}</button>
+		<button class="btn" disabled={sending != null || !profile || !isOn('imaging')} {...imagingOff} onclick={() => folderInput?.click()}>{t('h1_img_import')}</button>
+		<button class="btn" disabled={sending != null || !profile || !isOn('imaging')} {...imagingOff} onclick={() => zipInput?.click()}>{t('img_import_zip')}</button>
 	</div>
 </div>
 

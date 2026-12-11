@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { FEATURES, FEATURE_DOCS, featureOn, featureSettings } from '../src/lib/logic/features.ts';
+import { FEATURES, FEATURE_DOCS, featureOffId, featureOn, featureSettings, offAttrs } from '../src/lib/logic/features.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
 
@@ -57,6 +57,30 @@ test('every entry point reads the feature before it offers a form or a file pick
 	// the imaging buttons stay off with the feature
 	const imaging = read('../src/routes/imaging/+page.svelte');
 	assert.equal((imaging.match(/\|\| !isOn\('imaging'\)\}/g) ?? []).length, 2);
+});
+
+test('a control a feature turns off points at the note that says why', () => {
+	assert.deepEqual(offAttrs(true, 'imaging', 'Imaging is off.'), {});
+	assert.deepEqual(offAttrs(false, 'imaging', 'Imaging is off.'), { 'aria-describedby': 'feat-off-imaging', title: 'Imaging is off.' });
+	// the note carries that id
+	const note = read('../src/lib/components/FeatureOff.svelte');
+	assert.match(note, /id = featureOffId\(feature\)/);
+	assert.match(note, /<div \{id\} /);
+	assert.equal(featureOffId('inbox_folder'), 'feat-off-inbox_folder');
+	// the imaging buttons and the watched folder's Add button carry the attributes
+	const imaging = read('../src/routes/imaging/+page.svelte');
+	assert.equal((imaging.match(/\{\.\.\.imagingOff\}/g) ?? []).length, 2);
+	assert.match(imaging, /offAttrs\(isOn\('imaging'\), 'imaging', t\('feat_off_imaging_t'\)\)/);
+	const form = read('../src/lib/components/inbox/SourceForm.svelte');
+	assert.match(form, /offAttrs\(!addBlocked, 'inbox_folder', t\('feat_off_inbox_folder_t'\)\)/);
+});
+
+test('an existing watched folder still saves while the folder is off', () => {
+	const form = read('../src/lib/components/inbox/SourceForm.svelte');
+	// only a new folder source is blocked; an edit (rename, turn off) still saves
+	assert.match(form, /const addBlocked = \$derived\(folderOff && !editing\)/);
+	assert.match(form, /disabled=\{busy \|\| addBlocked\}/);
+	assert.doesNotMatch(form, /disabled=\{busy \|\| folderOff\}/);
 });
 
 test('the server cannot use its keys: the page says who must act', () => {

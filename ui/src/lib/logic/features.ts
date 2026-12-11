@@ -31,6 +31,19 @@ export function featureOn(features: Features | null | undefined, f: Feature): bo
 	return features?.[f]?.on !== false;
 }
 
+/** The id of the FeatureOff note of a feature, which the controls it turns off point at. */
+export function featureOffId(f: Feature): string {
+	return `feat-off-${f}`;
+}
+
+/**
+ * The attributes of a control a feature turns off: `aria-describedby` points at the FeatureOff note,
+ * so a screen reader reads why, and `title` shows the note's title on hover. Nothing while it is on.
+ */
+export function offAttrs(on: boolean, f: Feature, title: string): { 'aria-describedby'?: string; title?: string } {
+	return on ? {} : { 'aria-describedby': featureOffId(f), title };
+}
+
 /** The settings to show for a feature that is off: the server's list. */
 export function featureSettings(features: Features | null | undefined, f: Feature): string[] {
 	return features?.[f]?.settings ?? [];

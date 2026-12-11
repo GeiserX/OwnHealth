@@ -74,38 +74,84 @@ async fn probes_answer_like_python() -> R {
     Ok(())
 }
 
-/// A keyring folder others may write fails /healthz and /readyz with the fix, so the container shows
-/// unhealthy before the first upload needs a key, and passes again once the mode is fixed.
+/// A keyring folder others may write fails /readyz (so `ownhealth healthcheck` and the container
+/// show it) and never /healthz, which an orchestrator reads as "restart me". The answer names the
+/// folder's role and the documented fix, never the folder's path or the app's user id: the probes
+/// answer anyone. One disk check serves every probe for a few seconds, and a fixed folder shows
+/// ready again after that.
 #[cfg(unix)]
 #[tokio::test]
-async fn an_unusable_keyring_fails_the_probes_with_the_fix() -> R {
+async fn an_unusable_keyring_fails_readiness_only_and_says_no_path() -> R {
     use std::os::unix::fs::PermissionsExt;
     let db = TestDb::empty().await?;
     ownhealth_core::migrate::migrate_embedded(&db.pool).await?;
     let dir = tempfile::tempdir()?;
     let rt = runtime(&db, dir.path(), false).await?;
     let app = build_app(rt.clone());
-    assert_eq!(call(&app, get("/healthz")?).await?.0, StatusCode::OK);
     let keyring = rt.settings.keyring_path();
     std::fs::create_dir_all(&keyring)?;
     std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o777))?;
-    for probe in ["/healthz", "/readyz"] {
-        let (s, b, _) = call(&app, get(probe)?).await?;
-        let v = json_of(&b);
-        assert_eq!(
-            (s, v["detail"]["code"].clone()),
-            (StatusCode::SERVICE_UNAVAILABLE, json!("keyring_unusable")),
-            "{probe}: {v}"
-        );
-        let why = v["detail"]["message"].as_str().unwrap_or_default();
-        assert!(
-            why.contains("world-writable") && why.contains("deploy/README.md"),
-            "{probe}: {why}"
-        );
+    let (s, b, _) = call(&app, get("/healthz")?).await?;
+    assert_eq!(s, StatusCode::OK, "liveness: {}", String::from_utf8_lossy(&b));
+    let (s, b, _) = call(&app, get("/readyz")?).await?;
+    let v = json_of(&b);
+    assert_eq!(
+        (s, v["detail"]["code"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("keyring_unusable")),
+        "{v}"
+    );
+    let why = v["detail"]["message"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("docs/quickstart.md") && why.contains("server log"),
+        "{why}"
+    );
+    let body = String::from_utf8_lossy(&b);
+    // the uid this process writes files as: the one the old answer named
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        let f = dir.path().join("uid-probe");
+        std::fs::write(&f, "")?;
+        std::fs::metadata(&f)?.uid().to_string()
+    };
+    for secret in [dir.path().display().to_string(), keyring.display().to_string()] {
+        assert!(!body.contains(&secret), "the answer names {secret}: {body}");
     }
+    assert!(
+        !body.contains(&format!("user {uid}")),
+        "the answer names the uid: {body}"
+    );
+    // fixed, but the answer of the last check still stands for its few seconds
     std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o700))?;
-    assert_eq!(call(&app, get("/healthz")?).await?.0, StatusCode::OK);
+    assert_eq!(call(&app, get("/readyz")?).await?.0, StatusCode::SERVICE_UNAVAILABLE);
+    tokio::time::sleep(ownhealth::app::KEYRING_CHECK_TTL + std::time::Duration::from_millis(200)).await;
     assert_eq!(call(&app, get("/readyz")?).await?.0, StatusCode::OK);
+    assert_eq!(call(&app, get("/healthz")?).await?.0, StatusCode::OK);
+    Ok(())
+}
+
+/// Many probes at once all pass, and their keyring checks leave nothing but the lock file in the
+/// folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_probes_pass_and_leave_only_the_lock_file() -> R {
+    let db = TestDb::empty().await?;
+    ownhealth_core::migrate::migrate_embedded(&db.pool).await?;
+    let dir = tempfile::tempdir()?;
+    let rt = runtime(&db, dir.path(), false).await?;
+    let app = build_app(rt.clone());
+    let probes: Vec<_> = (0..16)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move { call(&app, get("/readyz")?).await.map(|(s, _, _)| s) })
+        })
+        .collect();
+    for probe in probes {
+        assert_eq!(probe.await??, StatusCode::OK);
+    }
+    let left: Vec<String> = std::fs::read_dir(rt.settings.keyring_path())?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, vec![".keyring.lock".to_string()]);
     Ok(())
 }
 

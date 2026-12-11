@@ -20,7 +20,7 @@ openssl rand -hex 48     # paste as OWNHEALTH_SECRET_KEY in .env
 mkdir -m 700 secrets && openssl rand -base64 32 | tr -d '\n' > secrets/secrets_key && chmod 644 secrets/secrets_key
                          # seals every profile's files and inbox secrets: keep a copy with your backups
 mkdir -p inbox keyring/ownhealth   # the watched folder, and the profile keys: never version keyring/
-docker compose run --rm --no-deps --user 0 --entrypoint sh app -c 'chown 10001:10001 /inbox /keyring && chmod 700 /keyring'
+docker compose run --rm --no-deps --user 0 --entrypoint sh app -c 'chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring'
                          # the app runs as user 10001: this gives it both folders. It works on Linux,
                          # Docker Desktop and colima, where `sudo chown` on the Mac never reaches the VM
 docker compose up -d
@@ -36,10 +36,10 @@ Check that it runs:
 
 ```sh
 docker compose ps -a                     # app and db: healthy; admin: exited (0)
-curl -s http://localhost:8080/healthz    # {"status":"ok","version":"..."}
+curl -s http://localhost:8080/readyz     # {"status":"ready"}
 ```
 
-When the app cannot keep the profile keys, `/healthz` answers 503 `keyring_unusable` and names the fix, for example a `keyring/ownhealth` folder that another user owns or that others may write. Run the `chown` command above again, then `docker compose restart app`. Until then, uploads fail with a message that the administrator must act.
+When the app cannot keep the profile keys, for example because another user owns the `keyring/ownhealth` folder or others may write it, `/readyz` answers 503 `keyring_unusable` and `docker compose ps` shows the app as unhealthy. `docker compose logs app` names the folder and the cause. Run the `chown` command above again, then `docker compose restart app`. Until then, the app still shows your records, and uploads fail with a message that the administrator must act.
 
 `admin` is a one-shot container: it runs the migrations as the database owner `ownhealth`, gives the app its own role `ownhealth_app`, and exits. The app connects as `ownhealth_app`, which can add to the audit log but not change or delete it.
 
@@ -80,7 +80,7 @@ To see every screen with data before you import your own, start a throwaway copy
 
 ```sh
 mkdir -p keyring/ownhealth-demo
-docker compose -p ownhealth-demo run --rm --no-deps --user 0 --entrypoint sh app -c 'chown 10001:10001 /inbox /keyring && chmod 700 /keyring'
+docker compose -p ownhealth-demo run --rm --no-deps --user 0 --entrypoint sh app -c 'chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring'
 OWNHEALTH_DEMO=1 OWNHEALTH_DEV_AUTH=1 OWNHEALTH_HTTP_PORT=8081 docker compose -p ownhealth-demo up -d
 ```
 
