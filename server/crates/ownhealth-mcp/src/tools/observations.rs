@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use ownhealth_core::access::Permission;
 use ownhealth_core::issuer::{
@@ -388,7 +388,9 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
     insert_some(&mut out, "canonical", canonical);
     insert_some(&mut out, "range", range_of(r));
     insert_some(&mut out, "flag", opt_str(r.interpretation.as_deref()));
-    insert_some(&mut out, "date", json!(py_date(&r.effective_at.date_naive())));
+    // the clinical day the result belongs to, where it was taken: an exact reading at 00:30+02:00
+    // is that day's, not the UTC day before it
+    insert_some(&mut out, "date", json!(py_date(&r.local_date())));
     insert_some(&mut out, "lab", lab);
     insert_some(&mut out, "draw_id", draw_id);
     insert_some(&mut out, "src", json!(r.src_id));
@@ -403,30 +405,60 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
     out
 }
 
-fn parse_day(value: Option<&str>, end: bool) -> ToolResult<Option<DateTime<Utc>>> {
+fn parse_day(value: Option<&str>) -> ToolResult<Option<NaiveDate>> {
     let Some(v) = value.filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    let d = parse_iso_date(v)
-        .ok_or_else(|| ToolError::fix("bad_input", format!("'{v}' is not an ISO date."), "Use YYYY-MM-DD."))?;
-    let t = if end { end_of_day(d) } else { start_of_day(d) };
-    Ok(Some(t.with_timezone(&Utc)))
+    parse_iso_date(v)
+        .map(Some)
+        .ok_or_else(|| ToolError::fix("bad_input", format!("'{v}' is not an ISO date."), "Use YYYY-MM-DD.").into())
 }
 
+/// A window of clinical days, both ends inclusive: the one window every observation read, filter,
+/// bucket and coverage count of these tools uses. A result belongs to its local day
+/// ([`Observation::local_date`]), never to the UTC day of its instant, so a reading at 00:30+02:00
+/// is found, shown and bucketed on the day it was taken, as `list_records` shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Days {
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+}
+
+impl Days {
+    pub fn contains(&self, day: NaiveDate) -> bool {
+        self.from.is_none_or(|f| day >= f) && self.to.is_none_or(|t| day <= t)
+    }
+
+    /// Instants that hold every row of the window whatever its UTC offset (up to 14 hours either
+    /// way), for the store read; [`Days::contains`] then decides by the local day.
+    fn instants(&self) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        let margin = Duration::hours(14);
+        (
+            self.from.map(|d| start_of_day(d).with_timezone(&Utc) - margin),
+            self.to.map(|d| end_of_day(d).with_timezone(&Utc) + margin),
+        )
+    }
+
+    /// The window's days, both ends counted; None when it is open at the start.
+    pub fn len(&self) -> Option<i64> {
+        Some((self.to? - self.from?).num_days() + 1)
+    }
+}
+
+/// The first day of a `P<n>[DMY]` window ending on `as_of`. Months and years go back by calendar
+/// months: the day stays, and only a month too short for it ends on its own last day
+/// (31 March minus one month is 28 or 29 February; minus three years is 31 March).
 fn window_start(window: &str, as_of: NaiveDate) -> Option<NaiveDate> {
     if window == "all" {
         return None;
     }
     let m = WINDOW_RE.captures(window)?;
-    let n: i64 = m[1].parse().ok()?;
-    if &m[2] == "D" {
-        return as_of.checked_sub_signed(Duration::try_days(n)?);
+    let n: u32 = m[1].parse().ok()?;
+    match &m[2] {
+        "D" => as_of.checked_sub_signed(Duration::try_days(i64::from(n))?),
+        "M" => as_of.checked_sub_months(Months::new(n)),
+        _ => as_of.checked_sub_months(Months::new(n.checked_mul(12)?)),
     }
-    let months = n * if &m[2] == "Y" { 12 } else { 1 };
-    let total = i64::from(as_of.year()) * 12 + i64::from(as_of.month0()) - months;
-    let y = total.div_euclid(12);
-    let mo = total.rem_euclid(12);
-    NaiveDate::from_ymd_opt(i32::try_from(y).ok()?, u32::try_from(mo + 1).ok()?, as_of.day().min(28))
 }
 
 fn slug_of(name: &str) -> String {
@@ -527,11 +559,11 @@ async fn resolve(
 async fn visible_rows(
     call: &mut Call<'_>,
     groups: &BTreeSet<String>,
-    since: Option<DateTime<Utc>>,
-    until: Option<DateTime<Utc>>,
+    days: Days,
     categories: &[&str],
 ) -> ToolResult<(Vec<Observation>, Value)> {
     let pid = call.profile_id()?;
+    let (since, until) = days.instants();
     let q = ObservationQuery {
         since,
         until,
@@ -543,7 +575,7 @@ async fn visible_rows(
     let mut sensitive = 0i64;
     let mut by_scope: BTreeSet<String> = BTreeSet::new();
     for r in rows {
-        if !groups.contains(&r.alias_group) {
+        if !groups.contains(&r.alias_group) || !days.contains(r.local_date()) {
             continue;
         }
         let cat = obs_category(&r.category);
@@ -701,6 +733,27 @@ async fn rollups(
     Ok((days, withheld))
 }
 
+/// The last day of a window: `to`, never past the day of an as_of the caller asked for. A window
+/// never reaches past the answer's as_of, so what was not yet measured then is not shown. Without
+/// an as_of the current view keeps every day up to its pinned instant.
+fn clamp_to_as_of(call: &Call<'_>, to: Option<NaiveDate>) -> Option<NaiveDate> {
+    if call.arg_str("as_of").is_none_or(str::is_empty) {
+        return to;
+    }
+    Some(to.map_or(call.as_of.day, |to| to.min(call.as_of.day)))
+}
+
+/// A daily wearable rollup keeps no earlier versions: a later import or backfill rewrites its day.
+/// An answer pinned to an earlier as_of says so instead of claiming a snapshot it cannot rebuild.
+fn wearable_snapshot_limit(call: &Call<'_>, limitations: &mut Vec<Value>) {
+    if call.arg_str("as_of").is_some_and(|a| !a.is_empty()) {
+        limitations.push(json!(
+            "Wearable days are read as stored now: as_of limits which days are shown, but a later import \
+             can have changed a shown day's value."
+        ));
+    }
+}
+
 /// `withheld.vendor_terms`: days a withheld provider holds, set only when there are some, so an answer
 /// without them keeps the shape it always had.
 fn add_vendor_terms(withheld: &mut Value, days: usize) {
@@ -732,14 +785,16 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     } else {
         vec![category.as_str()]
     };
-    let since = parse_day(call.arg_str("from"), false)?;
-    let until = parse_day(call.arg_str("to"), true)?;
+    let window = Days {
+        from: parse_day(call.arg_str("from"))?,
+        to: clamp_to_as_of(call, parse_day(call.arg_str("to"))?),
+    };
     let mut limitations: Vec<Value> = Vec::new();
     let query = call.arg_str("query").map(str::to_string);
     let loinc = call.arg_str("loinc").map(str::to_string);
 
     let (groups, mut resolved) = resolve(call, query.as_deref(), loinc.as_deref()).await?;
-    let (mut rows, mut withheld) = visible_rows(call, &groups, since, until, &categories).await?;
+    let (mut rows, mut withheld) = visible_rows(call, &groups, window, &categories).await?;
     if call.args.get("flagged_only").and_then(Value::as_bool).unwrap_or(false) {
         rows.retain(|r| r.interpretation.as_deref().is_some_and(|i| FLAGGED.contains(&i)));
     }
@@ -798,19 +853,20 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
                 *a = set.into_iter().map(Value::String).collect();
             }
         } else if let Some(metric) = metric {
-            let until_day = match until {
-                Some(u) => u.date_naive(),
-                None => call.as_of.at.map_or(call.as_of.day, |a| a.date_naive()),
-            };
             let (days, vendor_terms) = rollups(
                 call,
                 &metric,
-                since.map(|s| s.date_naive()),
-                until_day,
+                window.from,
+                window
+                    .to
+                    .unwrap_or_else(|| call.as_of.at.map_or(call.as_of.day, |a| a.date_naive())),
                 !full,
                 &mut limitations,
             )
             .await?;
+            if !days.is_empty() {
+                wearable_snapshot_limit(call, &mut limitations);
+            }
             add_vendor_terms(&mut withheld, vendor_terms);
             for d in days {
                 let mut row = Map::from_iter([
@@ -1140,11 +1196,15 @@ fn dec_f64(d: &Decimal) -> f64 {
 }
 
 pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let window = call.arg_str("window").unwrap_or("P3Y").to_string();
+    let period = call.arg_str("window").unwrap_or("P3Y").to_string();
     let mut resolution = call.arg_str("resolution").unwrap_or("auto").to_string();
     let code = call.arg_str("code").unwrap_or_default().to_string();
     let until = call.as_of.day;
-    let since = window_start(&window, until);
+    let since = window_start(&period, until);
+    let window = Days {
+        from: since,
+        to: clamp_to_as_of(call, None),
+    };
     let mut limitations: Vec<Value> = Vec::new();
     let withheld: Option<Value>;
     let is_loinc = LOINC_RE.is_match(&code);
@@ -1157,8 +1217,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
     if metric.is_some() && glucose_by_name(&code) {
         // a lab glucose of that name comes first; the CGM answers only when there is none
         let (groups, _) = resolve(call, Some(&code), None).await?;
-        let since_dt = since.map(|s| start_of_day(s).with_timezone(&Utc));
-        if !visible_rows(call, &groups, since_dt, None, &["lab", "vital"])
+        if !visible_rows(call, &groups, window, &["lab", "vital"])
             .await?
             .0
             .is_empty()
@@ -1177,6 +1236,9 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             .into());
         }
         let (days, vendor_terms) = rollups(call, &metric, since, until, false, &mut limitations).await?;
+        if !days.is_empty() {
+            wearable_snapshot_limit(call, &mut limitations);
+        }
         // a summed metric's point is the day total; its readings' extremes are not on that scale
         let summed = ownhealth_ingest_structured::wearables::metric(&metric).agg == "sum";
         let raw: Vec<Pt> = days
@@ -1206,11 +1268,17 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             .into();
         }
         let points = aggregate(&raw, &resolution);
-        let window_days = span.max(1);
+        // days with data out of the window's days, both ends counted: a window "all" starts on the
+        // first day with data, so yesterday with data and today without is half covered, not whole
+        let covered = Days {
+            from: since.or_else(|| raw.iter().map(|p| p.date).min()),
+            to: Some(until),
+        };
+        let window_days = covered.len().unwrap_or(1).max(1);
         let coverage = if raw.is_empty() {
             0
         } else {
-            let distinct: HashSet<NaiveDate> = raw.iter().map(|p| p.date).collect();
+            let distinct: HashSet<NaiveDate> = raw.iter().map(|p| p.date).filter(|d| covered.contains(*d)).collect();
             py_round_int(100.0 * distinct.len() as f64 / window_days as f64)
         };
         let series: Vec<(NaiveDate, f64)> = points
@@ -1248,8 +1316,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         } else {
             resolve(call, Some(&code), None).await?
         };
-        let since_dt = since.map(|s| start_of_day(s).with_timezone(&Utc));
-        let (mut rows, mut w) = visible_rows(call, &groups, since_dt, None, &["lab", "vital"]).await?;
+        let (mut rows, mut w) = visible_rows(call, &groups, window, &["lab", "vital"]).await?;
         if !call.has("read:records")
             && let Some(Value::Array(a)) = w.get_mut("by_scope")
             && !a.iter().any(|v| v == "records")
@@ -1413,7 +1480,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
                 .zip(&cans)
                 .filter(|(r, _)| r.value_cmp.is_none())
                 .map(|(r, c)| Pt {
-                    date: r.effective_at.date_naive(),
+                    date: r.local_date(),
                     v: in_unit(c).map(|d| dec_f64(&d)),
                     lo: None,
                     hi: None,
@@ -1548,10 +1615,17 @@ mod tests {
     }
 
     #[test]
-    fn window_start_clamps_the_day() {
+    fn window_start_goes_back_by_calendar_months() {
         let d = NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
         assert_eq!(window_start("P1M", d), NaiveDate::from_ymd_opt(2026, 2, 28));
-        assert_eq!(window_start("P3Y", d), NaiveDate::from_ymd_opt(2023, 3, 28));
+        assert_eq!(window_start("P3Y", d), NaiveDate::from_ymd_opt(2023, 3, 31));
+        // only a month too short for the day ends on its own last day, leap years included
+        let leap = NaiveDate::from_ymd_opt(2024, 3, 31).unwrap();
+        assert_eq!(window_start("P1M", leap), NaiveDate::from_ymd_opt(2024, 2, 29));
+        let feb29 = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        assert_eq!(window_start("P1Y", feb29), NaiveDate::from_ymd_opt(2023, 2, 28));
+        assert_eq!(window_start("P4Y", feb29), NaiveDate::from_ymd_opt(2020, 2, 29));
+        assert_eq!(window_start("P2M", NaiveDate::from_ymd_opt(2026, 7, 31).unwrap()), NaiveDate::from_ymd_opt(2026, 5, 31));
         assert_eq!(window_start("P10D", d), NaiveDate::from_ymd_opt(2026, 3, 21));
         assert_eq!(window_start("all", d), None);
     }
@@ -1627,6 +1701,24 @@ mod tests {
         assert_eq!(stats["max"], json!(4.0));
         // no points: the stats stay as they were
         assert_eq!(stats_follow_points(json!({"n": 0}), &[], "value"), json!({"n": 0}));
+    }
+
+    #[test]
+    fn a_window_counts_both_ends_and_reads_local_days() {
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let w = Days {
+            from: Some(d(5, 2)),
+            to: Some(d(5, 2)),
+        };
+        assert_eq!(w.len(), Some(1));
+        assert!(w.contains(d(5, 2)) && !w.contains(d(5, 1)) && !w.contains(d(5, 3)));
+        assert_eq!(Days { from: Some(d(5, 1)), to: Some(d(5, 7)) }.len(), Some(7));
+        assert_eq!(Days { from: None, to: Some(d(5, 7)) }.len(), None);
+        // the store read holds a reading taken on 2 May anywhere on Earth (UTC-12 to UTC+14)
+        let (since, until) = w.instants();
+        let early = chrono::DateTime::parse_from_rfc3339("2026-05-02T00:00:00+14:00").unwrap();
+        let late = chrono::DateTime::parse_from_rfc3339("2026-05-02T23:59:59-12:00").unwrap();
+        assert!(since.unwrap() <= early && late <= until.unwrap());
     }
 
     #[test]

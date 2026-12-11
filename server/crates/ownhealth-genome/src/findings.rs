@@ -150,10 +150,12 @@ pub fn withheld_reason(row: &FindingRow, gate: &Gate) -> Option<&'static str> {
 }
 
 /// Every finding row of the profile visible at as_of, with its dataset's columns, ungated.
+/// `known_at` is the instant the answer reads the store as of ([`as_of_bound`] for a whole day);
+/// None reads the current rows.
 pub async fn visible_rows(
     conn: &mut PgConnection,
     profile_id: Uuid,
-    as_of: Option<NaiveDate>,
+    known_at: Option<DateTime<Utc>>,
 ) -> Result<Vec<FindingRow>> {
     let sql = format!(
         "select f.id, f.dataset_id, f.fact_id, f.category, f.gene, f.rsid, f.hgvs, f.diplotype, f.phenotype, \
@@ -165,7 +167,7 @@ pub async fn visible_rows(
     );
     Ok(sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
         .bind(profile_id)
-        .bind(as_of_bound(as_of))
+        .bind(known_at)
         .fetch_all(conn)
         .await?)
 }
@@ -197,7 +199,7 @@ pub struct DatasetRow {
 pub async fn current_datasets(
     conn: &mut PgConnection,
     profile_id: Uuid,
-    as_of: Option<NaiveDate>,
+    known_at: Option<DateTime<Utc>>,
 ) -> Result<Vec<DatasetRow>> {
     Ok(sqlx::query_as::<_, DatasetRow>(
         "select id, sample_id, assay, build, owngenome_version, db_versions, src_id, imported_at, assay_detail, \
@@ -211,7 +213,7 @@ pub async fn current_datasets(
          cast($2 as timestamptz)) end) order by imported_at desc, id",
     )
     .bind(profile_id)
-    .bind(as_of_bound(as_of))
+    .bind(known_at)
     .fetch_all(conn)
     .await?)
 }
@@ -833,7 +835,10 @@ pub async fn collect_findings(
     gene: Option<&str>,
     min_evidence: &str,
     as_of: Option<NaiveDate>,
+    known_at: Option<DateTime<Utc>>,
 ) -> Result<Findings> {
+    // the store as it stood at the exact instant asked for, else at the end of the as_of day
+    let known_at = known_at.or_else(|| as_of_bound(as_of));
     if !EVIDENCE.contains(&min_evidence) {
         return Err(Error::Invalid(format!(
             "min_evidence must be one of {}",
@@ -848,7 +853,7 @@ pub async fn collect_findings(
             py_tuple(&CATEGORIES)
         )));
     }
-    let datasets = current_datasets(&mut *conn, profile_id, as_of).await?;
+    let datasets = current_datasets(&mut *conn, profile_id, known_at).await?;
     let mut result = Findings {
         db_versions: json!({}),
         ..Default::default()
@@ -874,7 +879,7 @@ pub async fn collect_findings(
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
 
     let mut shown = Vec::new();
-    for r in dedupe(visible_rows(&mut *conn, profile_id, as_of).await?) {
+    for r in dedupe(visible_rows(&mut *conn, profile_id, known_at).await?) {
         if !ids.contains(&r.dataset_id) {
             continue;
         }
@@ -1077,9 +1082,9 @@ pub async fn pgx_for_drug_with(
         .iter()
         .map(|g| g.to_uppercase())
         .collect();
-    let datasets = current_datasets(&mut *conn, profile_id, as_of).await?;
+    let datasets = current_datasets(&mut *conn, profile_id, as_of_bound(as_of)).await?;
     let ids: HashSet<Uuid> = datasets.iter().map(|d| d.id).collect();
-    let rows: Vec<FindingRow> = dedupe(visible_rows(&mut *conn, profile_id, as_of).await?)
+    let rows: Vec<FindingRow> = dedupe(visible_rows(&mut *conn, profile_id, as_of_bound(as_of)).await?)
         .into_iter()
         .filter(|r| ids.contains(&r.dataset_id) && (r.category == "pgx" || r.category == "hla") && !r.sensitive)
         .collect();
