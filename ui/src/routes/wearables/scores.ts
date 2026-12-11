@@ -75,16 +75,20 @@ export function measurementDays(days: number, span: number): number {
 }
 
 /**
- * Whether the newest sample of any device is older than the first day the measurement charts show: then
- * every chart is empty although the devices have data. The server's series are UTC calendar days (one
- * per day of the read) and a chart shows the last `days` of them, so the newest sample's UTC day is
- * compared with the first shown day, not with a rolling count of hours.
+ * The newest measurement day of the charts when it is before the first day they show, else null: then
+ * every chart is empty although the devices have data, and the page names that day. The server rolls
+ * samples up into the device's local calendar days, so the charts' own newest day buckets (each entry's
+ * `latest_date`) are compared with the first shown day, never a sample's UTC instant.
  */
-export function newestBeforeWindow(newest: string | null, series: readonly { date: string }[], days: number): boolean {
-	const at = newest == null ? NaN : Date.parse(newest);
-	if (Number.isNaN(at) || !series.length || days < 1) return false;
+export function newestDayBeforeWindow(
+	metrics: readonly { latest_date: string | null; series: readonly { date: string }[] }[],
+	days: number
+): string | null {
+	const series = metrics[0]?.series ?? [];
+	if (!series.length || days < 1) return null;
 	const first = series[Math.max(0, series.length - days)].date;
-	return new Date(at).toISOString().slice(0, 10) < first;
+	const newest = metrics.map((m) => m.latest_date ?? '').sort().at(-1) ?? '';
+	return newest && newest < first ? newest : null;
 }
 
 /** The part of a summary entry that the HRV window rule reads. */
