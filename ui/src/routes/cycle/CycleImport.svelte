@@ -90,7 +90,8 @@
 <section class="card import" aria-labelledby="cy-import">
 	<div class="p2row head">
 		<h2 id="cy-import">{t('cy_import')}</h2>
-		<a class="btn sm" href={exportUrl(profile)} download="cycle.csv">{t('cy_export')}</a>
+		<!-- the server names the file: cycle.csv, or cycle.zip when the export is split into parts -->
+		<a class="btn sm" href={exportUrl(profile)} download>{t('cy_export')}</a>
 	</div>
 	<p class="muted">{t('cy_import_intro')}</p>
 	{#if canWrite}

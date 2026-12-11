@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { CycleEntry, CyclePeriod, ImportPlan } from '../src/lib/api/cycle.ts';
 import {
@@ -185,4 +186,12 @@ test('two rows may not both change one stored record', () => {
 	assert.deepEqual(replaceClashes(plan, { 2: 'replace', 3: 'replace' }), [[2, 3]]);
 	assert.deepEqual(replaceClashes(plan, { 5: 'replace' }), [[4, 5]]);
 	assert.deepEqual(replaceClashes(plan, { 5: 'keep' }), []);
+});
+
+test('the download link lets the server name the file, so a split export keeps its .zip name', () => {
+	const source = readFileSync(new URL('../src/routes/cycle/CycleImport.svelte', import.meta.url), 'utf8');
+	const link = source.match(/<a [^>]*href=\{exportUrl\(profile\)\}[^>]*>/)?.[0];
+	assert.ok(link, 'the export link is there');
+	assert.match(link, /\sdownload(?=[\s>])/, 'it downloads');
+	assert.doesNotMatch(link, /download=/, 'with no fixed file name');
 });

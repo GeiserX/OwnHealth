@@ -142,3 +142,26 @@ test('another profile never keeps the previous profile\'s file', async ({ page, 
 		expect(deleted.ok(), await deleted.text()).toBe(true);
 	}
 });
+
+test('the download keeps the name the server gives it: cycle.csv, or cycle.zip once it is split', async ({ page, profile }) => {
+	await create(page, profile + '/cycle', { date: '2025-10-02', flow: 'light', pain: null, symptoms: [], note: null });
+	await page.goto('/?lang=en');
+	await page.getByRole('link', { name: 'Cycle', exact: true }).click();
+	const card = page.getByRole('region', { name: 'Import and download' });
+	const download = async () => {
+		const [file] = await Promise.all([page.waitForEvent('download'), card.getByRole('link', { name: 'Download as CSV' }).click()]);
+		return file.suggestedFilename();
+	};
+	expect(await download()).toBe('cycle.csv');
+
+	// More days than one import file holds: the server splits the export into a zip of parts.
+	const day = (i: number) => new Date(Date.UTC(2005, 0, 1) + i * 86_400_000).toISOString().slice(0, 10);
+	for (const first of [0, 2600]) {
+		const csv = ['date,flow'].concat(Array.from({ length: 2600 }, (_, i) => `${day(first + i)},light`)).join('\n');
+		const plan = await page.request.post(profile + '/cycle/import/preview', { data: { csv, filename: 'synthetic-days.csv' } });
+		expect(plan.status(), await plan.text()).toBe(200);
+		const { fingerprint } = await plan.json();
+		await create(page, profile + '/cycle/import', { csv, filename: 'synthetic-days.csv', fingerprint });
+	}
+	expect(await download()).toBe('cycle.zip');
+});
