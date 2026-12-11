@@ -11,6 +11,7 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import CoupleCarrierCard from '#lib/components/CoupleCarrierCard.svelte';
 	import GenomeComparisons from './GenomeComparisons.svelte';
+	import GenomeDeliveries from './GenomeDeliveries.svelte';
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { day, plain } from '#lib/components/pages2/fmt';
@@ -323,6 +324,12 @@
 {#if !gen.error && g && prof}
 	{#key prof.slug}
 		<GenomeComparisons profile={prof.slug} rev={g} datasetSource={ds?.src} bind:release={comparisonRelease} />
+	{/key}
+{/if}
+<!-- A delivery can be recorded before any genome is imported from it. -->
+{#if prof && !denied}
+	{#key prof.slug}
+		<GenomeDeliveries profile={prof.slug} />
 	{/key}
 {/if}
 

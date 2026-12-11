@@ -754,6 +754,81 @@ export interface GenomeEvents {
 	rerun?: Localized;
 }
 
+/** One file of a genome delivery (GET /profiles/{p}/genome/deliveries). Never carries a path. */
+export interface GenomeAsset {
+	id: Uuid;
+	role: string;
+	label: string | null;
+	parent_id: Uuid | null;
+	byte_size: number | null;
+	sha256: string | null;
+	storage: 'managed' | 'reference' | 'unavailable';
+	/** reference: the configured root's name. */
+	root: string | null;
+	document_id: Uuid | null;
+	dataset_id: Uuid | null;
+	dataset_file: string | null;
+	pipeline_version: string | null;
+	reference_version: string | null;
+	verification_state: 'unchecked' | 'verified' | 'size_mismatch' | 'checksum_mismatch' | 'missing' | 'unreachable';
+	integrity: 'verified' | 'unchecked' | 'problem' | 'unavailable';
+	verified_at: string | null;
+	checking: boolean;
+	src: string;
+	recorded_at: string;
+}
+
+export interface GenomeDelivery {
+	id: Uuid;
+	revision_id: Uuid;
+	revisions: number;
+	sample_id: string;
+	assay: string;
+	supplier: string;
+	build: string;
+	/** YYYY-MM-DD, YYYY-MM or YYYY, as precise as the lab said. */
+	received_on: string | null;
+	received_precision: 'day' | 'month' | 'year' | null;
+	revision: string | null;
+	source_ref: string | null;
+	src: string;
+	recorded_at: string;
+	integrity: Record<GenomeAsset['integrity'], number>;
+	assets: GenomeAsset[];
+	datasets: { id: Uuid; assay: string; build: string; status: string; imported_at: string; src_id: string }[];
+}
+
+export interface GenomeDeliveries {
+	deliveries: GenomeDelivery[];
+	withheld: { raw: number; sensitive: number; minor_rule: number };
+	/** Owner (or guardian of a minor): may import, check and retract. */
+	can_manage: boolean;
+	/** Names of the folders OwnHealth may read files from; managers only. */
+	roots: string[];
+}
+
+export interface GenomeDeliveryReview {
+	manifest_sha256: string;
+	profile: { slug: string; display_name: string };
+	delivery: { sample_id: string; assay: string; supplier: string; build: string; revision: string | null; source_ref: string | null };
+	received_on: string | null;
+	files: {
+		key: string;
+		role: string;
+		label: string | null;
+		size: number | null;
+		sha256: string | null;
+		parent: string | null;
+		storage: GenomeAsset['storage'];
+		managed_by: 'document' | 'dataset' | null;
+		root: string | null;
+		found: boolean | null;
+		size_matches: boolean | null;
+	}[];
+	datasets: { id: Uuid; assay: string; build: string; sample_id: string; status: string; imported_at: string; suggested: boolean }[];
+	problems: { code: string; key?: string }[];
+}
+
 export interface GenomeView {
 	dataset: {
 		assay: string;

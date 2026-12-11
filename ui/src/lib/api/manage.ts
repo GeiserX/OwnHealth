@@ -12,6 +12,8 @@ import type {
 	DocumentDetail,
 	DocumentSummary,
 	DrugCheckView,
+	GenomeDeliveries,
+	GenomeDeliveryReview,
 	GenomeEvents,
 	GenomeView,
 	Household,
@@ -125,6 +127,15 @@ export const getGenomeEvents = (profile: string) => get<GenomeEvents>(`${p(profi
 /** Needs a fresh step-up (withStepUp). */
 export const setGenomeConsent = (profile: string, body: { ui?: boolean; agents?: boolean }) =>
 	post<{ ui: boolean; agents: boolean }>(`${p(profile)}/genome/consent`, body);
+export const getGenomeDeliveries = (profile: string) => get<GenomeDeliveries>(`${p(profile)}/genome/deliveries`);
+/** Needs a fresh step-up (withStepUp). `manifest`: the delivery manifest's JSON text. */
+export const reviewGenomeDelivery = (profile: string, manifest: string) =>
+	post<GenomeDeliveryReview>(`${p(profile)}/genome/deliveries/review`, { manifest });
+/** Needs a fresh step-up (withStepUp). */
+export const importGenomeDelivery = (profile: string, manifest: string, dataset_ids: Uuid[]) =>
+	post<{ id: Uuid }>(`${p(profile)}/genome/deliveries`, { manifest, dataset_ids });
+export const checkGenomeDelivery = (profile: string, id: Uuid) =>
+	post<{ files: number; queued: number }>(`${p(profile)}/genome/deliveries/${id}/verify`, {});
 export const lookupVariant = (profile: string, rsid: string) => get<Record<string, unknown>>(`${p(profile)}/genome/variant`, { rsid });
 
 export const getDrugCheckView = (profile: string, drug: string, lang?: string) =>
