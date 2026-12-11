@@ -92,6 +92,103 @@ pub fn scope_missing() -> ToolError {
     )
 }
 
+/// What a profile grant that may not write is called in `needs` and `missing`.
+pub const WRITE_GRANT: &str = "write access to the profile";
+
+/// `scope_missing` that names what the call needs and what this token lacks of it, as v1 tools do.
+/// `needs` is read as all of them unless `any` is set.
+pub fn scope_missing_for(needs: &[&str], missing: &[&str], any: bool) -> ToolError {
+    let joiner = if any { " or " } else { " and " };
+    let message = if missing.is_empty() {
+        "This token does not have the required permissions.".to_string()
+    } else {
+        format!(
+            "This token does not have the required permissions: missing {}.",
+            missing.join(", ")
+        )
+    };
+    ToolError::fix(
+        SCOPE_MISSING,
+        message,
+        format!(
+            "Needs {}. Ask the profile's owner for a token with that access.",
+            needs.join(joiner)
+        ),
+    )
+    .with("needs", json!(needs))
+    .with("missing", json!(missing))
+}
+
+/// `scope_missing_for` from a permission: each of `needs` the permission does not hold.
+pub fn scope_missing_on(perm: &Permission, needs: &[&str]) -> ToolError {
+    let missing: Vec<&str> = needs
+        .iter()
+        .copied()
+        .filter(|scope| match *scope {
+            WRITE_GRANT => !perm.can("write"),
+            "read:sensitive" => !perm.has("read:sensitive"),
+            other => !perm.has(other),
+        })
+        .collect();
+    scope_missing_for(needs, &missing, false)
+}
+
+/// `bad_input` that names the argument at fault (`fields.conditions.0.condition_kind`) and why.
+/// `allowed` lists the accepted values of a closed set.
+pub fn bad_input_at(path: &str, reason: &str, allowed: Option<&[Value]>) -> ToolError {
+    let place = if path.is_empty() { "arguments" } else { path };
+    let mut fix = "Check the tool's input schema.".to_string();
+    if let Some(values) = allowed {
+        let shown: Vec<String> = values
+            .iter()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+            .collect();
+        fix = format!("Use one of: {}.", shown.join(", "));
+    }
+    let mut error = ToolError::fix(BAD_INPUT, format!("Invalid {place}: {reason}"), fix).with("field", json!(place));
+    if let Some(values) = allowed {
+        error = error.with("allowed", json!(values));
+    }
+    error
+}
+
+/// A core validation error (`relationship: unknown code "x"`) as `bad_input` under `prefix`
+/// (`fields`); any other error stays as it is.
+pub fn invalid_field(prefix: &str, error: Error) -> crate::tools::Fail {
+    match error {
+        Error::Invalid(message) => {
+            let (field, reason) = message.split_once(": ").unwrap_or(("", message.as_str()));
+            let path = match (prefix.is_empty(), field.is_empty()) {
+                (_, true) => prefix.to_string(),
+                (true, false) => field.to_string(),
+                (false, false) => format!("{prefix}.{field}"),
+            };
+            bad_input_at(&path, reason, None).into()
+        }
+        other => other.into(),
+    }
+}
+
+/// A LOINC code as an agent may write it (`LOINC:8480-6`, `loinc:8480-6`, `8480-6`, with spaces
+/// around it) as OwnHealth stores it (`8480-6`); None when it is not a LOINC code. Every tool that
+/// takes a LOINC code reads it through this.
+pub fn loinc(value: &str) -> Option<String> {
+    let v = value.trim();
+    let bare = match v.get(..6) {
+        Some(head) if head.eq_ignore_ascii_case("loinc:") => v[6..].trim_start(),
+        _ => v,
+    };
+    let (num, check) = bare.split_once('-')?;
+    let ok = (1..=7).contains(&num.len())
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && check.len() == 1
+        && check.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| bare.to_string())
+}
+
+/// The JSON Schema pattern [`loinc`] accepts, for tool input schemas.
+pub const LOINC_PATTERN: &str = r"^\s*([Ll][Oo][Ii][Nn][Cc]:\s*)?[0-9]{1,7}-[0-9]\s*$";
+
 pub fn stale_version() -> ToolError {
     ToolError::fix(
         STALE_VERSION,
@@ -153,6 +250,11 @@ pub fn profile_handle(secret: &str, principal: &Principal, perm: &Permission) ->
     }
 }
 
+/// The profile's handle whatever the token's own mode, for an answer a call made minimal.
+pub fn minimal_profile_handle(secret: &str, principal: &Principal, perm: &Permission) -> String {
+    handle(secret, principal, "profile", perm.profile.id)
+}
+
 pub fn profile_source(secret: &str, principal: &Principal, profile: Uuid) -> String {
     handle(secret, principal, "src_profile", profile)
 }
@@ -199,7 +301,11 @@ pub async fn require_profile(
         return access::accessible_profiles(conn, principal)
             .await?
             .into_iter()
-            .find(|p| p.has_ordinary_grant && profile_handle(secret, principal, p) == name)
+            .find(|p| {
+                p.has_ordinary_grant
+                    && (profile_handle(secret, principal, p) == name
+                        || minimal_profile_handle(secret, principal, p) == name)
+            })
             .map(|p| p.own_only())
             .ok_or_else(|| profile_not_granted().into());
     }

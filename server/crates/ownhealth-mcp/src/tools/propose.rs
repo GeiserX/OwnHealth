@@ -32,14 +32,14 @@ use crate::gate::{self, READ_SCOPES};
 use crate::limits::MAX_PROPOSAL_ROWS;
 use crate::services::ProposedRow;
 
-const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
+pub(super) const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
 
 #[allow(clippy::unwrap_used)]
 // These validation patterns are source literals.
 static SRC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^src_[a-z0-9_]+$").unwrap());
 #[allow(clippy::unwrap_used)]
 static DOC_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^doc_(?:\d{4}-\d{2}-\d{2}|undated)_([0-9a-f]{8})$").unwrap());
+    LazyLock::new(|| Regex::new(r"^doc_(?:\d{4}-\d{2}-\d{2}|undated|redacted)_([0-9a-f]{8})$").unwrap());
 #[allow(clippy::unwrap_used)]
 static FINDING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^f_[0-9a-f]{4,16}$").unwrap());
 
@@ -65,11 +65,15 @@ fn schema() -> Value {
 pub static SPEC: ToolSpec = ToolSpec {
     name: "propose",
     title: "Propose a change for review",
-    description: "The only way to write. Propose observations read from a document (with doc_id, page and value), a \
-note, a genome finding status change, or a medication start, stop or change. OwnHealth checks each \
-row (code, unit, plausibility, the value grounded on the page) and puts the proposal in the review \
-queue; nothing is saved until a person confirms it. Rows that fail a check are still queued and marked. \
-List in based_on the src or doc ids you read. Never propose a value that is not on the page.",
+    description: "Propose, for a person to review, one of four things: observations read off a stored document \
+(kind observations, with doc_id, page, bbox and value), a note (kind note), a genome finding status (kind \
+finding_status), or a medication start, stop or change (kind medication). OwnHealth checks each row (code, \
+unit, plausibility, the value grounded on the page) and queues the proposal; rows that fail a check are \
+still queued and marked. To add, correct or retract any other record (conditions, allergies, \
+immunizations, procedures, visits, appointments, supplement plans, family history, or one observation \
+by its record id), use propose_change. Nothing is saved until a person confirms it in the review queue. \
+The answer's proposal_id is prop_ and 8 hex digits; review_url opens the item. List in based_on the src \
+or doc ids you read. Never propose a value that is not on the page.",
     input_schema: schema,
     any_scope: &["write:propose"],
     all_scopes: &[],

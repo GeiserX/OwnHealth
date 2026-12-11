@@ -854,6 +854,62 @@ pub async fn execute(
     }
 }
 
+/// `scope_missing` for a tool the token cannot use: what the tool needs, and what of it `held`
+/// (the profile's scopes; None when no granted profile holds them) lacks.
+fn spec_scope_missing(spec: &ToolSpec, held: Option<&Scopes>) -> ToolError {
+    let lacks = |s: &str| held.is_none_or(|held| !held.contains(s));
+    if spec.all_scopes.is_empty() {
+        let missing: Vec<&str> = if spec.any_scope.iter().all(|s| lacks(s)) {
+            spec.any_scope.to_vec()
+        } else {
+            Vec::new()
+        };
+        return v2_contract::scope_missing_for(spec.any_scope, &missing, true);
+    }
+    let mut missing: Vec<String> = spec
+        .all_scopes
+        .iter()
+        .filter(|s| lacks(s))
+        .map(|s| s.to_string())
+        .collect();
+    let mut needs: Vec<String> = spec.all_scopes.iter().map(|s| s.to_string()).collect();
+    if !spec.any_scope.is_empty() {
+        let one_of = format!("one of {}", spec.any_scope.join(", "));
+        if spec.any_scope.iter().all(|s| lacks(s)) {
+            missing.push(one_of.clone());
+        }
+        needs.push(one_of);
+    }
+    let needs: Vec<&str> = needs.iter().map(String::as_str).collect();
+    let missing: Vec<&str> = missing.iter().map(String::as_str).collect();
+    v2_contract::scope_missing_for(&needs, &missing, false)
+}
+
+/// The schema error a v2 call reports: the deepest one, so an agent reads which field failed
+/// (`fields.conditions.0.condition_kind`) and why, and the accepted values of a closed set.
+fn v2_schema_error(v: &jsonschema::Validator, instance: &Value) -> Option<ToolError> {
+    let best = v
+        .iter_errors(instance)
+        .max_by_key(|e| e.instance_path().as_str().split('/').count())?;
+    let path: Vec<String> = best
+        .instance_path()
+        .as_str()
+        .split('/')
+        .skip(1)
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    let allowed = match best.kind() {
+        jsonschema::error::ValidationErrorKind::Enum { options } => options.as_array().cloned(),
+        jsonschema::error::ValidationErrorKind::Constant { expected_value } => Some(vec![(**expected_value).clone()]),
+        _ => None,
+    };
+    let reason = match &allowed {
+        Some(_) => format!("{} is not an accepted value", chars(&best.instance().to_string(), 80)),
+        None => chars(&best.to_string(), 300),
+    };
+    Some(v2_contract::bad_input_at(&path.join("."), &reason, allowed.as_deref()))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     conn: &mut PgConnection,
@@ -870,7 +926,7 @@ async fn run(
     if v2 && !spec.profile_bound {
         let profiles = access::accessible_profiles(&mut *conn, principal).await?;
         if !v2_contract::can_discover(spec, &profiles, &Scopes::new()) {
-            return Err(v2_contract::scope_missing().into());
+            return Err(spec_scope_missing(spec, None).into());
         }
     } else if !v2 && !spec.visible(&union_scopes(&mut *conn, principal).await?) {
         return Err(ToolError::fix(
@@ -884,7 +940,7 @@ async fn run(
         let instance = Value::Object(args.clone());
         if let Some(e) = v.iter_errors(&instance).next() {
             if v2 {
-                return Err(v2_contract::bad_input().into());
+                return Err(v2_schema_error(v, &instance).unwrap_or_else(v2_contract::bad_input).into());
             }
             let (place, message) = pyschema::python_error(args, &(spec.input_schema)()).unwrap_or_else(|| {
                 let segs: Vec<String> = e
@@ -926,7 +982,7 @@ async fn run(
         };
         if !spec.visible(&p.scopes) {
             if v2 || opaque {
-                return Err(v2_contract::scope_missing().into());
+                return Err(spec_scope_missing(spec, Some(&p.scopes)).into());
             }
             let missing: Vec<&str> = spec
                 .all_scopes
@@ -1314,8 +1370,13 @@ async fn finish_envelope(
     };
     let pin_s = py_isoformat(&pin);
     let profile = match call.perm.as_ref() {
-        Some(p) if answer.keyset.is_some() || v2 => {
-            json!(v2_contract::profile_handle(secret, call.principal, p))
+        // a slug is a first name: minimal mode names the profile by its opaque handle on every tool
+        Some(p) if answer.keyset.is_some() || v2 || call.mode == "minimal" => {
+            if call.mode == "minimal" {
+                json!(v2_contract::minimal_profile_handle(secret, call.principal, p))
+            } else {
+                json!(v2_contract::profile_handle(secret, call.principal, p))
+            }
         }
         Some(p) => json!(p.profile.slug),
         None => json!(answer.profile_slug),

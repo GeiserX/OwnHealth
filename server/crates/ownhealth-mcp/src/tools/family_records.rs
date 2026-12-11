@@ -411,7 +411,7 @@ async fn staged_evidence(call: &mut Call<'_>, cutoff: DateTime<Utc>) -> ToolResu
     let perm = call.perm()?.own_only();
     let user = call.principal.user_id.ok_or_else(v2::scope_missing)?;
     if !perm.has("read:records") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(&perm, &["read:records"]).into());
     }
     let docs = ancestors::staged_documents(
         &mut *call.conn,
@@ -756,6 +756,32 @@ const MEMBER_FIELDS: &[&str] = &[
     "sensitivity",
 ];
 
+/// A closed code of the family catalog as the schema lists it: `enum` with every code and a
+/// description that names each one in English, so an agent picks `cancer_breast` for "breast
+/// cancer" without guessing. Without a loadable catalog the field stays a plain string.
+fn catalog_code_schema(kind: &str) -> Value {
+    let Ok(cat) = family::catalog() else {
+        return json!({"type": "string", "minLength": 1, "maxLength": 64});
+    };
+    let (codes, named): (Vec<&str>, Vec<String>) = match kind {
+        "relationship" => cat
+            .relationships
+            .iter()
+            .map(|r| (r.code.as_str(), format!("{} = {}", r.code, r.en)))
+            .unzip(),
+        _ => cat
+            .conditions
+            .iter()
+            .map(|c| (c.kind.as_str(), format!("{} = {}", c.kind, c.en)))
+            .unzip(),
+    };
+    let lead = match kind {
+        "relationship" => "The relative's relationship to this profile, an HL7 v3 RoleCode",
+        _ => "The condition, a code of OwnHealth's family catalog ('other' needs detail)",
+    };
+    json!({"enum": codes, "description": format!("{lead}: {}.", named.join("; "))})
+}
+
 fn member_fields_schema() -> Value {
     let date = json!({"type": ["string", "null"], "pattern": "^[0-9]{4}(-[0-9]{2}(-[0-9]{2})?)?$"});
     let precision = json!({"enum": ["year", "month", "day", null]});
@@ -770,7 +796,7 @@ fn member_fields_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "relationship": {"type": "string", "minLength": 1, "maxLength": 64},
+            "relationship": catalog_code_schema("relationship"),
             "display_name": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
             "sex_at_birth": {"enum": ["female", "male", "unknown", null]},
             "born_year": {"type": ["integer", "null"], "minimum": 1, "maximum": 2200},
@@ -795,7 +821,7 @@ fn member_fields_schema() -> Value {
                     "required": ["condition_kind"],
                     "additionalProperties": false,
                     "properties": {
-                        "condition_kind": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "condition_kind": catalog_code_schema("condition_kind"),
                         "detail": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
                         "onset_age": {"type": ["integer", "null"], "minimum": 0, "maximum": 130},
                         "onset_approx": {"type": "boolean"},
@@ -1062,13 +1088,13 @@ fn optional_field<T: DeserializeOwned>(patch: &Map<String, Value>, key: &str, ol
 
 async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<()> {
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", v2::WRITE_GRANT]).into());
     }
     let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
     if (member_change_needs_sensitive(draft) || has_sensitivity_labels(new_labels))
         && !ctx.permission.may_read_sensitive("read:records")
     {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", "read:sensitive"]).into());
     }
     let row = resolve_member_target(&mut *conn, ctx, draft).await?;
     if let Some(ancestor) = row.as_ref().and_then(|row| row.ancestor_id)
@@ -1364,7 +1390,7 @@ async fn prepare_member(
     }
     // Nothing of a version the caller may not read decides the new one.
     .normalized_correction(visible_old, recorded_death_age)
-    .map_err(|_| v2::bad_input())?;
+    .map_err(|e| v2::invalid_field("fields", e))?;
 
     if patch.get("deceased") == Some(&Value::Bool(false)) && member.deceased {
         return Err(v2::bad_input().into());
@@ -1732,7 +1758,7 @@ fn require_edge_graph_permission(perm: &Permission) -> ToolResult<()> {
     if perm.has("read:records") && perm.may_read_sensitive("read:records") && perm.can("write") {
         return Ok(());
     }
-    Err(v2::scope_missing().into())
+    Err(v2::scope_missing_on(perm, &["read:records", "read:sensitive", v2::WRITE_GRANT]).into())
 }
 
 async fn authorize_edge(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<()> {

@@ -57,6 +57,13 @@ static DETECTORS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 #[allow(clippy::unwrap_used)] // literal pattern
 static ISO_DATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$").unwrap());
+/// An ISO date inside a longer string (`doc_2026-09-14_ab12cd34`, `LN-20260914-AL9`): dashed
+/// anywhere, compact only between characters that are not letters, digits or `_`, so hashes, hex
+/// handles and src ids never match.
+#[allow(clippy::unwrap_used)] // literal pattern
+static EMBEDDED_DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:19|20)\d{2}-[01]\d-[0-3]\d|(?:^|[^0-9A-Za-z_])((?:19|20)\d{2}[01]\d[0-3]\d)(?:$|[^0-9A-Za-z_])").unwrap()
+});
 #[allow(clippy::unwrap_used)] // literal pattern
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d$").unwrap());
 #[allow(clippy::unwrap_used)] // literal pattern
@@ -285,6 +292,62 @@ fn v2_date_key(key: &str) -> bool {
         )
 }
 
+/// Whether `key` names an identifier: an agent passes its value back, so it is rewritten to a
+/// stable token, never to a relative date.
+fn id_key(key: &str) -> bool {
+    key == "id" || key.ends_with("_id") || key.ends_with("_ids")
+}
+
+/// Keys that hold the release of shipped reference data (a ClinVar release, a rule pack version),
+/// not a fact about the person: their dates stay as they are.
+const REFERENCE_KEYS: [&str; 6] = [
+    "db_versions",
+    "facts_release",
+    "release_from",
+    "release_to",
+    "rules_version",
+    "clinvar",
+];
+
+/// Whether `value` is an analyte group that names a lab (`ldl_c@labnorte`): two slugs around one
+/// `@`, so an email address (its domain has a dot) is not one.
+fn names_lab(value: &str) -> bool {
+    let slug = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    value
+        .split_once('@')
+        .is_some_and(|(name, lab)| slug(name) && slug(lab) && lab != ownhealth_core::issuer::NO_ISSUER_SLUG)
+}
+
+/// minimal mode: every date inside a string that is not itself a date field. An identifier keeps
+/// its shape with the date replaced by `redacted` (`doc_redacted_ab12cd34` still opens the
+/// document); any other text gets the date relative to as_of.
+fn embedded_dates(value: &str, key: Option<&str>, as_of: NaiveDate) -> String {
+    if !EMBEDDED_DATE.is_match(value) {
+        return value.to_string();
+    }
+    let ident = key.is_some_and(id_key);
+    if !ident && ISO_DATE.is_match(value) {
+        return relative(value, as_of);
+    }
+    EMBEDDED_DATE
+        .replace_all(value, |c: &regex::Captures<'_>| {
+            let whole = &c[0];
+            let date = c.get(1).map_or(whole, |m| m.as_str());
+            let shown = if ident {
+                "redacted".to_string()
+            } else {
+                let iso = if date.len() == 8 {
+                    format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..])
+                } else {
+                    date.to_string()
+                };
+                relative(&iso, as_of)
+            };
+            whole.replacen(date, &shown, 1)
+        })
+        .into_owned()
+}
+
 fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[String], v2: bool) -> Value {
     if is_untrusted(node) {
         if mode == "minimal" {
@@ -315,6 +378,10 @@ fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[St
                     out.insert(k.clone(), Value::String(role.into()));
                     continue;
                 }
+                if REFERENCE_KEYS.contains(&k.as_str()) && !matches!(v, Value::String(_)) {
+                    out.insert(k.clone(), v.clone());
+                    continue;
+                }
                 out.insert(k.clone(), go(v, Some(k), mode, as_of, names, v2));
             }
             Value::Object(out)
@@ -326,6 +393,12 @@ fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[St
                 && ISO_DATE.is_match(s) =>
         {
             Value::String(relative(s, as_of))
+        }
+        // the lab part of a group names the lab the provider keys already hide; `name@provider`
+        // still names the analyte across every lab
+        Value::String(s) if names_lab(s) => Value::String(ownhealth_core::issuer::group_without_issuer(s)),
+        Value::String(s) if mode == "minimal" && !key.is_some_and(|k| REFERENCE_KEYS.contains(&k)) => {
+            Value::String(embedded_dates(s, key, as_of))
         }
         other => other.clone(),
     }
@@ -397,6 +470,32 @@ mod tests {
             scrub("ALEXANDRA met alex, Lucía.", &names),
             "ALEXANDRA met [name], [name]."
         );
+    }
+
+    #[test]
+    fn minimal_mode_takes_dates_and_labs_out_of_ids_and_groups() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        let data = serde_json::json!({
+            "draw_id": "doc_2026-09-14_ab12cd34",
+            "record_id": "LN-20260914-AL9",
+            "group": "vitamin_d_25oh@labnorte",
+            "note": "stale since 2026-09-14",
+            "recorded_at": "2026-11-07T08:00:00Z",
+            "src": "src_20260914_x",
+            "sha256": "a20260914b2026",
+        });
+        let out = apply_v2(data.clone(), "minimal", as_of, &[]);
+        assert_eq!(out["draw_id"], "doc_redacted_ab12cd34");
+        assert_eq!(out["record_id"], "LN-redacted-AL9");
+        assert_eq!(out["group"], "vitamin_d_25oh@provider");
+        assert_eq!(out["note"], "stale since 54 days before as_of");
+        assert_eq!(out["recorded_at"], "same day as as_of");
+        assert_eq!(out["src"], "src_20260914_x");
+        assert_eq!(out["sha256"], "a20260914b2026");
+        let pseudo = apply(data.clone(), "pseudonymous", as_of, &[]);
+        assert_eq!(pseudo["group"], "vitamin_d_25oh@provider");
+        assert_eq!(pseudo["draw_id"], "doc_2026-09-14_ab12cd34");
+        assert_eq!(apply(data.clone(), "full", as_of, &[]), data);
     }
 
     #[test]
