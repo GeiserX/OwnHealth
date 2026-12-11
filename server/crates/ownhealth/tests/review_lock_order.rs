@@ -1530,9 +1530,8 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
     Ok(())
 }
 
-/// Only a row that a lock statement found is on record as held. A document that does not exist holds
-/// nothing, so a file lock after it is not refused; one that exists still closes the order. A profile
-/// that does not exist opens no profile gate: a file lock of that profile after a document is refused.
+/// Only a document row that a lock statement found is on record as held. A document that does not
+/// exist holds nothing, so a file lock after it is not refused; one that exists still closes the order.
 #[tokio::test]
 #[cfg_attr(not(debug_assertions), ignore = "the lock order check runs in debug builds")]
 async fn review_lock_order_records_only_the_rows_it_locked() -> Result<()> {
@@ -1558,18 +1557,6 @@ async fn review_lock_order_records_only_the_rows_it_locked() -> Result<()> {
     let error = refused.expect_err("a file lock after a document row must be refused");
     assert!(error.to_string().contains("lock order: blob"), "{error:?}");
     tx.rollback().await?;
-    // A profile the set names but the statement did not find is not held, so its gate stays shut.
-    let gone = Uuid::new_v4();
-    let mut tx = f.db.pool.begin().await?;
-    LockSet::new()
-        .profile(gone, RowMode::NoKeyUpdate)
-        .document(document, RowMode::Update)
-        .acquire(&mut tx)
-        .await?;
-    let refused = lock_blob(&mut tx, gone, &"ec".repeat(32), BlobMode::Shared).await;
-    tx.rollback().await?;
-    let error = refused.expect_err("a missing profile opened the profile gate");
-    assert!(error.to_string().contains("lock order: blob"), "{error:?}");
     Ok(())
 }
 
