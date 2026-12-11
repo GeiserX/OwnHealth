@@ -4,10 +4,12 @@
 // app's, and say nothing about the format a field wants. This turns them off (`novalidate`) and checks
 // the fields itself when the form is sent: the first invalid field takes focus, gets aria-invalid, and
 // a message in the reader's language shows under it (above it when there is no room below), placed
-// again while the page scrolls or resizes. src/lib/logic/validation.ts picks the words. The form's own
-// submit handler runs only when every field is valid. The message leaves when the field is fixed
-// (by typing, by another radio of its group, or by a button that sets its value), updates while it is
-// still wrong, and follows a change of the page's language.
+// again while the page scrolls or resizes, inside the part of the page the reader sees (an open phone
+// keyboard shrinks it). src/lib/logic/validation.ts picks the words. The form's own submit handler runs
+// only when every field is valid. The message leaves when the field is fixed (by typing, by another
+// radio of its group, or by a button that sets its value), updates while it is still wrong, and follows
+// a change of the page's language. A field is read again only after the page's own handlers of that
+// input or click have run, so a check of the page's own (setFieldError) is already up to date.
 import { fieldMessage, messageText, type FieldFacts } from '../logic/validation.ts';
 
 type Field = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
@@ -42,6 +44,7 @@ function facts(el: Field): FieldFacts {
 		minLength: text?.minLength ?? -1,
 		maxLength: text?.maxLength ?? -1,
 		custom: el.validationMessage && el.validity.customError ? el.validationMessage : '',
+		customKey: el.validity.customError ? (el.dataset.fvError ?? null) : null,
 		hint: el.dataset.hint ?? null,
 		title: el.title ?? ''
 	};
@@ -53,16 +56,41 @@ export function invalidText(el: Field, words: FormWords): string | null {
 	return m ? messageText(m, words.t, words.num) : null;
 }
 
+/**
+ * Mark a field wrong with the app's own message, named by its dict key, or clear it with null. The
+ * words are looked up each time the message shows, so an open message follows a change of language.
+ */
+export function setFieldError(el: Field, key: string | null, t: (key: string) => string): void {
+	if (key) {
+		el.dataset.fvError = key;
+		el.setCustomValidity(t(key));
+	} else {
+		delete el.dataset.fvError;
+		el.setCustomValidity('');
+	}
+}
+
+/** The part of the page the reader sees, in the coordinates of getBoundingClientRect and `position: fixed`. */
+export interface View {
+	width: number;
+	height: number;
+	/** Where the seen part starts (visualViewport offsets: a zoomed page, an open phone keyboard). */
+	top?: number;
+	left?: number;
+}
+
 /** Where the tip goes for a field box: under it, or above it when it would cross the bottom of the
- *  viewport and fits above. Pixel values for `position: fixed`. */
-export function tipPlace(r: { top: number; bottom: number; left: number; width: number }, tipHeight: number, view: { width: number; height: number }): { top: number; left: number; width: number; above: boolean } {
+ *  seen part of the page and fits above. Pixel values for `position: fixed`. */
+export function tipPlace(r: { top: number; bottom: number; left: number; width: number }, tipHeight: number, view: View): { top: number; left: number; width: number; above: boolean } {
+	const vTop = view.top ?? 0;
+	const vLeft = view.left ?? 0;
 	const width = Math.min(Math.max(r.width, 220), view.width - 16);
 	const below = r.bottom + 4;
 	const aboveTop = r.top - 4 - tipHeight;
-	const above = below + tipHeight > view.height - 8 && aboveTop >= 8;
+	const above = below + tipHeight > vTop + view.height - 8 && aboveTop >= vTop + 8;
 	return {
 		top: Math.round(above ? aboveTop : below),
-		left: Math.round(Math.max(8, Math.min(r.left, view.width - width - 8))),
+		left: Math.round(Math.max(vLeft + 8, Math.min(r.left, vLeft + view.width - width - 8))),
 		width,
 		above
 	};
@@ -89,17 +117,27 @@ export function attachFormCheck(form: HTMLFormElement, words: FormWords): { dest
 	let recheckTimer: ReturnType<typeof setTimeout> | undefined;
 	// The page's language changes <html lang> (i18n markPage): an open message follows it.
 	const langWatch = typeof win.MutationObserver === 'function' ? new win.MutationObserver(() => recheck()) : null;
+	// An open phone keyboard can shrink only the visual viewport (innerHeight stays): the message is
+	// placed inside the part the reader sees, and again when that part moves or changes size.
+	const seen = win.visualViewport ?? null;
 
+	function view(): View {
+		if (seen && seen.width > 0 && seen.height > 0) return { width: seen.width, height: seen.height, top: seen.offsetTop, left: seen.offsetLeft };
+		return { width: win.innerWidth, height: win.innerHeight };
+	}
 	function place() {
 		if (!field) return;
 		if (!field.isConnected) return hide();
 		// A checkbox or radio is small: the message sits under its label.
 		const anchor = isInput(field) && (field.type === 'checkbox' || field.type === 'radio') ? (field.closest('label') ?? field) : field;
 		const r = anchor.getBoundingClientRect();
-		// The width decides the height the message wraps to, so it is set before the height is read.
-		const first = tipPlace(r, 0, { width: win.innerWidth, height: win.innerHeight });
+		const v = view();
+		// The message wraps to its width and to the room right of where it starts, so both are set before
+		// its height is read; the height then decides below or above.
+		const first = tipPlace(r, 0, v);
 		tip.style.maxWidth = `${first.width}px`;
-		const p = tipPlace(r, tip.offsetHeight, { width: win.innerWidth, height: win.innerHeight });
+		tip.style.left = `${first.left}px`;
+		const p = tipPlace(r, tip.offsetHeight, v);
 		tip.style.top = `${p.top}px`;
 		tip.style.left = `${p.left}px`;
 		tip.dataset.side = p.above ? 'above' : 'below';
@@ -122,6 +160,8 @@ export function attachFormCheck(form: HTMLFormElement, words: FormWords): { dest
 			open = true;
 			win.addEventListener('scroll', place, true);
 			win.addEventListener('resize', place);
+			seen?.addEventListener('scroll', place);
+			seen?.addEventListener('resize', place);
 			langWatch?.observe(doc.documentElement, { attributes: true, attributeFilter: ['lang'] });
 		}
 		place();
@@ -133,6 +173,8 @@ export function attachFormCheck(form: HTMLFormElement, words: FormWords): { dest
 		if (open) {
 			win.removeEventListener('scroll', place, true);
 			win.removeEventListener('resize', place);
+			seen?.removeEventListener('scroll', place);
+			seen?.removeEventListener('resize', place);
 			langWatch?.disconnect();
 			if (popover) tip.hidePopover();
 			else tip.hidden = true;
@@ -175,18 +217,22 @@ export function attachFormCheck(form: HTMLFormElement, words: FormWords): { dest
 		}
 		hide();
 	}
+	// Read the open field again once the event is done. The page's own handlers of the same event run
+	// after this listener (Svelte delegates oninput to the app's root) and its effects later still: one
+	// sets the field's own error (setFieldError), a button sets a value without an input event (the
+	// comparator buttons in ManualEntry). Read now, the message would keep the error they just cleared.
+	function later() {
+		clearTimeout(recheckTimer);
+		recheckTimer = setTimeout(recheck, 0);
+	}
 	function onEdit(e: Event) {
 		if (!field) return;
 		const target = e.target as Element | null;
 		const sameGroup = isField(target) && isInput(field) && field.type === 'radio' && isInput(target) && target.type === 'radio' && target.name !== '' && target.name === field.name;
-		if (target === field || sameGroup) recheck();
+		if (target === field || sameGroup) later();
 	}
-	// A button can set a field's value without an input event (a comparator button in ManualEntry); the
-	// page applies it after the click, so the open field is read again once the click is done.
 	function onClick() {
-		if (!field) return;
-		clearTimeout(recheckTimer);
-		recheckTimer = setTimeout(recheck, 0);
+		if (field) later();
 	}
 	// Capture on the form itself runs before the form's own onsubmit, which is a plain listener on it.
 	form.addEventListener('submit', onSubmit, true);

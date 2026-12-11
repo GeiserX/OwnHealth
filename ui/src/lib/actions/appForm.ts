@@ -5,6 +5,9 @@
 // tests/forms.test.ts fails when a form in src/ does not use this action.
 import type { Action } from 'svelte/action';
 import { fmtNum, t } from '#lib/i18n/index.svelte';
-import { attachFormCheck } from './formCheck';
+import { attachFormCheck, setFieldError } from './formCheck';
 
 export const appForm: Action<HTMLFormElement> = (form) => attachFormCheck(form, { t, num: (n) => fmtNum(n, 0) });
+
+/** A field's own error by dict key (null clears it): its message follows the page's language. */
+export const fieldError = (el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, key: string | null): void => setFieldError(el, key, t);

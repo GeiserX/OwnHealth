@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { appForm } from '#lib/actions/appForm';
+	import { appForm, fieldError } from '#lib/actions/appForm';
 	// One extracted row waiting in the review queue: the mockup's `.xr` grid, with accept, edit,
 	// reject (with a reason), "add alias" for unknown names, and quarantine for untrusted text.
 	import type { Check, ReviewItem } from '#lib/api/types';
@@ -111,7 +111,7 @@
 	}
 	function checkDecimal(e: Event) {
 		const el = e.currentTarget as HTMLInputElement;
-		el.setCustomValidity(el.value.trim() && decimalText(el.value) == null ? t('err_decimal') : '');
+		fieldError(el, el.value.trim() && decimalText(el.value) == null ? 'err_decimal' : null);
 	}
 	// The translated reason is the line; the backend's detail (English, with specifics) is the tooltip,
 	// and in English a dim second part. A detail that is only a code never stands in for the reason.

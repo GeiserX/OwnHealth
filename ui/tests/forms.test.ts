@@ -166,6 +166,26 @@ test('each browser check gets its own message', () => {
 	assert.deepEqual(fieldMessage(facts({ type: 'date', validity: { badInput: true } })), { key: 'fv_date' });
 	// the app's own message (setCustomValidity) wins: it is already in the reader's language
 	assert.deepEqual(fieldMessage(facts({ custom: 'Escribe un número.', validity: { customError: true, valueMissing: true } })), { text: 'Escribe un número.' });
+	// one set by its key (setFieldError) is looked up when it shows, so it follows the page's language
+	assert.deepEqual(fieldMessage(facts({ custom: 'Write a number.', customKey: 'err_decimal', validity: { customError: true } })), { key: 'err_decimal' });
+	// a key left from an error that was cleared says nothing
+	assert.equal(fieldMessage(facts({ customKey: 'err_decimal' })), null);
+});
+
+test('a web address may start with http:// as well as https:// (a service on the own network), in every language', () => {
+	for (const l of LANGS) {
+		const text = (l.table as Record<string, string>).fv_url ?? '';
+		assert.match(text, /http:\/\//, `${l.code}: ${text}`);
+		assert.match(text, /https:\/\//, `${l.code}: ${text}`);
+	}
+});
+
+test('a passcode received with a health link is masked, and the password manager leaves it alone', () => {
+	const shc = sources.find((s) => s.file.endsWith('ShcPanel.svelte'))!.src;
+	const passcode = tags(shc, ['input']).find((x) => x.text.includes('id="shl-passcode"'))!.text;
+	assert.match(passcode, /type="password"/);
+	assert.match(passcode, /autocomplete="off"/);
+	assert.match(passcode, /data-1p-ignore/);
 });
 
 test('every message is in every language, and the Spanish one is not English', () => {
