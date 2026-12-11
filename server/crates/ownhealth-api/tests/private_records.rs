@@ -2091,6 +2091,7 @@ async fn note_writes_reject_cross_profile_sources() -> R {
             input: &input,
             sensitivity_override: None,
             reason: "Correction",
+            keep_quotes: false,
         },
         &foreign,
         true,
@@ -4849,5 +4850,389 @@ async fn page_only_note_quote_unopenable_sensitive_doc_returns_identical_404() -
     assert_eq!(s_missing, StatusCode::NOT_FOUND, "{body_missing}");
     assert_eq!(body_sensitive, body_missing);
 
+    Ok(())
+}
+
+// ------------------------------------------- narratives, briefs, visit prep and citations ----
+
+async fn add_condition(a: &App, text: &str, sensitivity: &[&str]) -> anyhow::Result<String> {
+    let (s, body) = req_as(
+        a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/records/condition",
+        Some(json!({"text": text, "sensitivity": sensitivity})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    Ok(body["src"].as_str().context("condition src")?.to_owned())
+}
+
+#[tokio::test]
+async fn profile_narrative_has_one_current_version_and_a_comparable_history() -> R {
+    let a = app().await?;
+    let (s, first) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(
+            json!({"kind": "profile_narrative", "title": "About me", "body": "Synthetic line one\nSynthetic line two"}),
+        ),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    // A second narrative replaces the first: one current version per profile.
+    let (s, second) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(
+            json!({"kind": "profile_narrative", "body": "Synthetic line one\nSynthetic line three",
+                    "supersedes": first["id"]}),
+        ),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    assert_eq!(second["supersedes"], first["id"]);
+    // A stale expected version is refused.
+    let (s, _) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "profile_narrative", "body": "Synthetic", "supersedes": first["id"]})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, list) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        "/profiles/alex/notes?kind=profile_narrative",
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(1));
+    // A correction keeps the kind and makes a third version; the history has all three, newest first.
+    let id = second["id"].as_str().context("id")?;
+    let (s, third) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{id}/correct"),
+        Some(json!({"kind": "profile_narrative", "body": "Synthetic line four", "reason": "Updated"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{third}");
+    let (s, history) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        &format!("/profiles/alex/notes/{}/history", third["id"].as_str().context("id")?),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{history}");
+    let bodies: Vec<&str> = history["items"]
+        .as_array()
+        .context("items")?
+        .iter()
+        .filter_map(|v| v["body"].as_str())
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            "Synthetic line four",
+            "Synthetic line one\nSynthetic line three",
+            "Synthetic line one\nSynthetic line two"
+        ]
+    );
+    // Sam has no grant on this narrative's records: the history is unknown, not empty.
+    let (s, _) = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/notes/{id}/history"),
+        None,
+    )
+    .await?;
+    assert!(s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND, "{s}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_briefs_are_long_and_visit_prep_follows_its_appointment() -> R {
+    let a = app().await?;
+    let (s, brief) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "doctor_brief", "body": "b".repeat(20_000)})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{brief}");
+    let (s, _) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "doctor_brief", "body": "b".repeat(24_001)})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (s, appointment) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/appointments",
+        Some(json!({"title": "Synthetic review", "starts_at": "2030-02-12T10:30:00+01:00"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{appointment}");
+    let first = appointment["id"].as_str().context("appointment id")?.to_owned();
+    // Only kinds about a visit can point at an appointment.
+    let (s, err) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "current_state", "body": "Synthetic", "appointment_id": first})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(err.to_string().contains("visit_prep"), "{err}");
+    let (s, prep) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "visit_prep", "body": "Synthetic questions", "appointment_id": first})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{prep}");
+    assert_eq!(prep["appointment_id"], json!(first));
+
+    // A corrected appointment is a new version; its prep stays linked through the version chain.
+    let (s, moved) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/appointments/{first}/correct"),
+        Some(
+            json!({"title": "Synthetic review", "starts_at": "2030-02-13T10:30:00+01:00",
+                    "keep_link": true, "reason": "Moved"}),
+        ),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{moved}");
+    let second = moved["id"].as_str().context("new appointment id")?;
+    for id in [first.as_str(), second] {
+        let (s, list) = req_as(
+            &a,
+            "alex",
+            Method::GET,
+            &format!("/profiles/alex/notes?appointment_id={id}"),
+            None,
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{list}");
+        let ids: Vec<&Value> = list["items"]
+            .as_array()
+            .context("items")?
+            .iter()
+            .map(|v| &v["id"])
+            .collect();
+        assert_eq!(ids, [&prep["id"]], "{id}");
+    }
+    // A superseded appointment can no longer be linked by a new note.
+    let (s, _) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "visit_prep", "body": "Synthetic", "appointment_id": first})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_citations_follow_the_reader_and_survive_an_edit_that_cannot_see_them() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    sqlx::query("update profile_grant set role = 'caregiver' where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    let open = add_condition(&a, "Synthetic open condition", &[]).await?;
+    let hidden = add_condition(&a, "Synthetic private condition", &["mental_health"]).await?;
+    let (s, note) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "doctor_brief", "body": "Synthetic brief", "sources": [open, hidden, open]})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{note}");
+    assert_eq!(note["sources"], json!([open, hidden]));
+    let id = note["id"].as_str().context("id")?.to_owned();
+
+    // Sam cannot open the sensitive record, so its citation is not shown to Sam.
+    let (s, seen) = req_as(&a, "sam", Method::GET, &format!("/profiles/alex/notes/{id}"), None).await?;
+    assert_eq!(s, StatusCode::OK, "{seen}");
+    assert_eq!(seen["sources"], json!([open]));
+    // Sam cannot cite it either.
+    let (s, _) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "note", "body": "Synthetic", "sources": [hidden]})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Sam's edit drops every citation Sam can see; the one Sam cannot see stays.
+    let (s, edited) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        &format!("/profiles/alex/notes/{id}/correct"),
+        Some(json!({"kind": "doctor_brief", "body": "Synthetic brief, edited", "sources": [], "reason": "Edit"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{edited}");
+    assert_eq!(edited["sources"], json!([]));
+    let new_id = edited["id"].as_str().context("id")?;
+    let (_, owner_view) = req_as(&a, "alex", Method::GET, &format!("/profiles/alex/notes/{new_id}"), None).await?;
+    assert_eq!(owner_view["sources"], json!([hidden]));
+    // Without a sources list, a correction keeps the earlier citations.
+    let (s, kept) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{new_id}/correct"),
+        Some(json!({"kind": "doctor_brief", "body": "Synthetic brief, again", "reason": "Wording"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{kept}");
+    assert_eq!(kept["sources"], json!([hidden]));
+    // Another profile's source cannot be cited here.
+    let (s, sam_note) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        "/profiles/sam/notes",
+        Some(json!({"kind": "note", "body": "Synthetic"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{sam_note}");
+    let (s, _) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "note", "body": "Synthetic", "sources": [sam_note["src"]]})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_note_edit_keeps_its_appointment_link_when_rescheduled_or_hidden() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    sqlx::query("update profile_grant set role = 'caregiver' where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    let mut links = Vec::new();
+    for sensitivity in [json!([]), json!(["mental_health"])] {
+        let (s, appointment) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/appointments",
+            Some(
+                json!({"title": "Synthetic review", "starts_at": "2030-03-12T10:30:00+01:00",
+                        "sensitivity": sensitivity}),
+            ),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{appointment}");
+        let appointment = appointment["id"].as_str().context("appointment id")?.to_owned();
+        let (s, prep) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/notes",
+            Some(json!({"kind": "visit_prep", "body": "Synthetic questions", "appointment_id": appointment})),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{prep}");
+        links.push((appointment, prep["id"].as_str().context("note id")?.to_owned()));
+    }
+
+    // The open appointment moves to a new version; the prep note still saves with its old link.
+    let (open_appointment, open_prep) = &links[0];
+    let (s, moved) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/appointments/{open_appointment}/correct"),
+        Some(
+            json!({"title": "Synthetic review", "starts_at": "2030-03-13T10:30:00+01:00",
+                    "keep_link": true, "reason": "Moved"}),
+        ),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{moved}");
+    let (s, edited) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{open_prep}/correct"),
+        Some(json!({"kind": "visit_prep", "body": "Synthetic questions, updated",
+                    "appointment_id": open_appointment, "reason": "Added a question"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{edited}");
+    assert_eq!(edited["appointment_id"], json!(open_appointment));
+
+    // Sam cannot see the sensitive appointment, so Sam's copy shows no link; Sam's edit keeps it.
+    let (hidden_appointment, hidden_prep) = &links[1];
+    let (s, seen) = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/notes/{hidden_prep}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{seen}");
+    assert_eq!(seen["appointment_id"], Value::Null);
+    let (s, edited) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        &format!("/profiles/alex/notes/{hidden_prep}/correct"),
+        Some(json!({"kind": "visit_prep", "body": "Synthetic questions from Sam",
+                    "appointment_id": null, "reason": "Added a question"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{edited}");
+    let new_id = edited["id"].as_str().context("new note id")?;
+    let (s, owner_view) = req_as(&a, "alex", Method::GET, &format!("/profiles/alex/notes/{new_id}"), None).await?;
+    assert_eq!(s, StatusCode::OK, "{owner_view}");
+    assert_eq!(owner_view["appointment_id"], json!(hidden_appointment));
     Ok(())
 }

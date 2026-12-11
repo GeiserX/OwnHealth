@@ -171,7 +171,8 @@ const DIRECTIVE_COLS: &str = "id, profile_id, title, body, directive_status, eff
                               author_kind, author_id, recorded_at, src_id, accepted_by, \
                               status, status_reason, supersedes, superseded_at, sensitivity";
 
-fn validate_directive(input: &DirectiveIn, status: &str) -> Result<(String, String, Vec<String>)> {
+/// The checks a directive version passes before it is stored.
+pub fn validate_directive(input: &DirectiveIn, status: &str) -> Result<(String, String, Vec<String>)> {
     if let Some(date) = input.effective_on {
         validate_postgres_date("effective_on", date)?;
     }

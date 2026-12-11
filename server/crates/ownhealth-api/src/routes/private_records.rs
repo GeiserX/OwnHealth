@@ -36,6 +36,7 @@ pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/profiles/{p}/notes", get(list_notes).post(add_note))
         .route("/profiles/{p}/notes/{note_id}", get(get_note))
+        .route("/profiles/{p}/notes/{note_id}/history", get(note_history))
         .route("/profiles/{p}/notes/{note_id}/correct", post(correct_note))
         .route("/profiles/{p}/notes/{note_id}/retract", post(retract_note))
         .route("/profiles/{p}/directives", get(list_directives).post(add_directive))
@@ -133,6 +134,7 @@ async fn require_writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Re
 struct NoteListQuery {
     kind: Option<String>,
     visit_id: Option<String>,
+    appointment_id: Option<String>,
     from: Option<String>,
     to: Option<String>,
     lifecycle: Option<String>,
@@ -147,6 +149,7 @@ struct NoteCreateBody {
     lang: Option<String>,
     attach_to: Option<String>,
     visit_id: Option<Uuid>,
+    appointment_id: Option<Uuid>,
     #[serde(default)]
     relative_ids: Vec<Uuid>,
     effective_at: Option<DateTime<FixedOffset>>,
@@ -154,6 +157,8 @@ struct NoteCreateBody {
     sensitivity: Vec<String>,
     #[serde(default)]
     quotes: Vec<NoteQuoteIn>,
+    #[serde(default)]
+    sources: Vec<String>,
     supersedes: Option<Uuid>,
 }
 
@@ -166,12 +171,15 @@ struct NoteCorrectBody {
     lang: Option<String>,
     attach_to: Option<String>,
     visit_id: Option<Uuid>,
+    appointment_id: Option<Uuid>,
     #[serde(default)]
     relative_ids: Vec<Uuid>,
     effective_at: Option<DateTime<FixedOffset>>,
     sensitivity: Option<Vec<String>>,
     #[serde(default)]
     quotes: Vec<NoteQuoteIn>,
+    /// Absent: keep the citations of the version being corrected.
+    sources: Option<Vec<String>>,
     reason: String,
 }
 
@@ -191,6 +199,7 @@ fn note_summary_json(row: &NoteRow, quote_count: i64) -> Value {
         "lang": row.lang,
         "attach_to": row.attach_to,
         "visit_id": row.visit_id,
+        "appointment_id": row.appointment_id,
         "relative_ids": row.relative_ids,
         "quote_count": quote_count,
         "status": row.status,
@@ -202,20 +211,28 @@ fn note_summary_json(row: &NoteRow, quote_count: i64) -> Value {
     })
 }
 
-fn note_detail_json(detail: &NoteDetail) -> Value {
-    let row = &detail.note;
+/// `sources` holds only the citations this caller can open.
+fn note_detail_json(detail: &NoteDetail, sources: &[String]) -> Value {
+    let mut out = note_version_json(&detail.note, sources);
+    out["quotes"] = json!(detail.quotes);
+    out
+}
+
+fn note_version_json(row: &NoteRow, sources: &[String]) -> Value {
     json!({
         "id": row.id,
         "kind": row.kind,
         "title": row.title,
         "body": row.body,
         "written_at": row.written_at().to_rfc3339(),
+        "effective_at": row.effective_at.map(|at| at.to_rfc3339()),
         "author_kind": row.author_kind,
         "lang": row.lang,
         "attach_to": row.attach_to,
         "visit_id": row.visit_id,
+        "appointment_id": row.appointment_id,
         "relative_ids": row.relative_ids,
-        "quotes": detail.quotes,
+        "sources": sources,
         "status": row.status,
         "status_reason": row.status_reason,
         "supersedes": row.supersedes,
@@ -235,9 +252,14 @@ async fn list_notes(
         None => None,
         Some(v) => Some(parse_uuid(v, "visit_id")?),
     };
+    let appointment_id = match q.appointment_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(v) => Some(parse_uuid(v, "appointment_id")?),
+    };
     let filter = NoteListFilter {
         kind: q.kind.filter(|s| !s.trim().is_empty()),
         visit_id,
+        appointment_id,
         from: parse_opt_date(q.from.as_deref(), "from")?,
         to: parse_opt_date(q.to.as_deref(), "to")?,
         lifecycle: parse_lifecycle(q.lifecycle.as_deref())?,
@@ -269,9 +291,55 @@ async fn get_note(State(rt): State<Runtime>, caller: Caller, Path((p, note_id)):
     let Some(detail) = notes::get_note(&mut tx, &perm, note_id, allow_genome_quotes).await? else {
         return Err(unknown("No such note."));
     };
+    let sources = openable(&mut tx, &caller.0, &detail.sources).await?;
     audit(&mut tx, &caller.0, &perm, "read", "note", &[note_id.to_string()]).await?;
     tx.commit().await?;
-    Ok((StatusCode::OK, Json(note_detail_json(&detail))))
+    Ok((StatusCode::OK, Json(note_detail_json(&detail, &sources))))
+}
+
+/// The citations, in order, that this caller can open with `GET /api/sources`.
+async fn openable(conn: &mut PgConnection, principal: &Principal, sources: &[String]) -> Result<Vec<String>, ApiError> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let visible = super::core::visible_sources(conn, principal, &ids).await?;
+    Ok(sources.iter().filter(|id| visible.contains(*id)).cloned().collect())
+}
+
+/// A writer cites only sources they can open themselves.
+async fn require_openable(conn: &mut PgConnection, principal: &Principal, sources: &[String]) -> Result<(), ApiError> {
+    if openable(conn, principal, sources).await?.len() != sources.len() {
+        return Err(unknown("One or more cited sources are not available."));
+    }
+    Ok(())
+}
+
+/// Every version of one note, newest first, with bodies for comparison. Versions the caller
+/// cannot read are left out, as in `note_history`.
+async fn note_history(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, note_id)): Path<(String, String)>,
+) -> ApiResult {
+    let note_id = parse_uuid(&note_id, "note_id")?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = caller.require(&mut tx, &p, None, None).await?;
+    let rows = notes::note_history(&mut tx, &perm, note_id).await?;
+    if rows.is_empty() {
+        return Err(unknown("No such note."));
+    }
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let mut cited = notes::note_sources(&mut tx, &ids).await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let sources = openable(&mut tx, &caller.0, &cited.remove(&row.id).unwrap_or_default()).await?;
+        items.push(note_version_json(row, &sources));
+    }
+    let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    audit(&mut tx, &caller.0, &perm, "read", "note", &id_strings).await?;
+    tx.commit().await?;
+    Ok((StatusCode::OK, Json(json!({ "items": items }))))
 }
 
 async fn add_note(
@@ -292,14 +360,17 @@ async fn add_note(
         lang: body.lang,
         attach_to: body.attach_to,
         visit_id: body.visit_id,
+        appointment_id: body.appointment_id,
         relative_ids: body.relative_ids,
         effective_at: body.effective_at,
         sensitivity: body.sensitivity,
         quotes: body.quotes,
+        sources: notes::validate_sources(&body.sources)?,
     };
+    require_openable(&mut tx, &caller.0, &input.sources).await?;
     let src = manual_src(&caller.0, perm.profile.id, "manual");
     let allow_genome_quotes = perm.has("read:genome")
-        && (input.kind == "current_state" || !input.quotes.is_empty())
+        && (notes::SINGLETON_KINDS.contains(&input.kind.as_str()) || !input.quotes.is_empty())
         && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
     let detail = notes::add_note(
         &mut tx,
@@ -311,6 +382,7 @@ async fn add_note(
         allow_genome_quotes,
     )
     .await?;
+    let sources = openable(&mut tx, &caller.0, &detail.sources).await?;
     audit(
         &mut tx,
         &caller.0,
@@ -321,7 +393,7 @@ async fn add_note(
     )
     .await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(note_detail_json(&detail))))
+    Ok((StatusCode::CREATED, Json(note_detail_json(&detail, &sources))))
 }
 
 async fn correct_note(
@@ -333,6 +405,7 @@ async fn correct_note(
     let note_id = parse_uuid(&note_id, "note_id")?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    let sources = note_correction_sources(&mut tx, &caller.0, note_id, body.sources.as_deref()).await?;
     let input = NoteIn {
         profile_id: perm.profile.id,
         kind: body.kind,
@@ -343,10 +416,12 @@ async fn correct_note(
         lang: body.lang,
         attach_to: body.attach_to,
         visit_id: body.visit_id,
+        appointment_id: body.appointment_id,
         relative_ids: body.relative_ids,
         effective_at: body.effective_at,
         sensitivity: body.sensitivity.clone().unwrap_or_default(),
         quotes: body.quotes,
+        sources,
     };
     let src = manual_src(&caller.0, perm.profile.id, "manual");
     let allow_genome_quotes =
@@ -360,11 +435,13 @@ async fn correct_note(
             input: &input,
             sensitivity_override: body.sensitivity.as_deref(),
             reason: &body.reason,
+            keep_quotes: false,
         },
         &src,
         allow_genome_quotes,
     )
     .await?;
+    let sources = openable(&mut tx, &caller.0, &detail.sources).await?;
     audit(
         &mut tx,
         &caller.0,
@@ -375,7 +452,34 @@ async fn correct_note(
     )
     .await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(note_detail_json(&detail))))
+    Ok((StatusCode::CREATED, Json(note_detail_json(&detail, &sources))))
+}
+
+/// The citations of a corrected version: the ones the editor sent (all openable by them), then
+/// the earlier version's citations the editor cannot open, which they could not have chosen to
+/// drop. No list keeps every earlier citation.
+async fn note_correction_sources(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    note_id: Uuid,
+    sent: Option<&[String]>,
+) -> Result<Vec<String>, ApiError> {
+    let before = notes::note_sources(&mut *conn, &[note_id])
+        .await?
+        .remove(&note_id)
+        .unwrap_or_default();
+    let Some(sent) = sent else {
+        return Ok(before);
+    };
+    let mut sources = notes::validate_sources(sent)?;
+    require_openable(&mut *conn, principal, &sources).await?;
+    let open = openable(&mut *conn, principal, &before).await?;
+    for id in before {
+        if !open.contains(&id) && !sources.contains(&id) {
+            sources.push(id);
+        }
+    }
+    Ok(sources)
 }
 
 async fn retract_note(

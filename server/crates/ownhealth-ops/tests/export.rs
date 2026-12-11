@@ -584,6 +584,7 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
     let mut tx = db.pool.begin().await?;
     let family = create_rivera_family(&mut tx, "Rivera (note quote export)").await?;
     let mut alex_quotes = Vec::new();
+    let mut alex_citations: Vec<(uuid::Uuid, String)> = Vec::new();
     for name in ["alex", "sam"] {
         let profile_id = family.profile(name);
         let user = family.user(name);
@@ -617,10 +618,12 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
         });
         let mut input: NoteIn = serde_json::from_value(json!({
             "profile_id": profile_id, "kind": "note", "body": "Synthetic note",
-            "quotes": [{"src_id": citation, "page_no": 1, "quoted_text": "Synthetic excerpt"}]
+            "quotes": [{"src_id": citation, "page_no": 1, "quoted_text": "Synthetic excerpt"}],
+            "sources": [citation]
         }))?;
         let original = add_note(&mut tx, &blobs, &perm, &input, &source, None, true).await?;
         if name == "alex" {
+            alex_citations.push((original.note.id, citation.clone()));
             alex_quotes.extend(original.quotes);
             input.quotes[0].quoted_text = "Corrected synthetic excerpt".into();
             let corrected = correct_note(
@@ -632,11 +635,13 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
                     input: &input,
                     sensitivity_override: None,
                     reason: "Corrected excerpt",
+                    keep_quotes: false,
                 },
                 &source,
                 true,
             )
             .await?;
+            alex_citations.push((corrected.note.id, citation.clone()));
             alex_quotes.extend(corrected.quotes);
         }
     }
@@ -659,6 +664,25 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
         let row = rows.iter().find(|row| row["id"] == json!(quote.id)).expect("quote");
         assert_eq!(serde_json::from_value::<NoteQuote>(row.clone())?, quote);
     }
+    // Each version keeps its own citations; the other profile's are not in this export.
+    let cited = ndjson(&read(&mut zip, "ownhealth/note_source.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/note_source"], 2);
+    let mut cited: Vec<(String, String)> = cited
+        .iter()
+        .map(|row| {
+            (
+                row["note_id"].as_str().unwrap_or_default().to_owned(),
+                row["src_id"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let mut want: Vec<(String, String)> = alex_citations
+        .into_iter()
+        .map(|(note, src)| (note.to_string(), src))
+        .collect();
+    cited.sort();
+    want.sort();
+    assert_eq!(cited, want);
     Ok(())
 }
 
