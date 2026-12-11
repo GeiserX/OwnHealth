@@ -7,6 +7,8 @@ use axum::body::Body;
 use http::{Method, Request, StatusCode, header};
 use ownhealth_auth::sessions::{COOKIE, create_session};
 use ownhealth_core::Runtime;
+use ownhealth_core::access::{Principal, effective_permission};
+use ownhealth_core::cycle_csv as csvi;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::testing::TestDb;
 use serde_json::{Value, json};
@@ -273,18 +275,20 @@ async fn an_import_keeps_day_and_period_rows_apart_and_a_second_run_changes_noth
     );
 
     let doc: Uuid = done["document_id"].as_str().context("document")?.parse()?;
-    let (cycle_flag, sensitive, kind, import_ref): (Option<String>, Option<String>, String, Option<String>) =
+    let (doc_type, sensitive, kind, import_ref): (Option<String>, Option<String>, String, Option<String>) =
         sqlx::query_as(
-            "select d.flags->>'cycle_csv', d.flags->>'sensitive', s.kind, s.import_ref \
+            "select d.doc_type, d.flags->>'sensitive', s.kind, s.import_ref \
              from cycle_entry e join src s on s.id = e.src_id join document d on d.id = s.document_id \
              where e.profile_id = $1 and e.entry_date = '2026-09-01'",
         )
         .bind(a.family.profile("alex"))
         .fetch_one(&a.rt.pool)
         .await?;
+    // The original is classified as cycle data: only a caller with both read scopes on one grant
+    // lists, opens or moves it.
     assert_eq!(
-        (cycle_flag.as_deref(), sensitive.as_deref()),
-        (Some("true"), Some("true"))
+        (doc_type.as_deref(), sensitive.as_deref()),
+        (Some("cycle"), Some("true"))
     );
     assert_eq!((kind.as_str(), import_ref.as_deref()), ("manual", Some("item:d-0901")));
     // The stored original is no record: the timeline, gaps and Due evidence leave it out.
@@ -523,6 +527,928 @@ async fn cycle_data_stays_out_of_the_status_and_dashboard_summaries() -> R {
         let text = body.to_string();
         assert!(!text.contains("Synthetic note"), "{uri}: {text}");
         assert!(!text.contains("cycle"), "{uri}: {text}");
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ review round 1 ----
+
+async fn post_as(a: &App, user: &str, uri: &str, body: Value) -> anyhow::Result<(StatusCode, Value)> {
+    req(a, user, Method::POST, uri, Some(body)).await
+}
+
+/// Import a file on a profile as a user: preview, then confirm.
+async fn import_on(a: &App, user: &str, slug: &str, csv: &str, filename: &str) -> anyhow::Result<Value> {
+    let (s, plan) = post_as(
+        a,
+        user,
+        &format!("/profiles/{slug}/cycle/import/preview"),
+        json!({"csv": csv, "filename": filename}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{plan}");
+    let (s, done) = post_as(
+        a,
+        user,
+        &format!("/profiles/{slug}/cycle/import"),
+        json!({"csv": csv, "filename": filename, "fingerprint": plan["fingerprint"]}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    Ok(done)
+}
+
+/// The markers of cycle data in a response: the file's name and ID, the records' IDs, the values,
+/// and the names of the cycle tables, tools and events.
+fn leaks(text: &str, markers: &[String]) -> Vec<String> {
+    markers.iter().filter(|m| text.contains(m.as_str())).cloned().collect()
+}
+
+async fn get_all(a: &App, user: &str, paths: &[String]) -> anyhow::Result<Vec<(String, StatusCode, String)>> {
+    let mut out = Vec::new();
+    for path in paths {
+        let (status, bytes, _) = raw(a, user, Method::GET, path, None).await?;
+        out.push((path.clone(), status, String::from_utf8_lossy(&bytes).to_string()));
+    }
+    Ok(out)
+}
+
+/// Every file of a profile's ZIP export, names and bodies, as one text.
+async fn zip_text(a: &App, user: &str, slug: &str) -> anyhow::Result<String> {
+    let (status, bytes, _) = raw(
+        a,
+        user,
+        Method::POST,
+        &format!("/profiles/{slug}/export"),
+        Some(json!({"fmt": "zip"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    let mut text = String::new();
+    for (name, body) in ownhealth_auth::testing::unzip(&bytes)? {
+        text.push_str(&name);
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&body));
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+#[tokio::test]
+async fn a_records_only_caller_sees_no_cycle_data_on_any_generic_path() -> R {
+    let a = app().await?;
+    let lucia = a.family.profile("lucia");
+    // Alex and Sam are both Lucía's guardians. Alex imports her cycle file; Sam reads her history.
+    let done = import_on(&a, "alex", "lucia", TRACKER, "synthetic-lucia-cycle.csv").await?;
+    let doc = done["document_id"].as_str().context("document")?.to_string();
+    let (s, _) = req(&a, "sam", Method::GET, "/profiles/lucia/cycle/history", None).await?;
+    assert_eq!(s, StatusCode::OK);
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select id from cycle_entry where profile_id = $1 union all select id from cycle_interval where profile_id = $1",
+    )
+    .bind(lucia)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(ids.len(), 6);
+    let mut markers: Vec<String> = [
+        doc.as_str(),
+        "synthetic-lucia-cycle",
+        "Synthetic note",
+        "d-0901",
+        "cycle_entry",
+        "cycle_interval",
+        "cycle_import",
+        "cycle_history",
+        "\"cycle\"",
+    ]
+    .iter()
+    .map(|m| (*m).to_string())
+    .collect();
+    markers.extend(ids.iter().map(Uuid::to_string));
+    let paths: Vec<String> = vec![
+        "/profiles/lucia/documents".into(),
+        "/profiles/lucia/documents?q=synthetic".into(),
+        "/profiles/lucia/documents?type=cycle".into(),
+        "/profiles/lucia/documents?type=other".into(),
+        "/profiles/lucia/timeline".into(),
+        "/profiles/lucia/gaps".into(),
+        "/profiles/lucia/status".into(),
+        "/profiles/lucia/dashboard".into(),
+        "/audit?profile=lucia".into(),
+        "/audit/who?profile=lucia".into(),
+        "/audit".into(),
+        format!("/documents/{doc}"),
+        format!("/documents/{doc}/file"),
+    ];
+
+    // Positive control: with both scopes the same paths show the file, the audit rows and the
+    // archive's cycle tables, so the scan below can fail.
+    let shown: String = get_all(&a, "sam", &paths)
+        .await?
+        .into_iter()
+        .map(|(_, _, body)| body)
+        .collect();
+    assert!(shown.contains(&doc), "the list shows the file to a cycle reader");
+    assert!(
+        shown.contains("cycle_import"),
+        "the audit log shows the import to a cycle reader"
+    );
+    assert!(zip_text(&a, "sam", "lucia").await?.contains("Synthetic note"));
+
+    // Lucía's profile now locks read:sensitive: both guardians keep read:records only. Sam's own
+    // earlier read of her history is among what must disappear.
+    sqlx::query("update profile set locks = array['read:sensitive'] where id = $1")
+        .bind(lucia)
+        .execute(&a.rt.pool)
+        .await?;
+    // An ordinary audit row, with no resource type, IDs or arguments, stays in the log and the archive.
+    let mut c = a.rt.pool.acquire().await?;
+    ownhealth_core::audit::write_audit(
+        &mut c,
+        &ownhealth_core::audit::AuditEvent {
+            actor_id: Some(a.family.user("alex")),
+            tool: Some("GET /synthetic-plain-read".into()),
+            profile_id: Some(lucia),
+            ..ownhealth_core::audit::AuditEvent::new("user", "ui", "read")
+        },
+    )
+    .await?;
+    drop(c);
+    let (_, log, _) = raw(&a, "sam", Method::GET, "/audit?profile=lucia", None).await?;
+    assert!(
+        String::from_utf8_lossy(&log).contains("synthetic-plain-read"),
+        "the log keeps an ordinary row"
+    );
+    assert!(
+        zip_text(&a, "sam", "lucia").await?.contains("synthetic-plain-read"),
+        "the archive keeps an ordinary audit row"
+    );
+    for (path, status, body) in get_all(&a, "sam", &paths).await? {
+        assert!(
+            status.is_success() || status == StatusCode::NOT_FOUND,
+            "{path}: {status} {body}"
+        );
+        let found = leaks(&body, &markers);
+        assert!(found.is_empty(), "{path} shows {found:?}: {body}");
+    }
+    for path in [format!("/documents/{doc}"), format!("/documents/{doc}/file")] {
+        let (s, _, _) = raw(&a, "sam", Method::GET, &path, None).await?;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{path}");
+    }
+    // Writes on the file are as unknown as reads, and change nothing.
+    let (s, body) = post_as(
+        &a,
+        "sam",
+        &format!("/documents/{doc}/retract"),
+        json!({"reason": "Synthetic"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    assert!(leaks(&body.to_string(), &markers).is_empty(), "{body}");
+    let (s, body) = post_as(
+        &a,
+        "sam",
+        &format!("/documents/{doc}/assign"),
+        json!({"profile": "sam"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    let (status, owner): (String, Uuid) = sqlx::query_as("select status, profile_id from document where id = $1::uuid")
+        .bind(&doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!((status.as_str(), owner), ("active", lucia));
+    // The archive keeps every other file and table and leaves the cycle data out.
+    let zip = zip_text(&a, "sam", "lucia").await?;
+    let found = leaks(&zip, &markers);
+    assert!(found.is_empty(), "the archive shows {found:?}");
+    assert!(zip.contains("manifest"), "{zip}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cycle_file_never_moves_to_another_profile() -> R {
+    let a = app().await?;
+    let (s, done) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc = done["document_id"].as_str().context("document")?;
+    // Alex reads cycle data on both profiles and still may not move the file away from its records.
+    let (s, body) = post(&a, &format!("/documents/{doc}/assign"), json!({"profile": "lucia"})).await?;
+    assert!(s.is_client_error(), "{s} {body}");
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1::uuid")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(owner, a.family.profile("alex"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_preview_confirmed_on_another_profile_is_stale() -> R {
+    let a = app().await?;
+    // Both profiles are empty, so the rows plan the same on both: only the profile tells them apart.
+    let csv = "date,flow\n2026-09-02,light\n";
+    let plan = preview(&a, csv).await?;
+    let (s, body) = post_as(
+        &a,
+        "sam",
+        "/profiles/sam/cycle/import",
+        json!({"csv": csv, "filename": "cycle.csv", "fingerprint": plan["fingerprint"]}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["code"], "stale_preview", "{body}");
+    let n: i64 = sqlx::query_scalar("select count(*) from cycle_entry where profile_id = $1")
+        .bind(a.family.profile("sam"))
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(n, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_start_known_to_the_month_covers_the_month() -> R {
+    let a = app().await?;
+    let base = "/profiles/alex/cycle/intervals";
+    let (s, body) = post(&a, base, json!({"start_on": "2026-09-01", "start_precision": "month"})).await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, body) = post(&a, base, json!({"start_on": "2026-09-18", "end_on": "2026-09-20"})).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["code"], "period_overlap", "{body}");
+    assert_eq!(body["detail"]["start_on"], "2026-09-01", "{body}");
+    assert_eq!(body["detail"]["start_precision"], "month", "{body}");
+    assert_eq!(body["detail"]["end_on"], Value::Null, "{body}");
+    let (s, body) = post(&a, base, json!({"start_on": "2026-10-01", "end_on": "2026-10-03"})).await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    // The import preview uses the same rule.
+    let plan = preview(&a, "start,end\n2026-09-18,2026-09-20\n").await?;
+    assert_eq!(actions(&plan), vec!["conflict"]);
+    Ok(())
+}
+
+/// A period written straight to the table, as another writer that skips the app's lock would.
+async fn insert_interval(
+    c: &mut sqlx::PgConnection,
+    profile: Uuid,
+    span: (&str, &str, Option<&str>),
+    supersedes: Option<Uuid>,
+) -> Result<Uuid, sqlx::Error> {
+    let (start, precision, end) = span;
+    let src = ownhealth_core::provenance::create_src(
+        &mut *c,
+        &ownhealth_core::provenance::SrcIn {
+            profile_id: Some(profile),
+            ..ownhealth_core::provenance::SrcIn::manual(None)
+        },
+    )
+    .await
+    .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    sqlx::query_scalar(
+        "insert into cycle_interval (profile_id, start_on, end_on, start_precision, end_precision, classification, \
+         src_id, accepted_by, supersedes, sensitivity) \
+         values ($1, $2::date, $3::date, $4, case when $3::date is null then null else 'day' end, 'reported', $5, \
+                 'person', $6, array['reproductive']) \
+         returning id",
+    )
+    .bind(profile)
+    .bind(start)
+    .bind(end)
+    .bind(precision)
+    .bind(src)
+    .bind(supersedes)
+    .fetch_one(&mut *c)
+    .await
+}
+
+fn sqlstate(e: &sqlx::Error) -> Option<String> {
+    match e {
+        sqlx::Error::Database(db) => db.code().map(|c| c.to_string()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn the_database_refuses_overlapping_current_periods_from_concurrent_writers() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    // Two writers that never take the app's lock, each in its own transaction on its own connection.
+    let mut one = a.rt.pool.begin().await?;
+    let two = a.rt.pool.begin().await?;
+    insert_interval(&mut one, alex, ("2026-09-01", "month", None), None).await?;
+    let second = tokio::spawn(async move {
+        let mut two = two;
+        let r = insert_interval(&mut two, alex, ("2026-09-18", "day", Some("2026-09-20")), None).await;
+        (r, two)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    one.commit().await?;
+    let (second, two) = second.await?;
+    let err = second.expect_err("the second writer overlaps the first");
+    assert_eq!(sqlstate(&err).as_deref(), Some("23P01"), "{err}");
+    two.rollback().await?;
+    // A period after the month is fine.
+    let mut c = a.rt.pool.acquire().await?;
+    insert_interval(&mut c, alex, ("2026-10-01", "day", Some("2026-10-02")), None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_version_chain_stays_on_one_profile_with_one_current_version() -> R {
+    let a = app().await?;
+    let (alex, sam) = (a.family.profile("alex"), a.family.profile("sam"));
+    let mut c = a.rt.pool.acquire().await?;
+    let first = insert_interval(&mut c, alex, ("2026-05-01", "day", Some("2026-05-04")), None).await?;
+    // Another profile's version cannot continue Alex's chain.
+    let err = insert_interval(&mut c, sam, ("2026-05-01", "day", Some("2026-05-05")), Some(first))
+        .await
+        .expect_err("cross-profile successor");
+    assert!(matches!(sqlstate(&err).as_deref(), Some("23503" | "23514")), "{err}");
+    // A successor while its predecessor is still current would make two current versions.
+    let err = insert_interval(&mut c, alex, ("2026-06-01", "day", Some("2026-06-02")), Some(first))
+        .await
+        .expect_err("predecessor still current");
+    assert_eq!(sqlstate(&err).as_deref(), Some("23514"), "{err}");
+    // The app's correction (supersede, then insert) still works.
+    let (s, body) = post(
+        &a,
+        &format!("/profiles/alex/cycle/intervals/{first}/correct"),
+        json!({"start_on": "2026-05-01", "end_on": "2026-05-05", "reason": "Synthetic correction"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_item_that_moved_to_another_date_corrects_its_day() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, "date,flow,item_id\n2026-09-02,light,day-7\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let moved = "date,flow,item_id\n2026-09-03,light,day-7\n";
+    let plan = preview(&a, moved).await?;
+    assert_eq!(actions(&plan), vec!["conflict"], "{plan}");
+    assert_eq!(plan["rows"][0]["existing"]["date"], "2026-09-02");
+    let (s, done) = import(&a, moved, json!({"2": "replace"}), Some("The tracker moved it")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let days: Vec<chrono::NaiveDate> =
+        sqlx::query_scalar("select entry_date from cycle_entry where profile_id = $1 and status = 'current'")
+            .bind(a.family.profile("alex"))
+            .fetch_all(&a.rt.pool)
+            .await?;
+    assert_eq!(days, vec![chrono::NaiveDate::from_ymd_opt(2026, 9, 3).context("date")?]);
+    // The corrected day still answers to the item.
+    let again = preview(&a, moved).await?;
+    assert_eq!(actions(&again), vec!["unchanged"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_confirmation_rechecks_each_planned_version_under_a_lock() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let csv = "date,flow,pain,symptoms\n2026-09-02,medium,4,cramps\n";
+    let mut c = a.rt.pool.acquire().await?;
+    let perm = effective_permission(
+        &mut c,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        a.family.profile("alex"),
+    )
+    .await?;
+    let parsed = csvi::parse_csv(csv.as_bytes())?;
+    let plan = csvi::plan_import(&mut c, &perm, &parsed).await?;
+    assert_eq!(plan.rows[0].action, csvi::Action::Corroborate);
+    // A manual correction lands between the plan and the writes.
+    let id = plan.rows[0].existing_id.context("planned record")?;
+    let (s, body) = post(
+        &a,
+        &format!("/profiles/alex/cycle/{id}/correct"),
+        json!({"date": "2026-09-02", "flow": "heavy", "pain": null, "symptoms": [], "note": null, "reason": "Synthetic"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let mut tx = a.rt.pool.begin().await?;
+    let doc: Uuid = sqlx::query_scalar("select id from document where profile_id = $1 limit 1")
+        .bind(a.family.profile("alex"))
+        .fetch_one(&mut *tx)
+        .await?;
+    let source = csvi::ImportSource {
+        user_id: Some(a.family.user("alex")),
+        document_id: doc,
+        reason: "import",
+    };
+    let err = csvi::commit_import(&mut tx, &perm, &parsed, &plan, &Default::default(), &source)
+        .await
+        .expect_err("the planned version is gone");
+    assert_eq!(err.coded_code(), Some("stale_preview"), "{err}");
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_stored_period_takes_one_replacement() -> R {
+    let a = app().await?;
+    let (s, body) = post(
+        &a,
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "2026-09-01", "end_on": "2026-09-30", "start_precision": "month", "end_precision": "month"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let csv = "start,end\n2026-09-02,2026-09-04\n2026-09-20,2026-09-22\n";
+    let plan = preview(&a, csv).await?;
+    assert_eq!(actions(&plan), vec!["conflict", "conflict"]);
+    assert_eq!(plan["rows"][0]["same_record"], json!([3]), "{plan}");
+    let (s, body) = import(&a, csv, json!({"2": "replace", "3": "replace"}), Some("Synthetic")).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"]["code"], "one_replacement", "{body}");
+    assert_eq!(body["detail"]["lines"], json!([2, 3]), "{body}");
+    let (s, done) = import(&a, csv, json!({"2": "replace", "3": "keep"}), Some("Synthetic")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    assert_eq!(done["outcome"]["periods_replaced"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_largest_file_previews_within_a_bounded_answer() -> R {
+    let a = app().await?;
+    let mut csv = String::from("start,end\n");
+    for _ in 0..csvi::CSV_MAX_ROWS {
+        csv.push_str("2026-09-01,2026-09-05\n");
+    }
+    let (s, bytes, _) = raw(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle/import/preview",
+        Some(json!({"csv": csv})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK);
+    let plan: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(plan["rows"].as_array().map(Vec::len), Some(csvi::CSV_MAX_ROWS));
+    // Each row names at most five other lines and a count: the answer grows with the rows, not with
+    // their pairs (all 5,000 overlap each other here).
+    assert!(bytes.len() < 4 * 1024 * 1024, "{} bytes", bytes.len());
+    let message = plan["rows"][0]["problems"][0]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.ends_with(&format!("and {} more.", csvi::CSV_MAX_ROWS - 1 - csvi::LINES_SHOWN)),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retracting_a_file_takes_its_corroboration_with_it() -> R {
+    let a = app().await?;
+    let (s, body) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-09-02", "flow": "medium", "pain": null, "symptoms": [], "note": null}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let csv = "date,flow\n2026-09-02,medium\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    assert_eq!(done["outcome"]["linked"], 1);
+    let corroborated = |h: &Value| {
+        h["corroboration"]["entries"]
+            .as_object()
+            .is_some_and(|m| m.values().any(|v| v.as_array().is_some_and(|a| !a.is_empty())))
+    };
+    let history = "/profiles/alex/cycle/history?from=2026-09-01&to=2026-09-30&as_of=2026-10-01";
+    let (_, h) = get(&a, history).await?;
+    assert!(corroborated(&h), "{h}");
+    let doc = done["document_id"].as_str().context("document")?;
+    let (s, body) = post(
+        &a,
+        &format!("/documents/{doc}/retract"),
+        json!({"reason": "Wrong file"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (_, h) = get(&a, history).await?;
+    assert!(!corroborated(&h), "the retracted file still corroborates: {h}");
+    assert_eq!(h["entries"].as_array().map(Vec::len), Some(1), "the day stays: {h}");
+    // The same file again is not "already imported": it would link again.
+    let again = preview(&a, csv).await?;
+    assert_eq!(actions(&again), vec!["corroborate"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_rows_are_flagged_and_whole_columns_may_be_left_out() -> R {
+    let a = app().await?;
+    let plan = preview(
+        &a,
+        "date,flow,note\n2026-09-02,light,first part, second part\n2026-09-03,light,\"ok\" extra\n2026-09-04,light\n",
+    )
+    .await?;
+    let codes: Vec<Vec<String>> = plan["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            r["problems"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| p["code"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .collect();
+    assert_eq!(codes[0], vec!["extra_cells"], "{plan}");
+    assert_eq!(codes[1], vec!["bad_quotes"], "{plan}");
+    assert!(codes[2].is_empty(), "a short row leaves its last cells empty: {plan}");
+    assert_eq!(actions(&plan), vec!["invalid", "invalid", "new"]);
+    let (s, body) = post(
+        &a,
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": "date,note\n2026-09-02,\"never closed\n"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"]["code"], "csv_unclosed_quote", "{body}");
+    assert_eq!(body["detail"]["line"], 2, "{body}");
+    let (s, body) = post(&a, "/profiles/alex/cycle/import/preview", json!({"csv": ""})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"]["code"], "csv_empty", "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_export_past_the_import_limits_splits_into_parts_that_import_back() -> R {
+    let a = app().await?;
+    // CSV_MAX_ROWS + 1 days, written straight to the table (an import would need two files).
+    let alex = a.family.profile("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let src = ownhealth_core::provenance::create_src(
+        &mut c,
+        &ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+        },
+    )
+    .await?;
+    sqlx::query(
+        "insert into cycle_entry (profile_id, entry_date, flow, note, src_id, accepted_by, sensitivity) \
+         select $1, date '2000-01-01' + n, 'light', case when n = 0 then $4 end, $2, 'person', array['reproductive'] \
+         from generate_series(0, $3) n",
+    )
+    .bind(alex)
+    .bind(&src)
+    .bind(i32::try_from(csvi::CSV_MAX_ROWS)?)
+    .bind("'=literal")
+    .execute(&mut *c)
+    .await?;
+    drop(c);
+    let (s, bytes, kind) = raw(&a, "alex", Method::GET, "/profiles/alex/cycle/export", None).await?;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(kind, "application/zip");
+    let parts = ownhealth_auth::testing::unzip(&bytes)?;
+    assert_eq!(
+        parts.keys().cloned().collect::<Vec<_>>(),
+        vec!["cycle-1.csv".to_string(), "cycle-2.csv".to_string()]
+    );
+    let mut rows = 0;
+    for body in parts.values() {
+        let text = std::str::from_utf8(body)?;
+        let plan = preview(&a, text).await?;
+        rows += plan["rows"].as_array().map_or(0, Vec::len);
+        assert!(
+            actions(&plan).iter().all(|x| x == "unchanged"),
+            "a part reads back unchanged"
+        );
+    }
+    assert_eq!(rows, csvi::CSV_MAX_ROWS + 1);
+    // A note that starts with an apostrophe and a formula sign gets one more apostrophe, and reads
+    // back as it was stored (the preview above found it unchanged).
+    let first = std::str::from_utf8(&parts["cycle-1.csv"])?;
+    assert!(first.contains(",''=literal,"), "{}", &first[..400.min(first.len())]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------- MCP ----
+
+/// A token of `user` on `profiles` with every scope except `without`.
+async fn token(
+    a: &App,
+    user: &str,
+    profiles: &[&str],
+    without: &[&str],
+    identity_mode: &str,
+) -> anyhow::Result<String> {
+    let mut c = a.rt.pool.acquire().await?;
+    let scopes: Vec<String> = ownhealth_core::access::all_scopes()
+        .into_iter()
+        .filter(|s| !without.contains(&s.as_str()))
+        .collect();
+    let tok = ownhealth_auth::tokens::create_token(
+        &mut c,
+        &ownhealth_auth::tokens::TokenIn {
+            user_id: a.family.user(user),
+            label: "Claude Code · test",
+            profile_ids: profiles.iter().map(|p| a.family.profile(p)).collect(),
+            scopes,
+            default_profile: None,
+            days: 30,
+            identity_mode,
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?;
+    Ok(tok.plaintext)
+}
+
+/// One MCP request (`tools/call` or `resources/read`); the JSON-RPC result.
+async fn mcp(a: &App, token: &str, method: &str, params: Value) -> anyhow::Result<Value> {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("uri"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut params = params;
+    params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                             "io.modelcontextprotocol/clientCapabilities": {}});
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let req = Request::post("/mcp")
+        .header("host", "127.0.0.1:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", method)
+        .header("mcp-name", name)
+        .body(Body::from(call.to_string()))?;
+    let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    let v: Value = serde_json::from_slice(&bytes)?;
+    Ok(v["result"].clone())
+}
+
+async fn tool(a: &App, token: &str, name: &str, args: Value) -> anyhow::Result<Value> {
+    mcp(a, token, "tools/call", json!({"name": name, "arguments": args})).await
+}
+
+fn tool_error(result: &Value) -> Option<String> {
+    (result["isError"] == json!(true)).then(|| result["structuredContent"]["code"].as_str().unwrap_or("?").to_string())
+}
+
+#[tokio::test]
+async fn mcp_cycle_tools_and_proposals_need_both_read_scopes_on_one_grant() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    // Authorized control: the tools answer.
+    for name in ["list_cycle_entries", "get_cycle_history"] {
+        let r = tool(
+            &a,
+            &full,
+            name,
+            json!({"profile": "alex", "from": "2026-08-01", "to": "2026-09-30"}),
+        )
+        .await?;
+        assert_eq!(tool_error(&r), None, "{name}: {r}");
+    }
+    // A token missing either scope gets the scope error on every cycle tool and proposal kind.
+    for missing in ["read:sensitive", "read:records"] {
+        let tok = token(&a, "alex", &["alex"], &[missing], "full").await?;
+        for name in ["list_cycle_entries", "get_cycle_history"] {
+            let r = tool(&a, &tok, name, json!({"profile": "alex"})).await?;
+            assert_eq!(
+                tool_error(&r).as_deref(),
+                Some("scope_missing"),
+                "{missing} {name}: {r}"
+            );
+            assert!(!r.to_string().contains("Synthetic note"), "{r}");
+        }
+        for kind in ["cycle_entry", "cycle_interval"] {
+            let fields = if kind == "cycle_entry" {
+                json!({"date": "2026-10-01", "flow": "light"})
+            } else {
+                json!({"start_on": "2026-10-01"})
+            };
+            let r = tool(
+                &a,
+                &tok,
+                "propose_change",
+                json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind, "op": "add",
+                       "reason": "Synthetic", "fields": fields}),
+            )
+            .await?;
+            assert!(tool_error(&r).is_some(), "{missing} {kind}: {r}");
+        }
+    }
+    // A malformed proposal names its field and the range the schema allows.
+    let r = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "cycle_entry", "op": "add",
+               "reason": "Synthetic", "fields": {"date": "2026-10-01", "pain": 11}}),
+    )
+    .await?;
+    assert_eq!(tool_error(&r).as_deref(), Some("bad_input"), "{r}");
+    assert_eq!(r["structuredContent"]["field"], "pain", "{r}");
+    assert!(
+        r["structuredContent"]["fix"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("10"),
+        "{r}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_mcp_period_change_shows_every_field_approval_stores_and_only_cycle_readers_review_it() -> R {
+    let a = app().await?;
+    let (s, period) = post(
+        &a,
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "2025-11-01", "end_on": "2025-11-30", "start_precision": "month", "end_precision": "month"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{period}");
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let h = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2025-11-01", "to": "2025-11-30"}),
+    )
+    .await?;
+    let row = &h["structuredContent"]["data"]["periods"][0];
+    let target = json!({"id": row["id"], "version": row["version"]});
+    let r = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "cycle_interval", "op": "correct",
+               "target": target, "reason": "Synthetic", "fields": {"end_on": "2025-11-20"}}),
+    )
+    .await?;
+    assert_eq!(tool_error(&r), None, "{r}");
+    let proposal = r["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("proposal")?
+        .to_string();
+    let payload: Value = sqlx::query_scalar("select payload from review_item where id = $1::uuid")
+        .bind(&proposal)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    // Approval also changes the end's precision to the day: the card must show it.
+    assert_eq!(payload["next_fields"], json!({"end_precision": "day"}), "{payload}");
+    assert_eq!(payload["previous_fields"]["end_precision"], "month", "{payload}");
+    assert_eq!(payload["previous_fields"]["end_on"], "2025-11-30", "{payload}");
+    assert_eq!(payload["sensitive"], true, "{payload}");
+
+    // Sam reviews Alex's queue with read:records only: no list row, no count, no detail, no approval.
+    sqlx::query(
+        "insert into profile_grant (user_id, profile_id, role, categories) \
+         values ($1, $2, 'caregiver', array['read:summary', 'read:records', 'write:propose']) \
+         on conflict (user_id, profile_id) do update \
+         set role = 'caregiver', categories = array['read:summary', 'read:records', 'write:propose']",
+    )
+    .bind(a.family.user("sam"))
+    .bind(a.family.profile("alex"))
+    .execute(&a.rt.pool)
+    .await?;
+    let (s, list) = req(&a, "sam", Method::GET, "/review?profile=alex", None).await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert!(!list.to_string().contains(&proposal), "{list}");
+    assert_eq!(list["open_by_kind"].get("mcp_change"), None, "{list}");
+    let (s, body) = req(&a, "sam", Method::GET, &format!("/review/{proposal}"), None).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    let (s, body) = post_as(&a, "sam", &format!("/review/{proposal}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    // Authorized control: Alex sees, counts and approves it, and the stored period is what the card said.
+    let (s, list) = req(&a, "alex", Method::GET, "/review?profile=alex", None).await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert!(list.to_string().contains(&proposal), "{list}");
+    let (s, body) = post(&a, &format!("/review/{proposal}/accept"), json!({})).await?;
+    assert!(s.is_success(), "{s} {body}");
+    let (end, precision): (chrono::NaiveDate, Option<String>) =
+        sqlx::query_as("select end_on, end_precision from cycle_interval where profile_id = $1 and status = 'current'")
+            .bind(a.family.profile("alex"))
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(
+        (end.to_string(), precision.as_deref()),
+        ("2025-11-20".to_string(), Some("day"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_history_derives_nothing_from_a_hidden_period_and_names_days_by_handle() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    // A period whose source document sits on another profile: the source gate hides it.
+    let alex = a.family.profile("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let sha = "ab".repeat(32);
+    let doc = ownhealth_core::documents::create_document(
+        &mut c,
+        &ownhealth_core::documents::NewDocument::upload(
+            a.family.household_id,
+            Some(a.family.profile("sam")),
+            &sha,
+            "application/pdf",
+            10,
+        ),
+    )
+    .await?;
+    let src = ownhealth_core::provenance::create_src(
+        &mut c,
+        &ownhealth_core::provenance::SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(doc.id),
+            ..ownhealth_core::provenance::SrcIn::manual(None)
+        },
+    )
+    .await?;
+    let hidden: Uuid = sqlx::query_scalar(
+        "insert into cycle_interval (profile_id, start_on, end_on, start_precision, end_precision, classification, \
+         src_id, accepted_by, sensitivity) \
+         values ($1, '2026-07-06', '2026-07-09', 'day', 'day', 'recorded', $2, 'person', array['reproductive']) returning id",
+    )
+    .bind(alex)
+    .bind(&src)
+    .fetch_one(&mut *c)
+    .await?;
+    drop(c);
+    let tok = token(&a, "alex", &["alex"], &[], "pseudonymous").await?;
+    let r = tool(
+        &a,
+        &tok,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2026-07-01", "to": "2026-09-30", "limit": 1}),
+    )
+    .await?;
+    assert_eq!(tool_error(&r), None, "{r}");
+    let data = &r["structuredContent"]["data"];
+    let text = data.to_string();
+    // The hidden July period adds no shown day, no cycle and no start: only August 4-8 and
+    // September 4 (the 1st to 3rd are logged) are days in a period with no entry.
+    assert!(!text.contains("2026-07-06"), "{text}");
+    assert_eq!(data["coverage"]["in_period_only"], 6, "{text}");
+    // Daily records are named by the token's handles, never by stored IDs.
+    let ids: Vec<Uuid> = sqlx::query_scalar("select id from cycle_entry where profile_id = $1")
+        .bind(alex)
+        .fetch_all(&a.rt.pool)
+        .await?;
+    assert!(
+        data["logged_cycles"].as_array().is_some_and(|c| !c.is_empty()),
+        "{text}"
+    );
+    for id in ids.iter().chain(std::iter::once(&hidden)) {
+        assert!(!text.contains(&id.to_string()), "{id} in {text}");
+    }
+    // The next page uses the same cutoff and the same gate.
+    if let Some(cursor) = r["structuredContent"]["next_cursor"].as_str() {
+        let next = tool(
+            &a,
+            &tok,
+            "get_cycle_history",
+            json!({"profile": "alex", "cursor": cursor}),
+        )
+        .await?;
+        assert!(!next.to_string().contains("2026-07-06"), "{next}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_records_only_guardian_reads_no_cycle_event_in_the_mcp_access_log() -> R {
+    let a = app().await?;
+    import_on(&a, "alex", "lucia", TRACKER, "synthetic-lucia-cycle.csv").await?;
+    let full = token(&a, "sam", &["lucia"], &[], "full").await?;
+    let r = tool(&a, &full, "get_cycle_history", json!({"profile": "lucia"})).await?;
+    assert_eq!(tool_error(&r), None, "{r}");
+    let uri = "ownhealth://profile/lucia/access-log";
+    let before = mcp(&a, &full, "resources/read", json!({"uri": uri})).await?.to_string();
+    assert!(
+        before.contains("cycle"),
+        "a cycle reader sees the cycle events: {before}"
+    );
+    sqlx::query("update profile set locks = array['read:sensitive'] where id = $1")
+        .bind(a.family.profile("lucia"))
+        .execute(&a.rt.pool)
+        .await?;
+    let records_only = token(&a, "sam", &["lucia"], &["read:sensitive"], "full").await?;
+    for tok in [&full, &records_only] {
+        let log = mcp(&a, tok, "resources/read", json!({"uri": uri})).await?.to_string();
+        assert!(!log.contains("cycle"), "{log}");
+        let docs = tool(&a, tok, "list_documents", json!({"profile": "lucia"}))
+            .await?
+            .to_string();
+        assert!(!docs.contains("synthetic-lucia-cycle"), "{docs}");
     }
     Ok(())
 }

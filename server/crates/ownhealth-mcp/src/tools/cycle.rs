@@ -155,11 +155,13 @@ async fn intervals_at(call: &mut Call<'_>) -> ToolResult<Rows<CycleIntervalRow>>
 async fn links_at(call: &mut Call<'_>, entries: &[Uuid], intervals: &[Uuid]) -> ToolResult<ch::Corroboration> {
     let profile = call.perm()?.profile.id;
     let mut out = ch::Corroboration::default();
-    let rows: Vec<(Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(
-        "select entry_id, interval_id, src_id from cycle_source_link \
-         where profile_id = $1 and (entry_id = any($2) or interval_id = any($3)) \
-         and ($4::timestamptz is null or linked_at <= $4) order by linked_at, id",
-    )
+    // a link whose file was retracted or moved corroborates nothing ([`ch::live_link_sql`])
+    let rows: Vec<(Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select l.entry_id, l.interval_id, l.src_id from cycle_source_link l \
+         where l.profile_id = $1 and (l.entry_id = any($2) or l.interval_id = any($3)) \
+         and ($4::timestamptz is null or l.linked_at <= $4) and {} order by l.linked_at, l.id",
+        ch::live_link_sql("l")
+    )))
     .bind(profile)
     .bind(entries)
     .bind(intervals)
@@ -495,11 +497,33 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     })?;
     let entries = entries_at(call).await?;
     let intervals = intervals_at(call).await?;
-    let current_entries: Vec<CycleEntryRow> = entries.rows.iter().filter(|e| e.status == "current").cloned().collect();
+    // The source gate runs before anything is derived: a record the caller may not see (its file
+    // moved to another profile, a source it cannot open) feeds no date, count or cycle length.
+    let mut srcs: Vec<String> = entries
+        .rows
+        .iter()
+        .map(|r| r.src_id.clone())
+        .chain(intervals.rows.iter().map(|r| r.src_id.clone()))
+        .chain(entries.links.values().flatten().cloned())
+        .chain(intervals.links.values().flatten().cloned())
+        .collect();
+    srcs.sort();
+    srcs.dedup();
+    let perm = call.perm()?.clone();
+    let hidden = crate::gate::hidden_record_sources(&mut *call.conn, &perm, &srcs).await?;
+    let shown = |src: &str, links: Option<&Vec<String>>| {
+        !hidden.contains_key(src) && links.is_none_or(|l| l.iter().all(|s| !hidden.contains_key(s)))
+    };
+    let current_entries: Vec<CycleEntryRow> = entries
+        .rows
+        .iter()
+        .filter(|e| e.status == "current" && shown(&e.src_id, entries.links.get(&e.id)))
+        .cloned()
+        .collect();
     let current_intervals: Vec<CycleIntervalRow> = intervals
         .rows
         .iter()
-        .filter(|i| i.status == "current")
+        .filter(|i| i.status == "current" && shown(&i.src_id, intervals.links.get(&i.id)))
         .cloned()
         .collect();
     let reaches = |start: NaiveDate, end: Option<NaiveDate>| start <= to && end.unwrap_or(as_of) >= from;
@@ -541,6 +565,20 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 c.interval_ids
                     .iter()
                     .map(|id| v2::record_handle(&secret, call.principal, INTERVAL, *id))
+                    .collect::<Vec<_>>()
+            );
+            v
+        })
+        .collect();
+    // ... and days by handle too: a pseudonymous token never sees a stored ID.
+    let logged_cycles: Vec<Value> = logged_cycles
+        .iter()
+        .map(|c| {
+            let mut v = json!(c);
+            v["entry_ids"] = json!(
+                c.entry_ids
+                    .iter()
+                    .map(|id| v2::record_handle(&secret, call.principal, ENTRY, *id))
                     .collect::<Vec<_>>()
             );
             v
@@ -653,7 +691,32 @@ fn agent_source(ctx: &ReviewContext<'_>) -> SrcIn {
     }
 }
 
-fn prepared(draft: ChangeDraft, before: Map<String, Value>, sources: Vec<String>) -> PreparedChange {
+/// What approval stores for each field that the draft names with another value (a date or
+/// precision after normalization) or changes without naming it (a default, a precision that follows
+/// a new end, a value cleared with it). The review card shows these, so a reviewer sees every value
+/// approval will store. `before` is the stored version; `adding` when there is none.
+fn next_fields(
+    before: &Map<String, Value>,
+    patch: &Map<String, Value>,
+    stored: Map<String, Value>,
+    adding: bool,
+) -> Map<String, Value> {
+    stored
+        .into_iter()
+        .filter(|(field, value)| match patch.get(field) {
+            Some(given) => given != value,
+            None if adding => !value.is_null() && value.as_array().is_none_or(|a| !a.is_empty()),
+            None => before.get(field).unwrap_or(&Value::Null) != value,
+        })
+        .collect()
+}
+
+fn prepared(
+    draft: ChangeDraft,
+    before: Map<String, Value>,
+    next: Map<String, Value>,
+    sources: Vec<String>,
+) -> PreparedChange {
     PreparedChange {
         document: None,
         payload: McpChange {
@@ -663,7 +726,7 @@ fn prepared(draft: ChangeDraft, before: Map<String, Value>, sources: Vec<String>
             manage: false,
             checks: Vec::new(),
             previous_fields: before,
-            next_fields: None,
+            next_fields: Some(next),
             required_documents: Vec::new(),
         },
         sources,
@@ -695,7 +758,7 @@ pub static ENTRY_DOMAIN: ChangeDomain = ChangeDomain {
     prepare: |conn, ctx, draft| {
         Box::pin(async move {
             let candidate = prepare_entry(conn, ctx, &draft).await?;
-            Ok(prepared(draft, candidate.before, candidate.sources))
+            Ok(prepared(draft, candidate.before, candidate.next, candidate.sources))
         })
     },
     apply: |conn, ctx, change| Box::pin(async move { apply_entry(conn, ctx, change).await }),
@@ -724,6 +787,8 @@ struct EntryChange {
     target: Option<Uuid>,
     record: Option<CycleEntryIn>,
     before: Map<String, Value>,
+    /// [`next_fields`].
+    next: Map<String, Value>,
     sources: Vec<String>,
 }
 
@@ -759,6 +824,7 @@ async fn prepare_entry(
             target,
             record: None,
             before,
+            next: Map::new(),
             sources,
         });
     }
@@ -839,6 +905,14 @@ async fn prepare_entry(
             "a day with no current entry; correct the logged day instead",
         ));
     }
+    let stored = Map::from_iter([
+        ("date".into(), json!(date)),
+        ("flow".into(), json!(flow)),
+        ("pain".into(), json!(pain)),
+        ("symptoms".into(), json!(symptoms)),
+        ("note".into(), json!(note)),
+    ]);
+    let next = next_fields(&before, &patch, stored, target.is_none());
     Ok(EntryChange {
         target,
         record: Some(CycleEntryIn {
@@ -852,8 +926,9 @@ async fn prepare_entry(
         }),
         before: before
             .into_iter()
-            .filter(|(k, _)| patch.contains_key(k) || k == "date")
+            .filter(|(k, _)| patch.contains_key(k) || next.contains_key(k) || k == "date")
             .collect(),
+        next,
         sources,
     })
 }
@@ -922,7 +997,7 @@ pub static INTERVAL_DOMAIN: ChangeDomain = ChangeDomain {
     prepare: |conn, ctx, draft| {
         Box::pin(async move {
             let candidate = prepare_interval(conn, ctx, &draft).await?;
-            Ok(prepared(draft, candidate.before, candidate.sources))
+            Ok(prepared(draft, candidate.before, candidate.next, candidate.sources))
         })
     },
     apply: |conn, ctx, change| Box::pin(async move { apply_interval(conn, ctx, change).await }),
@@ -954,6 +1029,8 @@ struct IntervalChange {
     target: Option<Uuid>,
     record: Option<CycleIntervalIn>,
     before: Map<String, Value>,
+    /// [`next_fields`].
+    next: Map<String, Value>,
     sources: Vec<String>,
 }
 
@@ -1008,6 +1085,7 @@ async fn prepare_interval(
             target,
             record: None,
             before,
+            next: Map::new(),
             sources,
         });
     }
@@ -1045,14 +1123,7 @@ async fn prepare_interval(
             .unwrap_or("end_on");
         Fail::from(ToolError::fix(v2::BAD_INPUT, format!("{field} is invalid."), message).with("field", json!(field)))
     })?;
-    let overlap = ch::overlapping_periods(
-        &mut *conn,
-        ctx.permission.profile.id,
-        valid.start_on,
-        valid.end_on,
-        target,
-    )
-    .await?;
+    let overlap = ch::overlapping_periods(&mut *conn, ctx.permission.profile.id, &valid, target).await?;
     if let Some(other) = overlap.first() {
         let end = other
             .end_on
@@ -1065,13 +1136,22 @@ async fn prepare_interval(
             ),
         ));
     }
+    let stored = Map::from_iter([
+        ("start_on".into(), json!(valid.start_on)),
+        ("end_on".into(), json!(valid.end_on)),
+        ("start_precision".into(), json!(valid.start_precision)),
+        ("end_precision".into(), json!(valid.end_precision)),
+        ("classification".into(), json!(valid.classification)),
+    ]);
+    let next = next_fields(&before, &patch, stored, target.is_none());
     Ok(IntervalChange {
         target,
         record: Some(input),
         before: before
             .into_iter()
-            .filter(|(k, _)| patch.contains_key(k) || k == "start_on")
+            .filter(|(k, _)| patch.contains_key(k) || next.contains_key(k) || k == "start_on")
             .collect(),
+        next,
         sources,
     })
 }

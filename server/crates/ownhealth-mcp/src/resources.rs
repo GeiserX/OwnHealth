@@ -256,13 +256,17 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value,
         Option<i32>,
         Option<Value>,
     );
-    let rows: Vec<Row> = sqlx::query_as(
-        "select ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld from audit_event \
-         where profile_id = $1 and ts > now() - interval '30 days' order by id desc limit 200",
-    )
-    .bind(perm.profile.id)
-    .fetch_all(&mut *conn)
-    .await?;
+    // a trace of the cycle history shows only to a token that reads it on this profile
+    let sql = format!(
+        "select ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld from audit_event e \
+         where profile_id = $1 and ts > now() - interval '30 days' and {} order by id desc limit 200",
+        ownhealth_core::audit::cycle_audit_visible_sql("e", "$2")
+    );
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(perm.profile.id)
+        .bind(ownhealth_core::audit::cycle_readers(std::slice::from_ref(perm)))
+        .fetch_all(&mut *conn)
+        .await?;
     let mut entries = Vec::new();
     for (ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld) in rows {
         let client = match client.as_deref().filter(|c| !c.is_empty()) {

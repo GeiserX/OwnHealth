@@ -399,16 +399,18 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
     }
     // A source that corroborates a cycle record (a matching CSV row) describes that record, as the
     // source that wrote it does: its table, id and status.
-    for row in sqlx::query(
+    // A link whose file was retracted or moved no longer corroborates ([`live_link_sql`]).
+    for row in sqlx::query(sqlx::AssertSqlSafe(format!(
         "select coalesce(e.id, i.id) as id, l.profile_id, coalesce(e.status, i.status) as status,
                 coalesce(e.status_reason, i.status_reason) as status_reason,
                 case when e.id is not null then 'cycle_entry' else 'cycle_interval' end as fact_table, l.src_id
          from cycle_source_link l
          left join cycle_entry e on e.id = l.entry_id and e.profile_id = l.profile_id
          left join cycle_interval i on i.id = l.interval_id and i.profile_id = l.profile_id
-         where l.src_id = any($1) and (e.id is not null or i.id is not null)
+         where l.src_id = any($1) and (e.id is not null or i.id is not null) and {live}
          order by l.linked_at, l.id",
-    )
+        live = crate::cycle_history::live_link_sql("l")
+    )))
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?

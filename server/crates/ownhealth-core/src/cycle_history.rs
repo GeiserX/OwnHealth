@@ -86,9 +86,9 @@ impl CycleIntervalRow {
         }
     }
 
-    /// The last day this period may reach: its end, or its start when the end is not known.
+    /// The last day this period may reach ([`span_end`]).
     pub fn last_known_day(&self) -> NaiveDate {
-        self.end_on.unwrap_or(self.start_on)
+        span_end(self.start_on, &self.start_precision, self.end_on)
     }
 
     /// The same dates, precisions and classification.
@@ -114,6 +114,37 @@ pub struct ValidInterval {
     pub end_precision: Option<String>,
     pub classification: String,
     pub sensitivity: Vec<String>,
+}
+
+impl ValidInterval {
+    /// The last day this period may reach ([`span_end`]).
+    pub fn last_known_day(&self) -> NaiveDate {
+        span_end(self.start_on, &self.start_precision, self.end_on)
+    }
+}
+
+/// The last day a period may reach: its end, or, when the end is not known, the last day of the
+/// start's own precision (the start day, its month or its year). So a start known only to September
+/// covers all of September. Every overlap check uses this rule: the preview, the writers, and the
+/// database, whose `cycle_interval_span` (migration 1520) refuses two current periods of one profile
+/// that share a day.
+pub fn span_end(start_on: NaiveDate, start_precision: &str, end_on: Option<NaiveDate>) -> NaiveDate {
+    if let Some(end) = end_on {
+        return end;
+    }
+    let last = match start_precision {
+        "year" => NaiveDate::from_ymd_opt(start_on.year(), 12, 31),
+        "month" => NaiveDate::from_ymd_opt(start_on.year(), start_on.month(), 1)
+            .and_then(|first| first.checked_add_months(chrono::Months::new(1)))
+            .and_then(|next| next.pred_opt()),
+        _ => None,
+    };
+    last.unwrap_or(start_on)
+}
+
+/// Whether two periods share a day, by [`span_end`].
+pub fn spans_overlap(a: &ValidInterval, b: &ValidInterval) -> bool {
+    a.start_on <= b.last_known_day() && b.start_on <= a.last_known_day()
 }
 
 fn one_of(field: &str, value: &str, allowed: &[&str]) -> Result<String> {
@@ -238,38 +269,56 @@ pub async fn lock_profile_periods(conn: &mut PgConnection, profile_id: Uuid) -> 
     Ok(())
 }
 
-/// The current periods of a profile that share a day with `start..=end` (an unknown end counts as
-/// the start day), except `skip`.
+/// The current periods of a profile that share a day with `period` ([`span_end`], the rule of the
+/// database's own constraint), except `skip`.
 pub async fn overlapping_periods(
     conn: &mut PgConnection,
     profile_id: Uuid,
-    start: NaiveDate,
-    end: Option<NaiveDate>,
+    period: &ValidInterval,
     skip: Option<Uuid>,
 ) -> Result<Vec<CycleIntervalRow>> {
     let sql = format!(
         "select {INTERVAL_COLS} from cycle_interval \
-         where profile_id = $1 and status = 'current' and ($4::uuid is null or id <> $4) \
-           and start_on <= $3 and coalesce(end_on, start_on) >= $2 \
+         where profile_id = $1 and status = 'current' and ($5::uuid is null or id <> $5) \
+           and cycle_interval_span(start_on, start_precision, end_on) && cycle_interval_span($2, $3, $4) \
          order by start_on, id"
     );
     Ok(sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile_id)
-        .bind(start)
-        .bind(end.unwrap_or(start))
+        .bind(period.start_on)
+        .bind(&period.start_precision)
+        .bind(period.end_on)
         .bind(skip)
         .fetch_all(conn)
         .await?)
 }
 
-fn overlap_error(other: &CycleIntervalRow) -> Error {
+/// The code a page translates when a period would share a day with a stored one.
+pub const OVERLAP_CODE: &str = "period_overlap";
+
+/// The database constraint that refuses two current periods of one profile that share a day.
+const OVERLAP_CONSTRAINT: &str = "cycle_interval_no_overlap";
+
+/// A period that would share a day with `other`: the code and the stored period's bounds, so a page
+/// says it in the person's language.
+pub fn overlap_error(other: &CycleIntervalRow) -> Error {
     let end = other
         .end_on
         .map_or_else(|| "an unknown end".to_string(), |d| d.to_string());
-    Error::Lifecycle(format!(
-        "This period overlaps the stored period from {} to {end}; correct that one instead.",
-        other.start_on
-    ))
+    Error::coded(
+        OVERLAP_CODE,
+        format!(
+            "This period overlaps the stored period from {} to {end}; correct that one instead.",
+            other.start_on
+        ),
+        serde_json::json!({
+            "start_on": other.start_on,
+            "end_on": other.end_on,
+            "start_precision": other.start_precision,
+            "end_precision": other.end_precision,
+        }),
+        true,
+    )
 }
 
 pub async fn list_intervals(
@@ -344,7 +393,7 @@ pub async fn add_interval(
     require_sensitive_write(perm)?;
     let valid = validate_interval(input)?;
     lock_profile_periods(&mut *conn, perm.profile.id).await?;
-    if let Some(other) = overlapping_periods(&mut *conn, perm.profile.id, valid.start_on, valid.end_on, None)
+    if let Some(other) = overlapping_periods(&mut *conn, perm.profile.id, &valid, None)
         .await?
         .first()
     {
@@ -367,7 +416,7 @@ async fn insert_interval(
          classification, src_id, accepted_by, supersedes, sensitivity) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning {INTERVAL_COLS}"
     );
-    Ok(sqlx::query_as(AssertSqlSafe(sql))
+    sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(valid.start_on)
         .bind(valid.end_on)
@@ -379,7 +428,20 @@ async fn insert_interval(
         .bind(supersedes)
         .bind(&valid.sensitivity)
         .fetch_one(conn)
-        .await?)
+        .await
+        .map_err(|e| {
+            // a writer that did not take the period lock (another app, plain SQL) committed first
+            if crate::error::is_exclusion_violation(&e, OVERLAP_CONSTRAINT) {
+                Error::coded(
+                    OVERLAP_CODE,
+                    "This period overlaps a stored period; reload and correct that one instead.",
+                    serde_json::json!({}),
+                    true,
+                )
+            } else {
+                e.into()
+            }
+        })
 }
 
 async fn lock_interval(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<CycleIntervalRow> {
@@ -425,7 +487,7 @@ pub async fn correct_interval(
         None => old.sensitivity.clone(),
     };
     let valid = validate_interval(&effective)?;
-    if let Some(other) = overlapping_periods(&mut *conn, perm.profile.id, valid.start_on, valid.end_on, Some(id))
+    if let Some(other) = overlapping_periods(&mut *conn, perm.profile.id, &valid, Some(id))
         .await?
         .first()
     {
@@ -485,17 +547,15 @@ pub async fn link_source(
         CycleRecord::Entry(id) => (Some(id), None),
         CycleRecord::Interval(id) => (None, Some(id)),
     };
-    let owned: bool = sqlx::query_scalar(
-        "select exists (select 1 from cycle_entry where id = $1 and profile_id = $3) \
-             or exists (select 1 from cycle_interval where id = $2 and profile_id = $3)",
-    )
-    .bind(entry)
-    .bind(interval)
-    .bind(perm.profile.id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if !owned {
-        return Err(Error::NotFound("No such cycle record.".into()));
+    let status = lock_record(&mut *conn, perm.profile.id, record).await?;
+    match status.as_deref() {
+        None => return Err(Error::NotFound("No such cycle record.".into())),
+        Some("current") => {}
+        Some(other) => {
+            return Err(Error::Lifecycle(format!(
+                "This cycle record is {other}; a source links only to a current record."
+            )));
+        }
     }
     let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     sqlx::query(
@@ -509,6 +569,32 @@ pub async fn link_source(
     .execute(conn)
     .await?;
     Ok(src_id)
+}
+
+/// Lock a cycle record of this profile until the transaction ends and read its lifecycle; None when
+/// the profile has no such record. A writer that relies on a version it read earlier (the CSV
+/// import's plan) calls this before it writes, so a correction cannot slip in between.
+pub async fn lock_record(conn: &mut PgConnection, profile_id: Uuid, record: CycleRecord) -> Result<Option<String>> {
+    let (table, id) = match record {
+        CycleRecord::Entry(id) => ("cycle_entry", id),
+        CycleRecord::Interval(id) => ("cycle_interval", id),
+    };
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        "select status from {table} where id = $1 and profile_id = $2 for update"
+    )))
+    .bind(id)
+    .bind(profile_id)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// A link of `cycle_source_link` (the alias `l`) that still corroborates: its source is no file, or
+/// the file is still active and still on the link's profile. A retracted file takes its links with it.
+pub fn live_link_sql(l: &str) -> String {
+    format!(
+        "not exists (select 1 from src ls join document ld on ld.id = ls.document_id \
+         where ls.id = {l}.src_id and (ld.status <> 'active' or ld.profile_id is distinct from {l}.profile_id))"
+    )
 }
 
 /// The corroborating sources of these records, oldest link first.
@@ -528,10 +614,12 @@ pub async fn corroborating_sources(
     if entries.is_empty() && intervals.is_empty() {
         return Ok(out);
     }
-    let rows: Vec<(Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(
-        "select entry_id, interval_id, src_id from cycle_source_link \
-         where profile_id = $1 and (entry_id = any($2) or interval_id = any($3)) order by linked_at, id",
-    )
+    let rows: Vec<(Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        "select l.entry_id, l.interval_id, l.src_id from cycle_source_link l \
+         where l.profile_id = $1 and (l.entry_id = any($2) or l.interval_id = any($3)) and {} \
+         order by l.linked_at, l.id",
+        live_link_sql("l")
+    )))
     .bind(profile_id)
     .bind(entries)
     .bind(intervals)
@@ -877,5 +965,18 @@ mod tests {
         );
         assert!(history_range(Some(d("2026-12-11")), None, as_of).is_err());
         assert!(history_range(Some(d("2010-01-01")), None, as_of).is_err());
+    }
+
+    #[test]
+    fn an_unknown_end_reaches_the_end_of_the_starts_precision() {
+        assert_eq!(span_end(d("2026-09-01"), "month", None), d("2026-09-30"));
+        assert_eq!(span_end(d("2024-02-01"), "month", None), d("2024-02-29"));
+        assert_eq!(span_end(d("2026-12-01"), "month", None), d("2026-12-31"));
+        assert_eq!(span_end(d("2019-01-01"), "year", None), d("2019-12-31"));
+        assert_eq!(span_end(d("2026-09-18"), "day", None), d("2026-09-18"));
+        assert_eq!(
+            span_end(d("2026-09-01"), "month", Some(d("2026-09-03"))),
+            d("2026-09-03")
+        );
     }
 }

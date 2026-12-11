@@ -14,6 +14,25 @@
 -- Rows follow the clinical lifecycle (provisional -> current -> superseded or retracted) with a
 -- version chain through supersedes, like cycle_entry. Both tables always carry the 'reproductive'
 -- label, so every read needs read:records and read:sensitive on the same grant.
+--
+-- The database itself holds the two rules a writer could break: two current periods of one profile
+-- never share a day (an exclusion constraint over cycle_interval_span), and a new version follows a
+-- predecessor of the same profile that is already superseded, so a chain has one current version.
+
+-- The days a period may cover, from its first day to its last possible day. An end that is not
+-- known reaches the end of the start's own precision: the start day, the start month or the start
+-- year. So a start known only to September covers all of September, and no other period can start
+-- in it. ownhealth_core::cycle_history::period_span is the same rule for the preview.
+create function cycle_interval_span(start_on date, start_precision text, end_on date)
+  returns daterange language sql immutable parallel safe as $$
+  select daterange(start_on, coalesce(end_on, case start_precision
+      when 'year' then make_date(extract(year from start_on)::int, 12, 31)
+      when 'month' then (date_trunc('month', start_on::timestamp) + interval '1 month - 1 day')::date
+      else start_on end), '[]')
+$$;
+
+-- The exclusion constraint compares profile_id with = inside a GiST index.
+create extension if not exists btree_gist;
 
 create table cycle_interval (
   id uuid primary key default gen_random_uuid(),
@@ -38,14 +57,40 @@ create table cycle_interval (
   status text not null default 'current'
     check (status in ('provisional', 'current', 'superseded', 'retracted')),
   status_reason text,
-  supersedes uuid references cycle_interval(id),
+  supersedes uuid,
   superseded_at timestamptz,
   constraint cycle_interval_end_known_check check ((end_on is null) = (end_precision is null)),
-  constraint cycle_interval_order_check check (end_on is null or end_on >= start_on)
+  constraint cycle_interval_order_check check (end_on is null or end_on >= start_on),
+  constraint cycle_interval_id_profile_key unique (id, profile_id),
+  -- a version replaces a period of the same profile, never itself
+  constraint cycle_interval_supersedes_fkey foreign key (supersedes, profile_id)
+    references cycle_interval (id, profile_id),
+  constraint cycle_interval_supersedes_other_check check (supersedes is distinct from id),
+  constraint cycle_interval_no_overlap exclude using gist (
+    profile_id with =,
+    cycle_interval_span(start_on, start_precision, end_on) with &&
+  ) where (status = 'current')
 );
 
 create trigger cycle_interval_lifecycle before update on cycle_interval
   for each row execute function oh_clinical_lifecycle_guard();
+
+-- A new version names a predecessor that is already superseded: the writer supersedes the old row
+-- first, in the same transaction. So a chain never holds two current versions.
+create function cycle_interval_successor_guard() returns trigger language plpgsql as $$
+begin
+  if new.supersedes is not null and not exists (
+    select 1 from cycle_interval p
+    where p.id = new.supersedes and p.profile_id = new.profile_id and p.status = 'superseded'
+  ) then
+    raise exception 'cycle_interval % must supersede a period that is already superseded', new.id
+      using errcode = 'check_violation';
+  end if;
+  return new;
+end $$;
+
+create trigger cycle_interval_successor before insert on cycle_interval
+  for each row execute function cycle_interval_successor_guard();
 
 create index cycle_interval_profile_start_idx
   on cycle_interval (profile_id, status, start_on desc, id desc);
@@ -80,3 +125,10 @@ create unique index cycle_source_link_interval_src
 
 create index cycle_source_link_src_idx on cycle_source_link (src_id);
 create index cycle_source_link_profile_idx on cycle_source_link (profile_id);
+
+-- The original of a cycle CSV import is its own document type, so every reader that classifies
+-- documents by type (ownhealth_core::documents::scope_for) gives it the cycle rule: read:records and
+-- read:sensitive from one grant before anything about it shows, as for the rows it holds.
+alter table document drop constraint if exists document_doc_type_check;
+alter table document add constraint document_doc_type_check check (doc_type in ('lab_report',
+  'imaging_report', 'discharge', 'prescription', 'genomics', 'ecg', 'other', 'wearables', 'cycle'));

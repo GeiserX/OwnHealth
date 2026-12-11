@@ -18,7 +18,7 @@ use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::cycle_csv::{self as csvi, ImportSource, Resolution};
 use ownhealth_core::cycle_history::{self as ch, CycleIntervalIn, CycleIntervalRow};
-use ownhealth_core::documents::{CYCLE_CSV_FLAG, NewDocument, create_document};
+use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document};
 use ownhealth_core::notes::LifecycleFilter;
 use ownhealth_core::private_records::{self as pr, CYCLE_SYMPTOMS, CycleEntryRow, CycleListFilter};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -470,11 +470,7 @@ async fn import_commit(
     ch::lock_profile_periods(&mut tx, perm.profile.id).await?;
     let plan = csvi::plan_import(&mut tx, &perm, &parsed).await?;
     if plan.fingerprint != body.fingerprint {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "stale_preview",
-            "The file or the stored records changed since the preview; preview it again.",
-        ));
+        return Err(csvi::stale_preview().into());
     }
     plan.check_resolutions(&body.resolutions)?;
     if plan.writes(&body.resolutions) == 0 {
@@ -509,16 +505,18 @@ async fn import_commit(
         &mut tx,
         &NewDocument {
             filename: Some(&filename),
-            doc_type: Some("other"),
+            doc_type: Some(CYCLE_DOC_TYPE),
             ..NewDocument::upload(perm.profile.household_id, Some(perm.profile.id), &sha, "text/csv", size)
         },
     )
     .await?;
+    // The same bytes may already be a document of this profile (an upload in Documents): it holds
+    // cycle data all the same, so it takes the cycle type, which only a cycle reader sees.
     sqlx::query(
-        "update document set flags = flags || jsonb_build_object($2::text, true, 'sensitive', true) where id = $1",
+        "update document set doc_type = $2, flags = flags || jsonb_build_object('sensitive', true) where id = $1",
     )
     .bind(doc.id)
-    .bind(CYCLE_CSV_FLAG)
+    .bind(CYCLE_DOC_TYPE)
     .execute(&mut *tx)
     .await?;
     let source = ImportSource {
@@ -550,19 +548,48 @@ async fn export_csv(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Str
     let perm = require_reader(&mut tx, &caller, &p).await?;
     let entries = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
     let intervals = ch::list_intervals(&mut tx, &perm, &CycleListFilter::default()).await?;
-    let text = csvi::write_csv(&entries, &intervals)?;
+    let mut parts = csvi::write_csv_parts(&entries, &intervals)?;
     let mut read = ids(&entries, |e| e.id);
     read.extend(ids(&intervals, |i| i.id));
     audit(&mut tx, &caller.0, &perm, "export", "cycle_export", &read).await?;
     tx.commit().await?;
+    if parts.len() == 1 {
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (header::CONTENT_DISPOSITION, "attachment; filename=\"cycle.csv\""),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            parts.remove(0),
+        )
+            .into_response());
+    }
+    // More than the importer reads in one file: each part is a file it reads, in order.
     Ok((
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
-            (header::CONTENT_DISPOSITION, "attachment; filename=\"cycle.csv\""),
+            (header::CONTENT_TYPE, "application/zip"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"cycle.zip\""),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        text,
+        zip_parts(&parts)?,
     )
         .into_response())
+}
+
+/// The parts of a split export as `cycle-1.csv`, `cycle-2.csv`, ... in one zip.
+fn zip_parts(parts: &[String]) -> Result<Vec<u8>, ApiError> {
+    use std::io::Write;
+    let fail = |e: &dyn std::fmt::Display| {
+        ownhealth_core::Error::Other(std::io::Error::other(format!("cycle export zip: {e}")).into())
+    };
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (i, part) in parts.iter().enumerate() {
+        zip.start_file(format!("cycle-{}.csv", i + 1), options)
+            .map_err(|e| fail(&e))?;
+        zip.write_all(part.as_bytes()).map_err(|e| fail(&e))?;
+    }
+    Ok(zip.finish().map_err(|e| fail(&e))?.into_inner())
 }

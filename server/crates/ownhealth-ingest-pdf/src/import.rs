@@ -1324,6 +1324,15 @@ pub async fn assign_document(
     if target != Some(doc.household_id) {
         return Err(Error::Review("the profile is not in this document's household".into()));
     }
+    // A cycle CSV original stays with the rows it brought: they are on its profile and its sources
+    // corroborate them there. The person retracts it and imports the file on the right profile.
+    if doc.doc_type.as_deref() == Some(ownhealth_core::documents::CYCLE_DOC_TYPE) && doc.profile_id != Some(profile_id)
+    {
+        return Err(Error::Lifecycle(
+            "A cycle file stays on the profile it was imported to; retract it there and import it on the right profile."
+                .into(),
+        ));
+    }
     sqlx::query(
         "update document set flags = jsonb_set(flags, '{guess,confirmed}', 'true') where id = $1 and flags ? 'guess'",
     )

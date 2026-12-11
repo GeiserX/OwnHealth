@@ -898,7 +898,26 @@ fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
         let instance = Value::Object(args.clone());
         if let Some(e) = v.iter_errors(&instance).next() {
             if v2 {
-                return Err(v2_contract::bad_input().into());
+                // The field the schema refused (the last named step of its path, e.g. `pain` in
+                // `changes/0/fields/pain`) and the schema's own rule for it (a range, an enum), so
+                // the caller can fix it. The rule names the caller's own value, never stored data.
+                let field = e
+                    .instance_path()
+                    .as_str()
+                    .split('/')
+                    .rev()
+                    .find(|s| !s.is_empty() && s.parse::<usize>().is_err())
+                    .map(|s| s.replace("~1", "/").replace("~0", "~"));
+                let Some(field) = field else {
+                    return Err(v2_contract::bad_input().into());
+                };
+                return Err(ToolError::fix(
+                    v2_contract::BAD_INPUT,
+                    format!("{field} is invalid."),
+                    format!("{field}: {}", chars(&e.to_string(), 200)),
+                )
+                .with("field", json!(field))
+                .into());
             }
             let (place, message) = pyschema::python_error(args, &(spec.input_schema)()).unwrap_or_else(|| {
                 let segs: Vec<String> = e

@@ -332,6 +332,51 @@ fn safe_resource_type(s: &str) -> bool {
 /// Write the full export of one profile into `out` and return the manifest. `out` is written to,
 /// never stored: the export does not land in the blob store or in backups.
 ///
+/// What an archive holds beyond the rows every manager of the profile exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportReach {
+    /// The cycle history: its rows ([`CYCLE_TABLES`]), the originals of its CSV imports, the sources
+    /// behind them, and the proposed cycle changes. Only for a caller whose own grant reads it
+    /// (`access::CYCLE_DATA`). Without it the archive looks as if the profile held none: the files and
+    /// counts are there, empty, and nothing else names it.
+    pub cycle: bool,
+}
+
+impl ExportReach {
+    /// Every row of the profile.
+    pub const FULL: ExportReach = ExportReach { cycle: true };
+}
+
+/// The tables of the cycle history.
+pub const CYCLE_TABLES: [&str; 3] = ["cycle_entry", "cycle_interval", "cycle_source_link"];
+
+/// The sources of the profile that belong to its cycle history: the ones its rows and links cite,
+/// the ones of a cycle CSV original, and the ones an approved cycle proposal wrote.
+async fn cycle_sources(conn: &mut PgConnection, profile_id: Uuid) -> Result<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select src_id from cycle_entry where profile_id = $1 \
+         union select src_id from cycle_interval where profile_id = $1 \
+         union select src_id from cycle_source_link where profile_id = $1 \
+         union select s.id from src s join document d on d.id = s.document_id \
+           where d.profile_id = $1 and d.doc_type = '{doc}' \
+         union select s.id from src s join review_item r on s.import_ref = 'proposal#' || r.id::text \
+           where s.profile_id = $1 and r.profile_id = $1 and r.payload #>> '{{draft,record_kind}}' like 'cycle\\_%'",
+        doc = ownhealth_core::documents::CYCLE_DOC_TYPE
+    )))
+    .bind(profile_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Whether a review row proposes a change to the cycle history.
+fn cycle_proposal(row: &Map<String, Value>) -> bool {
+    row.get("payload")
+        .and_then(|p| p.pointer("/draft/record_kind"))
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.starts_with("cycle_"))
+}
+
 /// The export runs several queries (FHIR tables, documents, sources). For a consistent archive
 /// the caller passes a connection inside a `repeatable read` transaction, so a concurrent import
 /// cannot add a source whose document the export already skipped.
@@ -341,6 +386,18 @@ pub async fn export_profile<W: Write + Seek>(
     profile_id: Uuid,
     out: W,
     fmt: &str,
+) -> Result<Value> {
+    export_profile_for(conn, blobs, profile_id, out, fmt, ExportReach::FULL).await
+}
+
+/// [`export_profile`], holding only what `reach` allows.
+pub async fn export_profile_for<W: Write + Seek>(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile_id: Uuid,
+    out: W,
+    fmt: &str,
+    reach: ExportReach,
 ) -> Result<Value> {
     if fmt != "zip" {
         return Err(Error::Invalid(format!("unknown export format {fmt}")));
@@ -383,6 +440,30 @@ pub async fn export_profile<W: Write + Seek>(
     w.line("fhir/Patient.ndjson", &Value::Object(patient))?;
     let patient_ref = json!({"reference": format!("Patient/{pid}")});
     let (fhir_tables, raw_tables) = tables(conn).await?;
+    let (hidden_sources, hidden_docs) = if reach.cycle {
+        (HashSet::new(), HashSet::new())
+    } else {
+        let docs: Vec<String> =
+            sqlx::query_scalar("select id::text from document where profile_id = $1 and doc_type = $2")
+                .bind(profile_id)
+                .bind(ownhealth_core::documents::CYCLE_DOC_TYPE)
+                .fetch_all(&mut *conn)
+                .await?;
+        (
+            cycle_sources(&mut *conn, profile_id).await?,
+            docs.into_iter().collect::<HashSet<_>>(),
+        )
+    };
+    // A row of another table that names a cycle CSV original: the document itself, its pages, its
+    // arrivals.
+    let names_hidden_doc = |table: &str, row: &Value| {
+        let named = |key: &str| {
+            row.get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|d| hidden_docs.contains(d))
+        };
+        (table == "document" && named("id")) || named("document_id")
+    };
     let mut cites: HashMap<String, Vec<String>> = HashMap::new();
     let mut counts = Map::new();
     type FhirRow = (
@@ -521,9 +602,11 @@ pub async fn export_profile<W: Write + Seek>(
     );
     let docs: Vec<DocRow> = sqlx::query_as(
         "select id, blob_sha256, filename, mime, size_bytes, doc_type, status, collected_at, created_at \
-         from document where profile_id = $1 order by created_at, id",
+         from document where profile_id = $1 and ($2 or doc_type is distinct from $3) order by created_at, id",
     )
     .bind(profile_id)
+    .bind(reach.cycle)
+    .bind(ownhealth_core::documents::CYCLE_DOC_TYPE)
     .fetch_all(&mut *conn)
     .await?;
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
@@ -603,6 +686,9 @@ pub async fn export_profile<W: Write + Seek>(
         .fetch(&mut *conn);
         while let Some(s) = rows.try_next().await? {
             let id: String = s.try_get("id")?;
+            if hidden_sources.contains(&id) {
+                continue;
+            }
             let kind: String = s.try_get("kind")?;
             let actor_kind: String = s.try_get("actor_kind")?;
             let document_id: Option<Uuid> = s.try_get("document_id")?;
@@ -665,19 +751,46 @@ pub async fn export_profile<W: Write + Seek>(
 
     // everything else, as stored
     for table in &raw_tables {
+        // Without the cycle reach the archive does not even name the cycle tables.
+        if !reach.cycle && CYCLE_TABLES.contains(&table.as_str()) {
+            continue;
+        }
         let path = format!("ownhealth/{table}.ndjson");
         w.touch(&path);
+        // ... nor keep an audit row that traces the cycle history.
+        let hide_audit = if !reach.cycle && table == "audit_event" {
+            format!(" and not {}", ownhealth_core::audit::cycle_audit_sql("t"))
+        } else {
+            String::new()
+        };
         // `t.*`, not `t`: in a table with a column named t (wearable_sample, wearable_rollup,
         // vendor_score), `to_jsonb(t)` reads that column and each line would be a bare timestamp
-        let q = format!("select to_jsonb(t.*) from {} t where profile_id = $1", quote(table));
+        let q = format!(
+            "select to_jsonb(t.*) from {} t where profile_id = $1{hide_audit}",
+            quote(table)
+        );
         let mut rows = sqlx::query_scalar::<_, Value>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(mut row) = rows.try_next().await? {
+            if names_hidden_doc(table, &row) {
+                continue;
+            }
+            if table == "src"
+                && row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| hidden_sources.contains(id))
+            {
+                continue;
+            }
             if table == "review_item"
                 && let Some(obj) = row.as_object()
             {
+                if !reach.cycle && cycle_proposal(obj) {
+                    continue;
+                }
                 let doc_moved = obj
                     .get("document_id")
                     .and_then(Value::as_str)

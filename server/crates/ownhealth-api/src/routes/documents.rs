@@ -33,7 +33,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_auth::sessions::require_step_up;
-use ownhealth_core::access::{Permission, Principal, ProfileRef, effective_permission, lock_own_permission, require};
+use ownhealth_core::access::{
+    CYCLE_DATA, Permission, Principal, ProfileRef, effective_permission, lock_own_permission, require,
+};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{
@@ -238,7 +240,7 @@ impl Doc {
         }
         let cgm = self.row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
         let scope = scope_for(self.str("doc_type"), cgm);
-        if !self.perm.own_scopes.contains(scope) {
+        if !self.perm.own_has(scope) {
             let msg = format!("Emergency access only reads; this needs {scope} on your own grant.");
             return Err(Error::access_denied("break_glass", msg).into());
         }
@@ -298,6 +300,10 @@ async fn check_document_row(
     let doc_type = json_row.get("doc_type").and_then(Value::as_str);
     let cgm = json_row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
     let doc_scope = scope_for(doc_type, cgm);
+    // A cycle CSV original does not show that it exists to a reader without its read key.
+    if doc_scope == CYCLE_DATA && !perm.has(CYCLE_DATA) {
+        return Err(unknown_document());
+    }
     let scopes = [Some(doc_scope), scope_extra];
     for scope in scopes.into_iter().flatten() {
         if !perm.has(scope) {
@@ -360,7 +366,7 @@ pub async fn list_for(
         Err(_) => ProfileRef::Name(p),
     };
     let perm = require(&mut *conn, principal, r, None, None).await?;
-    let scopes = ["read:labs", "read:records", "read:wearables", "read:genome"];
+    let scopes = ["read:labs", "read:records", "read:wearables", "read:genome", CYCLE_DATA];
     let readable: Vec<_> = scopes.into_iter().filter(|scope| perm.has(scope)).collect();
     if readable.is_empty() {
         return Err(Error::access_denied(

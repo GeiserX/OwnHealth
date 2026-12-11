@@ -55,6 +55,15 @@ pub const ACTIONS: [&str; 8] = [
 
 pub type Scopes = BTreeSet<String>;
 
+/// The read key of the cycle history: the daily log, the stored periods, the originals of a cycle
+/// CSV import, and every trace of them (a document listing, an audit row, an export entry). It needs
+/// `read:records` and `read:sensitive` from one permission source before anything about the data
+/// shows, its existence included. It is no scope a grant or a token holds: a generic reader
+/// classifies its rows (`documents::scope_for` gives it to a document of type `cycle`,
+/// `audit::cycle_audit_sql` to an audit row) and asks [`Permission::has`] as for any scope, so a
+/// reader that does not know the key leaves the data out.
+pub const CYCLE_DATA: &str = "read:records+read:sensitive";
+
 pub fn scope_set<I: IntoIterator<Item = S>, S: AsRef<str>>(items: I) -> Scopes {
     items.into_iter().map(|s| s.as_ref().to_string()).collect()
 }
@@ -230,12 +239,27 @@ pub struct EmergencyPermission {
 }
 
 impl Permission {
+    /// Whether this permission reads `scope`, or the data a read key ([`CYCLE_DATA`]) names.
     pub fn has(&self, scope: &str) -> bool {
+        if scope == CYCLE_DATA {
+            return self.scopes.contains("read:records") && self.may_read_sensitive("read:records");
+        }
         self.scopes.contains(scope)
+    }
+
+    /// [`Permission::has`] on the caller's own grant: what a change needs, since emergency access
+    /// only reads.
+    pub fn own_has(&self, scope: &str) -> bool {
+        self.own_only().has(scope)
     }
 
     /// A sensitive fact needs both scopes from one permission source.
     pub fn may_read_sensitive(&self, category_scope: &str) -> bool {
+        let category_scope = if category_scope == CYCLE_DATA {
+            "read:records"
+        } else {
+            category_scope
+        };
         let has_both = |scopes: &Scopes| scopes.contains(category_scope) && scopes.contains("read:sensitive");
         has_both(&self.scopes)
             && self.emergency.as_ref().is_none_or(|e| {
@@ -256,11 +280,24 @@ impl Permission {
 
     /// Record the request if it gave access to this profile or supplied a scope used by the read.
     pub fn record_read(&self, scopes: &[&str]) {
+        let added = |s: &str| {
+            if s == CYCLE_DATA {
+                ["read:records", "read:sensitive"]
+                    .iter()
+                    .any(|s| self.emergency_added(s))
+            } else {
+                self.emergency_added(s)
+            }
+        };
         if let Some(e) = &self.emergency
-            && (self.break_glass_only || scopes.iter().any(|s| e.added.contains(*s)))
+            && (self.break_glass_only || scopes.iter().copied().any(added))
         {
             crate::break_glass::record(e.usage);
         }
+    }
+
+    fn emergency_added(&self, scope: &str) -> bool {
+        self.emergency.as_ref().is_some_and(|e| e.added.contains(scope))
     }
 
     /// For a read whose response uses the whole set of effective scopes.
@@ -293,7 +330,7 @@ impl Permission {
     /// calendar feed or the imaging viewer reads with, since none of them may carry what only
     /// break-glass opened.
     pub fn own(&self, scope: &str) -> Option<Permission> {
-        self.own_scopes.contains(scope).then(|| self.own_only())
+        self.own_has(scope).then(|| self.own_only())
     }
 
     /// This permission without emergency access: what a change checks its object against, since
@@ -580,7 +617,7 @@ pub async fn require(
     }
     // emergency access only reads: an action needs its scope from the caller's own grant
     if let (Some(scope), Some(_)) = (scope, action)
-        && !perm.own_scopes.contains(scope)
+        && !perm.own_has(scope)
     {
         return Err(Error::access_denied(
             "break_glass",

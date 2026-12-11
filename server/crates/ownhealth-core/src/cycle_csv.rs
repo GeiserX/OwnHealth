@@ -19,13 +19,13 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::access::Permission;
 use crate::cycle_history::{
-    CycleIntervalIn, CycleIntervalRow, CycleRecord, ValidInterval, add_interval, correct_interval,
-    corroborating_sources, link_source, list_intervals, validate_interval,
+    CycleIntervalIn, CycleIntervalRow, CycleRecord, OVERLAP_CODE, ValidInterval, add_interval, correct_interval,
+    link_source, list_intervals, lock_record, validate_interval,
 };
 use crate::error::{Error, Result};
 use crate::private_records::{
@@ -138,8 +138,74 @@ pub struct ParsedCsv {
     pub rows: Vec<ParsedRow>,
 }
 
-fn file_error(msg: impl Into<String>) -> Error {
-    Error::Invalid(msg.into())
+/// A problem with the whole file: a stable code a page translates, the English message, and the
+/// values the message names.
+fn file_error(code: &'static str, msg: impl Into<String>, details: Value) -> Error {
+    Error::coded(code, msg, details, false)
+}
+
+/// The lines (by where their row starts; the header is line 1) whose quoting a reader cannot take
+/// at face value: a quote inside an unquoted cell, or text after a cell's closing quote. A reader
+/// that tolerates them keeps or drops characters silently, so the row is flagged instead. Err
+/// carries the line of a quote that never closes, which swallows the rest of the file.
+fn quoting_problems(text: &str, delimiter: u8) -> std::result::Result<HashSet<usize>, usize> {
+    let delimiter = char::from(delimiter);
+    let mut bad = HashSet::new();
+    let mut line = 1;
+    let mut row_start = 1;
+    let mut chars = text.chars().peekable();
+    // at the start of a cell
+    'cells: loop {
+        match chars.peek().copied() {
+            None => return Ok(bad),
+            Some('"') => {
+                chars.next();
+                let opened = line;
+                loop {
+                    match chars.next() {
+                        None => return Err(opened),
+                        Some('"') if chars.peek() == Some(&'"') => {
+                            chars.next();
+                        }
+                        Some('"') => break,
+                        Some('\n') => line += 1,
+                        Some(_) => {}
+                    }
+                }
+                // after the closing quote only spaces may come before the cell ends
+                loop {
+                    match chars.next() {
+                        None => return Ok(bad),
+                        Some(c) if c == delimiter => continue 'cells,
+                        Some('\n') => {
+                            line += 1;
+                            row_start = line;
+                            continue 'cells;
+                        }
+                        Some(' ' | '\t' | '\r') => {}
+                        Some(_) => {
+                            bad.insert(row_start);
+                        }
+                    }
+                }
+            }
+            Some(_) => loop {
+                match chars.next() {
+                    None => return Ok(bad),
+                    Some(c) if c == delimiter => continue 'cells,
+                    Some('\n') => {
+                        line += 1;
+                        row_start = line;
+                        continue 'cells;
+                    }
+                    Some('"') => {
+                        bad.insert(row_start);
+                    }
+                    Some(_) => {}
+                }
+            },
+        }
+    }
 }
 
 fn guess_delimiter(first_line: &str) -> u8 {
@@ -151,10 +217,18 @@ fn guess_delimiter(first_line: &str) -> u8 {
         .map_or(b',', |(d, _)| d)
 }
 
-/// A spreadsheet guard an export adds before text that starts like a formula.
+/// Text a spreadsheet would run as a formula once its guard apostrophes are gone: any run of
+/// apostrophes, then `=`, `+`, `-` or `@`.
+fn formula_like(value: &str) -> bool {
+    value.trim_start_matches('\'').starts_with(['=', '+', '-', '@'])
+}
+
+/// Remove the guard [`guard`] (or a spreadsheet) put before formula-like text: one apostrophe.
+/// A note that itself starts with an apostrophe and a formula sign was written with two, so it
+/// reads back unchanged.
 fn unguard(value: &str) -> &str {
     match value.strip_prefix('\'') {
-        Some(rest) if rest.starts_with(['=', '+', '-', '@']) => rest,
+        Some(rest) if formula_like(rest) => rest,
         _ => value,
     }
 }
@@ -386,43 +460,68 @@ fn parse_period(cells: &Cells<'_>, problems: &mut Vec<Problem>) -> Option<ValidI
 /// with one row stays on that row.
 pub fn parse_csv(bytes: &[u8]) -> Result<ParsedCsv> {
     if bytes.is_empty() {
-        return Err(file_error("The file is empty."));
+        return Err(file_error("csv_empty", "The file is empty.", json!({})));
     }
     if bytes.len() > CSV_MAX_BYTES {
-        return Err(file_error(format!(
-            "The file is larger than {} KB; split it into smaller files.",
-            CSV_MAX_BYTES / 1024
-        )));
+        return Err(file_error(
+            "csv_too_large",
+            format!(
+                "The file is larger than {} KB; split it into smaller files.",
+                CSV_MAX_BYTES / 1024
+            ),
+            json!({ "max_kb": CSV_MAX_BYTES / 1024 }),
+        ));
     }
     let sha256 = hex::encode(Sha256::digest(bytes));
-    let text = std::str::from_utf8(bytes).map_err(|_| file_error("The file is not UTF-8 text."))?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| file_error("csv_not_utf8", "The file is not UTF-8 text.", json!({})))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.contains('\0') {
-        return Err(file_error("The file is not a text CSV."));
+        return Err(file_error("csv_not_text", "The file is not a text CSV.", json!({})));
     }
     let first_line = text.lines().next().unwrap_or_default();
+    let delimiter = guess_delimiter(first_line);
+    let bad_quotes = quoting_problems(text, delimiter).map_err(|line| {
+        file_error(
+            "csv_unclosed_quote",
+            format!("The quote opened on line {line} never closes."),
+            json!({ "line": line }),
+        )
+    })?;
     let mut reader = csv::ReaderBuilder::new()
-        .delimiter(guess_delimiter(first_line))
+        .delimiter(delimiter)
         .flexible(true)
         .trim(csv::Trim::All)
         .from_reader(text.as_bytes());
     let header: Vec<String> = reader
         .headers()
-        .map_err(|_| file_error("The first line must name the columns."))?
+        .map_err(|_| file_error("csv_no_header", "The first line must name the columns.", json!({})))?
         .iter()
         .map(|h| h.trim().to_lowercase())
         .collect();
+    if bad_quotes.contains(&1) {
+        return Err(file_error(
+            "csv_no_header",
+            "The first line must name the columns.",
+            json!({}),
+        ));
+    }
     let mut seen = HashSet::new();
     for name in header.iter().filter(|h| !h.is_empty()) {
         if !seen.insert(name.as_str()) {
-            return Err(file_error(format!("The column {name:?} appears twice.")));
+            return Err(file_error(
+                "csv_duplicate_column",
+                format!("The column {name:?} appears twice."),
+                json!({ "column": name }),
+            ));
         }
     }
     if !header.iter().any(|h| h == "date" || h == "start") {
-        return Err(file_error(format!(
-            "No date or start column. The columns are {}.",
-            CSV_COLUMNS.join(", ")
-        )));
+        return Err(file_error(
+            "csv_no_date_column",
+            format!("No date or start column. The columns are {}.", CSV_COLUMNS.join(", ")),
+            json!({ "columns": CSV_COLUMNS }),
+        ));
     }
     let unknown_columns: Vec<String> = header
         .iter()
@@ -431,14 +530,22 @@ pub fn parse_csv(bytes: &[u8]) -> Result<ParsedCsv> {
         .collect();
     let mut rows = Vec::new();
     for record in reader.records() {
-        let record = record.map_err(|e| file_error(format!("The file is not valid CSV: {e}.")))?;
+        let record = record.map_err(|e| {
+            file_error(
+                "csv_unreadable",
+                format!("The file is not valid CSV: {e}."),
+                json!({ "line": e.position().map(|p| p.line()) }),
+            )
+        })?;
         if record.iter().all(str::is_empty) {
             continue;
         }
         if rows.len() == CSV_MAX_ROWS {
-            return Err(file_error(format!(
-                "The file has more than {CSV_MAX_ROWS} rows; split it into smaller files."
-            )));
+            return Err(file_error(
+                "csv_too_many_rows",
+                format!("The file has more than {CSV_MAX_ROWS} rows; split it into smaller files."),
+                json!({ "max_rows": CSV_MAX_ROWS }),
+            ));
         }
         let line = record.position().map_or(0, |p| p.line() as usize);
         let by_name: HashMap<&str, String> = header
@@ -447,7 +554,30 @@ pub fn parse_csv(bytes: &[u8]) -> Result<ParsedCsv> {
             .filter(|(h, _)| CSV_COLUMNS.contains(&h.as_str()))
             .map(|(h, v)| (h.as_str(), v.to_string()))
             .collect();
-        rows.push(parse_row(line, &Cells { by_name }));
+        let mut row = parse_row(line, &Cells { by_name });
+        // A header may leave out whole columns, but a row may not carry more cells than the header
+        // names: the extra text (often a comma in a note) would be dropped without a word.
+        let extra = record.iter().skip(header.len()).filter(|v| !v.is_empty()).count();
+        if extra > 0 {
+            row.problems.push(problem(
+                "extra_cells",
+                None,
+                format!(
+                    "This row has {extra} more cell(s) than the header names; quote a value that holds the delimiter."
+                ),
+            ));
+        }
+        if bad_quotes.contains(&line) {
+            row.problems.push(problem(
+                "bad_quotes",
+                None,
+                "A quote in this row is misplaced; put the whole cell in quotes and double any quote inside it.",
+            ));
+        }
+        if !row.problems.is_empty() {
+            row.values = None;
+        }
+        rows.push(row);
     }
     Ok(ParsedCsv {
         sha256,
@@ -547,8 +677,18 @@ pub struct PlannedRow {
     pub existing: Option<Value>,
     #[serde(skip)]
     pub existing_id: Option<Uuid>,
+    /// Other lines that would write to the same stored record (the first few); only one may
+    /// replace it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub same_record: Vec<usize>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub same_record_more: usize,
     pub problems: Vec<Problem>,
     pub ignored: Vec<&'static str>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -595,11 +735,15 @@ fn interval_json(row: &CycleIntervalRow) -> Value {
     })
 }
 
-/// Where a stored record came from: the file hashes and item references of its sources.
+/// Where the current records came from: the file hashes and item references of the sources of
+/// every version in their chain (a correction keeps the item it corrects) and of their live links.
+/// A retracted or moved file no longer counts.
 #[derive(Debug, Default)]
 struct Origins {
     files: HashMap<Uuid, HashSet<String>>,
     items: HashMap<Uuid, HashSet<String>>,
+    /// `(record kind, item)` to the current records that item brought.
+    by_item: HashMap<(&'static str, String), Vec<Uuid>>,
 }
 
 impl Origins {
@@ -609,57 +753,112 @@ impl Origins {
                 item == id.to_string() || self.items.get(&id).is_some_and(|i| i.contains(&item_ref(item)))
             })
     }
+
+    /// The one current record of this kind that an item names: its own ID (an export read back) or
+    /// the item an earlier import or version of it brought. None when no record or several do.
+    fn record_of(&self, kind: &'static str, item: &str, current: &HashSet<Uuid>) -> Option<Uuid> {
+        if let Ok(id) = item.parse::<Uuid>()
+            && current.contains(&id)
+        {
+            return Some(id);
+        }
+        match self.by_item.get(&(kind, item.to_string())).map(Vec::as_slice) {
+            Some([one]) => Some(*one),
+            _ => None,
+        }
+    }
 }
 
 fn item_ref(item: &str) -> String {
     format!("item:{item}")
 }
 
-async fn origins(conn: &mut PgConnection, sources: &[(Uuid, String)]) -> Result<Origins> {
-    let ids: Vec<&str> = sources.iter().map(|(_, s)| s.as_str()).collect();
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "select s.id, encode(d.blob_sha256, 'hex'), s.import_ref from src s \
-         left join document d on d.id = s.document_id where s.id = any($1)",
-    )
-    .bind(&ids)
-    .fetch_all(conn)
-    .await?;
-    let by_src: HashMap<String, (Option<String>, Option<String>)> =
-        rows.into_iter().map(|(id, sha, r)| (id, (sha, r))).collect();
+async fn origins(conn: &mut PgConnection, profile_id: Uuid) -> Result<Origins> {
     let mut out = Origins::default();
-    for (record, src) in sources {
-        if let Some((sha, import_ref)) = by_src.get(src) {
+    for (kind, table, column) in [
+        ("day", "cycle_entry", "entry_id"),
+        ("period", "cycle_interval", "interval_id"),
+    ] {
+        let sql = format!(
+            "with recursive chain(id, root) as ( \
+               select id, id from {table} where profile_id = $1 and status = 'current' \
+               union all \
+               select t.supersedes, c.root from {table} t join chain c on t.id = c.id where t.supersedes is not null \
+             ), srcs(root, src_id) as ( \
+               select c.root, t.src_id from chain c join {table} t on t.id = c.id \
+               union select c.root, l.src_id from chain c join cycle_source_link l on l.{column} = c.id and {live} \
+             ) \
+             select s.root, encode(d.blob_sha256, 'hex'), src.import_ref from srcs s join src on src.id = s.src_id \
+             left join document d on d.id = src.document_id \
+             where d.id is null or (d.status = 'active' and d.profile_id = $1)",
+            live = crate::cycle_history::live_link_sql("l"),
+        );
+        let rows: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(profile_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        for (root, sha, import_ref) in rows {
             if let Some(sha) = sha {
-                out.files.entry(*record).or_default().insert(sha.clone());
+                out.files.entry(root).or_default().insert(sha);
             }
             if let Some(r) = import_ref {
-                out.items.entry(*record).or_default().insert(r.clone());
+                if let Some(item) = r.strip_prefix("item:") {
+                    let ids = out.by_item.entry((kind, item.to_string())).or_default();
+                    if !ids.contains(&root) {
+                        ids.push(root);
+                    }
+                }
+                out.items.entry(root).or_default().insert(r);
             }
         }
     }
     Ok(out)
 }
 
-/// Compare every row with the stored records of the profile.
+/// How many other lines a row's problem or `same_record` names before it says only how many more.
+pub const LINES_SHOWN: usize = 5;
+
+/// Other lines of the file a row clashes with: the first [`LINES_SHOWN`] and how many more.
+#[derive(Debug, Default)]
+struct Lines {
+    shown: Vec<usize>,
+    more: usize,
+}
+
+impl Lines {
+    fn push(&mut self, line: usize) {
+        if self.shown.len() < LINES_SHOWN {
+            self.shown.push(line);
+        } else {
+            self.more += 1;
+        }
+    }
+
+    fn text(&self) -> String {
+        let shown: Vec<String> = self.shown.iter().map(usize::to_string).collect();
+        if self.more == 0 {
+            shown.join(", ")
+        } else {
+            format!("{} and {} more", shown.join(", "), self.more)
+        }
+    }
+}
+
+/// Compare every row with the stored records of the profile. The fingerprint covers the profile,
+/// the file and every stored record a row touches, so a confirmation on another profile, another
+/// file or changed records is refused.
 pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &ParsedCsv) -> Result<ImportPlan> {
     let entries = list_cycle_entries(&mut *conn, perm, &CycleListFilter::default()).await?;
     let intervals = list_intervals(&mut *conn, perm, &CycleListFilter::default()).await?;
-    let entry_ids: Vec<Uuid> = entries.iter().map(|e| e.id).collect();
-    let interval_ids: Vec<Uuid> = intervals.iter().map(|i| i.id).collect();
-    let links = corroborating_sources(&mut *conn, perm.profile.id, &entry_ids, &interval_ids).await?;
-    let mut sources: Vec<(Uuid, String)> = entries
-        .iter()
-        .map(|e| (e.id, e.src_id.clone()))
-        .chain(intervals.iter().map(|i| (i.id, i.src_id.clone())))
-        .collect();
-    for (id, srcs) in links.entries.iter().chain(links.intervals.iter()) {
-        sources.extend(srcs.iter().map(|s| (*id, s.clone())));
-    }
-    let origins = origins(&mut *conn, &sources).await?;
+    let origins = origins(&mut *conn, perm.profile.id).await?;
     let by_date: HashMap<NaiveDate, &CycleEntryRow> = entries.iter().map(|e| (e.entry_date, e)).collect();
+    let entry_by_id: HashMap<Uuid, &CycleEntryRow> = entries.iter().map(|e| (e.id, e)).collect();
+    let interval_by_id: HashMap<Uuid, &CycleIntervalRow> = intervals.iter().map(|i| (i.id, i)).collect();
+    let entry_ids: HashSet<Uuid> = entry_by_id.keys().copied().collect();
+    let interval_ids: HashSet<Uuid> = interval_by_id.keys().copied().collect();
 
-    // Rows of this file that cannot both land: the same date twice, or two periods that overlap.
-    let mut clashes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // Rows of this file that cannot both land: the same date twice, or two periods that share a day.
+    let mut clashes: BTreeMap<usize, Lines> = BTreeMap::new();
     let mut first_by_date: HashMap<NaiveDate, usize> = HashMap::new();
     let mut periods: Vec<(usize, NaiveDate, NaiveDate)> = Vec::new();
     for row in &parsed.rows {
@@ -673,7 +872,7 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                 }
             }
             Some(RowValues::Period(p)) => {
-                let end = p.end_on.unwrap_or(p.start_on);
+                let end = p.last_known_day();
                 for (other, s, e) in &periods {
                     if p.start_on <= *e && end >= *s {
                         clashes.entry(row.line).or_default().push(*other);
@@ -688,59 +887,81 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
 
     let mut counts = PlanCounts::default();
     let mut digest = Sha256::new();
+    digest.update(format!("profile:{}|", perm.profile.id));
     digest.update(parsed.sha256.as_bytes());
     let mut rows = Vec::with_capacity(parsed.rows.len());
     for row in &parsed.rows {
         let mut problems = row.problems.clone();
         if let Some(others) = clashes.get(&row.line) {
-            let lines: Vec<String> = others.iter().map(usize::to_string).collect();
             let (code, field, what) = match row.record {
                 "day" => ("duplicate_date", Some("date"), "the same date as line"),
                 _ => ("overlap_in_file", Some("start"), "a period that overlaps line"),
             };
-            problems.push(problem(
-                code,
-                field,
-                format!("This row has {what} {}.", lines.join(", ")),
-            ));
+            problems.push(problem(code, field, format!("This row has {what} {}.", others.text())));
         }
+        let compare = |stored_id: Uuid, same: bool, json: Value| {
+            let action = if !same {
+                Action::Conflict
+            } else if origins.already_from(stored_id, &parsed.sha256, row.item_id.as_deref()) {
+                Action::Unchanged
+            } else {
+                Action::Corroborate
+            };
+            (action, Some(json), Some(stored_id))
+        };
         let (action, existing, existing_id) = match (&row.values, problems.is_empty()) {
-            (Some(RowValues::Day(day)), true) => match by_date.get(&day.date) {
-                None => (Action::New, None, None),
-                Some(stored) if day.same_as(stored) => {
-                    let action = if origins.already_from(stored.id, &parsed.sha256, row.item_id.as_deref()) {
-                        Action::Unchanged
-                    } else {
-                        Action::Corroborate
-                    };
-                    (action, Some(entry_json(stored)), Some(stored.id))
+            (Some(RowValues::Day(day)), true) => {
+                // The item names the record first: a tracker that moved an item to another date
+                // corrects that record, it does not add a second one.
+                let by_item = row
+                    .item_id
+                    .as_deref()
+                    .and_then(|i| origins.record_of("day", i, &entry_ids))
+                    .and_then(|id| entry_by_id.get(&id).copied());
+                match (by_item, by_date.get(&day.date).copied()) {
+                    (Some(item), Some(other)) if other.id != item.id => {
+                        problems.push(problem(
+                            "item_date_taken",
+                            Some("date"),
+                            format!(
+                                "This item is stored on {}; its new date {} already has another day. Correct that day first.",
+                                item.entry_date, day.date
+                            ),
+                        ));
+                        (Action::Invalid, Some(entry_json(item)), None)
+                    }
+                    (Some(stored), _) | (None, Some(stored)) => {
+                        compare(stored.id, day.same_as(stored), entry_json(stored))
+                    }
+                    (None, None) => (Action::New, None, None),
                 }
-                Some(stored) => (Action::Conflict, Some(entry_json(stored)), Some(stored.id)),
-            },
+            }
             (Some(RowValues::Period(p)), true) => {
-                let end = p.end_on.unwrap_or(p.start_on);
+                let by_item = row
+                    .item_id
+                    .as_deref()
+                    .and_then(|i| origins.record_of("period", i, &interval_ids))
+                    .and_then(|id| interval_by_id.get(&id).copied());
                 let overlapping: Vec<&CycleIntervalRow> = intervals
                     .iter()
-                    .filter(|i| i.start_on <= end && i.last_known_day() >= p.start_on)
+                    .filter(|i| i.start_on <= p.last_known_day() && i.last_known_day() >= p.start_on)
+                    .filter(|i| by_item.is_none_or(|item| item.id != i.id))
                     .collect();
-                match overlapping.as_slice() {
-                    [] => (Action::New, None, None),
-                    [stored] if stored.same_values(p) => {
-                        let action = if origins.already_from(stored.id, &parsed.sha256, row.item_id.as_deref()) {
-                            Action::Unchanged
-                        } else {
-                            Action::Corroborate
-                        };
-                        (action, Some(interval_json(stored)), Some(stored.id))
-                    }
-                    [stored] => (Action::Conflict, Some(interval_json(stored)), Some(stored.id)),
-                    many => {
+                let single = match (by_item, overlapping.as_slice()) {
+                    (Some(stored), []) => Some(stored),
+                    (None, [stored]) => Some(*stored),
+                    _ => None,
+                };
+                match (single, by_item, overlapping.as_slice()) {
+                    (Some(stored), _, _) => compare(stored.id, stored.same_values(p), interval_json(stored)),
+                    (None, None, []) => (Action::New, None, None),
+                    (None, _, many) => {
                         problems.push(problem(
                             "overlaps_many",
                             Some("start"),
                             format!(
                                 "This period overlaps {} stored periods; correct those first.",
-                                many.len()
+                                many.len() + usize::from(by_item.is_some())
                             ),
                         ));
                         (Action::Invalid, None, None)
@@ -776,9 +997,28 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                 .flatten(),
             existing,
             existing_id,
+            same_record: Vec::new(),
+            same_record_more: 0,
             problems,
             ignored: row.ignored.clone(),
         });
+    }
+    // Rows that would write to the same stored record: only one of them may replace it.
+    let mut by_record: HashMap<Uuid, Vec<usize>> = HashMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        if let (Some(id), Action::Corroborate | Action::Conflict) = (r.existing_id, r.action) {
+            by_record.entry(id).or_default().push(i);
+        }
+    }
+    for group in by_record.values().filter(|g| g.len() > 1) {
+        for &i in group {
+            let mut lines = Lines::default();
+            for &j in group.iter().filter(|j| **j != i) {
+                lines.push(rows[j].line);
+            }
+            rows[i].same_record = lines.shown;
+            rows[i].same_record_more = lines.more;
+        }
     }
     Ok(ImportPlan {
         sha256: parsed.sha256.clone(),
@@ -826,7 +1066,8 @@ impl ImportPlan {
             .count()
     }
 
-    /// Every choice names a conflict of this plan.
+    /// Every choice names a conflict of this plan, and a stored record gets at most one writer: a
+    /// row that replaces it may not share it with another row that replaces it or links to it.
     pub fn check_resolutions(&self, resolutions: &BTreeMap<usize, Resolution>) -> Result<()> {
         let conflicts: HashSet<usize> = self
             .rows
@@ -839,8 +1080,54 @@ impl ImportPlan {
                 "resolutions names line {line}, which has no conflict."
             )));
         }
+        let mut writers: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        for r in &self.rows {
+            let writes = match r.action {
+                Action::Corroborate => true,
+                Action::Conflict => resolutions.get(&r.line) == Some(&Resolution::Replace),
+                _ => false,
+            };
+            if writes && let Some(id) = r.existing_id {
+                writers.entry(id).or_default().push(r.line);
+            }
+        }
+        let replaced: HashSet<usize> = resolutions
+            .iter()
+            .filter(|(_, r)| **r == Resolution::Replace)
+            .map(|(l, _)| *l)
+            .collect();
+        if let Some(lines) = writers
+            .values()
+            .filter(|lines| lines.len() > 1 && lines.iter().any(|l| replaced.contains(l)))
+            .min()
+        {
+            return Err(Error::coded(
+                ONE_REPLACEMENT_CODE,
+                format!(
+                    "Lines {} would all change the same stored record; replace it from one line and keep it on the others.",
+                    lines.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+                ),
+                json!({ "lines": lines }),
+                false,
+            ));
+        }
         Ok(())
     }
+}
+
+/// The code of a confirmation whose preview no longer matches the file or the stored records.
+pub const STALE_CODE: &str = "stale_preview";
+/// The code of a confirmation that would change one stored record from two lines.
+pub const ONE_REPLACEMENT_CODE: &str = "one_replacement";
+
+/// The file or the stored records changed since the preview.
+pub fn stale_preview() -> Error {
+    Error::coded(
+        STALE_CODE,
+        "The file or the stored records changed since the preview; preview it again.",
+        json!({}),
+        true,
+    )
 }
 
 /// Who imports and the stored original every imported row cites.
@@ -875,6 +1162,33 @@ pub async fn commit_import(
     source: &ImportSource<'_>,
 ) -> Result<ImportOutcome> {
     plan.check_resolutions(resolutions)?;
+    // Every stored version the plan links to or replaces stays as planned until the import commits:
+    // lock it and check it is still the current version. A correction that committed after the plan
+    // read it makes the preview stale; one that starts now waits for this import.
+    let mut planned: Vec<CycleRecord> = plan
+        .rows
+        .iter()
+        .filter(|r| match r.action {
+            Action::Corroborate => true,
+            Action::Conflict => resolutions.get(&r.line) == Some(&Resolution::Replace),
+            _ => false,
+        })
+        .filter_map(|r| {
+            r.existing_id.map(|id| match r.record {
+                "day" => CycleRecord::Entry(id),
+                _ => CycleRecord::Interval(id),
+            })
+        })
+        .collect();
+    planned.sort_by_key(|r| match r {
+        CycleRecord::Entry(id) => (0, *id),
+        CycleRecord::Interval(id) => (1, *id),
+    });
+    for record in planned {
+        if lock_record(&mut *conn, perm.profile.id, record).await?.as_deref() != Some("current") {
+            return Err(stale_preview());
+        }
+    }
     let values: HashMap<usize, &RowValues> = parsed
         .rows
         .iter()
@@ -892,7 +1206,8 @@ pub async fn commit_import(
                     &row_src(perm, source, row),
                     "import",
                 )
-                .await?;
+                .await
+                .map_err(stale_if_taken)?;
                 out.days_added += 1;
             }
             (Action::New, Some(RowValues::Period(p))) => {
@@ -903,7 +1218,8 @@ pub async fn commit_import(
                     &row_src(perm, source, row),
                     "import",
                 )
-                .await?;
+                .await
+                .map_err(stale_if_taken)?;
                 out.periods_added += 1;
             }
             (Action::Corroborate, Some(v)) => {
@@ -964,6 +1280,16 @@ pub async fn commit_import(
     Ok(out)
 }
 
+/// A row the plan found free (no day on its date, no period on its days) that is taken now: a
+/// writer outside the import added a record after the plan read.
+fn stale_if_taken(e: Error) -> Error {
+    match e {
+        Error::Lifecycle(_) => stale_preview(),
+        e if e.coded_code() == Some(OVERLAP_CODE) => stale_preview(),
+        e => e,
+    }
+}
+
 fn entry_in(perm: &Permission, day: &DayValues) -> CycleEntryIn {
     CycleEntryIn {
         profile_id: perm.profile.id,
@@ -998,9 +1324,11 @@ fn bound(date: NaiveDate, precision: &str) -> String {
     }
 }
 
-/// A spreadsheet reads text that starts with one of these as a formula.
+/// A spreadsheet reads text that starts with `=`, `+`, `-` or `@` as a formula; one apostrophe in
+/// front makes it text. Text that already starts with apostrophes before such a sign gets one more,
+/// so [`unguard`] gives back exactly what was stored.
 fn guard(value: &str) -> String {
-    if value.starts_with(['=', '+', '-', '@']) {
+    if formula_like(value) {
         format!("'{value}")
     } else {
         value.to_string()
@@ -1008,11 +1336,31 @@ fn guard(value: &str) -> String {
 }
 
 /// The current records in the import format: day rows by date, then period rows by start. Each row's
-/// `item_id` is the stored record's ID, so importing the file again changes nothing.
-pub fn write_csv(entries: &[CycleEntryRow], intervals: &[CycleIntervalRow]) -> Result<String> {
-    let mut out = csv::Writer::from_writer(Vec::new());
+/// `item_id` is the stored record's ID, so importing the file again changes nothing. A history the
+/// importer could not read as one file ([`CSV_MAX_ROWS`] rows, [`CSV_MAX_BYTES`] bytes) is split into
+/// parts that each fit, every part with its own header; the rows keep their order across parts.
+pub fn write_csv_parts(entries: &[CycleEntryRow], intervals: &[CycleIntervalRow]) -> Result<Vec<String>> {
+    write_parts(entries, intervals, CSV_MAX_ROWS, CSV_MAX_BYTES)
+}
+
+fn csv_line(cells: &[&str]) -> Result<String> {
     let io = |e: csv::Error| Error::Other(anyhow::anyhow!("cycle CSV: {e}"));
-    out.write_record(CSV_COLUMNS).map_err(io)?;
+    let mut out = csv::Writer::from_writer(Vec::new());
+    out.write_record(cells).map_err(io)?;
+    let bytes = out
+        .into_inner()
+        .map_err(|e| Error::Other(anyhow::anyhow!("cycle CSV: {e}")))?;
+    String::from_utf8(bytes).map_err(|e| Error::Other(e.into()))
+}
+
+fn write_parts(
+    entries: &[CycleEntryRow],
+    intervals: &[CycleIntervalRow],
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<Vec<String>> {
+    let header = csv_line(&CSV_COLUMNS)?;
+    let mut lines = Vec::new();
     let mut days: Vec<&CycleEntryRow> = entries.iter().filter(|e| e.status == "current").collect();
     days.sort_by_key(|e| (e.entry_date, e.id));
     for e in days {
@@ -1020,7 +1368,7 @@ pub fn write_csv(entries: &[CycleEntryRow], intervals: &[CycleIntervalRow]) -> R
         let pain = e.pain.map(|p| p.to_string()).unwrap_or_default();
         let note = e.note.as_deref().map(guard).unwrap_or_default();
         let id = e.id.to_string();
-        out.write_record([
+        lines.push(csv_line(&[
             "day",
             date.as_str(),
             e.flow.as_deref().unwrap_or_default(),
@@ -1031,8 +1379,7 @@ pub fn write_csv(entries: &[CycleEntryRow], intervals: &[CycleIntervalRow]) -> R
             "",
             "",
             id.as_str(),
-        ])
-        .map_err(io)?;
+        ])?);
     }
     let mut periods: Vec<&CycleIntervalRow> = intervals.iter().filter(|i| i.status == "current").collect();
     periods.sort_by_key(|i| (i.start_on, i.id));
@@ -1044,7 +1391,7 @@ pub fn write_csv(entries: &[CycleEntryRow], intervals: &[CycleIntervalRow]) -> R
             .map(|(d, p)| bound(d, p))
             .unwrap_or_default();
         let id = i.id.to_string();
-        out.write_record([
+        lines.push(csv_line(&[
             "period",
             "",
             "",
@@ -1055,13 +1402,21 @@ pub fn write_csv(entries: &[CycleEntryRow], intervals: &[CycleIntervalRow]) -> R
             end.as_str(),
             i.classification.as_str(),
             id.as_str(),
-        ])
-        .map_err(io)?;
+        ])?);
     }
-    let bytes = out
-        .into_inner()
-        .map_err(|e| Error::Other(anyhow::anyhow!("cycle CSV: {e}")))?;
-    String::from_utf8(bytes).map_err(|e| Error::Other(e.into()))
+    let mut parts = vec![header.clone()];
+    let mut rows_in_part = 0;
+    for line in lines {
+        let last = parts.len() - 1;
+        if rows_in_part == max_rows || parts[last].len() + line.len() > max_bytes {
+            parts.push(header.clone());
+            rows_in_part = 0;
+        }
+        let last = parts.len() - 1;
+        parts[last].push_str(&line);
+        rows_in_part += 1;
+    }
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -1203,7 +1558,9 @@ mod tests {
         };
         let mut retracted = interval.clone();
         retracted.status = "retracted".into();
-        let text = write_csv(std::slice::from_ref(&entry), &[interval.clone(), retracted]).unwrap();
+        let parts = write_csv_parts(std::slice::from_ref(&entry), &[interval.clone(), retracted]).unwrap();
+        assert_eq!(parts.len(), 1);
+        let text = &parts[0];
         assert!(text.contains("'=SUM(A1)"), "{text}");
         let parsed = parse_csv(text.as_bytes()).unwrap();
         assert_eq!(parsed.rows.len(), 2);
@@ -1216,5 +1573,104 @@ mod tests {
             panic!()
         };
         assert!(interval.same_values(p));
+    }
+
+    #[test]
+    fn the_formula_guard_reads_back_exactly_for_every_prefix_and_apostrophe() {
+        for value in [
+            "=SUM(A1)", "+1", "-2", "@cmd", "'=quoted", "''+two", "'plain", "plain", "'", "''", "a=b",
+        ] {
+            let guarded = guard(value);
+            assert!(!guarded.starts_with(['=', '+', '-', '@']), "{value:?} -> {guarded:?}");
+            assert_eq!(unguard(&guarded), value, "{value:?} -> {guarded:?}");
+        }
+        // a spreadsheet's own guard on a file from elsewhere is removed
+        assert_eq!(unguard("'=SUM(A1)"), "=SUM(A1)");
+    }
+
+    fn day(n: u64, note: Option<String>) -> CycleEntryRow {
+        CycleEntryRow {
+            id: Uuid::new_v4(),
+            profile_id: Uuid::nil(),
+            entry_date: d("2000-01-01") + chrono::Days::new(n),
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: Vec::new(),
+            note,
+            recorded_at: chrono::Utc::now(),
+            src_id: "src_t".into(),
+            accepted_by: "person".into(),
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            superseded_at: None,
+            sensitivity: vec!["reproductive".into()],
+        }
+    }
+
+    #[test]
+    fn an_export_splits_into_parts_within_the_row_and_byte_limits() {
+        let days: Vec<CycleEntryRow> = (0..7).map(|n| day(n, None)).collect();
+        let parts = write_parts(&days, &[], 3, CSV_MAX_BYTES).unwrap();
+        assert_eq!(parts.len(), 3);
+        let rows: Vec<usize> = parts
+            .iter()
+            .map(|p| parse_csv(p.as_bytes()).unwrap().rows.len())
+            .collect();
+        assert_eq!(rows, vec![3, 3, 1]);
+        // by bytes: long notes, each part within the limit and readable on its own
+        let long: Vec<CycleEntryRow> = (0..400)
+            .map(|n| day(n, Some("x".repeat(CYCLE_NOTE_MAX_CHARS))))
+            .collect();
+        let parts = write_csv_parts(&long, &[]).unwrap();
+        assert!(parts.len() >= 2);
+        let mut total = 0;
+        for part in &parts {
+            assert!(part.len() <= CSV_MAX_BYTES, "{}", part.len());
+            let parsed = parse_csv(part.as_bytes()).unwrap();
+            assert!(parsed.rows.iter().all(|r| r.problems.is_empty()));
+            total += parsed.rows.len();
+        }
+        assert_eq!(total, 400);
+    }
+
+    #[test]
+    fn quoting_problems_name_their_rows_and_an_unclosed_quote_names_its_line() {
+        let text = "date,note\n2024-01-01,\"ok, quoted\"\n2024-01-02,\"ok\" tail\n2024-01-03,a \"b\" c\n2024-01-04,\"two\nlines\"\n2024-01-05,fine\n";
+        let bad = quoting_problems(text, b',').unwrap();
+        assert_eq!(bad, HashSet::from([3, 4]));
+        assert_eq!(
+            quoting_problems("date,note\n2024-01-01,ok\n2024-01-02,\"open\n", b','),
+            Err(3)
+        );
+        let parsed = parse_csv(text.as_bytes()).unwrap();
+        let lines: Vec<(usize, Vec<&str>)> = parsed
+            .rows
+            .iter()
+            .map(|r| (r.line, r.problems.iter().map(|p| p.code).collect()))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                (2, vec![]),
+                (3, vec!["bad_quotes"]),
+                (4, vec!["bad_quotes"]),
+                (5, vec![]),
+                (7, vec![])
+            ]
+        );
+    }
+
+    #[test]
+    fn extra_cells_are_flagged_and_missing_columns_are_fine() {
+        let parsed =
+            parse_csv(b"date,flow,note\n2024-01-01,light,a, b\n2024-01-02,light\n2024-01-03,light,,\n").unwrap();
+        let codes: Vec<Vec<&str>> = parsed
+            .rows
+            .iter()
+            .map(|r| r.problems.iter().map(|p| p.code).collect())
+            .collect();
+        assert_eq!(codes, vec![vec!["extra_cells"], vec![], vec![]]);
+        assert!(parsed.rows[0].values.is_none());
     }
 }
