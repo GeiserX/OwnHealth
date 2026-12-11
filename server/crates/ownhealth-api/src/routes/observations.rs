@@ -1113,6 +1113,8 @@ async fn trend(
     }
     let mut annotations: Vec<Value> = Vec::new();
     if perm.has("read:records") {
+        // the medicine marks read the records: a break-glass read:records is used here
+        perm.record_read(&["read:records"]);
         let meds = list_records(
             &mut tx,
             "medication",
