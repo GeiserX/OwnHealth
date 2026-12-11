@@ -462,6 +462,25 @@
 				{#if deleting === p.slug}
 					<form class="delrow" onsubmit={(e) => removeProfile(e, p.slug)} use:focusOnOpen={{ oncancel: () => (deleting = null) }}>
 						{#if p.is_self}<div class="note" style="color:var(--watch)">{t('st_delete_self')}</div>{/if}
+						<!-- what a delete does, in short lines; the details fold away -->
+						<div style="font-size:12px">
+							<b>{t('st_del_what')}</b>
+							<ul class="delwhat">
+								<li>{t('st_del_b_records')}</li>
+								<li>{t('st_del_b_links')}</li>
+								<li>{t('st_del_b_backups')}</li>
+							</ul>
+							<details class="muted">
+								<summary>{t('st_del_more')}</summary>
+								<ul class="delwhat">
+									<li>{t('st_del_m_inbox')}</li>
+									<li>{t('st_del_m_scans')}</li>
+									<li>{t('st_del_m_tokens')}</li>
+									<li>{t('st_del_m_backups')}</li>
+									<li>{t('st_del_m_keyring')}</li>
+								</ul>
+							</details>
+						</div>
 						<label class="muted" style="font-size:12px" for="del-{p.slug}">{t('st_delete_type')} <b class="mono">{p.slug}</b></label>
 						<div class="p2row">
 							<input id="del-{p.slug}" class="p2in mono" style="flex:1;min-width:160px" bind:value={confirmSlug} required autocomplete="off" />
@@ -484,6 +503,12 @@
 <style>
 	.settings-footer {
 		margin-block: 16px;
+	}
+	.delwhat {
+		margin: 4px 0 6px;
+		padding-left: 18px;
+		display: grid;
+		gap: 3px;
 	}
 	.settings-footer a {
 		color: var(--muted);

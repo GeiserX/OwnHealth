@@ -134,8 +134,11 @@
 					<form class="p2row" style="margin-top:4px" onsubmit={(e) => retract(e, r)} use:focusOnOpen={{ oncancel: () => (retracting = null) }}>
 						<span class="muted" style="font-size:12px;flex-basis:100%">{t('me_retract_d')}</span>
 						<input class="p2in" style="flex:1;min-width:140px" bind:value={reason} required maxlength="500" placeholder={t('me_reason')} aria-label={t('me_reason')} />
-						<button class="btn sm" type="button" onclick={() => (retracting = null)}>{t('i2_cancel')}</button>
-						<button class="btn sm no" type="submit" disabled={busy}>{t('me_retract')}</button>
+						<!-- the two buttons stay together when the line wraps on a phone -->
+						<span style="display:inline-flex;gap:6px;white-space:nowrap">
+							<button class="btn sm" type="button" onclick={() => (retracting = null)}>{t('i2_cancel')}</button>
+							<button class="btn sm no" type="submit" disabled={busy}>{t('me_retract')}</button>
+						</span>
 					</form>
 					{#if error}<div class="p2err" role="alert">{error}</div>{/if}
 				{/if}

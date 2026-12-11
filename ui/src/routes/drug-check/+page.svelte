@@ -44,11 +44,18 @@
 		correcting = null;
 		stopping = null;
 	});
+	// Each change to the medicines counts up, so the drug check below asks again: a medicine just stopped
+	// no longer shows there as current.
+	let medsChanged = $state(0);
+	function changed() {
+		medsChanged++;
+		load();
+	}
 	function saved() {
 		adding = false;
 		correcting = null;
 		stopping = null;
-		load();
+		changed();
 	}
 
 	// Medicines first, then supplements, each by name.
@@ -101,7 +108,7 @@
 		</h3>
 		{#if adding && prof}
 			<!-- `more`: a name typed while the save was on its way stays in the open form -->
-			{#key prof.slug}<ManualEntry profile={prof.slug} kinds={['medication']} onsaved={(_k, _id, more) => (more ? load() : saved())} oncancel={() => (adding = false)} />{/key}
+			{#key prof.slug}<ManualEntry profile={prof.slug} kinds={['medication']} onsaved={(_k, _id, more) => (more ? changed() : saved())} oncancel={() => (adding = false)} />{/key}
 		{/if}
 		{#if meds.error}
 			<NotReady error={meds.error} onretry={load} />
@@ -196,9 +203,9 @@
 	</section>
 </div>
 
-{#if prof && meds.data}<SupplementsCard profile={prof.slug} records={meds.data} {canWrite} {today} onsaved={load} />{/if}
+{#if prof && meds.data}<SupplementsCard profile={prof.slug} records={meds.data} {canWrite} {today} onsaved={changed} />{/if}
 
-<DrugCheckCard />
+<DrugCheckCard refresh={medsChanged} />
 
 <SourcePanel />
 

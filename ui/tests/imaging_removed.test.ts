@@ -22,7 +22,20 @@ for (const code of ['upload_removed', 'upload_lost', 'study_rebuilding', 'study_
 	});
 }
 
-test('the profile delete line says the scans leave the image store too', () => {
-	assert.match(dict.en.st_delete_d, /scans/);
-	assert.match(dict.es.st_delete_d, /imágenes médicas/);
+test('the profile delete steps say the scans leave the image store too', () => {
+	assert.match(dict.en.st_del_b_records, /scans/);
+	assert.match(dict.es.st_del_b_records, /imágenes médicas/);
+	assert.match(dict.en.st_del_m_scans, /image store/);
+});
+
+// The delete explanation is short lines, never one long paragraph: no line runs past two sentences.
+test('the profile delete explanation is short lines in every language', () => {
+	const keys = ['st_delete_d', 'st_del_b_records', 'st_del_b_links', 'st_del_b_backups', 'st_del_m_inbox', 'st_del_m_scans', 'st_del_m_tokens', 'st_del_m_backups', 'st_del_m_keyring'];
+	for (const l of LANGS) {
+		for (const k of keys) {
+			const w = (l.table as Record<string, string>)[k];
+			assert.ok(w && w.trim(), `${l.code}: ${k} has no words`);
+			assert.ok((w.match(/[.!?](\s|$)/g) ?? []).length <= 2, `${l.code}: ${k} is more than two sentences`);
+		}
+	}
 });

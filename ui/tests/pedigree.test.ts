@@ -2,7 +2,7 @@
 // joined, and the name toggle that leaves no name anywhere in the drawing's text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, parentLinksFor,
+import { abbreviations, onsetLimit, onsetTooOld, addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, parentLinksFor,
 	pickParentLink, reconcileParentLinks, saveMemberAndParentLink,
 	selectParentLink, sexOnRelChange, type ParentLinkDraft, type PedigreeEdge, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
@@ -866,4 +866,33 @@ test('overlapping explicit parent links route onto separate horizontal lanes whi
 	assert.ok(l.segs.some((seg) => seg.y1 === lane1Y && seg.y2 === lane1Y && seg.x1 === Math.min(p2.x, c2.x) && seg.x2 === Math.max(p2.x, c2.x)));
 	assert.ok(l.segs.some((seg) => seg.y1 === lane0Y && seg.y2 === lane0Y && seg.x1 === Math.min(p3.x, c3.x) && seg.x2 === Math.max(p3.x, c3.x)));
 	assert.notEqual(lane0Y, lane1Y);
+});
+
+// An onset age cannot be above the relative's age: a living father born 68 years ago has no onset at 99,
+// a mother who died at 60 none at 75. With no birth year and no death age there is nothing to compare.
+test('an onset age above the relative\'s age is caught before saving', () => {
+	assert.equal(onsetLimit(1958, null, 2026), 68);
+	assert.equal(onsetLimit(1958, 60, 2026), 60);
+	assert.equal(onsetLimit(null, null, 2026), null);
+	assert.deepEqual(onsetTooOld([{ onset_age: 40 }, { onset_age: 99 }], 68), { index: 1, onset: 99, age: 68 });
+	assert.equal(onsetTooOld([{ onset_age: 68 }, { onset_age: null }], 68), null);
+	assert.equal(onsetTooOld([{ onset_age: 99 }], null), null);
+});
+
+// The drawing writes short names (IAM, MI); the legend gives each one's full name in the reader's
+// language, once, and leaves out a short name that is the full name already.
+test('the legend spells out the drawing\'s abbreviations in the reader\'s language', () => {
+	const t2d = { ...mi, kind: 't2d', en: 'type 2 diabetes', es: 'diabetes tipo 2', short_en: 'T2D', short_es: 'DM2' };
+	const same = { ...mi, kind: 'stroke', en: 'stroke', es: 'ictus', short_en: 'Stroke', short_es: 'ictus' };
+	const nodes = [{ conditions: [mi, t2d] }, { conditions: [mi, same] }] as Pick<PedigreeNode, 'conditions'>[];
+	assert.deepEqual(abbreviations(nodes, 'es'), [{ short: 'DM2', full: 'diabetes tipo 2' }, { short: 'IAM', full: 'infarto de miocardio' }]);
+	assert.deepEqual(abbreviations(nodes, 'en'), [{ short: 'MI', full: 'heart attack' }, { short: 'T2D', full: 'type 2 diabetes' }]);
+	assert.deepEqual(abbreviations([], 'en'), []);
+});
+
+// A drawing of one generation has no generation numbers: a lone "I" beside the proband reads as broken.
+test('a single generation is drawn without generation numbers', () => {
+	const alone: Pedigree = { ...rivera, nodes: [] };
+	assert.deepEqual(layout(alone, 'en', true, words).gens, []);
+	assert.ok(layout(rivera, 'en', true, words).gens.length > 1);
 });

@@ -153,7 +153,7 @@ test('vendor scores: a year picked for the scores never labels 90 days of measur
 	const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
 	assert.match(page, /const mDays = \$derived\(measurementDays\(days, span\)\);/);
 	// the charts, their averages, their labels and the subtitle use the measurement days; the card gets the window
-	assert.match(page, /m\.series\.slice\(-mDays\)/);
+	assert.match(page, /chartDays\(m\.series, mDays, older\)/);
 	assert.match(page, /avg: mDays === 30 && m\.avg_30d != null/);
 	assert.match(page, /w: windowWord\(mDays\)/);
 	assert.match(page, /n: mDays \}\)\}/);

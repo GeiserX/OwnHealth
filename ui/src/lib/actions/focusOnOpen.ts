@@ -10,7 +10,7 @@ export const focusOnOpen: Action<HTMLElement, { oncancel?: () => void } | undefi
 	const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
 	// After the browser has laid the panel out, so the scroll lands on its final place.
 	const raf = requestAnimationFrame(() => {
-		node.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+		node.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
 		(node.querySelector<HTMLElement>(FIELD) ?? node.querySelector<HTMLElement>('button:not([disabled])'))?.focus({ preventScroll: true });
 	});
 	function onKey(e: KeyboardEvent) {

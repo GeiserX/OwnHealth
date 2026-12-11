@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { appValidity } from '#lib/actions/appValidity';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
+	import { endBeforeStart, endMin } from '#lib/logic/date_range';
 	import {
 		APPOINTMENT_STATUSES, SUPPLEMENT_DECISIONS, retractCarePlan, saveCarePlan,
 		type Appointment, type CarePlan, type CarePlanKind, type SupplementPlan
@@ -93,8 +95,8 @@
 					error = t('cp_required_appointment');
 					return;
 				}
-				if (end && Date.parse(end) < Date.parse(start)) {
-					error = t('cp_end_before_start');
+				if (endBeforeStart(start, end)) {
+					error = t('err_date_range');
 					return;
 				}
 				if (Array.from(appointment.prep.trim()).length > MAX_PREP) {
@@ -119,8 +121,8 @@
 					error = t('cp_name_required');
 					return;
 				}
-				if (supplement.end && supplement.start && supplement.end < supplement.start) {
-					error = t('cp_end_before_start');
+				if (endBeforeStart(supplement.start, supplement.end)) {
+					error = t('err_date_range');
 					return;
 				}
 				await withStepUp(() => saveCarePlan(profile, 'supplement_plan', {
@@ -157,7 +159,7 @@
 	}
 </script>
 
-<form class="p2form" onsubmit={submit} use:focusOnOpen={{ oncancel }}>
+<form class="p2form" onsubmit={submit} use:focusOnOpen={{ oncancel }} use:appValidity>
 	<fieldset disabled={busy}>
 		{#if retracting}
 			<p class="muted">{t('cp_retract_note')}</p>
@@ -167,7 +169,7 @@
 				<label>{t('cp_appointment_title')}<input class="p2in" bind:value={appointment.title} maxlength={MAX_TEXT} required /></label>
 				<div class="fields">
 					<label>{t('cp_start_time')}<input class="p2in" type="datetime-local" bind:value={appointment.start} required /></label>
-					<label>{t('cp_end_time')}<input class="p2in" type="datetime-local" bind:value={appointment.end} /></label>
+					<label>{t('cp_end_time')}<input class="p2in" type="datetime-local" bind:value={appointment.end} min={appointment.start || undefined} /></label>
 					<label>{t('cp_provider')}<input class="p2in" bind:value={appointment.provider} maxlength={MAX_TEXT} /></label>
 					<label>{t('cp_location')}<input class="p2in" bind:value={appointment.location} maxlength={MAX_TEXT} /></label>
 				</div>
@@ -197,7 +199,7 @@
 				<label>{t('med_reason')}<textarea class="p2in" rows="2" maxlength={MAX_TEXT} bind:value={supplement.reason}></textarea></label>
 				<div class="fields">
 					<label>{t('cp_start_date')}<input class="p2in" type="date" bind:value={supplement.start} /></label>
-					<label>{t('me_f_end')}<input class="p2in" type="date" bind:value={supplement.end} /></label>
+					<label>{t('me_f_end')}<input class="p2in" type="date" bind:value={supplement.end} min={endMin(supplement.start)} /></label>
 				</div>
 			{/if}
 			{#if !canChangeLink}

@@ -37,7 +37,7 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	const add = current.getByRole('form', { name: 'Añadir a mano' });
 	await add.getByRole('button', { name: 'Suplemento' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Magnesio sintético');
-	await expect(add.getByLabel('desde')).toHaveValue('');
+	await expect(add.getByLabel('Desde')).toHaveValue('');
 	await expect(add.getByText('Déjalo vacío si no lo sabes.')).toBeVisible();
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 
@@ -47,10 +47,11 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	expect([saved.detail.started, saved.detail.med_status]).toEqual([null, 'active']);
 
 	// "No longer taken" on the current row (said of the medicine, since the profile may be someone else's):
-	// the end date stays empty, the reason is filled in
+	// the end date starts at today and the reason is filled in; cleared, the end stays unknown
 	await row.getByRole('button', { name: 'Ya no se toma' }).click();
 	const stop = row.getByRole('form', { name: 'Ya no se toma' });
-	await expect(stop.getByLabel('Fecha de fin')).toHaveValue('');
+	await expect(stop.getByLabel('Fecha de fin')).toHaveValue(/^\d{4}-\d{2}-\d{2}$/);
+	await stop.getByLabel('Fecha de fin').fill('');
 	await expect(stop.getByLabel('Motivo del cambio')).toHaveValue('Ya no se toma');
 	await stop.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 	await expect(current.locator('.medrow', { hasText: 'Magnesio sintético' })).toHaveCount(0);
@@ -68,6 +69,7 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	await add.getByLabel('Medicamento o suplemento').fill('Hierro sintético');
 	await add.getByLabel('Ya no se toma').check();
 	await expect(add.getByText('Déjala vacía si no la sabes.')).toBeVisible();
+	await add.getByLabel('Hasta').fill('');
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(history.locator('.medrow', { hasText: 'Hierro sintético' }).locator('li')).toContainText('inicio desconocido → fin desconocido');
 	await expect(current.locator('.medrow', { hasText: 'Hierro sintético' })).toHaveCount(0);
@@ -77,8 +79,9 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	// with a known start and no end date, the timeline shows its start and an unknown end, never one day
 	await current.getByRole('button', { name: 'Añadir a mano' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Zinc sintético');
-	await add.getByLabel('desde').fill('2024-03-01');
+	await add.getByLabel('Desde').fill('2024-03-01');
 	await add.getByLabel('Ya no se toma').check();
+	await add.getByLabel('Hasta').fill('');
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(history.locator('.medrow', { hasText: 'Zinc sintético' }).locator('li')).toContainText('2024-03-01 → fin desconocido');
 	await page.goto('/timeline?lang=es');
@@ -643,7 +646,7 @@ test('correcting a medication in the Spanish Timeline keeps its on-hold status o
 	await card.locator('.p2row', { hasText: before }).getByRole('button', { name: 'Corregir' }).click();
 
 	const dialog = page.getByRole('dialog');
-	await expect(dialog.getByLabel('hasta')).toHaveValue(end);
+	await expect(dialog.getByLabel('Hasta')).toHaveValue(end);
 	await expect(dialog.getByLabel('Ya no se toma')).not.toBeChecked();
 	await dialog.getByLabel('Medicamento o suplemento').fill(after);
 	await dialog.getByLabel('Motivo del cambio').fill('Corrección del nombre');

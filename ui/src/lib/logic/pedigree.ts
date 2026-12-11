@@ -121,6 +121,39 @@ export function conditionLabel(name: string, kind: string, text: string | null |
 	return kind === 'other' ? detail : `${name}: ${detail}`;
 }
 
+/**
+ * The oldest a relative is or was, so no condition starts later in life: the age at death, else the
+ * years from the birth year to this year; null when neither is known. The server holds the same limit.
+ */
+export function onsetLimit(bornYear: number | null | undefined, deathAge: number | null | undefined, thisYear: number): number | null {
+	if (deathAge != null) return deathAge;
+	return bornYear == null ? null : Math.max(0, thisYear - bornYear);
+}
+
+/** The first condition whose onset age is above the limit, with both ages; null when every onset fits. */
+export function onsetTooOld(conditions: readonly { onset_age?: number | null }[], limit: number | null): { index: number; onset: number; age: number } | null {
+	if (limit == null) return null;
+	const index = conditions.findIndex((c) => c.onset_age != null && c.onset_age > limit);
+	return index < 0 ? null : { index, onset: conditions[index].onset_age!, age: limit };
+}
+
+/**
+ * The short names the drawing uses (IAM, T2D), each with its full name in the reader's language, for the
+ * legend under the drawing. A short name that is already the full name needs no line.
+ */
+export function abbreviations(nodes: readonly Pick<PedigreeNode, 'conditions'>[], lang: Lang): { short: string; full: string }[] {
+	const out = new Map<string, string>();
+	for (const n of nodes) {
+		for (const c of n.conditions) {
+			const short = c[`short_${lang}`];
+			const full = c[lang];
+			if (typeof short !== 'string' || typeof full !== 'string' || !short || out.has(short)) continue;
+			if (short.toLocaleLowerCase() !== full.toLocaleLowerCase()) out.set(short, full);
+		}
+	}
+	return [...out].map(([short, full]) => ({ short, full })).sort((a, b) => a.short.localeCompare(b.short));
+}
+
 function conditionLine(c: PedigreeNode['conditions'][number], lang: Lang): string {
 	const name = conditionLabel(c[`short_${lang}`] ?? c.kind, c.kind, c.text, kindNames(c));
 	return c.onset_age == null ? name : `${name} ${c.onset_approx ? '~' : ''}${c.onset_age}`;
@@ -385,7 +418,8 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 	return {
 		width: maxX + 90,
 		height: yOf(gens[gens.length - 1]) + HALF + 14 + maxLines * 14,
-		gens: gens.map((g, i) => ({ y: yOf(g), label: ROMAN[i] ?? String(i + 1) })),
+		// generation numbers only mean something once there are two generations to tell apart
+		gens: gens.length > 1 ? gens.map((g, i) => ({ y: yOf(g), label: ROMAN[i] ?? String(i + 1) })) : [],
 		// reading order, so the Tab key walks the tree generation by generation, left to right
 		nodes: [...nodes].sort((a, b) => a.y - b.y || a.x - b.x),
 		segs

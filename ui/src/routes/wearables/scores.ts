@@ -170,3 +170,28 @@ export function scoreDecimals(v: number): number {
 export function fmtScoreDay(iso: string, lang: Lang): string {
 	return new Intl.DateTimeFormat(intlLocale(lang), { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(iso));
 }
+
+type Day = { date: string; value: number | null };
+
+/** The index of the last day with a value, or -1 when no day has one. */
+function lastValue(series: readonly Day[]): number {
+	for (let i = series.length - 1; i >= 0; i--) if (series[i].value != null) return i;
+	return -1;
+}
+
+/**
+ * The day of the latest value when the last `n` days hold none but older days do (the device stopped
+ * syncing): the chart then says so and offers those days instead of a bare "no values". Null when the
+ * window has a value, or no day has one.
+ */
+export function staleLatest(series: readonly Day[], n: number): string | null {
+	if (series.slice(-n).some((p) => p.value != null)) return null;
+	const i = lastValue(series);
+	return i < 0 ? null : series[i].date;
+}
+
+/** The days a chart draws: the last `n`, or with `upToLatest` the `n` days that end on the latest value. */
+export function chartDays<T extends Day>(series: readonly T[], n: number, upToLatest: boolean): T[] {
+	const i = upToLatest ? lastValue(series) : -1;
+	return i < 0 ? series.slice(-n) : series.slice(Math.max(0, i + 1 - n), i + 1);
+}

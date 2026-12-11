@@ -10,8 +10,10 @@
 	import { onDestroy, untrack } from 'svelte';
 	import { addManualObservation, correctRecord, createRecord } from '#lib/api';
 	import type { RecordOut } from '#lib/api/types';
+	import { appValidity } from '#lib/actions/appValidity';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { errText } from '#lib/components/pages1/util.svelte';
+	import { cap, errText } from '#lib/components/pages1/util.svelte';
+	import { endMin, rangeError, rangeFields } from '#lib/logic/date_range';
 	import { t } from '#lib/i18n/index.svelte';
 	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
@@ -70,7 +72,9 @@
 	const first = untrack(() => {
 		if (correcting) {
 			const k = correcting.kind as EntryKind;
-			return { kind: k, f: { ...fieldsOf(k, correcting.detail), ...(stopping ? { no_longer: '1' } : {}) } };
+			const stored = fieldsOf(k, correcting.detail);
+			// a medicine stopped now ends today unless the person says another day or clears it
+			return { kind: k, f: { ...stored, ...(stopping ? { no_longer: '1', stopped: fieldText(stored.stopped) ?? today } : {}) } };
 		}
 		const k = startKind && kinds.includes(startKind) ? startKind : kinds[0];
 		return { kind: k, f: baseline(k) };
@@ -129,6 +133,11 @@
 		if (((kind === 'observation' || kind === 'smoking') && k === 'date') ||
 			(kind === 'visit' && k === 'period_start') ||
 			(kind === 'medication' && k === 'stopped' && f.no_longer === '1')) return today;
+	};
+	// The end of a range starts at its start day: the browser's picker opens there and an earlier day is refused.
+	const minDate = (k: string) => {
+		const r = rangeFields(kind);
+		return r && k === r.end ? endMin(f[r.start]) : undefined;
 	};
 	// A dose number is held to 1 to 99, except a stored dose that a correction leaves as it is (saved before
 	// the bounds, or imported as it came), so a correction of the name or the day still saves.
@@ -193,6 +202,11 @@
 		// no answer is chosen for the person: the block waits for one
 		if (kind === 'smoking' && !SMOKING.some(([c]) => c === f.code)) {
 			error = t('calc_smk_pick');
+			return;
+		}
+		// an end before the start, said beside the form before the server refuses it
+		if (rangeFields(kind) && rangeError(kind, correcting ? { ...correcting.detail, ...body() } : body())) {
+			error = t('err_date_range');
 			return;
 		}
 		let obsParsed: ReturnType<typeof parseManualValue> = null;
@@ -271,7 +285,7 @@
 	}
 </script>
 
-<form class="p2form" onsubmit={save} use:focusOnOpen={{ oncancel }} aria-label={stopping ? t('me_no_longer') : correcting ? t('me_correct') : t('me_add')}>
+<form class="p2form" onsubmit={save} use:focusOnOpen={{ oncancel }} use:appValidity aria-label={stopping ? t('me_no_longer') : correcting ? t('me_correct') : t('me_add')}>
 	{#if !correcting && kinds.length > 1}
 		<div class="seg" role="group" aria-label={t('me_kind')}>
 			{#each kinds as k (k)}<button type="button" class:on={k === kind} aria-pressed={k === kind} disabled={busy} onclick={() => pick(k)}>{kindName(k)}</button>{/each}
@@ -295,7 +309,7 @@
 			{@const timeInvalid = k === 'time' && observationTime === null}
 			<div>
 				<label
-					>{t(key)}{#if isValue(k)}<input
+					>{cap(t(key))}{#if isValue(k)}<input
 							bind:this={valueInput}
 							class="p2in"
 							type="text"
@@ -304,7 +318,7 @@
 							maxlength={MANUAL_RESULT_MAX_LENGTH}
 							oninput={checkValue}
 							aria-describedby="{uid}-val-hint"
-						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' ? (bounded(k) ? 1 : undefined) : minDate(k)} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
 				{#if isValue(k)}
 					<div class="dim mehint" id="{uid}-val-hint">{t('me_val_hint')}</div>
@@ -318,7 +332,11 @@
 	</div>
 	{#if kind === 'medication' && !stopping}
 		<label class="mecheck"
-			><input type="checkbox" checked={f.no_longer === '1'} disabled={busy} onchange={(e) => (f.no_longer = e.currentTarget.checked ? '1' : '')} />{t('me_no_longer')}</label
+			><input type="checkbox" checked={f.no_longer === '1'} disabled={busy} onchange={(e) => {
+				f.no_longer = e.currentTarget.checked ? '1' : '';
+				// no longer taken ends today unless another day is given
+				if (f.no_longer && !fieldText(f.stopped)) f.stopped = today;
+			}} />{t('me_no_longer')}</label
 		>
 	{/if}
 	{#each CHOICES[kind] ?? [] as c (c.field)}
