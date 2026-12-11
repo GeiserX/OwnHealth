@@ -464,6 +464,21 @@ async fn derived_csv_import_is_idempotent_and_stays_out_of_native_rollups() -> R
     let (_, native) = get(&a, "sam", "/profiles/lucia/wearables/summary").await?;
     assert_eq!(native["metrics"], serde_json::json!([]));
     assert_eq!(native["devices"], serde_json::json!([]));
+    let series_id = saved["id"].as_str().expect("imported series");
+    let (status, _) = get(
+        &a,
+        "sam",
+        &format!("/profiles/carmen/wearables/derived/{series_id}?from=invalid"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = get(
+        &a,
+        "sam",
+        &format!("/profiles/lucia/wearables/derived/{series_id}?from=invalid"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     Ok(())
 }
 

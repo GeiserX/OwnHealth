@@ -1,3 +1,4 @@
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -110,11 +111,13 @@ struct Select {
 async fn series(
     State(rt): State<Runtime>,
     caller: Caller,
-    Path((p, id)): Path<(String, Uuid)>,
-    Query(q): Query<Select>,
+    Path((p, id)): Path<(String, String)>,
+    query: Result<Query<Select>, QueryRejection>,
 ) -> Answer {
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:wearables"), None).await?;
+    let id = Uuid::parse_str(&id).map_err(|_| dw::unavailable())?;
+    let Query(q) = query.map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, "bad_input", err.body_text()))?;
     let d = dw::derivations(&mut tx, &perm, Some(id))
         .await?
         .pop()
