@@ -526,7 +526,7 @@ export const it: Table = {
 	i2_transfer_details: "Mostra i dettagli del file",
 	i2_transfer_loading: "Caricamento dei dettagli del file…",
 	i2_transfer_failed: "I dettagli del file non sono disponibili. Puoi riprovare.",
-	i2_transfer_size: "{n} byte",
+	i2_transfer_sender: "Inviato da {name}",
 	i2_mc_add: "Aggiungi {kind}",
 	i2_mc_correct: "Correggi {kind}",
 	i2_mc_retract: "Ritira {kind}",

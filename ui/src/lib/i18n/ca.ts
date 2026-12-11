@@ -526,7 +526,7 @@ export const ca: Table = {
 	i2_transfer_details: "Mostra les dades del fitxer",
 	i2_transfer_loading: "S’estan carregant les dades del fitxer…",
 	i2_transfer_failed: "Les dades del fitxer no estan disponibles. Pots tornar-ho a provar.",
-	i2_transfer_size: "{n} bytes",
+	i2_transfer_sender: "Enviat per {name}",
 	i2_mc_add: "Afegeix {kind}",
 	i2_mc_correct: "Corregeix {kind}",
 	i2_mc_retract: "Retira {kind}",
