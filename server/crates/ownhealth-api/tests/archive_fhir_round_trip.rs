@@ -67,7 +67,13 @@ async fn add(c: &mut PgConnection, profile: Uuid, kind: &str, body: Value) -> an
     add_with(c, profile, kind, body, "current").await
 }
 
-async fn add_with(c: &mut PgConnection, profile: Uuid, kind: &str, mut body: Value, status: &str) -> anyhow::Result<Uuid> {
+async fn add_with(
+    c: &mut PgConnection,
+    profile: Uuid,
+    kind: &str,
+    mut body: Value,
+    status: &str,
+) -> anyhow::Result<Uuid> {
     body["profile_id"] = json!(profile.to_string());
     let record = RecordIn::from_json(kind, body)?;
     let opts = RecordOptions {
@@ -80,7 +86,9 @@ async fn add_with(c: &mut PgConnection, profile: Uuid, kind: &str, mut body: Val
 async fn correct(c: &mut PgConnection, profile: Uuid, kind: &str, old: Uuid, mut body: Value) -> anyhow::Result<Uuid> {
     body["profile_id"] = json!(profile.to_string());
     let record = RecordIn::from_json(kind, body)?;
-    Ok(supersede_record(c, old, &record, &src(profile), "person", "corrected").await?.id)
+    Ok(supersede_record(c, old, &record, &src(profile), "person", "corrected")
+        .await?
+        .id)
 }
 
 /// Every FHIR line of the profile's real export: the Patient first, then each clinical resource.
@@ -115,11 +123,7 @@ async fn export_fhir(env: &Env, profile: Uuid) -> anyhow::Result<Vec<Value>> {
 async fn import_fresh(env: &Env, household: &str, lines: &[Value]) -> anyhow::Result<(Uuid, ImportSummary)> {
     let mut c = env.db.pool.acquire().await?;
     let fresh = new_profile(&mut c, household).await?;
-    let ndjson: Vec<u8> = lines
-        .iter()
-        .map(|l| format!("{l}\n"))
-        .collect::<String>()
-        .into_bytes();
+    let ndjson: Vec<u8> = lines.iter().map(|l| format!("{l}\n")).collect::<String>().into_bytes();
     let sha = env.blobs.put_bytes(BlobOwner::Reference, &ndjson)?;
     let household_id: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
         .bind(fresh)
@@ -184,8 +188,20 @@ async fn local_privacy_labels_come_back_after_an_archive_transfer() -> R {
         json!({"text": text, "code_system": "snomed", "code": code, "sensitivity": sensitivity,
                "verification_status": "confirmed"})
     };
-    add(&mut c, from, "condition", coded("Low mood", "900000001", json!(["mental_health"]))).await?;
-    add(&mut c, from, "condition", coded("Clinic follow-up", "900000002", json!(["reproductive"]))).await?;
+    add(
+        &mut c,
+        from,
+        "condition",
+        coded("Low mood", "900000001", json!(["mental_health"])),
+    )
+    .await?;
+    add(
+        &mut c,
+        from,
+        "condition",
+        coded("Clinic follow-up", "900000002", json!(["reproductive"])),
+    )
+    .await?;
     add(
         &mut c,
         from,
@@ -193,7 +209,13 @@ async fn local_privacy_labels_come_back_after_an_archive_transfer() -> R {
         coded("Combined note", "900000003", json!(["mental_health", "sexual_health"])),
     )
     .await?;
-    add(&mut c, from, "condition", coded("Sprained ankle", "900000004", json!([]))).await?;
+    add(
+        &mut c,
+        from,
+        "condition",
+        coded("Sprained ankle", "900000004", json!([])),
+    )
+    .await?;
     let lines = export_fhir(&env, from).await?;
     for (i, reverse) in [false, true].into_iter().enumerate() {
         let (to, summary) = import_fresh(&env, &format!("Synthetic copy {i}"), &reordered(&lines, reverse)).await?;
@@ -264,7 +286,10 @@ async fn a_medicine_keeps_its_typed_fields_after_an_archive_transfer() -> R {
     assert_eq!(texts(&mut c, sql, to).await?, texts(&mut c, sql, from).await?);
     assert_eq!(
         texts(&mut c, sql, to).await?,
-        ["medication|Zetamag|250 mg|magnesium", "supplement|Blend 7 Plus|10 mg|magnesium"]
+        [
+            "medication|Zetamag|250 mg|magnesium",
+            "supplement|Blend 7 Plus|10 mg|magnesium"
+        ]
     );
     Ok(())
 }

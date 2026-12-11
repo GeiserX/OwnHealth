@@ -345,9 +345,9 @@ impl RecordIn {
                 None => Ok(()),
             },
             RecordIn::Immunization(i) => match i.dose_number {
-                Some(n) if !(1..=99).contains(&n) => {
-                    Err(Error::Invalid(format!("dose_number: {n} is not a dose; give 1 to 99 or leave it empty")))
-                }
+                Some(n) if !(1..=99).contains(&n) => Err(Error::Invalid(format!(
+                    "dose_number: {n} is not a dose; give 1 to 99 or leave it empty"
+                ))),
                 _ => Ok(()),
             },
             RecordIn::Visit(v) => match (v.period_start, v.period_end) {

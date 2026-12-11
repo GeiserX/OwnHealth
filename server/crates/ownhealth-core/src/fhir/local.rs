@@ -68,7 +68,10 @@ pub fn label_sensitivity(meta: &mut Map<String, Value>, sensitivity: &[String]) 
 pub fn exported_sensitivity(resource: &Value) -> (Vec<String>, Vec<String>) {
     let mut known = Vec::new();
     let mut unknown = Vec::new();
-    let tags = resource.get("meta").and_then(|m| m.get("tag")).and_then(Value::as_array);
+    let tags = resource
+        .get("meta")
+        .and_then(|m| m.get("tag"))
+        .and_then(Value::as_array);
     for t in tags.into_iter().flatten().filter(|t| t["system"] == SENSITIVITY_TAG) {
         let code = t["code"].as_str().unwrap_or_default().to_string();
         let bucket = if SENSITIVITY.contains(&code.as_str()) {

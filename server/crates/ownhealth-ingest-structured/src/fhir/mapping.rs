@@ -783,7 +783,10 @@ fn reactions(r: &Value) -> Option<String> {
     let mut episodes: Vec<String> = Vec::new();
     for rx in list(Some(r), "reaction") {
         let mut parts: Vec<String> = Vec::new();
-        for p in list(Some(rx), "manifestation").iter().filter_map(|m| concept_text(Some(m))) {
+        for p in list(Some(rx), "manifestation")
+            .iter()
+            .filter_map(|m| concept_text(Some(m)))
+        {
             let p = p.trim().to_string();
             if !p.is_empty() && !parts.iter().any(|q| q.eq_ignore_ascii_case(&p)) {
                 parts.push(p);
@@ -900,12 +903,18 @@ pub fn archive_screen(r: &Value) -> Option<Mapped> {
     }
     let (_, unknown) = ownhealth_core::fhir::local::exported_sensitivity(r);
     if let Some(label) = unknown.first() {
-        return Some(unmapped(format!("OwnHealth privacy label {label:?} is not one this version knows")));
+        return Some(unmapped(format!(
+            "OwnHealth privacy label {label:?} is not one this version knows"
+        )));
     }
     match exported_lifecycle(r) {
         None | Some("current") => None,
-        Some("provisional") => Some(unmapped("OwnHealth version still waiting for review where it was exported")),
-        Some(other) => Some(unmapped(format!("OwnHealth lifecycle {other:?} is not one this version knows"))),
+        Some("provisional") => Some(unmapped(
+            "OwnHealth version still waiting for review where it was exported",
+        )),
+        Some(other) => Some(unmapped(format!(
+            "OwnHealth lifecycle {other:?} is not one this version knows"
+        ))),
     }
 }
 
@@ -2187,7 +2196,13 @@ mod tests {
     #[test]
     fn the_archive_screen_holds_every_type_to_the_last_lifecycle_tag() {
         let tag = |code: &str| json!({"system": "urn:ownhealth:lifecycle", "code": code});
-        for kind in ["Observation", "Condition", "AllergyIntolerance", "Immunization", "Procedure"] {
+        for kind in [
+            "Observation",
+            "Condition",
+            "AllergyIntolerance",
+            "Immunization",
+            "Procedure",
+        ] {
             let with = |tags: Value| json!({"resourceType": kind, "meta": {"tag": tags}});
             assert_eq!(
                 archive_screen(&with(json!([tag("current"), tag("retracted")]))),
@@ -2199,7 +2214,11 @@ mod tests {
                 Some(skip("lifecycle_not_current")),
                 "{kind}"
             );
-            assert_eq!(archive_screen(&with(json!([tag("retracted"), tag("current")]))), None, "{kind}");
+            assert_eq!(
+                archive_screen(&with(json!([tag("retracted"), tag("current")]))),
+                None,
+                "{kind}"
+            );
             assert_eq!(archive_screen(&with(json!([]))), None, "{kind}");
             assert!(matches!(
                 archive_screen(&with(json!([tag("provisional")]))),

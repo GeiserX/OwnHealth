@@ -521,6 +521,9 @@ mod tests {
             dose_number: Some(1),
             ..legacy
         };
-        assert_eq!(immunization(&first)["protocolApplied"], json!([{"doseNumberPositiveInt": 1}]));
+        assert_eq!(
+            immunization(&first)["protocolApplied"],
+            json!([{"doseNumberPositiveInt": 1}])
+        );
     }
 }
