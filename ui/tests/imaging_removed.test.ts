@@ -23,6 +23,9 @@ for (const code of ['upload_removed', 'upload_lost', 'study_rebuilding', 'study_
 }
 
 test('the profile delete line says the scans leave the image store too', () => {
-	assert.match(dict.en.st_delete_d, /scans/);
-	assert.match(dict.es.st_delete_d, /imágenes médicas/);
+	// the short list names them, and its "More details" says when they leave the store
+	assert.match(dict.en.st_del_b1, /scans/);
+	assert.match(dict.es.st_del_b1, /imágenes/);
+	assert.match(dict.en.st_delete_more, /scans/);
+	assert.match(dict.es.st_delete_more, /imágenes médicas/);
 });

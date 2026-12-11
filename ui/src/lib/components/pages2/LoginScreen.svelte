@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	// Log in, or set up the first owner on a fresh install. Passkeys where the address allows them
 	// (https or localhost); the password fallback only on a plain-HTTP LAN address; a recovery code
@@ -74,6 +75,13 @@
 		});
 	}
 	const s = $derived(st.data);
+	// Each form starts clean: an error belongs to the form that made it, and a name and password typed
+	// before switching to a recovery code are dropped, so the browser has no failed login to offer to save.
+	function switchTo(m: 'main' | 'recovery') {
+		mode = m;
+		error = null;
+		login = { name: '', password: '', code: '' };
+	}
 </script>
 
 <div class="login">
@@ -95,20 +103,20 @@
 			<button class="btn pri" onclick={ondone}>{t('i2_continue')}</button>
 		</section>
 	{:else if s.setup_needed}
-		<form class="card p2form" onsubmit={setup} aria-labelledby="su-h">
+		<form use:appForm class="card p2form" onsubmit={setup} aria-labelledby="su-h">
 			<h1 id="su-h">{t('i2_setup_t')}</h1>
 			<div class="muted">{t('i2_setup_d')}</div>
-			<label>{t('i2_your_name')}<input class="p2in" bind:value={f.display_name} required maxlength="80" autocomplete="name" aria-describedby="su-name-d" /></label>
+			<label>{t('i2_your_name')}<input class="p2in" bind:value={f.display_name} required maxlength="80" autocomplete="username" aria-describedby="su-name-d" /></label>
 			<div class="note" id="su-name-d">{t('pid_hint_self')}</div>
-			<label>{t('i2_hh_name')}<input class="p2in" bind:value={f.household_name} maxlength="80" placeholder={t('i2_hh_ph')} /></label>
-			<div class="p2row">
-				<label style="flex:1">{t('i2_birth')}<input class="p2in" type="date" min="1900-01-01" max={today} bind:value={f.birth_date} /></label>
+			<label>{t('i2_hh_name')}<input autocomplete="off" class="p2in" bind:value={f.household_name} maxlength="80" placeholder={t('i2_hh_ph')} /></label>
+			<div class="su-row">
+				<label>{t('i2_birth')}<input class="p2in" type="date" min="1900-01-01" max={today} bind:value={f.birth_date} /></label>
 				<label>{t('i2_sex')}
 					<select class="p2in" bind:value={f.sex_at_birth}>
 						<option value="">—</option><option value="female">{t('i2_sex_f')}</option><option value="male">{t('i2_sex_m')}</option><option value="unknown">{t('i2_sex_u')}</option>
 					</select>
 				</label>
-				<label>{t('i2_country')}<input class="p2in" bind:value={f.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
+				<label>{t('i2_country')}<input autocomplete="country" class="p2in" bind:value={f.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} /></label>
 			</div>
 			{#if !s.passkeys_possible}
 				<label>{t('i2_pw_new')}<input class="p2in" type="password" bind:value={f.password} required minlength="12" autocomplete="new-password" /></label>
@@ -124,13 +132,13 @@
 			<a class="btn pri" href="/">{t('nav_dash')}</a>
 		</section>
 	{:else if mode === 'recovery'}
-		<form class="card p2form" onsubmit={withCode} aria-labelledby="rec-h">
+		<form use:appForm class="card p2form" onsubmit={withCode} aria-labelledby="rec-h">
 			<h1 id="rec-h">{t('i2_rc_use')}</h1>
 			<div class="muted">{t('i2_rc_use_d')}</div>
 			<label>{t('i2_rc_code')}<input class="p2in mono" bind:value={login.code} required autocomplete="one-time-code" /></label>
 			{#if error}<div class="p2err" role="alert">{error}</div>{/if}
 			<button class="btn pri" type="submit" disabled={busy}>{t('login')}</button>
-			<button class="btn" type="button" onclick={() => (mode = 'main')}>{t('i2_back')}</button>
+			<button class="btn" type="button" onclick={() => switchTo('main')}>{t('i2_back')}</button>
 		</form>
 	{:else}
 		<section class="card p2form" aria-labelledby="li-h">
@@ -139,7 +147,7 @@
 				<button class="btn pri" onclick={withPasskey} disabled={busy}>{t('i2_login_pk')}</button>
 			{/if}
 			{#if s.password_allowed}
-				<form class="p2form" onsubmit={withPassword}>
+				<form use:appForm class="p2form" onsubmit={withPassword}>
 					<label>{t('i2_your_name')}<input class="p2in" bind:value={login.name} required autocomplete="username" /></label>
 					<label>{t('i2_pw')}<input class="p2in" type="password" bind:value={login.password} required autocomplete="current-password" /></label>
 					<button class="btn pri" type="submit" disabled={busy}>{t('login')}</button>
@@ -147,7 +155,7 @@
 			{/if}
 			{#if s.oidc.enabled}<a class="btn" href="/api/auth/oidc/login">{s.oidc.label ?? 'OIDC'}</a>{/if}
 			{#if error}<div class="p2err" role="alert">{error}</div>{/if}
-			<button class="btn" onclick={() => (mode = 'recovery')}>{t('i2_rc_use')}</button>
+			<button class="btn" onclick={() => switchTo('recovery')}>{t('i2_rc_use')}</button>
 		</section>
 	{/if}
 	<div class="dim" style="font-size:11px;text-align:center">{t('nodx')} · <span class="mono">{t('agpl')}</span></div>
@@ -173,5 +181,21 @@
 	.login .btn {
 		justify-content: center;
 		padding: 7px 12px;
+	}
+	/* Birth date, sex and country keep their widths whatever is chosen: the row never jumps. */
+	.su-row {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 64px;
+		gap: 8px;
+		align-items: end;
+	}
+	.su-row label {
+		display: grid;
+		gap: 3px;
+		min-width: 0;
+	}
+	.su-row .p2in {
+		width: 100%;
+		box-sizing: border-box;
 	}
 </style>

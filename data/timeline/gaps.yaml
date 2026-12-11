@@ -47,13 +47,13 @@ templates:
       it: "Referto della visita del {date}"
       pt: "Relatório da consulta de {date}"
     records_hole:
-      en: "Records from {from} to {to}"
-      es: "Registros del {from} al {to}"
-      de: "Einträge vom {from} bis {to}"
-      fr: "Dossiers du {from} au {to}"
-      ca: "Registres del {from} al {to}"
-      it: "Registrazioni dal {from} al {to}"
-      pt: "Registos de {from} a {to}"
+      en: "Any reports from {from} to {to}?"
+      es: "¿Tienes informes del {from} al {to}?"
+      de: "Gibt es Berichte vom {from} bis {to}?"
+      fr: "Avez-vous des comptes rendus du {from} au {to} ?"
+      ca: "Tens informes del {from} al {to}?"
+      it: "Hai referti dal {from} al {to}?"
+      pt: "Tem relatórios de {from} a {to}?"
   why:
     visit_without_report:
       en: "No document from the visit's provider is on file in the {days} days after it. The provider keeps a copy that can be requested."

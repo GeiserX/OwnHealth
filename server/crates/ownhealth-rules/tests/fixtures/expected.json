@@ -11,11 +11,11 @@
  },
  "pack": {
   "version": "ownhealth-rules 0.2.0",
-  "sha256": "2d93f283ec13543ee6a4510a303cdec2328f3017456001fa0eeb3c2a93aba746"
+  "sha256": "25df910a915de5d80fb2f638624a1fbe723186b34b0550d75448c2059b9373be"
  },
  "rules": {
   "version": "ownhealth-rules 0.2.0",
-  "sha256": "2d93f283ec13543ee6a4510a303cdec2328f3017456001fa0eeb3c2a93aba746",
+  "sha256": "25df910a915de5d80fb2f638624a1fbe723186b34b0550d75448c2059b9373be",
   "systems": [
    {
     "key": "cardiometabolic",
@@ -4617,7 +4617,7 @@
   "alex/en": {
    "profile": "alex",
    "as_of": "2026-11-07",
-   "subtitle": "Male · 47 · Spain · latest lab 54 days ago · wearables synced 0 days ago",
+   "subtitle": "Male · 47 · Spain · latest lab 54 days ago · wearables synced today",
    "systems": [
     {
      "key": "cardiometabolic",
@@ -5322,7 +5322,7 @@
   "alex/es": {
    "profile": "alex",
    "as_of": "2026-11-07",
-   "subtitle": "Hombre · 47 · España · última analítica hace 54 días · wearables sincronizados hace 0 días",
+   "subtitle": "Hombre · 47 · España · última analítica hace 54 días · wearables sincronizados hoy",
    "systems": [
     {
      "key": "cardiometabolic",
