@@ -7,6 +7,7 @@
 	import { tick } from 'svelte';
 	import {
 		acceptReview,
+		getImportReview,
 		getMe,
 		getReviewItem,
 		addAlias,
@@ -53,12 +54,25 @@
 	import { app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
 	const THRESHOLD = 0.95;
+	const transferFormats: Readonly<Record<string, string>> = {
+		pdf: 'PDF', image: 'PNG / JPEG', fhir_json: 'FHIR (JSON)', fhir_ndjson: 'FHIR (NDJSON)', ccda: 'C-CDA',
+	};
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
 	const queue = new Loader<{ items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
+	const transfer = new Loader<Awaited<ReturnType<typeof getImportReview>>>();
+	let inspectingTransfer = $state<string | null>(null);
+	function inspectTransfer(id: string) {
+		if (inspectingTransfer === id && transfer.data?.proposal_id === id && !transfer.error) {
+			inspectingTransfer = null;
+			return;
+		}
+		inspectingTransfer = id;
+		void transfer.run(() => getImportReview(id), id);
+	}
 	let showUpload = $state(false);
 	let showShc = $state(false);
 	let busy = $state(false);
@@ -92,6 +106,7 @@
 	function load(): Promise<void> {
 		const slug = prof?.slug;
 		if (!slug) return Promise.resolve();
+		inspectingTransfer = null;
 		const linkedId = itemParam;
 		return queue.run(async () => {
 			const [r, d, f, j, s, linked] = await Promise.all([
@@ -407,6 +422,7 @@
 	function otherTitle(i: ReviewItem): string {
 		const p = i.payload as Record<string, unknown>;
 		const change = mcpChange(i);
+		if (change?.draft.record_kind === 'inbox_import') return t('i2_transfer_title');
 		if (change) return tf('i2_mc_' + change.draft.op, { kind: kindWord('tl_ty_', change.draft.record_kind) });
 		if (i.kind === 'agent_proposal') return tf('i2_ag_t', { kind: kindWord('i2_pk_', String(p.kind ?? '')), token: String(p.token_label ?? '—') });
 		// A failed job's payload may carry no file name; its document has one. Never show the job kind as a name.
@@ -700,6 +716,9 @@
 					{@const it = line.item}
 					{@const prows = proposalRows(it)}
 					{@const change = mcpChange(it)}
+					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
+					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
+					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
 					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
@@ -715,6 +734,14 @@
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
 									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
+								{:else if isTransfer}
+									{#if transferFile}
+										<p style="overflow-wrap:anywhere">{plain(transferFile.filename)}{transferFormat ? ` · ${transferFormat}` : ''} · {tf('i2_transfer_size', { n: fmtNum(transferFile.bytes) })}</p>
+									{:else if inspectingTransfer === it.id && transfer.loading}
+										<p role="status">{t('i2_transfer_loading')}</p>
+									{:else if inspectingTransfer === it.id && transfer.error}
+										<p role="status">{t('i2_transfer_failed')}</p>
+									{/if}
 								{:else if change}
 									{@const procedureTarget = change.draft.record_kind === 'procedure' && change.draft.target}
 									{#if procedureTarget}
@@ -763,6 +790,12 @@
 								<!-- the pulled bundle, through the document route that checks this profile like the queue does -->
 								{#if it.document_id}<DocumentFileLink id={it.document_id} label={t(unmappedKeys(unmappedSummary(it) ?? {}).open)} docType={documentSummary(it.document_id)?.doc_type} filename={plain(documentSummary(it.document_id)?.filename) || undefined} profile={prof} class="btn sm" />{/if}
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
+							{:else if isTransfer}
+								<button class="btn sm" onclick={() => inspectTransfer(it.id)} aria-expanded={!!transferFile} disabled={busy || (inspectingTransfer === it.id && transfer.loading)}>{t('i2_transfer_details')}</button>
+								{#if transferFile}
+									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
+								{/if}
+								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if (it.kind === 'agent_proposal' && !prows) || it.kind === 'fhir_unmapped' || !!change}
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>

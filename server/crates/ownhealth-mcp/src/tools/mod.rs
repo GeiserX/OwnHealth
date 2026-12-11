@@ -12,10 +12,12 @@
 pub mod activity;
 pub mod care_plans;
 pub mod change;
+pub mod documents;
 pub mod drug;
 pub mod family_records;
 pub mod genome;
 pub mod genome_comparisons;
+pub mod imports;
 pub mod observations;
 pub mod page;
 pub mod pending;
@@ -334,16 +336,20 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 17] = [
+pub static REGISTRY: [&ToolSpec; 22] = [
+    &imports::APPEND,
+    &imports::BEGIN,
     &drug::SPEC,
     &page::SPEC,
     &family_records::SPEC,
     &genome::FINDINGS_SPEC,
     &status::SPEC,
+    &imports::STATUS,
     &source::SPEC,
     &activity::SPEC,
     &observations::TREND_SPEC,
     &wearables::SPEC,
+    &documents::SPEC,
     &genome_comparisons::SPEC,
     &pending::SPEC,
     &profiles::SPEC,
@@ -352,9 +358,15 @@ pub static REGISTRY: [&ToolSpec; 17] = [
     &propose::SPEC,
     &change::SPEC,
     &observations::SEARCH_SPEC,
+    &imports::SUBMIT,
 ];
 
 const V2_REGISTRY: &[&ToolSpec] = &[
+    &documents::SPEC,
+    &imports::APPEND,
+    &imports::BEGIN,
+    &imports::STATUS,
+    &imports::SUBMIT,
     &profiles::SPEC,
     &records::SPEC,
     &change::SPEC,
@@ -384,6 +396,9 @@ static VALIDATORS: LazyLock<HashMap<&'static str, jsonschema::Validator>> = Lazy
 
 async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
     match call.tool.as_str() {
+        "append_import_chunk" | "begin_import" | "submit_import" => imports::write(call).await,
+        "get_import_status" => imports::status(call).await,
+        "list_documents" => documents::list(call).await,
         "check_drug" => drug::check_drug(call).await,
         "get_document_page" => page::get_document_page(call).await,
         "get_family_history" => family_records::get_family_history(call).await,
@@ -1173,6 +1188,14 @@ async fn run(
             e.resource_type = Some(kind.into());
             e.resource_ids = Some(v2_contract::returned_ids(&data, "items", "id", &audit_record_handles));
         }
+    } else if spec.name == documents::SPEC.name {
+        e.resource_type = Some("document".into());
+        e.resource_ids = Some(v2_contract::returned_ids(
+            &data,
+            "documents",
+            "doc_id",
+            &audit_record_handles,
+        ));
     } else if let Some((kind, ids)) = audit_resources {
         e.resource_type = Some(kind.into());
         e.resource_ids = Some(ids);
