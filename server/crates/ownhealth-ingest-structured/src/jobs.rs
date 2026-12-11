@@ -178,7 +178,8 @@ pub async fn document_of_type(
 }
 
 pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>, JobError> {
-    let mime = if job.payload.get("format").and_then(Value::as_str) == Some("ndjson") {
+    let ndjson = job.payload.get("format").and_then(Value::as_str) == Some("ndjson");
+    let mime = if ndjson {
         "application/fhir+ndjson"
     } else {
         "application/fhir+json"
@@ -205,7 +206,8 @@ pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>,
         ownhealth_core::access::lock_profile_for_update(&mut tx, pid).await?;
     }
     let doc = document_for(&mut tx, &ctx.blobs, &job.payload, mime, "fhir").await?;
-    let summary = crate::fhir::import_fhir_for_profile(&mut tx, &ctx.blobs, doc, approved_profile)
+    let reviewed = approved_profile.map(|profile| (profile, ndjson));
+    let summary = crate::fhir::import_fhir_for_profile(&mut tx, &ctx.blobs, doc, reviewed)
         .await
         .map_err(|e| match e {
             // malformed JSON or resource: a retry cannot help

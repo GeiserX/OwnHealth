@@ -93,6 +93,9 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async { Ok(vec![ownhealth_ingest_structured::shl_receive::phrases()]) })
     }),
     ("session_report", |_| Box::pin(async { session_report_words() })),
+    ("reviewed_document_transfer", |_| {
+        Box::pin(async { dict_words("i2_transfer_") })
+    }),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
     ("project_support", |_| {
