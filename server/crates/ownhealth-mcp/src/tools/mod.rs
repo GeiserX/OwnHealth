@@ -40,7 +40,7 @@ use ownhealth_core::pyjson::py_isoformat;
 use ownhealth_core::{Error, Runtime};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::envelope::{
@@ -394,9 +394,8 @@ static VALIDATORS: LazyLock<HashMap<&'static str, jsonschema::Validator>> = Lazy
         .collect()
 });
 
-async fn run_tool(call: &mut Call<'_>, verification: imports::Verification) -> ToolResult<Answer> {
+async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
     match call.tool.as_str() {
-        "append_import_chunk" | "begin_import" | "submit_import" => imports::write(call, verification).await,
         "get_import_status" => imports::status(call).await,
         "list_documents" => documents::list(call).await,
         "check_drug" => drug::check_drug(call).await,
@@ -793,9 +792,8 @@ pub async fn execute(
     meta: &Meta,
 ) -> Result<Value, Error> {
     let token_id = principal.token_id.unwrap_or_default();
-    let mut conn = rt.pool.acquire().await?;
     let (lim, day, wait) = {
-        let mut tx = conn.begin().await?;
+        let mut tx = rt.pool.begin().await?;
         let lim = limits::limits_of(&mut tx, principal.token_id).await?;
         let day = limits::today(&mut tx).await?;
         let wait = limits::take_call(&mut tx, token_id, lim.rate_per_min, None).await?;
@@ -819,15 +817,21 @@ pub async fn execute(
                 "Call tools/list for the tools this token has.",
             ));
         };
-        let verification = if spec.name == imports::SUBMIT.name {
+        let (mut tx, verification) = if spec.name == imports::SUBMIT.name {
             validate_args(spec, &args).map_err(|f| tool_error_of(f, name))?;
-            imports::verify_submit(&mut conn, rt, principal, &args, lim)
+            let mut tx = imports::begin_submit(&rt.pool, principal.token_id, &args)
                 .await
-                .map_err(|f| tool_error_of(f, name))?
+                .map_err(|f| tool_error_of(f, name))?;
+            let verification = imports::verify_submit(&mut tx, rt, principal, &args, lim, day)
+                .await
+                .map_err(|f| tool_error_of(f, name))?;
+            (tx, verification)
         } else {
-            Ok(None)
+            (
+                rt.pool.begin().await.map_err(|e| tool_error_of(Fail::from(e), name))?,
+                Ok(None),
+            )
         };
-        let mut tx = conn.begin().await.map_err(|e| tool_error_of(Fail::from(e), name))?;
         match run(&mut tx, rt, svc, spec, &args, principal, meta, lim, day, verification).await {
             Ok(v) => {
                 tx.commit().await.map_err(|e| tool_error_of(Fail::from(e), name))?;
@@ -840,7 +844,7 @@ pub async fn execute(
     match outcome {
         Ok(v) => Ok(v),
         Err(err) => {
-            let mut tx = conn.begin().await?;
+            let mut tx = rt.pool.begin().await?;
             limits::add_usage(
                 &mut tx,
                 token_id,
@@ -1055,12 +1059,16 @@ async fn run(
     }
 
     let token_id = principal.token_id.unwrap_or_default();
-    if spec.name == propose::SPEC.name
-        && let Some(token_id) = principal.token_id
-    {
-        // Legacy and v2 proposals share the same daily counter.
-        lock_token(&mut *conn, token_id).await?;
-    }
+    let transfer = imports::is_transfer(spec.name);
+    let token_lock = if transfer || spec.name == propose::SPEC.name {
+        // Transfer egress and proposal accounting share the same token lock as the receipts.
+        match principal.token_id {
+            Some(id) => Some(lock_token(&mut *conn, id).await?),
+            None => None,
+        }
+    } else {
+        None
+    };
     let usage = limits::usage(&mut *conn, token_id, day).await?;
     let mode = redact::stricter(&principal.identity_mode, None);
     let lang: String = ownhealth_core::langs::mcp_lang(&principal.lang).into();
@@ -1083,7 +1091,12 @@ async fn run(
         tool: spec.name.to_string(),
         majority,
     };
-    let answer = run_tool(&mut call, verification).await?;
+    let answer = if transfer && !spec.read_only {
+        let lock = token_lock.as_ref().ok_or_else(v2_contract::scope_missing)?;
+        imports::write(&mut call, verification, lock, day).await?
+    } else {
+        run_tool(&mut call).await?
+    };
     let counters = answer.counters;
     let audit_profile = answer.audit_profile_id;
     let audit_resources = answer.audit_resources.clone();
@@ -1472,6 +1485,88 @@ pub async fn finish(call: &mut Call<'_>, answer: Answer, qhash: &str, secret: &s
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn submit_proposal_cap_uses_the_day_charged_by_the_pipeline() -> anyhow::Result<()> {
+        use ownhealth_auth::tokens::{TokenIn, create_token};
+        use ownhealth_core::documents::import_transfer::{BeginImport, DocumentFormat, ImportKind, TransferAccess};
+        use ownhealth_core::testing::TestDb;
+
+        let db = TestDb::new().await?;
+        let dir = tempfile::tempdir()?;
+        let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+        let mut tx = rt.pool.begin().await?;
+        let family = ownhealth_core::demo::create_rivera_family(&mut tx, "Synthetic quota household").await?;
+        let profile = family.profiles["alex"];
+        let token = create_token(
+            &mut tx,
+            &TokenIn {
+                user_id: family.users["alex"],
+                label: "Synthetic quota token",
+                profile_ids: vec![profile],
+                scopes: vec!["read:records".into(), "write:propose".into()],
+                default_profile: None,
+                days: 1,
+                identity_mode: "full",
+                lang: "en",
+                units: "si",
+            },
+        )
+        .await?;
+        let principal = access::live_mcp_principal(&mut tx, token.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("live test token"))?;
+        let access = TransferAccess::for_document_token(&mut tx, token.id, profile).await?;
+        let staging = ownhealth_core::documents::import_transfer::begin_document(
+            &mut tx,
+            &rt.blobs,
+            &access,
+            BeginImport {
+                kind: ImportKind::Document,
+                filename: "synthetic.pdf",
+                bytes: 1,
+                sha256: &"0".repeat(64),
+                timezone: None,
+            },
+            DocumentFormat::Pdf,
+        )
+        .await?;
+        let today = limits::today(&mut tx).await?;
+        let charged_day = today.pred_opt().unwrap();
+        limits::add_usage(
+            &mut tx,
+            token.id,
+            charged_day,
+            Usage {
+                proposals: 1,
+                ..Usage::default()
+            },
+        )
+        .await?;
+        let args = json!({"profile": "alex", "transfer_id": staging.upload_id, "request_id": Uuid::new_v4()});
+        let args = args.as_object().unwrap();
+        let limits = Limits {
+            proposals_per_day: 1,
+            ..Limits::default()
+        };
+        let preflight = imports::verify_submit(&mut tx, &rt, &principal, args, limits, charged_day).await;
+        assert!(matches!(preflight, Err(Fail::Tool(error)) if error.code == "propose_cap"));
+        let result = run(
+            &mut tx,
+            &rt,
+            &crate::services::Lanes,
+            &imports::SUBMIT,
+            args,
+            &principal,
+            &Meta::default(),
+            limits,
+            charged_day,
+            Ok(None),
+        )
+        .await;
+        assert!(matches!(result, Err(Fail::Tool(error)) if error.code == "propose_cap"));
+        Ok(())
+    }
 
     #[test]
     fn every_input_schema_compiles_and_the_list_is_sorted() {

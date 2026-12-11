@@ -97,10 +97,6 @@ impl Entry {
     }
 }
 
-fn not_readable(e: impl std::fmt::Display) -> Error {
-    Error::Invalid(e.to_string())
-}
-
 /// What a FHIR file holds: the Bundle.id of a JSON Bundle, its entries, and how many of its Bundles
 /// carry a sensitive `meta.security` label. A labelled Bundle counts whether or not it holds an entry,
 /// since the stored file keeps the label ([`import_read`]).
@@ -119,39 +115,25 @@ pub fn read_entries(data: &[u8], ndjson: bool) -> Result<(Option<String>, Vec<En
 /// A JSON file or an NDJSON file, read as FHIR.
 pub fn read(data: &[u8], ndjson: bool) -> Result<Read> {
     let mut out = Read::default();
-    if ndjson {
-        for (n, line) in py::splitlines(data).into_iter().enumerate() {
-            if line.trim_ascii().is_empty() {
-                continue;
-            }
-            let v: Value = serde_json::from_slice(line).map_err(not_readable)?;
-            expand(v, &format!("L{}", n + 1), &mut out)?;
+    ownhealth_core::fhir::file::read(data, ndjson, |line, resource| {
+        if line.is_none() && resource["resourceType"] == "Bundle" {
+            out.bundle_id = py::get_truthy(Some(&resource), "id").map(|id| py::py_str(Some(id)));
         }
-        return Ok(out);
-    }
-    let doc: Value = serde_json::from_slice(data).map_err(not_readable)?;
-    out.bundle_id = (doc.get("resourceType").and_then(Value::as_str) == Some("Bundle"))
-        .then(|| py::get_truthy(Some(&doc), "id").map(|v| py::py_str(Some(v))))
-        .flatten();
-    expand(doc, "", &mut out)?;
+        let prefix = line.map_or_else(String::new, |number| format!("L{number}"));
+        expand(resource, &prefix, &mut out);
+    })?;
     Ok(out)
 }
 
-fn expand(res: Value, prefix: &str, out: &mut Read) -> Result<()> {
+fn expand(res: Value, prefix: &str, out: &mut Read) {
     let at = if prefix.is_empty() { "/" } else { prefix };
-    let Some(rtype) = res.get("resourceType") else {
-        return Err(Error::Invalid(format!("not a FHIR resource at {at}")));
-    };
-    if !res.is_object() {
-        return Err(Error::Invalid(format!("not a FHIR resource at {at}")));
-    }
-    if rtype.as_str() != Some("Bundle") {
+    if res["resourceType"] != "Bundle" {
         out.entries.push(Entry {
             pointer: at.to_string(),
             resource: res,
             full_url: None,
         });
-        return Ok(());
+        return;
     }
     // A sensitive label on the Bundle covers every entry in it: each entry takes the Bundle's labels
     // into its own `meta.security`, so its facts, its held review item and the document's
@@ -176,7 +158,6 @@ fn expand(res: Value, prefix: &str, out: &mut Read) -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 /// Add `labels` (a Bundle's sensitivity labels, one per code) to an entry resource's own
@@ -227,8 +208,9 @@ pub(crate) async fn import_fhir_for_profile(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
-    approved_profile: Option<Uuid>,
+    reviewed: Option<(Uuid, bool)>,
 ) -> Result<ImportSummary> {
+    let approved_profile = reviewed.map(|(profile, _)| profile);
     let Some(doc) = crate::jobs::lock_profile_then_document(&mut *conn, document_id, approved_profile).await? else {
         let mut summary = ImportSummary::new(document_id.to_string());
         summary.reasons.insert("not_assigned_or_retracted".into(), 1);
@@ -258,7 +240,10 @@ pub(crate) async fn import_fhir_for_profile(
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("unknown profile {profile_id}")))?;
-    let ndjson = mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson");
+    let ndjson = reviewed.map_or_else(
+        || mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson"),
+        |(_, ndjson)| ndjson,
+    );
     let file = read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?;
     let key = file.bundle_id.clone().unwrap_or_else(|| format!("doc-{}", &sha[..12]));
     let (summary, identity) = import_read(conn, &file, &profile, document_id, &key, "FHIR").await?;

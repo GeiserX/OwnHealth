@@ -1,6 +1,9 @@
 //! Stage client bytes for a person to review, using the same transfer and approval as the browser.
 
+use std::time::Duration;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::NaiveDate;
 use ownhealth_core::Error;
 use ownhealth_core::documents::import_transfer::{
     self, BeginImport, CHUNK_BYTES_MAX, DOCUMENT_BYTES_MAX, DocumentFormat, FHIR_BYTES_MAX, FILE_BYTES_MAX, ImportKind,
@@ -10,7 +13,7 @@ use ownhealth_core::mcp_receipts::{Receipt, ReceiptKey, TokenLock, lock_token};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{Answer, Call, ToolResult, ToolSpec};
@@ -190,12 +193,10 @@ fn transfer_error(error: TransferError) -> super::Fail {
     ToolError::fix(code, error.to_string(), fix).into()
 }
 
-async fn access(conn: &mut PgConnection, token: Uuid, profile: Uuid) -> ToolResult<(TransferAccess, TokenLock)> {
-    let lock = lock_token(conn, token).await?;
-    let access = TransferAccess::for_document_token(conn, token, profile)
+async fn access(conn: &mut PgConnection, token: Uuid, profile: Uuid) -> ToolResult<TransferAccess> {
+    TransferAccess::for_document_token(conn, token, profile)
         .await
-        .map_err(|error| transfer_error(error.into()))?;
-    Ok((access, lock))
+        .map_err(|error| transfer_error(error.into()))
 }
 
 #[derive(Deserialize)]
@@ -206,16 +207,18 @@ struct Declaration {
     sha256: String,
 }
 
-fn fingerprint(args: &Map<String, Value>) -> Result<[u8; 32], Error> {
+fn fingerprint(args: &Map<String, Value>, id: Option<Uuid>) -> Result<[u8; 32], Error> {
     let mut arguments = args.clone();
     arguments.shift_remove("profile");
     arguments.shift_remove("request_id");
+    if let Some(id) = id {
+        arguments.insert("transfer_id".into(), json!(id));
+    }
     let normalized = v2::canonical(Value::Object(arguments));
     Ok(Sha256::digest(serde_json::to_vec(&normalized)?).into())
 }
 
-async fn check_proposal_limit(conn: &mut PgConnection, token: Uuid, max: i64) -> ToolResult<()> {
-    let day = limits::today(conn).await?;
+async fn check_proposal_limit(conn: &mut PgConnection, token: Uuid, day: NaiveDate, max: i64) -> ToolResult<()> {
     if limits::usage(conn, token, day).await?.proposals >= max {
         return Err(ToolError::fix(
             "propose_cap",
@@ -229,26 +232,55 @@ async fn check_proposal_limit(conn: &mut PgConnection, token: Uuid, max: i64) ->
 
 pub(super) type Verification = Result<Option<VerifiedImport>, TransferError>;
 
-/// Release the token, grant and transfer locks before reading the chunks. The write transaction
-/// checks them again, even when verification failed or a concurrent submit already queued the file.
+/// Keep the transfer lock through verification and commit. A retry returns its connection
+/// to the pool before waiting for the active submit, including across server instances.
+pub(super) async fn begin_submit(
+    pool: &PgPool,
+    token: Option<Uuid>,
+    args: &Map<String, Value>,
+) -> ToolResult<Transaction<'static, Postgres>> {
+    let token = token.ok_or_else(v2::scope_missing)?;
+    let id = uuid(args, "transfer_id")?;
+    loop {
+        let mut tx = pool.begin().await?;
+        let claimed: bool = sqlx::query_scalar(
+            "select pg_try_advisory_xact_lock(hashtextextended('ownhealth.import.submit:' ||
+                $1::uuid::text || ':' || $2::uuid::text, 0))",
+        )
+        .bind(token)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if claimed {
+            return Ok(tx);
+        }
+        tx.rollback().await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The preflight only reads. Roll back its savepoint to release the token, grant and row locks
+/// before streaming the chunks. The outer transaction still holds the submit lock.
 pub(super) async fn verify_submit(
     conn: &mut PgConnection,
     rt: &super::Runtime,
     principal: &ownhealth_core::access::Principal,
     args: &Map<String, Value>,
     lim: limits::Limits,
+    day: NaiveDate,
 ) -> ToolResult<Verification> {
     let profile = args.get("profile").and_then(Value::as_str).ok_or_else(v2::bad_input)?;
     let token = principal.token_id.ok_or_else(v2::scope_missing)?;
     let id = uuid(args, "transfer_id")?;
     let request_id = uuid(args, "request_id")?;
-    let fingerprint = fingerprint(args)?;
+    let fingerprint = fingerprint(args, Some(id))?;
 
-    let mut tx = conn.begin().await?;
-    let profile = v2::require_profile(&mut tx, principal, &rt.settings.secret_key, profile).await?;
+    let mut preflight = conn.begin().await?;
+    let profile = v2::require_profile(&mut preflight, principal, &rt.settings.secret_key, profile).await?;
     let profile_id = profile.profile.id;
-    let (access, lock) = access(&mut tx, token, profile_id).await?;
-    let state = import_transfer::inspect(&mut tx, &access, id)
+    let lock = lock_token(&mut preflight, token).await?;
+    let access = access(&mut preflight, token, profile_id).await?;
+    let state = import_transfer::inspect(&mut preflight, &access, id)
         .await
         .map_err(transfer_error)?;
     let key = ReceiptKey {
@@ -258,14 +290,14 @@ pub(super) async fn verify_submit(
         fingerprint: &fingerprint,
     };
     let staged = if matches!(state, TransferStatus::Staging { .. })
-        && matches!(lock.receipt(&mut tx, &key).await?, Receipt::New)
+        && matches!(lock.receipt(&mut preflight, &key).await?, Receipt::New)
     {
-        check_proposal_limit(&mut tx, token, lim.proposals_per_day).await?;
-        Some(import_transfer::prepare_queue(&mut tx, &access, id).await)
+        check_proposal_limit(&mut preflight, token, day, lim.proposals_per_day).await?;
+        Some(import_transfer::prepare_queue(&mut preflight, &access, id).await)
     } else {
         None
     };
-    tx.commit().await?;
+    preflight.rollback().await?;
     Ok(match staged {
         Some(Ok(staged)) => staged.verify(conn, &rt.blobs).await.map(Some),
         Some(Err(error)) => Err(error),
@@ -273,25 +305,38 @@ pub(super) async fn verify_submit(
     })
 }
 
-pub(super) async fn write(call: &mut Call<'_>, verification: Verification) -> ToolResult<Answer> {
+pub(super) async fn write(
+    call: &mut Call<'_>,
+    verification: Verification,
+    lock: &TokenLock,
+    day: NaiveDate,
+) -> ToolResult<Answer> {
     let profile_id = call.profile_id()?;
     let token = call.principal.token_id.ok_or_else(v2::scope_missing)?;
-    let (access, lock) = access(call.conn, token, profile_id).await?;
+    let access = access(call.conn, token, profile_id).await?;
+    let tool = call.tool.as_str();
+    let id = (tool != BEGIN.name)
+        .then(|| uuid(&call.args, "transfer_id"))
+        .transpose()?;
+    let submit = match id {
+        Some(id) if tool == APPEND.name => {
+            import_transfer::check_owner(call.conn, &access, id)
+                .await
+                .map_err(transfer_error)?;
+            None
+        }
+        Some(id) => Some(
+            import_transfer::inspect(call.conn, &access, id)
+                .await
+                .map_err(transfer_error)?,
+        ),
+        None => None,
+    };
     let key = ReceiptKey {
-        tool: &call.tool,
+        tool,
         profile_id,
         request_id: uuid(&call.args, "request_id")?,
-        fingerprint: &fingerprint(&call.args)?,
-    };
-    let tool = key.tool;
-    let existing = if tool == BEGIN.name {
-        None
-    } else {
-        let id = uuid(&call.args, "transfer_id")?;
-        let state = import_transfer::inspect(call.conn, &access, id)
-            .await
-            .map_err(transfer_error)?;
-        Some((id, state))
+        fingerprint: &fingerprint(&call.args, id)?,
     };
     match lock.receipt(call.conn, &key).await? {
         Receipt::Replay(mut data) => {
@@ -313,7 +358,7 @@ pub(super) async fn write(call: &mut Call<'_>, verification: Verification) -> To
     }
 
     let mut proposals = 0;
-    let data = match existing {
+    let data = match id {
         None => {
             let input: Declaration =
                 serde_json::from_value(Value::Object(call.args.clone())).map_err(|_| v2::bad_input())?;
@@ -337,7 +382,7 @@ pub(super) async fn write(call: &mut Call<'_>, verification: Verification) -> To
                 "next_offset": staged.next_offset, "expires_at": staged.expires_at
             })
         }
-        Some((id, _)) if tool == APPEND.name => {
+        Some(id) if tool == APPEND.name => {
             let offset = call.args["offset"].as_i64().ok_or_else(v2::bad_input)?;
             let bytes = STANDARD
                 .decode(call.arg_str("bytes_base64").unwrap_or_default())
@@ -347,10 +392,11 @@ pub(super) async fn write(call: &mut Call<'_>, verification: Verification) -> To
                 .map_err(transfer_error)?;
             json!({"transfer_id": id, "next_offset": progress.next_offset, "complete": progress.complete})
         }
-        Some((id, state)) => {
+        Some(id) => {
+            let state = submit.ok_or_else(|| Error::Other(anyhow::anyhow!("Missing submit state")))?;
             let (proposal, status) = match state {
                 TransferStatus::Staging { .. } => {
-                    check_proposal_limit(call.conn, token, call.limits.proposals_per_day).await?;
+                    check_proposal_limit(call.conn, token, day, call.limits.proposals_per_day).await?;
                     let verified = verification
                         .map_err(transfer_error)?
                         .ok_or_else(|| Error::Other(anyhow::anyhow!("Missing submit verification")))?;
@@ -379,14 +425,23 @@ pub(super) async fn write(call: &mut Call<'_>, verification: Verification) -> To
 pub async fn status(call: &mut Call<'_>) -> ToolResult<Answer> {
     let profile = call.profile_id()?;
     let token = call.principal.token_id.ok_or_else(v2::scope_missing)?;
-    let (access, _) = access(call.conn, token, profile).await?;
+    let access = access(call.conn, token, profile).await?;
     let id = uuid(&call.args, "transfer_id")?;
-    let status = import_transfer::status(call.conn, &access, id)
+    let status = import_transfer::inspect(call.conn, &access, id)
         .await
         .map_err(transfer_error)?;
+    let proposal = match status {
+        TransferStatus::Staging { .. } => None,
+        TransferStatus::QueuedForReview { proposal_id }
+        | TransferStatus::Accepted { proposal_id }
+        | TransferStatus::Rejected { proposal_id } => Some(proposal_id),
+    };
     let mut data = serde_json::to_value(status).map_err(Error::from)?;
     data["transfer_id"] = json!(id);
-    answer(data)
+    let mut answer = answer(data)?;
+    let ids = std::iter::once(id).chain(proposal).map(|id| id.to_string()).collect();
+    answer.audit_resources = Some((import_transfer::REF_TABLE, ids));
+    Ok(answer)
 }
 
 fn answer(data: Value) -> ToolResult<Answer> {
