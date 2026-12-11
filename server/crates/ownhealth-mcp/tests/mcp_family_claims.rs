@@ -284,16 +284,7 @@ async fn a_claim_on_a_sensitive_file_is_reviewed_only_by_someone_who_can_open_th
     let owner = Principal::session(w.user("alex"), w.family.household_id);
     // Sam reviews on Alex's profile as a caregiver, without read:sensitive
     let mut conn = w.conn().await?;
-    ownhealth_core::access::set_grant(
-        &mut conn,
-        w.user("sam"),
-        w.pid("alex"),
-        "caregiver",
-        None,
-        None,
-        None,
-    )
-    .await?;
+    ownhealth_core::access::set_grant(&mut conn, w.user("sam"), w.pid("alex"), "caregiver", None, None, None).await?;
     drop(conn);
     let sam = Principal::session(w.user("sam"), w.family.household_id);
     let agent = w.connect(&w.tok().await?).await?;
@@ -307,10 +298,11 @@ async fn a_claim_on_a_sensitive_file_is_reviewed_only_by_someone_who_can_open_th
     assert_eq!(stored["sensitive"], true, "{stored}");
     assert_eq!(stored["required_documents"], json!([file]), "{stored}");
     let refused = review(&w, &sam, added).await?;
-    assert!(refused.is_err(), "a reviewer who cannot open the file approved it: {refused:?}");
-    let claim = review(&w, &owner, added)
-        .await?
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    assert!(
+        refused.is_err(),
+        "a reviewer who cannot open the file approved it: {refused:?}"
+    );
+    let claim = review(&w, &owner, added).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
 
     // withdrawing it is as sensitive as adding it
     let evidence = agent
@@ -337,7 +329,9 @@ async fn claims_on_a_removed_condition_make_one_evidence_item() -> R {
     let mut input = MemberIn::new(alex, "GGRFTH");
     input.deceased = true;
     input.display_name = Some("Ansel Valegrove".into());
-    input.conditions = vec![serde_json::from_value(json!({"kind": "other", "text": "a synthetic illness"}))?];
+    input.conditions = vec![serde_json::from_value(
+        json!({"kind": "other", "text": "a synthetic illness"}),
+    )?];
     let mut conn = w.conn().await?;
     let added = family::ancestors::create(&mut conn, &input, &manual_src(alex), "person", Some(w.user("alex"))).await?;
     let relative = family::get(&mut conn, added.id).await?.context("shared relative")?;
@@ -349,7 +343,11 @@ async fn claims_on_a_removed_condition_make_one_evidence_item() -> R {
     let before = agent.call("get_family_history", evidence.clone()).await?.ok();
     let condition = before["data"]["items"]
         .as_array()
-        .and_then(|items| items.iter().find_map(|i| i["field"].as_str().filter(|f| f.starts_with("condition:"))))
+        .and_then(|items| {
+            items
+                .iter()
+                .find_map(|i| i["field"].as_str().filter(|f| f.starts_with("condition:")))
+        })
         .context("a condition item")?
         .to_string();
     for assertion in ["reported", "disputed"] {

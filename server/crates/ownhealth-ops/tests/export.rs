@@ -1141,7 +1141,11 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
 }
 
 /// The manifest of an export of `profile` and the rows of its `family_claim.ndjson`.
-async fn claim_export(conn: &mut PgConnection, blobs: &BlobStore, profile: Uuid) -> anyhow::Result<(Value, Vec<Value>)> {
+async fn claim_export(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile: Uuid,
+) -> anyhow::Result<(Value, Vec<Value>)> {
     let mut out = Cursor::new(Vec::new());
     let manifest = export_profile(conn, blobs, profile, &mut out, "zip").await?;
     let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;

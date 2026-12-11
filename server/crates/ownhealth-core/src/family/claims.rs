@@ -462,7 +462,10 @@ mod tests {
         assert_eq!(
             shape,
             [
-                ("born_place".to_string(), vec!["documented".to_string(), "disputed".to_string()]),
+                (
+                    "born_place".to_string(),
+                    vec!["documented".to_string(), "disputed".to_string()]
+                ),
                 ("notes".to_string(), vec!["reported".to_string()]),
             ]
         );

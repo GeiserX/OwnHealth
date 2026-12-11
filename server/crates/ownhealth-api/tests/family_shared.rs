@@ -542,7 +542,10 @@ async fn several_claims_on_a_removed_condition_show_as_one_field() -> R {
     let (_, d) = send(&a, "alex", "GET", &detail, None).await?;
     let condition = d["fields"]
         .as_array()
-        .and_then(|f| f.iter().find_map(|x| x["field"].as_str().filter(|f| f.starts_with("condition:"))))
+        .and_then(|f| {
+            f.iter()
+                .find_map(|x| x["field"].as_str().filter(|f| f.starts_with("condition:")))
+        })
         .expect("a condition field")
         .to_string();
     for assertion in ["reported", "disputed"] {
@@ -727,11 +730,10 @@ async fn the_change_history_pages_back_twenty_change_sets_at_a_time() -> R {
     // 22 change sets: the creation and 21 saves
     assert_eq!(rest.len(), 2, "{page}");
     assert_eq!(page["next"], Value::Null);
-    let seqs: Vec<i64> = first
-        .iter()
-        .chain(rest)
-        .filter_map(|e| e["seq"].as_i64())
-        .collect();
-    assert!(seqs.windows(2).all(|w| w[0] > w[1]), "newest first, no repeats: {seqs:?}");
+    let seqs: Vec<i64> = first.iter().chain(rest).filter_map(|e| e["seq"].as_i64()).collect();
+    assert!(
+        seqs.windows(2).all(|w| w[0] > w[1]),
+        "newest first, no repeats: {seqs:?}"
+    );
     Ok(())
 }
