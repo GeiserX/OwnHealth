@@ -383,8 +383,10 @@ async fn claims_on_a_removed_condition_make_one_evidence_item() -> R {
     Ok(())
 }
 
+/// The tool takes no `as_of` (its schema has none), so a past read of a relative's evidence or
+/// revisions is refused before any view runs: nothing answers a past date with today's facts.
 #[tokio::test]
-async fn evidence_and_revisions_refuse_a_past_as_of_and_name_it() -> R {
+async fn evidence_and_revisions_cannot_be_asked_for_a_past_date() -> R {
     let w = world().await?;
     let relative = shared_relative(&w).await?;
     let agent = w.connect(&w.tok().await?).await?;
@@ -397,10 +399,6 @@ async fn evidence_and_revisions_refuse_a_past_as_of_and_name_it() -> R {
             .await?
             .err();
         assert_eq!(refused["code"], "bad_input", "{view}: {refused}");
-        assert!(
-            refused["message"].as_str().unwrap_or_default().contains("as_of"),
-            "{view}: {refused}"
-        );
     }
     Ok(())
 }

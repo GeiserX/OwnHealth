@@ -3,10 +3,10 @@
 //! relative stands (`reported`, `documented` with one of its files, or `disputed`).
 //!
 //! Both views take `id`, a shared relative from the members view, and read it on the caller's own
-//! grant, as the household page does, as it stands now: they take no `as_of`. A claim on a file the
-//! caller cannot open does not show. A `family_claim` proposal needs the proposer to be one of the
-//! people who may edit the relative, when it is made and again when it is approved. A claim that
-//! names a sensitive file is a sensitive proposal, and its reviewer must be able to open the file.
+//! grant, as the household page does. A claim on a file the caller cannot open does not show. A
+//! `family_claim` proposal needs the proposer to be one of the people who may edit the relative,
+//! when it is made and again when it is approved. A claim that names a sensitive file is a
+//! sensitive proposal, and its reviewer must be able to open the file.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -122,16 +122,6 @@ pub(super) async fn view(call: &mut Call<'_>, view: &str) -> ToolResult<Answer> 
         )
         .into());
     };
-    // A read at a past time needs the history version of that time, which only a captured history
-    // (a current read, or its cursor) carries: say so rather than answer with today's facts.
-    if call.args.get("as_of").is_some_and(|v| !v.is_null()) {
-        return Err(bad_field(
-            "as_of",
-            "the evidence and revisions views read the relative as it stands now",
-            "Leave as_of out; the revisions view lists every earlier change with its time.",
-        )
-        .into());
-    }
     let secret = call.rt.settings.secret_key.clone();
     let cutoff = call
         .family_history
