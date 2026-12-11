@@ -911,7 +911,7 @@ pub async fn dispatch_upload_in_zone(
 #[derive(Clone, Copy)]
 pub(super) enum IntakePolicy {
     Ordinary,
-    Reviewed { existing: Option<Uuid> },
+    Reviewed { existing: Option<Uuid>, format: UploadKind },
 }
 
 pub(super) async fn dispatch_upload_with_policy(
@@ -926,6 +926,10 @@ pub(super) async fn dispatch_upload_with_policy(
     let reviewed = matches!(policy, IntakePolicy::Reviewed { .. });
     let mut kinds: Vec<(&StoredFile, UploadKind)> = Vec::new();
     for f in files {
+        if let IntakePolicy::Reviewed { format, .. } = policy {
+            kinds.push((f, format));
+            continue;
+        }
         let (store, owner, sha, name) = (
             blobs.clone(),
             BlobOwner::Profile(profile_id),
@@ -1042,7 +1046,7 @@ pub(super) async fn dispatch_upload_with_policy(
                     payload["files"] = Value::Object(attached);
                 }
                 if job == "import.fhir_bundle"
-                    && let IntakePolicy::Reviewed { existing } = policy
+                    && let IntakePolicy::Reviewed { existing, .. } = policy
                 {
                     // Bind a known document. For new bytes the worker publishes the document
                     // only after the FHIR import has checked it for sensitive content.

@@ -14,9 +14,11 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::*;
 use regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// A calendar date written with dashes, or as 8 digits on its own (`LN-20260914-AL9`).
@@ -33,10 +35,16 @@ static WHO: LazyLock<Regex> = LazyLock::new(|| {
 /// The handles minimal mode shows in place of a slug, a dated document id, a report key and a lab.
 #[allow(clippy::unwrap_used)]
 static HANDLES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(profile_[0-9a-f]{32}|doc_redacted_[0-9a-f]{8}|draw_[0-9a-f]{16}|[a-z0-9_]+@provider)\b").unwrap()
+    Regex::new(r"\b(profile_[0-9a-f]{32}|doc_(?:redacted|undated)_[0-9a-f]{8}|draw_[0-9a-f]{16}|[a-z0-9_]+@provider)\b")
+        .unwrap()
 });
 
 const REPORT_KEY: &str = "LN-20260914-AL9";
+/// The stored report's title and filename, and the name a transfer sends: each names the
+/// household, a lab and a day, and minimal mode shows none of them.
+const REPORT_TITLE: &str = "LabNorte Alex Rivera 2026-09-14";
+const REPORT_FILENAME: &str = "alex-rivera-labnorte-20260914.pdf";
+const TRANSFER_FILENAME: &str = "Alex Rivera LabNorte 2026-09-14.pdf";
 
 /// Fields that hold the release of shipped reference data (ClinVar, the rule pack): a date there is
 /// no fact about the person. The same keys `redact` leaves alone.
@@ -240,7 +248,8 @@ async fn fixture() -> anyhow::Result<Fixture> {
     let template_src = add_obs(&mut c, alex, o, Some(src)).await?;
     drop(c);
     w.exec(&format!(
-        "update document set doc_type = 'lab_report' where id = '{}'",
+        "update document set doc_type = 'lab_report', title = '{REPORT_TITLE}', filename = '{REPORT_FILENAME}' \
+         where id = '{}'",
         w.doc_id
     ))
     .await?;
@@ -356,6 +365,8 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
         ),
         ("get_family_history", json!({"profile": p})),
         ("get_family_history", json!({"profile": p, "view": "pedigree"})),
+        ("list_documents", json!({"profile": p})),
+        ("list_documents", json!({"profile": p, "doc_type": "lab_report"})),
         ("list_genome_comparisons", json!({"profile": p})),
         ("list_genome_comparisons", json!({"profile": p, "view": "events"})),
         (
@@ -396,7 +407,67 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
         called.insert(tool.to_string());
         payloads.push((format!("{tool} {args}"), r.raw.clone()));
     }
+    // a whole document transfer, its client filename naming the household, a lab and a day
+    let begin = declare(&f.alex, PDF, PDF);
+    let id = cl.call("begin_import", begin.clone()).await?.ok()["data"]["transfer_id"].clone();
+    let steps = [
+        // the same request_id replays the first answer
+        ("begin_import", begin),
+        (
+            "append_import_chunk",
+            json!({"profile": p, "transfer_id": id, "request_id": Uuid::new_v4(), "offset": 0,
+                   "bytes_base64": STANDARD.encode(PDF)}),
+        ),
+        ("get_import_status", json!({"profile": p, "transfer_id": id})),
+        (
+            "submit_import",
+            json!({"profile": p, "transfer_id": id, "request_id": Uuid::new_v4()}),
+        ),
+        ("get_import_status", json!({"profile": p, "transfer_id": id})),
+    ];
+    for (tool, args) in steps {
+        let r = cl.call(tool, args.clone()).await?;
+        assert!(!r.is_error, "{tool} {args}: {}", r.raw);
+        called.insert(tool.to_string());
+        payloads.push((format!("{tool} {args}"), r.raw.clone()));
+    }
     Ok((payloads, called))
+}
+
+/// A synthetic PDF a transfer sends.
+const PDF: &[u8] = b"%PDF-1.7 synthetic staged report";
+
+/// A fresh minimal token on alex for one transfer error (a token holds four open transfers), its
+/// client and alex's handle.
+async fn transfer_client(w: &World) -> anyhow::Result<(Client, String)> {
+    let tok = minimal_token(w, vec!["alex"], all()).await?;
+    Ok((w.connect(&tok).await?, w.handle(&tok, "alex").await?))
+}
+
+/// A begin_import declaration of `bytes` on `profile`, with the checksum of `sha_of`.
+fn declare(profile: &str, bytes: &[u8], sha_of: &[u8]) -> Value {
+    json!({"profile": profile, "request_id": Uuid::new_v4(), "purpose": "document", "format": "pdf",
+           "filename": TRANSFER_FILENAME, "bytes": bytes.len(), "sha256": hex::encode(Sha256::digest(sha_of))})
+}
+
+/// Stage `bytes` declared with the checksum of `sha_of`, every byte sent when `send` is set: the
+/// transfer id.
+async fn staged(cl: &Client, profile: &str, bytes: &[u8], sha_of: &[u8], send: bool) -> anyhow::Result<Value> {
+    let begun = cl
+        .call_tool("begin_import", declare(profile, bytes, sha_of))
+        .await?
+        .ok();
+    let id = begun["data"]["transfer_id"].clone();
+    if send {
+        cl.call_tool(
+            "append_import_chunk",
+            json!({"profile": profile, "transfer_id": id, "request_id": Uuid::new_v4(), "offset": 0,
+                   "bytes_base64": STANDARD.encode(bytes)}),
+        )
+        .await?
+        .ok();
+    }
+    Ok(id)
 }
 
 /// resources/list, a read of every listed resource and of two sources, and the read uris.
@@ -499,6 +570,74 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         cl.call_tool("propose_change", add("Synthetic two")).await?,
     );
     expect_error("unknown tool", cl.call_tool("no_such_tool", json!({})).await?);
+    // the document catalogue searches titles and filenames in full mode only
+    expect_error(
+        "catalogue query",
+        cl.call_tool("list_documents", json!({"profile": alex, "query": "Rivera"}))
+            .await?,
+    );
+    // document transfers: a first name, an unknown transfer, a chunk off its offset, a submit
+    // before every byte, a checksum and a format that do not match, and the open-transfer quota
+    expect_error(
+        "transfer by first name",
+        cl.call_tool("begin_import", declare("alex", PDF, PDF)).await?,
+    );
+    expect_error(
+        "unknown transfer",
+        cl.call_tool(
+            "get_import_status",
+            json!({"profile": alex, "transfer_id": Uuid::new_v4()}),
+        )
+        .await?,
+    );
+    let (tcl, talex) = transfer_client(w).await?;
+    let id = staged(&tcl, &talex, PDF, PDF, false).await?;
+    expect_error(
+        "chunk offset",
+        tcl.call_tool(
+            "append_import_chunk",
+            json!({"profile": talex, "transfer_id": id, "request_id": Uuid::new_v4(), "offset": 4,
+                   "bytes_base64": STANDARD.encode(PDF)}),
+        )
+        .await?,
+    );
+    expect_error(
+        "transfer incomplete",
+        tcl.call_tool(
+            "submit_import",
+            json!({"profile": talex, "transfer_id": id, "request_id": Uuid::new_v4()}),
+        )
+        .await?,
+    );
+    let (tcl, talex) = transfer_client(w).await?;
+    let id = staged(&tcl, &talex, PDF, b"other bytes", true).await?;
+    expect_error(
+        "transfer checksum",
+        tcl.call_tool(
+            "submit_import",
+            json!({"profile": talex, "transfer_id": id, "request_id": Uuid::new_v4()}),
+        )
+        .await?,
+    );
+    let text: &[u8] = b"Alex Rivera, LabNorte, 2026-09-14: not a PDF";
+    let (tcl, talex) = transfer_client(w).await?;
+    let id = staged(&tcl, &talex, text, text, true).await?;
+    expect_error(
+        "transfer format",
+        tcl.call_tool(
+            "submit_import",
+            json!({"profile": talex, "transfer_id": id, "request_id": Uuid::new_v4()}),
+        )
+        .await?,
+    );
+    let (tcl, talex) = transfer_client(w).await?;
+    for _ in 0..4 {
+        staged(&tcl, &talex, PDF, PDF, false).await?;
+    }
+    expect_error(
+        "staging quota",
+        tcl.call_tool("begin_import", declare(&talex, PDF, PDF)).await?,
+    );
     // a narrow token: tools outside its scopes, and a page that may hold facts it cannot read
     let narrow = minimal_token(
         w,
@@ -516,6 +655,14 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         "v2 scope",
         ncl.call_tool("list_records", json!({"profile": nalex, "kind": "condition"}))
             .await?,
+    );
+    expect_error(
+        "catalogue scope",
+        ncl.call_tool("list_documents", json!({"profile": nalex})).await?,
+    );
+    expect_error(
+        "transfer scope",
+        ncl.call_tool("begin_import", declare(&nalex, PDF, PDF)).await?,
     );
     expect_error(
         "page withheld",
@@ -686,7 +833,10 @@ async fn every_handle_minimal_mode_shows_opens_again() -> R {
             closed.push(format!("status resource {h}: {e}"));
         }
     }
-    for h in &docs {
+    // a catalogue row names its document undated; that handle opens the page as well
+    let listed = kind("doc_undated_");
+    assert!(!listed.is_empty(), "list_documents showed no document handle");
+    for h in docs.iter().chain(&listed) {
         let r = cl
             .call_tool("get_document_page", json!({"doc_id": h, "page": 1}))
             .await?;

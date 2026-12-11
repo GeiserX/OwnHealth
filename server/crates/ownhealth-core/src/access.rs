@@ -359,7 +359,7 @@ pub async fn effective_permission(
     }
     let grant: Option<(String, Vec<String>, bool)> = sqlx::query_as(
         "select role, categories, break_glass from profile_grant where user_id = $1 and profile_id = $2 \
-         and (expires_at is null or expires_at > now())",
+         and (expires_at is null or expires_at > clock_timestamp())",
     )
     .bind(user_id)
     .bind(profile_id)
@@ -448,7 +448,7 @@ pub async fn accessible_profiles(conn: &mut PgConnection, principal: &Principal)
     let cols: Vec<String> = PROFILE_COLS.split(',').map(|c| format!("p.{}", c.trim())).collect();
     let sql = format!(
         "select {}, g.role, g.categories, g.break_glass from profile_grant g join profile p on p.id = g.profile_id \
-         where g.user_id = $1 and (g.expires_at is null or g.expires_at > now()) order by p.slug",
+         where g.user_id = $1 and (g.expires_at is null or g.expires_at > clock_timestamp()) order by p.slug",
         cols.join(", ")
     );
     let rows: Vec<GrantedProfile> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
@@ -625,17 +625,18 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
         units: String,
     }
     // Lock consent before the token, in the same order as OAuth refresh and revocation.
+    // Document submit can recheck inside the transaction that streamed the file.
     let row = sqlx::query_as::<_, LiveToken>(
         "with live_consent as materialized ( \
              select c.id from oauth_consent c join api_token t on t.consent_id = c.id and t.user_id = c.user_id \
-             where t.id = $1 and t.kind = 'oauth' and c.revoked_at is null and c.expires_at > now() \
+             where t.id = $1 and t.kind = 'oauth' and c.revoked_at is null and c.expires_at > clock_timestamp() \
              for share of c \
          ) \
          select t.user_id, u.household_id, t.scopes, t.profile_ids, t.default_profile, t.identity_mode, t.lang, t.units \
          from api_token t join app_user u on u.id = t.user_id \
          left join live_consent c on c.id = t.consent_id \
          where t.id = $1 and t.revoked_at is null and u.disabled_at is null \
-           and (t.expires_at > now() or ($2 and t.kind = 'oauth')) \
+           and (t.expires_at > clock_timestamp() or ($2 and t.kind = 'oauth')) \
            and (t.kind = 'pat' or c.id is not null) \
          for share of t, u",
     )

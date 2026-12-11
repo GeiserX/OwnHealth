@@ -21,7 +21,7 @@
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { ago, plain } from '#lib/components/pages2/fmt';
+	import { ago, fileSize, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import SourceCard from '#lib/components/inbox/SourceCard.svelte';
 	import SourceForm from '#lib/components/inbox/SourceForm.svelte';
@@ -148,7 +148,6 @@
 		await tick();
 		document.querySelector<HTMLElement>(`[data-edit="${id}"]`)?.focus();
 	}
-	const kb = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 </script>
 
 <PageHeader title={t('fu_inbox')} sub={t('fu_inbox_sub')}>
@@ -279,7 +278,7 @@ Authorization: Bearer {fresh.token.slice(0, 12)}…</pre>
 							<td class="ut"><span title={t('fu_untrusted_title')}>{plain(q.subject) || t('fu_q_nosubject')}</span></td>
 							<td data-label={q.attachments.length ? undefined : t('fu_q_files')}>
 								{#each q.attachments as a, i (i)}
-									<div class="att"><span class="mono">{plain(a.filename)}</span> <span class="dim">{kb(a.size)}</span></div>
+									<div class="att"><span class="mono">{plain(a.filename)}</span> <span class="dim">{fileSize(a.size)}</span></div>
 								{:else}<span class="dim">{t('fu_q_nofiles')}</span>{/each}
 							</td>
 							<td class="rsn"><span class="pill {why.tone}" title={why.key === 'fu_qr_auth_unchecked' ? t('fu_q_auth_unchecked_d') : undefined}><i aria-hidden="true"></i>{t(why.key)}</span></td>
