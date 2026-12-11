@@ -18,7 +18,7 @@
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
-	import { DEFAULT_DAYS, keepWindow, measurementDays, needsWindowRead, windowChoices, windowEntry, windowWordKey } from './scores';
+	import { DEFAULT_DAYS, keepWindow, measurementDays, needsWindowRead, newestBeforeWindow, windowChoices, windowEntry, windowWordKey } from './scores';
 
 	// How each known metric draws, as in the mockup. Unknown metrics get a plain line.
 	// `max` and `minSpan` keep an axis honest: SpO2 never passes 100 %, and a 1 bpm change is not a cliff.
@@ -91,7 +91,7 @@
 	// The newest sample of any device, and whether it is older than the window on screen: then every
 	// chart is empty although the devices have data, and the page says where the data is.
 	const newest = $derived(devices.map((d) => d.last_sample as string).sort().at(-1) ?? null);
-	const windowEmpty = $derived(newest != null && Date.now() - Date.parse(newest) > mDays * 86_400_000);
+	const windowEmpty = $derived(newestBeforeWindow(newest, metrics[0]?.series ?? [], mDays));
 	const dayText = (iso: string) => new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium' }).format(new Date(iso));
 	// An HRV chart of fewer days than the summary read may have another best source (scores.ts
 	// needsWindowRead): one more summary read of those days, keyed so an older answer is never drawn.

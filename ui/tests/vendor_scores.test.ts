@@ -13,6 +13,7 @@ import {
 	MAX_DAYS,
 	measurementDays,
 	needsWindowRead,
+	newestBeforeWindow,
 	providerLabel,
 	scoreDecimals,
 	scoreRows,
@@ -251,4 +252,22 @@ test('a successful window read with no HRV clears the old series and source', ()
 	};
 	const window = { data: [], error: null, loading: false };
 	assert.deepEqual(windowEntry(long, 7, window), { data: null, error: null, loading: false });
+});
+
+test('the charts are empty when the newest sample is before their first day, counted in UTC calendar days', () => {
+	// 90 UTC days ending 2026-12-11, as the server sends them; the 7-day charts show 12-05 to 12-11
+	const end = Date.UTC(2026, 11, 11);
+	const series = Array.from({ length: 90 }, (_, i) => ({ date: new Date(end - (89 - i) * 86_400_000).toISOString().slice(0, 10) }));
+	assert.equal(series.at(-7)?.date, '2026-12-05');
+	// 166 hours before 2026-12-11T10:00Z, but on 12-04: no chart shows it
+	assert.equal(newestBeforeWindow('2026-12-04T12:00:00Z', series, 7), true);
+	assert.equal(newestBeforeWindow('2026-12-04T23:59:59Z', series, 7), true);
+	// any time on the first shown day is on the charts
+	assert.equal(newestBeforeWindow('2026-12-05T00:30:00Z', series, 7), false);
+	assert.equal(newestBeforeWindow('2026-12-05T00:30:00+02:00', series, 7), true, 'the UTC day decides: this is 12-04 22:30 UTC');
+	assert.equal(newestBeforeWindow('2026-12-04T12:00:00Z', series, 30), false);
+	// nothing to compare: no banner
+	assert.equal(newestBeforeWindow(null, series, 7), false);
+	assert.equal(newestBeforeWindow('2026-12-04T12:00:00Z', [], 7), false);
+	assert.equal(newestBeforeWindow('not a date', series, 7), false);
 });

@@ -74,6 +74,19 @@ export function measurementDays(days: number, span: number): number {
 	return span > 0 ? Math.min(days, span) : days;
 }
 
+/**
+ * Whether the newest sample of any device is older than the first day the measurement charts show: then
+ * every chart is empty although the devices have data. The server's series are UTC calendar days (one
+ * per day of the read) and a chart shows the last `days` of them, so the newest sample's UTC day is
+ * compared with the first shown day, not with a rolling count of hours.
+ */
+export function newestBeforeWindow(newest: string | null, series: readonly { date: string }[], days: number): boolean {
+	const at = newest == null ? NaN : Date.parse(newest);
+	if (Number.isNaN(at) || !series.length || days < 1) return false;
+	const first = series[Math.max(0, series.length - days)].date;
+	return new Date(at).toISOString().slice(0, 10) < first;
+}
+
 /** The part of a summary entry that the HRV window rule reads. */
 interface Entry {
 	metric: string;
