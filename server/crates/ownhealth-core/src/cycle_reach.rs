@@ -42,6 +42,8 @@ struct IdSource {
 /// A proposed change to the cycle history (a review item, aliased `x`).
 const CYCLE_PROPOSAL: &str = "x.payload #>> '{draft,record_kind}' like 'cycle\\_%'";
 const UUID_RE: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+/// The shape of a src id, as `src.id`'s check states it (migration 0001).
+const SRC_RE: &str = "^src_[a-z0-9_]+$";
 
 /// Every place a cycle-history id lives. Add a row here when the cycle history gains a table or a
 /// kind of source; nothing else needs to change.
@@ -121,8 +123,22 @@ pub fn tokens(text: &str) -> impl Iterator<Item = &str> {
         .filter(|t| !t.is_empty())
 }
 
+/// Whether `token` has the shape of a cycle-history id: a UUID as Postgres writes it ([`UUID_RE`]) or
+/// a src id (`^src_[a-z0-9_]+$`, which the database checks on every src row the text ids reference).
+/// No other token can be one, so no other token is ever looked up.
+pub fn can_be_id(token: &str) -> bool {
+    let b = token.as_bytes();
+    let uuid = b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        });
+    uuid || crate::ids::is_src_id(token)
+}
+
 /// SQL boolean: the token `t` (a text expression) is an id of the cycle history. Each test is an
-/// index lookup; the `case` keeps a token that is no UUID away from the UUID columns.
+/// index lookup; the `case` sends a UUID to the UUID columns, a src id to the text ones, and any
+/// other token nowhere ([`can_be_id`]).
 fn names_cycle_sql(t: &str) -> String {
     let probe = |uuid: bool| {
         ID_SOURCES
@@ -141,7 +157,7 @@ fn names_cycle_sql(t: &str) -> String {
             .join(" or ")
     };
     format!(
-        "(case when {t} ~ '{UUID_RE}' then ({uuid}) else ({text}) end)",
+        "(case when {t} ~ '{UUID_RE}' then ({uuid}) when {t} ~ '{SRC_RE}' then ({text}) else false end)",
         uuid = probe(true),
         text = probe(false)
     )
@@ -212,14 +228,14 @@ async fn cycle_ids_among(conn: &mut PgConnection, candidates: Vec<String>) -> Re
     Ok(found.into_iter().collect())
 }
 
-/// Every token of every string in `v`, keys included.
+/// Every token of every string in `v`, keys included, that can be an id ([`can_be_id`]).
 fn value_tokens<'v>(v: &'v Value, out: &mut HashSet<&'v str>) {
     match v {
-        Value::String(s) => out.extend(tokens(s)),
+        Value::String(s) => out.extend(tokens(s).filter(|t| can_be_id(t))),
         Value::Array(items) => items.iter().for_each(|i| value_tokens(i, out)),
         Value::Object(m) => {
             for (k, v) in m {
-                out.extend(tokens(k));
+                out.extend(tokens(k).filter(|t| can_be_id(t)));
                 value_tokens(v, out);
             }
         }
@@ -239,29 +255,92 @@ pub struct ShownContext {
 /// an id of the cycle history anywhere but in those ids (it is a cycle proposal, it cites a cycle
 /// source or the cycle CSV original) does not show: None, as for an item that does not exist. The ids
 /// its agent read are facts about the agent, so the item shows without the ones of the cycle history.
+/// A reader who walks many items decides them with [`ReviewBatch`], one query for the lot.
 pub async fn review_item(conn: &mut PgConnection, reads: bool, item: &ReviewItem) -> Result<Option<ShownContext>> {
-    let mut shown = ShownContext {
+    if reads {
+        return Ok(Some(context_of(item)));
+    }
+    let cycle = cycle_ids_among(conn, candidates(item)?).await?;
+    Ok(shown_with(&cycle, item))
+}
+
+/// The cycle ids a batch of review items names, read in one query, so a count or a list page that
+/// walks the queue decides each item without a query of its own. An item the batch was not read for
+/// is decided by [`review_item`] itself: a batch read for the wrong items is slower, never wider.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewBatch {
+    covered: HashSet<Uuid>,
+    cycle: HashSet<String>,
+}
+
+impl ReviewBatch {
+    /// The cycle ids `items` name.
+    pub async fn read<'i>(conn: &mut PgConnection, items: impl IntoIterator<Item = &'i ReviewItem>) -> Result<Self> {
+        let mut covered = HashSet::new();
+        let mut all = Vec::new();
+        for item in items {
+            covered.insert(item.id);
+            all.extend(candidates(item)?);
+        }
+        all.sort();
+        all.dedup();
+        Ok(ReviewBatch {
+            covered,
+            cycle: cycle_ids_among(conn, all).await?,
+        })
+    }
+
+    /// [`review_item`], from the batch when it covers `item`.
+    pub async fn review_item(
+        &self,
+        conn: &mut PgConnection,
+        reads: bool,
+        item: &ReviewItem,
+    ) -> Result<Option<ShownContext>> {
+        if reads {
+            return Ok(Some(context_of(item)));
+        }
+        if self.covered.contains(&item.id) {
+            return Ok(shown_with(&self.cycle, item));
+        }
+        review_item(conn, reads, item).await
+    }
+}
+
+fn context_of(item: &ReviewItem) -> ShownContext {
+    ShownContext {
         documents: item.context_documents.clone(),
         src_ids: item.context_src_ids.clone(),
-    };
-    if reads {
-        return Ok(Some(shown));
     }
-    // `ReviewItem` never serializes the context ids, so this is every other field
+}
+
+/// The tokens of an item that can be a cycle-history id, each once: its body (`ReviewItem` never
+/// serializes the context ids, so this is every other field) and the ids its agent read.
+fn candidates(item: &ReviewItem) -> Result<Vec<String>> {
     let body = serde_json::to_value(item)?;
-    let mut body_tokens: HashSet<&str> = HashSet::new();
-    value_tokens(&body, &mut body_tokens);
-    let mut all: Vec<String> = body_tokens.iter().map(|t| (*t).to_string()).collect();
-    all.extend(shown.documents.iter().flatten().map(Uuid::to_string));
-    all.extend(shown.src_ids.iter().flatten().cloned());
+    let mut tokens: HashSet<&str> = HashSet::new();
+    value_tokens(&body, &mut tokens);
+    let mut all: Vec<String> = tokens.into_iter().map(str::to_string).collect();
+    all.extend(item.context_documents.iter().flatten().map(Uuid::to_string));
+    all.extend(item.context_src_ids.iter().flatten().filter(|s| can_be_id(s)).cloned());
     all.sort();
     all.dedup();
-    let cycle = cycle_ids_among(conn, all).await?;
+    Ok(all)
+}
+
+/// [`review_item`] once the cycle ids among the item's [`candidates`] are known.
+fn shown_with(cycle: &HashSet<String>, item: &ReviewItem) -> Option<ShownContext> {
+    let mut shown = context_of(item);
     if cycle.is_empty() {
-        return Ok(Some(shown));
+        return Some(shown);
     }
+    let Ok(body) = serde_json::to_value(item) else {
+        return None;
+    };
+    let mut body_tokens: HashSet<&str> = HashSet::new();
+    value_tokens(&body, &mut body_tokens);
     if body_tokens.iter().any(|t| cycle.contains(*t)) {
-        return Ok(None);
+        return None;
     }
     shown.documents = shown
         .documents
@@ -275,7 +354,7 @@ pub async fn review_item(conn: &mut PgConnection, reads: bool, item: &ReviewItem
         .src_ids
         .map(|ids| ids.into_iter().filter(|s| !cycle.contains(s)).collect::<Vec<_>>())
         .filter(|s| !s.is_empty());
-    Ok(Some(shown))
+    Some(shown)
 }
 
 /// Whether `perm` reads the cycle history: the rule [`review_item`] takes, as the documents take it.
@@ -391,6 +470,27 @@ mod tests {
     fn tokens_split_uris_and_arguments() {
         let t: Vec<_> = tokens("ownhealth://source/src_ab12cd34 id=1f0e;x").collect();
         assert_eq!(t, ["ownhealth", "source", "src_ab12cd34", "id", "1f0e", "x"]);
+    }
+
+    #[test]
+    fn only_a_uuid_or_a_src_id_is_looked_up() {
+        assert!(can_be_id("1f0e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"));
+        assert!(can_be_id("src_ab12cd34"));
+        for word in [
+            "1F0E2D3C-4B5A-6978-8A9B-0C1D2E3F4A5B",
+            "1f0e2d3c4b5a69788a9b0c1d2e3f4a5b",
+            "1f0e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5",
+            "src_",
+            "src_AB",
+            "source",
+            "cycle_entry",
+            "light",
+        ] {
+            assert!(!can_be_id(word), "{word}");
+        }
+        // what Postgres writes for a uuid, and what the src check admits, is what the SQL probes
+        assert!(names_cycle_sql("t").contains(&format!("when t ~ '{SRC_RE}' then")));
+        assert!(names_cycle_sql("t").ends_with("else false end)"));
     }
 
     #[test]
