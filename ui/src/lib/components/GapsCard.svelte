@@ -64,7 +64,7 @@
 							{/if}
 						{/if}
 						{#each g.src as s, k (s)}<SourceChip label={srcDay(g, k)} name={g.title} src={s} onopen={openSource} />{/each}
-						<a class="chip" href={g.cite} target="_blank" rel="noopener" title={t('gap_cite_t')}>{g.source}</a>
+						<a class="chip" href={g.cite} target="_blank" rel="noopener" title="{t('gap_cite_t')} · {g.source}">{t('gap_right')}</a>
 					</div>
 				</div>
 			</div>

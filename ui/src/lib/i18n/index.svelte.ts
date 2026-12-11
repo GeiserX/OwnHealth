@@ -1,6 +1,6 @@
 const browser = typeof window !== 'undefined';
 import type { Key } from './dict';
-import { intlLocale, pickLang, tableOf, type Lang } from './langs';
+import { dirOf, intlLocale, pickLang, tableOf, type Lang } from './langs';
 
 export type { Key, Lang };
 
@@ -16,8 +16,14 @@ export function setLang(lang: Lang): void {
 	i18n.lang = lang;
 	if (browser) {
 		localStorage.setItem('oh.lang', lang);
-		document.documentElement.lang = lang;
+		markPage(lang);
 	}
+}
+
+/** `<html lang dir>` for a language. src/app.html sets them before the first paint, by the same rule. */
+export function markPage(lang: Lang): void {
+	document.documentElement.lang = lang;
+	document.documentElement.dir = dirOf(lang);
 }
 
 /** Translate a key in the current language (the key itself when no language has it). Every registry

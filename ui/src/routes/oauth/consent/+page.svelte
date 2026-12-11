@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	// The OAuth consent screen (mcp.md 2.2, security-privacy.md 5). The authorization server sends the
 	// browser here as /oauth/consent?request=<id> after it checked the client's metadata document, the
@@ -138,7 +139,7 @@
 		<div class="empty">{t('loading')}</div>
 	{:else}
 		{@const r = req.data}
-		<form class="card p2form" novalidate onsubmit={approve} aria-labelledby="oa-h" bind:this={formEl}>
+		<form use:appForm class="card p2form" onsubmit={approve} aria-labelledby="oa-h" bind:this={formEl}>
 			<div class="who">
 				<!-- No client logo: it would be an outside request from this page, and its picture is untrusted. -->
 				<div class="logo" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#3cbadd" stroke-width="1.8"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg></div>
@@ -169,7 +170,7 @@
 			</fieldset>
 
 			<div class="p2row">
-				<label>{t('i2_tok_days')}<input class="p2in num" type="number" min="1" max={r.max_days ?? 365} required bind:value={days} style="width:90px" /></label>
+				<label>{t('i2_tok_days')}<input autocomplete="off" class="p2in num" type="number" min="1" max={r.max_days ?? 365} required bind:value={days} style="width:90px" /></label>
 				<label
 					>{t('i2_tok_identity')}
 					<select class="p2in" bind:value={identity}>

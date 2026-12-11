@@ -6,7 +6,7 @@
 	import { afterNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ApiError, getMe } from '#lib/api/core';
-	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { i18n, markPage, t } from '#lib/i18n/index.svelte';
 	import LangPicker from '#lib/components/LangPicker.svelte';
 	import { NAV, navFor } from '#lib/nav';
 	import { sharesAny } from './links/logic';
@@ -54,7 +54,7 @@
 	});
 
 	onMount(() => {
-		document.documentElement.lang = i18n.lang;
+		markPage(i18n.lang);
 		load();
 		const onKey = (e: KeyboardEvent) => {
 			if (e.key === '/' && !isTypingTarget(document.activeElement as HTMLElement | null)) {
@@ -185,7 +185,7 @@
 		<header class="top">
 			<div class="search">
 				<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#8a93a4" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-				<input bind:this={searchEl} bind:value={search} onkeydown={onSearch} placeholder={t('search')} aria-label={t('search')} />
+				<input autocomplete="off" bind:this={searchEl} bind:value={search} onkeydown={onSearch} placeholder={t('search')} aria-label={t('search')} />
 				<span class="kbd">/</span>
 			</div>
 			<div class="asof">
