@@ -60,8 +60,9 @@ openssl rand -hex 32     # paste as OWNHEALTH_APP_DB_PASSWORD in .env
 openssl rand -hex 48     # paste as OWNHEALTH_SECRET_KEY in .env
 mkdir -m 700 secrets && openssl rand -base64 32 | tr -d '\n' > secrets/secrets_key && chmod 644 secrets/secrets_key
                          # seals every profile's files and inbox secrets: keep a copy with your backups
-mkdir -p inbox && sudo chown 10001:10001 inbox   # the watched folder, writable by the app
-mkdir -p -m 700 keyring/ownhealth && sudo chown 10001:10001 keyring/ownhealth   # the profile keys: never version this folder
+mkdir -p inbox keyring/ownhealth   # the watched folder, and the profile keys: never version keyring/
+docker compose run --rm --no-deps --user 0 --entrypoint sh app -c 'chown 10001:10001 /inbox /keyring && chmod 700 /keyring'
+                         # the app runs as user 10001: this gives it both folders (Linux, Docker Desktop, colima)
 docker compose up -d
 ```
 

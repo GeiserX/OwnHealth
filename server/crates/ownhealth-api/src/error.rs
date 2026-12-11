@@ -80,6 +80,17 @@ impl From<Error> for ApiError {
                 "profile_deleted",
                 "This profile was deleted. A restore brought its records back; delete it again to remove them.",
             ),
+            // The server's own keys (a keyring folder with the wrong owner or mode, another secrets
+            // key): the person cannot change that and a retry does not help, so the page says who
+            // must act. The log and /healthz carry the fix.
+            Error::Key(k) => {
+                tracing::error!(error = %k.0, "the profile keys cannot be used");
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "keys_unavailable",
+                    "The server cannot use its encryption keys, so it stores no new file. Its administrator must fix this: the server log and /healthz say what to change (deploy/README.md, \"The keyring\").",
+                )
+            }
             Error::NotImplemented(what) => ApiError::new(
                 StatusCode::NOT_IMPLEMENTED,
                 "not_implemented",

@@ -286,8 +286,26 @@ pub async fn check_profile_keys(rt: &Runtime) -> Result<(), Error> {
     Ok(())
 }
 
-async fn healthz() -> Json<serde_json::Value> {
-    Json(json!({"status": "ok", "version": VERSION}))
+/// Whether this process can keep profile keys (`keyfile::check_ready`); Ok without a secrets key,
+/// where no key is kept. The error says what to change.
+pub fn keyring_ready(rt: &Runtime) -> Result<(), String> {
+    if rt.blobs.kek().is_none() {
+        return Ok(());
+    }
+    ownhealth_core::keyfile::check_ready(&rt.settings).map_err(|e| e.0)
+}
+
+fn keyring_unusable(why: String) -> Response {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "keyring_unusable", why).into_response()
+}
+
+/// Up, and able to store what an upload brings: a keyring folder with the wrong owner or mode fails
+/// here, with the fix, instead of on the first upload.
+async fn healthz(State(rt): State<Runtime>) -> Response {
+    match keyring_ready(&rt) {
+        Ok(()) => Json(json!({"status": "ok", "version": VERSION})).into_response(),
+        Err(why) => keyring_unusable(why),
+    }
 }
 
 async fn readyz(State(rt): State<Runtime>) -> Response {
@@ -310,9 +328,12 @@ async fn readyz(State(rt): State<Runtime>) -> Response {
             format!("pending: {todo:?}"),
         )
         .into_response(),
-        Ok(Ok(_)) => match rt.blobs.health() {
-            Err(missing) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "blob_dir_missing", missing).into_response(),
-            Ok(()) => Json(json!({"status": "ready"})).into_response(),
+        Ok(Ok(_)) => match (rt.blobs.health(), keyring_ready(&rt)) {
+            (Err(missing), _) => {
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "blob_dir_missing", missing).into_response()
+            }
+            (Ok(()), Err(why)) => keyring_unusable(why),
+            (Ok(()), Ok(())) => Json(json!({"status": "ready"})).into_response(),
         },
     }
 }
@@ -341,6 +362,11 @@ pub async fn start(rt: &Runtime) -> Result<Background, Error> {
         }
     }
     check_profile_keys(rt).await?;
+    // Reading still works with a keyring the app cannot write, so the start goes on; /healthz fails
+    // with the same sentence until the folder is fixed.
+    if let Err(why) = keyring_ready(rt) {
+        tracing::error!("{why}. Uploads and new profiles fail until this is fixed.");
+    }
     sweep_spools(rt);
     sweep_unkeyed(rt).await;
     if rt.settings.demo {

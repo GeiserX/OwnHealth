@@ -5,7 +5,9 @@
 	// until they finish, and shows what a CGM export brought under its row.
 	import { listJobs, uploadFiles } from '#lib/api';
 	import type { ImportItem, JobInfo } from '#lib/api/types';
+	import FeatureOff from '#lib/components/FeatureOff.svelte';
 	import { t } from '#lib/i18n/index.svelte';
+	import { isOn } from '#lib/state/app.svelte';
 	import { errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { poller } from '#lib/logic/poll';
 	import { cgmLines, type CgmLine } from '#lib/logic/cgm_import';
@@ -137,6 +139,8 @@
 		<input bind:this={fileEl} type="file" multiple hidden accept=".pdf,image/*,.heic,.zip,.json,.ndjson,.fit,.gz,.bgz,.tbi,.db,.sqlite,.sqlite3,.csv,text/csv,.xml,text/xml,application/xml,application/vnd.sqlite3,application/x-sqlite3,application/octet-stream" onchange={(e) => send(files(e))} />
 		<input bind:this={dirEl} type="file" hidden {...{ webkitdirectory: true }} onchange={(e) => send(files(e), true)} />
 	</div>
+	<!-- scans and photos still upload with OCR off; this says before the upload that they wait for a person -->
+	{#if !isOn('ocr')}<div style="margin-top:8px"><FeatureOff feature="ocr" compact /></div>{/if}
 	<div class="note" style="margin-top:8px">
 		<span>{t('i2_up_genome')} <a href="https://github.com/GeiserX/OwnGenome" target="_blank" rel="noopener">OwnGenome</a> (https://github.com/GeiserX/OwnGenome).</span>
 	</div>

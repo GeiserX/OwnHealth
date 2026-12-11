@@ -7,13 +7,14 @@
 	import { onDestroy } from 'svelte';
 	import { documentFileUrl, getMe, getTimeline, importImaging, listJobs } from '#lib/api';
 	import type { JobInfo, Timeline, TimelineEvent } from '#lib/api/types';
+	import FeatureOff from '#lib/components/FeatureOff.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { openViewer } from '#lib/imaging';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { IMPORT_POLL, imagingLines, uploadRefusal } from '#lib/logic/imaging';
 	import { poller } from '#lib/logic/poll';
-	import { app, currentProfile } from '#lib/state/app.svelte';
+	import { app, currentProfile, isOn } from '#lib/state/app.svelte';
 
 	type Err = { text: string; raw: string };
 	const profile = $derived(currentProfile());
@@ -136,10 +137,13 @@
 	<div class="right">
 		<input type="file" bind:this={folderInput} webkitdirectory multiple hidden onchange={() => send(folderInput)} />
 		<input type="file" bind:this={zipInput} accept=".zip,application/zip" hidden onchange={() => send(zipInput)} />
-		<button class="btn" disabled={sending != null || !profile} onclick={() => folderInput?.click()}>{t('h1_img_import')}</button>
-		<button class="btn" disabled={sending != null || !profile} onclick={() => zipInput?.click()}>{t('img_import_zip')}</button>
+		<button class="btn" disabled={sending != null || !profile || !isOn('imaging')} onclick={() => folderInput?.click()}>{t('h1_img_import')}</button>
+		<button class="btn" disabled={sending != null || !profile || !isOn('imaging')} onclick={() => zipInput?.click()}>{t('img_import_zip')}</button>
 	</div>
 </div>
+
+<!-- off on this install: said before the file dialog, and the import buttons stay off -->
+{#if !isOn('imaging')}<FeatureOff feature="imaging" />{/if}
 
 {#if sending != null || upload || upError}
 	<div class="banner up" role="status">

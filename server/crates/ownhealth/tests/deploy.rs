@@ -1194,6 +1194,37 @@ for t in sys.argv[1:]:
 /// worker (another image).
 const UP: [&str; 6] = ["up", "-d", "app", "ow-app", "ow-worker", "ow-beat"];
 
+/// The quickstart's step that gives the app's user (10001) its watched folder and keyring folder, run
+/// as root in the app's own container: on Linux, Docker Desktop and colima alike. Without it Docker
+/// makes `keyring/<project>` as root, and /healthz fails (`keyring_unusable`).
+const FOLDERS: [&str; 10] = [
+    "run",
+    "--rm",
+    "--no-deps",
+    "--user",
+    "0",
+    "--entrypoint",
+    "sh",
+    "app",
+    "-c",
+    "chown 10001:10001 /inbox /keyring && chmod 700 /keyring",
+];
+
+/// The docs give the same command the live test runs.
+#[test]
+fn the_quickstart_gives_the_app_its_folders_with_the_tested_command() -> R {
+    let command = format!("docker compose {} '{}'", FOLDERS[..9].join(" "), FOLDERS[9]);
+    for doc in ["docs/quickstart.md", "README.md"] {
+        let text = std::fs::read_to_string(root().join(doc))?;
+        assert!(text.contains(&command), "{doc} lacks `{command}`");
+        assert!(
+            !text.contains("sudo chown 10001"),
+            "{doc} still sends people to sudo chown"
+        );
+    }
+    Ok(())
+}
+
 fn bring_up(case: &str, compose: &Path, env_file: &Path, extra: &str) -> R {
     use ownhealth_core::ids::token_hex;
     let tag = token_hex(4);
@@ -1233,6 +1264,7 @@ fn bring_up(case: &str, compose: &Path, env_file: &Path, extra: &str) -> R {
     };
     // OwnHealth runs before the profile is on
     std::fs::write(dir.join(".env"), &env)?;
+    project.ok(&FOLDERS)?;
     project.ok(&["up", "-d", "--wait", "app"])?;
     let before = project.service("app")?;
 

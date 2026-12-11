@@ -110,7 +110,8 @@
 		{#if dash.data?.subtitle}<div class="sub">{dash.data.subtitle}</div>{/if}
 	</div>
 	<div class="right">
-		<button class="btn" aria-disabled="true" title={t('h1_soon_btn')}>{t('ice')}</button>
+		<!-- the emergency card lives on the summary page, for the profile's owner -->
+		{#if profile?.role === 'owner' && !profile.break_glass}<a class="btn" href="/summary#ice-title">{t('ice')}</a>{/if}
 		<a class="btn" href="/summary">{t('prep')}</a>
 	</div>
 </div>

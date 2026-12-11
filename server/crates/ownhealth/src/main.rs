@@ -352,7 +352,7 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
 }
 
 /// A plain HTTP/1.0 GET of /healthz on loopback, 3 s budget, like Python's urlopen check. The error
-/// is the status line the server answered, or why there was none.
+/// is the status line the server answered and the reason it gave, or why there was none.
 async fn healthcheck(port: u16) -> Result<(), String> {
     let probe = async {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
@@ -366,8 +366,17 @@ async fn healthcheck(port: u16) -> Result<(), String> {
         Ok(Err(e)) => Err(e.to_string()),
         Ok(Ok(buf)) if buf.starts_with(b"HTTP/1.0 200") || buf.starts_with(b"HTTP/1.1 200") => Ok(()),
         Ok(Ok(buf)) => {
-            let line = String::from_utf8_lossy(&buf);
-            Err(line.lines().next().unwrap_or("an empty answer").to_string())
+            let text = String::from_utf8_lossy(&buf);
+            let status = text.lines().next().unwrap_or("an empty answer").to_string();
+            // the reason /healthz gives (a keyring folder to fix), so `docker inspect` shows the fix
+            let why = text
+                .split_once("\r\n\r\n")
+                .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+                .and_then(|v| v["detail"]["message"].as_str().map(str::to_string));
+            Err(match why {
+                Some(why) => format!("{status}: {why}"),
+                None => status,
+            })
         }
     }
 }

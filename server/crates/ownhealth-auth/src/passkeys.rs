@@ -31,8 +31,12 @@ use crate::{AuthError, AuthResult, truncate_chars};
 
 pub const RP_NAME: &str = "OwnHealth";
 const TIMEOUT_MS: u64 = 60_000;
-/// py_webauthn's default offer: EdDSA, ES256, RS256.
-const ALGORITHMS: [COSEAlgorithm; 3] = [COSEAlgorithm::EDDSA, COSEAlgorithm::ES256, COSEAlgorithm::RS256];
+/// The key types a passkey may use: offered to the browser (`pubKeyCredParams`) and required at
+/// registration, from the one list webauthn-rs verifies. 0.1.1 offered py_webauthn's EdDSA first, which
+/// webauthn-rs cannot verify, so an authenticator that picked Ed25519 could never register.
+fn algorithms() -> Vec<COSEAlgorithm> {
+    COSEAlgorithm::secure_algs()
+}
 const TRANSPORTS: [&str; 6] = ["ble", "cable", "hybrid", "internal", "nfc", "usb"];
 
 /// The relying party: `(rp_id, expected origin)` from OWNHEALTH_BASE_URL.
@@ -156,7 +160,7 @@ pub async fn begin_registration(
         .new_challenge_register_builder(user_id.as_bytes(), &name, &name)
         .map_err(|e| Error::Invalid(format!("passkey options: {e:?}")))?
         .attestation(AttestationConveyancePreference::None)
-        .credential_algorithms(ALGORITHMS.to_vec())
+        .credential_algorithms(algorithms())
         .require_resident_key(true)
         .authenticator_attachment(None)
         .user_verification_policy(UserVerificationPolicy::Required)
@@ -182,9 +186,9 @@ pub async fn begin_registration(
         },
     )
     .await?;
-    let params: Vec<Value> = ALGORITHMS
-        .iter()
-        .map(|a| json!({"type": "public-key", "alg": *a as i64}))
+    let params: Vec<Value> = algorithms()
+        .into_iter()
+        .map(|a| json!({"type": "public-key", "alg": a as i64}))
         .collect();
     Ok(json!({
         "rp": {"name": RP_NAME, "id": rp.id},
@@ -498,5 +502,139 @@ mod tests {
         );
         assert_eq!(b64url_decode("YWJj"), Some(b"abc".to_vec()));
         assert_eq!(b64url_decode("YWJj=="), Some(b"abc".to_vec()));
+    }
+
+    /// The message every fixture below signs.
+    const SIGNED: &[u8] = b"ownhealth: every offered passkey algorithm verifies";
+
+    fn int(i: i64) -> serde_cbor_2::Value {
+        serde_cbor_2::Value::Integer(i.into())
+    }
+
+    fn bytes(h: &str) -> serde_cbor_2::Value {
+        serde_cbor_2::Value::Bytes(hex::decode(h).expect("hex"))
+    }
+
+    /// A COSE public key (its CBOR map entries), a hex signature, and the message it signs.
+    type Fixture = (Vec<(i64, serde_cbor_2::Value)>, &'static str, &'static [u8]);
+
+    /// A COSE public key of `alg` and a real signature by its private key, made once with openssl (the
+    /// Ed25519 one is RFC 8032 7.1 test 1, over an empty message). None: no fixture for `alg`.
+    fn signed_by(alg: COSEAlgorithm) -> Option<Fixture> {
+        Some(match alg {
+            COSEAlgorithm::ES256 => (
+                vec![
+                    (1, int(2)),
+                    (3, int(-7)),
+                    (-1, int(1)),
+                    (
+                        -2,
+                        bytes("c43c89e802bf6ae0c1d9962a65c44e29c99cb30a12036185bc65ec845c9e55c3"),
+                    ),
+                    (
+                        -3,
+                        bytes("3e7188f966aadafd1d1a9c5c42f47a08464181e7246d9fb7ae6f5d95d2c638d9"),
+                    ),
+                ],
+                "3046022100b1f311e3be79f4c975ce8f0f2a00c8309a33dacccda1544f3f1e117673347de2022100f8d54cb68be8afee\
+                 14362af2b451f241fe9246013f6651283c4ab5eee287598c",
+                SIGNED,
+            ),
+            COSEAlgorithm::ES384 => (
+                vec![
+                    (1, int(2)),
+                    (3, int(-35)),
+                    (-1, int(2)),
+                    (
+                        -2,
+                        bytes(
+                            "c2cc3ccfa0f6d6b0fc8d29231e7972dce3c7b03135f0b3cf21a42b3b7cc11589391c9d5e49d7ad1efb0581df5a4fc97e",
+                        ),
+                    ),
+                    (
+                        -3,
+                        bytes(
+                            "ad2feca77c086ac90ebfdf8b001ad514525b671c17293d437664242d4d39e086d42dc4c72cf6915bd3d2a8a73279bcc6",
+                        ),
+                    ),
+                ],
+                "306402300456788268ee37895881e05834e856e617eebb12b90e5df54ec7abb0b2e755009d2697038d071b761e4ae2cb6e\
+                 3d134e0230769b15ec032b1ef304d929613c9db777e28acb025a4503738b468a5fc4f17f6b94b54a1721ee3d5148cead56\
+                 40d63bc4",
+                SIGNED,
+            ),
+            COSEAlgorithm::RS256 => (
+                vec![
+                    (1, int(3)),
+                    (3, int(-257)),
+                    (
+                        -1,
+                        bytes(
+                            "ac0958219bc7c1d5f44e833a50df549ea6f3efaf01ae88d6deb8bf34d6893689427e7f80eb5c817f34a893abbd3a380f\
+                             012f97bcf6bbf5842436c15c20fb3f31d5560561e10644b2bb35919f77ad24ed791896061aca68891ff5cd0ab3fd4047\
+                             bc770f643fabc4fc461c8df28376ba9e7b07881cc41b74c5082d3a5f77d0d7ef40016d48613c60caf8f1cae23aa8e4d8\
+                             2ece220cf8aef029a8c809af7e65f093d639a8d1e73fb36f70eb1706dbb05ecba01d7e1803d180bcfc4aeac3e579ce7e\
+                             9e89d800d9abadffe06fca369a6b5354598bd6171f721488660a0194e18911e78c8d3b0893b3bb72d9ade3d30d9218f6\
+                             4eb99d788563c9754f9b5487e67ae095",
+                        ),
+                    ),
+                    (-2, bytes("010001")),
+                ],
+                "14ba16c66e05e71f0340518965f0303f2dc422b503686f5d6619f4201ab2d3f17626b1ae5eaec37a98b4b3d6e8dec972e3\
+                 7393b3e282a2a812e35dbdeb379a060cc78718ced1887976ab5be0656cd750aba3f867c2471c8d244dd5eb2e43d4f9d055\
+                 564a0f285a33020befe597cc1b8feeb3acc342870ac0f78753aef2e2360ac2742e698847a56501186f2ab52f08759e329b\
+                 b8fce98fd30ee271345eea798a890149790c35d0e877ac01f8c025bbb56daef09d4abc334b2ba883426c672f71256a1a89\
+                 5f643e5b1461c49447b1f0db1c50ffcc311e7b2ebe66488c8670144be70dfb16a039260ca48811748a53e27f396527f62f\
+                 eb8494d1bc551d2b42271e",
+                SIGNED,
+            ),
+            COSEAlgorithm::EDDSA => (
+                vec![
+                    (1, int(1)),
+                    (3, int(-8)),
+                    (-1, int(6)),
+                    (
+                        -2,
+                        bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+                    ),
+                ],
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46b\
+                 d25bf5f0595bbe24655141438e7a100b",
+                b"",
+            ),
+            _ => return None,
+        })
+    }
+
+    /// Whether the verifier login uses accepts a real signature of `alg`, and why not.
+    fn verifies(alg: COSEAlgorithm) -> Result<(), String> {
+        let (key, sig, msg) = signed_by(alg).ok_or_else(|| format!("no test key for {alg:?}"))?;
+        let map = key.into_iter().map(|(k, v)| (int(k), v)).collect();
+        let cose = COSEKey::try_from(&serde_cbor_2::Value::Map(map)).map_err(|e| format!("{alg:?}: {e}"))?;
+        let sig = hex::decode(sig.split_whitespace().collect::<String>()).map_err(|e| e.to_string())?;
+        match cose.verify_signature(&sig, msg) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("{alg:?}: a valid signature did not verify")),
+            Err(e) => Err(format!("{alg:?}: {e}")),
+        }
+    }
+
+    /// The bug of 1.0.5: the browser was offered EdDSA, which the verifier cannot check, so an
+    /// authenticator that picked Ed25519 could never register. Everything offered must verify.
+    #[test]
+    fn every_offered_key_type_verifies_a_real_signature() {
+        let offered = algorithms();
+        assert!(offered.contains(&COSEAlgorithm::ES256), "{offered:?}");
+        for alg in offered {
+            assert_eq!(verifies(alg), Ok(()));
+        }
+    }
+
+    /// The control: this check fails for a key type the verifier cannot check, with a valid signature.
+    #[test]
+    fn a_key_type_the_verifier_cannot_check_fails_the_offer_check() {
+        let why = verifies(COSEAlgorithm::EDDSA).expect_err("webauthn-rs 0.6 does not verify Ed25519");
+        assert!(why.contains("ED25519"), "{why}");
+        assert!(!algorithms().contains(&COSEAlgorithm::EDDSA));
     }
 }

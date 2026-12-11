@@ -74,6 +74,41 @@ async fn probes_answer_like_python() -> R {
     Ok(())
 }
 
+/// A keyring folder others may write fails /healthz and /readyz with the fix, so the container shows
+/// unhealthy before the first upload needs a key, and passes again once the mode is fixed.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unusable_keyring_fails_the_probes_with_the_fix() -> R {
+    use std::os::unix::fs::PermissionsExt;
+    let db = TestDb::empty().await?;
+    ownhealth_core::migrate::migrate_embedded(&db.pool).await?;
+    let dir = tempfile::tempdir()?;
+    let rt = runtime(&db, dir.path(), false).await?;
+    let app = build_app(rt.clone());
+    assert_eq!(call(&app, get("/healthz")?).await?.0, StatusCode::OK);
+    let keyring = rt.settings.keyring_path();
+    std::fs::create_dir_all(&keyring)?;
+    std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o777))?;
+    for probe in ["/healthz", "/readyz"] {
+        let (s, b, _) = call(&app, get(probe)?).await?;
+        let v = json_of(&b);
+        assert_eq!(
+            (s, v["detail"]["code"].clone()),
+            (StatusCode::SERVICE_UNAVAILABLE, json!("keyring_unusable")),
+            "{probe}: {v}"
+        );
+        let why = v["detail"]["message"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("world-writable") && why.contains("deploy/README.md"),
+            "{probe}: {why}"
+        );
+    }
+    std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(call(&app, get("/healthz")?).await?.0, StatusCode::OK);
+    assert_eq!(call(&app, get("/readyz")?).await?.0, StatusCode::OK);
+    Ok(())
+}
+
 /// No page of the UI may be framed: a sibling subdomain the SameSite=Lax cookie lets through could
 /// otherwise overlay the OAuth consent screen and trick the person into approving a client.
 #[tokio::test]

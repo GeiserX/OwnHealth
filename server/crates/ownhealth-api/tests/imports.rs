@@ -108,6 +108,44 @@ async fn test_upload_pdf_enqueues_import_and_job_list() -> R {
     Ok(())
 }
 
+/// A keyring folder others may write (a Docker bind mount left 0777 when the VM could not chown it)
+/// keeps no key: the upload says the administrator must act, never "the server failed", and stores
+/// nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_upload_with_an_unusable_keyring_names_who_must_act() -> R {
+    use std::os::unix::fs::PermissionsExt;
+    let a = app().await?;
+    let keyring = a.rt.settings.keyring_path();
+    std::fs::create_dir_all(&keyring)?;
+    std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o777))?;
+    let (s, v) = a
+        .upload(
+            "alex",
+            &[("profile", "alex")],
+            &[("labnorte.pdf", &glucose_pdf("LN-KR"))],
+        )
+        .await?;
+    assert_eq!(
+        (s, v["detail"]["code"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("keys_unavailable")),
+        "{v}"
+    );
+    assert!(v.to_string().contains("administrator"), "{v}");
+    // the fixed folder takes the same file, and it is new: the refused upload stored nothing
+    std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o700))?;
+    let (s, v) = a
+        .upload(
+            "alex",
+            &[("profile", "alex")],
+            &[("labnorte.pdf", &glucose_pdf("LN-KR"))],
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["duplicate"], json!(false), "{v}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_upload_needs_both_fields() -> R {
     let a = app().await?;

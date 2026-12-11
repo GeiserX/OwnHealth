@@ -643,6 +643,31 @@ async fn creating_a_link_needs_a_fresh_step_up_and_a_share_address() -> R {
     Ok(())
 }
 
+/// The page learns that sharing is off from `GET /api/me` before anyone fills the form, with the
+/// setting that turns it on, and the same answer turns on with `OWNHEALTH_SHARE_URL`.
+#[tokio::test]
+async fn me_says_sharing_is_off_before_any_form() -> R {
+    let mut env = env().await?;
+    env.settings.share_url = None;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let me = alex.get("/api/me").await?;
+    assert_eq!(me.status, StatusCode::OK, "{:?}", me.json);
+    assert_eq!(
+        me.json["features"]["sharing"],
+        json!({"on": false, "settings": ["OWNHEALTH_SHARE_URL"]})
+    );
+    // the route refuses by the same rule the page reads
+    let r = alex.post("/api/profiles/alex/shl", &json!({})).await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "sharing_off"));
+    env.settings.share_url = Some(SHARE.into());
+    let mut alex = env.as_user(env.user("alex")).await?;
+    assert_eq!(
+        alex.get("/api/me").await?.json["features"]["sharing"]["on"],
+        json!(true)
+    );
+    Ok(())
+}
+
 /// The access log the owner reads, and the audit rows: one per answer, actor share. The recipient's
 /// words stay in the access log; the audit log keeps only their hash.
 #[tokio::test]
