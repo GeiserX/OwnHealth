@@ -117,6 +117,9 @@
 					{@render field('me_reason', row.status_reason === 'corrected' ? null : row.status_reason)}
 				{/if}
 			</dl>
+			{#if isAppointment && row.status === 'current'}
+				<div class="p2row"><a class="btn sm" href={'/notes?appointment=' + row.id}>{t('cp_visit_prep')}</a></div>
+			{/if}
 			{#if writable && row.status === 'current' && (editSensitive || row.sensitivity.length === 0)}
 				<div class="p2row">
 					<button type="button" class="btn sm" aria-haspopup="dialog" onclick={() => (editor = { row })}>{t('me_correct')}</button>

@@ -111,6 +111,7 @@
 	</div>
 	<div class="right">
 		<button class="btn" aria-disabled="true" title={t('h1_soon_btn')}>{t('ice')}</button>
+		<a class="btn" href="/notes">{t('notes_current_state')}</a>
 		<a class="btn" href="/summary">{t('prep')}</a>
 	</div>
 </div>
