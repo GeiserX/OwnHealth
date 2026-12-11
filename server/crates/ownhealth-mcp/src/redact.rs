@@ -65,6 +65,15 @@ static EMBEDDED_DATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:19|20)\d{2}-[01]\d-[0-3]\d|(?:^|[^0-9A-Za-z_])((?:19|20)\d{2}[01]\d[0-3]\d)(?:$|[^0-9A-Za-z_])")
         .unwrap()
 });
+/// A dated document handle (`doc_<YYYY-MM-DD>_<8 hex>`), with any four-digit year: the form
+/// `tools::observations::doc_handle` writes and `doc_handle_digits` reads.
+#[allow(clippy::unwrap_used)] // literal pattern
+static DOC_HANDLE_DATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bdoc_\d{4}-\d{2}-\d{2}_([0-9a-f]{8})\b").unwrap());
+/// The release of a reference database as producers write it: a date or month (`2026-10-28`,
+/// `2026-09`), a version (`v3.3`, `2.13.0`) or a build (`b156`).
+#[allow(clippy::unwrap_used)] // literal pattern
+static RELEASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[vVbB]?\d{1,8}(?:[.-]\d{1,8}){0,5}$").unwrap());
 #[allow(clippy::unwrap_used)] // literal pattern
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d$").unwrap());
 #[allow(clippy::unwrap_used)] // literal pattern
@@ -310,6 +319,40 @@ const REFERENCE_KEYS: [&str; 6] = [
     "clinvar",
 ];
 
+/// The reference databases whose release `db_versions` may name. The object is copied from an
+/// imported genome dataset, so outside full mode only these keys, each with a release-shaped value,
+/// pass untouched; any other entry is dropped.
+const KNOWN_DB_VERSIONS: [&str; 19] = [
+    "acmg_sf",
+    "alphamissense",
+    "cadd",
+    "clinvar",
+    "cpic",
+    "dbnsfp",
+    "dbsnp",
+    "dbvar",
+    "ensembl",
+    "gencode",
+    "gnomad",
+    "hpo",
+    "omim",
+    "pharmcat",
+    "pharmcat_data",
+    "pharmgkb",
+    "revel",
+    "spliceai",
+    "vep",
+];
+
+/// The entries of a `db_versions` object that name a known database's release.
+fn known_releases(versions: &Map<String, Value>) -> Map<String, Value> {
+    versions
+        .iter()
+        .filter(|(k, v)| KNOWN_DB_VERSIONS.contains(&k.as_str()) && v.as_str().is_some_and(|s| RELEASE.is_match(s)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 /// Whether `value` is an analyte group that names a lab (`ldl_c@labnorte`): two slugs around one
 /// `@`, so an email address (its domain has a dot) is not one.
 fn names_lab(value: &str) -> bool {
@@ -327,6 +370,9 @@ fn names_lab(value: &str) -> bool {
 /// its shape with the date replaced by `redacted` (`doc_redacted_ab12cd34` still opens the
 /// document); any other text gets the date relative to as_of.
 fn embedded_dates(value: &str, key: Option<&str>, as_of: NaiveDate) -> String {
+    // a document handle loses its date whatever its year; the hex digits still open the document
+    let handles = DOC_HANDLE_DATE.replace_all(value, "doc_redacted_$1");
+    let value = handles.as_ref();
     if !EMBEDDED_DATE.is_match(value) {
         return value.to_string();
     }
@@ -394,6 +440,12 @@ fn go(node: &Value, key: Option<&str>, lens: &Lens<'_>) -> Value {
                         "clinician"
                     };
                     out.insert(k.clone(), Value::String(role.into()));
+                    continue;
+                }
+                if k == "db_versions"
+                    && let Value::Object(versions) = v
+                {
+                    out.insert(k.clone(), Value::Object(known_releases(versions)));
                     continue;
                 }
                 if REFERENCE_KEYS.contains(&k.as_str()) && !matches!(v, Value::String(_)) {
@@ -594,6 +646,48 @@ mod tests {
         assert_eq!(out["items"][0]["kind"], "lab");
         // pseudonymous mode names a profile by its slug
         assert_eq!(redact(data.clone(), "pseudonymous", as_of, &[], false, &profiles), data);
+    }
+
+    #[test]
+    fn minimal_mode_takes_any_year_out_of_a_document_handle() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        let data = serde_json::json!({
+            "doc_id": "doc_1899-12-31_ab12cd34",
+            "draw_id": "doc_2150-01-02_00ff00ff",
+            "based_on": ["doc_0999-06-30_12345678"],
+            "note": "read doc_1850-03-04_abcdef01 again",
+        });
+        let out = apply_v2(data, "minimal", as_of, &[]);
+        assert_eq!(out["doc_id"], "doc_redacted_ab12cd34");
+        assert_eq!(out["draw_id"], "doc_redacted_00ff00ff");
+        assert_eq!(out["based_on"][0], "doc_redacted_12345678");
+        assert_eq!(out["note"], "read doc_redacted_abcdef01 again");
+    }
+
+    #[test]
+    fn only_known_release_versions_pass_untouched() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        let data = serde_json::json!({
+            "db_versions": {
+                "clinvar": "2026-10-28",
+                "cpic": "2026-09",
+                "acmg_sf": "v3.3",
+                "pharmcat": "2.13.0",
+                "collected": "2026-03-14",
+                "operator": "Alex Rivera",
+                "gnomad": "Alex Rivera 2026-03-14",
+            },
+        });
+        let kept = serde_json::json!({
+            "clinvar": "2026-10-28",
+            "cpic": "2026-09",
+            "acmg_sf": "v3.3",
+            "pharmcat": "2.13.0",
+        });
+        for mode in ["minimal", "pseudonymous"] {
+            assert_eq!(apply(data.clone(), mode, as_of, &[])["db_versions"], kept, "{mode}");
+        }
+        assert_eq!(apply(data.clone(), "full", as_of, &[]), data);
     }
 
     #[test]
