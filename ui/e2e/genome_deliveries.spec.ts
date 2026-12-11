@@ -159,7 +159,6 @@ test('adding a delivery confirms it is you, reviews the manifest, then saves the
 
 test('a review that fails leaves nothing to save', async ({ page }) => {
 	await deliveries(page, { deliveries: [], withheld: { raw: 0, sensitive: 0, minor_rule: 0 }, can_manage: true, roots: ['lab'] });
-	await stepUp(page);
 	const good = JSON.stringify({ schema: 'ownhealth.genome-delivery/v1', subject: { sample_id: 'LN-SAMPLE-7' } });
 	await page.route('**/api/profiles/alex/genome/deliveries/review', async (route) => {
 		if (route.request().postDataJSON().manifest !== good) {
@@ -189,9 +188,6 @@ test('a review that fails leaves nothing to save', async ({ page }) => {
 	const text = card.getByLabel('Or paste its text');
 	await text.fill(good);
 	await card.getByRole('button', { name: 'Review' }).click();
-	const dialog = page.getByRole('dialog', { name: 'Confirm it is you' });
-	await dialog.getByLabel('Password').fill('synthetic-pass-phrase-10');
-	await dialog.getByRole('button', { name: 'Confirm' }).click();
 	const review = card.getByRole('region', { name: 'Delivery for Alex Rivera' });
 	await expect(review).toBeVisible();
 	await text.fill('{"schema": "not a manifest"');
