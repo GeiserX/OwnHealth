@@ -1,0 +1,881 @@
+//! Cycle history (design 3 of the data-gap plan): periods known only by their first and last day
+//! (`cycle_interval`), the sources that corroborate a cycle record (`cycle_source_link`), and the
+//! history view.
+//!
+//! The daily log stays in `cycle_entry` (`private_records`). A stored period never stands in for a
+//! day: no flow, pain or symptom is ever derived from it, and a day inside a period with no daily
+//! entry counts as not logged. The history view keeps three series apart: the daily entries, the
+//! stored periods, and the cycles derived from each of them.
+//!
+//! Every read needs `read:records` and `read:sensitive` on the same grant; every write also needs
+//! `read:sensitive` on the caller's own grant, as for `cycle_entry`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{AssertSqlSafe, PgConnection};
+use uuid::Uuid;
+
+use crate::access::Permission;
+use crate::error::{Error, Result};
+use crate::notes::{validate_reason, validate_sensitivity};
+use crate::private_records::{
+    CycleEntryRow, CycleListFilter, DerivedCycle, derive_cycles, list_cycle_entries, validate_postgres_date,
+};
+use crate::provenance::{SrcRef, ensure_src};
+
+/// How well one end of a stored period is known (the `cycle_interval` checks, `check_mirror.rs`).
+pub const INTERVAL_PRECISIONS: [&str; 3] = ["day", "month", "year"];
+/// How the dates of a stored period came to be known.
+pub const INTERVAL_CLASSIFICATIONS: [&str; 3] = ["recorded", "reported", "inferred"];
+/// The longest stored period, in days, so a mistyped year cannot store a period of decades.
+pub const INTERVAL_MAX_DAYS: i64 = 400;
+/// The longest range one history read covers.
+pub const HISTORY_MAX_DAYS: i64 = 3_660;
+/// The range a history read covers when the caller names none.
+pub const HISTORY_DEFAULT_DAYS: i64 = 365;
+/// Two period starts further apart than this are a gap in the data, never a cycle length.
+pub const INTERVAL_GAP_DAYS: i64 = 90;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CycleIntervalIn {
+    pub profile_id: Uuid,
+    pub start_on: NaiveDate,
+    #[serde(default)]
+    pub end_on: Option<NaiveDate>,
+    #[serde(default)]
+    pub start_precision: Option<String>,
+    #[serde(default)]
+    pub end_precision: Option<String>,
+    #[serde(default)]
+    pub classification: Option<String>,
+    #[serde(default)]
+    pub sensitivity: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CycleIntervalRow {
+    pub id: Uuid,
+    pub profile_id: Uuid,
+    pub start_on: NaiveDate,
+    pub end_on: Option<NaiveDate>,
+    pub start_precision: String,
+    pub end_precision: Option<String>,
+    pub classification: String,
+    pub recorded_at: DateTime<Utc>,
+    pub src_id: String,
+    pub accepted_by: String,
+    pub status: String,
+    pub status_reason: Option<String>,
+    pub supersedes: Option<Uuid>,
+    pub superseded_at: Option<DateTime<Utc>>,
+    pub sensitivity: Vec<String>,
+}
+
+impl CycleIntervalRow {
+    /// The days this period covers for certain: both ends known to the day.
+    pub fn exact_days(&self) -> Option<(NaiveDate, NaiveDate)> {
+        match (
+            self.start_precision.as_str(),
+            self.end_on,
+            self.end_precision.as_deref(),
+        ) {
+            ("day", Some(end), Some("day")) => Some((self.start_on, end)),
+            _ => None,
+        }
+    }
+
+    /// The last day this period may reach: its end, or its start when the end is not known.
+    pub fn last_known_day(&self) -> NaiveDate {
+        self.end_on.unwrap_or(self.start_on)
+    }
+
+    /// The same dates, precisions and classification.
+    pub fn same_values(&self, other: &ValidInterval) -> bool {
+        self.start_on == other.start_on
+            && self.end_on == other.end_on
+            && self.start_precision == other.start_precision
+            && self.end_precision == other.end_precision
+            && self.classification == other.classification
+    }
+}
+
+const INTERVAL_COLS: &str = "id, profile_id, start_on, end_on, start_precision, end_precision, classification, \
+                             recorded_at, src_id, accepted_by, status, status_reason, supersedes, \
+                             superseded_at, sensitivity";
+
+/// A period after validation, as it is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ValidInterval {
+    pub start_on: NaiveDate,
+    pub end_on: Option<NaiveDate>,
+    pub start_precision: String,
+    pub end_precision: Option<String>,
+    pub classification: String,
+    pub sensitivity: Vec<String>,
+}
+
+fn one_of(field: &str, value: &str, allowed: &[&str]) -> Result<String> {
+    if allowed.contains(&value) {
+        return Ok(value.to_string());
+    }
+    Err(Error::Invalid(format!(
+        "{field} must be one of {} (got {value:?}).",
+        allowed.join(", ")
+    )))
+}
+
+fn last_day_of_month(date: NaiveDate) -> bool {
+    (date + Duration::days(1)).day() == 1
+}
+
+/// The checks every writer runs: precisions, the bounds a coarse precision stores, order and span.
+pub fn validate_interval(input: &CycleIntervalIn) -> Result<ValidInterval> {
+    validate_postgres_date("start_on", input.start_on)?;
+    if let Some(end) = input.end_on {
+        validate_postgres_date("end_on", end)?;
+    }
+    let start_precision = one_of(
+        "start_precision",
+        input.start_precision.as_deref().unwrap_or("day"),
+        &INTERVAL_PRECISIONS,
+    )?;
+    match start_precision.as_str() {
+        "month" if input.start_on.day() != 1 => {
+            return Err(Error::Invalid(
+                "start_on must be the first day of its month when start_precision is 'month'.".into(),
+            ));
+        }
+        "year" if (input.start_on.month(), input.start_on.day()) != (1, 1) => {
+            return Err(Error::Invalid(
+                "start_on must be 1 January when start_precision is 'year'.".into(),
+            ));
+        }
+        _ => {}
+    }
+    let end_precision = match (input.end_on, input.end_precision.as_deref()) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Err(Error::Invalid(
+                "end_precision needs end_on; leave both empty when the end is not known.".into(),
+            ));
+        }
+        (Some(end), precision) => {
+            let precision = one_of("end_precision", precision.unwrap_or("day"), &INTERVAL_PRECISIONS)?;
+            match precision.as_str() {
+                "month" if !last_day_of_month(end) => {
+                    return Err(Error::Invalid(
+                        "end_on must be the last day of its month when end_precision is 'month'.".into(),
+                    ));
+                }
+                "year" if (end.month(), end.day()) != (12, 31) => {
+                    return Err(Error::Invalid(
+                        "end_on must be 31 December when end_precision is 'year'.".into(),
+                    ));
+                }
+                _ => {}
+            }
+            Some(precision)
+        }
+    };
+    if let Some(end) = input.end_on {
+        if end < input.start_on {
+            return Err(Error::Invalid("end_on must be on or after start_on.".into()));
+        }
+        if (end - input.start_on).num_days() + 1 > INTERVAL_MAX_DAYS {
+            return Err(Error::Invalid(format!(
+                "A period can last at most {INTERVAL_MAX_DAYS} days; check end_on."
+            )));
+        }
+    }
+    let classification = one_of(
+        "classification",
+        input.classification.as_deref().unwrap_or("reported"),
+        &INTERVAL_CLASSIFICATIONS,
+    )?;
+    let mut sensitivity = validate_sensitivity(&input.sensitivity)?;
+    if !sensitivity.iter().any(|s| s == "reproductive") {
+        sensitivity.push("reproductive".into());
+    }
+    Ok(ValidInterval {
+        start_on: input.start_on,
+        end_on: input.end_on,
+        start_precision,
+        end_precision,
+        classification,
+        sensitivity,
+    })
+}
+
+fn require_sensitive_read(perm: &Permission) -> Result<()> {
+    if !perm.has("read:records") || !perm.may_read_sensitive("read:records") {
+        return Err(Error::access_denied(
+            "insufficient_scope",
+            "read:records and read:sensitive scopes are required for cycle records.",
+        ));
+    }
+    perm.record_read(&["read:records", "read:sensitive"]);
+    Ok(())
+}
+
+fn require_sensitive_write(perm: &Permission) -> Result<()> {
+    if !perm.own_only().may_read_sensitive("read:records") {
+        return Err(Error::access_denied(
+            "insufficient_scope",
+            "read:sensitive scope is required for cycle records.",
+        ));
+    }
+    Ok(())
+}
+
+/// Serialize the period writers of one profile, so two overlapping periods never both land.
+pub async fn lock_profile_periods(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("ownhealth.cycle_interval:{}", profile_id.simple()))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The current periods of a profile that share a day with `start..=end` (an unknown end counts as
+/// the start day), except `skip`.
+pub async fn overlapping_periods(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    start: NaiveDate,
+    end: Option<NaiveDate>,
+    skip: Option<Uuid>,
+) -> Result<Vec<CycleIntervalRow>> {
+    let sql = format!(
+        "select {INTERVAL_COLS} from cycle_interval \
+         where profile_id = $1 and status = 'current' and ($4::uuid is null or id <> $4) \
+           and start_on <= $3 and coalesce(end_on, start_on) >= $2 \
+         order by start_on, id"
+    );
+    Ok(sqlx::query_as(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(start)
+        .bind(end.unwrap_or(start))
+        .bind(skip)
+        .fetch_all(conn)
+        .await?)
+}
+
+fn overlap_error(other: &CycleIntervalRow) -> Error {
+    let end = other
+        .end_on
+        .map_or_else(|| "an unknown end".to_string(), |d| d.to_string());
+    Error::Lifecycle(format!(
+        "This period overlaps the stored period from {} to {end}; correct that one instead.",
+        other.start_on
+    ))
+}
+
+pub async fn list_intervals(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    filter: &CycleListFilter,
+) -> Result<Vec<CycleIntervalRow>> {
+    require_sensitive_read(perm)?;
+    let sql = format!(
+        "select {INTERVAL_COLS} from cycle_interval \
+         where profile_id = $1 and status = any($2) \
+           and ($3::date is null or coalesce(end_on, start_on) >= $3) \
+           and ($4::date is null or start_on <= $4) \
+         order by start_on desc, id desc"
+    );
+    Ok(sqlx::query_as(AssertSqlSafe(sql))
+        .bind(perm.profile.id)
+        .bind(filter.lifecycle.statuses())
+        .bind(filter.from)
+        .bind(filter.to)
+        .fetch_all(conn)
+        .await?)
+}
+
+pub async fn get_interval(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<Option<CycleIntervalRow>> {
+    require_sensitive_read(perm)?;
+    let sql = format!("select {INTERVAL_COLS} from cycle_interval where id = $1 and profile_id = $2");
+    Ok(sqlx::query_as(AssertSqlSafe(sql))
+        .bind(id)
+        .bind(perm.profile.id)
+        .fetch_optional(conn)
+        .await?)
+}
+
+/// The version chain of one period, newest first.
+pub async fn interval_history(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<Vec<CycleIntervalRow>> {
+    require_sensitive_read(perm)?;
+    let sql = format!("select {INTERVAL_COLS} from cycle_interval where id = $1 and profile_id = $2");
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = Some(id);
+    while let Some(cid) = current {
+        if !seen.insert(cid) {
+            break;
+        }
+        let Some(row) = sqlx::query_as::<_, CycleIntervalRow>(AssertSqlSafe(sql.as_str()))
+            .bind(cid)
+            .bind(perm.profile.id)
+            .fetch_optional(&mut *conn)
+            .await?
+        else {
+            break;
+        };
+        current = row.supersedes;
+        chain.push(row);
+    }
+    Ok(chain)
+}
+
+pub async fn add_interval(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    input: &CycleIntervalIn,
+    src: &SrcRef,
+    accepted_by: &str,
+) -> Result<CycleIntervalRow> {
+    if input.profile_id != perm.profile.id {
+        return Err(Error::Invalid(
+            "cycle_interval profile_id does not match target profile.".into(),
+        ));
+    }
+    require_sensitive_write(perm)?;
+    let valid = validate_interval(input)?;
+    lock_profile_periods(&mut *conn, perm.profile.id).await?;
+    if let Some(other) = overlapping_periods(&mut *conn, perm.profile.id, valid.start_on, valid.end_on, None)
+        .await?
+        .first()
+    {
+        return Err(overlap_error(other));
+    }
+    let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
+    insert_interval(conn, perm.profile.id, &valid, &src_id, accepted_by, None).await
+}
+
+async fn insert_interval(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    valid: &ValidInterval,
+    src_id: &str,
+    accepted_by: &str,
+    supersedes: Option<Uuid>,
+) -> Result<CycleIntervalRow> {
+    let sql = format!(
+        "insert into cycle_interval (profile_id, start_on, end_on, start_precision, end_precision, \
+         classification, src_id, accepted_by, supersedes, sensitivity) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning {INTERVAL_COLS}"
+    );
+    Ok(sqlx::query_as(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(valid.start_on)
+        .bind(valid.end_on)
+        .bind(&valid.start_precision)
+        .bind(&valid.end_precision)
+        .bind(&valid.classification)
+        .bind(src_id)
+        .bind(accepted_by)
+        .bind(supersedes)
+        .bind(&valid.sensitivity)
+        .fetch_one(conn)
+        .await?)
+}
+
+async fn lock_interval(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<CycleIntervalRow> {
+    let sql = format!("select {INTERVAL_COLS} from cycle_interval where id = $1 for update");
+    let Some(old) = sqlx::query_as::<_, CycleIntervalRow>(AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Err(Error::NotFound("No such cycle period.".into()));
+    };
+    if old.profile_id != perm.profile.id {
+        return Err(Error::NotFound("No such cycle period.".into()));
+    }
+    Ok(old)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn correct_interval(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    id: Uuid,
+    input: &CycleIntervalIn,
+    sensitivity_override: Option<&[String]>,
+    src: &SrcRef,
+    accepted_by: &str,
+    reason: &str,
+) -> Result<CycleIntervalRow> {
+    let reason = validate_reason(reason)?;
+    require_sensitive_write(perm)?;
+    lock_profile_periods(&mut *conn, perm.profile.id).await?;
+    let old = lock_interval(&mut *conn, perm, id).await?;
+    if old.status != "current" {
+        return Err(Error::Lifecycle(format!(
+            "cycle_interval {id} is {}; only current periods can be corrected.",
+            old.status
+        )));
+    }
+    let mut effective = input.clone();
+    effective.profile_id = perm.profile.id;
+    effective.sensitivity = match sensitivity_override {
+        Some(labels) => labels.to_vec(),
+        None => old.sensitivity.clone(),
+    };
+    let valid = validate_interval(&effective)?;
+    if let Some(other) = overlapping_periods(&mut *conn, perm.profile.id, valid.start_on, valid.end_on, Some(id))
+        .await?
+        .first()
+    {
+        return Err(overlap_error(other));
+    }
+    let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
+    sqlx::query(
+        "update cycle_interval set status = 'superseded', status_reason = $2, superseded_at = clock_timestamp() \
+         where id = $1",
+    )
+    .bind(id)
+    .bind(&reason)
+    .execute(&mut *conn)
+    .await?;
+    insert_interval(conn, perm.profile.id, &valid, &src_id, accepted_by, Some(id)).await
+}
+
+pub async fn retract_interval(conn: &mut PgConnection, perm: &Permission, id: Uuid, reason: &str) -> Result<()> {
+    let reason = validate_reason(reason)?;
+    require_sensitive_write(perm)?;
+    let old = lock_interval(&mut *conn, perm, id).await?;
+    if old.status != "current" {
+        return Err(Error::Lifecycle(format!(
+            "cycle_interval {id} is {}; only current periods can be retracted.",
+            old.status
+        )));
+    }
+    sqlx::query(
+        "update cycle_interval set status = 'retracted', status_reason = $2, superseded_at = clock_timestamp() \
+         where id = $1",
+    )
+    .bind(id)
+    .bind(&reason)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+// ============================================================ Source links ====
+
+/// One cycle record a corroborating source can attach to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CycleRecord {
+    Entry(Uuid),
+    Interval(Uuid),
+}
+
+/// Link a source that says the same as a stored record. Linking the same source twice is a no-op.
+pub async fn link_source(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    record: CycleRecord,
+    src: &SrcRef,
+) -> Result<String> {
+    require_sensitive_write(perm)?;
+    let (entry, interval) = match record {
+        CycleRecord::Entry(id) => (Some(id), None),
+        CycleRecord::Interval(id) => (None, Some(id)),
+    };
+    let owned: bool = sqlx::query_scalar(
+        "select exists (select 1 from cycle_entry where id = $1 and profile_id = $3) \
+             or exists (select 1 from cycle_interval where id = $2 and profile_id = $3)",
+    )
+    .bind(entry)
+    .bind(interval)
+    .bind(perm.profile.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !owned {
+        return Err(Error::NotFound("No such cycle record.".into()));
+    }
+    let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
+    sqlx::query(
+        "insert into cycle_source_link (profile_id, entry_id, interval_id, src_id) values ($1, $2, $3, $4) \
+         on conflict do nothing",
+    )
+    .bind(perm.profile.id)
+    .bind(entry)
+    .bind(interval)
+    .bind(&src_id)
+    .execute(conn)
+    .await?;
+    Ok(src_id)
+}
+
+/// The corroborating sources of these records, oldest link first.
+#[derive(Debug, Clone, Default)]
+pub struct Corroboration {
+    pub entries: HashMap<Uuid, Vec<String>>,
+    pub intervals: HashMap<Uuid, Vec<String>>,
+}
+
+pub async fn corroborating_sources(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    entries: &[Uuid],
+    intervals: &[Uuid],
+) -> Result<Corroboration> {
+    let mut out = Corroboration::default();
+    if entries.is_empty() && intervals.is_empty() {
+        return Ok(out);
+    }
+    let rows: Vec<(Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(
+        "select entry_id, interval_id, src_id from cycle_source_link \
+         where profile_id = $1 and (entry_id = any($2) or interval_id = any($3)) order by linked_at, id",
+    )
+    .bind(profile_id)
+    .bind(entries)
+    .bind(intervals)
+    .fetch_all(conn)
+    .await?;
+    for (entry, interval, src) in rows {
+        if let Some(id) = entry {
+            out.entries.entry(id).or_default().push(src);
+        } else if let Some(id) = interval {
+            out.intervals.entry(id).or_default().push(src);
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================ History view ====
+
+/// The cycle between two consecutive stored period starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeriodCycle {
+    pub start_on: NaiveDate,
+    pub next_start_on: NaiveDate,
+    pub length_days: i64,
+    /// Either start is known only to the month or year.
+    pub uncertain: bool,
+    /// The starts are more than [`INTERVAL_GAP_DAYS`] apart: periods are probably missing from the
+    /// data, so this is a gap rather than a cycle length.
+    pub gap: bool,
+    pub interval_ids: [Uuid; 2],
+}
+
+/// Cycles between consecutive current periods, oldest first.
+pub fn derive_period_cycles(intervals: &[CycleIntervalRow]) -> Vec<PeriodCycle> {
+    let mut current: Vec<&CycleIntervalRow> = intervals.iter().filter(|i| i.status == "current").collect();
+    current.sort_by_key(|i| (i.start_on, i.id));
+    current
+        .windows(2)
+        .map(|pair| {
+            let (a, b) = (pair[0], pair[1]);
+            let length_days = (b.start_on - a.start_on).num_days();
+            PeriodCycle {
+                start_on: a.start_on,
+                next_start_on: b.start_on,
+                length_days,
+                uncertain: a.start_precision != "day" || b.start_precision != "day",
+                gap: length_days > INTERVAL_GAP_DAYS,
+                interval_ids: [a.id, b.id],
+            }
+        })
+        .collect()
+}
+
+/// How the days of a range are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct DayCoverage {
+    pub days: i64,
+    /// Days with a daily entry.
+    pub logged: i64,
+    /// Days with no daily entry that fall inside a stored period known to the day.
+    pub in_period_only: i64,
+    /// Every other day: nothing says how it went.
+    pub unknown: i64,
+}
+
+pub fn day_coverage(
+    from: NaiveDate,
+    to: NaiveDate,
+    entries: &[CycleEntryRow],
+    intervals: &[CycleIntervalRow],
+) -> DayCoverage {
+    if to < from {
+        return DayCoverage::default();
+    }
+    let logged: BTreeSet<NaiveDate> = entries
+        .iter()
+        .filter(|e| e.status == "current" && e.entry_date >= from && e.entry_date <= to)
+        .map(|e| e.entry_date)
+        .collect();
+    let mut in_period = BTreeSet::new();
+    for interval in intervals.iter().filter(|i| i.status == "current") {
+        let Some((start, end)) = interval.exact_days() else {
+            continue;
+        };
+        let mut day = start.max(from);
+        while day <= end.min(to) {
+            if !logged.contains(&day) {
+                in_period.insert(day);
+            }
+            day += Duration::days(1);
+        }
+    }
+    let days = (to - from).num_days() + 1;
+    let logged = logged.len() as i64;
+    let in_period_only = in_period.len() as i64;
+    DayCoverage {
+        days,
+        logged,
+        in_period_only,
+        unknown: days - logged - in_period_only,
+    }
+}
+
+/// The history of one profile over a range: what was logged each day, the stored periods, and the
+/// cycles derived from each, kept apart.
+#[derive(Debug, Clone, Serialize)]
+pub struct CycleHistory {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub as_of: NaiveDate,
+    /// Current daily entries in the range, newest first.
+    pub entries: Vec<CycleEntryRow>,
+    /// Current periods that share a day with the range, newest first.
+    pub intervals: Vec<CycleIntervalRow>,
+    /// Cycles derived from the daily entries (`private_records::derive_cycles`) that reach the range.
+    pub logged_cycles: Vec<DerivedCycle>,
+    /// Cycles between stored period starts that reach the range.
+    pub period_cycles: Vec<PeriodCycle>,
+    /// Over the range up to `as_of`.
+    pub coverage: DayCoverage,
+    pub corroboration: CorroborationOut,
+}
+
+/// The corroborating sources of the rows in a history, by row id.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CorroborationOut {
+    pub entries: BTreeMap<Uuid, Vec<String>>,
+    pub intervals: BTreeMap<Uuid, Vec<String>>,
+}
+
+/// Resolve a requested range: `to` defaults to `as_of`, `from` to a year before `to`.
+pub fn history_range(
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    as_of: NaiveDate,
+) -> Result<(NaiveDate, NaiveDate)> {
+    let to = to.unwrap_or(as_of);
+    let from = from.unwrap_or_else(|| to - Duration::days(HISTORY_DEFAULT_DAYS - 1));
+    if from > to {
+        return Err(Error::Invalid("from must be on or before to.".into()));
+    }
+    if (to - from).num_days() + 1 > HISTORY_MAX_DAYS {
+        return Err(Error::Invalid(format!(
+            "A history covers at most {HISTORY_MAX_DAYS} days; narrow from and to."
+        )));
+    }
+    Ok((from, to))
+}
+
+pub async fn cycle_history(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    as_of: NaiveDate,
+) -> Result<CycleHistory> {
+    let (from, to) = history_range(from, to, as_of)?;
+    require_sensitive_read(perm)?;
+    let all_entries = list_cycle_entries(&mut *conn, perm, &CycleListFilter::default()).await?;
+    let all_intervals = list_intervals(&mut *conn, perm, &CycleListFilter::default()).await?;
+    let visible_until = to.min(as_of);
+    let reaches = |start: NaiveDate, end: Option<NaiveDate>| start <= to && end.unwrap_or(as_of) >= from;
+    let logged_cycles = derive_cycles(&all_entries, as_of)
+        .into_iter()
+        .filter(|c| reaches(c.start_date, c.end_date))
+        .collect();
+    let period_cycles = derive_period_cycles(&all_intervals)
+        .into_iter()
+        .filter(|c| reaches(c.start_on, Some(c.next_start_on)))
+        .collect();
+    let entries: Vec<CycleEntryRow> = all_entries
+        .into_iter()
+        .filter(|e| e.entry_date >= from && e.entry_date <= to)
+        .collect();
+    let intervals: Vec<CycleIntervalRow> = all_intervals
+        .into_iter()
+        .filter(|i| i.start_on <= to && i.last_known_day() >= from)
+        .collect();
+    let coverage = day_coverage(from, visible_until, &entries, &intervals);
+    let entry_ids: Vec<Uuid> = entries.iter().map(|e| e.id).collect();
+    let interval_ids: Vec<Uuid> = intervals.iter().map(|i| i.id).collect();
+    let links = corroborating_sources(&mut *conn, perm.profile.id, &entry_ids, &interval_ids).await?;
+    Ok(CycleHistory {
+        from,
+        to,
+        as_of,
+        entries,
+        intervals,
+        logged_cycles,
+        period_cycles,
+        coverage,
+        corroboration: CorroborationOut {
+            entries: links.entries.into_iter().collect(),
+            intervals: links.intervals.into_iter().collect(),
+        },
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    fn input(start: &str, end: Option<&str>) -> CycleIntervalIn {
+        CycleIntervalIn {
+            profile_id: Uuid::nil(),
+            start_on: d(start),
+            end_on: end.map(d),
+            start_precision: None,
+            end_precision: None,
+            classification: None,
+            sensitivity: Vec::new(),
+        }
+    }
+
+    fn row(start: &str, end: Option<&str>, precision: &str) -> CycleIntervalRow {
+        CycleIntervalRow {
+            id: Uuid::new_v4(),
+            profile_id: Uuid::nil(),
+            start_on: d(start),
+            end_on: end.map(d),
+            start_precision: precision.into(),
+            end_precision: end.map(|_| precision.to_string()),
+            classification: "reported".into(),
+            recorded_at: Utc::now(),
+            src_id: "src_test".into(),
+            accepted_by: "person".into(),
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            superseded_at: None,
+            sensitivity: vec!["reproductive".into()],
+        }
+    }
+
+    #[test]
+    fn a_period_defaults_to_day_precision_reported_and_reproductive() {
+        let valid = validate_interval(&input("2024-03-02", Some("2024-03-06"))).unwrap();
+        assert_eq!(valid.start_precision, "day");
+        assert_eq!(valid.end_precision.as_deref(), Some("day"));
+        assert_eq!(valid.classification, "reported");
+        assert_eq!(valid.sensitivity, vec!["reproductive".to_string()]);
+    }
+
+    #[test]
+    fn coarse_precisions_store_the_widest_bounds() {
+        let mut month = input("2024-03-01", Some("2024-03-31"));
+        month.start_precision = Some("month".into());
+        month.end_precision = Some("month".into());
+        assert!(validate_interval(&month).is_ok());
+        month.start_on = d("2024-03-05");
+        let err = validate_interval(&month).unwrap_err().to_string();
+        assert!(err.contains("first day of its month"), "{err}");
+        month.start_on = d("2024-03-01");
+        month.end_on = Some(d("2024-03-30"));
+        assert!(validate_interval(&month).is_err());
+        let mut year = input("2019-01-01", Some("2019-12-31"));
+        year.start_precision = Some("year".into());
+        year.end_precision = Some("year".into());
+        assert!(validate_interval(&year).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_end_has_no_precision_and_order_and_span_are_checked() {
+        let open = validate_interval(&input("2024-03-02", None)).unwrap();
+        assert_eq!(open.end_precision, None);
+        let mut bad = input("2024-03-02", None);
+        bad.end_precision = Some("day".into());
+        assert!(
+            validate_interval(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("end_precision needs end_on")
+        );
+        assert!(validate_interval(&input("2024-03-02", Some("2024-03-01"))).is_err());
+        assert!(validate_interval(&input("2024-03-02", Some("2026-03-01"))).is_err());
+        let mut odd = input("2024-03-02", None);
+        odd.classification = Some("guessed".into());
+        let err = validate_interval(&odd).unwrap_err().to_string();
+        assert!(err.contains("recorded, reported, inferred"), "{err}");
+    }
+
+    #[test]
+    fn period_cycles_mark_uncertain_starts_and_gaps() {
+        let a = row("2024-01-03", Some("2024-01-07"), "day");
+        let b = row("2024-01-31", Some("2024-02-04"), "day");
+        let c = row("2024-06-01", Some("2024-06-30"), "month");
+        let mut gone = row("2024-01-15", Some("2024-01-16"), "day");
+        gone.status = "retracted".into();
+        let cycles = derive_period_cycles(&[c.clone(), gone, b.clone(), a.clone()]);
+        assert_eq!(cycles.len(), 2);
+        assert_eq!(cycles[0].length_days, 28);
+        assert!(!cycles[0].uncertain && !cycles[0].gap);
+        assert_eq!(cycles[0].interval_ids, [a.id, b.id]);
+        assert!(cycles[1].uncertain && cycles[1].gap);
+    }
+
+    #[test]
+    fn coverage_never_counts_a_coarse_period_as_known_days() {
+        let mut entry = crate::private_records::CycleEntryRow {
+            id: Uuid::new_v4(),
+            profile_id: Uuid::nil(),
+            entry_date: d("2024-01-04"),
+            flow: Some("heavy".into()),
+            pain: None,
+            symptoms: Vec::new(),
+            note: None,
+            recorded_at: Utc::now(),
+            src_id: "src_test".into(),
+            accepted_by: "person".into(),
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            superseded_at: None,
+            sensitivity: vec!["reproductive".into()],
+        };
+        let exact = row("2024-01-03", Some("2024-01-07"), "day");
+        let coarse = row("2024-02-01", Some("2024-02-29"), "month");
+        let open = row("2024-01-20", None, "day");
+        let cov = day_coverage(
+            d("2024-01-01"),
+            d("2024-02-29"),
+            std::slice::from_ref(&entry),
+            &[exact, coarse, open],
+        );
+        assert_eq!(cov.days, 60);
+        assert_eq!(cov.logged, 1);
+        assert_eq!(cov.in_period_only, 4);
+        assert_eq!(cov.unknown, 55);
+        entry.status = "superseded".into();
+        assert_eq!(day_coverage(d("2024-01-01"), d("2024-01-31"), &[entry], &[]).logged, 0);
+    }
+
+    #[test]
+    fn a_history_range_defaults_to_a_year_and_is_bounded() {
+        let as_of = d("2026-12-10");
+        assert_eq!(
+            history_range(None, None, as_of).unwrap(),
+            (d("2025-12-11"), d("2026-12-10"))
+        );
+        assert!(history_range(Some(d("2026-12-11")), None, as_of).is_err());
+        assert!(history_range(Some(d("2010-01-01")), None, as_of).is_err());
+    }
+}

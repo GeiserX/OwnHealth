@@ -602,10 +602,17 @@ pub const WEARABLES_DOC_TYPE: &str = "wearables";
 /// activity, but a run is no medical record, and its readings are on the Wearables screen under
 /// read:wearables. So every reader that takes documents by date or cites them (the timeline, the
 /// record gaps and their visits, the evidence of a Due decision) leaves wearables exports out through
-/// this one rule.
+/// this one rule. The original of a cycle CSV import ([`CYCLE_CSV_FLAG`]) is left out the same way:
+/// its rows are on the Cycle page under read:records and read:sensitive, and the file is no visit.
 pub fn record_document_sql(doc: &str) -> String {
-    format!("{doc}.doc_type is distinct from '{WEARABLES_DOC_TYPE}'")
+    format!(
+        "({doc}.doc_type is distinct from '{WEARABLES_DOC_TYPE}' \
+         and not coalesce(({doc}.flags->>'{CYCLE_CSV_FLAG}')::boolean, false))"
+    )
 }
+
+/// The document flag of a stored cycle CSV original (`ownhealth_core::cycle_csv`).
+pub const CYCLE_CSV_FLAG: &str = "cycle_csv";
 
 /// The `document_source.channel` check constraint: how one arrival came in.
 pub const CHANNELS: [&str; 22] = [
@@ -1122,7 +1129,7 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
     if reviewed { "agent" } else { allowance }
 }
 
-const SENSITIVE_FACT_TABLES: [&str; 7] = [
+const SENSITIVE_FACT_TABLES: [&str; 9] = [
     "condition",
     "medication_statement",
     "allergy",
@@ -1130,6 +1137,8 @@ const SENSITIVE_FACT_TABLES: [&str; 7] = [
     "procedure",
     "encounter",
     "note",
+    "cycle_entry",
+    "cycle_interval",
 ];
 
 /// The payload keys of a held review row whose value carries `sensitivity`: `candidate_row`

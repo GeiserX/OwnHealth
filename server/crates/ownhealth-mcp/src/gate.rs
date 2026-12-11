@@ -211,7 +211,10 @@ pub(crate) async fn hidden_reasons_for(
     // A private record's source carries the record's own scope and sensitivity rules.
     let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
         "select src_id, profile_id, sensitivity from care_directive where src_id = any($1) \
-         union all select src_id, profile_id, sensitivity from cycle_entry where src_id = any($1)",
+         union all select src_id, profile_id, sensitivity from cycle_entry where src_id = any($1) \
+         union all select src_id, profile_id, sensitivity from cycle_interval where src_id = any($1) \
+         union all select src_id, profile_id, array['reproductive']::text[] from cycle_source_link \
+         where src_id = any($1)",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)

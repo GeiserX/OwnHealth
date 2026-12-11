@@ -12,6 +12,8 @@
     "ownhealth/audit_event": "int",
     "ownhealth/care_directive": "int",
     "ownhealth/cycle_entry": "int",
+    "ownhealth/cycle_interval": "int",
+    "ownhealth/cycle_source_link": "int",
     "ownhealth/document": "int",
     "ownhealth/family_ancestor_document": "int",
     "ownhealth/family_edge": "int",

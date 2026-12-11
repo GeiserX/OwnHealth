@@ -31,7 +31,7 @@ pub const SRC_KINDS: [&str; 9] = [
 ];
 
 /// Tables whose rows carry src_id, in lookup order for `resolve_src`.
-pub const FACT_TABLES: [&str; 17] = [
+pub const FACT_TABLES: [&str; 18] = [
     "observation",
     "condition",
     "medication_statement",
@@ -49,10 +49,11 @@ pub const FACT_TABLES: [&str; 17] = [
     "family_edge",
     "care_directive",
     "cycle_entry",
+    "cycle_interval",
 ];
 
 /// The subset of [`FACT_TABLES`] that carry a `supersedes` column.
-pub const SUPERSEDABLE_FACT_TABLES: [&str; 15] = [
+pub const SUPERSEDABLE_FACT_TABLES: [&str; 16] = [
     "observation",
     "condition",
     "medication_statement",
@@ -66,6 +67,7 @@ pub const SUPERSEDABLE_FACT_TABLES: [&str; 15] = [
     "family_edge",
     "care_directive",
     "cycle_entry",
+    "cycle_interval",
     "appointment",
     "supplement_plan",
 ];
@@ -392,6 +394,32 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
             let mut fact = row_to_json(&row)?;
             fact.shift_remove("src_id");
             fact.insert("table".into(), Value::String(crate::family::TABLE.into()));
+            source.facts.push(fact);
+        }
+    }
+    // A source that corroborates a cycle record (a matching CSV row) describes that record, as the
+    // source that wrote it does: its table, id and status.
+    for row in sqlx::query(
+        "select coalesce(e.id, i.id) as id, l.profile_id, coalesce(e.status, i.status) as status,
+                coalesce(e.status_reason, i.status_reason) as status_reason,
+                case when e.id is not null then 'cycle_entry' else 'cycle_interval' end as fact_table, l.src_id
+         from cycle_source_link l
+         left join cycle_entry e on e.id = l.entry_id and e.profile_id = l.profile_id
+         left join cycle_interval i on i.id = l.interval_id and i.profile_id = l.profile_id
+         where l.src_id = any($1) and (e.id is not null or i.id is not null)
+         order by l.linked_at, l.id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?
+    {
+        let id: &str = row.try_get("src_id")?;
+        let table: String = row.try_get("fact_table")?;
+        if let Some(source) = sources.get_mut(id) {
+            let mut fact = row_to_json(&row)?;
+            fact.shift_remove("src_id");
+            fact.shift_remove("fact_table");
+            fact.insert("table".into(), Value::String(table));
             source.facts.push(fact);
         }
     }

@@ -84,6 +84,8 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
         .map(|domain| (domain.kind, *domain))
         .collect();
     domains.insert("appointment", &super::care_plans::APPOINTMENT);
+    domains.insert("cycle_entry", &super::cycle::ENTRY_DOMAIN);
+    domains.insert("cycle_interval", &super::cycle::INTERVAL_DOMAIN);
     domains.insert("family_edge", &super::family_records::EDGE_DOMAIN);
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
     domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);
@@ -136,12 +138,17 @@ fn input_schema() -> Value {
             "then": {"required": ["target", "reason"], "not": {"required": ["fields"]}}
         }),
     ]);
-    branches.extend(super::care_plans::ADD_REQUIRED.iter().map(|(kind, required)| {
-        json!({
-            "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
-            "then": {"properties": {"fields": {"required": required}}}
-        })
-    }));
+    branches.extend(
+        super::care_plans::ADD_REQUIRED
+            .iter()
+            .chain(&super::cycle::ADD_REQUIRED)
+            .map(|(kind, required)| {
+                json!({
+                    "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
+                    "then": {"properties": {"fields": {"required": required}}}
+                })
+            }),
+    );
     json!({
         "type": "object",
         "required": ["profile", "request_id", "record_kind", "op"],

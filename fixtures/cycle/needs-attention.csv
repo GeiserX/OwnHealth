@@ -1,0 +1,6 @@
+record,date,flow,pain,symptoms,start,end,mood
+day,2026-10-02,gushing,11,itching,,,calm
+day,2026-10-03,light,,,2026-10-01,,
+period,,heavy,,,2026-10-01,2026-10-05,
+period,,,,,2026-10-04,2026-10-08,
+day,2026-10-03,medium,2,,,,

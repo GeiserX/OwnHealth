@@ -79,6 +79,7 @@ nav = [
   ] },
   { "Reference" = [
     { "MCP tool reference" = "mcp-tools.md" },
+    { "Cycle CSV format" = "cycle-csv.md" },
     { "Calculators" = [
       "calculators/README.md",
       { "eGFR: CKD-EPI 2021" = "calculators/ckd-epi-2021.md" },
