@@ -1970,7 +1970,7 @@ async fn an_accepted_study_with_an_unreadable_patient_id_survives_a_failed_warm(
     drop(conn);
     *e.orthanc.metadata_fails.lock().map_err(|_| anyhow::anyhow!("lock"))? = true;
     e.run().await?;
-    let job: i64 = sqlx::query_scalar("select max(id) from job where kind = $1")
+    let job: i64 = sqlx::query_scalar("select id from job where kind = $1 order by created_at desc, id desc limit 1")
         .bind(JOB)
         .fetch_one(&e.rt.pool)
         .await?;

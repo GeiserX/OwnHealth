@@ -2,9 +2,10 @@
 	// Mockup screen #mcp-access: personal access tokens for MCP clients (create, scope, revoke, last
 	// used), the Claude Code connection snippet, the append-only audit log, egress budget, the tools.
 	import '#lib/components/pages2/pages2.css';
-	import { getAuditChain, getTokenUsage, listAudit, listAuditWho, listTokens, revokeToken } from '#lib/api';
+	import { ApiError } from '#lib/api/core';
+	import { getAuditChain, getAuditIntegrity, getTokenUsage, listAudit, listAuditWho, listTokens, revokeToken } from '#lib/api';
 	import { listConsents, type OAuthConsentOut } from '#lib/api/inbox';
-	import type { AuditChainOut, AuditOut, AuditWhoOut, TokenOut, TokenUsage } from '#lib/api/types';
+	import type { AuditChainOut, AuditIntegrityOut, AuditOut, AuditWhoOut, TokenOut, TokenUsage } from '#lib/api/types';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, scopeText, tf, tp } from '#lib/components/pages1/util.svelte';
@@ -12,7 +13,7 @@
 	import { ago, day, int, plain, stamp } from '#lib/components/pages2/fmt';
 	import { fmtNum, t } from '#lib/i18n/index.svelte';
 	import { copyText } from '#lib/logic/inbox';
-	import { auditActionKey, auditActor, auditDetail, auditOut, auditResult, auditRows, auditWhat, chainLines, liveConsents } from '#lib/logic/people';
+	import { auditActionKey, auditActor, auditDetail, auditOut, auditResult, auditRows, auditWhat, chainLines, integrityLine, liveConsents } from '#lib/logic/people';
 	import { app } from '#lib/state/app.svelte';
 	import SessionReport from './SessionReport.svelte';
 
@@ -37,7 +38,8 @@
 	const audit = new Loader<AuditOut[]>();
 	const usage = new Loader<TokenUsage>();
 	const consents = new Loader<OAuthConsentOut[]>();
-	const chain = new Loader<AuditChainOut>();
+	// The whole chain is the operator's; everyone else sees their household's own entries.
+	const chain = new Loader<{ whole: AuditChainOut } | { household: AuditIntegrityOut }>();
 	const who = new Loader<AuditWhoOut>();
 	let auditProfile = $state('');
 	// Who saw a profile's data: the person's own profile first.
@@ -59,7 +61,15 @@
 	const loadAudit = () =>
 		audit.run(async () => (await listAudit({ limit: 60, profile: auditProfile || undefined, via: auditMode === 'agents' ? 'mcp' : undefined })).items);
 	const loadConsents = () => consents.run(async () => (await listConsents()).items);
-	const loadChain = () => chain.run(getAuditChain);
+	const loadChain = () =>
+		chain.run(async () => {
+			try {
+				return { whole: await getAuditChain() };
+			} catch (e) {
+				if (e instanceof ApiError && e.status === 403) return { household: await getAuditIntegrity() };
+				throw e;
+			}
+		});
 	const loadWho = () => {
 		if (whoProfile) who.run(() => listAuditWho(whoProfile));
 	};
@@ -241,7 +251,7 @@
 				{:else if !chain.data}
 					<div class="muted">{t('loading')}</div>
 				{:else}
-					{#each chainLines(chain.data, int) as l (l.key)}
+					{#each 'whole' in chain.data ? chainLines(chain.data.whole, int) : [integrityLine(chain.data.household, int)] as l (l.key)}
 						<div class="line"><span class="pill {l.tone}"><i aria-hidden="true"></i>{t(pillKey[l.tone])}</span><span>{tf(l.key, { ...l.vars, at: day(String(l.vars.at ?? '')) })}{#if l.tail}{' '}{tf(l.tail, l.vars)}{/if}</span></div>
 					{/each}
 				{/if}

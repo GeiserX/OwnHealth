@@ -353,10 +353,13 @@ async fn audit_viewer_scope() -> R {
     let next = page["next_before"].as_i64().unwrap_or_default();
     assert!(next > 0 && page["items"].as_array().map(Vec::len) == Some(1));
     let rest = a.get(&format!("/api/audit?before={next}")).await?.json;
+    // the numbers go out shuffled, so the next page is older by time, never by number
+    let first = &page["items"][0];
     assert!(
-        rest["items"]
-            .as_array()
-            .is_some_and(|i| i.iter().all(|e| e["id"].as_i64() < Some(next)))
+        rest["items"].as_array().is_some_and(|i| !i.is_empty()
+            && i.iter()
+                .all(|e| e["id"] != first["id"] && e["ts"].as_str() <= first["ts"].as_str())),
+        "{rest}"
     );
     assert_eq!(
         a.get("/api/audit?limit=0").await?.status,

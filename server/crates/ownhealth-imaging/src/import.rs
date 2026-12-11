@@ -552,6 +552,14 @@ pub async fn run(ctx: JobContext, job: Job) -> HandlerResult {
         display_name: profile.1,
         birth_date: profile.2,
     };
+    // The operator may have moved the imaging server to another household since the upload: its
+    // study ids are global, so nothing reaches Orthanc for a household that does not hold it now.
+    {
+        let mut conn = ctx.pool.acquire().await?;
+        if let Err(e) = ownhealth_core::instance::require_imaging(&mut conn, profile.household_id).await {
+            return Err(JobError::permanent(e.to_string()));
+        }
+    }
     let owner = BlobOwner::Profile(profile_id);
     let (files, scan) = StudyFiles::open(&ctx.blobs, owner, &import.sha256).await?;
     let several = scan.patients().len() > 1;

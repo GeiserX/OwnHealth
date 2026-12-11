@@ -104,13 +104,33 @@ async fn greeting<T: Io>(client: &mut Client<T>) -> Result<(), JobError> {
     }
 }
 
-/// Open a logged-in session for a mailbox.
-pub async fn connect(cfg: &MailboxConfig, password: &SecretString) -> Result<Session<Stream>, JobError> {
+/// Open a logged-in session for a mailbox. `access` is what the mailbox's household may use of the
+/// host: an address on the server's own network needs `private_network`, checked on the addresses the
+/// name resolves to now, so a name that later points home is caught too.
+pub async fn connect(
+    cfg: &MailboxConfig,
+    password: &SecretString,
+    access: &ownhealth_core::instance::HostAccess,
+) -> Result<Session<Stream>, JobError> {
     let addrs: Vec<_> = step("resolve", tokio::net::lookup_host((cfg.host.as_str(), cfg.port)))
         .await?
         .collect();
     if addrs.is_empty() {
         return Err(imap_err("resolve", "no address"));
+    }
+    if !addrs
+        .iter()
+        .all(|a| ownhealth_core::instance::may_reach(access, a.ip()))
+    {
+        return Err(JobError::permanent(
+            "this mail server is on the server's own network, which this server's operator has not let your \
+             household use",
+        ));
+    }
+    if cfg.ca_file.is_some() && !access.local_files {
+        return Err(JobError::permanent(
+            "ca_file names a file on the server's disk, which this server's operator has not let your household use",
+        ));
     }
     if cfg.tls == "none" && !addrs.iter().all(|a| private_or_loopback(a.ip())) {
         return Err(JobError::permanent(
@@ -159,7 +179,11 @@ async fn mailbox_password(ctx: &JobContext, source: &Source) -> Result<SecretStr
 pub async fn poll(ctx: &JobContext, source: &Source) -> Result<RunOutcome, JobError> {
     let cfg = MailboxConfig::from_source(source)?;
     let password = mailbox_password(ctx, source).await?;
-    let mut session = connect(&cfg, &password).await?;
+    let access = {
+        let mut conn = ctx.pool.acquire().await?;
+        ownhealth_core::instance::host_access(&mut conn, source.household_id).await?
+    };
+    let mut session = connect(&cfg, &password, &access).await?;
     drop(password);
     let result = poll_session(ctx, source, &cfg, &mut session).await;
     let _ = tokio::time::timeout(STEP_TIMEOUT, session.logout()).await;

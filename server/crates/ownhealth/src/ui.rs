@@ -93,7 +93,9 @@ fn is_asset(path: &str) -> bool {
 
 /// Every UI response refuses to be framed, so no other site (a sibling subdomain included, which the
 /// SameSite=Lax session cookie does not stop) can overlay the OAuth consent screen or any other page
-/// and trick a click. `X-Frame-Options` is for browsers without CSP level 2.
+/// and trick a click. `X-Frame-Options` is for browsers without CSP level 2. No page sends its
+/// address on to another site (the bundled proxy says the same), so a link or code a page was opened
+/// with never leaves in a `Referer`.
 fn file(data: Cow<'static, [u8]>, content_type: &str, cache: Option<&'static str>) -> Response {
     let mut r = Response::new(Body::from(data.into_owned()));
     if let Ok(v) = HeaderValue::from_str(content_type) {
@@ -106,6 +108,7 @@ fn file(data: Cow<'static, [u8]>, content_type: &str, cache: Option<&'static str
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     if let Some(c) = cache {
         r.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static(c));
@@ -126,6 +129,16 @@ mod tests {
         assert_eq!(cache_for("service-worker.js"), Some("no-cache"));
         assert_eq!(cache_for("_app/version.json"), Some("no-cache"));
         assert_eq!(cache_for("favicon.png"), None);
+    }
+
+    #[test]
+    fn no_page_sends_its_address_on() {
+        let r = file(
+            Cow::Borrowed(b"<html></html>"),
+            "text/html; charset=utf-8",
+            Some("no-cache"),
+        );
+        assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
     }
 
     #[test]

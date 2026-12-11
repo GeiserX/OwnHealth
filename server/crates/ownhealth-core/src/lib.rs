@@ -23,6 +23,7 @@ pub mod fhir;
 pub mod gedcom;
 pub mod ids;
 pub mod ingest;
+pub mod instance;
 pub mod issuer;
 pub mod jobs;
 pub mod jose;

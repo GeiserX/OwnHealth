@@ -67,7 +67,8 @@ pub struct Issue {
 }
 
 pub async fn issue(conn: &mut PgConnection, purpose: &str, challenge: &[u8], opts: Issue) -> AuthResult<Uuid> {
-    sqlx::query("delete from auth_challenge where expires_at < now() - interval '1 day'")
+    // an invite stays: its login counts as a waiting invite, never as a way in (household.rs USABLE_LOGIN)
+    sqlx::query("delete from auth_challenge where expires_at < now() - interval '1 day' and purpose <> 'invite'")
         .execute(&mut *conn)
         .await?;
     let ttl = if opts.ttl_seconds > 0 {

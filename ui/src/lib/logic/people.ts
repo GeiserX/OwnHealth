@@ -118,6 +118,13 @@ export type AuditRow = { via: string; actor: string; action: string; tool: strin
  * backup kept, or that copy cannot be read to compare. A broken line names the break in `key` and
  * says how far that leaves the log in `tail`, a second sentence the page shows after it. */
 export type ChainLine = { key: string; vars: Record<string, string | number>; tone: 'p-ok' | 'p-watch' | 'p-out' | 'p-info'; tail?: string };
+/** The one line a household member sees about their household's own log entries (GET /audit/integrity). */
+export function integrityLine(c: { ok: boolean; entries: number }, num: (n: number) => string = String): ChainLine {
+	if (!c.ok) return { key: 'au_house_broken', vars: {}, tone: 'p-out' };
+	if (!c.entries) return { key: 'au_chain_empty', vars: {}, tone: 'p-info' };
+	return { key: 'au_house_ok', vars: { n: num(c.entries) }, tone: 'p-ok' };
+}
+
 export function chainLines(
 	c: {
 		verified: number;

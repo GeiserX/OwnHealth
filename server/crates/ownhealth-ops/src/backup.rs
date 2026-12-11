@@ -1468,6 +1468,18 @@ async fn compare(
         None => Vec::new(),
     };
     let states = state_hashes(&mut tx, as_of).await?;
+    // A dump loads its rows before its triggers, so the household checks of 1542 never saw them: a
+    // row joining two households (a hand-edited dump, a bug of an older version) fails the restore.
+    let bound: bool = sqlx::query_scalar("select to_regprocedure('public.oh_cross_household_rows()') is not null")
+        .fetch_one(&mut *tx)
+        .await?;
+    let crossing: Vec<(String, i64)> = if bound {
+        sqlx::query_as("select relation, n from oh_cross_household_rows() where n > 0 order by relation")
+            .fetch_all(&mut *tx)
+            .await?
+    } else {
+        Vec::new()
+    };
     tx.commit().await?;
     conn.close().await?;
     // The restored chain must end at the head the backup recorded, and hold as far as it did then.
@@ -1513,10 +1525,12 @@ async fn compare(
         && blobs["missing"].as_array().is_some_and(Vec::is_empty)
         && blobs["corrupt"].as_array().is_some_and(Vec::is_empty)
         && (audit.is_null() || audit["ok"] == json!(true))
-        && (key_check.is_null() || key_check["ok"] == json!(true));
+        && (key_check.is_null() || key_check["ok"] == json!(true))
+        && crossing.is_empty();
     Ok(json!({
         "ok": ok,
         "as_of": as_of_text,
+        "cross_household": crossing.into_iter().collect::<BTreeMap<String, i64>>(),
         "tables": tables,
         "profiles": profiles,
         "blobs": blobs,

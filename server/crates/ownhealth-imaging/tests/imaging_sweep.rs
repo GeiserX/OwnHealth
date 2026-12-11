@@ -102,7 +102,7 @@ impl Env {
     /// The result of the newest finished job of `kind`.
     async fn result(&self, kind: &str) -> anyhow::Result<(String, Value)> {
         Ok(sqlx::query_as(
-            "select state, coalesce(result, 'null'::jsonb) from job where kind = $1 order by id desc limit 1",
+            "select state, coalesce(result, 'null'::jsonb) from job where kind = $1 order by created_at desc, id desc limit 1",
         )
         .bind(kind)
         .fetch_one(&self.rt.pool)
@@ -859,7 +859,7 @@ async fn one_study_orthanc_cannot_delete_neither_stops_the_sweep_nor_passes_unse
     assert!(held.studies.contains_key(&ids[0]));
     // the sweep does not end done: it retries, and ends with a job_failed item if it keeps failing
     let (state, error): (String, Option<String>) =
-        sqlx::query_as("select state, last_error from job where kind = $1 order by id desc limit 1")
+        sqlx::query_as("select state, last_error from job where kind = $1 order by created_at desc, id desc limit 1")
             .bind(sweep::JOB)
             .fetch_one(&e.rt.pool)
             .await?;
@@ -1888,7 +1888,7 @@ async fn one_series_orthanc_cannot_delete_neither_keeps_the_next_one_nor_passes_
     assert_eq!(rebuild_state, "done", "{rebuilt}");
     assert_eq!(rebuilt["rebuilt"], 1, "{rebuilt}");
     let (state, error): (String, Option<String>) =
-        sqlx::query_as("select state, last_error from job where kind = $1 order by id desc limit 1")
+        sqlx::query_as("select state, last_error from job where kind = $1 order by created_at desc, id desc limit 1")
             .bind(sweep::JOB)
             .fetch_one(&e.rt.pool)
             .await?;

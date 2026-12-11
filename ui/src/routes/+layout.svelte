@@ -113,8 +113,9 @@
 	};
 	const pageTitle = $derived.by(() => {
 		if (page.error) return t('nf_t');
-		if (app.unauthenticated) return t('login');
 		const path = page.url.pathname;
+		// a link's page keeps its own title before its person has a login
+		if (app.unauthenticated) return t(path === '/join' || path === '/enroll' ? TITLES[path] : 'login');
 		if (TITLES[path]) return t(TITLES[path]);
 		const n = NAV.find((x) => active(x.path));
 		return n ? t(n.key) : '';

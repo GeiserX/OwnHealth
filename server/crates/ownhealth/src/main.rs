@@ -1,5 +1,5 @@
 //! `ownhealth serve | migrate | demo-seed | worker | healthcheck | backup | restore | verify-restore |
-//! clinvar-diff | seal-legacy | partition`.
+//! clinvar-diff | seal-legacy | partition | operator`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -115,6 +115,15 @@ enum Cmd {
         #[arg(long, value_name = "YYYY-MM-DD")]
         drop_pushed_from: Option<ownhealth_ops::partition::NaiveDate>,
     },
+    /// Show who runs this server (the instance operator), or give the role to another open login,
+    /// of any household, with --user. In the app the operator can hand it only to a login of their
+    /// own household; this command is for the rest, and for a server whose operator left. Needs
+    /// OWNHEALTH_DATABASE_URL.
+    Operator {
+        /// The login's id (the account page shows it).
+        #[arg(long)]
+        user: Option<uuid::Uuid>,
+    },
 }
 
 /// `host:port` of a database URL, for an error a person can act on (never the password).
@@ -178,7 +187,10 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
     ownhealth_core::access::set_env_majority(settings.age_of_majority);
     // Every profile's files are sealed under a key made from OWNHEALTH_SECRETS_KEY, so nothing that
     // reads or writes them starts without it. migrate, healthcheck and partition never open a blob.
-    if !matches!(cmd, Cmd::Migrate | Cmd::Healthcheck | Cmd::Partition { .. }) {
+    if !matches!(
+        cmd,
+        Cmd::Migrate | Cmd::Healthcheck | Cmd::Partition { .. } | Cmd::Operator { .. }
+    ) {
         // a restore needs the key the backup was made with: a new one never opens it
         if settings.secrets_key.is_none() && matches!(cmd, Cmd::Restore { .. } | Cmd::VerifyRestore { .. }) {
             anyhow::bail!(ownhealth_core::keys::MISSING_BACKUP_KEY);
@@ -324,6 +336,18 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
                 Some(from) => report(&ownhealth_ops::partition::drop_pushed(&rt.pool, &opts, from).await?),
                 None => report(&ownhealth_ops::partition::run(&rt.pool, &opts).await?),
             }
+        }
+        Cmd::Operator { user } => {
+            let rt = Runtime::new(settings)?;
+            migrate::migrate_embedded(&rt.pool).await?;
+            let mut tx = rt.pool.begin().await?;
+            if let Some(user) = user {
+                ownhealth_core::instance::assign_operator(&mut tx, user).await?;
+            }
+            let operator = ownhealth_core::instance::operator(&mut tx).await?;
+            tx.commit().await?;
+            println!("{}", serde_json::json!({"ok": true, "operator": operator}));
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Worker => {
             let rt = Runtime::new(settings)?;

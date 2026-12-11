@@ -58,6 +58,12 @@ fn ymd(y: i32, m: u32, d: u32) -> Option<NaiveDate> {
 
 pub async fn create_rivera_family(conn: &mut PgConnection, household_name: &str) -> Result<Family> {
     let h = create_household(&mut *conn, household_name).await?;
+    create_rivera_family_in(conn, h).await
+}
+
+/// The Rivera family's logins, profiles and grants in an existing household (a test fills a household
+/// founded through an enrollment link this way).
+pub async fn create_rivera_family_in(conn: &mut PgConnection, h: Uuid) -> Result<Family> {
     let mut fam = Family {
         household_id: h,
         ..Family::default()
@@ -117,6 +123,25 @@ pub async fn create_rivera_family(conn: &mut PgConnection, household_name: &str)
     set_grant(&mut *conn, s, p("sam"), "owner", None, None, None).await?;
     set_grant(&mut *conn, s, p("alex"), "viewer", None, Some(a), None).await?;
     set_grant(&mut *conn, s, p("lucia"), "guardian", None, None, None).await?;
+    // The first household on a server is run by its owner; another one (`--force`) is hosted like a
+    // household founded through an enrollment link: none of the host's network, files or imaging. The
+    // upgrade tests seed a schema from before households could be several (1540): nothing to name there.
+    let has_authority: bool = sqlx::query_scalar("select to_regclass('instance_authority') is not null")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !has_authority {
+        return Ok(fam);
+    }
+    match crate::instance::operator(&mut *conn).await? {
+        None => crate::instance::set_operator(&mut *conn, Some(a)).await?,
+        Some(op) => {
+            let home: Uuid = sqlx::query_scalar("select household_id from app_user where id = $1")
+                .bind(op)
+                .fetch_one(&mut *conn)
+                .await?;
+            crate::instance::start_hosting(&mut *conn, home).await?;
+        }
+    }
     Ok(fam)
 }
 
@@ -171,6 +196,23 @@ pub async fn seed_into(conn: &mut PgConnection, ctx: &mut DemoContext) -> Result
         (h.hook)(&mut *conn, ctx).await?;
     }
     Ok(())
+}
+
+/// The demo family and its records in an existing household, whatever else it holds.
+pub async fn seed_demo_into(pool: &PgPool, settings: &Settings, blobs: &BlobStore, household: Uuid) -> Result<Family> {
+    let mut tx = pool.begin().await?;
+    let family = create_rivera_family_in(&mut tx, household).await?;
+    let mut ctx = DemoContext {
+        settings: settings.clone(),
+        blobs: blobs.clone(),
+        family: family.clone(),
+        as_of: as_of(),
+        documents: HashMap::new(),
+        src_ids: HashMap::new(),
+    };
+    seed_into(&mut tx, &mut ctx).await?;
+    tx.commit().await?;
+    Ok(family)
 }
 
 /// Seed the demo household once. Returns false when it already exists (and not `force`).

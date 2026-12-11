@@ -2558,3 +2558,38 @@ async fn a_closed_profile_keeps_a_newer_keyring_key_on_restore() -> R {
     );
     Ok(())
 }
+
+/// A dump loads its rows before its triggers: a grant that joins two households (written by an older
+/// version, or by hand) fails the check instead of authorizing anything after a restore.
+#[tokio::test]
+async fn verify_restore_fails_on_a_grant_that_joins_two_households() -> R {
+    ownhealth_ops::register();
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let settings = db.settings(&dir.path().join("live"))?;
+    let blobs = BlobStore::for_settings(&settings)?;
+    assert!(seed_demo(&db.pool, &settings, &blobs, false).await?);
+    assert!(seed_demo(&db.pool, &settings, &blobs, true).await?);
+    let clean = ownhealth_ops::backup(&settings, &dir.path().join("clean").join("staging")).await?;
+    let report = verify_restore(&settings, &clean).await?;
+    assert_eq!(report["cross_household"], serde_json::json!({}), "{report}");
+    let (user, profile): (Uuid, Uuid) = sqlx::query_as(
+        "select u.id, p.id from app_user u join profile p on p.household_id <> u.household_id order by u.id, p.id limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let mut c = db.pool.acquire().await?;
+    sqlx::query("alter table profile_grant disable trigger profile_grant_same_household")
+        .execute(&mut *c)
+        .await?;
+    ownhealth_core::access::set_grant(&mut c, user, profile, "viewer", None, None, None).await?;
+    sqlx::query("alter table profile_grant enable trigger profile_grant_same_household")
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+    let bad = ownhealth_ops::backup(&settings, &dir.path().join("bad").join("staging")).await?;
+    let report = verify_restore(&settings, &bad).await?;
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["cross_household"]["profile_grant"], 1, "{report}");
+    Ok(())
+}

@@ -10,9 +10,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
-use ownhealth_api::ApiError;
 use ownhealth_api::routes::imaging_proxy::{self, Imaging};
 use ownhealth_api::routes::ow_proxy;
+use ownhealth_api::{ApiError, surface};
 use ownhealth_core::config::{DEV_SECRET_KEY, Settings};
 use ownhealth_core::{Error, Runtime, demo, jobs, migrate};
 use serde_json::json;
@@ -60,7 +60,9 @@ pub fn build_app_with(rt: Runtime, imaging: Arc<Imaging>) -> Router {
             async move { ui.serve(&uri).await }
         })
         .with_state(rt.clone());
-    web.merge(ownhealth_mcp::router(rt))
+    // every route runs behind its access class (ownhealth_api::surface); the UI fallback is no route
+    web.merge(ownhealth_mcp::router(rt.clone()))
+        .route_layer(middleware::from_fn_with_state(rt, surface::enforce))
         .layer(Extension(imaging))
         .layer(middleware::from_fn(access_log))
 }
@@ -68,6 +70,9 @@ pub fn build_app_with(rt: Runtime, imaging: Arc<Imaging>) -> Router {
 /// One INFO line per response: method, matched route, status, latency. Never the query string,
 /// headers or bodies. `RUST_LOG=info,ownhealth::access=off` switches it off.
 async fn access_log(req: Request, next: Next) -> Response {
+    if req.extensions().get::<surface::Probe>().is_some() {
+        return next.run(req).await;
+    }
     let method = req.method().clone();
     let path = req
         .extensions()
@@ -389,6 +394,16 @@ pub async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
+/// Every route and MCP tool has its access class (`ownhealth_api::surface`): a server that would serve
+/// one without it does not start.
+pub async fn check_surface(app: &Router) -> anyhow::Result<()> {
+    let problems = surface::verify(app).await;
+    if !problems.is_empty() {
+        anyhow::bail!("the access table and the router disagree:\n{}", problems.join("\n"));
+    }
+    Ok(())
+}
+
 pub async fn serve(settings: Settings) -> anyhow::Result<()> {
     check_secret_key(&settings)?;
     // the vendor profiles drive the connector token code: a bad file stops the start and names its line
@@ -400,12 +415,14 @@ pub async fn serve(settings: Settings) -> anyhow::Result<()> {
     let imaging = Imaging::new(orthanc)?;
     let addr = format!("{}:{}", settings.host, settings.port);
     let rt = Runtime::new(settings)?;
+    let app = build_app_with(rt.clone(), imaging);
+    check_surface(&app).await?;
     let background = start(&rt).await?;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(%addr, version = VERSION, imaging = imaging_on, "listening");
     axum::serve(
         listener,
-        build_app_with(rt, imaging).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;

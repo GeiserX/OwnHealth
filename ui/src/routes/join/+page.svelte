@@ -1,36 +1,45 @@
 <script lang="ts">
 	import BrandMark from '#lib/components/BrandMark.svelte';
-	// The page a household link opens (/join?code=…): who runs this server and what that means for the
+	// The page a household link opens (/join#code=…): who runs this server and what that means for the
 	// person's records, then the person's own details and a passkey (or the password fallback on a
 	// plain-HTTP LAN address), which found a household of their own. The recovery codes show once.
+	// The code rides in the fragment: read once, then taken out of the address bar and history.
 	import '#lib/components/pages2/pages2.css';
-	import { page } from '$app/state';
+	import { onMount } from 'svelte';
 	import { getHouseholdLink, joinBegin, joinFinish, joinPassword, type HouseholdLinkInfo } from '#lib/api';
 	import { Loader, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { createPasskey } from '#lib/components/pages2/webauthn';
-	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { i18n, setLang, t } from '#lib/i18n/index.svelte';
+	import { codeFromHash, joinLang } from '#lib/logic/join';
 	import LangPicker from '#lib/components/LangPicker.svelte';
 	import RecoveryCodes from '#lib/components/pages2/RecoveryCodes.svelte';
 	import { todayIso } from '#lib/logic/people';
 
-	const code = $derived(page.url.searchParams.get('code') ?? '');
+	let code = $state('');
+	let read = $state(false);
+	const startLang = i18n.lang;
 	const link = new Loader<HouseholdLinkInfo>();
-	$effect(() => {
-		const c = code;
-		if (c) link.run(() => getHouseholdLink(c));
+	onMount(() => {
+		code = codeFromHash(location.hash);
+		read = true;
+		if (location.hash) history.replaceState(history.state, '', location.pathname);
+		if (code) link.run(() => getHouseholdLink(code));
 	});
 	let f = $state({ display_name: '', household_name: '', birth_date: '', sex_at_birth: '', country: 'ES', password: '' });
 	let agreed = $state(false);
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let codes = $state<string[] | null>(null);
+	let loginName = $state<string | null>(null);
 	const today = todayIso();
-	// the name the link suggests fills the form once
+	// the name and language the link suggests fill the form once; a language the visitor picks stays
 	let named = false;
 	$effect(() => {
 		if (link.data && !named) {
 			named = true;
 			f.display_name = link.data.display_name;
+			const lang = joinLang(link.data.locale, startLang, i18n.lang);
+			if (lang !== i18n.lang) setLang(lang);
 		}
 	});
 
@@ -52,6 +61,7 @@
 					? await joinFinish(code, await createPasskey(await joinBegin(code, body())), navigator.platform || undefined)
 					: await joinPassword(code, { ...body(), password: f.password });
 				codes = res.recovery_codes;
+				loginName = res.login_name;
 			} catch (e) {
 				error = e instanceof Error && e.message !== 'cancelled' ? errText(e) : t('i2_cancelled');
 			} finally {
@@ -69,7 +79,9 @@
 	</div>
 	<div style="align-self:center"><LangPicker /></div>
 
-	{#if !code}
+	{#if !read}
+		<div class="empty">{t('loading')}</div>
+	{:else if !code}
 		<div class="card"><div class="p2err" role="alert">{t('hj_nocode')}</div></div>
 	{:else if link.error}
 		<div class="card"><div class="p2err" role="alert">{t('hj_invalid')}</div></div>
@@ -79,8 +91,10 @@
 		<section class="card p2form" aria-labelledby="rc-h">
 			<h1 id="rc-h">{t('i2_rc_t')}</h1>
 			<div class="muted">{t('i2_rc_setup')}</div>
+			{#if loginName}<div class="note" data-testid="join-login-name">{tf('hj_signin', { name: loginName })}</div>{/if}
 			<RecoveryCodes {codes} person={f.display_name.trim()} household={f.household_name.trim() || f.display_name.trim()} />
-			<a class="btn pri" href="/">{t('i2_continue')}</a>
+			<!-- a full load: the app around it reads the new session, never the visit's signed-out state -->
+			<a class="btn pri" href="/" data-sveltekit-reload>{t('i2_continue')}</a>
 		</section>
 	{:else}
 		<form class="card p2form" onsubmit={join} aria-labelledby="hj-h">

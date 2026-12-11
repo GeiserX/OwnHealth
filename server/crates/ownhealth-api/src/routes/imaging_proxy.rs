@@ -435,7 +435,6 @@ async fn open(
     caller: Caller,
     Path((p, uid)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let imaging = imaging_of(imaging.as_ref())?;
     let principal = &caller.0;
     // Caller already refuses access tokens; a link is for a person in the browser only.
     let holder = match (principal.kind, principal.session_id, principal.user_id) {
@@ -457,11 +456,15 @@ async fn open(
     }
     // A short read first. Orthanc's answer can take up to a minute, and nothing in the database is
     // held while it comes: no connection, no transaction.
-    let (profile_id, orthanc_id) = {
+    // The profile and the household's use of the imaging server are checked before whether imaging is
+    // on, so a caller without access learns nothing of this server's setup.
+    let (profile_id, orthanc_id, imaging) = {
         let mut conn = rt.pool.acquire().await?;
         let perm = viewer_permission(caller.require(&mut conn, &p, Some("read:records"), None).await?)?;
+        ownhealth_core::instance::require_imaging(&mut conn, perm.profile.household_id).await?;
+        let imaging = imaging_of(imaging.as_ref())?;
         let profile_id = perm.profile.id;
-        (profile_id, bound_study(&mut conn, profile_id, &uid).await?)
+        (profile_id, bound_study(&mut conn, profile_id, &uid).await?, imaging)
     };
     let studies = studies_under(imaging, &uid).await?;
     // After a restore the rebuild sends the study back to Orthanc: say that, not that it is ambiguous.

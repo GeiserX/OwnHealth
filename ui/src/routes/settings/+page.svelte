@@ -289,6 +289,9 @@
 				<span class="dim" id="pk-why" style="font-size:11.5px">{auth.data && !auth.data.passkeys_possible ? t('i2_pk_need_https') : t('i2_pk_add_d')}</span>
 			</div>
 			{@render fail('pk')}
+			{#if auth.data?.user?.login_name}
+				<div class="note" data-testid="login-name">{tf('hj_signin', { name: auth.data.user.login_name })}</div>
+			{/if}
 		</section>
 		<section class="card">
 			<h3>{t('i2_rc')}<span class="r">{codesLeft != null ? tf('i2_rc_left', { n: codesLeft }) : ''}</span></h3>

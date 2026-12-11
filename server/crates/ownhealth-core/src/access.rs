@@ -353,8 +353,9 @@ pub async fn effective_permission(
         return Err(not_granted());
     }
     let grant: Option<(String, Vec<String>, bool)> = sqlx::query_as(
-        "select role, categories, break_glass from profile_grant where user_id = $1 and profile_id = $2 \
-         and (expires_at is null or expires_at > now())",
+        "select g.role, g.categories, g.break_glass from profile_grant g join app_user u on u.id = g.user_id \
+         join profile p on p.id = g.profile_id and p.household_id = u.household_id \
+         where g.user_id = $1 and g.profile_id = $2 and (g.expires_at is null or g.expires_at > now())",
     )
     .bind(user_id)
     .bind(profile_id)
@@ -442,6 +443,7 @@ pub async fn accessible_profiles(conn: &mut PgConnection, principal: &Principal)
     let cols: Vec<String> = PROFILE_COLS.split(',').map(|c| format!("p.{}", c.trim())).collect();
     let sql = format!(
         "select {}, g.role, g.categories, g.break_glass from profile_grant g join profile p on p.id = g.profile_id \
+         join app_user u on u.id = g.user_id and u.household_id = p.household_id \
          where g.user_id = $1 and (g.expires_at is null or g.expires_at > now()) order by p.slug",
         cols.join(", ")
     );

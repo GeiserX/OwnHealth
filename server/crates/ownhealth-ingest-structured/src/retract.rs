@@ -197,7 +197,7 @@ pub async fn queue_after(conn: &mut PgConnection, job: &str, base: &str, payload
     for _ in 0..3 {
         let held: Option<(String, i64)> = sqlx::query_as(
             "select state, id from job where (dedupe_key = $1 or starts_with(dedupe_key, $1 || ':after:')) \
-             and state in ('queued', 'running') order by state = 'queued' desc, id desc limit 1",
+             and state in ('queued', 'running') order by state = 'queued' desc, created_at desc, id desc limit 1",
         )
         .bind(base)
         .fetch_optional(&mut *conn)

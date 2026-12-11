@@ -63,6 +63,10 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     let limit = e.int("query", &q, "limit", 100, Some(1), Some(500));
     let before = validate::param(&q, "before").map(|_| e.int("query", &q, "before", 0, Some(1), None));
     e.done()?;
+    // an entry's number goes out shuffled: in order, two numbers would say how many entries every other
+    // household wrote in between
+    let ids = shown_ids(&rt);
+    let before = before.map(|b| ids.reveal(b));
     let mut tx = rt.pool.begin().await?;
     let managed: Vec<Uuid> = accessible_profiles(&mut tx, &p)
         .await?
@@ -114,7 +118,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                 r.client.as_deref(),
             );
             json!({
-                "id": r.id,
+                "id": ids.hide(r.id),
                 "ts": pydantic_datetime_utc(&r.ts),
                 "actor": actor,
                 "actor_kind": r.actor_kind,
@@ -133,6 +137,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
             })
         })
         .collect();
+    // the cursor is the last entry's shown number; `before` reveals it again
     let next = if items.len() as i64 == limit {
         items.last().map_or(Value::Null, |i| i["id"].clone())
     } else {
@@ -141,16 +146,59 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     ok(json!({"items": items, "next_before": next}))
 }
 
-/// The state of the whole log, for every signed-in person: how far the hash chain holds, the first
-/// entry that does not, and whether the head the last backup anchored outside the database is still
-/// in it (ownhealth-ops `audit_status`). Counts and verdicts only, never a hash, a path or an entry.
-/// One full check runs at a time and a young verdict is reused (`audit_status_shared`), so loads in
-/// parallel cannot make the database read the whole log over and over.
+/// The entries' numbers as shown (`id`, `next_before`, `before`).
+fn shown_ids(rt: &Runtime) -> ownhealth_core::ids::Permute52 {
+    ownhealth_core::ids::Permute52::new(&rt.settings.secret_key, "audit_event")
+}
+
+/// The state of the whole log, for the person who runs the server: how far the hash chain holds, the
+/// first entry that does not, and whether the head the last backup anchored outside the database is
+/// still in it (ownhealth-ops `audit_status`). Counts and verdicts only, never a hash, a path or an
+/// entry. One full check runs at a time and a young verdict is reused (`audit_status_shared`), so
+/// loads in parallel cannot make the database read the whole log over and over.
+///
+/// The log is the instance's, so this view is the operator's ([`crate::surface`]): its counts and
+/// positions move with every household's activity. A household sees `GET /api/audit/integrity`.
 ///
 /// No audit row: it reads no profile's data, only the verdict on the log, and `GET /api/audit` and
 /// `/api/audit/who`, which read the log itself, write none either.
-async fn audit_chain(State(rt): State<Runtime>, SessionCaller(_p): SessionCaller) -> R {
+async fn audit_chain(State(rt): State<Runtime>, SessionCaller(p): SessionCaller) -> R {
+    {
+        let mut conn = rt.pool.acquire().await?;
+        ownhealth_core::instance::require_operator(&mut conn, p.user_id).await?;
+    }
     ok(ownhealth_ops::audit_status_shared(&rt.settings, &rt.pool).await?)
+}
+
+/// The household's view of the log: whether every entry about the household (on its profiles, or by
+/// its logins and their tokens) still holds. Each entry is checked on its own link: its hash over its
+/// own bytes, and the hash of the link before it. Another household's entries, their number and where
+/// the chain stands never change this answer or show in it; only a change to the stored log next to
+/// the household's own entries does. The answer is `{ok, entries}`, `entries` being how many of the
+/// household's own entries were checked.
+async fn audit_integrity(State(rt): State<Runtime>, SessionCaller(p): SessionCaller) -> R {
+    let Some(household) = p.household_id else {
+        return Err(crate::ApiError::unauthenticated().into());
+    };
+    let mut tx = rt.pool.begin().await?;
+    sqlx::query("set local search_path = pg_catalog, pg_temp")
+        .execute(&mut *tx)
+        .await?;
+    let (entries, broken): (i64, i64) = sqlx::query_as(
+        "select count(*), count(*) filter (where c.seq is null \
+           or c.hash <> sha256(c.prev_hash || public.oh_audit_row_v1(e)) \
+           or (c.seq = 1 and c.prev_hash <> decode(repeat('00', 32), 'hex')) \
+           or (c.seq > 1 and b.hash is distinct from c.prev_hash)) \
+         from public.audit_event e left join public.audit_chain c on c.event_id = e.id \
+         left join public.audit_chain b on b.seq = c.seq - 1 \
+         where e.profile_id in (select id from public.profile where household_id = $1) \
+            or e.actor_id in (select id from public.app_user where household_id = $1)",
+    )
+    .bind(household)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ok(json!({"ok": broken == 0, "entries": entries}))
 }
 
 #[derive(sqlx::FromRow)]
@@ -216,5 +264,6 @@ pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/audit", get(audit_log))
         .route("/audit/chain", get(audit_chain))
+        .route("/audit/integrity", get(audit_integrity))
         .route("/audit/who", get(audit_who))
 }

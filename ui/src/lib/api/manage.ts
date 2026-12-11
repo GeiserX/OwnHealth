@@ -6,6 +6,7 @@ import type { Lang } from '../i18n/langs';
 import type { Relationship } from '../logic/people';
 import type {
 	AuditChainOut,
+	AuditIntegrityOut,
 	AuditOut,
 	AuditWhoOut,
 	AuthState,
@@ -76,7 +77,10 @@ export const revokeToken = (id: Uuid) => del<{ id: Uuid; revoked: true }>(`/toke
 export const getTokenUsage = (id: Uuid) => get<TokenUsage>(`/tokens/${id}/usage`);
 
 export const listAudit = (q: { profile?: string; limit?: number; before?: number; via?: string } = {}) => get<{ items: AuditOut[] }>('/audit', q);
+/** The whole chain: the instance operator only (403 `operator_only` for anyone else). */
 export const getAuditChain = () => get<AuditChainOut>('/audit/chain');
+/** The household's own entries of the chain, for everyone else. */
+export const getAuditIntegrity = () => get<AuditIntegrityOut>('/audit/integrity');
 export const listAuditWho = (profile: string) => get<AuditWhoOut>('/audit/who', { profile });
 
 export const getSessionReport = () => get<SessionReportOut>('/mcp/session-report');
@@ -153,15 +157,24 @@ export const enrollFinish = (code: string, credential: Json, label?: string) =>
 	post<{ user_id: Uuid; recovery_codes: string[] }>('/auth/enroll/finish', { code, credential, label });
 export const enrollPassword = (code: string, password: string) =>
 	post<{ user_id: Uuid; recovery_codes: string[] }>('/auth/enroll/password', { code, password });
-// Another household on this server (backend family.py, auth.py): the operator's single-use links, and the
-// page such a link opens (/join?code=), which founds a household of its own for the person who opens it.
+// Another household on this server (backend instance.rs, auth.rs): the operator's single-use links, and
+// the page such a link opens (/join#code=), which founds a household of its own for the person who
+// completes it. Only the instance operator reaches /instance; anyone else gets 403 `operator_only`.
 export type HouseholdLink = { id: Uuid; display_name: string; created_at: string; expires_at: string };
-/** 403 `forbidden` for anyone but the person who set up the server. */
-export const listHouseholdLinks = () => get<{ enrollments: HouseholdLink[] }>('/household/enrollments');
+export const listHouseholdLinks = () => get<{ enrollments: HouseholdLink[] }>('/instance/enrollments');
 /** Needs a fresh step-up. */
 export const makeHouseholdLink = (body: { display_name: string; locale: Lang }) =>
-	post<{ id: Uuid; code: string; url: string; expires_in_days: number }>('/household/enrollments', body);
-export const cancelHouseholdLink = (id: Uuid) => del<{ ok: true }>(`/household/enrollments/${id}`);
+	post<{ id: Uuid; code: string; url: string; expires_in_days: number }>('/instance/enrollments', body);
+export const cancelHouseholdLink = (id: Uuid) => del<{ ok: true }>(`/instance/enrollments/${id}`);
+export type HostAccess = { private_network: boolean; local_files: boolean; drop_dir: string | null; imaging: boolean };
+export type HostedHousehold = { id: Uuid; name: string; created_at: string; open_logins: number; yours: boolean; host_access: HostAccess };
+export type InstanceOut = { hosts_households: boolean; inbox_dir_set: boolean; imaging_on: boolean; households: HostedHousehold[] };
+export const getInstance = () => get<InstanceOut>('/instance');
+/** Needs a fresh step-up. */
+export const putHostAccess = (household: Uuid, body: HostAccess) =>
+	put<{ household_id: Uuid; host_access: HostAccess }>(`/instance/households/${household}/host-access`, body);
+/** Needs a fresh step-up: hands the operator role to another login of the operator's household. */
+export const putOperator = (user_id: Uuid) => put<{ operator: Uuid }>('/instance/operator', { user_id });
 export type HouseholdLinkInfo = {
 	operator: string;
 	display_name: string;
@@ -170,8 +183,9 @@ export type HouseholdLinkInfo = {
 	passkeys_possible: boolean;
 	password_allowed: boolean;
 };
-export const getHouseholdLink = (code: string) => get<HouseholdLinkInfo>(`/auth/household-enroll/${encodeURIComponent(code)}`);
-type Joined = { user_id: Uuid; profile: string; recovery_codes: string[] };
+/** The code travels in the body, never in a URL a proxy could log. */
+export const getHouseholdLink = (code: string) => post<HouseholdLinkInfo>('/auth/household-enroll/info', { code });
+type Joined = { user_id: Uuid; profile: string; recovery_codes: string[]; login_name: string | null };
 export const joinBegin = (code: string, body: Setup) => post<Json>('/auth/household-enroll/begin', { ...body, code });
 export const joinFinish = (code: string, credential: Json, label?: string) =>
 	post<Joined>('/auth/household-enroll/finish', { code, credential, label });

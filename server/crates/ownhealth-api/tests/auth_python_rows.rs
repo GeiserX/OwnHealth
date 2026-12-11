@@ -59,6 +59,13 @@ async fn load(env: &Env, fx: &Value) -> anyhow::Result<()> {
     sqlx::query("update api_token set expires_at = now() + interval '90 days'")
         .execute(&mut *tx)
         .await?;
+    // on an upgrade, 1541 names every open password login after the display name it signed in with
+    sqlx::query(
+        "update app_user set login_name = replace(lower(btrim(display_name)), '@', ' ') \
+         where password_hash is not null and disabled_at is null",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

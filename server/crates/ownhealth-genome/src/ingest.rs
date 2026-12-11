@@ -342,9 +342,17 @@ pub async fn import(
     let facts = arr(&doc, "facts");
     let mut summary = ImportSummary::new(document_id.to_string());
     let sha_bytes = sha256_hex_to_bytes(&sha)?;
+    // One file, one dataset per household. Imports of the same file into two profiles of the household
+    // wait for each other here, so the second sees the first; the unique index on (household, file)
+    // refuses whatever still races (an import outside a transaction).
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text || encode($2, 'hex'), 0))")
+        .bind(household_id)
+        .bind(&sha_bytes)
+        .execute(&mut *conn)
+        .await?;
     let same: Option<Uuid> = sqlx::query_scalar(
         "select d.profile_id from genome_dataset d join profile p on p.id = d.profile_id \
-         where d.facts_sha256 = $1 and p.household_id = $2",
+         where p.household_id = $2 and d.facts_sha256 = $1",
     )
     .bind(&sha_bytes)
     .bind(household_id)
@@ -493,7 +501,8 @@ pub async fn import(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let col = |c: &str| raw.get(c).cloned();
-    let dataset_id: Uuid = sqlx::query_scalar(
+    // household_id comes from the profile, filled by the table's own trigger (1542)
+    let dataset_id: Uuid = match sqlx::query_scalar(
         "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob, \
          vcf_blob, tbi_blob, gvcf_blob, gvcf_tbi_blob, sites_blob, sites_tbi_blob, build, owngenome_version, \
          db_versions, src_id, document_id, assay_detail, producer, subject, qc, imported_at) \
@@ -522,7 +531,19 @@ pub async fn import(
     .bind(Json(&qc))
     .bind(imported_at)
     .fetch_one(&mut *conn)
-    .await?;
+    .await
+    {
+        Ok(id) => id,
+        Err(sqlx::Error::Database(e))
+            if e.code().as_deref() == Some("23505")
+                && e.constraint() == Some("genome_dataset_household_facts_sha256") =>
+        {
+            return Err(import_error(format!(
+                "{filename}: this exact file is already imported in this household"
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     for c in arr(&doc, "coverage") {
         sqlx::query(

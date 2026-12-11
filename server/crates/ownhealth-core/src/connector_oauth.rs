@@ -728,7 +728,8 @@ pub async fn begin(conn: &mut PgConnection, l: &Launch<'_>) -> Result<Begun, OAu
         "source_id": l.source_id, "endpoints": l.endpoints, "verifier": verifier,
         "binder": binder_hash(l.binder),
     });
-    sqlx::query("delete from auth_challenge where expires_at < now() - interval '1 day'")
+    // an invite stays: its login counts as a waiting invite, never as a way in (household.rs USABLE_LOGIN)
+    sqlx::query("delete from auth_challenge where expires_at < now() - interval '1 day' and purpose <> 'invite'")
         .execute(&mut *conn)
         .await?;
     sqlx::query(

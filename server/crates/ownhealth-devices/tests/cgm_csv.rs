@@ -1300,7 +1300,7 @@ async fn a_zone_replacement_runs_the_other_export_again_when_its_follow_up_is_st
     let r = owned(&env, "lucia").await?;
     let count = |name: &str| r.iter().filter(|x| x.0 == name).count();
     assert_eq!((count("a.csv"), count("b.csv")), (24, 24), "{r:?}");
-    let states: Vec<String> = sqlx::query_scalar("select state from job where id = any($1) order by id")
+    let states: Vec<String> = sqlx::query_scalar("select state from job where id = any($1) order by created_at, id")
         .bind(&held)
         .fetch_all(&env.db.pool)
         .await?;

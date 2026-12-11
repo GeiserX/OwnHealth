@@ -35,7 +35,7 @@ const PUBLIC: [&str; 24] = [
     "/auth/enroll/begin",
     "/auth/enroll/finish",
     "/auth/enroll/password",
-    "/auth/household-enroll/{code}",
+    "/auth/household-enroll/info",
     "/auth/household-enroll/begin",
     "/auth/household-enroll/finish",
     "/auth/household-enroll/password",

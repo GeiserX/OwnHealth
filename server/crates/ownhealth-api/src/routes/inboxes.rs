@@ -377,6 +377,9 @@ async fn create(State(rt): State<Runtime>, Caller(p): Caller, Body(b): Body<Sour
     if let Some(profile) = b.profile_id {
         manages_profile(&mut tx, &p, profile).await?;
     }
+    // the host's own network, disk and drop folder: only what the operator gave this household
+    let access = ownhealth_core::instance::host_access(&mut tx, household).await?;
+    ownhealth_core::instance::check_source(&b.kind, &config, &access)?;
     if b.kind == "folder" {
         ownhealth_inbox::folder::check_overlap(&mut tx, None, &config).await?;
     }
@@ -469,6 +472,8 @@ async fn patch(State(rt): State<Runtime>, Caller(p): Caller, Path(id): Path<Stri
                 manages_profile(&mut tx, &p, profile).await?;
             }
         }
+        let access = ownhealth_core::instance::host_access(&mut tx, s.household_id).await?;
+        ownhealth_core::instance::check_source(&s.kind, c, &access)?;
         if s.kind == "folder" {
             ownhealth_inbox::folder::check_overlap(&mut tx, Some(s.id), c).await?;
         }

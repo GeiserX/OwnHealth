@@ -208,7 +208,7 @@ async fn skip_locked_gives_each_worker_its_own_job() -> R {
     let mut holder = db.pool.acquire().await?;
     let mut tx = holder.begin().await?;
     let first: i64 = sqlx::query_scalar(
-        "select id from job where kind = 'test.claim' and state = 'queued' order by id for update skip locked limit 1",
+        "select id from job where kind = 'test.claim' and state = 'queued' order by created_at, id for update skip locked limit 1",
     )
     .fetch_one(&mut *tx)
     .await?;

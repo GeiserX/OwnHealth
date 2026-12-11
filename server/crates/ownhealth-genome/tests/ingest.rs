@@ -542,3 +542,67 @@ async fn chip_imputed_typed_sites_are_checked_against_the_site_list() -> R {
     }
     Ok(())
 }
+
+/// Two imports of one file into two profiles of a household, at once: one lands, the other is told the
+/// file is already there. The household-wide lock and unique key hold under the race, not only the
+/// lookup before it.
+#[tokio::test]
+async fn the_same_file_racing_into_two_profiles_of_a_household_lands_once() -> R {
+    let e = env().await?;
+    let facts = synthetic::alex_facts();
+    let mut first = e.conn().await?;
+    let mut tx = first.begin().await?;
+    e.seed(&mut tx, "alex", &facts, &[]).await?;
+    // the second import starts while the first holds its transaction open
+    let second = {
+        let pool = e.db.pool.clone();
+        let blobs = e.blobs.clone();
+        let household = e.fam.household_id;
+        let sam = e.profile("sam");
+        let facts = facts.clone();
+        tokio::spawn(async move {
+            let mut c = pool.acquire().await?;
+            let r =
+                synthetic::seed_genome(&mut c, &blobs, household, sam, &facts, &[], "genome-facts.json", None).await;
+            anyhow::Ok(r.map(|_| ()))
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tx.commit().await?;
+    let err = import_err(second.await??);
+    assert!(err.contains("already imported"), "{err}");
+    let n: i64 = sqlx::query_scalar("select count(*) from genome_dataset where household_id = $1")
+        .bind(e.fam.household_id)
+        .fetch_one(&mut *first)
+        .await?;
+    assert_eq!(n, 1);
+    Ok(())
+}
+
+/// One household's import never blocks, or tells anything to, another household importing the same
+/// file: each gets its own dataset.
+#[tokio::test]
+async fn the_same_file_lands_in_two_households() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let facts = synthetic::alex_facts();
+    e.seed(&mut c, "alex", &facts, &[]).await?;
+    let other = create_rivera_family(&mut c, "Other").await?;
+    let (_, summary) = synthetic::seed_genome(
+        &mut c,
+        &e.blobs,
+        other.household_id,
+        other.profile("alex"),
+        &facts,
+        &[],
+        "genome-facts.json",
+        None,
+    )
+    .await?;
+    assert!(summary.accepted > 0);
+    let n: i64 = sqlx::query_scalar("select count(distinct household_id) from genome_dataset")
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(n, 2);
+    Ok(())
+}

@@ -626,11 +626,20 @@ async fn poll_job(ctx: JobContext, job: Job) -> jobs::HandlerResult {
     if !source.enabled {
         return Ok(Some(json!({"skipped": "disabled"})));
     }
-    let poller = poller_for(&source.kind)
-        .ok_or_else(|| JobError::permanent(format!("no poller for source kind {}", source.kind)))?;
+    // what the household may use of the host now, not when the source was saved: the operator may
+    // have taken it back since. Checked before anything else about the run, and recorded as its error.
+    let access = crate::instance::host_access(&mut tx, source.household_id).await?;
+    let poller = match crate::instance::check_source(&source.kind, &source.config, &access) {
+        Ok(()) => Ok(poller_for(&source.kind)
+            .ok_or_else(|| JobError::permanent(format!("no poller for source kind {}", source.kind)))?),
+        Err(e) => Err(e),
+    };
     let run_id = begin_run(&mut tx, source_id, "poll", Some(job.id)).await?;
     tx.commit().await?;
-    let result = poller(ctx.clone(), source).await;
+    let result = match poller {
+        Ok(poller) => poller(ctx.clone(), source).await,
+        Err(e) => Err(JobError::permanent(e.to_string())),
+    };
     let mut conn = ctx.pool.acquire().await?;
     match &result {
         Ok(o) => finish_run(&mut conn, run_id, Ok(o)).await?,

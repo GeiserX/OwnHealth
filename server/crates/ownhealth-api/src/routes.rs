@@ -28,6 +28,7 @@ pub mod imports;
 pub mod inbox;
 pub mod inboxes;
 pub mod ingest;
+pub mod instance;
 pub mod mcp_usage;
 pub mod next_draw;
 pub mod oauth;
@@ -75,6 +76,7 @@ pub fn all() -> Router<Runtime> {
         .merge(inbox::router())
         .merge(inboxes::router())
         .merge(ingest::router())
+        .merge(instance::router())
         .merge(mcp_usage::router())
         .merge(next_draw::router())
         .merge(oauth::router())

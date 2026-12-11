@@ -26,6 +26,57 @@ pub fn passkeys_possible(base_url: &str) -> bool {
     scheme == "https" || host == "localhost" || host.ends_with(".localhost")
 }
 
+/// Names a home network gives its machines: a single label (`nas`) or one of these endings.
+const LOCAL_SUFFIXES: [&str; 8] = [
+    ".lan",
+    ".local",
+    ".home",
+    ".home.arpa",
+    ".internal",
+    ".localdomain",
+    ".intranet",
+    ".private",
+];
+
+/// True when `base_url` is plain http to an address on the person's own network: a loopback or private
+/// IP, a single-label name, or a name with a home-network ending. Only there does the password fallback
+/// run: a password sent over plain http to a public address would cross the internet in clear. Behind
+/// HTTPS passkeys run instead. The server and the screens use this one rule.
+pub fn password_allowed(base_url: &str) -> bool {
+    if passkeys_possible(base_url) {
+        return false;
+    }
+    let (scheme, _) = crate::split_url(base_url);
+    if scheme != "http" {
+        return false;
+    }
+    let host = crate::url_hostname(base_url).unwrap_or_default().to_ascii_lowercase();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return local_ip(ip);
+    }
+    !host.is_empty() && (!host.contains('.') || LOCAL_SUFFIXES.iter().any(|s| host.ends_with(s)))
+}
+
+/// A loopback, private (RFC 1918), link-local or shared (100.64/10, as Tailscale uses) address, or an
+/// IPv6 unique-local one. Not merely "not public": a documentation or reserved address is neither.
+fn local_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => local_ip(IpAddr::V4(v4)),
+            None => {
+                let first = v6.segments()[0];
+                v6.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+            }
+        },
+    }
+}
+
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
 }
@@ -137,6 +188,36 @@ mod tests {
         );
         assert!(passkeys_possible("http://ownhealth.localhost"));
         assert!(!passkeys_possible(LAN) && !passkeys_possible("http://health.example.lan"));
+    }
+
+    #[test]
+    fn the_password_fallback_runs_only_on_a_local_http_address() {
+        for local in [
+            LAN,
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://nas:8080",
+            "http://health.example.lan",
+            "http://health.home.arpa",
+            "http://10.0.0.4",
+            "http://100.101.102.103",
+            "http://[fd12:3456::1]",
+        ] {
+            assert!(password_allowed(local), "{local}");
+        }
+        for not in [
+            "https://health.example.com",
+            "https://192.168.1.20",
+            "http://localhost:8080",
+            "http://health.example.com",
+            "http://203.0.113.9:8080",
+            "http://8.8.8.8",
+            "http://[2001:db8::1]",
+            "http://192.0.2.10",
+            "ftp://nas",
+        ] {
+            assert!(!password_allowed(not), "{not}");
+        }
     }
 
     #[test]

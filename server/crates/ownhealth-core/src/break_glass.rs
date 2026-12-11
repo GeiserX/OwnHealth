@@ -167,9 +167,11 @@ pub async fn active(
     profile: Option<Uuid>,
 ) -> Result<Vec<(Uuid, Uuid, Vec<String>)>> {
     Ok(sqlx::query_as(
-        "select id, profile_id, categories from break_glass_request where contact_user_id = $1 \
-         and status = 'active' and expires_at > now() and ($2::uuid is null or profile_id = $2) \
-         order by profile_id",
+        "select r.id, r.profile_id, r.categories from break_glass_request r \
+         join app_user u on u.id = r.contact_user_id join profile p on p.id = r.profile_id \
+         and p.household_id = u.household_id where r.contact_user_id = $1 \
+         and r.status = 'active' and r.expires_at > now() and ($2::uuid is null or r.profile_id = $2) \
+         order by r.profile_id",
     )
     .bind(user)
     .bind(profile)

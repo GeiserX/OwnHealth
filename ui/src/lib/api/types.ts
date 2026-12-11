@@ -548,6 +548,12 @@ export interface AuditChainOut {
 	anchor: { state: 'none' | 'ok' | 'mismatch' | 'unreadable' | 'unchecked'; seq: number | null; at: IsoDateTime | null }; // unchecked: the log itself cannot be checked
 }
 
+/** GET /api/audit/integrity: whether the household's own log entries are intact, and how many. */
+export interface AuditIntegrityOut {
+	ok: boolean;
+	entries: number;
+}
+
 /** GET /api/audit/who?profile=: one row per actor and channel on that profile. */
 export interface AuditWhoOut {
 	profile: string;
@@ -628,6 +634,10 @@ export interface AuthState {
 		passkeys: number;
 		recovery_codes_left: number;
 		oidc_linked: boolean;
+		/** The name a password login signs in with; null without a password. */
+		login_name: string | null;
+		/** Whether this login runs the server (the instance operator). */
+		operator: boolean;
 	} | null;
 	method: 'passkey' | 'recovery' | 'oidc' | 'password' | null;
 	auth_kind: 'session' | 'token' | 'dev' | null;

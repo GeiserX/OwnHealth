@@ -304,7 +304,7 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
          payload->>'profile_id' as profile_id, payload->>'filename' as filename, \
          payload->>'document_id' as document_id from job \
          where payload->>'profile_id' = any($1) and ($2::bigint[] is null or id = any($2)) \
-         order by id desc limit $3",
+         order by created_at desc, id desc limit $3",
     )
     .bind(&pids)
     .bind(&ids)

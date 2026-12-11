@@ -415,120 +415,6 @@ async fn invite(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Body
     ))
 }
 
-// ------------------------------------------------------- household enrollment ----
-
-/// `forbidden` (403) when the caller is not the instance's operator; other refusals as `fail`.
-fn operator_fail(e: AuthError) -> Fail {
-    if e.code() == "forbidden" {
-        return detail(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only the person who set up this server can invite another household.",
-        );
-    }
-    fail(e)
-}
-
-/// The open household enrollment links (never their codes). Only the instance's operator.
-async fn list_enrollments(State(rt): State<Runtime>, SessionCaller(p): SessionCaller) -> R {
-    let uid = p.user_id.ok_or_else(ApiError::unauthenticated)?;
-    let mut tx = rt.pool.begin().await?;
-    let open = household::open_household_enrollments(&mut tx, uid)
-        .await
-        .map_err(operator_fail)?;
-    tx.commit().await?;
-    let rows: Vec<Value> = open
-        .into_iter()
-        .map(|e| {
-            json!({
-                "id": e.id,
-                "display_name": e.display_name,
-                "created_at": pydantic_datetime_utc(&e.created_at),
-                "expires_at": pydantic_datetime_utc(&e.expires_at),
-            })
-        })
-        .collect();
-    ok(json!({"enrollments": rows}))
-}
-
-#[derive(Debug, Deserialize)]
-struct EnrollmentIn {
-    display_name: String,
-    #[serde(default = "es")]
-    locale: String,
-}
-
-/// A single-use link, valid 7 days, for one person to found a household of their own on this server:
-/// their own login, profile, keys, grants and agent tokens, invisible to this household and it to them.
-/// Only the instance's operator, with step-up.
-async fn issue_enrollment(
-    State(rt): State<Runtime>,
-    SessionCaller(p): SessionCaller,
-    Body(body): Body<EnrollmentIn>,
-) -> R {
-    Check::body()
-        .len("display_name", Some(&body.display_name), 1, 80)
-        .literal("locale", Some(&body.locale), &ownhealth_core::langs::LANGS)
-        .done()?;
-    let uid = p.user_id.ok_or_else(ApiError::unauthenticated)?;
-    let mut tx = rt.pool.begin().await?;
-    if !household::is_instance_operator(&mut tx, uid).await? {
-        return Err(operator_fail(AuthError::refused("forbidden", "")));
-    }
-    step_up(&mut tx, &p).await?;
-    let (id, code) = household::issue_household_enrollment(&mut tx, uid, &body.display_name, &body.locale)
-        .await
-        .map_err(operator_fail)?;
-    audit(
-        &mut tx,
-        &p,
-        Audit {
-            resource_type: Some("household_enrollment"),
-            resource_ids: Some(vec![id.to_string()]),
-            ..Audit::new("household_enrollment", "POST /api/household/enrollments", None)
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(answer(
-        StatusCode::CREATED,
-        json!({
-            "id": id,
-            "code": code,
-            "url": format!("{}/join?code={code}", rt.settings.base_url),
-            "expires_in_days": household::HOUSEHOLD_ENROLL_TTL_DAYS,
-        }),
-        &[],
-    ))
-}
-
-/// Cancel an open household enrollment link. Only the instance's operator.
-async fn cancel_enrollment(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Path(id): Path<String>) -> R {
-    let uid = p.user_id.ok_or_else(ApiError::unauthenticated)?;
-    let Ok(id) = Uuid::parse_str(&id) else {
-        return Err(ApiError::not_found().into());
-    };
-    let mut tx = rt.pool.begin().await?;
-    if !household::cancel_household_enrollment(&mut tx, uid, id)
-        .await
-        .map_err(operator_fail)?
-    {
-        return Err(ApiError::not_found().into());
-    }
-    audit(
-        &mut tx,
-        &p,
-        Audit {
-            resource_type: Some("household_enrollment"),
-            resource_ids: Some(vec![id.to_string()]),
-            ..Audit::new("household_enrollment_cancel", "DELETE /api/household/enrollments", None)
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    ok(json!({"ok": true}))
-}
-
 // --------------------------------------------------------------------- grants ----
 
 #[derive(Debug, Deserialize)]
@@ -1275,8 +1161,6 @@ pub fn router() -> Router<Runtime> {
         .route("/household/settings", put(put_settings))
         .route("/household/profiles", post(add_relative))
         .route("/household/invites", post(invite))
-        .route("/household/enrollments", get(list_enrollments).post(issue_enrollment))
-        .route("/household/enrollments/{id}", delete(cancel_enrollment))
         .route("/grants", put(put_grant).delete(delete_grant))
         .route("/profiles/{p}/locks", put(put_locks))
         .route("/profiles/{p}/sensitive", put(put_sensitive))

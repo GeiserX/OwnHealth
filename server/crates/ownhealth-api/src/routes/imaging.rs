@@ -240,6 +240,8 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                         // Release the connection before reading or zipping any files.
                         let mut conn = rt.pool.acquire().await?;
                         let perm = caller.require(&mut conn, &slug, None, Some("import")).await?;
+                        // one imaging server, one household at a time: its study ids are global
+                        ownhealth_core::instance::require_imaging(&mut conn, perm.profile.household_id).await?;
                         profile = Some((slug, perm.profile.id));
                     }
                 }

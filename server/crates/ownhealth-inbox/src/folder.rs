@@ -396,6 +396,8 @@ pub async fn check_overlap(
     config: &serde_json::Value,
 ) -> Result<()> {
     let mine = subdir(config)?.map(Path::to_path_buf).unwrap_or_default();
+    // two saves at once would both pass the check below before either commits
+    ownhealth_core::instance::lock_drop_dirs(&mut *conn).await?;
     let others: Vec<serde_json::Value> =
         sqlx::query_scalar("select config from source where kind = 'folder' and id is distinct from $1")
             .bind(source_id)
@@ -835,7 +837,40 @@ pub async fn poll_root(
 
 /// A subdir must not lead (through a link on the share either) into a hidden folder or a profile's
 /// folder of the inbox: its files would count as this source's root files and go to its profile.
+///
+/// The root must also resolve inside the drop folder the operator gave the source's household
+/// ([`ownhealth_core::instance::HostAccess::drop_dir`]), checked on the real path each time it is
+/// polled: a link on the share cannot lead one household's inbox into another's drops.
 async fn check_root(pool: &PgPool, settings: &Settings, source: &Source, root: &Path) -> Result<()> {
+    let access = {
+        let mut conn = pool.acquire().await?;
+        ownhealth_core::instance::host_access(&mut conn, source.household_id).await?
+    };
+    let Some(drop_dir) = access.drop_dir else {
+        return Err(Error::access_denied(
+            "host_access",
+            "This server's operator has not given your household a drop folder.",
+        ));
+    };
+    let (base, dir) = (settings.inbox_dir.clone(), root.to_path_buf());
+    let inside: bool = blocking(move || {
+        let (Some(base), Ok(dir)) = (base, dir.canonicalize()) else {
+            // no folder yet: nothing to read, and nothing outside to reach
+            return Ok(true);
+        };
+        // a drop folder that does not exist holds no folder that does
+        Ok(base
+            .join(&drop_dir)
+            .canonicalize()
+            .is_ok_and(|allowed| dir.starts_with(&allowed)))
+    })
+    .await?;
+    if !inside {
+        return Err(Error::access_denied(
+            "host_access",
+            "This folder inbox reads outside your household's drop folder.",
+        ));
+    }
     if subdir(&source.config)?.is_none() {
         return Ok(());
     }

@@ -231,7 +231,7 @@ pub fn fail(e: AuthError, status: StatusCode) -> Fail {
         AuthError::Refused { code, message, extra } => {
             let status = if matches!(
                 code.as_str(),
-                "already_set_up" | "already_claimed" | "passkey_exists" | "last_manager"
+                "already_set_up" | "already_claimed" | "passkey_exists" | "last_manager" | "name_taken"
             ) {
                 StatusCode::CONFLICT
             } else {
@@ -706,12 +706,22 @@ fn require_passkeys(settings: &Settings) -> R<()> {
     Ok(())
 }
 
+/// The password routes run only where [`password::password_allowed`] says so: plain http to an address
+/// on the person's own network.
 fn require_no_passkeys(settings: &Settings) -> R<()> {
     if password::passkeys_possible(&settings.base_url) {
         return Err(detail(
             StatusCode::FORBIDDEN,
             "passkeys_available",
             "This address supports passkeys: use one.",
+        ));
+    }
+    if !password::password_allowed(&settings.base_url) {
+        return Err(detail(
+            StatusCode::FORBIDDEN,
+            "password_not_here",
+            "Passwords work only at a local network address over plain http. This server's address is public: \
+             reach it over https and use a passkey.",
         ));
     }
     Ok(())
@@ -806,11 +816,12 @@ async fn state(State(rt): State<Runtime>, meta: Meta, o: Option<Extension<OidcOv
     if let Some(p) = &p {
         method = json!(sessions::session_method(&mut tx, p).await?);
         if let Some(uid) = p.user_id {
-            let (id, name, locale): (Uuid, String, String) =
-                sqlx::query_as("select id, display_name, locale from app_user where id = $1")
+            let (id, name, locale, login_name): (Uuid, String, String, Option<String>) =
+                sqlx::query_as("select id, display_name, locale, login_name from app_user where id = $1")
                     .bind(uid)
                     .fetch_one(&mut *tx)
                     .await?;
+            let operator = ownhealth_core::instance::is_operator(&mut tx, uid).await?;
             let passkeys: i64 = sqlx::query_scalar("select count(*) from passkey where user_id = $1")
                 .bind(uid)
                 .fetch_one(&mut *tx)
@@ -829,6 +840,8 @@ async fn state(State(rt): State<Runtime>, meta: Meta, o: Option<Extension<OidcOv
                 "passkeys": passkeys,
                 "recovery_codes_left": left,
                 "oidc_linked": oidc_linked,
+                "login_name": login_name,
+                "operator": operator,
             });
             fresh = sessions::require_step_up(&mut tx, p, STEP_UP_SECONDS).await.is_ok();
         }
@@ -839,7 +852,7 @@ async fn state(State(rt): State<Runtime>, meta: Meta, o: Option<Extension<OidcOv
     ok(json!({
         "setup_needed": setup_needed,
         "passkeys_possible": possible,
-        "password_allowed": !possible,
+        "password_allowed": password::password_allowed(&rt.settings.base_url),
         "oidc": {"enabled": cfg.is_some(), "label": cfg.as_ref().map(|c| c.label.clone())},
         "user": user,
         "method": method,
@@ -1012,13 +1025,14 @@ async fn setup_password(State(rt): State<Runtime>, _: Public, meta: Meta, Body(m
     require_no_passkeys(&rt.settings)?;
     let mut tx = rt.pool.begin().await?;
     let owner = household::setup_owner(&mut tx, &body.setup.owner(birth)).await?;
+    let login_name = household::assign_login_name(&mut tx, owner.user_id).await?;
     password::set_password(&mut tx, owner.user_id, &body.password).await?;
     let codes = recovery::new_codes(&mut tx, owner.user_id).await?;
     let cookie = login(&mut tx, &meta, &rt.settings, owner.user_id, "password").await?;
     tx.commit().await?;
     Ok(answer(
         StatusCode::OK,
-        json!({"user_id": owner.user_id, "profile": owner.slug, "recovery_codes": codes}),
+        json!({"user_id": owner.user_id, "profile": owner.slug, "recovery_codes": codes, "login_name": login_name}),
         &[cookie],
     ))
 }
@@ -1088,8 +1102,10 @@ async fn password_login(State(rt): State<Runtime>, _: Public, meta: Meta, Body(b
         .done()?;
     require_no_passkeys(&rt.settings)?;
     let mut tx = rt.pool.begin().await?;
+    // the sign-in name, set once with the password (`household::assign_login_name`) and unique on the
+    // instance: never the display name, which a rename changes
     let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-        "select id, password_hash from app_user where lower(display_name) = lower($1) \
+        "select id, password_hash from app_user where login_name = lower(btrim($1)) \
          and password_hash is not null and disabled_at is null",
     )
     .bind(body.name.trim())
@@ -1312,7 +1328,7 @@ async fn invite_info(State(rt): State<Runtime>, Path(code): Path<String>, o: Opt
         "household": hh,
         "claims_profile": ch.data.get("claim_profile_id").is_some_and(|v| !v.is_null()),
         "passkeys_possible": possible,
-        "password_allowed": !possible,
+        "password_allowed": password::password_allowed(&rt.settings.base_url),
         "oidc": oidc_config(&o).is_some(),
     }))
 }
@@ -1408,78 +1424,59 @@ async fn enroll_password(
     require_no_passkeys(&rt.settings)?;
     let mut tx = rt.pool.begin().await?;
     let user_id = household::redeem_invite(&mut tx, &body.code).await?;
-    let name = display_name(&mut tx, user_id).await?;
-    let taken: bool = sqlx::query_scalar(
-        "select exists (select 1 from app_user where lower(display_name) = lower($1) and id <> $2 \
-         and password_hash is not null)",
-    )
-    .bind(&name)
-    .bind(user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if taken {
-        return Err(detail(
-            StatusCode::CONFLICT,
-            "name_taken",
-            "Another login uses this name.",
-        ));
-    }
+    // unique within the household; another household's names live under its own tag
+    let login_name = household::assign_login_name(&mut tx, user_id).await?;
     password::set_password(&mut tx, user_id, &body.password).await?;
-    let (out, cookie) = enrolled(&mut tx, &meta, &rt.settings, user_id, "password").await?;
+    let (mut out, cookie) = enrolled(&mut tx, &meta, &rt.settings, user_id, "password").await?;
+    out["login_name"] = json!(login_name);
     tx.commit().await?;
     Ok(answer(StatusCode::OK, out, &[cookie]))
 }
 
 // ------------------------------------------------------- household enrollment ----
 //
-// A link the instance's operator issued (`POST /api/household/enrollments`): whoever opens it founds a
-// household of their own on this server. The consent screen says who runs the server and what they can
-// and cannot see; then a passkey (or the password fallback on a plain-HTTP LAN address) makes the
-// household, the login, the person's own profile and its key in one transaction.
+// A link the instance's operator issued (`POST /api/household/enrollments`): whoever completes it founds
+// a household of their own on this server. The code travels in the link's fragment (`/join#code=...`),
+// which no browser sends to a server or a proxy log, and in request bodies only. Every step checks the
+// link the same way (`household::peek_household_enrollment`): unused, not expired, and issued by the
+// person who runs the server now. The consent screen says who runs it and what they can and cannot see;
+// then a passkey (or the password fallback on a local plain-HTTP address) makes the household, the
+// login, the person's own profile and its key in one transaction.
 
 fn enrollment_invalid() -> Fail {
     detail(
-        StatusCode::BAD_REQUEST,
+        StatusCode::NOT_FOUND,
         "enrollment_invalid",
-        "This link expired or was already used.",
+        "This link expired, was cancelled or was already used. Ask the person who runs this server for a new one.",
     )
 }
 
-/// What the consent screen shows: who runs the server (the person who made the link), the name the link
-/// suggests, and which ways in work here. Nothing about the operator's household.
-async fn household_enroll_info(State(rt): State<Runtime>, Path(code): Path<String>) -> R {
+#[derive(Debug, Clone, Deserialize)]
+pub struct HouseholdCodeIn {
+    code: String,
+}
+
+/// What the consent screen shows: who runs the server (the person who made the link), the name and
+/// language the link suggests, when it ends, and which ways in work here. Nothing about the operator's
+/// household.
+async fn household_enroll_info(State(rt): State<Runtime>, _: Public, CodeBody(body): CodeBody<HouseholdCodeIn>) -> R {
+    Check::body()
+        .len("code", Some(&body.code), 10, 80)
+        .done()
+        .map_err(hide_code)?;
     let mut tx = rt.pool.begin().await?;
-    let Some(ch) = household::peek_household_enrollment(&mut tx, &code).await? else {
-        return Err(detail(
-            StatusCode::NOT_FOUND,
-            "enrollment_invalid",
-            "This link expired or was already used.",
-        ));
+    let Some(link) = household::peek_household_enrollment(&mut tx, &body.code).await? else {
+        return Err(enrollment_invalid());
     };
-    let issued_by = ch.text("issued_by").and_then(|u| Uuid::parse_str(u).ok());
-    let operator = match issued_by {
-        Some(u) if household::is_instance_operator(&mut tx, u).await? => display_name(&mut tx, u).await?,
-        _ => {
-            return Err(detail(
-                StatusCode::NOT_FOUND,
-                "enrollment_invalid",
-                "This link expired or was already used.",
-            ));
-        }
-    };
-    let expires_at: chrono::DateTime<Utc> = sqlx::query_scalar("select expires_at from auth_challenge where id = $1")
-        .bind(ch.id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let operator = display_name(&mut tx, link.issued_by).await?;
     tx.commit().await?;
-    let possible = password::passkeys_possible(&rt.settings.base_url);
     ok(json!({
         "operator": operator,
-        "display_name": ch.text("display_name").unwrap_or_default(),
-        "locale": ownhealth_core::langs::lang_or_default(ch.text("locale").unwrap_or_default()),
-        "expires_at": ownhealth_core::pyjson::pydantic_datetime_utc(&expires_at),
-        "passkeys_possible": possible,
-        "password_allowed": !possible,
+        "display_name": link.challenge.text("display_name").unwrap_or_default(),
+        "locale": ownhealth_core::langs::lang_or_default(link.challenge.text("locale").unwrap_or_default()),
+        "expires_at": ownhealth_core::pyjson::pydantic_datetime_utc(&link.expires_at),
+        "passkeys_possible": password::passkeys_possible(&rt.settings.base_url),
+        "password_allowed": password::password_allowed(&rt.settings.base_url),
     }))
 }
 
@@ -1563,7 +1560,8 @@ async fn household_enroll_finish(
     let mut tx = rt.pool.begin().await?;
     let reg =
         passkeys::verify_registration(&mut tx, &body.credential.credential(), &rp(&rt.settings), &["enroll"]).await?;
-    // the passkey was made for this link's form, not for a member invite or another link
+    // the passkey was made for this link's form and for the login it names, not for a member invite or
+    // another link
     let setup: Option<SetupIn> = reg
         .challenge
         .data
@@ -1571,28 +1569,37 @@ async fn household_enroll_finish(
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok());
     let same_link = reg.challenge.text("code_sha256") == Some(code_digest(&body.code).as_str());
-    let (Some(setup), true) = (setup, same_link) else {
+    let user_id = reg.challenge.text("user_id").and_then(|u| Uuid::parse_str(u).ok());
+    let (Some(setup), true, Some(user_id)) = (setup, same_link, user_id) else {
         return Err(AuthError::refused("enrollment_invalid", "This passkey was made for another link.").into());
     };
     let birth = setup
         .birth_date
         .as_deref()
         .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
-    let user_id = reg.challenge.text("user_id").and_then(|u| Uuid::parse_str(u).ok());
     let owner = household::enroll_household(
         &mut tx,
         &body.code,
         &household::OwnerIn {
-            user_id,
+            user_id: Some(user_id),
             ..setup.owner(birth)
         },
         kek(&rt).as_ref(),
     )
-    .await?;
+    .await
+    .map_err(enrollment_refused)?;
     passkeys::store_passkey(&mut tx, owner.user_id, &reg, body.credential.label.as_deref()).await?;
-    let out = household_enrolled(&mut tx, &meta, &rt.settings, &owner, "passkey").await?;
+    let out = household_enrolled(&mut tx, &meta, &rt.settings, &owner, "passkey", None).await?;
     tx.commit().await?;
     Ok(out)
+}
+
+/// A link that stopped working is a 404 like any other step's, never a 400 that differs.
+fn enrollment_refused(e: AuthError) -> Fail {
+    if e.code() == "enrollment_invalid" {
+        return enrollment_invalid();
+    }
+    e.into()
 }
 
 async fn household_enroll_password(
@@ -1609,35 +1616,27 @@ async fn household_enroll_password(
     person_fields(birth, body.setup.country.as_deref())?;
     require_no_passkeys(&rt.settings)?;
     let mut tx = rt.pool.begin().await?;
-    // a password login names its person: two password logins on one server never share a name
-    let taken: bool = sqlx::query_scalar(
-        "select exists (select 1 from app_user where lower(display_name) = lower($1) and password_hash is not null)",
-    )
-    .bind(body.setup.display_name.trim())
-    .fetch_one(&mut *tx)
-    .await?;
-    if taken {
-        return Err(detail(
-            StatusCode::CONFLICT,
-            "name_taken",
-            "Another login uses this name.",
-        ));
-    }
-    let owner = household::enroll_household(&mut tx, &body.code, &body.setup.owner(birth), kek(&rt).as_ref()).await?;
+    // the link first: nothing that depends on other logins runs for someone without a live link
+    let owner = household::enroll_household(&mut tx, &body.code, &body.setup.owner(birth), kek(&rt).as_ref())
+        .await
+        .map_err(enrollment_refused)?;
+    // the new household's own tag: this name cannot collide with any other household's
+    let login_name = household::assign_login_name(&mut tx, owner.user_id).await?;
     password::set_password(&mut tx, owner.user_id, &body.password).await?;
-    let out = household_enrolled(&mut tx, &meta, &rt.settings, &owner, "password").await?;
+    let out = household_enrolled(&mut tx, &meta, &rt.settings, &owner, "password", Some(&login_name)).await?;
     tx.commit().await?;
     Ok(out)
 }
 
-/// The new household's first login: recovery codes once, a session, and an audit row of the person's
-/// own (never one the operator's household sees).
+/// The new household's first login: recovery codes once, a session, the name a password login signs in
+/// with, and an audit row of the person's own (never one the operator's household sees).
 async fn household_enrolled(
     conn: &mut PgConnection,
     meta: &Meta,
     settings: &Settings,
     owner: &household::Owner,
     method: &str,
+    login_name: Option<&str>,
 ) -> R {
     write_audit(
         &mut *conn,
@@ -1653,7 +1652,7 @@ async fn household_enrolled(
     let cookie = login(conn, meta, settings, owner.user_id, method).await?;
     Ok(answer(
         StatusCode::OK,
-        json!({"user_id": owner.user_id, "profile": owner.slug, "recovery_codes": codes}),
+        json!({"user_id": owner.user_id, "profile": owner.slug, "recovery_codes": codes, "login_name": login_name}),
         &[cookie],
     ))
 }
@@ -1906,7 +1905,7 @@ pub fn router() -> Router<Runtime> {
         .route("/auth/enroll/begin", post(enroll_begin))
         .route("/auth/enroll/finish", post(enroll_finish))
         .route("/auth/enroll/password", post(enroll_password))
-        .route("/auth/household-enroll/{code}", get(household_enroll_info))
+        .route("/auth/household-enroll/info", post(household_enroll_info))
         .route("/auth/household-enroll/begin", post(household_enroll_begin))
         .route("/auth/household-enroll/finish", post(household_enroll_finish))
         .route("/auth/household-enroll/password", post(household_enroll_password))

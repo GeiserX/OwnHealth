@@ -320,7 +320,7 @@ pub async fn claim(pool: &PgPool, queue: &str, worker_id: &str, kinds: Option<&[
          and ($4::text[] is null or j.kind = any($4::text[])) \
          and (j.kind <> 'source.poll' or not exists (select 1 from job previous \
            where previous.dedupe_key = j.dedupe_key || $5 and previous.state in ('queued', 'running'))) \
-         order by j.priority, j.id for update of j skip locked limit 1) \
+         order by j.priority, j.created_at, j.id for update of j skip locked limit 1) \
          update job set state = 'running', attempts = attempts + 1, locked_by = $2, \
          locked_until = now() + make_interval(secs => $3) from next where job.id = next.id \
          returning job.id, job.queue, job.kind, job.payload, job.attempts, job.max_attempts, job.dedupe_key",
