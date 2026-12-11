@@ -13,7 +13,7 @@ import {
 	MAX_DAYS,
 	measurementDays,
 	needsWindowRead,
-	newestDayBeforeWindow,
+	newestDayBeforeWindow, shownDayBeforeWindow,
 	providerLabel,
 	scoreDecimals,
 	scoreRows,
@@ -282,6 +282,25 @@ test('the charts are empty when the newest measurement day is before their first
 test('the wearables page decides the empty-window banner from the measurement day buckets', () => {
 	// the device's last_sample is a UTC instant; its UTC day is not the bucket the charts draw it in
 	const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
-	assert.match(page, /newestDayBeforeWindow\(metrics, mDays\)/);
+	assert.match(page, /shownDayBeforeWindow\(metrics, mDays, win\)/);
 	assert.doesNotMatch(page, /last_sample as string\)\.sort\(\)/);
+});
+
+test('the empty-window banner reads the entries the charts draw, and waits for the window read', () => {
+	const end = Date.UTC(2026, 11, 11);
+	const series = Array.from({ length: 90 }, (_, i) => ({ date: new Date(end - (89 - i) * 86_400_000).toISOString().slice(0, 10) }));
+	// an HRV-only profile: source A wins the 90-day read (newest day 12-04), source B has 12-06
+	const hrv = { metric: 'hrv_rmssd', latest_date: '2026-12-04', series, limitations: ['Another source was left out.'] };
+	const fromB = { ...hrv, latest_date: '2026-12-06', series: series.slice(-7) };
+	// the 7-day window read picks B, whose day is on the chart: no banner
+	assert.equal(shownDayBeforeWindow([hrv], 7, { data: [fromB], error: null, loading: false }), null);
+	// while the window read runs, or after it fails, the page cannot say the charts are empty
+	assert.equal(shownDayBeforeWindow([hrv], 7, { data: null, error: null, loading: true }), null);
+	assert.equal(shownDayBeforeWindow([hrv], 7, null), null);
+	assert.equal(shownDayBeforeWindow([hrv], 7, { data: null, error: 'boom', loading: false }), null);
+	// the window read leaves the metric out (no samples in the window): the banner names the summary day
+	assert.equal(shownDayBeforeWindow([hrv], 7, { data: [], error: null, loading: false }), '2026-12-04');
+	// a metric that needs no window read keeps its summary entry
+	const steps = { metric: 'steps', latest_date: '2026-12-04', series };
+	assert.equal(shownDayBeforeWindow([steps], 7, null), '2026-12-04');
 });
