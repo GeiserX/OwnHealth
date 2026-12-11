@@ -852,6 +852,7 @@ async fn store_pages(
 ) -> Result<()> {
     let stored = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
     let cfg = fts_config(stored.language.as_deref());
+    let mut layers = Vec::new();
     for page in &ext.pdf.pages {
         let is_ocr = ocr.is_some_and(|o| o.pages.iter().any(|p| p.page_no == page.page_no));
         if ocr.is_some() && !is_ocr {
@@ -870,7 +871,22 @@ async fn store_pages(
             "height": page.height,
             "words": page.words.iter().map(|w| w.as_dict()).collect::<Vec<_>>(),
         });
-        let words_sha = blobs.put_bytes(owner, &serde_json::to_vec(&layer)?)?;
+        layers.push((page, is_ocr, layer_kind, serde_json::to_vec(&layer)?));
+    }
+    // The word layers land under their write claims. This import holds the document row, so the claims
+    // are tried, never waited for: a removal of the same bytes that holds or waits for its claim makes
+    // the import fail and run again.
+    let shas: Vec<String> = layers
+        .iter()
+        .map(|(.., bytes)| ownhealth_core::blobs::sha256_of(bytes))
+        .collect();
+    let Some(claim) = ownhealth_core::blobs::try_claim_writes(&mut *conn, owner, &shas).await? else {
+        return Err(Error::Lifecycle(
+            "a removal of the same bytes holds a word layer's claim; the import runs again".into(),
+        ));
+    };
+    for (page, is_ocr, layer_kind, bytes) in layers {
+        let words_sha = blobs.write_bytes(&claim, owner, &bytes)?;
         sqlx::query(
             "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, words_blob, \
              flags, text_content, fts, word_layer, text_simhash) values ($1, $2, $3, $4, $5, $6, $7, $8, \

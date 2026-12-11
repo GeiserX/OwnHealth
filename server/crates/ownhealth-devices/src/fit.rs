@@ -1025,19 +1025,16 @@ async fn import_upload(ctx: &JobContext, job: &Job, channel: &str, source_id: Op
     .await
     .map_err(job_error)?;
     let (all, reasons) = activity(&read).map_err(job_error)?;
-    // the write syncs the file to disk: off the async threads too; a disk error may heal on a retry
-    let blobs = ctx.blobs.clone();
-    let kept_sha = tokio::task::spawn_blocking(move || blobs.put_bytes(owner, &kept))
-        .await
-        .map_err(|e| JobError::from(Error::Other(anyhow::anyhow!("FIT write task failed: {e}"))))?
-        .map_err(|e| JobError::from(Error::from(e)))?;
+    // the write syncs the file to disk: off the async threads too; a disk error may heal on a retry. It
+    // lands under the write claim of the transaction that files it (`blobs::store_bytes`).
+    let mut tx = ctx.pool.begin().await?;
+    let (kept_sha, _) = ownhealth_core::arrive::store_bytes(&mut tx, &ctx.blobs, owner, kept).await?;
     let mut stored = payload.clone();
     stored["blob_sha256"] = json!(kept_sha);
     // the stored copy is the plain file: a .fit.gz upload keeps its name without .gz
     if gzipped && filename.to_lowercase().ends_with(".gz") {
         stored["filename"] = json!(filename[..filename.len() - 3]);
     }
-    let mut tx = ctx.pool.begin().await?;
     let doc = document_of_type(&mut tx, &ctx.blobs, &stored, FIT_MIME, channel, WEARABLES_DOC_TYPE).await?;
     let (summary, details) = import_read(&mut tx, profile_id, doc, &read, all, reasons, source_id)
         .await
@@ -1058,25 +1055,23 @@ async fn import_upload(ctx: &JobContext, job: &Job, channel: &str, source_id: Op
 /// one that looks last sees the other let go, so the last one deletes the upload, although a worker
 /// marks a job done only after its handler returns. Each profile keeps its own sealed copy of the
 /// bytes: this profile's copy goes once no row of the profile holds it, and the plain copy once no
-/// row holds it at all (as `hae::prune_pushes`). The check and the delete never wait for a backup inside
-/// this import: while one copies the files, the removal is queued for after the copy
-/// (`blobs::remove_unheld_upload_or_defer`), as the backup's snapshot may still show a row that held the
-/// bytes.
+/// row holds it at all (as `hae::prune_pushes`). The check and the delete run in the removal job
+/// (`blobs::queue_removal`), queued in the transaction that lets the bytes go: it never waits for a
+/// backup inside this import, and the backup's snapshot may still show a row that held the bytes.
 pub(crate) async fn forget_upload(ctx: &JobContext, profile_id: Uuid, sha: &str, job_id: i64) {
     let done: Result<()> = async {
         let mut conn = ctx.pool.acquire().await?;
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
         sqlx::query("update job set payload = payload || '{\"upload_released\": true}'::jsonb where id = $1")
             .bind(job_id)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await?;
-        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
         let household: Option<Uuid> = sqlx::query_scalar("select household_id from profile where id = $1")
             .bind(profile_id)
             .fetch_optional(&mut *tx)
             .await?;
         if let Some(household) = household {
-            ownhealth_core::blobs::remove_unheld_upload_or_defer(&mut tx, &ctx.blobs, household, profile_id, sha)
-                .await?;
+            ownhealth_core::blobs::queue_removal(&mut tx, household, profile_id, sha).await?;
         }
         tx.commit().await?;
         Ok(())

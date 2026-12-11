@@ -417,10 +417,18 @@ fn routed(route: &Route, url: &str) -> (String, Egress) {
 /// the blocking pool, off the async workers.
 async fn put_blocking(blobs: &BlobStore, profile: Uuid, bytes: Vec<u8>) -> std::result::Result<String, Error> {
     let blobs = blobs.clone();
-    tokio::task::spawn_blocking(move || blobs.put_bytes(BlobOwner::Profile(profile), &bytes))
-        .await
-        .map_err(|e| Error::Other(e.into()))?
-        .map_err(|e| Error::Other(e.into()))
+    tokio::task::spawn_blocking(move || {
+        blobs.write_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed(
+                "a Smart Health Link's encrypted files, kept across its approval round trip: no row names them",
+            ),
+            BlobOwner::Profile(profile),
+            &bytes,
+        )
+    })
+    .await
+    .map_err(|e| Error::Other(e.into()))?
+    .map_err(|e| Error::Other(e.into()))
 }
 
 /// A file of the link as it arrived, not stored yet: its bytes and the content type the manifest
@@ -452,6 +460,27 @@ pub async fn keep_all(blobs: &BlobStore, profile: Uuid, files: Vec<Fetched>) -> 
         });
     }
     Ok(held)
+}
+
+/// How many hours the files a link brought wait for the person's answer about its issuers before their
+/// removal runs ([`expire_kept`]).
+pub const KEPT_HOURS: i64 = 24;
+
+/// Queue the removal of the files [`keep_all`] stored for `profile`, to run once the round trip with the
+/// person is over ([`KEPT_HOURS`]): no row names them, so a link left unanswered would keep them until
+/// the profile goes. The removal reads the holders first, so a copy a row names by then stays. Call it
+/// right after [`keep_all`], in a transaction of its own.
+pub async fn expire_kept(
+    conn: &mut sqlx::PgConnection,
+    household: Uuid,
+    profile: Uuid,
+    held: &[Held],
+) -> std::result::Result<(), Error> {
+    let at = chrono::Utc::now() + chrono::Duration::hours(KEPT_HOURS);
+    for file in held {
+        ownhealth_core::blobs::queue_removal_at(conn, household, profile, &file.sha, at).await?;
+    }
+    Ok(())
 }
 
 /// Fetch the link's files for `profile` and store each as a blob before anything decrypts it
@@ -993,7 +1022,10 @@ async fn store_fhir(
     label: &str,
     plaintext: &[u8],
 ) -> Result<(Uuid, bool, ImportSummary, String)> {
-    let sha = put_blocking(blobs, profile.id, plaintext.to_vec()).await?;
+    // lands under this transaction's write claim, held until the document row commits
+    let (sha, _) =
+        ownhealth_core::arrive::store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile.id), plaintext.to_vec())
+            .await?;
     let doc = create_document(
         &mut *conn,
         &NewDocument {

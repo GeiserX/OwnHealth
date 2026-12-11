@@ -31,7 +31,7 @@ use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::import_transfer::review_details;
-use ownhealth_core::documents::{StoredFile, classify_uploads, dispatch_classified_upload_in_zone};
+use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
@@ -184,31 +184,16 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     e.done()?;
     let profile = profile.unwrap_or_default();
 
-    let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
-    // never a refusal: a zone Postgres does not know, even by its current name, is no zone
-    let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
-    let mut stored = Vec::with_capacity(files.len());
-    for f in &files {
-        let blobs = rt.blobs.clone();
-        let path = f.path.clone();
-        let owner = BlobOwner::Profile(perm.profile.id);
-        let (sha256, size) = tokio::task::spawn_blocking(move || blobs.put_file(owner, &path))
-            .await
-            .map_err(|e| Error::Other(e.into()))?
-            .map_err(Error::from)?;
-        stored.push(StoredFile {
-            filename: f.filename.clone(),
-            sha256,
-            size: i64::try_from(size).unwrap_or(i64::MAX),
-        });
-    }
     use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
-    // Read the files before any profile lock, and once for every attempt below.
-    let kinds = classify_uploads(&rt.blobs, perm.profile.id, &stored).await?;
-    // A batch with a file no importer takes is refused before it waits for any lock.
+    // Read the files before any lock, once for every attempt below, from the spooled bytes the attempts
+    // land.
+    let mut kinds = Vec::with_capacity(files.len());
+    for f in &files {
+        kinds.push(ownhealth_core::documents::classify_spooled(&f.filename, &f.path).await?);
+    }
+    // A batch with a file no importer takes is refused before it stores anything or waits for any lock.
     if let Err(Error::Upload(m)) =
-        ownhealth_core::documents::refuse_uploads(stored.iter().map(|f| f.filename.as_str()), &kinds)
+        ownhealth_core::documents::refuse_uploads(files.iter().map(|f| f.filename.as_str()), &kinds)
     {
         return Err(Fail::Api(ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -216,106 +201,125 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             m,
         )));
     }
-    let hashes: Vec<&str> = stored.iter().map(|file| file.sha256.as_str()).collect();
-    let mut result = None;
-    for _ in 0..MAX_REASSIGN_RETRIES {
-        let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
-        let locked = lock_upload_profiles(&mut attempt, perm.profile.id, &hashes).await?;
-        // A removal of the same bytes (a duplicate arrival's, queued while a backup copied) may have run
-        // between storing a file and these locks, which it takes too. Under them, store again what it
-        // removed, from the spooled copy: the jobs below then name files that exist.
-        restage_removed(&rt.blobs, perm.profile.id, &stored, &files).await?;
-        let result_for_attempt = match dispatch_classified_upload_in_zone(
-            &mut attempt,
-            perm.profile.household_id,
-            perm.profile.id,
-            &stored,
-            &kinds,
-            zone.as_deref(),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(Error::Upload(m)) => {
-                return Err(Fail::Api(ApiError::new(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "unsupported_file",
-                    m,
-                )));
+    // Each attempt is a transaction of its own. It stages the files, then takes the upload's plan
+    // (`lock_upload_profiles`): the owner and the profiles of the studies it may restore, then the owner's
+    // copies of the files exclusively, which are the write claim the files land under, then its
+    // documents. A file claim comes after every profile in the lock order, so the claim is never taken
+    // before the plan. A removal queued for the same bytes before (a duplicate arrival's) waits for this
+    // upload, then sees its rows. An attempt whose studies moved to a profile it did not lock rolls back
+    // whole, claim and files' rows with it, and the next one lands the files again.
+    //
+    // The files land before the transaction that names them commits. When it does not (a file of the
+    // upload refused, the linked studies changing on every attempt, a failed commit), no row names them:
+    // their removal is queued after the rollback (`blobs::queue_uncommitted`), which keeps a copy another
+    // row holds.
+    let mut landing: Option<(Uuid, Uuid, Vec<String>)> = None;
+    let answer = async {
+        let mut done = None;
+        for _ in 0..MAX_REASSIGN_RETRIES {
+            let mut tx = rt.pool.begin().await?;
+            let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
+            // never a refusal: a zone Postgres does not know, even by its current name, is no zone
+            let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
+            let owner = BlobOwner::Profile(perm.profile.id);
+            let mut staged = Vec::with_capacity(files.len());
+            for f in &files {
+                let blobs = rt.blobs.clone();
+                let path = f.path.clone();
+                let one = tokio::task::spawn_blocking(move || blobs.stage(owner, std::fs::File::open(&path)?))
+                    .await
+                    .map_err(|e| Error::Other(e.into()))?
+                    .map_err(Error::from)?;
+                staged.push(one);
             }
-            Err(e) => return Err(e.into()),
-        };
-        // a report uploaded again brings back the studies retracted with it that the caller may change
-        let documents: Vec<Uuid> = result_for_attempt
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|i| i.get("document_id").and_then(Value::as_str))
-            .filter_map(|id| Uuid::parse_str(id).ok())
-            .collect();
-        let mut complete = true;
-        for document_id in documents {
-            if !crate::routes::documents::restore_studies(&mut attempt, principal, document_id, &locked).await? {
-                complete = false;
+            let hashes: Vec<String> = staged.iter().map(|one| one.sha256().to_string()).collect();
+            let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
+            let (locked, claim) = lock_upload_profiles(&mut tx, perm.profile.id, &hashes).await?;
+            // from here on the files may be on disk: a rollback below queues their removal
+            let shas = hashes.iter().map(|sha| (*sha).to_string()).collect();
+            landing = Some((perm.profile.household_id, perm.profile.id, shas));
+            let landed = ownhealth_core::blobs::land_all(claim, staged).await?;
+            let stored: Vec<StoredFile> = files
+                .iter()
+                .zip(landed)
+                .map(|(f, (sha256, size))| StoredFile {
+                    filename: f.filename.clone(),
+                    sha256,
+                    size: i64::try_from(size).unwrap_or(i64::MAX),
+                })
+                .collect();
+            let result = match dispatch_classified_upload_in_zone(
+                &mut tx,
+                perm.profile.household_id,
+                perm.profile.id,
+                &stored,
+                &kinds,
+                zone.as_deref(),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(Error::Upload(m)) => {
+                    return Err(Fail::Api(ApiError::new(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "unsupported_file",
+                        m,
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            // a report uploaded again brings back the studies retracted with it that the caller may change
+            let documents: Vec<Uuid> = result
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.get("document_id").and_then(Value::as_str))
+                .filter_map(|id| Uuid::parse_str(id).ok())
+                .collect();
+            let mut complete = true;
+            for document_id in documents {
+                if !crate::routes::documents::restore_studies(&mut tx, principal, document_id, &locked).await? {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                done = Some((tx, perm.profile.id, result));
                 break;
             }
+            tx.rollback().await?;
         }
-        if complete {
-            attempt.commit().await?;
-            result = Some(result_for_attempt);
-            break;
-        }
-        attempt.rollback().await?;
+        drop(files);
+        let (mut tx, profile_id, result) =
+            done.ok_or_else(|| Error::Lifecycle("The upload's linked studies changed repeatedly.".into()))?;
+        let shas: Vec<String> = result
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|i| i.get("sha256").and_then(Value::as_str).unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "import");
+        audit.actor_id = principal.user_id;
+        audit.tool = Some("POST /api/imports".into());
+        audit.profile_id = Some(profile_id);
+        audit.resource_type = Some("upload".into());
+        audit.resource_ids = Some(shas);
+        write_audit(&mut tx, &audit).await?;
+        tx.commit().await?;
+        Ok::<_, Fail>(Json(result))
     }
-    drop(files);
-    let result = result.ok_or_else(|| Error::Lifecycle("The upload's linked studies changed repeatedly.".into()))?;
-    let shas: Vec<String> = result
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|i| i.get("sha256").and_then(Value::as_str).unwrap_or_default().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "import");
-    audit.actor_id = principal.user_id;
-    audit.tool = Some("POST /api/imports".into());
-    audit.profile_id = Some(perm.profile.id);
-    audit.resource_type = Some("upload".into());
-    audit.resource_ids = Some(shas);
-    write_audit(&mut tx, &audit).await?;
-    tx.commit().await?;
-    Ok(Json(result))
-}
-
-/// Store again each file of `stored` that is gone from `profile`'s store, from its spool (`spools`
-/// follows `stored`). The caller holds the files' upload locks, so no removal runs meanwhile.
-async fn restage_removed(
-    blobs: &ownhealth_core::blobs::BlobStore,
-    profile: Uuid,
-    stored: &[StoredFile],
-    spools: &[Spool],
-) -> Result<(), Error> {
-    let owner = BlobOwner::Profile(profile);
-    for (file, spool) in stored.iter().zip(spools) {
-        if blobs.exists(owner, &file.sha256) {
-            continue;
-        }
-        let (store, path) = (blobs.clone(), spool.path.clone());
-        let (sha256, _) = tokio::task::spawn_blocking(move || store.put_file(owner, &path))
-            .await
-            .map_err(|e| Error::Other(e.into()))?
-            .map_err(Error::from)?;
-        if sha256 != file.sha256 {
-            return Err(Error::Lifecycle(
-                "A file of the upload changed while it was stored.".into(),
-            ));
-        }
+    .await;
+    if answer.is_err()
+        && let Some((household, profile, shas)) = &landing
+    {
+        ownhealth_core::blobs::queue_uncommitted(&rt.pool, *household, *profile, shas).await;
     }
-    Ok(())
+    answer
 }
 
 /// A job's filename, error and result, left out of what the caller is shown.

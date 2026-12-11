@@ -1711,6 +1711,55 @@ async fn the_same_file_sent_again_in_another_zone_before_its_job_runs_is_read_in
     Ok(())
 }
 
+/// The run reads the export's owner, then its peers. A move that commits between the two reads leaves
+/// the run with the owner it read and locks: the peer query asks for that owner's peers only, so the
+/// run never waits for a peer on the new owner, and answers "moved" after its check under the locks.
+#[tokio::test]
+async fn a_move_between_the_owner_read_and_the_peer_query_takes_no_peer_of_the_new_owner() -> R {
+    use futures::FutureExt;
+    use ownhealth_core::review_locks::BETWEEN_OWNER_AND_PEERS;
+    let env = Env::new().await?;
+    let (lucia, alex) = (env.fam.profile("lucia"), env.fam.profile("alex"));
+    let (_, a) = upload(&env, "lucia", "a.csv", &clarity_at(&every_5("2026-11-14", 11, 12))).await?;
+    assert_eq!(job(&env, a).await?.0, "done");
+    let (_, b) = upload(&env, "alex", "b.csv", &clarity_at(&every_5("2026-11-15", 11, 12))).await?;
+    assert_eq!(job(&env, b).await?.0, "done");
+    let named = |name: &'static str| {
+        sqlx::query_scalar::<_, Uuid>("select id from document where filename = $1")
+            .bind(name)
+            .fetch_one(&env.db.pool)
+    };
+    let (moved, peer) = (named("a.csv").await?, named("b.csv").await?);
+    // a deletion of Alex holds her export's row
+    let mut deleting = env.db.pool.begin().await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(peer)
+        .execute(&mut *deleting)
+        .await?;
+    // the export moves on to Alex after the run read Lucía as its owner, before it asks for peers
+    let pool = env.db.pool.clone();
+    let step = async move {
+        sqlx::query("update document set profile_id = $1 where id = $2")
+            .bind(alex)
+            .bind(moved)
+            .execute(&pool)
+            .await
+            .expect("the move commits");
+    };
+    *BETWEEN_OWNER_AND_PEERS.lock().expect("the hook") = Some((moved, step.boxed()));
+    let mut tx = env.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '3s'").execute(&mut *tx).await?;
+    let done = cgm_csv::import_cgm_csv_again(&mut tx, &env.blobs, moved, None, None, Some(lucia)).await;
+    tx.rollback().await?;
+    deleting.rollback().await?;
+    let unused = BETWEEN_OWNER_AND_PEERS.lock().expect("the hook").take();
+    assert!(unused.is_none(), "the run never reached its peer query");
+    let (summary, _) =
+        done.map_err(|e| anyhow::anyhow!("the run waited for a peer of the export's new owner: {e:?}"))?;
+    assert_eq!(summary.reasons.get("moved"), Some(&1));
+    Ok(())
+}
+
 /// A run queued for a profile the export has left locks the export's row alone, never the exports it
 /// would have as peers on the new owner: a deletion of the new owner holds that profile and locks its
 /// documents, and a peer lock taken without the profile first could wait for it while the deletion waits

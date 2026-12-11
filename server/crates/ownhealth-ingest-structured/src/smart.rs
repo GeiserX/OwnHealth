@@ -1100,7 +1100,7 @@ pub async fn pull_with(
         tx.rollback().await?;
         return Err(JobError::permanent(STOP_PROFILE_CHANGED));
     }
-    let (sha, size) = store_bytes(&ctx.blobs, BlobOwner::Profile(profile_id), bytes).await?;
+    let (sha, size) = store_bytes(&mut tx, &ctx.blobs, BlobOwner::Profile(profile_id), bytes).await?;
     let doc = create_document(
         &mut tx,
         &NewDocument {

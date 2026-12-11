@@ -284,7 +284,7 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         folder_name(&files[0].name, files.len())
     };
     let (blobs, owner) = (rt.blobs.clone(), BlobOwner::Profile(profile_id));
-    let (count, sha256, size) = tokio::task::spawn_blocking(move || -> Result<_, Fail> {
+    let (count, staged) = tokio::task::spawn_blocking(move || -> Result<_, Fail> {
         // The blocking task owns every input and the generated ZIP, even if the request ends.
         let (count, zip) = if let Some(path) = folder_path {
             let parts: Vec<_> = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
@@ -306,8 +306,8 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             })?;
             (count, zip)
         };
-        let (sha256, size) = blobs.put_file(owner, &zip.path).map_err(Error::from)?;
-        Ok((count, sha256, size))
+        let staged = blobs.stage(owner, std::fs::File::open(&zip.path).map_err(Error::from)?).map_err(Error::from)?;
+        Ok((count, staged))
     })
     .await
     .map_err(|e| Error::Other(e.into()))??;
@@ -321,6 +321,16 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             "The profile changed during the upload. Upload the disc again.",
         )));
     }
+    // the zip lands under the upload's claim, held exclusively until the row that names it commits, as
+    // the upload's own lock takes it (`review_locks::add_imaging_import`)
+    let (sha256, size) = ownhealth_core::blobs::land_all_claimed(
+        &mut tx,
+        BlobOwner::Profile(profile_id),
+        vec![staged],
+        ownhealth_core::blobs::ClaimMode::WriteAlone,
+    )
+    .await?
+    .remove(0);
     let recorded = upload::record(
         &mut tx,
         &rt.blobs,

@@ -15,12 +15,12 @@ use ownhealth_core::access::{
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::{
-    BlobOwner, BlobStore, REMOVE_UPLOAD_JOB, removal_lock, sha256_hex_to_bytes, try_remove_unheld_upload,
+    BlobOwner, BlobStore, ClaimMode, Claimed, REMOVE_UPLOAD_JOB, Removed, claim, claim_folders, holders,
+    remove_queued_upload, unlink_unheld,
 };
 use ownhealth_core::documents::{DROP_MOVED_JOB, Moved};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
 use ownhealth_core::keys;
-use ownhealth_core::lock_set::lock_blob_removal;
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -690,82 +690,18 @@ pub async fn set_identity(
 // ------------------------------------------------------------------- deletion ----
 
 /// Every column that names a blob by its sha256, with the condition that picks the rows profile `$1`
-/// owns. A blob is collected from those rows and deleted only when no row of any of these columns
-/// still names it. `tests/blob_columns_mirror.rs` fails when the schema has a blob column missing here
-/// and in [`HOUSEHOLD_BLOB_COLUMNS`].
-pub const BLOB_COLUMNS: &[(&str, &[&str], &str)] = &[
-    ("document", &["blob_sha256"], "profile_id = $1"),
-    (
-        "family_ancestor_document",
-        &["blob_sha256"],
-        "staged_profile_id = $1 and revoked_at is null",
-    ),
-    (
-        "document_page",
-        &["words_blob", "image_blob"],
-        "document_id in (select id from document where profile_id = $1)",
-    ),
-    (
-        "genome_dataset",
-        &[
-            "facts_blob",
-            "vcf_blob",
-            "tbi_blob",
-            "coverage_blob",
-            "gvcf_blob",
-            "gvcf_tbi_blob",
-            "sites_blob",
-            "sites_tbi_blob",
-        ],
-        "profile_id = $1",
-    ),
-    // the zip of a DICOM upload (a CD or a zip), kept so Orthanc can be rebuilt from it
-    ("imaging_import", &["zip_blob"], "profile_id = $1"),
-    (
-        "ocr_run",
-        &["words_blob"],
-        "document_id in (select id from document where profile_id = $1)",
-    ),
-    // The raw bytes an inbox handed us: a push or export of the profile's own source (Health Auto
-    // Export, Gadgetbridge), and what a household inbox (a shared mailbox, Paperless, the scanner
-    // folder) filed to the profile: an item the inbox routed to it (a mail with nothing to import keeps
-    // its .eml and no document), the item of one of its documents, the whole .eml of a mail released to
-    // it, a structured file of its household's inboxes whose document the importer made (only for an item
-    // that names no profile: rows older than migration 1249; an item that names someone else is theirs),
-    // and a file in the profile's folder of a scanner folder.
-    (
-        "source_item",
-        &["blob_sha256"],
-        "profile_id = $1 \
-         or source_id in (select id from source where profile_id = $1) \
-         or document_id in (select id from document where profile_id = $1) \
-         or quarantine_id in (select id from quarantine_item where released_document_ids \
-            && array(select id from document where profile_id = $1)) \
-         or (document_id is null and profile_id is null \
-            and blob_sha256 in (select blob_sha256 from document where profile_id = $1) \
-            and source_id in (select s.id from source s join profile p on p.household_id = s.household_id \
-            where p.id = $1 and s.profile_id is null)) \
-         or (source_id in (select s.id from source s join profile p on p.household_id = s.household_id \
-            where p.id = $1 and s.kind = 'folder') \
-            and starts_with(external_id, (select slug from profile where id = $1) || '/'))",
-    ),
-    // mail held on a profile's own mailbox, and mail a person released into the profile (its documents,
-    // or its item when nothing in it became a document)
-    (
-        "quarantine_item",
-        &["raw_blob"],
-        "source_id in (select id from source where profile_id = $1) \
-         or released_document_ids && array(select id from document where profile_id = $1) \
-         or id in (select quarantine_id from source_item where profile_id = $1 and quarantine_id is not null)",
-    ),
-];
+/// owns: the one list of `ownhealth_core::blobs`, which also says who holds a file
+/// (`blobs::holders`). A blob is collected from a deleted profile's rows and deleted only when no live row
+/// or job still names it. `tests/blob_columns_mirror.rs` fails when the schema has a blob column missing
+/// there and in [`HOUSEHOLD_BLOB_COLUMNS`].
+pub use ownhealth_core::blobs::BLOB_COLUMNS;
 
 /// The condition of `table` in [`BLOB_COLUMNS`].
 fn owned(table: &str) -> &'static str {
     BLOB_COLUMNS
         .iter()
-        .find(|(t, _, _)| *t == table)
-        .map_or("false", |(_, _, owned)| owned)
+        .find(|c| c.table == table)
+        .map_or("false", |c| c.owned)
 }
 
 /// The job that retries removing the files a profile delete could not remove at once.
@@ -791,8 +727,13 @@ async fn profile_tables(conn: &mut PgConnection) -> Result<Vec<String>> {
 
 async fn profile_blobs(conn: &mut PgConnection, profile_id: Uuid) -> Result<BTreeSet<Vec<u8>>> {
     let mut shas = BTreeSet::new();
-    for (table, cols, owned) in BLOB_COLUMNS {
-        let sql = format!("select unnest(array[{}]) from {table} where {owned}", cols.join(", "));
+    for c in BLOB_COLUMNS {
+        let sql = format!(
+            "select unnest(array[{}]) from {} where {}",
+            c.columns.join(", "),
+            c.table,
+            c.owned
+        );
         let rows: Vec<Option<Vec<u8>>> = sqlx::query_scalar(AssertSqlSafe(sql))
             .bind(profile_id)
             .fetch_all(&mut *conn)
@@ -804,20 +745,20 @@ async fn profile_blobs(conn: &mut PgConnection, profile_id: Uuid) -> Result<BTre
 
 /// Once a document's move committed: the copies of its files stored for the profile it left, unless
 /// a row of that profile still names the same bytes. A copy left behind would stay readable under the
-/// old profile's key after the new profile is deleted. Each check and removal holds the lock an upload
-/// of the same bytes to that profile takes, so an upload in flight keeps its file. Each removal waits
-/// only while no backup copies the files, taking that copy lock before the blob lock
-/// (`lock_set::lock_blob_removal`): the backup's snapshot may still show the document under the
-/// profile it left. While one copies, nothing more goes and the answer says so, so the job runs again
-/// after the copy instead of waiting for it. The move queues this as [`DROP_MOVED_JOB`].
+/// old profile's key after the new profile is deleted. Each check and removal holds the removal claim
+/// of that copy (`blobs::claim`), which waits for an upload of the same bytes to that profile, so an
+/// upload in flight keeps its file. A backup that copies the files now may still show the document
+/// under the profile it left: then nothing more goes and the answer says so, so the job runs again
+/// after the copy instead of waiting for it. So does a plain copy that another transaction claims. The
+/// move queues this as [`DROP_MOVED_JOB`].
 pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved: Moved) -> Result<Dropped> {
-    let profile_id = match moved.from {
-        BlobOwner::Profile(p) => p,
+    match moved.from {
+        BlobOwner::Profile(_) => {}
         // a document that had no profile: its item key was shredded with the move, and its folder
         // holds only that document's files
         BlobOwner::Pending(item) => {
             let mut tx = conn.begin().await?;
-            if !removal_lock(&mut tx, false).await? {
+            if !claim_folders(&mut tx).await? {
                 return Ok(Dropped::BackupCopying);
             }
             let blobs = blobs.clone();
@@ -828,17 +769,21 @@ pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved
             return Ok(Dropped::Gone(if gone { moved.shas.len() } else { 0 }));
         }
         BlobOwner::Reference => return Ok(Dropped::Gone(0)),
-    };
+    }
     let mut gone = 0;
     for sha in &moved.shas {
         let mut tx = conn.begin().await?;
-        if !lock_blob_removal(&mut tx, profile_id, sha, false).await? {
-            return Ok(Dropped::BackupCopying);
-        }
-        if !held_by(&mut tx, profile_id, sha).await? && blobs.drop_sealed(moved.from, sha)? {
-            gone += 1;
-        }
+        let removal = match claim(&mut tx, moved.from, sha, ClaimMode::Remove).await? {
+            Claimed::Remove(removal) => removal,
+            _ => return Ok(Dropped::BackupCopying),
+        };
+        let unlinked = unlink_unheld(&mut tx, blobs, &removal).await?;
         tx.commit().await?;
+        gone += usize::from(unlinked.gone);
+        // nobody holds the bytes now, and another transaction claims the plain copy: run again for it
+        if unlinked.plain_busy {
+            return Ok(Dropped::PlainBusy);
+        }
     }
     Ok(Dropped::Gone(gone))
 }
@@ -850,49 +795,8 @@ pub enum Dropped {
     Gone(usize),
     /// A backup copies the files now: nothing more went, and the job runs again after the copy.
     BackupCopying,
-}
-
-/// Whether a row of `profile_id` names the bytes `sha` (any blob column of [`BLOB_COLUMNS`]). Every
-/// removal of a profile's copy of some bytes asks this (the imaging upload release too).
-pub async fn held_by(conn: &mut PgConnection, profile_id: Uuid, sha: &str) -> Result<bool> {
-    let bytes = sha256_hex_to_bytes(sha)?;
-    for (table, cols, owned) in BLOB_COLUMNS {
-        let cond: Vec<String> = cols.iter().map(|c| format!("{c} = $2")).collect();
-        let sql = format!(
-            "select 1 from {table} where ({owned}) and ({}) limit 1",
-            cond.join(" or ")
-        );
-        let hit: Option<i32> = sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(profile_id)
-            .bind(&bytes)
-            .fetch_optional(&mut *conn)
-            .await?;
-        if hit.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether any row names the bytes `sha` (any blob column of [`BLOB_COLUMNS`], any owner).
-pub async fn still_referenced(conn: &mut PgConnection, sha: &[u8]) -> Result<bool> {
-    for (table, cols, _) in BLOB_COLUMNS {
-        let cond: Vec<String> = cols.iter().map(|c| format!("{c} = $1")).collect();
-        let live = if *table == "family_ancestor_document" {
-            "and revoked_at is null"
-        } else {
-            ""
-        };
-        let sql = format!("select 1 from {table} where ({}) {live} limit 1", cond.join(" or "));
-        let hit: Option<i32> = sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(sha)
-            .fetch_optional(&mut *conn)
-            .await?;
-        if hit.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    /// Nobody holds the bytes, but another transaction claims their plain copy: the job runs again.
+    PlainBusy,
 }
 
 /// What `delete_profile` removed: rows per table (only tables with rows) and the blob hashes nobody
@@ -1126,8 +1030,9 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     ownhealth_core::family::ancestors::prune_links(&mut *conn, &ancestors, household_id).await?;
     let mut orphans = Vec::new();
     for sha in candidates {
-        if !still_referenced(&mut *conn, &sha).await? {
-            orphans.push(hex::encode(sha));
+        let sha = hex::encode(sha);
+        if !holders(&mut *conn, None, &sha).await?.any {
+            orphans.push(sha);
         }
     }
     orphans.sort();
@@ -1195,7 +1100,7 @@ async fn unlink_job(ctx: JobContext, job: Job) -> HandlerResult {
     // a backup that copies the files now may still name every file of the profile: run again after its
     // copy, without holding a worker while it copies
     let mut tx = conn.begin().await?;
-    if !removal_lock(&mut tx, false).await.map_err(Error::from)? {
+    if !claim_folders(&mut tx).await? {
         return Err(backup_copying());
     }
     if let Some(p) = profile
@@ -1215,16 +1120,24 @@ async fn unlink_job(ctx: JobContext, job: Job) -> HandlerResult {
     if let Err(e) = ctx.blobs.sweep_unkeyed(&mut tx).await {
         tracing::warn!(error = %e, "removing sealed folders whose key is gone failed; the sweep tries again");
     }
+    let mut plain_busy = false;
     for sha in &shas {
-        let Ok(bytes) = sha256_hex_to_bytes(sha) else {
-            continue;
-        };
-        if still_referenced(&mut tx, &bytes).await? {
+        if ownhealth_core::blobs::sha256_hex(sha).is_err() {
             continue;
         }
-        match ctx.blobs.delete(owner, sha) {
-            Ok(true) => removed += 1,
-            Ok(false) => {}
+        // the deleted profile's copy, and the plain copy unless a writer of any owner claims the same
+        // bytes now; the holders are read under that claim
+        let removal = match claim(&mut tx, owner, sha, ClaimMode::RemoveForgotten).await? {
+            Claimed::Remove(removal) => removal,
+            _ => return Err(backup_copying()),
+        };
+        // Another writer or removal holds the plain copy's claim: it stays for now. That writer may roll
+        // back and that removal may have seen a row that is gone, so this job runs again for it.
+        match unlink_unheld(&mut tx, &ctx.blobs, &removal).await {
+            Ok(unlinked) => {
+                removed += i32::from(unlinked.gone);
+                plain_busy |= unlinked.plain_busy;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "blob delete failed again");
                 failed += 1;
@@ -1249,6 +1162,9 @@ async fn unlink_job(ctx: JobContext, job: Job) -> HandlerResult {
             "{failed} files, folders or keyring entries could not be removed yet"
         )));
     }
+    if plain_busy {
+        return Err(plain_claimed());
+    }
     Ok(Some(json!({"removed": removed})))
 }
 
@@ -1270,6 +1186,7 @@ async fn drop_moved_job(ctx: JobContext, job: Job) -> HandlerResult {
     match drop_moved_copies(&mut conn, &ctx.blobs, moved).await {
         Ok(Dropped::Gone(removed)) => Ok(Some(json!({"removed": removed}))),
         Ok(Dropped::BackupCopying) => Err(backup_copying()),
+        Ok(Dropped::PlainBusy) => Err(plain_claimed()),
         Err(e) => {
             tracing::warn!(error = %e, "removing a moved document's old copies failed");
             Err(JobError::retry(
@@ -1279,29 +1196,32 @@ async fn drop_moved_job(ctx: JobContext, job: Job) -> HandlerResult {
     }
 }
 
-/// [`REMOVE_UPLOAD_JOB`]: a duplicate arrival's copy that a backup kept from going. While a backup
-/// copies the files it runs again later, holding no worker meanwhile; a failure waits for the next
-/// attempt. The removal checks the holders again each time, and its result says whether a copy went:
-/// none does while a row of the profile holds the bytes again.
+/// [`REMOVE_UPLOAD_JOB`]: the copy of an upload whose reference a caller released (a duplicate arrival,
+/// a FIT import, an old push body). The job frees its dedupe key as it starts, so a release after this
+/// point queues the next pass. While a backup copies the files it runs again later, holding no worker
+/// meanwhile; a failure waits for the next attempt. The removal reads the holders again each time.
 async fn remove_upload_job(ctx: JobContext, job: Job) -> HandlerResult {
     let profile = job.uuid("profile_id")?;
     let Some(sha) = job.str("blob").filter(|s| !s.is_empty()).map(str::to_string) else {
         return Err(JobError::permanent("the job names no file"));
     };
     let mut conn = ctx.pool.acquire().await?;
+    // a transaction that holds nothing else: the removal claim waits only for writers of the copy. While
+    // a backup copies, the job keeps its dedupe key, so one removal per file waits in the queue.
     let removed = async {
         let mut tx = conn.begin().await?;
-        let removed = try_remove_unheld_upload(&mut tx, &ctx.blobs, profile, &sha).await?;
+        let ran = remove_queued_upload(&mut tx, &ctx.blobs, job.id, profile, &sha).await?;
         tx.commit().await?;
-        Ok::<_, Error>(removed)
+        Ok::<_, Error>(ran)
     }
     .await;
     match removed {
-        Ok(Some(removed)) => Ok(Some(json!({"removed": removed}))),
-        Ok(None) => Err(backup_copying()),
+        Ok(Removed::Done(removed)) => Ok(Some(json!({"removed": removed}))),
+        Ok(Removed::BackupCopying) => Err(backup_copying()),
+        Ok(Removed::PlainBusy) => Err(plain_claimed()),
         Err(e) => {
-            tracing::warn!(error = %e, "removing a duplicate upload's copy failed");
-            Err(JobError::retry("a duplicate upload's copy could not be removed yet"))
+            tracing::warn!(error = %e, "removing an upload's copy failed");
+            Err(JobError::retry("an upload's copy could not be removed yet"))
         }
     }
 }
@@ -1312,6 +1232,16 @@ fn backup_copying() -> JobError {
     JobError {
         waits: true,
         ..JobError::retry("a backup is copying the files; the removal runs again after it")
+    }
+}
+
+/// A removal job's answer while another transaction claims the plain copy it found unheld: a writer that
+/// may roll back, or a removal that saw a row now gone. It runs again later, without spending an
+/// attempt, so the plain copy is never left behind.
+fn plain_claimed() -> JobError {
+    JobError {
+        waits: true,
+        ..JobError::retry("another transaction claims the plain copy; the removal runs again after it")
     }
 }
 

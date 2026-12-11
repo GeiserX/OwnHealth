@@ -10,7 +10,7 @@ use std::io::{Cursor, Write};
 
 use common::{Env, R};
 use ownhealth_core::arrive::{Arrival, Arrived, arrive};
-use ownhealth_core::blobs::BlobOwner;
+use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB};
 use ownhealth_core::documents::{StoredFile, dispatch_upload, sniff};
 use ownhealth_core::jobs;
 use serde_json::{Value, json};
@@ -264,6 +264,7 @@ async fn a_garmin_zip_from_an_inbox_keeps_its_channel_and_releases_the_raw_blob(
         ..Arrival::new(env.fam.household_id, profile, "folder", &sha, archive.len() as i64)
     };
     let mut tx = c.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, profile, Some("garmin")).await?;
     let Arrived::Queued { job_id: Some(id), .. } = arrive(&mut tx, &env.blobs, &arrival).await? else {
         anyhow::bail!("first inbox arrival did not enqueue the import");
     };
@@ -296,20 +297,24 @@ async fn a_garmin_zip_from_an_inbox_keeps_its_channel_and_releases_the_raw_blob(
         ..arrival
     };
     let mut tx = c.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, profile, Some("garmin")).await?;
     assert_eq!(
         arrive(&mut tx, &env.blobs, &duplicate).await?,
         Arrived::Duplicate { document_id: doc }
     );
     tx.commit().await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?; // the queued removal of the copy runs
     assert!(!env.blobs.exists(owner, &sha), "duplicate stored the raw ZIP again");
 
     env.blobs.put_bytes(owner, &archive)?;
     let mut tx = c.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, profile, Some("garmin")).await?;
     assert_eq!(
         arrive(&mut tx, &env.blobs, &duplicate).await?,
         Arrived::AlreadySeen { document_id: Some(doc) },
     );
     tx.commit().await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?; // the queued removal of the copy runs
     assert!(
         !env.blobs.exists(owner, &sha),
         "a repeated inbox item stored the ZIP again"
@@ -332,6 +337,8 @@ async fn a_run_again_after_its_commit_returns_the_same_answer() -> R {
     assert_eq!(job.id, id);
     let handler = jobs::handler_for(&job.kind).expect("Garmin handler");
     let first = handler(env.ctx.clone(), job).await?.expect("Garmin result");
+    // the upload's removal job, queued by the import, runs; the Garmin job keeps its lease
+    jobs::drain(&env.ctx, "core", 5, Some(&[REMOVE_UPLOAD_JOB.to_string()])).await?;
     assert!(!env.blobs.exists(BlobOwner::Profile(env.fam.profile("lucia")), &sha));
 
     // The handler committed, but the worker stopped before completing its lease.
@@ -425,5 +432,99 @@ async fn an_archive_with_two_members_of_one_name_is_refused() -> R {
         "{error:?}"
     );
     assert!(steps(&env).await?.is_empty());
+    Ok(())
+}
+
+/// Backends of this test's database waiting for a lock.
+async fn lock_waiters(env: &Env) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
+    )
+    .fetch_one(&env.db.pool)
+    .await?)
+}
+
+/// Wait until `n` backends wait for a lock, or `done` says the one being waited for finished.
+async fn until_waiting(env: &Env, n: i64, done: impl Fn() -> bool) -> anyhow::Result<()> {
+    for _ in 0..500 {
+        if done() || lock_waiters(env).await? >= n {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    anyhow::bail!("nothing waited for a lock")
+}
+
+/// The three-way cycle of an arrival, an import that holds its export key, and a queued removal.
+/// An arrival of a Garmin archive used to claim its bytes first and ask for the export key after: it
+/// waited for an import that held the key, the import asked for the same file's claim behind a removal
+/// queued for it exclusively, and the removal waited for the arrival's claim (PostgreSQL 40P01). The
+/// arrival now takes the export key before it claims the bytes (`arrive::store_arrival`), so all three
+/// finish.
+#[tokio::test]
+async fn an_arrival_an_import_holding_its_key_and_a_removal_do_not_deadlock() -> R {
+    use ownhealth_core::blobs::{ClaimMode, Claimed, claim};
+    use ownhealth_core::lock_set::BlobMode;
+    let env = Env::new().await?;
+    let profile = env.fam.profile("lucia");
+    let owner = BlobOwner::Profile(profile);
+    let archive = zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?;
+    let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&archive));
+    // the import: it holds the profile's Garmin export key
+    let mut import = env.db.pool.begin().await?;
+    ownhealth_core::documents::lock_exports(&mut import, profile, "garmin").await?;
+    // the arrival of the same archive
+    let arrival = {
+        let (pool, blobs, archive, household) = (
+            env.db.pool.clone(),
+            env.blobs.clone(),
+            archive.clone(),
+            env.fam.household_id,
+        );
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await?;
+            let (sha, size) =
+                ownhealth_core::arrive::store_arrival(&mut tx, &blobs, profile, Some("garmin.zip"), archive).await?;
+            let arrived = arrive(
+                &mut tx,
+                &blobs,
+                &Arrival {
+                    filename: Some("garmin.zip"),
+                    ..Arrival::new(household, profile, "folder", &sha, i64::try_from(size)?)
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            anyhow::Ok(arrived)
+        })
+    };
+    until_waiting(&env, 1, || arrival.is_finished()).await?;
+    // a removal of the profile's copy of the same bytes, queued exclusively
+    let removal = {
+        let (pool, sha) = (env.db.pool.clone(), sha.clone());
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await?;
+            let claimed = matches!(
+                claim(&mut tx, owner, &sha, ClaimMode::Remove).await?,
+                Claimed::Remove(_)
+            );
+            tx.commit().await?;
+            anyhow::Ok(claimed)
+        })
+    };
+    until_waiting(&env, 2, || removal.is_finished()).await?;
+    // the import asks for the file's claim
+    let asked = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        ownhealth_core::lock_set::lock_blob(&mut import, profile, &sha, BlobMode::Shared),
+    )
+    .await;
+    let asked = asked.map_err(|_| anyhow::anyhow!("the import waited 20 s for the file's claim"))?;
+    asked.map_err(|e| anyhow::anyhow!("the import's claim failed: {e}"))?;
+    import.commit().await?;
+    let removed = tokio::time::timeout(std::time::Duration::from_secs(20), removal).await???;
+    assert!(removed, "the removal claimed the copy");
+    let arrived = tokio::time::timeout(std::time::Duration::from_secs(20), arrival).await???;
+    assert!(matches!(arrived, Arrived::Queued { .. }), "{arrived:?}");
     Ok(())
 }

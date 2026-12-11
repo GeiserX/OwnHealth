@@ -903,7 +903,7 @@ async fn delete_profile_now(rt: &Runtime, p: &Principal, profile_id: Uuid, slug:
     let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
     // A backup copying the files now may still name every file of the profile: then they all stay,
     // and the retry job removes them once the copy is done.
-    let guard = match removal_guard(rt).await {
+    let mut guard = match removal_guard(rt).await {
         Ok(g) => g,
         Err(e) => {
             tracing::warn!(error = %e, "could not take the blob removal lock: a job removes the files");
@@ -911,13 +911,35 @@ async fn delete_profile_now(rt: &Runtime, p: &Principal, profile_id: Uuid, slug:
         }
     };
     for sha in &result.blobs {
-        if guard.is_none() {
+        let Some(tx) = guard.as_mut() else {
             stuck.push(Value::from(sha.as_str()));
             continue;
-        }
-        match rt.blobs.delete(owner, sha) {
-            Ok(true) => removed += 1,
-            Ok(false) => {}
+        };
+        // the deleted profile's copy, and the plain copy unless a writer of any owner claims the same
+        // bytes now (`blobs::claim`)
+        let removal =
+            match ownhealth_core::blobs::claim(tx, owner, sha, ownhealth_core::blobs::ClaimMode::RemoveForgotten).await
+            {
+                Ok(ownhealth_core::blobs::Claimed::Remove(removal)) => removal,
+                Ok(_) => {
+                    stuck.push(Value::from(sha.as_str()));
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not claim a blob for removal: a job retries it");
+                    stuck.push(Value::from(sha.as_str()));
+                    continue;
+                }
+            };
+        // a row of another profile that came after the delete keeps the plain copy
+        match ownhealth_core::blobs::unlink_unheld(tx, &rt.blobs, &removal).await {
+            Ok(unlinked) => {
+                removed += usize::from(unlinked.gone);
+                // another writer or removal holds the plain copy's claim: the retry job comes back for it
+                if unlinked.plain_busy {
+                    stuck.push(Value::from(sha.as_str()));
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "blob delete failed: a job retries it");
                 stuck.push(Value::from(sha.as_str()));
@@ -1004,12 +1026,12 @@ async fn rewrite_keyring(rt: &Runtime) -> Result<(), ownhealth_core::Error> {
 }
 
 /// The removal side of the blob copy lock, in a transaction of its own: None while a backup copies
-/// the files (`blobs::removal_lock`).
+/// the files (`blobs::claim_folders`).
 async fn removal_guard(
     rt: &Runtime,
 ) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>, ownhealth_core::Error> {
     let mut tx = rt.pool.begin().await?;
-    let free = ownhealth_core::blobs::removal_lock(&mut tx, false).await?;
+    let free = ownhealth_core::blobs::claim_folders(&mut tx).await?;
     Ok(free.then_some(tx))
 }
 

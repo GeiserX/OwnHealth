@@ -24,7 +24,7 @@ pub mod pdf_password;
 
 use chrono::{DateTime, Utc};
 use mail_parser::MessageParser;
-use ownhealth_core::arrive::{Arrival, Arrived, arrive, store_bytes};
+use ownhealth_core::arrive::{Arrival, Arrived, arrive, export_of, lock_arrival, store_bytes};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::dedup::{record_item, seen_item};
 use ownhealth_core::documents::{NewDocument, create_document};
@@ -516,7 +516,7 @@ async fn arrive_bytes(
     bytes: Vec<u8>,
     derived_from: Option<Uuid>,
 ) -> Result<Arrived> {
-    let (sha, size) = store_bytes(blobs, BlobOwner::Profile(t.profile_id), bytes).await?;
+    let (sha, size) = store_bytes(&mut *conn, blobs, BlobOwner::Profile(t.profile_id), bytes).await?;
     arrive(
         conn,
         blobs,
@@ -635,7 +635,7 @@ async fn arrive_locked(
     let tried = passwords.len();
     let locked = part.bytes;
     let (unlock, locked) = blocking(move || Ok((pdf_password::unlock(&locked, &passwords)?, locked))).await?;
-    let (sha, size) = store_bytes(blobs, BlobOwner::Profile(t.profile_id), locked).await?;
+    let (sha, size) = store_bytes(&mut *conn, blobs, BlobOwner::Profile(t.profile_id), locked).await?;
     let original = create_document(
         &mut *conn,
         &NewDocument {
@@ -794,7 +794,7 @@ pub async fn ingest_message(
             }
             Routing::Quarantine { reason } => {
                 let id = Uuid::new_v4();
-                let (raw_sha, _) = store_bytes(blobs, BlobOwner::Pending(id), owned).await?;
+                let (raw_sha, _) = store_bytes(&mut *conn, blobs, BlobOwner::Pending(id), owned).await?;
                 out.quarantine_id = Some(hold(&mut *conn, id, source, &parsed, &raw_sha, reason).await?);
                 record_item(
                     &mut *conn,
@@ -810,8 +810,20 @@ pub async fn ingest_message(
             }
         },
     };
-    let (raw_sha, _) = store_bytes(blobs, BlobOwner::Profile(profile_id), owned.clone()).await?;
-    let parts = blocking(move || Ok(parse(&owned, true)?.parts)).await?;
+    // The account exports among the attachments take their export keys before any byte of the message
+    // is claimed (`arrive::lock_arrival`): the lock order puts export keys before file claims.
+    let (parts, exports, owned) = blocking(move || {
+        let parts = parse(&owned, true)?.parts;
+        let mut exports = std::collections::BTreeSet::new();
+        for part in &parts {
+            let name = part.filename.as_deref().unwrap_or("");
+            exports.extend(export_of(name, std::io::Cursor::new(&part.bytes[..]))?);
+        }
+        Ok((parts, exports, owned))
+    })
+    .await?;
+    lock_arrival(&mut *conn, profile_id, exports).await?;
+    let (raw_sha, _) = store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile_id), owned).await?;
     let target = Target {
         source,
         profile_id,
@@ -882,7 +894,7 @@ pub async fn hold_too_large(
         return Ok(out);
     }
     let id = Uuid::new_v4();
-    let (sha, _) = store_bytes(blobs, BlobOwner::Pending(id), owned).await?;
+    let (sha, _) = store_bytes(&mut *conn, blobs, BlobOwner::Pending(id), owned).await?;
     out.quarantine_id = Some(hold(&mut *conn, id, source, &parsed, &sha, "too_large").await?);
     record_item(&mut *conn, source.id, &ext, Some(&sha), None, out.quarantine_id, None).await?;
     Ok(out)
@@ -905,7 +917,8 @@ pub async fn release(
     profile_id: Uuid,
     allow_sender: bool,
 ) -> Result<MessageOutcome> {
-    let item = quarantine::lock_held(&mut *conn, quarantine_id).await?;
+    // the profile first, then the held item, as a profile delete takes them
+    let item = quarantine::lock_held(&mut *conn, quarantine_id, profile_id).await?;
     if item.reason == "too_large" {
         // only the header was downloaded: releasing it would import nothing and lose the message
         return Err(Error::Review(
@@ -1202,7 +1215,16 @@ async fn seed_demo(conn: &mut PgConnection, ctx: &mut ownhealth_core::demo::Demo
     let raw = demo_message();
     let blobs = ctx.blobs.clone();
     let id = Uuid::new_v4();
-    let sha = blocking(move || blobs.put_bytes(BlobOwner::Pending(id), &raw).map_err(Error::from)).await?;
+    let sha = blocking(move || {
+        blobs
+            .write_bytes(
+                &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
+                BlobOwner::Pending(id),
+                &raw,
+            )
+            .map_err(Error::from)
+    })
+    .await?;
     let source = ownhealth_core::sources::get_source(&mut *conn, source_id)
         .await?
         .ok_or_else(|| Error::NotFound("demo mailbox".into()))?;

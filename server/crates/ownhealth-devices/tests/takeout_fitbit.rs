@@ -806,13 +806,16 @@ async fn a_fitbit_zip_from_an_inbox_takes_its_own_lock_and_is_seen_once() -> R {
         .execute(&mut *tx)
         .await?;
     assert!(
-        arrive(&mut tx, &env.blobs, &arrival).await.is_err(),
-        "the arrival did not wait for the Fitbit lock"
+        ownhealth_core::arrive::lock_arrival(&mut tx, profile, Some("fitbit_takeout"))
+            .await
+            .is_err(),
+        "the arrival did not wait for the Fitbit lock before it claimed its bytes"
     );
     drop(tx);
     holder.rollback().await?;
 
     let mut tx = c.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, profile, Some("fitbit_takeout")).await?;
     let Arrived::Queued { job_id: Some(id), .. } = arrive(&mut tx, &env.blobs, &arrival).await? else {
         anyhow::bail!("the inbox arrival did not enqueue the import");
     };
@@ -840,11 +843,13 @@ async fn a_fitbit_zip_from_an_inbox_takes_its_own_lock_and_is_seen_once() -> R {
         ..arrival
     };
     let mut tx = c.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, profile, Some("fitbit_takeout")).await?;
     assert_eq!(
         arrive(&mut tx, &env.blobs, &duplicate).await?,
         Arrived::Duplicate { document_id: doc }
     );
     tx.commit().await?;
+    jobs::drain(&env.ctx, "core", 10, None).await?; // the queued removal of the copy runs
     assert!(!env.blobs.exists(owner, &sha), "the duplicate stored the raw ZIP again");
     Ok(())
 }

@@ -8,6 +8,12 @@ use serde_json::{Map, Value, json};
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// PostgreSQL's `lock_not_available`: a `NOWAIT` lock another transaction holds.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+/// The code of a change that met a lock it may not wait for; the client sends it again.
+pub const BUSY: &str = "busy";
+const BUSY_RETRY_SECONDS: u64 = 1;
+
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
@@ -85,6 +91,15 @@ impl From<Error> for ApiError {
                 "not_implemented",
                 format!("Not implemented yet: {what}."),
             ),
+            // a profile lock taken without waiting after a file claim (`lock_set`), that another
+            // transaction holds: the change rolled back whole, and the same request succeeds once that
+            // transaction ends
+            Error::Db(sqlx::Error::Database(d)) if d.code().as_deref() == Some(LOCK_NOT_AVAILABLE) => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                BUSY,
+                "Another change to this profile is running. Try again in a moment.",
+            )
+            .with("retry_after_s", json!(BUSY_RETRY_SECONDS)),
             other => {
                 tracing::error!(error = %other, "request failed");
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Internal error.")
@@ -111,6 +126,13 @@ impl IntoResponse for ApiError {
         detail.insert("code".into(), json!(self.code));
         detail.insert("message".into(), json!(self.message));
         detail.extend(*self.extra);
-        (self.status, Json(json!({ "detail": detail }))).into_response()
+        let mut response = (self.status, Json(json!({ "detail": detail }))).into_response();
+        if self.code == BUSY {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(BUSY_RETRY_SECONDS),
+            );
+        }
+        response
     }
 }

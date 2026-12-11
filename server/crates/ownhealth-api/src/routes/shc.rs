@@ -280,13 +280,20 @@ async fn receive_link(rt: &Runtime, caller: &Caller, profile: &str, form: LinkFo
             .map_err(|r| shl_refused(&r))?;
         // checked again right before the files are written under the profile: the grant may have
         // changed during the fetch, and a refusal here leaves nothing stored
-        {
+        let household = {
             let mut conn = rt.pool.acquire().await?;
             caller
                 .require(&mut conn, &chosen.to_string(), None, Some("import"))
-                .await?;
-        }
-        shl_receive::keep_all(&rt.blobs, chosen, files).await?
+                .await?
+                .profile
+                .household_id
+        };
+        let kept = shl_receive::keep_all(&rt.blobs, chosen, files).await?;
+        // no row names the kept files: their removal waits for the end of the round trip with the person
+        let mut tx = rt.pool.begin().await?;
+        shl_receive::expire_kept(&mut tx, household, chosen, &kept).await?;
+        tx.commit().await?;
+        kept
     } else {
         form.held
     };

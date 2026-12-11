@@ -19,7 +19,7 @@ use crate::access::{
     review_mcp_principal, review_mcp_principal_hint,
 };
 use crate::audit::{AuditEvent, write_audit};
-use crate::blobs::{BlobOwner, BlobStore, create_locked_private, upload_holders};
+use crate::blobs::{BlobOwner, BlobStore, create_locked_private, holders};
 use crate::jobs::{EnqueueOptions, JobError, enqueue, register_handler};
 use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer, Slot};
 use crate::review::{
@@ -816,13 +816,22 @@ impl Publication {
 
     async fn settle(&self, conn: &mut PgConnection, blobs: &BlobStore) -> Result<bool> {
         let mut tx = conn.begin().await?;
-        if !crate::lock_set::lock_blob_removal(&mut tx, self.profile_id, &self.sha, false).await? {
+        // the removal claim of the profile's copy: it waits for the copy's writers, and answers at once
+        // while a backup copies the files
+        let claimed = crate::blobs::claim(
+            &mut tx,
+            BlobOwner::Profile(self.profile_id),
+            &self.sha,
+            crate::blobs::ClaimMode::Remove,
+        )
+        .await?;
+        if !matches!(claimed, crate::blobs::Claimed::Remove(_)) {
             return Ok(false);
         }
         if Self::spool_path(blobs, self.spool)?.try_exists()? {
             return Ok(false);
         }
-        let (mine, _) = upload_holders(&mut tx, self.profile_id, &self.sha).await?;
+        let mine = holders(&mut tx, Some(self.profile_id), &self.sha).await?.mine;
         self.finish(blobs, mine)?;
         tx.commit().await?;
         Ok(true)
@@ -1314,8 +1323,8 @@ async fn approve_locked(
     let prepared = match (verified, proposer_permission) {
         (Ok(verified), Ok(proposer)) => {
             let sha = verified.upload.publication.sha.clone();
-            let existing = lock_upload_duplicate(conn, profile_id, &verified.upload.sha, &sha).await?;
-            Ok((verified, proposer, sha, existing))
+            let (existing, claim) = lock_upload_duplicate(conn, profile_id, &verified.upload.sha, &sha).await?;
+            Ok((verified, proposer, sha, existing, claim))
         }
         // Any verification error, an I/O error too, waits for the proposal's status: an approval that
         // committed meanwhile settled the upload, and this request is its replay.
@@ -1327,7 +1336,7 @@ async fn approve_locked(
         write_audit(conn, &event("mcp_change_accept_replay")).await?;
         return Ok(Vec::new());
     }
-    let (verified, proposer_permission, sha, existing) = prepared?;
+    let (verified, proposer_permission, sha, existing, claim) = prepared?;
     let VerifiedTransfer {
         transfer,
         key,
@@ -1398,7 +1407,7 @@ async fn approve_locked(
     write_audit(conn, &applied).await?;
     if visible {
         // Publish only after every decision write. The job for this exact spool is already durable.
-        blobs.land_reviewed(&upload.path.0, Slot::Profile(profile_id), &key, &upload.sha)?;
+        blobs.land_reviewed(&claim, &upload.path.0, Slot::Profile(profile_id), &key, &upload.sha)?;
     }
     Ok(Vec::new())
 }

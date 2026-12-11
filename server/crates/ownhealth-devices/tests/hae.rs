@@ -238,6 +238,12 @@ fn import(
     }
 }
 
+/// The removal jobs the pruned pushes queued (`blobs::queue_removal`), run to the end.
+async fn removals(env: &Env) -> anyhow::Result<usize> {
+    let kinds = [ownhealth_core::blobs::REMOVE_UPLOAD_JOB.to_string()];
+    Ok(ownhealth_core::jobs::drain(&env.ctx, "core", 10, Some(&kinds)).await?)
+}
+
 #[tokio::test]
 async fn a_day_bucket_resent_after_the_phone_changed_time_zone_stays_one_sample() -> R {
     let env = Env::new().await?;
@@ -336,13 +342,6 @@ async fn points_lost_to_an_unknown_unit_make_the_run_partial() -> R {
     Ok(())
 }
 
-/// Run the removals a prune queued: they run once the push commits.
-async fn run_removals(env: &Env) -> anyhow::Result<()> {
-    ownhealth_auth::household::register();
-    ownhealth_core::jobs::drain(&env.ctx, "core", 20, None).await?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn push_bodies_older_than_the_keep_window_are_removed() -> R {
     let env = Env::new().await?;
@@ -378,7 +377,7 @@ async fn push_bodies_older_than_the_keep_window_are_removed() -> R {
         .execute(&env.db.pool)
         .await?;
     import(&env, &source, &push(start() + Duration::hours(5))).await?;
-    run_removals(&env).await?;
+    removals(&env).await?;
     let kept: Vec<String> =
         sqlx::query_scalar("select encode(blob_sha256, 'hex') from source_item where source_id = $1 order by seen_at")
             .bind(source.id)
@@ -440,7 +439,7 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     // Alex's push expires first: his copy goes, Sam's stays
     age(mine.id).await?;
     import(&env, &mine, &push(start() + Duration::hours(4))).await?;
-    run_removals(&env).await?;
+    removals(&env).await?;
     assert!(
         !env.blobs.exists(owner(alex), &sha),
         "Alex's copy stayed after his last push went"
@@ -449,7 +448,7 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     // then Sam's: his copy goes too
     age(theirs.id).await?;
     import(&env, &theirs, &push(start() + Duration::hours(5))).await?;
-    run_removals(&env).await?;
+    removals(&env).await?;
     assert!(
         !env.blobs.exists(owner(sam), &sha),
         "Sam's copy stayed after his last push went"
@@ -478,7 +477,7 @@ async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
     let mut conn = env.db.pool.acquire().await?;
     let failed = hae::import_push(&mut conn, &env.blobs, &source, b"{").await;
     assert!(failed.is_err(), "a body that does not parse imported");
-    run_removals(&env).await?;
+    removals(&env).await?;
     let rows: i64 =
         sqlx::query_scalar("select count(*) from source_item where source_id = $1 and blob_sha256 = decode($2, 'hex')")
             .bind(source.id)

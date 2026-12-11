@@ -213,6 +213,151 @@ async fn removing_a_released_upload_waits_for_an_upload_of_the_same_bytes() -> R
     Ok(())
 }
 
+/// The backend pid of `conn`'s session.
+async fn backend(conn: &mut sqlx::PgConnection) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar("select pg_backend_pid()").fetch_one(conn).await?)
+}
+
+/// Whether a session waits for a lock `holder` holds, within three seconds.
+async fn waits_for(pool: &sqlx::PgPool, holder: i32) -> anyhow::Result<bool> {
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(pool)
+        .await?;
+        if waiting {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    Ok(false)
+}
+
+const BUNDLE: &[u8] = br#"{"resourceType": "Bundle", "type": "collection", "entry": []}"#;
+
+/// An arrival of a structured file claims its bytes before it reads them and holds the claim until it
+/// commits, as a PDF's arrival does: a removal of a released upload of the same bytes waits for it,
+/// then sees its import job, and the file stays.
+#[tokio::test]
+async fn a_removal_waits_for_the_arrival_of_a_structured_file() -> R {
+    use ownhealth_core::arrive::{Arrival, arrive};
+    use ownhealth_core::blobs::BlobOwner;
+    use sqlx::Connection;
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, alex) = (f.household_id, f.profile("alex"));
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), BUNDLE)?;
+    let mut a = db.pool.acquire().await?;
+    let mut arriving = a.begin().await?;
+    let arrival = Arrival {
+        filename: Some("bundle.json"),
+        ..Arrival::new(hh, alex, "folder", &sha, BUNDLE.len() as i64)
+    };
+    let arrived = arrive(&mut arriving, &blobs, &arrival).await?;
+    let holder = backend(&mut arriving).await?;
+    let removal = remove_released_upload(&mut c, &blobs, alex, &sha);
+    let commit = async {
+        let waited = waits_for(&db.pool, holder).await?;
+        arriving.commit().await?;
+        anyhow::Ok(waited)
+    };
+    let (removed, waited) = tokio::join!(removal, commit);
+    let waited = waited?;
+    removed?;
+    assert!(
+        blobs.exists(BlobOwner::Profile(alex), &sha),
+        "the removal deleted the file of an arrival it did not wait for ({arrived:?}, waited: {waited})"
+    );
+    Ok(())
+}
+
+/// An inbox writes the bytes under their claim, in the transaction that then files the arrival: a
+/// removal that runs between the write and the arrival waits for that transaction, so the arrival
+/// finds its file and the file stays.
+#[tokio::test]
+async fn a_removal_waits_between_an_inbox_write_and_its_arrival() -> R {
+    use ownhealth_core::arrive::{Arrival, arrive, store_bytes};
+    use ownhealth_core::blobs::BlobOwner;
+    use sqlx::Connection;
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, alex) = (f.household_id, f.profile("alex"));
+    let mut a = db.pool.acquire().await?;
+    let mut inbound = a.begin().await?;
+    let (sha, size) = store_bytes(&mut inbound, &blobs, BlobOwner::Profile(alex), BUNDLE.to_vec()).await?;
+    let holder = backend(&mut inbound).await?;
+    let removal = remove_released_upload(&mut c, &blobs, alex, &sha);
+    let filing = async {
+        let waited = waits_for(&db.pool, holder).await?;
+        let arrival = Arrival {
+            filename: Some("bundle.json"),
+            ..Arrival::new(hh, alex, "email", &sha, size as i64)
+        };
+        let arrived = arrive(&mut inbound, &blobs, &arrival).await;
+        inbound.commit().await?;
+        anyhow::Ok((waited, arrived))
+    };
+    let (removed, filed) = tokio::join!(removal, filing);
+    let (waited, arrived) = filed?;
+    removed?;
+    let arrived = arrived.map_err(|e| anyhow::anyhow!("the arrival lost its file (waited: {waited}): {e}"))?;
+    assert!(
+        blobs.exists(BlobOwner::Profile(alex), &sha),
+        "the removal deleted the file an inbox had written ({arrived:?}, waited: {waited})"
+    );
+    Ok(())
+}
+
+/// In a store that does not seal, every profile reads one plain copy of the bytes. A removal of one
+/// profile's released upload leaves that copy while a writer of another profile claims the same bytes,
+/// and never waits for that writer.
+#[tokio::test]
+async fn a_removal_leaves_the_plain_copy_another_profile_s_writer_claims() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use sqlx::Connection;
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, alex, lucia) = (f.household_id, f.profile("alex"), f.profile("lucia"));
+    let bytes = b"%PDF synthetic plain report";
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+    // Lucía's upload of the same bytes files its document and holds its claim until it commits.
+    let mut u = db.pool.acquire().await?;
+    let mut upload = u.begin().await?;
+    blobs.put_bytes(BlobOwner::Profile(lucia), bytes)?;
+    create_document(
+        &mut upload,
+        &NewDocument::upload(hh, Some(lucia), &sha, "application/pdf", bytes.len() as i64),
+    )
+    .await?;
+    let removed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        remove_released_upload(&mut c, &blobs, alex, &sha),
+    )
+    .await;
+    upload.commit().await?;
+    removed
+        .map_err(|_| anyhow::anyhow!("the removal waited for a writer of another profile"))?
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert!(
+        blobs.exists(BlobOwner::Profile(lucia), &sha),
+        "the removal of Alex's upload deleted the plain copy Lucía's upload had just filed"
+    );
+    Ok(())
+}
+
 /// A document row of `profile` naming bytes of its own, for a page to hang from.
 async fn bare_document(
     c: &mut sqlx::PgConnection,
@@ -529,7 +674,7 @@ enum LegacyLink {
     UnfiledDocument,
 }
 
-/// A legacy inbox item reads its raw file as the profile `blobs::HOLDERS` resolves for it. When the
+/// A legacy inbox item reads its raw file as the profile `blobs::BLOB_COLUMNS` resolves for it. When the
 /// document it resolves through moves, the profile it resolves to after the move gets that file too,
 /// read from the profile it resolved to before. A later duplicate arrival for the profile it left
 /// releases that profile's copy, and the inbox item can still read its file.

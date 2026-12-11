@@ -53,6 +53,8 @@ ownhealth-rules = { workspace = true, features = ["testing"] }
 chrono.workspace = true
 # tests/langs.rs scans the sources for a renderer that picks es or en by hand
 regex.workspace = true
+# tests/review_lock_guard.rs parses the SQL of every literal with PostgreSQL's own parser
+pg_query.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 uuid.workspace = true

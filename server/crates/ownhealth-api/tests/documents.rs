@@ -1375,6 +1375,9 @@ async fn assign_opposite_direction_cgm_moves_never_deadlock_on_advisory_export_l
     )
     .await?
     .id;
+    // each document in a transaction of its own: one that claims Alex's file locks no other profile
+    tx.commit().await?;
+    let mut tx = a.rt.pool.begin().await?;
     let sha_b =
         a.rt.blobs
             .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(lucia), b"cgm-b-bytes")?;

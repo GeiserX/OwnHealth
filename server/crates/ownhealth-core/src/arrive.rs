@@ -1,11 +1,17 @@
 //! "A document arrives": the one entry point every inbox calls (email, watched folder, Paperless,
 //! share target, iOS Shortcut), ingestion.md 2 and 3.
 //!
-//! The bytes are already in the blob store (`store_bytes`). `arrive` then runs, in the caller's
-//! transaction:
+//! The bytes are already in the blob store, landed under the caller's write claim in the same
+//! transaction (`store_arrival`, `store_bytes`, `blobs::land_claimed`). An account export (a Garmin,
+//! Strava or Fitbit archive) also needs its export key, which the caller takes before the claim
+//! (`export_of`, `lock_arrival`): a file claim comes after every export key in the lock order
+//! (`lock_set`). `arrive` then runs, in that transaction:
 //!
-//! 1. the source's own id (Message-ID, Paperless id, path) seen before: stop (`AlreadySeen`);
-//! 2. sniff the kind; a kind nobody imports is remembered and listed, not processed (`Unsupported`);
+//! 1. the source's own id (Message-ID, Paperless id, path) seen before: stop (`AlreadySeen`), and when
+//!    the earlier copy was released, queue the removal of this one (`blobs::queue_removal`);
+//! 2. claim the bytes for writing (`blobs::claim`) and read them under the claim, so no removal can
+//!    take the file between this read and the commit of the rows that name it;
+//!    then sniff the kind; a kind nobody imports is remembered and listed, not processed (`Unsupported`);
 //! 3. exact file hash for the profile: one more `document_source` row on the existing document, stop
 //!    (`Duplicate`);
 //! 4. enqueue the importer: `import.pdf` for PDFs and images (classify, text layer first, OCR or
@@ -20,7 +26,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::blobs::{BlobOwner, BlobStore, remove_unheld_upload_or_defer, sha256_hex_to_bytes};
+use crate::blobs::{BlobOwner, BlobStore, ClaimMode, claim, land_claimed, queue_removal, sha256_hex_to_bytes};
 use crate::dedup::{record_item, seen_item};
 use crate::documents::{NewDocument, UploadKind, create_document, job_kind, mime, projected_export, sniff_reader};
 use crate::error::{Error, Result};
@@ -86,16 +92,80 @@ pub enum Arrived {
     Unsupported { kind: UploadKind },
 }
 
-/// Put `owner`'s bytes in the blob store off the async runtime. Returns `(sha256 hex, size)`.
-pub async fn store_bytes(blobs: &BlobStore, owner: BlobOwner, data: Vec<u8>) -> Result<(String, u64)> {
-    let blobs = blobs.clone();
-    tokio::task::spawn_blocking(move || {
-        let n = data.len() as u64;
-        blobs.put_bytes(owner, &data).map(|sha| (sha, n))
-    })
-    .await
-    .map_err(|e| Error::Other(anyhow::anyhow!("blob write task failed: {e}")))?
-    .map_err(Error::from)
+/// The export kind an arrival of these bytes imports as (`garmin`, `strava`, `fitbit_takeout`), read
+/// the way `arrive` reads them. Only zip archives are exports.
+pub fn export_of(filename: &str, reader: impl std::io::Read + std::io::Seek) -> Result<Option<&'static str>> {
+    Ok(projected_export(sniff_reader(filename, reader)?))
+}
+
+/// Take the export keys of arrivals to `profile`, under the profile row in share mode, before the
+/// transaction claims their bytes: the lock order puts export keys before file claims, so an import
+/// that holds its key and asks for the claim of the same file cannot wait for this transaction while
+/// it waits for that import. `arrive` then finds the key held and never waits for it.
+pub async fn lock_arrival<'f>(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    exports: impl IntoIterator<Item = &'f str>,
+) -> Result<()> {
+    let mut set = crate::lock_set::LockSet::new();
+    let mut any = false;
+    for flag in exports {
+        set.export(profile, flag);
+        any = true;
+    }
+    if any {
+        set.profile(profile, crate::lock_set::RowMode::Share)
+            .acquire(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// [`lock_arrival`] for an item of a source that names it (`source_item.external_id`): an item the
+/// source handed over before arrives as `AlreadySeen`, which reads no export key, so it takes none and
+/// never waits for a running import. A source item is never forgotten while its source lives, so
+/// `arrive` finds it seen too.
+pub async fn lock_arrival_unless_seen<'f>(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    source_id: Uuid,
+    external_id: &str,
+    exports: impl IntoIterator<Item = &'f str>,
+) -> Result<()> {
+    if seen_item(&mut *conn, source_id, external_id).await?.is_some() {
+        return Ok(());
+    }
+    lock_arrival(conn, profile, exports).await
+}
+
+/// Store bytes that arrive for `profile`: their export key first (`lock_arrival`), then the bytes under
+/// this transaction's write claim (`store_bytes`). Returns `(sha256 hex, size)`.
+pub async fn store_arrival(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile: Uuid,
+    filename: Option<&str>,
+    data: Vec<u8>,
+) -> Result<(String, u64)> {
+    let export = export_of(filename.unwrap_or(""), std::io::Cursor::new(&data[..]))?;
+    lock_arrival(&mut *conn, profile, export).await?;
+    store_bytes(conn, blobs, BlobOwner::Profile(profile), data).await
+}
+
+/// Put `owner`'s bytes in the blob store, in the transaction whose rows will name them: they are staged
+/// off the async runtime, then land under this transaction's write claim (`blobs::land_claimed`), which
+/// holds until it ends. Returns `(sha256 hex, size)`.
+pub async fn store_bytes(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    owner: BlobOwner,
+    data: Vec<u8>,
+) -> Result<(String, u64)> {
+    let store = blobs.clone();
+    let staged = tokio::task::spawn_blocking(move || store.stage(owner, &data[..]))
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("blob write task failed: {e}")))??;
+    land_claimed(conn, owner, staged).await
 }
 
 async fn sniff_blob(blobs: &BlobStore, owner: BlobOwner, sha256: &str, filename: String) -> Result<UploadKind> {
@@ -125,7 +195,7 @@ async fn remember(conn: &mut PgConnection, a: &Arrival<'_>, document_id: Option<
 
 /// A previously imported account export can match the next arrival by its raw hash, even when its
 /// new inbox ID differs. The original archive has already been released, so release this copy too.
-async fn export_duplicate(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>) -> Result<Option<Arrived>> {
+async fn export_duplicate(conn: &mut PgConnection, a: &Arrival<'_>) -> Result<Option<Arrived>> {
     let (Some(source), Some(ext)) = (a.source_id, a.external_id) else {
         return Ok(None);
     };
@@ -155,23 +225,23 @@ async fn export_duplicate(conn: &mut PgConnection, blobs: &BlobStore, a: &Arriva
     .bind(hash)
     .execute(&mut *conn)
     .await?;
-    remove_unheld_upload_or_defer(conn, blobs, a.household_id, a.profile_id, a.sha256).await?;
+    queue_removal(conn, a.household_id, a.profile_id, a.sha256).await?;
     Ok(Some(match document_id {
         Some(document_id) => Arrived::Duplicate { document_id },
         None => Arrived::AlreadySeen { document_id: None },
     }))
 }
 
-/// An export kind's key of `profile`, under the profile row in share mode, as an upload takes them. A
-/// duplicate arrival then removes its raw copy with an exclusive file lock, which the lock order takes
-/// under the profile row once the transaction holds another lock. That removal never waits for a backup
-/// while it holds these: it queues itself instead (`blobs::remove_unheld_upload_or_defer`).
-async fn lock_export(conn: &mut PgConnection, profile: Uuid, flag: &str) -> Result<()> {
-    crate::lock_set::LockSet::new()
-        .profile(profile, crate::lock_set::RowMode::Share)
-        .export(profile, flag)
-        .acquire(conn)
-        .await?;
+/// The export key of `profile` that the caller took before it claimed the bytes (`lock_arrival`). This
+/// transaction already claims them, so it never waits for the key here: a key it does not hold is an
+/// error, not a wait. A duplicate arrival queues the removal of its raw copy (`blobs::queue_removal`):
+/// it holds a write claim of the bytes, and the removal runs in a transaction of its own.
+async fn require_export(conn: &mut PgConnection, profile: Uuid, flag: &str) -> Result<()> {
+    if !crate::lock_set::holds_export(conn, profile, flag).await? {
+        return Err(Error::Other(anyhow::anyhow!(
+            "a {flag} export arrived without its export key: take it before the bytes (arrive::lock_arrival)"
+        )));
+    }
     Ok(())
 }
 
@@ -183,39 +253,29 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
     if let (Some(source_id), Some(ext)) = (a.source_id, a.external_id)
         && let Some(item) = seen_item(&mut *conn, source_id, ext).await?
     {
+        // The earlier copy was released, and storing this arrival put it back: its removal reads the
+        // holders again in a job of its own, after this transaction.
         if item.raw_released_at.is_some()
             && item.profile_id == Some(a.profile_id)
             && item.blob_sha256.as_deref() == Some(sha256_hex_to_bytes(a.sha256)?.as_slice())
         {
-            let kind = sniff_blob(
-                blobs,
-                BlobOwner::Profile(a.profile_id),
-                a.sha256,
-                a.filename.unwrap_or("").into(),
-            )
-            .await;
-            match kind {
-                Ok(kind) => {
-                    if let Some(flag) = projected_export(kind) {
-                        lock_export(&mut *conn, a.profile_id, flag).await?;
-                    }
-                    remove_unheld_upload_or_defer(&mut *conn, blobs, a.household_id, a.profile_id, a.sha256).await?;
-                }
-                Err(Error::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
+            queue_removal(&mut *conn, a.household_id, a.profile_id, a.sha256).await?;
         }
         return Ok(Arrived::AlreadySeen {
             document_id: item.document_id,
         });
     }
+    // Every branch below writes a row that names the bytes: claim them first, then read them, so the
+    // file this read finds stays until the rows commit. A file a removal took before the claim is not
+    // found here, and nothing names it.
+    claim(&mut *conn, BlobOwner::Profile(a.profile_id), a.sha256, ClaimMode::Write).await?;
     let filename = a.filename.unwrap_or("").to_string();
     let kind = sniff_blob(blobs, BlobOwner::Profile(a.profile_id), a.sha256, filename.clone()).await?;
     if let Some(flag) = projected_export(kind) {
         // Hold the import's lock while registering the raw hash, so a duplicate arrival that
         // shares the running job cannot register a new holder after that job releases the hash.
-        lock_export(&mut *conn, a.profile_id, flag).await?;
-        if let Some(duplicate) = export_duplicate(&mut *conn, blobs, a).await? {
+        require_export(&mut *conn, a.profile_id, flag).await?;
+        if let Some(duplicate) = export_duplicate(&mut *conn, a).await? {
             return Ok(duplicate);
         }
     }

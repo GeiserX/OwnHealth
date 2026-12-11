@@ -1091,7 +1091,7 @@ async fn apple_health_import_and_an_upload_of_its_files_meet_at_the_profile() ->
             .execute(&mut *tx)
             .await?;
         let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        ownhealth_core::review_locks::lock_upload_profiles(&mut tx, alex, &files).await?;
+        let _ = ownhealth_core::review_locks::lock_upload_profiles(&mut tx, alex, &files).await?;
         tx.commit().await?;
         Ok::<_, anyhow::Error>(())
     });
