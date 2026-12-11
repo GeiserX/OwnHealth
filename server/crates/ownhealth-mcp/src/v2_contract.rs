@@ -139,7 +139,7 @@ pub fn can_discover(spec: &ToolSpec, profiles: &[Permission], legacy_scopes: &Sc
     if crate::tools::imports::is_transfer(spec.name) {
         return profiles
             .iter()
-            .any(ownhealth_core::documents::import_transfer::TransferAccess::can_stage_document);
+            .any(ownhealth_core::documents::import_transfer::TransferAccess::can_stage_mcp_import);
     }
     if spec.is_v2() {
         profiles

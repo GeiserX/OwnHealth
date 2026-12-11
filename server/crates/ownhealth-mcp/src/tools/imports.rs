@@ -5,8 +5,9 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::NaiveDate;
 use ownhealth_core::Error;
+use ownhealth_core::derived_wearables as daily;
 use ownhealth_core::documents::import_transfer::{
-    self, BeginImport, CHUNK_BYTES_MAX, DOCUMENT_BYTES_MAX, DocumentFormat, FHIR_BYTES_MAX, FILE_BYTES_MAX, ImportKind,
+    self, BeginImport, CHUNK_BYTES_MAX, DOCUMENT_BYTES_MAX, DocumentFormat, FHIR_BYTES_MAX, FILE_BYTES_MAX,
     TransferAccess, TransferError, TransferStatus, VerifiedImport,
 };
 use ownhealth_core::mcp_receipts::{Receipt, ReceiptKey, TokenLock, lock_token};
@@ -27,8 +28,8 @@ fn begin_schema() -> Value {
         "properties": {
             "profile": v2::id_schema(),
             "request_id": uuid_schema(),
-            "purpose": {"const": "document"},
-            "format": {"enum": ["pdf", "image", "fhir_json", "fhir_ndjson", "ccda"],
+            "purpose": {"enum": ["document", daily::KIND]},
+            "format": {"enum": ["pdf", "image", "fhir_json", "fhir_ndjson", "ccda", daily::FORMAT],
                        "description": "Use image for a PNG or JPEG file."},
             "filename": {"type": "string", "minLength": 1, "maxLength": 255,
                          "description": "Base filename with extension."},
@@ -86,7 +87,7 @@ const fn spec(
         title,
         description,
         input_schema,
-        any_scope: &["read:records"],
+        any_scope: &["read:records", "read:wearables"],
         all_scopes: &["write:propose"],
         profile_bound: true,
         read_only,
@@ -95,19 +96,20 @@ const fn spec(
 
 pub static BEGIN: ToolSpec = spec(
     "begin_import",
-    "Start a document import",
-    "Reserve encrypted staging for a document file that you will send as bytes. \
-     Set purpose to document and supply the filename, format, byte length and SHA-256. \
+    "Start a file import",
+    "Reserve encrypted staging for a document or daily wearable CSV. \
+     Use purpose document with a document format, or wearable_derived_import with wearable_daily_csv. \
+     Supply the filename, byte length and SHA-256. \
      Use transfer_id with append_import_chunk. Staging expires after 24 hours. \
      Each token can have four open transfers, including those waiting for review. \
-     Requires an import role, read:records and write:propose on the profile.",
+     Requires an import role and write:propose, plus read:records for documents or read:wearables for CSV.",
     begin_schema,
     false,
 );
 
 pub static APPEND: ToolSpec = spec(
     "append_import_chunk",
-    "Send a document chunk",
+    "Send a file chunk",
     "Send a base64 chunk at the next byte offset. Use a new request_id for each chunk and reuse it \
      when retrying that chunk. The response gives the next offset and says when all bytes are present.",
     append_schema,
@@ -116,7 +118,7 @@ pub static APPEND: ToolSpec = spec(
 
 pub static SUBMIT: ToolSpec = spec(
     "submit_import",
-    "Send a document for review",
+    "Send a file for review",
     "Verify the staged file's format, length and SHA-256 and send it to Import & review. \
      Retrying returns the same proposal. Use a new request_id to get the current review state. \
      A reviewer must approve the file before it enters the document store.",
@@ -126,7 +128,7 @@ pub static SUBMIT: ToolSpec = spec(
 
 pub static STATUS: ToolSpec = spec(
     "get_import_status",
-    "Check a document import",
+    "Check a file import",
     "Check a transfer you started with this token. A staging transfer reports the next byte offset. \
      A submitted transfer reports whether it is queued for review, accepted or rejected. \
      An unsubmitted transfer returns unknown after 24 hours.",
@@ -186,15 +188,19 @@ fn transfer_error(error: TransferError) -> super::Fail {
         ),
         TransferError::Unsupported => (
             "bad_input",
-            "Set format to pdf, image (PNG or JPEG), fhir_json, fhir_ndjson or ccda and send matching bytes.",
+            "Set format to pdf, image (PNG or JPEG), fhir_json, fhir_ndjson, ccda or wearable_daily_csv and send matching bytes.",
         ),
+        TransferError::DailyCsv(issue) => {
+            return ToolError::fix("bad_input", issue.to_string(), "Use the Wearables daily CSV template.").into();
+        }
+        TransferError::ProviderTerms => ("vendor_terms", "Import the file in the Wearables page."),
         TransferError::Submitted => ("bad_input", "Check the submitted transfer with get_import_status."),
     };
     ToolError::fix(code, error.to_string(), fix).into()
 }
 
 async fn access(conn: &mut PgConnection, token: Uuid, profile: Uuid) -> ToolResult<TransferAccess> {
-    TransferAccess::for_document_token(conn, token, profile)
+    TransferAccess::for_mcp_token(conn, token, profile)
         .await
         .map_err(|error| transfer_error(error.into()))
 }
@@ -203,6 +209,7 @@ async fn access(conn: &mut PgConnection, token: Uuid, profile: Uuid) -> ToolResu
 struct Declaration {
     filename: String,
     format: DocumentFormat,
+    purpose: String,
     bytes: i64,
     sha256: String,
 }
@@ -362,12 +369,20 @@ pub(super) async fn write(
         None => {
             let input: Declaration =
                 serde_json::from_value(Value::Object(call.args.clone())).map_err(|_| v2::bad_input())?;
+            let kind = input.format.kind();
+            let expected_purpose = match kind {
+                import_transfer::ImportKind::WearableDerivedImport => daily::KIND,
+                _ => "document",
+            };
+            if input.purpose != expected_purpose {
+                return Err(field_error("purpose and format must describe the same file kind.").into());
+            }
             let staged = import_transfer::begin_document(
                 call.conn,
                 &call.rt.blobs,
                 &access,
                 BeginImport {
-                    kind: ImportKind::Document,
+                    kind,
                     filename: &input.filename,
                     bytes: input.bytes,
                     sha256: &input.sha256,

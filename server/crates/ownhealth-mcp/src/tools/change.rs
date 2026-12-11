@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 use super::{Call, ToolResult};
 
+#[path = "wearables_change.rs"]
+mod wearables;
+
 pub struct ChangeContext<'a> {
     pub principal: &'a Principal,
     pub permission: &'a Permission,
@@ -87,6 +90,7 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
     domains.insert("family_edge", &super::family_records::EDGE_DOMAIN);
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
     domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);
+    domains.insert(ownhealth_core::derived_wearables::DAY_KIND, &wearables::DAY);
     RwLock::new(domains)
 });
 
@@ -544,6 +548,18 @@ pub(crate) async fn review_documents_open(
         .checked_sub(detach_count)
         .map(|start| &change.required_documents[start..]);
     for &doc in &change.required_documents {
+        if change.draft.record_kind == ownhealth_core::derived_wearables::DAY_KIND {
+            let active: bool = sqlx::query_scalar(
+                "select exists(select 1 from document where id = $1 and profile_id = $2 and status = 'active')",
+            )
+            .bind(doc)
+            .bind(permission.profile.id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !active {
+                return Ok(false);
+            }
+        }
         if required_document_opens(&mut *conn, permission, doc).await? {
             continue;
         }

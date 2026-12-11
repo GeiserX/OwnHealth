@@ -152,6 +152,16 @@ fn requires_provider_gate(kind: Option<&str>, has_document: bool, facts: &[Map<S
             .any(|fact| fact.get("table").and_then(Value::as_str) == Some("observation"))
 }
 
+fn csv_line(resolved: &ResolvedSrc) -> Option<u32> {
+    resolved
+        .src
+        .get("import_ref")?
+        .as_str()?
+        .strip_prefix("csv:line:")?
+        .parse()
+        .ok()
+}
+
 async fn authorize_source(
     conn: &mut PgConnection,
     principal: &Principal,
@@ -187,6 +197,15 @@ async fn authorize_source(
         }
     }
     let kind = resolved.src.get("kind").and_then(Value::as_str);
+    if csv_line(&resolved).is_some()
+        && (!perm.has("read:wearables")
+            || resolved
+                .document
+                .as_ref()
+                .is_none_or(|d| d["status"] != "active" || uuid_of(d.get("profile_id")) != Some(profile_id)))
+    {
+        return Err(unknown().into());
+    }
     if requires_provider_gate(kind, resolved.document.is_some(), &resolved.facts) {
         // Device and proposal citations also require file access. Other citations use the
         // source's category and page-text checks below.
@@ -357,6 +376,10 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                 "status": d.get("status").cloned().unwrap_or(Value::Null),
             }),
         );
+    }
+    if let Some(line) = csv_line(&resolved) {
+        data.insert("status".into(), json!("current"));
+        data.insert("location".into(), json!({"row": line}));
     }
     if let Some(p) = src.get("page_no").filter(|p| !p.is_null()) {
         let bbox: Vec<Value> = src

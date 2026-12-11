@@ -411,11 +411,12 @@ pub async fn priority(conn: &mut PgConnection, profile_id: Uuid, metric: &str) -
 
 /// `priority`, each source with its default rank, or None when the source_priority row places it.
 async fn order(conn: &mut PgConnection, profile_id: Uuid, metric: &str) -> Result<Vec<(i16, Option<i32>)>> {
-    let sources: Vec<(i16, Option<String>)> =
-        sqlx::query_as("select id, device from wearable_source where profile_id = $1 order by id")
-            .bind(profile_id)
-            .fetch_all(&mut *conn)
-            .await?;
+    let sources: Vec<(i16, Option<String>)> = sqlx::query_as(
+        "select id, device from wearable_source where profile_id = $1 and provider <> 'derived_csv' order by id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
     let explicit: Vec<i16> =
         sqlx::query_scalar("select source_ids from source_priority where profile_id = $1 and metric = $2")
             .bind(profile_id)
@@ -801,18 +802,7 @@ pub async fn points_and_left_out(
             )
         })
         .collect();
-    let mut rows: Vec<RollupRow> = sqlx::query_as(
-        "select r.t, r.source_id, r.n, r.v_min, r.v_max, r.v_avg, r.v_sum, r.v_p10, r.v_p50, r.v_p90, r.coverage, \
-         ws.device, ws.provider from wearable_rollup r join wearable_source ws on ws.id = r.source_id \
-         where r.profile_id = $1 and r.metric = $2 and r.bucket = $3 and r.t >= $4 and r.t <= $5 order by r.t",
-    )
-    .bind(profile_id)
-    .bind(metric_key)
-    .bind(resolution)
-    .bind(since)
-    .bind(until)
-    .fetch_all(&mut *conn)
-    .await?;
+    let mut rows = rollup_rows(conn, profile_id, metric_key, (since, until), resolution, None).await?;
     // the provider policy first: a withheld provider is neither a point, nor a choice, nor a name
     let mut withheld: BTreeSet<DateTime<Utc>> = BTreeSet::new();
     rows.retain(|r| {
@@ -867,29 +857,78 @@ pub async fn points_and_left_out(
     let name = |id: i16| names.iter().find(|n| n.0 == id).map(|n| n.1.clone());
     let shown = chosen.and_then(name);
     let left_out = left_out.iter().filter_map(|id| name(*id)).collect();
-    let points = best
-        .into_values()
-        .map(|r| Point {
-            t: r.0,
-            value: if info.agg == "sum" { real(r.6) } else { real(r.5) },
-            min: real(r.3),
-            max: real(r.4),
-            mean: real(r.5),
-            median: real(r.8),
-            p10: real(r.7),
-            p90: real(r.9),
-            n: r.2,
-            coverage: real(Some(r.10)).unwrap_or(0.0),
-            source_id: r.1,
-            device: r.11,
-        })
-        .collect();
+    let points = best.into_values().map(|row| rollup_point(row, info.agg)).collect();
     Ok(Series {
         points,
         left_out,
         shown,
         withheld: withheld.len(),
     })
+}
+
+async fn rollup_rows(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    metric_key: &str,
+    window: (DateTime<Utc>, DateTime<Utc>),
+    resolution: &str,
+    source: Option<i16>,
+) -> Result<Vec<RollupRow>> {
+    Ok(sqlx::query_as(
+        "select r.t, r.source_id, r.n, r.v_min, r.v_max, r.v_avg, r.v_sum, r.v_p10, r.v_p50, r.v_p90, r.coverage, \
+         ws.device, ws.provider from wearable_rollup r join wearable_source ws on ws.id = r.source_id \
+         where r.profile_id = $1 and r.metric = $2 and r.bucket = $3 and r.t >= $4 and r.t <= $5
+         and ($6::smallint is null or r.source_id = $6) order by r.t",
+    )
+    .bind(profile_id)
+    .bind(metric_key)
+    .bind(resolution)
+    .bind(window.0)
+    .bind(window.1)
+    .bind(source)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+fn rollup_point(r: RollupRow, aggregation: &str) -> Point {
+    Point {
+        t: r.0,
+        value: if aggregation == "sum" { real(r.6) } else { real(r.5) },
+        min: real(r.3),
+        max: real(r.4),
+        mean: real(r.5),
+        median: real(r.8),
+        p10: real(r.7),
+        p90: real(r.9),
+        n: r.2,
+        coverage: real(Some(r.10)).unwrap_or(0.0),
+        source_id: r.1,
+        device: r.11,
+    }
+}
+
+/// A single device's daily buckets for the Wearables page's comparison.
+pub async fn device_days(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    metric: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+    source: i16,
+) -> Result<Vec<Point>> {
+    let rows = rollup_rows(
+        conn,
+        profile_id,
+        metric,
+        (day_start(from), day_start(to)),
+        "day",
+        Some(source),
+    )
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| rollup_point(row, self::metric(metric).agg))
+        .collect())
 }
 
 /// The source a one-source series shows and the other names it left out, when it left one out. A

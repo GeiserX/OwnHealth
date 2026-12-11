@@ -17,7 +17,9 @@ use uuid::Uuid;
 use crate::access::{Permission, Principal, live_mcp_principal, lock_own_permission, review_mcp_principal};
 use crate::audit::{AuditEvent, write_audit};
 use crate::blobs::{BlobOwner, BlobStore, create_spool};
+use crate::derived_wearables as daily;
 use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer};
+use crate::providers::Reader;
 use crate::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
 use crate::{Error, Result};
 
@@ -42,6 +44,7 @@ pub enum ImportKind {
     Document,
     Wearables,
     Genome,
+    WearableDerivedImport,
 }
 
 impl ImportKind {
@@ -50,6 +53,7 @@ impl ImportKind {
             Self::Document => "document",
             Self::Wearables => "wearables",
             Self::Genome => "genome",
+            Self::WearableDerivedImport => daily::KIND,
         }
     }
 
@@ -58,6 +62,7 @@ impl ImportKind {
             "document" => Ok(Self::Document),
             "wearables" => Ok(Self::Wearables),
             "genome" => Ok(Self::Genome),
+            daily::KIND => Ok(Self::WearableDerivedImport),
             _ => Err(Error::Other(anyhow::anyhow!("Invalid stored import kind"))),
         }
     }
@@ -65,7 +70,7 @@ impl ImportKind {
     fn allowed_scope(self, perm: &Permission) -> Option<&'static str> {
         let scopes: &[&str] = match self {
             Self::Document => &["read:labs", "read:records", "read:vitals"],
-            Self::Wearables => &["read:wearables"],
+            Self::Wearables | Self::WearableDerivedImport => &["read:wearables"],
             Self::Genome => &["read:genome"],
         };
         scopes.iter().copied().find(|scope| perm.has(scope))
@@ -77,6 +82,7 @@ impl ImportKind {
             "fit" | "fit_gz" | "apple_health_zip" | "garmin_zip" | "strava_zip" | "fitbit_takeout"
             | "gadgetbridge_db" | "libreview_csv" | "dexcom_clarity_csv" => Self::Wearables,
             "genome_facts" => Self::Genome,
+            daily::FORMAT => Self::WearableDerivedImport,
             _ => return None,
         })
     }
@@ -104,6 +110,10 @@ pub enum TransferError {
     Unsupported,
     #[error("The transfer has already been submitted.")]
     Submitted,
+    #[error(transparent)]
+    DailyCsv(#[from] daily::CsvIssue),
+    #[error("The CSV includes an input provider whose data cannot be processed by agents.")]
+    ProviderTerms,
     #[error(transparent)]
     Core(#[from] Error),
 }
@@ -135,9 +145,17 @@ pub enum DocumentFormat {
     FhirJson,
     FhirNdjson,
     Ccda,
+    WearableDailyCsv,
 }
 
 impl DocumentFormat {
+    pub fn kind(self) -> ImportKind {
+        match self {
+            Self::WearableDailyCsv => ImportKind::WearableDerivedImport,
+            _ => ImportKind::Document,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Pdf => "pdf",
@@ -145,11 +163,13 @@ impl DocumentFormat {
             Self::FhirJson => "fhir_json",
             Self::FhirNdjson => "fhir_ndjson",
             Self::Ccda => "ccda",
+            Self::WearableDailyCsv => daily::FORMAT,
         }
     }
 
     fn matches(self, filename: &str, mut reader: impl Read + Seek) -> Result<bool> {
         match self {
+            Self::WearableDailyCsv => Ok(filename.to_ascii_lowercase().ends_with(".csv")),
             Self::FhirJson | Self::FhirNdjson => {
                 let ndjson = matches!(self, Self::FhirNdjson);
                 match crate::fhir::file::verify(BufReader::new(reader), ndjson) {
@@ -230,7 +250,7 @@ pub struct TransferAccess {
     principal: Principal,
     permission: Permission,
     token_id: Uuid,
-    document_only: bool,
+    mcp_formats_only: bool,
 }
 
 impl TransferAccess {
@@ -244,23 +264,23 @@ impl TransferAccess {
             principal,
             permission,
             token_id,
-            document_only: false,
+            mcp_formats_only: false,
         })
     }
 
-    pub fn can_stage_document(permission: &Permission) -> bool {
+    pub fn can_stage_mcp_import(permission: &Permission) -> bool {
         permission.has_ordinary_grant
             && permission.can("import")
             && permission.own_scopes.contains("write:propose")
-            && permission.own_scopes.contains("read:records")
+            && (permission.own_scopes.contains("read:records") || permission.own_scopes.contains("read:wearables"))
     }
 
-    pub async fn for_document_token(conn: &mut PgConnection, token_id: Uuid, profile_id: Uuid) -> Result<Self> {
+    pub async fn for_mcp_token(conn: &mut PgConnection, token_id: Uuid, profile_id: Uuid) -> Result<Self> {
         let mut access = Self::for_token(conn, token_id, profile_id).await?;
-        if !Self::can_stage_document(&access.permission) {
+        if !Self::can_stage_mcp_import(&access.permission) {
             return Err(missing_scope());
         }
-        access.document_only = true;
+        access.mcp_formats_only = true;
         Ok(access)
     }
 
@@ -356,11 +376,15 @@ pub async fn begin_document(
     input: BeginImport<'_>,
     format: DocumentFormat,
 ) -> TransferResult<Staging> {
-    if !access.document_only || input.kind != ImportKind::Document || input.timezone.is_some() {
+    if !access.mcp_formats_only || input.kind != format.kind() || input.timezone.is_some() {
         return Err(TransferError::BadInput);
+    }
+    if input.kind == ImportKind::Document && !access.permission.has("read:records") {
+        return Err(missing_scope().into());
     }
     let max_bytes = match format {
         DocumentFormat::FhirJson | DocumentFormat::FhirNdjson => FHIR_BYTES_MAX,
+        DocumentFormat::WearableDailyCsv => daily::MAX_BYTES,
         _ => DOCUMENT_BYTES_MAX,
     };
     if input.bytes > max_bytes {
@@ -440,16 +464,20 @@ async fn authorized_transfer(conn: &mut PgConnection, access: &TransferAccess, i
         "select t.*, (t.expires_at <= clock_timestamp()) as expired, r.status as review_status
          from import_transfer t left join review_item r on r.id = t.proposal_id
          where t.id = $1 and t.token_id = $2 and t.profile_id = $3
-           and (not $4 or t.kind = 'document') for update of t",
+           and (not $4 or t.kind in ('document', 'wearable_derived_import')) for update of t",
     )
     .bind(id)
     .bind(access.token_id)
     .bind(access.permission.profile.id)
-    .bind(access.document_only)
+    .bind(access.mcp_formats_only)
     .fetch_optional(conn)
     .await?
     .ok_or(TransferError::Unknown)?;
-    access.scope(ImportKind::parse(&transfer.kind)?)?;
+    let kind = ImportKind::parse(&transfer.kind)?;
+    access.scope(kind)?;
+    if access.mcp_formats_only && kind == ImportKind::Document && !access.permission.has("read:records") {
+        return Err(missing_scope().into());
+    }
     Ok(transfer)
 }
 
@@ -584,6 +612,7 @@ pub struct VerifiedImport {
     id: Uuid,
     format: &'static str,
     declared_format: bool,
+    daily_sensitive: bool,
 }
 
 impl CompleteImport {
@@ -596,10 +625,20 @@ impl CompleteImport {
         if ImportKind::for_format(format) != Some(ImportKind::parse(&transfer.kind)?) {
             return Err(TransferError::Unsupported);
         }
+        let daily_sensitive = if format == daily::FORMAT {
+            let (_, preview) = upload.daily_bytes(&key, profile_id).await?;
+            if !daily::terms_allow(Reader::Shared, &preview.providers) {
+                return Err(TransferError::ProviderTerms);
+            }
+            preview.sensitive
+        } else {
+            false
+        };
         Ok(VerifiedImport {
             id: transfer.id,
             format,
             declared_format: metadata.format.is_some(),
+            daily_sensitive,
         })
     }
 }
@@ -624,11 +663,15 @@ pub async fn queue_verified(
         id,
         format,
         declared_format,
+        daily_sensitive,
     } = verified;
     let CompleteImport { transfer, .. } = prepare_queue(conn, access, id).await?;
     let kind = ImportKind::parse(&transfer.kind)?;
     let profile = &access.permission.profile;
-    let category = if declared_format {
+    if format == daily::FORMAT {
+        daily::require_import(&access.permission, daily_sensitive)?;
+    }
+    let category = if declared_format && format != daily::FORMAT {
         access.permission.has("read:records").then_some("read:records")
     } else {
         format_scope(format, kind, &access.permission)
@@ -646,7 +689,12 @@ pub async fn queue_verified(
     }
     let change = McpChange {
         draft: ChangeDraft {
-            record_kind: REVIEW_RECORD_KIND.into(),
+            record_kind: if format == daily::FORMAT {
+                daily::KIND
+            } else {
+                REVIEW_RECORD_KIND
+            }
+            .into(),
             op: ChangeOp::Add,
             target: None,
             reason: None,
@@ -658,7 +706,7 @@ pub async fn queue_verified(
             based_on: Vec::new(),
         },
         category: category.into(),
-        sensitive: false,
+        sensitive: daily_sensitive,
         manage: false,
         checks: Vec::new(),
         previous_fields: Map::new(),
@@ -718,6 +766,23 @@ impl VerifiedFile {
                 return Ok(format.name());
             }
             Ok(super::sniff_reader(&filename, reader)?)
+        })
+        .await
+        .map_err(|error| Error::Other(error.into()))?
+    }
+
+    async fn daily_bytes(&self, key: &Arc<Dek>, profile_id: Uuid) -> TransferResult<(Vec<u8>, daily::Preview)> {
+        let (path, key, sha) = (self.path.0.clone(), key.clone(), self.sha);
+        tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(path).map_err(Error::from)?;
+            let reader = SealedReader::open(file, &key, profile_id, &sha).map_err(Error::from)?;
+            let mut bytes = Vec::new();
+            reader
+                .take(daily::MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(Error::from)?;
+            let preview = daily::parse(&bytes)?;
+            Ok((bytes, preview))
         })
         .await
         .map_err(|error| Error::Other(error.into()))?
@@ -927,6 +992,17 @@ pub async fn approve(
     if format != proposal_format {
         return Err(verify_error(TransferError::Unsupported));
     }
+    let daily_csv = if format == daily::FORMAT {
+        let (bytes, preview) = upload.daily_bytes(&key, profile_id).await.map_err(verify_error)?;
+        if !daily::terms_allow(Reader::Shared, &preview.providers) {
+            return Err(approval_conflict());
+        }
+        daily::require_import(&proposer_permission, preview.sensitive)?;
+        daily::lock_import(conn, profile_id, &preview.source).await?;
+        Some((bytes, preview))
+    } else {
+        None
+    };
     let sha = hex::encode(upload.sha);
     lock_blob(conn, profile_id, &sha, true).await?;
     let existing: Option<Uuid> =
@@ -941,7 +1017,17 @@ pub async fn approve(
         }
         None => true,
     };
-    let (document_id, job_id) = if visible {
+    let (document_id, job_id) = if let Some((bytes, preview)) = daily_csv {
+        if !visible {
+            return Err(approval_conflict());
+        }
+        let saved = daily::save(conn, blobs, &reviewer_permission, &metadata.filename, &bytes, &preview).await?;
+        let document_id: Uuid = sqlx::query_scalar("select document_id from wearable_derivation where id = $1")
+            .bind(saved)
+            .fetch_one(&mut *conn)
+            .await?;
+        (Some(document_id), None)
+    } else if visible {
         upload.store(blobs, key, profile_id).await?;
         let stored = StoredFile {
             filename: metadata.filename,
@@ -1026,6 +1112,7 @@ pub struct ReviewTransfer {
     pub bytes: i64,
     pub filename: String,
     pub token_label: Option<String>,
+    pub daily: Option<daily::Preview>,
 }
 
 /// The browser can inspect an open proposal from its own grant. Unknown and hidden proposals have
@@ -1067,6 +1154,19 @@ pub async fn review_details(
     };
     let key = profile_key(blobs, profile_id, false).await?;
     let metadata = transfer.metadata(&key)?;
+    let kind = ImportKind::parse(&transfer.kind)?;
+    let daily = if kind == ImportKind::WearableDerivedImport {
+        let upload = verify(conn, blobs, &transfer, &key, profile_id, &metadata)
+            .await
+            .map_err(verify_error)?;
+        let (_, ready) = upload.daily_bytes(&key, profile_id).await.map_err(verify_error)?;
+        if !daily::may_read(&permission, ready.sensitive) {
+            return Ok(None);
+        }
+        Some(ready)
+    } else {
+        None
+    };
     let token_label = sqlx::query_scalar("select label from api_token where id = $1")
         .bind(item.proposed_by_token)
         .fetch_optional(&mut *conn)
@@ -1079,10 +1179,11 @@ pub async fn review_details(
     write_audit(conn, &event).await?;
     Ok(Some(ReviewTransfer {
         proposal_id,
-        kind: ImportKind::parse(&transfer.kind)?,
+        kind,
         bytes: transfer.expected_bytes,
         filename: metadata.filename,
         token_label,
+        daily,
     }))
 }
 

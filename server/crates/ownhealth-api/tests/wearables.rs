@@ -399,3 +399,100 @@ async fn the_wearables_page_reads_the_providers_agents_never_see() -> R {
     }
     Ok(())
 }
+
+const DAILY_CSV: &str = concat!(
+    "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+    "2026-03-29,hrv_rmssd,median,38.5,ms,Sample phone,apple_health,rmssd,2,0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef,Europe/Madrid,day,0.5,8,false\n",
+    "2026-03-30,hrv_rmssd,median,null,ms,Sample phone,apple_health,rmssd,2,0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef,Europe/Madrid,day,null,null,false\n",
+);
+
+async fn daily_csv(a: &App, endpoint: &str, csv: &str, preview: Option<&Value>) -> anyhow::Result<(StatusCode, Value)> {
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    let req = Request::post(format!("/profiles/lucia/wearables/derived/{endpoint}"))
+        .header(header::COOKIE, format!("{COOKIE}={secret}"))
+        .header(header::ORIGIN, a.rt.settings.base_url.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({"filename": "sample.csv", "csv": csv, "checksum": preview}).to_string(),
+        ))?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 26).await?;
+    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+#[tokio::test]
+async fn derived_csv_preview_is_read_only_and_retains_local_days() -> R {
+    let a = app().await?;
+    let (status, preview) = daily_csv(&a, "preview", DAILY_CSV, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["missing"], 1);
+    assert_eq!(preview["series"][0]["unit"], "ms");
+    assert_eq!(preview["days"][0]["ends_at"], "2026-03-29T22:00:00Z");
+    let documents: i64 = sqlx::query_scalar("select count(*) from document")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(documents, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn derived_csv_import_is_idempotent_and_stays_out_of_native_rollups() -> R {
+    let a = app().await?;
+    let (_, preview) = daily_csv(&a, "preview", DAILY_CSV, None).await?;
+    let (status, saved) = daily_csv(&a, "import", DAILY_CSV, Some(&preview["checksum"])).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, repeated) = daily_csv(&a, "import", DAILY_CSV, Some(&preview["checksum"])).await?;
+    assert_eq!(saved, repeated);
+    let changed = DAILY_CSV.replace("38.5", "39.5");
+    let (_, reviewed) = daily_csv(&a, "preview", &changed, None).await?;
+    let (status, _) = daily_csv(&a, "import", &changed, Some(&reviewed["checksum"])).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, catalog) = get(&a, "sam", "/profiles/lucia/wearables/derived").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog[0]["source"], "Sample phone");
+    let uri = format!(
+        "/profiles/lucia/wearables/derived/{}?metric=hrv_rmssd&statistic=median&from=2026-03-29&to=2026-03-30",
+        saved["id"].as_str().unwrap_or_default()
+    );
+    let (status, series) = get(&a, "sam", &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(series["items"][0]["value"], 38.5);
+    assert_eq!(series["items"][0]["row"], 2);
+    assert!(series["items"][1]["value"].is_null());
+    let (_, native) = get(&a, "sam", "/profiles/lucia/wearables/summary").await?;
+    assert_eq!(native["metrics"], serde_json::json!([]));
+    assert_eq!(native["devices"], serde_json::json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn derived_csv_compares_different_hrv_methods_on_the_same_dates() -> R {
+    let a = app().await?;
+    import_lucia(&a).await?;
+    let csv = DAILY_CSV
+        .replace("2026-03-29", "2026-11-06")
+        .replace("2026-03-30", "2026-11-07");
+    let (status, preview) = daily_csv(&a, "preview", &csv, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let (_, saved) = daily_csv(&a, "import", &csv, Some(&preview["checksum"])).await?;
+    let (_, native) = get(&a, "sam", "/profiles/lucia/wearables/summary?as_of=2026-11-07").await?;
+    let watch = native["devices"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|d| d["device"] == "Apple Watch"));
+    let watch_id = watch
+        .and_then(|row| row["source_id"].as_i64())
+        .expect("synthetic watch");
+    let series_id = saved["id"].as_str().expect("imported series");
+    let base = format!(
+        "/profiles/lucia/wearables/derived/{series_id}?metric=hrv_rmssd&statistic=median&from=2026-11-06&to=2026-11-07&device={watch_id}"
+    );
+    let (status, comparison) = get(&a, "sam", &format!("{base}&device_metric=hrv_sdnn")).await?;
+    assert_eq!(status, StatusCode::OK, "{comparison}");
+    assert_eq!(comparison["items"][0]["value"], 38.5);
+    assert!(comparison["device"][0]["value"].is_number());
+    let (status, _) = get(&a, "sam", &format!("{base}&device_metric=steps")).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}

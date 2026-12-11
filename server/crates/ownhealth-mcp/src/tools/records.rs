@@ -259,7 +259,9 @@ async fn document_provider_visible(conn: &mut PgConnection, document_id: Uuid) -
         return Ok(false);
     }
     let providers: Vec<String> = sqlx::query_scalar(
-        "select distinct s.provider from wearable_sample w join wearable_source s on s.id = w.source_id          where w.document_id = $1",
+        "select s.provider from wearable_sample w join wearable_source s on s.id = w.source_id
+         where w.document_id = $1
+         union select unnest(providers) from wearable_derivation where document_id = $1",
     )
     .bind(document_id)
     .fetch_all(conn)

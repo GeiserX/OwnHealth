@@ -18,6 +18,7 @@
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
+	import DailyWearables from './DailyWearables.svelte';
 	import { DEFAULT_DAYS, keepWindow, measurementDays, needsWindowRead, windowChoices, windowEntry, windowWordKey } from './scores';
 
 	// How each known metric draws, as in the mockup. Unknown metrics get a plain line.
@@ -247,6 +248,12 @@
 			</div>
 		{/each}
 	</div>
+{/if}
+
+{#if profile?.scopes.includes('read:wearables')}
+	{#key profile.slug}
+		<DailyWearables slug={profile.slug} canImport={profile.role !== 'viewer' && !profile.break_glass} {devices} />
+	{/key}
 {/if}
 
 <!-- Outside the wearables branches: a failed or empty wearables summary never hides the CGM card. -->

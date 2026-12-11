@@ -46,7 +46,7 @@ pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// repeat the profile. MCP receipts and staged import transfers are tied to an access token.
 /// Staged bytes enter the profile record only through document intake. The profile archive
 /// includes cycle records in every lifecycle state.
-const SKIP_RAW: [&str; 16] = [
+const SKIP_RAW: [&str; 18] = [
     "imaging_import",
     "profile",
     "break_glass_contact",
@@ -63,6 +63,8 @@ const SKIP_RAW: [&str; 16] = [
     "shl",
     "source",
     "source_item",
+    "wearable_derivation",
+    "wearable_derived_day",
 ];
 /// These name the person `patient`, not `subject`.
 const PATIENT_FIELD: [&str; 3] = ["AllergyIntolerance", "FamilyMemberHistory", "Immunization"];
@@ -342,6 +344,19 @@ pub async fn export_profile<W: Write + Seek>(
     out: W,
     fmt: &str,
 ) -> Result<Value> {
+    export_profile_with_wearables(conn, blobs, profile_id, out, fmt, (true, true)).await
+}
+
+/// Export derived records from the same profile snapshot, with the caller's wearable scopes.
+/// The administrative export uses both scopes.
+pub async fn export_profile_with_wearables<W: Write + Seek>(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile_id: Uuid,
+    out: W,
+    fmt: &str,
+    wearables_access: (bool, bool),
+) -> Result<Value> {
     if fmt != "zip" {
         return Err(Error::Invalid(format!("unknown export format {fmt}")));
     }
@@ -519,11 +534,17 @@ pub async fn export_profile<W: Write + Seek>(
         Option<DateTime<Utc>>,
         DateTime<Utc>,
     );
-    let docs: Vec<DocRow> = sqlx::query_as(
-        "select id, blob_sha256, filename, mime, size_bytes, doc_type, status, collected_at, created_at \
-         from document where profile_id = $1 order by created_at, id",
-    )
+    let sensitive = ownhealth_core::documents::sensitive_document_sql("d.id");
+    let docs: Vec<DocRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "select id, blob_sha256, filename, mime, size_bytes, doc_type, status, collected_at, created_at
+         from document d where profile_id = $1 and not exists (
+             select 1 from wearable_derivation w where w.document_id = d.id and
+             (not $2 or (not $3 and (w.sensitive or {sensitive}))))
+         order by created_at, id"
+    )))
     .bind(profile_id)
+    .bind(wearables_access.0)
+    .bind(wearables_access.1)
     .fetch_all(&mut *conn)
     .await?;
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
@@ -663,6 +684,8 @@ pub async fn export_profile<W: Write + Seek>(
         }
     }
 
+    let allowed_daily_docs: Vec<Uuid> = docs.iter().filter(|doc| doc.6 == "active").map(|doc| doc.0).collect();
+    let daily_sources = export_daily(conn, &mut w, &mut counts, pid, &patient_ref, &allowed_daily_docs).await?;
     // everything else, as stored
     for table in &raw_tables {
         let path = format!("ownhealth/{table}.ndjson");
@@ -675,6 +698,48 @@ pub async fn export_profile<W: Write + Seek>(
             .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(mut row) = rows.try_next().await? {
+            if table == "document"
+                && !row["id"]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .is_some_and(|id| exported_docs.contains(&id))
+            {
+                continue;
+            }
+            if table == "review_item"
+                && row.pointer("/payload/draft/record_kind").and_then(Value::as_str)
+                    == Some(ownhealth_core::derived_wearables::KIND)
+                && (!wearables_access.0 || (row["payload"]["sensitive"] == true && !wearables_access.1))
+            {
+                continue;
+            }
+            if table == "wearable_source"
+                && row["provider"] == "derived_csv"
+                && !row["id"].as_i64().is_some_and(|id| daily_sources.contains(&id))
+            {
+                continue;
+            }
+            if table == "src"
+                && row["import_ref"]
+                    .as_str()
+                    .is_some_and(|reference| reference.starts_with("csv:line:"))
+                && !row["document_id"]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .is_some_and(|id| allowed_daily_docs.contains(&id))
+            {
+                continue;
+            }
+            if table == "review_item"
+                && row.pointer("/payload/draft/record_kind").and_then(Value::as_str)
+                    == Some(ownhealth_core::derived_wearables::DAY_KIND)
+                && !row["document_id"]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .is_some_and(|id| allowed_daily_docs.contains(&id))
+            {
+                continue;
+            }
             if table == "review_item"
                 && let Some(obj) = row.as_object()
             {
@@ -794,6 +859,117 @@ pub async fn export_profile<W: Write + Seek>(
     });
     blocking(|| w.finish(&manifest))?;
     Ok(manifest)
+}
+
+async fn export_daily<W: Write + Seek>(
+    conn: &mut PgConnection,
+    w: &mut Writer<W>,
+    counts: &mut Map<String, Value>,
+    profile: Uuid,
+    patient_ref: &Value,
+    documents: &[Uuid],
+) -> Result<HashSet<i64>> {
+    let mut sources = HashSet::new();
+    let methods: Vec<Value> = sqlx::query_scalar(
+        "select to_jsonb(d.*) || jsonb_build_object('source', s.external_id)
+         from wearable_derivation d join wearable_source s on s.id = d.source_id
+         where d.profile_id = $1 and d.document_id = any($2) order by d.id",
+    )
+    .bind(profile)
+    .bind(documents)
+    .fetch_all(&mut *conn)
+    .await?;
+    if methods.is_empty() {
+        return Ok(sources);
+    }
+    for method in methods {
+        w.line("ownhealth/wearable_derivation.ndjson", &method)?;
+        bump(counts, "ownhealth/wearable_derivation", 1);
+        let source = method["source_id"].as_i64().unwrap_or_default();
+        let device = format!("wearable-source-{source}");
+        if sources.insert(source) {
+            w.line(
+                "fhir/Device.ndjson",
+                &json!({
+                    "resourceType": "Device", "id": device, "identifier": [{"value": method["source"]}]
+                }),
+            )?;
+            bump(counts, "Device", 1);
+        }
+        let id: Uuid = serde_json::from_value(method["id"].clone())?;
+        let document = format!(
+            "DocumentReference/{}",
+            method["document_id"].as_str().unwrap_or_default()
+        );
+        let mut rows = sqlx::query_scalar::<_, Value>(
+            "select to_jsonb(d.*) from wearable_derived_day d where derivation_id = $1
+             order by local_date, metric, statistic, recorded_at, id",
+        )
+        .bind(id)
+        .fetch(&mut *conn);
+        while let Some(row) = rows.try_next().await? {
+            w.line("ownhealth/wearable_derived_day.ndjson", &row)?;
+            bump(counts, "ownhealth/wearable_derived_day", 1);
+            if row["status"] != "current" {
+                continue;
+            }
+            write_daily_fhir(w, counts, patient_ref, &method, &row, &device, &document)?;
+        }
+    }
+    Ok(sources)
+}
+
+fn write_daily_fhir<W: Write + Seek>(
+    w: &mut Writer<W>,
+    counts: &mut Map<String, Value>,
+    patient_ref: &Value,
+    method: &Value,
+    row: &Value,
+    device: &str,
+    document: &str,
+) -> Result<()> {
+    let id = row["id"].as_str().unwrap_or_default();
+    let unit = row["unit"].as_str().unwrap_or_default();
+    let code = match unit {
+        "bpm" => "/min",
+        "count" => "{steps}",
+        _ => unit,
+    };
+    let mut obs = json!({
+        "resourceType": "Observation", "id": id, "status": if row["quality"] == "corrected" { "corrected" } else { "final" },
+        "code": {"text": row["metric"]}, "subject": patient_ref, "device": {"reference": format!("Device/{device}")},
+        "effectivePeriod": {"start": row["starts_at"], "end": row["ends_at"]},
+        "method": {"text": format!("{} ({}) / {}",
+            method["method_key"].as_str().unwrap_or_default(),
+            method["method_version"].as_str().unwrap_or_default(),
+            row["statistic"].as_str().unwrap_or_default()
+        )},
+        "derivedFrom": [{"reference": document, "display": format!("CSV line {}", row["source_row"])}],
+    });
+    if row["value_numeric"].is_null() {
+        obs["dataAbsentReason"] = json!({"coding": [{
+            "system": "http://terminology.hl7.org/CodeSystem/data-absent-reason", "code": "unknown"
+        }]});
+    } else {
+        obs["valueQuantity"] = json!({
+            "value": row["value_numeric"], "unit": unit, "system": "http://unitsofmeasure.org", "code": code
+        });
+    }
+    if method["sensitive"] == true {
+        obs["meta"] =
+            json!({"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-Confidentiality", "code": "R"}]});
+    }
+    w.line("fhir/Observation.ndjson", &obs)?;
+    bump(counts, "Observation", 1);
+    w.line("fhir/Provenance.ndjson", &json!({
+        "resourceType": "Provenance", "id": id,
+        "target": [{"reference": format!("Observation/{id}")}], "recorded": row["recorded_at"],
+        "activity": {"text": if row["quality"] == "corrected" { "CSV value corrected in review" } else { "Daily CSV import" }},
+        "agent": [{"who": {"display": "OwnHealth"}}],
+        "entity": [{"role": "source", "what": {"reference": document, "display": format!("CSV line {}", row["source_row"])}}]
+    }))?;
+    bump(counts, "Provenance", 1);
+    Ok(())
 }
 
 #[cfg(test)]

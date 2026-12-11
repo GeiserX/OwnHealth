@@ -248,3 +248,55 @@ async fn export_needs_management_and_a_fresh_login() -> anyhow::Result<()> {
     assert!(!names.iter().any(|n| n.contains("export")));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn daily_wearable_export_keeps_rows_method_and_original() -> anyhow::Result<()> {
+    let c = Client::new()?;
+    let profile = c.new_relative().await?;
+    let root = format!("/api/profiles/{profile}");
+    let csv = concat!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\r\n",
+        "2026-03-29,steps,sum,560,count,Sample phone,apple_health,step-sum,1,null,Europe/Madrid,day,0.25,18,false\r\n",
+    );
+    let mut body = json!({"filename": "synthetic-steps.csv", "csv": csv});
+    let preview = c
+        .post(&format!("{root}/wearables/derived/preview"), &body)
+        .await?
+        .expect(200)?;
+    body["checksum"] = preview.json["checksum"].clone();
+    let saved = c
+        .post(&format!("{root}/wearables/derived/import"), &body)
+        .await?
+        .expect(200)?;
+    let r = c
+        .post(&format!("{root}/export"), &json!({}))
+        .await?
+        .expect(200)?;
+    let entries = unzip(&r.body)?;
+    assert!(
+        entries
+            .iter()
+            .any(|(path, content)| path.ends_with("/synthetic-steps.csv")
+                && content == csv.as_bytes())
+    );
+    let methods = ndjson(&entries, "ownhealth/wearable_derivation.ndjson")?;
+    assert_eq!(methods[0]["id"], saved.json["id"]);
+    assert_eq!(methods[0]["timezone"], "Europe/Madrid");
+    let rows = ndjson(&entries, "ownhealth/wearable_derived_day.ndjson")?;
+    assert_eq!(rows[0]["value_numeric"].as_f64(), Some(560.0));
+    assert_eq!(rows[0]["source_row"], 2);
+    assert!(ndjson(&entries, "ownhealth/wearable_sample.ndjson")?.is_empty());
+    let observations = ndjson(&entries, "fhir/Observation.ndjson")?;
+    assert_eq!(
+        observations[0]["effectivePeriod"]["end"],
+        "2026-03-29T22:00:00+00:00"
+    );
+    assert_eq!(observations[0]["valueQuantity"]["unit"], "count");
+    assert!(
+        observations[0]["derivedFrom"][0]["reference"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("DocumentReference/"))
+    );
+    Ok(())
+}

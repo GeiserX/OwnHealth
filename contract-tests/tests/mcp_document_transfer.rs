@@ -156,15 +156,24 @@ async fn fresh_submit_reports_rejection() -> anyhow::Result<()> {
         .mcp(&["read:records", "write:propose"], &[&profile])
         .await?;
     let pdf = b"%PDF-1.7 synthetic staged upload";
-    let staged = mcp.ok("begin_import", json!({
-        "profile": profile, "purpose": "document", "format": "pdf", "filename": "Synthetic rejected upload.pdf",
-        "bytes": pdf.len(), "sha256": sha256_hex(pdf)?, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f780"
-    })).await?;
+    let staged = mcp
+        .ok(
+            "begin_import",
+            json!({
+                "profile": profile, "purpose": "document", "format": "pdf", "filename": "Synthetic rejected upload.pdf",
+                "bytes": pdf.len(), "sha256": sha256_hex(pdf)?, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f780"
+            }),
+        )
+        .await?;
     let transfer = &staged["data"]["transfer_id"];
-    mcp.ok("append_import_chunk", json!({
-        "profile": profile, "transfer_id": transfer, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f781",
-        "offset": 0, "bytes_base64": STANDARD.encode(pdf)
-    })).await?;
+    mcp.ok(
+        "append_import_chunk",
+        json!({
+            "profile": profile, "transfer_id": transfer, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f781",
+            "offset": 0, "bytes_base64": STANDARD.encode(pdf)
+        }),
+    )
+    .await?;
     let mut submit = json!({
         "profile": profile, "transfer_id": transfer, "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f782"
     });
@@ -326,13 +335,22 @@ async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::R
     bad_hash["sha256"] = json!("0".repeat(64));
     let transfer = mcp.ok("begin_import", bad_hash).await?;
     let id = &transfer["data"]["transfer_id"];
-    mcp.ok("append_import_chunk", json!({
-        "profile": profile, "transfer_id": id, "request_id": "6d6317fa-162e-438d-91ea-c8f0c59474b4",
-        "offset": 0, "bytes_base64": STANDARD.encode(bytes)
-    })).await?;
-    let mismatch = mcp.call("submit_import", json!({
-        "profile": profile, "transfer_id": id, "request_id": "66bd7005-af21-4c3f-9dab-2e4274456ced"
-    })).await?;
+    mcp.ok(
+        "append_import_chunk",
+        json!({
+            "profile": profile, "transfer_id": id, "request_id": "6d6317fa-162e-438d-91ea-c8f0c59474b4",
+            "offset": 0, "bytes_base64": STANDARD.encode(bytes)
+        }),
+    )
+    .await?;
+    let mismatch = mcp
+        .call(
+            "submit_import",
+            json!({
+                "profile": profile, "transfer_id": id, "request_id": "66bd7005-af21-4c3f-9dab-2e4274456ced"
+            }),
+        )
+        .await?;
     assert_eq!(mismatch.code(), Some("bad_input"));
     assert!(
         mismatch.sc["message"]
@@ -415,5 +433,169 @@ async fn submit_and_approve_fhir_json_with_a_late_resource_type() -> anyhow::Res
         .context("FHIR job for the approved file")?;
     let jobs = api.wait_jobs(&[job_id]).await?;
     assert_eq!(jobs[0]["state"], "done", "{jobs:?}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn daily_wearables_need_review_and_correct_one_cited_row() -> anyhow::Result<()> {
+    let api = Client::new()?;
+    let profile = api.new_relative().await?;
+    let mcp = api
+        .mcp(&["read:wearables", "write:propose"], &[&profile])
+        .await?
+        .modern();
+    let csv = concat!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+        "2026-03-29,hrv_rmssd,median,38.5,ms,Sample phone,apple_health,rmssd,2,null,Europe/Madrid,night,0.5,8,false\n",
+        "2026-03-30,hrv_rmssd,median,null,ms,Sample phone,apple_health,rmssd,2,null,Europe/Madrid,night,null,null,false\n"
+    );
+    let catalog =
+        json!({"profile": profile, "view": "derived", "from": "2026-03-29", "to": "2026-03-30"});
+    assert_eq!(
+        mcp.ok("get_wearables", catalog.clone()).await?["data"]["series"],
+        json!([])
+    );
+    let declaration = json!({
+        "profile": profile, "purpose": "wearable_derived_import", "format": "wearable_daily_csv",
+        "filename": "sample.csv", "bytes": csv.len(), "sha256": sha256_hex(csv.as_bytes())?,
+        "request_id": "e040d194-3aa0-4a74-948a-7effe301be10"
+    });
+    let staged = mcp.ok("begin_import", declaration).await?;
+    let transfer = &staged["data"]["transfer_id"];
+    mcp.ok(
+        "append_import_chunk",
+        json!({
+            "profile": profile, "transfer_id": transfer, "request_id": "e040d194-3aa0-4a74-948a-7effe301be11",
+            "offset": 0, "bytes_base64": STANDARD.encode(csv)
+        }),
+    )
+    .await?;
+    let queued = mcp
+        .ok(
+            "submit_import",
+            json!({
+                "profile": profile, "transfer_id": transfer, "request_id": "e040d194-3aa0-4a74-948a-7effe301be12"
+            }),
+        )
+        .await?;
+    let proposal = queued["data"]["proposal_id"].as_str().context("proposal")?;
+    let preview = api
+        .get(&format!("/api/imports/review/{proposal}"))
+        .await?
+        .expect(200)?;
+    assert_eq!(preview.json["daily"]["missing"], 1);
+    assert_eq!(
+        mcp.ok("get_wearables", catalog.clone()).await?["data"]["series"],
+        json!([])
+    );
+    api.post(&format!("/api/review/{proposal}/accept"), &json!({}))
+        .await?
+        .expect(200)?;
+    let id = mcp.ok("get_wearables", catalog).await?["data"]["series"][0]["id"].clone();
+    assert!(id.is_string());
+    let query = json!({
+        "profile": profile, "view": "series", "from": "2026-03-29", "to": "2026-03-30",
+        "metric": "hrv_rmssd", "statistic": "median", "derived_series": id, "limit": 1
+    });
+    let first = mcp.ok("get_wearables", query.clone()).await?;
+    assert!(first["data"]["items"][0]["value"].is_null());
+    assert_eq!(first["data"]["method"]["boundary"], "night");
+    let mut page_two = query.clone();
+    page_two["cursor"] = first["next_cursor"].clone();
+    assert!(page_two["cursor"].is_string(), "{first}");
+    let second = mcp.ok("get_wearables", page_two).await?;
+    let item = &second["data"]["items"][0];
+    assert_eq!(item["value"], 38.5);
+    assert_eq!(item["coverage"], 0.5);
+    let citation = mcp.ok("get_source", json!({"src_id": item["src"]})).await?;
+    assert_eq!(citation["data"]["location"]["row"], 2);
+    assert_eq!(citation["data"]["status"], "current");
+    let mut correction = json!({
+        "profile": profile, "request_id": "e040d194-3aa0-4a74-948a-7effe301be13", "op": "correct",
+        "record_kind": "wearable_derived_day", "target": {"id": item["id"], "version": item["version"]},
+        "fields": {"value": 41}, "reason": "Synthetic transcription correction"
+    });
+    let result = mcp.ok("propose_change", correction.clone()).await?;
+    let proposal = result["data"]["proposal_id"]
+        .as_str()
+        .context("correction proposal")?;
+    api.post(&format!("/api/review/{proposal}/accept"), &json!({}))
+        .await?
+        .expect(200)?;
+    correction["request_id"] = json!("e040d194-3aa0-4a74-948a-7effe301be14");
+    assert_eq!(
+        mcp.call("propose_change", correction).await?.code(),
+        Some("stale_version")
+    );
+    let mut both = query;
+    both["limit"] = json!(2);
+    let revised = mcp.ok("get_wearables", both).await?;
+    assert_eq!(revised["data"]["items"][1]["value"].as_f64(), Some(41.0));
+    assert_eq!(revised["data"]["items"][1]["src"], item["src"]);
+    assert_ne!(revised["data"]["items"][1]["version"], item["version"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn daily_wearables_apply_provider_terms_and_sensitivity_before_disclosure()
+-> anyhow::Result<()> {
+    let api = Client::new()?;
+    let profile = api.new_relative().await?;
+    let root = format!("/api/profiles/{profile}/wearables/derived");
+    let mut ids = Vec::new();
+    for (label, provider, sensitive) in [
+        ("Mixed vendor input", "apple_health|oura", false),
+        ("Private phone input", "apple_health", true),
+    ] {
+        let csv = format!(
+            "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n\
+             2026-04-01,steps,sum,780,count,{label},{provider},step-sum,1,null,UTC,day,0.55,9,{sensitive}\n"
+        );
+        let mut body = json!({"filename": "synthetic-steps.csv", "csv": csv});
+        let preview = api
+            .post(&format!("{root}/preview"), &body)
+            .await?
+            .expect(200)?;
+        body["checksum"] = preview.json["checksum"].clone();
+        let saved = api
+            .post(&format!("{root}/import"), &body)
+            .await?
+            .expect(200)?;
+        ids.push(saved.json["id"].clone());
+    }
+    let token = api.mcp(&["read:wearables"], &[&profile]).await?;
+    let catalogue =
+        json!({"profile": profile, "view": "derived", "from": "2026-04-01", "to": "2026-04-01"});
+    assert_eq!(
+        token.ok("get_wearables", catalogue.clone()).await?["data"]["series"],
+        json!([])
+    );
+    let mut query = json!({
+        "profile": profile, "view": "series", "from": "2026-04-01", "to": "2026-04-01",
+        "metric": "steps", "statistic": "sum", "derived_series": ids[0]
+    });
+    let withheld = token.ok("get_wearables", query.clone()).await?;
+    assert_eq!(withheld["withheld"]["vendor_terms"], 1);
+    assert_eq!(withheld["data"]["items"], json!([]));
+    assert!(withheld["data"].get("method").is_none());
+    assert!(!withheld.to_string().contains("Mixed vendor input"));
+
+    query["derived_series"] = ids[1].clone();
+    assert_eq!(
+        token.call("get_wearables", query.clone()).await?.code(),
+        Some("unknown")
+    );
+    let scoped = api
+        .mcp(&["read:wearables", "read:sensitive"], &[&profile])
+        .await?;
+    let visible = scoped.ok("get_wearables", catalogue).await?;
+    assert_eq!(visible["data"]["series"].as_array().map(Vec::len), Some(1));
+    assert_eq!(visible["data"]["series"][0]["id"], ids[1]);
+    assert_eq!(
+        scoped.ok("get_wearables", query).await?["data"]["items"][0]["value"].as_f64(),
+        Some(780.0)
+    );
     Ok(())
 }

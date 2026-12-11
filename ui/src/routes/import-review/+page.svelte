@@ -1,4 +1,5 @@
 <script lang="ts">
+	import DailyPreview from '../wearables/DailyPreview.svelte';
 	// Mockup screen #import-review: inbox tiles, upload, and the split view (document page with the
 	// extracted rows boxed on the left, the rows waiting for a person on the right).
 	import '#lib/components/pages2/pages2.css';
@@ -422,6 +423,8 @@
 	function otherTitle(i: ReviewItem): string {
 		const p = i.payload as Record<string, unknown>;
 		const change = mcpChange(i);
+		if (change?.draft.record_kind === 'wearable_derived_import') return t('wd_import');
+		if (change?.draft.record_kind === 'wearable_derived_day') return t('wd_correct');
 		if (change?.draft.record_kind === 'inbox_import') return t('i2_transfer_title');
 		if (change) return tf('i2_mc_' + change.draft.op, { kind: kindWord('tl_ty_', change.draft.record_kind) });
 		if (i.kind === 'agent_proposal') return tf('i2_ag_t', { kind: kindWord('i2_pk_', String(p.kind ?? '')), token: String(p.token_label ?? '—') });
@@ -716,8 +719,8 @@
 					{@const it = line.item}
 					{@const prows = proposalRows(it)}
 					{@const change = mcpChange(it)}
-					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
-					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
+					{@const isTransfer = change?.draft.record_kind === 'inbox_import' || change?.draft.record_kind === 'wearable_derived_import'}
+					{@const transferFormat = isTransfer && change?.draft.record_kind === 'wearable_derived_import' ? t('wd_file') : transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
 					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
@@ -740,6 +743,7 @@
 										{#if transferFile.token_label}
 											<p style="overflow-wrap:anywhere">{tf('i2_transfer_sender', { name: plain(transferFile.token_label) })}</p>
 										{/if}
+										{#if transferFile.daily}<DailyPreview preview={transferFile.daily} />{/if}
 									{:else if inspectingTransfer === it.id && transfer.loading}
 										<p role="status">{t('i2_transfer_loading')}</p>
 									{:else if inspectingTransfer === it.id && transfer.error}
@@ -754,11 +758,14 @@
 										</div>
 									{/if}
 									{#if storedValuesUnknown(change)}<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_mc_stored_unknown')}</div>{/if}
+									{#if change.draft.record_kind === 'wearable_derived_day'}
+										<p>{changeValue(change.previous_fields.date)} · {t('wd_' + changeValue(change.previous_fields.metric))} · {t('wd_' + changeValue(change.previous_fields.statistic))} · {changeValue(change.previous_fields.unit)} · {t('wd_csv_row')} {changeValue(change.previous_fields.row)}</p>
+									{/if}
 									<dl class="mcp-change-fields">
 										<!-- the fields the proposal names and the ones approval changes with them -->
 										{#each changeRows(change) as row (row.field)}
 											{#if !procedureTarget || change.draft.fields || (row.field !== 'text' && row.field !== 'performed')}
-												<dt>{kindWord('i2_mc_', row.field)}</dt>
+												<dt>{change.draft.record_kind === 'wearable_derived_day' ? t('wd_value') : kindWord('i2_mc_', row.field)}</dt>
 												<dd>
 													{#if row.hasBefore}
 														<span class="dim">{t('i2_mc_before')} · {changeValue(row.before)}</span>
