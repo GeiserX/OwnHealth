@@ -284,70 +284,76 @@ test('callers without read:sensitive do not get the parent-link control and can 
 
 test('a relative with multiple parent links can add a second link and clear a chosen link without touching the first', async ({ page }) => {
 	const c = CASES[0];
-	await page.goto('/family?lang=en');
-	await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
-	await page.getByLabel('Hide names').uncheck();
+	const url = '/api/profiles/alex/family';
+	// names of this run only, removed in the finally block even when a step fails, so a failed repeat
+	// leaves no relative behind for the next one to pick
+	const tag = `${Date.now().toString(36)}${test.info().repeatEachIndex}`;
+	const child = `MultiLinkChild ${tag}`;
+	const parent = `MultiLinkParent ${tag}`;
+	try {
+		await page.goto('/family?lang=en');
+		await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+		await page.getByLabel('Hide names').uncheck();
 
-	const form = page.locator('form.drawer');
-	// Add a synthetic child target and a synthetic parent linked to Alex.
-	await page.getByRole('button', { name: c.add, exact: true }).click();
-	await form.getByLabel(c.rel).selectOption('SIB');
-	await form.getByLabel(c.sex).selectOption('female');
-	await form.getByLabel('Name (optional)').fill('MultiLinkChild');
-	await form.getByRole('button', { name: c.save, exact: true }).click();
-	await expect(form).toHaveCount(0);
+		const form = page.locator('form.drawer');
+		const relatives = page.getByRole('list', { name: c.list });
+		const parentRow = relatives.getByRole('button', { name: new RegExp(parent) });
+		// Add a synthetic child target and a synthetic parent linked to Alex.
+		await page.getByRole('button', { name: c.add, exact: true }).click();
+		await form.getByLabel(c.rel).selectOption('SIB');
+		await form.getByLabel(c.sex).selectOption('female');
+		await form.getByLabel('Name (optional)').fill(child);
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		await expect(form).toHaveCount(0);
 
-	await page.getByRole('button', { name: c.add, exact: true }).click();
-	await form.getByLabel(c.rel).selectOption('PRN');
-	await form.getByLabel(c.sex).selectOption('male');
-	await form.getByLabel('Name (optional)').fill('MultiLinkParent');
-	const targetSel = form.getByLabel('→ this profile');
-	await targetSel.selectOption('__self__');
-	await form.getByRole('button', { name: c.save, exact: true }).click();
-	await expect(form).toHaveCount(0);
+		await page.getByRole('button', { name: c.add, exact: true }).click();
+		await form.getByLabel(c.rel).selectOption('PRN');
+		await form.getByLabel(c.sex).selectOption('male');
+		await form.getByLabel('Name (optional)').fill(parent);
+		const targetSel = form.getByLabel('→ this profile');
+		await targetSel.selectOption('__self__');
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		await expect(form).toHaveCount(0);
 
-	// Reopen MultiLinkParent: single-link case stays simple (no link selector) and offers '+' to add a second link.
-	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkParent/ }).first().click();
-	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveCount(0);
-	await expect(targetSel).toHaveValue('__self__');
-	await form.getByRole('button', { name: 'Add parent link', exact: true }).click();
-	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toBeVisible();
-	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveValue('');
-	await targetSel.selectOption({ label: 'Sibling · MultiLinkChild' });
-	const afterSecondLink = page.waitForResponse(
-		(r) => r.request().method() === 'GET' && /\/api\/profiles\/alex\/family$/.test(r.url()) && r.ok()
-	);
-	await form.getByRole('button', { name: c.save, exact: true }).click();
-	await expect(form).toHaveCount(0);
-	await afterSecondLink;
+		// From here each reload of the list takes a moment, as on a slow server: a click right after a save
+		// must still open the relative as saved, never the version the save replaced.
+		await page.route(/\/api\/profiles\/alex\/family$/, async (route) => {
+			if (route.request().method() === 'GET') await new Promise((r) => setTimeout(r, 1000));
+			await route.continue();
+		});
 
-	// Reopen MultiLinkParent: both links are listed; pick the MultiLinkChild link and clear it.
-	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkParent/ }).first().click();
-	const linkPicker = form.getByRole('combobox', { name: 'Parent link', exact: true });
-	await expect(linkPicker).toBeVisible();
-	await linkPicker.selectOption({ label: '→ Sibling · MultiLinkChild' });
-	await targetSel.selectOption('');
-	const afterClearSecond = page.waitForResponse(
-		(r) => r.request().method() === 'GET' && /\/api\/profiles\/alex\/family$/.test(r.url()) && r.ok()
-	);
-	await form.getByRole('button', { name: c.save, exact: true }).click();
-	await expect(form).toHaveCount(0);
-	await afterClearSecond;
+		// Reopen the parent: single-link case stays simple (no link selector) and offers '+' to add a second link.
+		await parentRow.click();
+		await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveCount(0);
+		await expect(targetSel).toHaveValue('__self__');
+		await form.getByRole('button', { name: 'Add parent link', exact: true }).click();
+		await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toBeVisible();
+		await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveValue('');
+		await targetSel.selectOption({ label: `Sibling · ${child}` });
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		await expect(form).toHaveCount(0);
 
-	// Reopen MultiLinkParent: back to the single-link view, with the first link (Alex) still intact.
-	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkParent/ }).first().click();
-	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveCount(0);
-	await expect(targetSel).toHaveValue('__self__');
+		// Reopen the parent right away: the list waits for the saved rows, so both links are listed;
+		// pick the link to the child and clear it.
+		await parentRow.click();
+		const linkPicker = form.getByRole('combobox', { name: 'Parent link', exact: true });
+		await expect(linkPicker).toBeVisible();
+		await linkPicker.selectOption({ label: `→ Sibling · ${child}` });
+		await targetSel.selectOption('');
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		await expect(form).toHaveCount(0);
 
-	// Clean up both synthetic relatives.
-	await form.getByRole('button', { name: c.remove }).click();
-	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
-	await expect(form).toHaveCount(0);
-
-	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkChild/ }).first().click();
-	await form.getByRole('button', { name: c.remove }).click();
-	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
-	await expect(form).toHaveCount(0);
+		// Reopen the parent: back to the single-link view, with the first link (Alex) still intact.
+		await parentRow.click();
+		await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveCount(0);
+		await expect(targetSel).toHaveValue('__self__');
+	} finally {
+		await page.unrouteAll({ behavior: 'ignoreErrors' });
+		const listed = await (await page.request.get(url)).json();
+		for (const row of listed.items ?? []) {
+			if ((row.display_name ?? '').endsWith(` ${tag}`)) await page.request.delete(`${url}/${row.id}?reason=test`, { timeout: 5000 });
+		}
+	}
 });
 
 test('after two saves whose link change failed, picking another parent link still saves', async ({ page }) => {

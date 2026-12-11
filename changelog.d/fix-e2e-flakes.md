@@ -1,0 +1,2 @@
+- Right after a save, the Family History list and the Records list wait until they show the saved version before they let you open a row again. Before, a quick click could open the version the save had just replaced: Correct then failed with "is superseded", and a relative opened with its old parent links.
+- A form that opens and moves the focus to its first field no longer takes the focus from a field you have already clicked. On a slow device, what you typed could land in the first field instead.

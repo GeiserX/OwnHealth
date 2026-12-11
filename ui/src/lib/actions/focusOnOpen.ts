@@ -1,6 +1,7 @@
 // The one behaviour of every inline form or panel that opens on a click: it scrolls into view and its
-// first field takes focus; Escape closes it through its own cancel handler, and focus goes back to the
-// button that opened it. Usage: <form use:focusOnOpen={{ oncancel }}>.
+// first field takes focus (unless a field in it already has it); Escape closes it through its own
+// cancel handler, and focus goes back to the button that opened it.
+// Usage: <form use:focusOnOpen={{ oncancel }}>.
 import type { Action } from 'svelte/action';
 
 const FIELD = 'input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled])';
@@ -11,6 +12,10 @@ export const focusOnOpen: Action<HTMLElement, { oncancel?: () => void } | undefi
 	// After the browser has laid the panel out, so the scroll lands on its final place.
 	const raf = requestAnimationFrame(() => {
 		node.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+		// On a slow device this frame can come after the person has gone to a field: that field keeps the
+		// focus, or what they type next would land in the first field.
+		const a = document.activeElement;
+		if (a instanceof HTMLElement && node.contains(a) && a.matches(FIELD)) return;
 		(node.querySelector<HTMLElement>(FIELD) ?? node.querySelector<HTMLElement>('button:not([disabled])'))?.focus({ preventScroll: true });
 	});
 	function onKey(e: KeyboardEvent) {

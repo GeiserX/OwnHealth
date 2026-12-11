@@ -126,8 +126,10 @@
 						{/if}
 					</div>
 					{#if canWrite}
-						<button class="btn sm" onclick={() => ((correcting = r), (adding = false), (retracting = null))} aria-haspopup="dialog">{t('me_correct')}</button>
-						<button class="btn sm no" onclick={() => openRetract(r.id)} aria-expanded={retracting === r.id}>{t('me_retract')}</button>
+						<!-- a save replaces the record with a new version: until the list shows it, a row may be the
+						     version just replaced, which can no longer be corrected or retracted -->
+						<button class="btn sm" disabled={recs.loading} onclick={() => ((correcting = r), (adding = false), (retracting = null))} aria-haspopup="dialog">{t('me_correct')}</button>
+						<button class="btn sm no" disabled={recs.loading} onclick={() => openRetract(r.id)} aria-expanded={retracting === r.id}>{t('me_retract')}</button>
 					{/if}
 				</div>
 				{#if retracting === r.id}
@@ -135,7 +137,7 @@
 						<span class="muted" style="font-size:12px;flex-basis:100%">{t('me_retract_d')}</span>
 						<input class="p2in" style="flex:1;min-width:140px" bind:value={reason} required maxlength="500" placeholder={t('me_reason')} aria-label={t('me_reason')} />
 						<button class="btn sm" type="button" onclick={() => (retracting = null)}>{t('i2_cancel')}</button>
-						<button class="btn sm no" type="submit" disabled={busy}>{t('me_retract')}</button>
+						<button class="btn sm no" type="submit" disabled={busy || recs.loading}>{t('me_retract')}</button>
 					</form>
 					{#if error}<div class="p2err" role="alert">{error}</div>{/if}
 				{/if}

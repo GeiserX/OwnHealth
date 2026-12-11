@@ -35,10 +35,11 @@
 	const fam = new Loader<{ items: FamilyMemberWithGen[]; edges?: PedigreeEdge[]; catalog: FamilyCatalog }>();
 	function load() {
 		const slug = profile.slug;
-		ped.run(() => getPedigree(slug), slug);
-		fam.run(() => listFamily(slug), slug);
+		return Promise.all([ped.run(() => getPedigree(slug), slug), fam.run(() => listFamily(slug), slug)]);
 	}
-	$effect(load);
+	$effect(() => {
+		load();
+	});
 
 	let hideNames = $state(true);
 	// the pattern whose relatives the drawing shades; it clears when the pattern is gone (a new profile, an edit)
@@ -189,7 +190,9 @@
 		try {
 			await fn();
 			if (!activeDraft || draft === activeDraft) close();
-			load();
+			// A save gives the relative a new id: the list stays disabled until it shows the saved rows, so a
+			// click right after a save never opens the version the save replaced.
+			await load();
 		} catch (e) {
 			if (!activeDraft || draft === activeDraft) error = { text: errText(e), raw: errRaw(e) };
 		} finally {

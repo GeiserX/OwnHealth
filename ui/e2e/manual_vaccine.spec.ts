@@ -76,9 +76,26 @@ test('a correction that keeps a stored dose outside 1 to 99 saves', async ({ pag
 	await expect(dialog).toBeHidden();
 	await expect(card.locator('[data-e2e-old]')).toHaveCount(0);
 	await expect(row).toContainText('2023-10-02');
-	// a dose the person types in a correction is still held to 1 to 99
+	// a dose the person types in a correction is still held to 1 to 99. On a slow device the dialog's
+	// first frame can come after the person has gone to a field: hold the page's frames until the dose
+	// has the focus, then let them run. The focus stays on the dose, so what is typed lands there.
+	await page.evaluate(() => {
+		const w = window as unknown as { heldFrames: FrameRequestCallback[]; realFrame: typeof requestAnimationFrame };
+		w.heldFrames = [];
+		w.realFrame = window.requestAnimationFrame;
+		window.requestAnimationFrame = (cb) => w.heldFrames.push(cb);
+	});
 	await row.getByRole('button', { name: 'Corregir' }).click();
-	await dose.fill('100');
+	await dose.click();
+	await page.evaluate(() => {
+		const w = window as unknown as { heldFrames: FrameRequestCallback[]; realFrame: typeof requestAnimationFrame };
+		window.requestAnimationFrame = w.realFrame;
+		for (const cb of w.heldFrames.splice(0)) cb(performance.now());
+	});
+	await expect(dose).toBeFocused();
+	await page.keyboard.press('ControlOrMeta+A');
+	await page.keyboard.type('100');
+	await expect(dose).toHaveValue('100');
 	await fix.getByLabel('Motivo del cambio').fill('Dosis');
 	await fix.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 	await expect(fix).toBeVisible();

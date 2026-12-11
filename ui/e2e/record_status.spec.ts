@@ -183,13 +183,21 @@ test.describe('record status on a narrow screen', () => {
 			['allergy', 'substance', 'penicillin', 'latex']
 		] as const) {
 			test(`${lang}: Correct clears a doctor attestation when changing ${before} to ${after}`, async ({ page }) => {
-				const original = `Synthetic ${lang} ${before}`;
-				const replacement = `Synthetic ${lang} ${after}`;
+				// names of this run only, so a repeat never finds the rows an earlier run left
+				const tag = `${Date.now().toString(36)}${test.info().repeatEachIndex}`;
+				const original = `Synthetic ${lang} ${before} ${tag}`;
+				const replacement = `Synthetic ${lang} ${after} ${tag}`;
 				const url = `/api/profiles/lucia/records/${kind}`;
 				const res = await page.request.post(url, {
 					data: { [field]: original, verification_status: 'confirmed', doctor_confirmed: true }
 				});
 				expect(res.ok()).toBe(true);
+				// each reload of the list takes a moment, as on a slow server: a Correct right after a save
+				// must open the version the save made, never the one it replaced
+				await page.route(new RegExp(`${url}$`), async (route) => {
+					if (route.request().method() === 'GET') await new Promise((r) => setTimeout(r, 1000));
+					await route.continue();
+				});
 				await page.goto(`/timeline?lang=${lang}`);
 				const card = page.locator('.card', { has: page.getByRole('heading', { name: words.records }) });
 				await card.getByRole('button', { name: words[kind], exact: true }).click();
