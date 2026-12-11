@@ -146,6 +146,10 @@ fn raised_codes() -> anyhow::Result<BTreeSet<String>> {
     let call = Regex::new(r#"(?:ToolError::(?:fix|new)|tool_err)\(\s*(?:"([a-z_]+)"|([A-Z_]+)\b)"#).unwrap();
     #[allow(clippy::unwrap_used)]
     let constant = Regex::new(r#"pub const ([A-Z_]+): &str = "([a-z_]+)";"#).unwrap();
+    // a code an error enum maps to before it reaches `ToolError::fix(code, ...)`
+    // (`TransferError::Quota => ("staging_quota", ...)`)
+    #[allow(clippy::unwrap_used)]
+    let mapped = Regex::new(r#"\b\w*Error::\w+\s*=>\s*\(\s*"([a-z_]+)""#).unwrap();
     let mut files = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
     let mut sources = Vec::new();
     while let Some(p) = files.pop() {
@@ -169,6 +173,7 @@ fn raised_codes() -> anyhow::Result<BTreeSet<String>> {
         .collect();
     let mut out = BTreeSet::new();
     for s in &sources {
+        out.extend(mapped.captures_iter(s).map(|c| c[1].to_string()));
         for c in call.captures_iter(s) {
             match (c.get(1), c.get(2)) {
                 (Some(code), _) => {
@@ -634,10 +639,9 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
     for _ in 0..4 {
         staged(&tcl, &talex, PDF, PDF, false).await?;
     }
-    expect_error(
-        "staging quota",
-        tcl.call_tool("begin_import", declare(&talex, PDF, PDF)).await?,
-    );
+    let quota = tcl.call_tool("begin_import", declare(&talex, PDF, PDF)).await?;
+    assert_eq!(quota.err()["code"], "staging_quota", "{}", quota.raw);
+    expect_error("staging quota", quota);
     // a narrow token: tools outside its scopes, and a page that may hold facts it cannot read
     let narrow = minimal_token(
         w,
@@ -758,6 +762,9 @@ async fn no_resource_carries_a_name_a_lab_or_a_date() -> R {
             "read a resource of template {template}"
         );
     }
+    // the template list itself (its names and descriptions) is scanned with the reads
+    let mut payloads = payloads;
+    payloads.push(("resources/templates/list".to_string(), templates));
     assert_no_leaks(&payloads, &f.today);
     Ok(())
 }
