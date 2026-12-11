@@ -546,10 +546,87 @@ async fn a_queued_removal_waits_for_a_running_push_of_the_same_body() -> R {
     let (removed, committed) = tokio::join!(run_removals(&env), commit);
     removed?;
     committed?;
+    // the removal ran to its end and found the bytes held, rather than failing on the way
+    let job: Option<(String, Option<Value>)> = sqlx::query_as(
+        "select state, result from job where kind = $1 and payload->>'profile_id' = $2 and payload->>'blob' = $3",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(env.fam.profile("alex").to_string())
+    .bind(&sha)
+    .fetch_optional(&env.db.pool)
+    .await?;
+    let (state, result) = job.ok_or_else(|| anyhow::anyhow!("no removal was queued for the old body"))?;
+    assert_eq!(state, "done", "{result:?}");
+    assert_eq!(result, Some(json!({"removed": false})));
     assert!(
         env.blobs.exists(owner, &sha),
         "the removal took the file of a push that was still running"
     );
+    Ok(())
+}
+
+/// A push locks its profile before the expired rows it prunes, so a profile deletion that holds the
+/// profile and then deletes the profile's inbox rows waits for nothing the push holds: neither fails
+/// on a deadlock, and the push goes on once the deletion ends.
+#[tokio::test]
+async fn a_push_and_a_profile_deletion_never_wait_on_each_other() -> R {
+    let env = Env::new().await?;
+    let alex = env.fam.profile("alex");
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    import(&env, &source, &push(start() + Duration::hours(3))).await?;
+    sqlx::query("update source_item set seen_at = now() - make_interval(days => $2) where source_id = $1")
+        .bind(source.id)
+        .bind(i32::try_from(hae::PUSH_KEEP_DAYS)? + 1)
+        .execute(&env.db.pool)
+        .await?;
+    // the deletion's first step: the profile row, exclusively
+    let mut deleting = env.db.pool.begin().await?;
+    let deleting_pid: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
+        .bind(alex)
+        .fetch_one(&mut *deleting)
+        .await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(4)))?;
+    let pushed = async {
+        let mut tx = env.db.pool.begin().await?;
+        let out = hae::import_push(&mut tx, &env.blobs, &source, &body).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(out)
+    };
+    let deleted = async {
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "select exists (select 1 from pg_stat_activity where datname = current_database()
+                     and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+                )
+                .bind(deleting_pid)
+                .fetch_one(&env.db.pool)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        // then the rows that hang off the profile, here its inbox's items
+        let removed = match waited {
+            Ok(Ok(())) => sqlx::query("delete from source_item where source_id = $1")
+                .bind(source.id)
+                .execute(&mut *deleting)
+                .await
+                .map(|_| ())
+                .map_err(anyhow::Error::from),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err(anyhow::anyhow!("the push never waited for the profile")),
+        };
+        // rolled back, so the push goes on with its profile in place
+        deleting.rollback().await?;
+        removed
+    };
+    let (pushed, deleted) = tokio::join!(pushed, deleted);
+    deleted.map_err(|error| anyhow::anyhow!("the deletion failed beside the push: {error:#}"))?;
+    pushed.map_err(|error| anyhow::anyhow!("the push failed beside the deletion: {error:#}"))?;
     Ok(())
 }
 

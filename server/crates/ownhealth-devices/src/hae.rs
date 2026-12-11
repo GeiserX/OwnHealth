@@ -334,13 +334,13 @@ async fn import_push_in(
         .await
         .map_err(|e| Error::Other(anyhow::anyhow!("push hash task failed: {e}")))?;
     let item = format!("push:{sha}");
-    prune_pushes(&mut *conn, source, profile_id, &item).await?;
-    // The body's file lock, shared, before its file lands and held until this push commits: a removal
-    // of the same bytes that an earlier prune queued waits for this push's row and then keeps the file.
-    ownhealth_core::lock_set::lock_blob(&mut *conn, profile_id, &sha, BlobMode::Shared).await?;
+    let prune = lock_push(&mut *conn, source, profile_id, &sha).await?;
     let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
     ownhealth_core::arrive::store_bytes(blobs, owner, data).await?;
     ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
+    if prune {
+        prune_pushes(&mut *conn, source, profile_id, &item).await?;
+    }
     let raw = body.to_vec();
     let parsed = tokio::task::spawn_blocking(move || parse(&raw))
         .await
@@ -404,15 +404,40 @@ async fn import_push_in(
     })
 }
 
-/// Remove this source's push bodies older than `PUSH_KEEP_DAYS`. The profile's own copy of a body goes
-/// once no row of that profile still names the same bytes (another of its inboxes, a document of it);
-/// the shared plain copy goes once no row at all does (another person's inbox, a held mail). While a
-/// backup copies the files the prune waits for a later push: the backup's snapshot may still name the
-/// old bodies (`blobs::removal_lock`, held until the caller's transaction ends).
-async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, current: &str) -> Result<()> {
-    if !ownhealth_core::blobs::removal_lock(&mut *conn, false).await? {
-        return Ok(());
+/// A push's locks, in the lock order, before it touches any row: its profile and its inbox `FOR KEY
+/// SHARE`, which a deletion of either waits for, so the prune never holds an expired row that such a
+/// deletion waits for while the push waits for its parent; the removal side of the copy lock without
+/// waiting (true when it was free, so the push may prune: while a backup copies, the backup's snapshot
+/// may still name the old bodies, and they wait for a later push); and the body's file lock, shared, held
+/// until the push commits, so a removal of the same bytes that an earlier prune queued waits for this
+/// push's row and then keeps the file.
+async fn lock_push(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, sha: &str) -> Result<bool> {
+    use ownhealth_core::lock_set::{CopyLock, LockSet, RowMode};
+    let mut set = LockSet::new();
+    set.profile(profile, RowMode::KeyShare)
+        .copy(CopyLock::Try)
+        .blob(profile, sha, BlobMode::Shared)
+        .source(source.id, RowMode::KeyShare);
+    let held = set.acquire(&mut *conn).await?;
+    if !held.has_profile(profile) {
+        return Err(Error::NotFound("this Health Auto Export inbox's profile is gone".into()));
     }
+    if held.copy_free() {
+        return Ok(true);
+    }
+    // A refused copy lock takes nothing after it: the rest without it.
+    let mut rest = LockSet::new();
+    rest.blob(profile, sha, BlobMode::Shared)
+        .source(source.id, RowMode::KeyShare);
+    rest.acquire(&mut *conn).await?;
+    Ok(false)
+}
+
+/// Remove this source's push bodies older than `PUSH_KEEP_DAYS`, under the push's locks
+/// ([`lock_push`]). The profile's own copy of a body goes once no row of that profile still names the
+/// same bytes (another of its inboxes, a document of it); the shared plain copy goes once no row at all
+/// does (another person's inbox, a held mail).
+async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, current: &str) -> Result<()> {
     let gone: Vec<Option<String>> = sqlx::query_scalar(
         "delete from source_item where (source_id, external_id) in (select source_id, external_id \
          from source_item where source_id = $1 and external_id like 'push:%' and external_id <> $2 \
