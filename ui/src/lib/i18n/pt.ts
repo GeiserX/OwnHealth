@@ -34,7 +34,7 @@ export const pt: Table = {
 	arc_ambiguous: "Precisa de revisão",
 	arc_conflict: "Os valores são diferentes",
 	arc_unmatched: "Sem correspondência guardada",
-	arc_identity: "Confirme a quem pertence o relatório",
+	arc_identity: "Confirma a quem pertence o relatório",
 	arc_source_unavailable: "Página de origem indisponível",
 	arc_skipped: "Ignorada",
 	arc_kind_observation: "Resultado laboratorial",
