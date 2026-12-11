@@ -307,7 +307,7 @@ pub async fn get_document_page(call: &mut Call<'_>) -> ToolResult<Answer> {
         return Err(ToolError::fix(
             "page_cap",
             format!("This token read its {limit} pages for today."),
-            "It resets at 00:00 in the install's timezone; a person can raise it in Settings.",
+            "It resets at 00:00 in the install's timezone. Until then the person can read the page in Import & review in the app.",
         )
         .into());
     }
@@ -391,10 +391,16 @@ pub async fn get_document_page(call: &mut Call<'_>) -> ToolResult<Answer> {
                 untrusted(Some(&text), origin)?
             },
         );
-        if visible.is_empty() {
+        if visible.is_empty() && call.mode == "full" {
             limitations.push(json!(
                 "This page has no word layer yet (a scan or photo with OCR off or pending): read it from the image. \
                  Values you propose from it are marked ungrounded for the reviewer."
+            ));
+        } else if visible.is_empty() {
+            limitations.push(json!(
+                "This page has no word layer yet (a scan or photo with OCR off or pending), and this token's identity \
+                 mode gets no page images. Ask again once OCR has run, or ask the person to read the page in \
+                 Import & review in the app."
             ));
         }
         if hidden > 0 {

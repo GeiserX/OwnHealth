@@ -760,7 +760,7 @@ export const pt: Table = {
 	i2_egress_none: "Não há tokens ativos, por isso nada pode sair.",
 	i2_egress_facts: "de {max} dados · {mb} de {maxmb} MB",
 	i2_egress_lookups: "de {max} pesquisas de variantes",
-	i2_egress_note: "Limite de 60 chamadas/min, rajada de 20. As respostas rondam os 4k tokens, 15k no máximo. Os valores ajustam-se por token.",
+	i2_egress_note: "Limite de 60 chamadas/min, rajada de 20. As respostas rondam os 4k tokens, 15k no máximo. Os limites reiniciam-se à meia-noite no fuso horário desta instalação.",
 	i2_tools: "As ferramentas",
 	i2_tools_d: "tools/list é filtrado por permissão",
 	i2_tools_note: "Nenhuma ferramenta pode partilhar, exportar ou enviar dados para fora. Toda a escrita vai parar à fila de revisão.",

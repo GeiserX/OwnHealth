@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use hmac::{Hmac, KeyInit, Mac};
-use ownhealth_core::access::{self, Permission, Principal, ProfileRef, Scopes};
+use ownhealth_core::access::{self, Permission, Principal, ProfileRef};
 use ownhealth_core::secrets::SecretBox;
 use ownhealth_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -147,7 +147,7 @@ pub fn scope_missing_on(perm: &Permission, needs: &[&str]) -> ToolError {
 /// `allowed` lists the accepted values of a closed set.
 pub fn bad_input_at(path: &str, reason: &str, allowed: Option<&[Value]>) -> ToolError {
     let place = if path.is_empty() { "arguments" } else { path };
-    let mut fix = "Check the tool's input schema.".to_string();
+    let mut fix = format!("Correct {place} as the message says, then call again.");
     if let Some(values) = allowed {
         let shown: Vec<String> = values
             .iter()
@@ -160,6 +160,42 @@ pub fn bad_input_at(path: &str, reason: &str, allowed: Option<&[Value]>) -> Tool
         error = error.with("allowed", json!(values));
     }
     error
+}
+
+/// A UUID argument, or an error that names the field and shows the form.
+pub fn uuid_arg(args: &Map<String, Value>, field: &str) -> std::result::Result<uuid::Uuid, ToolError> {
+    args.get(field)
+        .and_then(Value::as_str)
+        .and_then(|text| uuid::Uuid::parse_str(text).ok())
+        .ok_or_else(|| {
+            ToolError::fix(
+                BAD_INPUT,
+                format!("Invalid {field}: it is a UUID such as 3f2c9a4e-8b1d-4c7a-9e2f-5a6b7c8d9e0f."),
+                format!("Send a new random UUID as {field}."),
+            )
+            .with("field", json!(field))
+        })
+}
+
+/// A YYYY-MM-DD argument, or an error that names the field.
+pub fn date_arg(args: &Map<String, Value>, field: &str) -> std::result::Result<NaiveDate, ToolError> {
+    args.get(field)
+        .and_then(Value::as_str)
+        .and_then(date)
+        .ok_or_else(|| bad_input_at(field, "is not a date in YYYY-MM-DD form, such as 2026-03-01", None))
+}
+
+/// `from` and `to` in order, or an error that names `to`.
+pub fn date_range(args: &Map<String, Value>) -> std::result::Result<(NaiveDate, NaiveDate), ToolError> {
+    let (from, to) = (date_arg(args, "from")?, date_arg(args, "to")?);
+    if from > to {
+        return Err(bad_input_at(
+            "to",
+            &format!("{to} is before from ({from}); send from <= to"),
+            None,
+        ));
+    }
+    Ok((from, to))
 }
 
 /// A core validation error (`relationship: unknown code "x"`) as `bad_input` under `prefix`
@@ -240,8 +276,9 @@ pub fn collection_limit(args: &Map<String, Value>) -> usize {
         .map_or(DEFAULT_LIMIT, |n| n as usize)
 }
 
-/// One eligible profile must independently satisfy every requirement of a v2 tool.
-pub fn can_discover(spec: &ToolSpec, profiles: &[Permission], legacy_scopes: &Scopes) -> bool {
+/// One eligible profile must independently satisfy every requirement of a tool: scopes granted on
+/// different profiles never add up to a tool no single profile can use.
+pub fn can_discover(spec: &ToolSpec, profiles: &[Permission]) -> bool {
     if spec.name == crate::tools::change::SPEC.name {
         return profiles.iter().any(crate::tools::change::available_on);
     }
@@ -255,7 +292,7 @@ pub fn can_discover(spec: &ToolSpec, profiles: &[Permission], legacy_scopes: &Sc
             .iter()
             .any(|p| p.has_ordinary_grant && spec.visible(&p.own_scopes))
     } else {
-        spec.visible(legacy_scopes)
+        profiles.iter().any(|p| spec.visible(&p.scopes))
     }
 }
 

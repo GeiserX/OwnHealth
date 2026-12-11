@@ -100,7 +100,9 @@ pub static BEGIN: ToolSpec = spec(
      Set purpose to document and supply the filename, format, byte length and SHA-256. \
      Use transfer_id with append_import_chunk. Staging expires after 24 hours. \
      Each token can have four open transfers, including those waiting for review. \
-     Requires an import role, read:records and write:propose on the profile.",
+     Requires an import role, read:records and write:propose on the profile. \
+     A glucose monitor export (LibreView or Dexcom Clarity CSV) or another device export is not a document: \
+     ask the person to upload it in Import & review in the app, which reads its wall-clock times in their time zone.",
     begin_schema,
     false,
 );
@@ -146,10 +148,7 @@ fn field_error(message: &'static str) -> ToolError {
 }
 
 fn uuid(args: &Map<String, Value>, field: &'static str) -> ToolResult<Uuid> {
-    args.get(field)
-        .and_then(Value::as_str)
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| v2::bad_input().into())
+    Ok(v2::uuid_arg(args, field)?)
 }
 
 fn transfer_error(error: TransferError) -> super::Fail {
@@ -186,7 +185,8 @@ fn transfer_error(error: TransferError) -> super::Fail {
         ),
         TransferError::Unsupported => (
             "bad_input",
-            "Set format to pdf, image (PNG or JPEG), fhir_json, fhir_ndjson or ccda and send matching bytes.",
+            "Set format to pdf, image (PNG or JPEG), fhir_json, fhir_ndjson or ccda and send matching bytes. \
+             A glucose monitor or other device export goes through Import & review in the app instead.",
         ),
         TransferError::Submitted => ("bad_input", "Check the submitted transfer with get_import_status."),
     };

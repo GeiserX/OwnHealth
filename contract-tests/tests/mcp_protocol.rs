@@ -380,7 +380,6 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
             &["read:wearables"],
             &[
                 "get_source",
-                "get_timeline",
                 "get_trend",
                 "get_wearables",
                 "list_documents",

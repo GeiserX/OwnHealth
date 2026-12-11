@@ -136,12 +136,17 @@ fn input_schema() -> Value {
             "then": {"required": ["target", "reason"], "not": {"required": ["fields"]}}
         }),
     ]);
-    branches.extend(super::care_plans::ADD_REQUIRED.iter().map(|(kind, required)| {
-        json!({
-            "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
-            "then": {"properties": {"fields": {"required": required}}}
-        })
-    }));
+    branches.extend(
+        super::care_plans::ADD_REQUIRED
+            .iter()
+            .chain(super::records::ADD_REQUIRED.iter())
+            .map(|(kind, required)| {
+                json!({
+                    "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
+                    "then": {"properties": {"fields": {"required": required}}}
+                })
+            }),
+    );
     json!({
         "type": "object",
         "required": ["profile", "request_id", "record_kind", "op"],
@@ -241,10 +246,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     use sha2::{Digest, Sha256};
 
     use crate::v2_contract as v2;
-    let request_id = call
-        .arg_str("request_id")
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(v2::bad_input)?;
+    let request_id = v2::uuid_arg(&call.args, "request_id")?;
     let profile_id = call.profile_id()?;
     let mut args = call.args.clone();
     args.shift_remove("request_id");

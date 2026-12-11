@@ -134,17 +134,12 @@ async fn v2_timeline_domain_only_withholds_the_rest() -> anyhow::Result<()> {
     );
     assert_eq!(strings(&reply.sc["withheld"]["by_scope"]), vec!["records"]);
 
-    // a scope with no timeline kind of its own sees an empty timeline, and why
+    // a scope with no timeline kind of its own is never offered the timeline
     let wear = c.mcp(&["read:wearables"], &["alex"]).await?.modern();
     let reply = wear
         .call("get_timeline", json!({"profile": "alex"}))
         .await?;
-    assert!(!reply.is_error, "{}", reply.sc);
-    assert!(events(&reply.sc)?.is_empty());
-    assert_eq!(
-        strings(&reply.sc["withheld"]["by_scope"]),
-        vec!["labs", "records"]
-    );
+    assert!(reply.is_error, "{}", reply.sc);
     Ok(())
 }
 

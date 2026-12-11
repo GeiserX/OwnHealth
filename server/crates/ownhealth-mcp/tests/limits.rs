@@ -62,6 +62,10 @@ async fn daily_egress_budget() -> R {
     let e = c.call_tool("search_observations", args).await?.err();
     assert_eq!(e["code"], "egress_budget_exhausted");
     assert_eq!(e["facts_today"], 8);
+    // the remedy names only what exists: the reset day, and asking for less
+    let fix = e["fix"].as_str().unwrap_or_default();
+    assert!(!fix.contains("Settings") && fix.contains("resets_on"), "{fix}");
+    assert!(e["resets_on"].as_str().is_some_and(|d| d.len() == 10), "{e}");
     let (calls, facts): (i32, i32) = sqlx::query_as("select calls, facts from mcp_usage where token_id = $1")
         .bind(w.token_id(&tok).await?)
         .fetch_one(&w.db.pool)

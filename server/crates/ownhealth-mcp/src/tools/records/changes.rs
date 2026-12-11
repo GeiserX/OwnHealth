@@ -43,6 +43,42 @@ pub(in crate::tools) const DOMAINS: &[&ChangeDomain] = &[
     },
 ];
 
+/// The fields a new record of each kind cannot do without; a correction stays a partial patch.
+pub(in crate::tools) const ADD_REQUIRED: [(&str, &[&str]); 7] = [
+    ("condition", &["text"]),
+    ("medication", &["name"]),
+    ("allergy", &["substance"]),
+    ("immunization", &["vaccine"]),
+    ("procedure", &["text"]),
+    ("visit", &["period_start"]),
+    ("observation", &["name", "value", "timing", "category"]),
+];
+
+/// A new record names every field it needs, each missing one by its path.
+fn check_add_required(draft: &ChangeDraft) -> ToolResult<()> {
+    if draft.target.is_some() {
+        return Ok(());
+    }
+    let fields = draft.fields.as_ref();
+    let required = ADD_REQUIRED
+        .iter()
+        .find(|(kind, _)| *kind == draft.record_kind)
+        .map_or(&[][..], |(_, fields)| *fields);
+    if let Some(missing) = required
+        .iter()
+        .find(|field| fields.and_then(|f| f.get(**field)).is_none_or(Value::is_null))
+    {
+        let kind = draft.record_kind.replace('_', " ");
+        return Err(v2::bad_input_at(
+            &format!("fields.{missing}"),
+            &format!("required to add a {kind} (needs {})", required.join(", ")),
+            None,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDomain {
     ChangeDomain {
         kind,
@@ -233,9 +269,22 @@ fn observation_category(draft: &ChangeDraft, previous: Option<&Observation>) -> 
         .and_then(Value::as_str);
     let category = match (requested, previous) {
         (Some(requested), Some(old)) if requested == wire_category(&old.category) => old.category.as_str(),
-        (Some(requested), _) => category_from_input(requested).ok_or_else(v2::bad_input)?,
+        (Some(requested), _) => category_from_input(requested).ok_or_else(|| {
+            v2::bad_input_at(
+                "fields.category",
+                "is not an accepted value",
+                Some(&[json!("lab"), json!("vital"), json!("wearable")]),
+            )
+        })?,
         (None, Some(old)) => old.category.as_str(),
-        (None, None) => return Err(v2::bad_input().into()),
+        (None, None) => {
+            return Err(v2::bad_input_at(
+                "fields.category",
+                "required to add an observation",
+                Some(&[json!("lab"), json!("vital"), json!("wearable")]),
+            )
+            .into());
+        }
     };
     Ok(category.into())
 }
@@ -335,6 +384,7 @@ struct Authorized {
 }
 
 async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<Authorized> {
+    check_add_required(draft)?;
     let observation = draft.record_kind == "observation";
     let perm = ctx.permission;
     if !perm.can("write")
@@ -457,8 +507,17 @@ fn clinical_input(
         patch.insert("sensitivity".into(), sensitivity.clone());
     }
     Ok(
-        prepare_record_patch(&draft.record_kind, ctx.permission.profile.id, previous, &patch)
-            .map_err(|_| v2::bad_input())?,
+        prepare_record_patch(&draft.record_kind, ctx.permission.profile.id, previous, &patch).map_err(|error| {
+            match error {
+                // the typed model names the field serde could not read
+                ownhealth_core::Error::Json(e) => v2::bad_input_at("fields", &e.to_string(), None),
+                _ => v2::bad_input_at(
+                    "fields",
+                    "a value is not valid for this record kind (dates are YYYY-MM-DD, times RFC 3339, text not blank)",
+                    None,
+                ),
+            }
+        })?,
     )
 }
 

@@ -18,7 +18,7 @@ use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source};
 use crate::gate::{self, Why, Withheld};
 use crate::v2_contract as v2;
 
-pub(super) use changes::DOMAINS;
+pub(super) use changes::{ADD_REQUIRED, DOMAINS};
 
 const CLINICAL_SCOPE: &str = "read:records";
 const OBSERVATION_SCOPES: &[&str] = &["read:labs", "read:vitals", "read:wearables"];

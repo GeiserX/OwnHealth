@@ -395,6 +395,13 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
     assert!(!r.is_error, "{}", r.raw);
     assert_eq!(r.sc["data"]["image"], Value::Null);
     assert_eq!(r.raw["content"].as_array().map(Vec::len), Some(1));
+    // a wordless page sends only a reader who gets pixels to the image; the others get a step they can take
+    let words = json!({"doc_id": doc.to_string(), "page": 1});
+    let pseudo_advice = cp.call_tool("get_document_page", words.clone()).await?.sc["limitations"].to_string();
+    assert!(!pseudo_advice.contains("read it from the image"), "{pseudo_advice}");
+    assert!(pseudo_advice.contains("Import & review"), "{pseudo_advice}");
+    let full_advice = c.call_tool("get_document_page", words).await?.sc["limitations"].to_string();
+    assert!(full_advice.contains("read it from the image"), "{full_advice}");
 
     // another household's token, or a profile the token does not hold: unknown, as if it never existed
     let lucia = w
@@ -417,6 +424,8 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
         .call_tool("get_document_page", json!({"doc_id": doc.to_string(), "page": 1}))
         .await?;
     assert_eq!(r.sc["code"], "page_cap", "{}", r.raw);
+    let fix = r.sc["fix"].as_str().unwrap_or_default();
+    assert!(!fix.contains("Settings") && fix.contains("Import & review"), "{fix}");
     Ok(())
 }
 

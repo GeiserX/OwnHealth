@@ -760,7 +760,7 @@ export const fr: Table = {
 	i2_egress_none: "Aucun jeton actif, donc rien ne peut sortir.",
 	i2_egress_facts: "sur {max} données · {mb} sur {maxmb} Mo",
 	i2_egress_lookups: "sur {max} recherches de variants",
-	i2_egress_note: "Limite de 60 appels/min, rafale de 20. Les réponses font ~4k jetons par défaut, 15k au maximum. Les valeurs par défaut se modifient par jeton.",
+	i2_egress_note: "Limite de 60 appels/min, rafale de 20. Les réponses font ~4k jetons par défaut, 15k au maximum. Les limites se réinitialisent à minuit dans le fuseau horaire de cette installation.",
 	i2_tools: "Les outils",
 	i2_tools_d: "tools/list est filtré par autorisation",
 	i2_tools_note: "Aucun outil ne peut partager, exporter ou envoyer des données à l'extérieur. Toute écriture arrive dans la file de vérification.",
