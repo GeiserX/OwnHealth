@@ -73,10 +73,11 @@ const AUDITED: &[(&str, &str)] = &[
     // OAuth tables only, the lock clauses of one statement built in place.
     ("ownhealth-core/src/access.rs", "for share of c"),
     ("ownhealth-core/src/access.rs", "for share of t, u"),
-    // A transfer locks its own row (`of t`); its proposal's review item is read, not locked.
+    // A transfer locks its own row (`of t`); its proposal's review item is read, not locked. A document
+    // token (`$4`) sees only document transfers.
     (
         "ownhealth-core/src/documents/import_transfer.rs",
-        "select t.*, (t.expires_at <= clock_timestamp()) as expired, r.status as review_status from import_transfer t left join review_item r on r.id = t.proposal_id where t.id = $1 and t.token_id = $2 and t.profile_id = $3 for update of t",
+        "select t.*, (t.expires_at <= clock_timestamp()) as expired, r.status as review_status from import_transfer t left join review_item r on r.id = t.proposal_id where t.id = $1 and t.token_id = $2 and t.profile_id = $3 and (not $4 or t.kind = 'document') for update of t",
     ),
     // A FHIR import locks its version rows (`of f`) in a projection table, which the function checks
     // against observation, the family table and `records::KINDS` before it builds the statement.
