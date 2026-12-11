@@ -13,7 +13,7 @@ import {
 	MAX_DAYS,
 	measurementDays,
 	needsWindowRead,
-	newestBeforeWindow,
+	newestDayBeforeWindow,
 	providerLabel,
 	scoreDecimals,
 	scoreRows,
@@ -254,20 +254,34 @@ test('a successful window read with no HRV clears the old series and source', ()
 	assert.deepEqual(windowEntry(long, 7, window), { data: null, error: null, loading: false });
 });
 
-test('the charts are empty when the newest sample is before their first day, counted in UTC calendar days', () => {
-	// 90 UTC days ending 2026-12-11, as the server sends them; the 7-day charts show 12-05 to 12-11
+test('the charts are empty when the newest measurement day is before their first day', () => {
+	// 90 days ending 2026-12-11, as the server sends them; the 7-day charts show 12-05 to 12-11
 	const end = Date.UTC(2026, 11, 11);
 	const series = Array.from({ length: 90 }, (_, i) => ({ date: new Date(end - (89 - i) * 86_400_000).toISOString().slice(0, 10) }));
 	assert.equal(series.at(-7)?.date, '2026-12-05');
-	// 166 hours before 2026-12-11T10:00Z, but on 12-04: no chart shows it
-	assert.equal(newestBeforeWindow('2026-12-04T12:00:00Z', series, 7), true);
-	assert.equal(newestBeforeWindow('2026-12-04T23:59:59Z', series, 7), true);
-	// any time on the first shown day is on the charts
-	assert.equal(newestBeforeWindow('2026-12-05T00:30:00Z', series, 7), false);
-	assert.equal(newestBeforeWindow('2026-12-05T00:30:00+02:00', series, 7), true, 'the UTC day decides: this is 12-04 22:30 UTC');
-	assert.equal(newestBeforeWindow('2026-12-04T12:00:00Z', series, 30), false);
+	const m = (latest_date: string | null) => ({ latest_date, series });
+	// the newest day bucket of any chart is on 12-04: no chart shows it, and the banner names that day
+	assert.equal(newestDayBeforeWindow([m('2026-12-04')], 7), '2026-12-04');
+	assert.equal(newestDayBeforeWindow([m('2026-12-01'), m('2026-12-04')], 7), '2026-12-04');
+	// any chart with a bucket on or after the first shown day: no banner
+	assert.equal(newestDayBeforeWindow([m('2026-12-05')], 7), null);
+	assert.equal(newestDayBeforeWindow([m('2026-11-20'), m('2026-12-05')], 7), null);
+	assert.equal(newestDayBeforeWindow([m('2026-12-04')], 30), null);
+	// the buckets are the device's local days, as the server rolls samples up: a sample at
+	// 2026-12-04T23:30Z from a device at +02:00 is in the 12-05 bucket, so it is on the charts, and
+	// one at 2026-12-05T02:00Z from a device at -05:00 is in the 12-04 bucket, so it is not
+	assert.equal(newestDayBeforeWindow([m('2026-12-05')], 7), null);
+	assert.equal(newestDayBeforeWindow([m('2026-12-04')], 7), '2026-12-04');
 	// nothing to compare: no banner
-	assert.equal(newestBeforeWindow(null, series, 7), false);
-	assert.equal(newestBeforeWindow('2026-12-04T12:00:00Z', [], 7), false);
-	assert.equal(newestBeforeWindow('not a date', series, 7), false);
+	assert.equal(newestDayBeforeWindow([], 7), null);
+	assert.equal(newestDayBeforeWindow([m(null)], 7), null);
+	assert.equal(newestDayBeforeWindow([{ latest_date: '2026-12-04', series: [] }], 7), null);
+	assert.equal(newestDayBeforeWindow([m('2026-12-04')], 0), null);
+});
+
+test('the wearables page decides the empty-window banner from the measurement day buckets', () => {
+	// the device's last_sample is a UTC instant; its UTC day is not the bucket the charts draw it in
+	const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
+	assert.match(page, /newestDayBeforeWindow\(metrics, mDays\)/);
+	assert.doesNotMatch(page, /last_sample as string\)\.sort\(\)/);
 });

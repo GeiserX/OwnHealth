@@ -18,7 +18,7 @@
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
-	import { DEFAULT_DAYS, keepWindow, measurementDays, needsWindowRead, newestBeforeWindow, windowChoices, windowEntry, windowWordKey } from './scores';
+	import { DEFAULT_DAYS, keepWindow, measurementDays, needsWindowRead, newestDayBeforeWindow, windowChoices, windowEntry, windowWordKey } from './scores';
 
 	// How each known metric draws, as in the mockup. Unknown metrics get a plain line.
 	// `max` and `minSpan` keep an axis honest: SpO2 never passes 100 %, and a 1 bpm change is not a cliff.
@@ -88,11 +88,11 @@
 	});
 	// The days the measurement charts really show: a year opened by the scores is cut to the longest series.
 	const mDays = $derived(measurementDays(days, span));
-	// The newest sample of any device, and whether it is older than the window on screen: then every
-	// chart is empty although the devices have data, and the page says where the data is.
-	const newest = $derived(devices.map((d) => d.last_sample as string).sort().at(-1) ?? null);
-	const windowEmpty = $derived(newestBeforeWindow(newest, metrics[0]?.series ?? [], mDays));
-	const dayText = (iso: string) => new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium' }).format(new Date(iso));
+	// The charts' newest measurement day when it is before the window on screen: then every chart is
+	// empty although the devices have data, and the page says where the data is. A day is a calendar
+	// date (YYYY-MM-DD), so it is formatted in UTC to keep the same date in every time zone.
+	const oldDay = $derived(newestDayBeforeWindow(metrics, mDays));
+	const dayText = (day: string) => new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(day));
 	// An HRV chart of fewer days than the summary read may have another best source (scores.ts
 	// needsWindowRead): one more summary read of those days, keyed so an older answer is never drawn.
 	const wv = new Loader<WearableMetric[]>();
@@ -195,7 +195,7 @@
 		</div>
 	</div>
 {:else if w.data}
-	{#if windowEmpty && newest}<div class="banner" role="status">{tf('h1_w_old', { n: mDays, d: dayText(newest) })}</div>{/if}
+	{#if oldDay}<div class="banner" role="status">{tf('h1_w_old', { n: mDays, d: dayText(oldDay) })}</div>{/if}
 	<div class="devs">
 		{#each devices as d (d.source_id)}
 			<div class="dev">
