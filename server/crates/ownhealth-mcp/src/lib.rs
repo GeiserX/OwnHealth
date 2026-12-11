@@ -203,6 +203,9 @@ impl ServerHandler for OwnHealthMcp {
         let principal = principal_of(&context)?;
         let meta = meta_of(&context);
         let args = request.arguments.unwrap_or_default();
+        // the identity boundary is loaded before the call runs: a write commits inside
+        // `tools::execute`, and its answer must then go out without any further database work
+        let egress = self.egress(&principal).await?;
         let v = tools::execute(
             &self.rt,
             self.svc.as_ref(),
@@ -213,7 +216,7 @@ impl ServerHandler for OwnHealthMcp {
         )
         .await
         .map_err(internal)?;
-        let sealed = self.egress(&principal).await?.tool_result(&request.name, &args, v);
+        let sealed = egress.tool_result(&request.name, &args, v);
         let r: CallToolResult = complete(sealed)?;
         Ok(r.into())
     }
@@ -253,9 +256,16 @@ impl ServerHandler for OwnHealthMcp {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let principal = principal_of(&context)?;
         let meta = meta_of(&context);
-        match resources::read(&self.rt, self.svc.as_ref(), &request.uri, &principal, &meta).await {
+        // loaded before the read is charged, so a failure here charges nothing; the rule pack
+        // holds no fact about a person and needs no household context
+        let egress = if resources::is_reference(&request.uri) {
+            Egress::reference_only(&principal)
+        } else {
+            self.egress(&principal).await?
+        };
+        match resources::read(&self.rt, self.svc.as_ref(), &request.uri, &principal, &meta, &egress).await {
             Ok(read) => {
-                let sealed = self.egress(&principal).await?.resource(&request.uri, read);
+                let sealed = egress.resource(&request.uri, read);
                 let r: ReadResourceResult = hinted(sealed, modern(&context))?;
                 Ok(r.into())
             }

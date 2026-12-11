@@ -29,6 +29,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sqlx::{Connection, PgConnection};
 
+use crate::egress::Egress;
 use crate::envelope::{ToolError, collect_src_ids, count_facts, dumps, py_float, query_hash, z_time};
 use crate::limits::{self, Limits, Usage};
 use crate::redact;
@@ -63,14 +64,13 @@ fn resource(uri: String, name: String, mime: &str, description: &str) -> Resourc
     Resource::Personal(json!({"uri": uri, "name": name, "mimeType": mime, "description": description}))
 }
 
-/// What one resources/read returns, before the identity boundary ([`crate::egress`]).
+/// What one resources/read returns, for the identity boundary ([`crate::egress`]) to frame.
 pub struct ResourceRead {
-    pub content: Value,
-    /// The text sent: `content` as JSON, or the markdown text block.
+    /// The text sent, as [`Egress::resource_body`] sealed it: the content as JSON, or the
+    /// markdown text block.
     pub body: String,
     pub mime: &'static str,
     pub ttl: u64,
-    pub kind: ReadKind,
 }
 
 /// How the identity boundary treats a resource's content.
@@ -344,13 +344,20 @@ fn tool_err(code: &str, message: &str) -> Fail {
     Fail::Tool(Box::new(ToolError::new(code, message, None)))
 }
 
-/// One resources/read, for the identity boundary to seal, or an MCP error.
+/// Whether `uri` names shipped reference data only (the rule pack), whose read holds no fact about
+/// a person: its boundary needs no household names ([`Egress::reference_only`]).
+pub fn is_reference(uri: &str) -> bool {
+    RULES_RE.is_match(uri)
+}
+
+/// One resources/read, sealed by `egress` before it is charged, or an MCP error.
 pub async fn read(
     rt: &Runtime,
     svc: &dyn Services,
     uri: &str,
     principal: &Principal,
     meta: &Meta,
+    egress: &Egress,
 ) -> Result<ResourceRead, ReadError> {
     let internal = |e: Error| -> ReadError {
         tracing::error!(error = %e, "resources/read failed");
@@ -376,7 +383,7 @@ pub async fn read(
     } else {
         async {
             let mut tx = conn.begin().await?;
-            let r = read_in(&mut tx, rt, svc, uri, principal, meta, lim, day).await;
+            let r = read_in(&mut tx, rt, svc, uri, principal, meta, lim, day, egress).await;
             if r.is_ok() {
                 tx.commit().await?;
             }
@@ -441,6 +448,7 @@ async fn read_in(
     meta: &Meta,
     lim: Limits,
     day: NaiveDate,
+    egress: &Egress,
 ) -> Result<ResourceRead, Fail> {
     let token_id = principal.token_id.unwrap_or_default();
     let usage = limits::usage(&mut *conn, token_id, day).await?;
@@ -493,7 +501,13 @@ async fn read_in(
         // a slug, or the handle an answer named the profile by
         let perm = v2_contract::named_profile(&mut *conn, principal, &secret, &m[1]).await?;
         if v2_contract::is_profile_handle(&m[1]) {
-            // a read through emergency access counts, as `access::require` counts it for a slug
+            // a handle opens a profile through an ordinary grant only, as every tool that takes
+            // one does (`v2_contract::require_profile`): an emergency grant row alone reads nothing
+            if !perm.has_ordinary_grant {
+                return Err(v2_contract::profile_not_granted().into());
+            }
+            // a read through the emergency scopes an open request adds counts, as
+            // `access::require` counts it for a slug
             perm.record_read(&[]);
         }
         let slug = perm.profile.slug.clone();
@@ -554,6 +568,8 @@ async fn read_in(
         return Err(tool_err("unknown", "unknown resource"));
     }
 
+    // the budget, the usage and the audit row count the text the client gets
+    let body = egress.resource_body(&content, body, kind);
     let facts = count_facts(&content) as i64;
     let nbytes = body.len() as i64;
     if usage.facts + facts > lim.egress_facts_per_day || usage.bytes + nbytes > lim.egress_bytes_per_day {
@@ -585,11 +601,5 @@ async fn read_in(
     e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
     e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
     write_audit(&mut *conn, &e).await?;
-    Ok(ResourceRead {
-        content,
-        body,
-        mime,
-        ttl,
-        kind,
-    })
+    Ok(ResourceRead { body, mime, ttl })
 }

@@ -99,6 +99,16 @@ impl Egress {
         Ok(Egress { mode, names, profiles })
     }
 
+    /// The boundary for a read of shipped reference data only (the rule pack): it loads no
+    /// household names or handles, so a read that holds no fact about a person needs no database.
+    pub fn reference_only(principal: &Principal) -> Egress {
+        Egress {
+            mode: redact::stricter(&principal.identity_mode, None),
+            names: Vec::new(),
+            profiles: Vec::new(),
+        }
+    }
+
     fn full(&self) -> bool {
         self.mode == "full"
     }
@@ -187,31 +197,33 @@ impl Egress {
         }
     }
 
-    /// A resources/read result.
-    pub fn resource(&self, uri: &str, read: ResourceRead) -> Sealed {
-        let ResourceRead {
-            content,
-            mut body,
-            mime,
-            ttl,
-            kind,
-        } = read;
-        let uri = json!(self.profile_uri(uri));
-        if !self.full() {
-            let after = match kind {
-                ReadKind::Reference => None,
-                ReadKind::Envelope { v2, .. } => Some(self.envelope(content.clone(), v2)),
-                ReadKind::Personal => Some(self.walk(content.clone(), access::today(), false)),
-            };
-            if let Some(after) = after.filter(|a| *a != content) {
-                body = match kind {
-                    ReadKind::Envelope {
-                        markdown: Some(tool), ..
-                    } => crate::text::render(&after, tool),
-                    _ => dumps(&after),
-                };
-            }
+    /// The text a resources/read sends: `body` with the token's identity mode applied to
+    /// `content`. [`crate::resources::read`] calls it before it charges the read, so the daily
+    /// byte budget, the audit row and the client all count the same text.
+    pub fn resource_body(&self, content: &Value, body: String, kind: ReadKind) -> String {
+        if self.full() {
+            return body;
         }
+        let after = match kind {
+            ReadKind::Reference => None,
+            ReadKind::Envelope { v2, .. } => Some(self.envelope(content.clone(), v2)),
+            ReadKind::Personal => Some(self.walk(content.clone(), access::today(), false)),
+        };
+        match after.filter(|a| a != content) {
+            Some(after) => match kind {
+                ReadKind::Envelope {
+                    markdown: Some(tool), ..
+                } => crate::text::render(&after, tool),
+                _ => dumps(&after),
+            },
+            None => body,
+        }
+    }
+
+    /// A resources/read result. Its body was sealed by [`Egress::resource_body`] inside the read.
+    pub fn resource(&self, uri: &str, read: ResourceRead) -> Sealed {
+        let ResourceRead { body, mime, ttl, .. } = read;
+        let uri = json!(self.profile_uri(uri));
         Sealed(json!({
             "contents": [{"uri": uri, "mimeType": mime, "text": body}],
             "ttlMs": ttl,
