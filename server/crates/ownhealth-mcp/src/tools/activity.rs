@@ -173,7 +173,7 @@ impl Ctx<'_> {
 }
 
 /// How far a reader may see one kind of file: not at all, its plain files, or every file.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
     None,
     Plain,
@@ -505,20 +505,20 @@ async fn imaging(conn: &mut PgConnection, ctx: &Ctx<'_>, sens: bool) -> ToolResu
 /// Documents that are not genome files or raw wearables exports, on the day they were collected,
 /// else reported; one with neither date has no place on the timeline. A lab report's file shows only
 /// to a reader of lab reports (read:labs, and read:sensitive for a sensitive one), as the file itself
-/// opens; every other document under read:records.
-async fn documents(conn: &mut PgConnection, ctx: &Ctx<'_>, sens: bool, labs: Access) -> ToolResult<Vec<Event>> {
+/// opens; every other document under read:records (and read:sensitive for a sensitive one).
+async fn documents(conn: &mut PgConnection, ctx: &Ctx<'_>, others: Access, labs: Access) -> ToolResult<Vec<Event>> {
     let hidden_sensitive = format!("not {}", sensitive_document_sql("d.id"));
-    let labs_shown = match labs {
+    let shown = |access: Access| match access {
         Access::None => "false",
         Access::Plain => hidden_sensitive.as_str(),
         Access::Sensitive => "true",
     };
-    let others_shown = if sens { "true" } else { hidden_sensitive.as_str() };
+    let (labs_shown, others_shown) = (shown(labs), shown(others));
     let sql = format!(
         "select d.id, d.doc_type, d.collected_at, coalesce(d.collected_at, d.reported_at)::date as day \
          from document d where d.profile_id = $1 and d.status = 'active' and {records} \
          and d.doc_type is distinct from 'genomics' \
-         and (case when d.doc_type in ('lab_report', 'lab') then {labs_shown} else {others_shown} end) \
+         and (case when d.doc_type = 'lab_report' then {labs_shown} else {others_shown} end) \
          and d.created_at <= $2 order by d.id",
         records = record_document_sql("d"),
     );
@@ -607,11 +607,13 @@ pub async fn get_timeline(call: &mut Call<'_>) -> ToolResult<Answer> {
         )
     };
     let want: BTreeSet<&str> = asked.iter().copied().filter(|k| call.has(scope(k))).collect();
-    let lab_files = match (call.has("read:labs"), sens_labs) {
+    let access = |scope: &str, sensitive: bool| match (call.has(scope), sensitive) {
         (false, _) => Access::None,
         (true, false) => Access::Plain,
         (true, true) => Access::Sensitive,
     };
+    let lab_files = access("read:labs", sens_labs);
+    let other_files = access("read:records", sens_records);
     let ctx = Ctx {
         principal: call.principal,
         secret: &secret,
@@ -644,8 +646,10 @@ pub async fn get_timeline(call: &mut Call<'_>) -> ToolResult<Answer> {
         if want.contains("imaging") {
             events.extend(imaging(conn, &ctx, sens_records).await?);
         }
-        if want.contains("document") {
-            events.extend(documents(conn, &ctx, sens_records, lab_files).await?);
+        // a reader of lab reports sees their files without read:records; the other documents
+        // stay withheld by scope
+        if asked.contains("document") && (other_files != Access::None || lab_files != Access::None) {
+            events.extend(documents(conn, &ctx, other_files, lab_files).await?);
         }
     }
     let mut metas: HashMap<String, Meta> = HashMap::with_capacity(events.len());

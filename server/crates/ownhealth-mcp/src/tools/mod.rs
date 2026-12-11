@@ -715,7 +715,7 @@ fn schema_args(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> Map<String
         .collect()
 }
 
-fn v2_call(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> bool {
+pub(crate) fn v2_call(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> bool {
     spec.is_some_and(|s| {
         s.is_v2()
             || (s.profile_bound
@@ -929,12 +929,7 @@ async fn run(
             return Err(spec_scope_missing(spec, None).into());
         }
     } else if !v2 && !spec.visible(&union_scopes(&mut *conn, principal).await?) {
-        return Err(ToolError::fix(
-            "scope_missing",
-            format!("This token cannot use {}.", spec.name),
-            "Use a tool from tools/list.",
-        )
-        .into());
+        return Err(spec_scope_missing(spec, None).into());
     }
     if let Some(v) = VALIDATORS.get(spec.name) {
         let instance = Value::Object(args.clone());

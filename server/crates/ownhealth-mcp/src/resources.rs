@@ -11,11 +11,15 @@
 //! | ownhealth://rules/{version}           | the rule pack in force                    | a valid token              |
 //! | ownhealth://profile/{id}/access-log   | this profile's audit entries, 30 days     | owner or guardian          |
 //! | ownhealth://profile/{id}/calculators  | ownhealth.calculators/v1, in token lang   | read:labs                  |
+//!
+//! `{id}` is a profile's slug or the opaque handle an answer showed (`profile_<hex>`). Every result
+//! leaves through the identity boundary ([`crate::egress`]): a list entry and a read say whether
+//! they hold data about a person ([`Resource`], [`ReadKind`]), and only the rule pack does not.
 
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use ownhealth_core::access::{Permission, Principal, ProfileRef, accessible_profiles, require};
+use ownhealth_core::access::{Permission, Principal, accessible_profiles};
 use ownhealth_core::audit::write_audit;
 use ownhealth_core::pyjson::py_date;
 use ownhealth_core::text::untrusted;
@@ -29,6 +33,7 @@ use crate::limits::{self, Limits, Usage};
 use crate::redact;
 use crate::services::Services;
 use crate::tools::{AsOf, Call, Fail, Meta, db_now, finish, parse_as_of, token_event, union_scopes};
+use crate::v2_contract;
 
 pub const MINUTE: u64 = 60_000;
 pub const DAY: u64 = 86_400_000;
@@ -45,8 +50,37 @@ static SOURCE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ownhealth://s
 #[allow(clippy::unwrap_used)]
 static RULES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ownhealth://rules/(.+)$").unwrap());
 
-fn resource(uri: String, name: String, mime: &str, description: &str) -> Value {
-    json!({"uri": uri, "name": name, "mimeType": mime, "description": description})
+/// One resources/list entry, as the identity boundary must treat it.
+pub enum Resource {
+    /// Names or describes a profile: redacted by the token's identity mode.
+    Personal(Value),
+    /// Shipped reference data (the rule pack): sent as it is.
+    Reference(Value),
+}
+
+fn resource(uri: String, name: String, mime: &str, description: &str) -> Resource {
+    Resource::Personal(json!({"uri": uri, "name": name, "mimeType": mime, "description": description}))
+}
+
+/// What one resources/read returns, before the identity boundary ([`crate::egress`]).
+pub struct ResourceRead {
+    pub content: Value,
+    /// The text sent: `content` as JSON, or the markdown text block.
+    pub body: String,
+    pub mime: &'static str,
+    pub ttl: u64,
+    pub kind: ReadKind,
+}
+
+/// How the identity boundary treats a resource's content.
+#[derive(Debug, Clone, Copy)]
+pub enum ReadKind {
+    /// A tool envelope (status, source): `markdown` names the tool whose text block is the body.
+    Envelope { v2: bool, markdown: Option<&'static str> },
+    /// Other data about a person (profiles, access log, calculators).
+    Personal,
+    /// Shipped reference data (the rule pack).
+    Reference,
 }
 
 /// The resources/list entries for this token.
@@ -54,7 +88,7 @@ pub async fn list_resources(
     conn: &mut PgConnection,
     svc: &dyn Services,
     principal: &Principal,
-) -> Result<Vec<Value>, Error> {
+) -> Result<Vec<Resource>, Error> {
     let mut out = Vec::new();
     if union_scopes(&mut *conn, principal).await?.contains("read:summary") {
         out.push(resource(
@@ -64,12 +98,12 @@ pub async fn list_resources(
             "Profiles this token may read: slug, relationship, age band, data freshness.",
         ));
     }
-    out.push(resource(
-        format!("ownhealth://rules/{}", svc.rules_version()?),
-        "rules".into(),
-        "application/json",
-        "The rule pack in force, to explain a flag by rule id.",
-    ));
+    out.push(Resource::Reference(json!({
+        "uri": format!("ownhealth://rules/{}", svc.rules_version()?),
+        "name": "rules",
+        "mimeType": "application/json",
+        "description": "The rule pack in force, to explain a flag by rule id.",
+    })));
     for perm in accessible_profiles(&mut *conn, principal).await? {
         let slug = &perm.profile.slug;
         if perm.has("read:summary") {
@@ -293,14 +327,14 @@ fn tool_err(code: &str, message: &str) -> Fail {
     Fail::Tool(Box::new(ToolError::new(code, message, None)))
 }
 
-/// One resources/read: the ReadResourceResult as JSON, or an MCP error.
+/// One resources/read, for the identity boundary to seal, or an MCP error.
 pub async fn read(
     rt: &Runtime,
     svc: &dyn Services,
     uri: &str,
     principal: &Principal,
     meta: &Meta,
-) -> Result<Value, ReadError> {
+) -> Result<ResourceRead, ReadError> {
     let internal = |e: Error| -> ReadError {
         tracing::error!(error = %e, "resources/read failed");
         (-32603, "Internal error".into())
@@ -390,11 +424,12 @@ async fn read_in(
     meta: &Meta,
     lim: Limits,
     day: NaiveDate,
-) -> Result<Value, Fail> {
+) -> Result<ResourceRead, Fail> {
     let token_id = principal.token_id.unwrap_or_default();
     let usage = limits::usage(&mut *conn, token_id, day).await?;
     let mut mime = "application/json";
     let mut ttl = MINUTE;
+    let mut kind = ReadKind::Personal;
     let mut profile_id = None;
     let content: Value;
     let body: String;
@@ -419,10 +454,15 @@ async fn read_in(
         content = svc.rule_pack()?;
         body = dumps(&content);
         ttl = DAY;
+        kind = ReadKind::Reference;
     } else if let Some(m) = SOURCE_RE.captures(uri) {
         let src_id = m[1].to_string();
         let mut args = Map::new();
         args.insert("src_id".into(), json!(src_id));
+        kind = ReadKind::Envelope {
+            v2: crate::tools::v2_call(crate::tools::spec("get_source"), &args),
+            markdown: None,
+        };
         let mut call = make_call(&mut *conn, rt, svc, principal, None, args, "get_source", usage, lim).await?;
         let answer = crate::tools::source::source_data(&mut call, &src_id, false).await?;
         let resolved_profile = answer.audit_profile_id;
@@ -432,9 +472,14 @@ async fn read_in(
         content = env;
         ttl = DAY;
     } else if let Some(m) = PROFILE_RE.captures(uri) {
-        let slug = m[1].to_string();
         let what = m[2].to_string();
-        let perm = require(&mut *conn, principal, ProfileRef::Name(&slug), None, None).await?;
+        // a slug, or the handle an answer named the profile by
+        let perm = v2_contract::named_profile(&mut *conn, principal, &secret, &m[1]).await?;
+        if v2_contract::is_profile_handle(&m[1]) {
+            // a read through emergency access counts, as `access::require` counts it for a slug
+            perm.record_read(&[]);
+        }
+        let slug = perm.profile.slug.clone();
         profile_id = Some(perm.profile.id);
         if what == "access-log" {
             if perm.role != "owner" && perm.role != "guardian" {
@@ -475,7 +520,12 @@ async fn read_in(
             .await?;
             let answer = crate::tools::status::get_health_status(&mut call).await?;
             let (env, text_block) = finish(&mut call, answer, &qhash(), &secret).await?;
-            if what == "status.md" {
+            let markdown = what == "status.md";
+            kind = ReadKind::Envelope {
+                v2: false,
+                markdown: markdown.then_some("get_health_status"),
+            };
+            if markdown {
                 body = text_block;
                 mime = "text/markdown";
             } else {
@@ -518,9 +568,11 @@ async fn read_in(
     e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
     e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
     write_audit(&mut *conn, &e).await?;
-    Ok(json!({
-        "contents": [{"uri": uri, "mimeType": mime, "text": body}],
-        "ttlMs": ttl,
-        "cacheScope": "private",
-    }))
+    Ok(ResourceRead {
+        content,
+        body,
+        mime,
+        ttl,
+        kind,
+    })
 }

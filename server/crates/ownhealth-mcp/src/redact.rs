@@ -353,14 +353,26 @@ fn embedded_dates(value: &str, key: Option<&str>, as_of: NaiveDate) -> String {
         .into_owned()
 }
 
-fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[String], v2: bool) -> Value {
+/// What one walk redacts: the mode, the day relative dates count from, the household names
+/// untrusted text is scrubbed of, the v2 date and drop keys, and in minimal mode the profiles whose
+/// slug (a first name) reads as the profile's opaque handle.
+struct Lens<'a> {
+    mode: &'a str,
+    as_of: NaiveDate,
+    names: &'a [String],
+    v2: bool,
+    profiles: &'a [(String, String)],
+}
+
+fn go(node: &Value, key: Option<&str>, lens: &Lens<'_>) -> Value {
+    let mode = lens.mode;
     if is_untrusted(node) {
         if mode == "minimal" {
             return Value::Null;
         }
         let mut m = node.as_object().cloned().unwrap_or_default();
         if let Some(Value::String(t)) = m.get("text") {
-            let s = scrub_untrusted(t, names);
+            let s = scrub_untrusted(t, lens.names);
             m.insert("text".into(), Value::String(s));
         }
         return Value::Object(m);
@@ -369,7 +381,8 @@ fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[St
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                if DROP_KEYS_PSEUDO.contains(&k.as_str()) || (v2 && matches!(k.as_str(), "birth_date" | "country")) {
+                if DROP_KEYS_PSEUDO.contains(&k.as_str()) || (lens.v2 && matches!(k.as_str(), "birth_date" | "country"))
+                {
                     continue;
                 }
                 if PROVIDER_KEYS.contains(&k.as_str())
@@ -387,41 +400,103 @@ fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[St
                     out.insert(k.clone(), v.clone());
                     continue;
                 }
-                out.insert(k.clone(), go(v, Some(k), mode, as_of, names, v2));
+                out.insert(k.clone(), go(v, Some(k), lens));
             }
             Value::Object(out)
         }
-        Value::Array(a) => Value::Array(a.iter().map(|v| go(v, key, mode, as_of, names, v2)).collect()),
-        Value::String(s)
-            if mode == "minimal"
-                && key.is_some_and(|k| DATE_KEYS.contains(&k) || (v2 && v2_date_key(k)))
-                && ISO_DATE.is_match(s) =>
-        {
-            Value::String(relative(s, as_of))
-        }
-        // the lab part of a group names the lab the provider keys already hide; `name@provider`
-        // still names the analyte across every lab
-        Value::String(s) if names_lab(s) => Value::String(ownhealth_core::issuer::group_without_issuer(s)),
-        Value::String(s) if mode == "minimal" && !key.is_some_and(|k| REFERENCE_KEYS.contains(&k)) => {
-            Value::String(embedded_dates(s, key, as_of))
+        Value::Array(a) => Value::Array(a.iter().map(|v| go(v, key, lens)).collect()),
+        Value::String(s) => {
+            let shown = if mode == "minimal"
+                && key.is_some_and(|k| DATE_KEYS.contains(&k) || (lens.v2 && v2_date_key(k)))
+                && ISO_DATE.is_match(s)
+            {
+                relative(s, lens.as_of)
+            } else if names_lab(s) {
+                // the lab part of a group names the lab the provider keys already hide;
+                // `name@provider` still names the analyte across every lab
+                ownhealth_core::issuer::group_without_issuer(s)
+            } else if mode == "minimal" && !key.is_some_and(|k| REFERENCE_KEYS.contains(&k)) {
+                embedded_dates(s, key, lens.as_of)
+            } else {
+                s.clone()
+            };
+            Value::String(profile_slugs(shown, lens.profiles))
         }
         other => other.clone(),
     }
 }
 
+/// Whether `c` may sit inside a slug: a slug written in a longer string (a resource URI, an error
+/// message) is a whole word of these.
+fn slug_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// minimal mode: a granted profile's slug, as a whole value or a whole word of a longer string
+/// (`ownhealth://profile/alex/status`, `Use one of: alex, lucia.`), reads as the profile's opaque
+/// handle, which every input that takes a profile accepts. A slug shorter than 3 characters is
+/// rewritten only as a whole value, as the name dictionary skips short parts, so a word like "me" in
+/// other text stays.
+fn profile_slugs(text: String, profiles: &[(String, String)]) -> String {
+    let mut text = text;
+    for (slug, handle) in profiles {
+        if text == *slug {
+            return handle.clone();
+        }
+        if slug.chars().count() < 3 || !text.contains(slug.as_str()) {
+            continue;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(slug.as_str()) {
+            let end = at + slug.len();
+            let before_ok = rest[..at].chars().next_back().is_none_or(|c| !slug_char(c))
+                && (at > 0 || out.chars().next_back().is_none_or(|c| !slug_char(c)));
+            let after_ok = rest[end..].chars().next().is_none_or(|c| !slug_char(c));
+            out.push_str(&rest[..at]);
+            out.push_str(if before_ok && after_ok { handle } else { slug });
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        text = out;
+    }
+    text
+}
+
 /// A redacted copy of `data` (the envelope's data block or any part of a response).
 pub fn apply(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
-    if mode == "full" {
-        return data;
-    }
-    go(&data, None, mode, as_of, names, false)
+    redact(data, mode, as_of, names, false, &[])
 }
 
 pub(crate) fn apply_v2(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
+    redact(data, mode, as_of, names, true, &[])
+}
+
+/// [`apply`] or [`apply_v2`] that also writes each `(slug, handle)` of `profiles` as its handle in
+/// minimal mode ([`crate::egress`]).
+pub(crate) fn redact(
+    data: Value,
+    mode: &str,
+    as_of: NaiveDate,
+    names: &[String],
+    v2: bool,
+    profiles: &[(String, String)],
+) -> Value {
     if mode == "full" {
         return data;
     }
-    go(&data, None, mode, as_of, names, true)
+    let profiles: &[(String, String)] = if mode == "minimal" { profiles } else { &[] };
+    go(
+        &data,
+        None,
+        &Lens {
+            mode,
+            as_of,
+            names,
+            v2,
+            profiles,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -501,6 +576,32 @@ mod tests {
         assert_eq!(pseudo["group"], "vitamin_d_25oh@provider");
         assert_eq!(pseudo["draw_id"], "doc_2026-09-14_ab12cd34");
         assert_eq!(apply(data.clone(), "full", as_of, &[]), data);
+    }
+
+    #[test]
+    fn minimal_mode_writes_a_granted_slug_as_its_handle() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        let profiles = vec![
+            ("alex".to_string(), "profile_aa".to_string()),
+            ("yo".to_string(), "profile_bb".to_string()),
+        ];
+        let data = serde_json::json!({
+            "slug": "alex",
+            "uri": "ownhealth://profile/alex/status",
+            "fix": "Use one of: alex, yo.",
+            "word": "alexandra and alex_2 and me-alex stay",
+            "short": "yo",
+            "text": "yo tengo",
+        });
+        let out = redact(data.clone(), "minimal", as_of, &[], false, &profiles);
+        assert_eq!(out["slug"], "profile_aa");
+        assert_eq!(out["uri"], "ownhealth://profile/profile_aa/status");
+        assert_eq!(out["fix"], "Use one of: profile_aa, yo.");
+        assert_eq!(out["word"], "alexandra and alex_2 and me-alex stay");
+        assert_eq!(out["short"], "profile_bb");
+        assert_eq!(out["text"], "yo tengo");
+        // pseudonymous mode names a profile by its slug
+        assert_eq!(redact(data.clone(), "pseudonymous", as_of, &[], false, &profiles), data);
     }
 
     #[test]

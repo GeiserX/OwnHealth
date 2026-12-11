@@ -101,6 +101,8 @@ async fn scope_errors_name_what_is_missing() -> R {
     for (name, args) in [
         ("list_records", json!({"profile": "alex", "kind": "observation"})),
         ("get_timeline", json!({"profile": "alex"})),
+        // a v1 tool no profile of the token may use names its scopes too
+        ("get_genome_findings", json!({"profile": "alex"})),
         (
             "propose_change",
             json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "condition",
@@ -145,6 +147,121 @@ async fn scope_errors_name_what_is_missing() -> R {
         .err();
     assert_eq!(e["code"], "scope_missing", "{e}");
     assert_eq!(e["missing"], json!(["read:records"]), "{e}");
+
+    // a grant that may not write and does not read records misses both
+    let mut c = w.conn().await?;
+    ownhealth_core::access::set_grant(
+        &mut c,
+        w.user("alex"),
+        w.pid("sam"),
+        "viewer",
+        Some(&scopes(&["read:summary", "write:propose"])),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
+    let cl = w
+        .connect(
+            &token(
+                &w,
+                Tok {
+                    profiles: vec!["sam"],
+                    ..Tok::default()
+                },
+            )
+            .await?,
+        )
+        .await?;
+    let e = cl
+        .call(
+            "propose_change",
+            json!({"profile": "sam", "request_id": Uuid::new_v4(), "record_kind": "condition",
+                   "op": "add", "fields": {"text": "Synthetic"}}),
+        )
+        .await?
+        .err();
+    assert_eq!(e["code"], "scope_missing", "{e}");
+    assert_eq!(
+        e["missing"],
+        json!(["read:records", "write access to the profile"]),
+        "{e}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sensitive_scope_error_names_read_sensitive_beside_its_category() -> R {
+    let w = world().await?;
+    let member = |fields: Value| {
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "family_member", "op": "add",
+               "fields": fields})
+    };
+    let sensitive = json!({"relationship": "MTH", "sensitivity": ["mental_health"]});
+    let plain = token(
+        &w,
+        Tok {
+            scopes: scopes(&["read:records", "write:propose"]),
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let e = w
+        .connect(&plain)
+        .await?
+        .call("propose_change", member(sensitive.clone()))
+        .await?
+        .err();
+    assert_eq!(e["code"], "scope_missing", "{e}");
+    assert_eq!(e["needs"], json!(["read:records", "read:sensitive"]), "{e}");
+    assert_eq!(e["missing"], json!(["read:sensitive"]), "{e}");
+    let both = token(
+        &w,
+        Tok {
+            scopes: scopes(&["read:records", "read:sensitive", "write:propose"]),
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let r = w
+        .connect(&both)
+        .await?
+        .call("propose_change", member(sensitive))
+        .await?;
+    assert!(!r.is_error, "{}", r.raw);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_family_member_takes_the_document_handle_any_mode_shows() -> R {
+    let w = world().await?;
+    let prefix = w.doc_id.simple().to_string()[..8].to_string();
+    let cl = w
+        .connect(
+            &token(
+                &w,
+                Tok {
+                    identity_mode: "minimal",
+                    ..Tok::default()
+                },
+            )
+            .await?,
+        )
+        .await?;
+    let attach = |handle: &str| {
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "family_member", "op": "add",
+               "fields": {"relationship": "MTH", "attach_document_ids": [handle]}})
+    };
+    for handle in [
+        format!("doc_redacted_{prefix}"),
+        format!("doc_2026-09-14_{prefix}"),
+        format!("doc_undated_{prefix}"),
+    ] {
+        let r = cl.call("propose_change", attach(&handle)).await?;
+        assert!(!r.is_error, "{handle}: {}", r.raw);
+    }
+    let e = cl.call("propose_change", attach("doc_redacted_00000000")).await?.err();
+    assert_eq!(e["code"], "unknown", "{e}");
     Ok(())
 }
 
@@ -255,15 +372,17 @@ async fn a_search_result_carries_the_record_id_and_version_list_records_takes() 
         !names.is_empty() && names.iter().all(|n| n.contains("ldl")),
         "{names:?}"
     );
-    let e = cl
-        .call(
-            "list_records",
-            json!({"profile": "alex", "kind": "condition", "query": "ldl"}),
-        )
-        .await?
-        .err();
-    assert_eq!(e["code"], "bad_input", "{e}");
-    assert!(e["message"].as_str().unwrap_or_default().contains("query"), "{e}");
+    for kind in ["condition", "appointment", "supplement_plan"] {
+        let e = cl
+            .call("list_records", json!({"profile": "alex", "kind": kind, "query": "ldl"}))
+            .await?
+            .err();
+        assert_eq!(e["code"], "bad_input", "{kind}: {e}");
+        assert!(
+            e["message"].as_str().unwrap_or_default().contains("query"),
+            "{kind}: {e}"
+        );
+    }
     Ok(())
 }
 
@@ -307,6 +426,50 @@ async fn the_timeline_lists_lab_report_files_to_readers_of_lab_reports() -> R {
         .await?
         .ok();
     assert!(!docs(&env).iter().any(|d| d.ends_with(&prefix)), "{env}");
+
+    // a reader of lab reports without read:records sees the files; other documents stay withheld
+    let labs_only = token(
+        &w,
+        Tok {
+            scopes: scopes(&["read:summary", "read:labs"]),
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let labs_cl = w.connect(&labs_only).await?;
+    let env = labs_cl
+        .call("get_timeline", json!({"profile": "alex", "kinds": ["document"]}))
+        .await?
+        .ok();
+    assert!(docs(&env).iter().any(|d| d.ends_with(&prefix)), "{env}");
+    assert!(
+        strs(&env["withheld"]["by_scope"]).contains(&"records".to_string()),
+        "{env}"
+    );
+
+    // a sensitive lab report shows only with read:sensitive
+    let mut c = w.conn().await?;
+    let o = obs("PHQ-9", "7", Some("{score}"), "phq9", Some("44261-6"), "2026-09-14")
+        .sensitive("mental_health")
+        .doc(w.doc_id);
+    add_obs(
+        &mut c,
+        w.pid("alex"),
+        o,
+        Some(region(w.pid("alex"), w.doc_id, w.boxes[0])),
+    )
+    .await?;
+    drop(c);
+    let env = labs_cl
+        .call("get_timeline", json!({"profile": "alex", "kinds": ["document"]}))
+        .await?
+        .ok();
+    assert!(!docs(&env).iter().any(|d| d.ends_with(&prefix)), "{env}");
+    let env = cl
+        .call("get_timeline", json!({"profile": "alex", "kinds": ["document"]}))
+        .await?
+        .ok();
+    assert!(docs(&env).iter().any(|d| d.ends_with(&prefix)), "{env}");
     Ok(())
 }
 

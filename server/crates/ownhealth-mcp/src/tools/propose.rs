@@ -38,9 +38,6 @@ pub(super) const LIMITATION: &str = "Nothing is saved until a person confirms it
 // These validation patterns are source literals.
 static SRC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^src_[a-z0-9_]+$").unwrap());
 #[allow(clippy::unwrap_used)]
-static DOC_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^doc_(?:\d{4}-\d{2}-\d{2}|undated|redacted)_([0-9a-f]{8})$").unwrap());
-#[allow(clippy::unwrap_used)]
 static FINDING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^f_[0-9a-f]{4,16}$").unwrap());
 
 fn schema() -> Value {
@@ -508,7 +505,7 @@ struct Doc {
 }
 
 async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<Doc>> {
-    let m = DOC_RE.captures(doc_id);
+    let m = super::observations::doc_handle_digits(doc_id);
     let uid = match &m {
         Some(_) => None,
         None => match Uuid::parse_str(doc_id) {
@@ -535,7 +532,7 @@ async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<D
                  and replace(id::text, '-', '') like $2 order by created_at limit 1",
             )
             .bind(pid)
-            .bind(format!("{}%", &m[1]))
+            .bind(format!("{m}%"))
             .fetch_optional(&mut *call.conn)
             .await?
         }
@@ -1051,7 +1048,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             let mut docs: Vec<Uuid> = Vec::new();
             let mut kept: Vec<String> = Vec::new();
             for b in &based_on {
-                if DOC_RE.is_match(b) {
+                if super::observations::doc_handle_digits(b).is_some() {
                     if let Some(d) = find_document(call, b).await? {
                         docs.push(d.id);
                         kept.push(b.clone());

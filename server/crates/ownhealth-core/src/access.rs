@@ -220,6 +220,11 @@ pub struct Permission {
     /// Whether a live, non-emergency grant row exists for this profile.
     pub has_ordinary_grant: bool,
     pub emergency: Option<EmergencyPermission>,
+    /// The caller's identity mode is not `full` (a token in pseudonymous or minimal mode): it is
+    /// shown no issuer inside a group, a label or a template id, whatever its scopes
+    /// ([`crate::issuer::Reader::names_issuers`]). Set from the principal when the permission is
+    /// made, so every surface that reads through this permission follows the mode.
+    pub issuers_hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -421,6 +426,7 @@ fn combine(
         own_scopes: if emergency_grant { Scopes::new() } else { grant_scopes },
         has_ordinary_grant: !only && !emergency_grant,
         emergency,
+        issuers_hidden: principal.identity_mode != "full",
     })
 }
 

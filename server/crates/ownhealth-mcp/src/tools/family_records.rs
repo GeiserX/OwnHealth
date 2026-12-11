@@ -1052,15 +1052,12 @@ async fn openable_profile_document(
     if let Ok(id) = Uuid::parse_str(handle) {
         return Ok(records::document_visible(&mut *conn, perm, id).await?.then_some(id));
     }
-    let prefix = handle
-        .rsplit('_')
-        .next()
-        .filter(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_hexdigit()));
-    let Some(prefix) = prefix.filter(|_| handle.starts_with("doc_")) else {
+    // dated, undated or redacted: the one reading of a document handle
+    let Some(prefix) = super::observations::doc_handle_digits(handle) else {
         return Ok(None);
     };
-    let rows: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "select id, collected_at from document where profile_id = $1
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "select id from document where profile_id = $1
          and replace(id::text, '-', '') like $2",
     )
     .bind(perm.profile.id)
@@ -1068,11 +1065,8 @@ async fn openable_profile_document(
     .fetch_all(&mut *conn)
     .await?;
     let mut found = None;
-    for (id, collected_at) in rows {
-        if (doc_handle(id, collected_at) == handle || doc_handle(id, None) == handle)
-            && records::document_visible(&mut *conn, perm, id).await?
-            && found.replace(id).is_some()
-        {
+    for id in rows {
+        if records::document_visible(&mut *conn, perm, id).await? && found.replace(id).is_some() {
             return Ok(None);
         }
     }

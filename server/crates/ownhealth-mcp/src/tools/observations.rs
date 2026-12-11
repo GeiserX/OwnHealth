@@ -106,8 +106,8 @@ pub static SEARCH_SPEC: ToolSpec = ToolSpec {
     title: "Search observations",
     description: "Find lab results, vitals and wearable rollups by name (any language) or LOINC code in a date window. \
 Summary mode returns the latest value per analyte; detail 'full' returns every row. Every row has its \
-printed value and unit, the lab's own range and flag, a src id, and the record id and version that \
-propose_change takes to correct or retract it. data.resolved shows how the query \
+printed value and unit, the lab's own range and flag and a src id; a lab or vital row also has the record \
+id and version that propose_change takes to correct or retract it. data.resolved shows how the query \
 mapped to codes. A wearable day cites its newest contributing export in src and any others in based_on. \
 An empty result means not measured in this window only if withheld.vendor_terms is absent. \
 That field counts days omitted due to vendor terms. Missing is not normal. Printed names and text are \
@@ -221,6 +221,20 @@ fn origin_of(r: &Observation) -> &'static str {
         _ => "fhir_note",
     }
 }
+
+/// The 8 hex digits a document handle names, in every form an answer shows one: dated
+/// (`doc_2026-09-14_ab12cd34`), undated, or with its date taken out in minimal mode
+/// (`doc_redacted_ab12cd34`). Every input that takes a document handle reads it here. The day part
+/// is never checked: the digits, the caller's reach and a single match name the document, so a
+/// handle opens again whatever identity mode showed it, and its day is no oracle.
+pub fn doc_handle_digits(handle: &str) -> Option<&str> {
+    DOC_HANDLE.captures(handle).and_then(|c| c.get(1)).map(|m| m.as_str())
+}
+
+#[allow(clippy::unwrap_used)] // a literal
+static DOC_HANDLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^doc_(?:\d{4}-\d{2}-\d{2}|undated|redacted)_([0-9a-f]{8})$").unwrap()
+});
 
 pub fn doc_handle(doc_id: Uuid, collected_at: Option<DateTime<Utc>>) -> String {
     let day = collected_at.map_or_else(|| "undated".to_string(), |c| py_date(&c.date_naive()));

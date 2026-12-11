@@ -297,8 +297,10 @@ pub(crate) fn is_profile_handle(name: &str) -> bool {
     })
 }
 
-/// A revoked handle, missing profile, and foreign profile have the same response.
-pub async fn require_profile(
+/// The profile an input names: its slug, or a handle an answer named it by (`profile_<hex>`, the
+/// handle of either identity mode), resolved among this token's own grants only. A revoked handle,
+/// a missing profile and a foreign one have the same response.
+pub async fn named_profile(
     conn: &mut PgConnection,
     principal: &Principal,
     secret: &str,
@@ -309,17 +311,27 @@ pub async fn require_profile(
             .await?
             .into_iter()
             .find(|p| {
-                p.has_ordinary_grant
-                    && (profile_handle(secret, principal, p) == name
-                        || minimal_profile_handle(secret, principal, p) == name)
+                profile_handle(secret, principal, p) == name || minimal_profile_handle(secret, principal, p) == name
             })
-            .map(|p| p.own_only())
             .ok_or_else(|| profile_not_granted().into());
     }
     match access::require(conn, principal, ProfileRef::Name(name), None, None).await {
-        Ok(p) if p.has_ordinary_grant => Ok(p.own_only()),
-        Ok(_) | Err(Error::AccessDenied { .. } | Error::NotFound(_)) => Err(profile_not_granted().into()),
+        Ok(p) => Ok(p),
+        Err(Error::AccessDenied { .. } | Error::NotFound(_)) => Err(profile_not_granted().into()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// [`named_profile`] through an ordinary grant, without emergency access: what a v2 call reads.
+pub async fn require_profile(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    secret: &str,
+    name: &str,
+) -> ToolResult<Permission> {
+    match named_profile(conn, principal, secret, name).await? {
+        p if p.has_ordinary_grant => Ok(p.own_only()),
+        _ => Err(profile_not_granted().into()),
     }
 }
 

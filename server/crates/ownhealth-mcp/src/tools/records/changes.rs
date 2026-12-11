@@ -344,7 +344,9 @@ async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Cha
             perm.has(CLINICAL_SCOPE)
         }
     {
-        return Err(if !perm.can("write") {
+        return Err(if !perm.can("write") && !observation {
+            v2::scope_missing_on(perm, &[CLINICAL_SCOPE, v2::WRITE_GRANT])
+        } else if !perm.can("write") {
             v2::scope_missing_on(perm, &[v2::WRITE_GRANT])
         } else if observation {
             v2::scope_missing_for(super::OBSERVATION_SCOPES, super::OBSERVATION_SCOPES, true)
