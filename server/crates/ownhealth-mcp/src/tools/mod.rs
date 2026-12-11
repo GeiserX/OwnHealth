@@ -394,9 +394,9 @@ static VALIDATORS: LazyLock<HashMap<&'static str, jsonschema::Validator>> = Lazy
         .collect()
 });
 
-async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
+async fn run_tool(call: &mut Call<'_>, verification: imports::Verification) -> ToolResult<Answer> {
     match call.tool.as_str() {
-        "append_import_chunk" | "begin_import" | "submit_import" => imports::write(call).await,
+        "append_import_chunk" | "begin_import" | "submit_import" => imports::write(call, verification).await,
         "get_import_status" => imports::status(call).await,
         "list_documents" => documents::list(call).await,
         "check_drug" => drug::check_drug(call).await,
@@ -819,8 +819,16 @@ pub async fn execute(
                 "Call tools/list for the tools this token has.",
             ));
         };
+        let verification = if spec.name == imports::SUBMIT.name {
+            validate_args(spec, &args).map_err(|f| tool_error_of(f, name))?;
+            imports::verify_submit(&mut conn, rt, principal, &args, lim)
+                .await
+                .map_err(|f| tool_error_of(f, name))?
+        } else {
+            Ok(None)
+        };
         let mut tx = conn.begin().await.map_err(|e| tool_error_of(Fail::from(e), name))?;
-        match run(&mut tx, rt, svc, spec, &args, principal, meta, lim, day).await {
+        match run(&mut tx, rt, svc, spec, &args, principal, meta, lim, day, verification).await {
             Ok(v) => {
                 tx.commit().await.map_err(|e| tool_error_of(Fail::from(e), name))?;
                 Ok(v)
@@ -869,32 +877,8 @@ pub async fn execute(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    conn: &mut PgConnection,
-    rt: &Runtime,
-    svc: &dyn Services,
-    spec: &ToolSpec,
-    args: &Map<String, Value>,
-    principal: &Principal,
-    meta: &Meta,
-    lim: Limits,
-    day: NaiveDate,
-) -> ToolResult<Value> {
+fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
     let v2 = spec.is_v2();
-    if v2 && !spec.profile_bound {
-        let profiles = access::accessible_profiles(&mut *conn, principal).await?;
-        if !v2_contract::can_discover(spec, &profiles, &Scopes::new()) {
-            return Err(v2_contract::scope_missing().into());
-        }
-    } else if !v2 && !spec.visible(&union_scopes(&mut *conn, principal).await?) {
-        return Err(ToolError::fix(
-            "scope_missing",
-            format!("This token cannot use {}.", spec.name),
-            "Use a tool from tools/list.",
-        )
-        .into());
-    }
     if let Some(v) = VALIDATORS.get(spec.name) {
         let instance = Value::Object(args.clone());
         if let Some(e) = v.iter_errors(&instance).next() {
@@ -924,6 +908,37 @@ async fn run(
             .into());
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    conn: &mut PgConnection,
+    rt: &Runtime,
+    svc: &dyn Services,
+    spec: &ToolSpec,
+    args: &Map<String, Value>,
+    principal: &Principal,
+    meta: &Meta,
+    lim: Limits,
+    day: NaiveDate,
+    verification: imports::Verification,
+) -> ToolResult<Value> {
+    let v2 = spec.is_v2();
+    if v2 && !spec.profile_bound {
+        let profiles = access::accessible_profiles(&mut *conn, principal).await?;
+        if !v2_contract::can_discover(spec, &profiles, &Scopes::new()) {
+            return Err(v2_contract::scope_missing().into());
+        }
+    } else if !v2 && !spec.visible(&union_scopes(&mut *conn, principal).await?) {
+        return Err(ToolError::fix(
+            "scope_missing",
+            format!("This token cannot use {}.", spec.name),
+            "Use a tool from tools/list.",
+        )
+        .into());
+    }
+    validate_args(spec, args)?;
 
     let mut perm = None;
     if spec.profile_bound {
@@ -1068,7 +1083,7 @@ async fn run(
         tool: spec.name.to_string(),
         majority,
     };
-    let answer = run_tool(&mut call).await?;
+    let answer = run_tool(&mut call, verification).await?;
     let counters = answer.counters;
     let audit_profile = answer.audit_profile_id;
     let audit_resources = answer.audit_resources.clone();

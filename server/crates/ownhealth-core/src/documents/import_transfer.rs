@@ -1,5 +1,5 @@
-//! Encrypted staging for reviewed imports. Callers hold a transaction across each operation,
-//! its audit, and its MCP receipt. Staging never creates a document or starts a job.
+//! Encrypted staging for reviewed imports. Callers commit each mutation with its audit and
+//! MCP receipt. Staging never creates a document or starts a job.
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -25,6 +25,7 @@ use super::{IntakePolicy, StoredFile, dispatch_upload_with_policy, file_opens, l
 
 pub const CHUNK_BYTES_MAX: usize = 512 * 1024;
 pub const FILE_BYTES_MAX: i64 = 4 * 1024 * 1024 * 1024;
+pub const DOCUMENT_BYTES_MAX: i64 = 256 * 1024 * 1024;
 /// FHIR verification and the importer parse JSON, so these transfers have a lower memory bound.
 pub const FHIR_BYTES_MAX: i64 = 64 * 1024 * 1024;
 pub const TRANSFERS_PER_TOKEN: i64 = 4;
@@ -376,7 +377,11 @@ pub async fn begin_document(
     if !access.document_only || input.kind != ImportKind::Document || input.timezone.is_some() {
         return Err(TransferError::BadInput);
     }
-    if matches!(format, DocumentFormat::FhirJson | DocumentFormat::FhirNdjson) && input.bytes > FHIR_BYTES_MAX {
+    let max_bytes = match format {
+        DocumentFormat::FhirJson | DocumentFormat::FhirNdjson => FHIR_BYTES_MAX,
+        _ => DOCUMENT_BYTES_MAX,
+    };
+    if input.bytes > max_bytes {
         return Err(TransferError::TooLarge);
     }
     begin_with_format(conn, blobs, access, input, Some(format)).await
@@ -559,30 +564,79 @@ pub async fn status(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) 
     Ok(status)
 }
 
-/// Verify the file before creating a proposal. Approval must claim it and recheck the detected
-/// category under the same transaction as dispatch.
+/// A complete transfer captured while checking access. From this point its declaration and
+/// chunks cannot change. Expiry, deletion or a review decision can still remove the chunks.
+pub struct CompleteImport {
+    transfer: Transfer,
+    profile_id: Uuid,
+}
+
+pub async fn prepare_queue(
+    conn: &mut PgConnection,
+    access: &TransferAccess,
+    id: Uuid,
+) -> TransferResult<CompleteImport> {
+    let transfer = owned(conn, access, id).await?;
+    transfer.check_staging()?;
+    if transfer.next_offset != transfer.expected_bytes {
+        return Err(TransferError::Incomplete);
+    }
+    Ok(CompleteImport {
+        transfer,
+        profile_id: access.permission.profile.id,
+    })
+}
+
+/// The result of checking the immutable bytes, safe to pass into a new write transaction.
+pub struct VerifiedImport {
+    id: Uuid,
+    format: &'static str,
+    declared_format: bool,
+}
+
+impl CompleteImport {
+    pub async fn verify(self, conn: &mut PgConnection, blobs: &BlobStore) -> TransferResult<VerifiedImport> {
+        let Self { transfer, profile_id } = self;
+        let key = profile_key(blobs, profile_id, false).await?;
+        let metadata = transfer.metadata(&key)?;
+        let upload = verify(conn, blobs, &transfer, &key, profile_id, &metadata).await?;
+        let format = upload.format(&key, profile_id, &metadata).await?;
+        if ImportKind::for_format(format) != Some(ImportKind::parse(&transfer.kind)?) {
+            return Err(TransferError::Unsupported);
+        }
+        Ok(VerifiedImport {
+            id: transfer.id,
+            format,
+            declared_format: metadata.format.is_some(),
+        })
+    }
+}
+
 pub async fn queue(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     access: &TransferAccess,
     id: Uuid,
 ) -> TransferResult<QueuedImport> {
-    let transfer = owned(conn, access, id).await?;
-    transfer.check_staging()?;
-    if transfer.next_offset != transfer.expected_bytes {
-        return Err(TransferError::Incomplete);
-    }
+    let verified = prepare_queue(conn, access, id).await?.verify(conn, blobs).await?;
+    queue_verified(conn, access, verified).await
+}
+
+/// Recheck the current transfer under lock before publishing the verified result.
+pub async fn queue_verified(
+    conn: &mut PgConnection,
+    access: &TransferAccess,
+    verified: VerifiedImport,
+) -> TransferResult<QueuedImport> {
+    let VerifiedImport {
+        id,
+        format,
+        declared_format,
+    } = verified;
+    let CompleteImport { transfer, .. } = prepare_queue(conn, access, id).await?;
     let kind = ImportKind::parse(&transfer.kind)?;
-    access.scope(kind)?;
     let profile = &access.permission.profile;
-    let key = profile_key(blobs, profile.id, false).await?;
-    let metadata = transfer.metadata(&key)?;
-    let upload = verify(conn, blobs, &transfer, &key, profile.id, &metadata).await?;
-    let format = upload.format(&key, profile.id, &metadata).await?;
-    if ImportKind::for_format(format) != Some(kind) {
-        return Err(TransferError::Unsupported);
-    }
-    let category = if metadata.format.is_some() {
+    let category = if declared_format {
         access.permission.has("read:records").then_some("read:records")
     } else {
         format_scope(format, kind, &access.permission)
@@ -978,6 +1032,7 @@ pub struct ReviewTransfer {
     pub kind: ImportKind,
     pub bytes: i64,
     pub filename: String,
+    pub token_label: Option<String>,
 }
 
 /// The browser can inspect an open proposal from its own grant. Unknown and hidden proposals have
@@ -1019,6 +1074,10 @@ pub async fn review_details(
     };
     let key = profile_key(blobs, profile_id, false).await?;
     let metadata = transfer.metadata(&key)?;
+    let token_label = sqlx::query_scalar("select label from api_token where id = $1")
+        .bind(item.proposed_by_token)
+        .fetch_optional(&mut *conn)
+        .await?;
     let mut event = AuditEvent::new(reviewer.actor_kind(), "ui", "import_review_details");
     event.actor_id = reviewer.user_id;
     event.profile_id = Some(profile_id);
@@ -1030,5 +1089,54 @@ pub async fn review_details(
         kind: ImportKind::parse(&transfer.kind)?,
         bytes: transfer.expected_bytes,
         filename: metadata.filename,
+        token_label,
     }))
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::DocumentFormat::{FhirJson, FhirNdjson, Image};
+    use std::io::Cursor;
+
+    #[test]
+    fn document_formats_match_both_declaration_and_content() -> anyhow::Result<()> {
+        let png = b"\x89PNG\r\n\x1a\n";
+        let bundle = br#"{"resourceType":"Bundle"}"#;
+        let cases = [
+            (Image, "report.png", png.as_slice(), true),
+            (Image, "report.jpg", png.as_slice(), false),
+            (Image, "report.png", b"\x89PNGnot-the-full-signature", false),
+            (FhirJson, "report.json", bundle.as_slice(), true),
+            (FhirJson, "report.json", br#"{"resourceType":"Bundle""#, false),
+            (FhirJson, "report.json", br#"{"resourceType":"Bundle9"}"#, false),
+            (
+                FhirNdjson,
+                "report.ndjson",
+                b"{\"resourceType\":\"Bundle\"}\n\n{\"resourceType\":\"Patient\"}\n",
+                true,
+            ),
+            (
+                FhirNdjson,
+                "report.ndjson",
+                b"{\"resourceType\":\"Bundle\"}\n{\"resourceType\":",
+                false,
+            ),
+            (FhirNdjson, "report.ndjson", b"", false),
+            (
+                FhirJson,
+                "report.json",
+                br#"{"schema":"ownhealth.genome-facts/1","resourceType":"Bundle"}"#,
+                false,
+            ),
+        ];
+        for (format, filename, bytes, expected) in cases {
+            assert_eq!(
+                format.matches(filename, Cursor::new(bytes))?,
+                expected,
+                "{} with {bytes:?}",
+                format.name()
+            );
+        }
+        Ok(())
+    }
 }

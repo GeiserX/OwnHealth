@@ -42,7 +42,10 @@ fn schema() -> Value {
 pub static SPEC: ToolSpec = ToolSpec {
     name: "list_documents",
     title: "Find original documents",
-    description: "List active originals on one profile, newest added first. Filter by document type, report or                   collection day, or title and filename in full identity mode. Facet counts include only matching                   documents you can read. Use next_cursor for more results or doc_id with get_document_page                   when you have page access.",
+    description: "List active originals on one profile, newest added first. Filter by document type, report or \
+                  collection day, or title and filename in full identity mode. Facet counts include only matching \
+                  documents you can read. Use next_cursor for more results or doc_id with get_document_page \
+                  when you have page access.",
     input_schema: schema,
     any_scope: SCOPES,
     all_scopes: &[],
