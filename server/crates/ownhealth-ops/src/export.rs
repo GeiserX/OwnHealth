@@ -8,7 +8,8 @@
 //! fhir/DocumentReference.ndjson         one per document, pointing at files/
 //! fhir/Provenance.ndjson                one per src id: which facts it backs, document, page, bbox
 //! files/<sha256>/<filename>             the original uploads, byte for byte
-//! genome/<dataset>/...                  genome-facts.json, the VCF and its index
+//! genome/<dataset>/...                  genome-facts.json, the VCF and its index, the gVCF and the chip's
+//!                                       site list with their indexes
 //! ownhealth/<table>.ndjson              rows with no FHIR shape (wearables, notes, findings, review, audit)
 //! ```
 //!
@@ -66,11 +67,16 @@ const SKIP_RAW: [&str; 16] = [
 ];
 /// These name the person `patient`, not `subject`.
 const PATIENT_FIELD: [&str; 3] = ["AllergyIntolerance", "FamilyMemberHistory", "Immunization"];
-const GENOME_FILES: [(&str, &str); 4] = [
-    ("facts_blob", "genome-facts.json"),
-    ("vcf_blob", "genome.vcf.gz"),
-    ("tbi_blob", "genome.vcf.gz.tbi"),
-    ("coverage_blob", "coverage.bin"),
+/// Every file a genome dataset holds: (column, name in the zip, `genome_asset.dataset_file`).
+const GENOME_FILES: [(&str, &str, &str); 8] = [
+    ("facts_blob", "genome-facts.json", "facts"),
+    ("vcf_blob", "genome.vcf.gz", "vcf"),
+    ("tbi_blob", "genome.vcf.gz.tbi", "vcf_index"),
+    ("coverage_blob", "coverage.bin", "coverage"),
+    ("gvcf_blob", "genome.g.vcf.gz", "gvcf"),
+    ("gvcf_tbi_blob", "genome.g.vcf.gz.tbi", "gvcf_index"),
+    ("sites_blob", "sites.vcf.gz", "sites"),
+    ("sites_tbi_blob", "sites.vcf.gz.tbi", "sites_index"),
 ];
 
 fn zip_err(e: zip::result::ZipError) -> Error {
@@ -583,7 +589,24 @@ pub async fn export_profile<W: Write + Seek>(
             missing.push(json!({"path": path, "source_blob": sha}));
         }
     }
-    counts.insert("DocumentReference".into(), json!(docs.len() + shared_docs.len()));
+    let doc_paths: HashMap<Uuid, String> = docs
+        .iter()
+        .map(|(id, sha, filename, ..)| {
+            (
+                *id,
+                format!("files/{}/{}", hex::encode(sha), safe_name(filename.as_deref())),
+            )
+        })
+        .collect();
+    let mut genome_paths: HashMap<(Uuid, &str), String> = HashMap::new();
+    let deliveries = genome_delivery_refs(&mut *conn, profile_id, &patient_ref, &mut cites).await?;
+    for doc in &deliveries {
+        w.line("fhir/DocumentReference.ndjson", doc)?;
+    }
+    counts.insert(
+        "DocumentReference".into(),
+        json!(docs.len() + shared_docs.len() + deliveries.len()),
+    );
     counts.insert("ownhealth/family_ancestor_document".into(), json!(shared_docs.len()));
     let exported_docs: HashSet<Uuid> = docs.iter().map(|d| d.0).collect();
     // A family proposal can name shared evidence as well as the profile's own documents.
@@ -644,24 +667,31 @@ pub async fn export_profile<W: Write + Seek>(
         }
     }
 
-    // genome files
-    let genome: Vec<(Uuid, Vec<Option<String>>)> = sqlx::query_as(
-        "select id, array[encode(facts_blob, 'hex'), encode(vcf_blob, 'hex'), encode(tbi_blob, 'hex'), \
-         encode(coverage_blob, 'hex')] from genome_dataset where profile_id = $1 order by id",
-    )
+    // genome files: every file a dataset holds, the indexed gVCF and the chip's site list included
+    let columns: Vec<String> = GENOME_FILES
+        .iter()
+        .map(|(col, _, _)| format!("encode({col}, 'hex')"))
+        .collect();
+    let genome: Vec<(Uuid, Vec<Option<String>>)> = sqlx::query_as(AssertSqlSafe(format!(
+        "select id, array[{}] from genome_dataset where profile_id = $1 order by id",
+        columns.join(", ")
+    )))
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
     for (gid, shas) in genome {
-        for ((_, name), sha) in GENOME_FILES.iter().zip(shas) {
+        for ((_, name, file), sha) in GENOME_FILES.iter().zip(shas) {
             if let Some(sha) = sha {
                 let path = format!("genome/{gid}/{name}");
                 if !blocking(|| w.blob(&path, blobs, BlobOwner::Profile(profile_id), &sha))? {
                     missing.push(json!({"path": path, "source_blob": sha}));
+                } else {
+                    genome_paths.insert((gid, *file), path);
                 }
             }
         }
     }
+    let genome_assets = genome_asset_entries(&mut *conn, profile_id, &doc_paths, &genome_paths).await?;
 
     // everything else, as stored
     for table in &raw_tables {
@@ -791,9 +821,200 @@ pub async fn export_profile<W: Write + Seek>(
         "counts": counts,
         "files": w.files,
         "missing_blobs": missing,
+        "genome_assets": genome_assets,
     });
     blocking(|| w.finish(&manifest))?;
     Ok(manifest)
+}
+
+/// The genome deliveries of a profile and their files as `DocumentReference`s, every revision and
+/// lifecycle state (meta.tag says which): a delivery is `genome-delivery`, a file `genome-asset:<role>`
+/// with its delivery under `context.related` and its parent under `relatesTo`. A file names its bytes
+/// only through the archive itself (see the manifest's `genome_assets`), never by where they are stored.
+/// Each row's source joins `cites`, so its `Provenance` points at it.
+async fn genome_delivery_refs(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    patient_ref: &Value,
+    cites: &mut HashMap<String, Vec<String>>,
+) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let deliveries = sqlx::query(
+        "select id, lineage_id, supersedes, sample_id, assay, supplier, build, received_on, received_precision, \
+         revision, source_ref, status, src_id, recorded_at from genome_delivery where profile_id = $1 \
+         order by recorded_at, id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for d in &deliveries {
+        let id: Uuid = d.try_get("id")?;
+        let status: String = d.try_get("status")?;
+        let src: String = d.try_get("src_id")?;
+        let recorded: DateTime<Utc> = d.try_get("recorded_at")?;
+        let supersedes: Option<Uuid> = d.try_get("supersedes")?;
+        // as precise as it was given: 2026-03-14, 2026-03 or 2026
+        let received = d.try_get::<Option<NaiveDate>, _>("received_on")?.map(|on| {
+            match d
+                .try_get::<Option<String>, _>("received_precision")
+                .ok()
+                .flatten()
+                .as_deref()
+            {
+                Some("year") => on.format("%Y").to_string(),
+                Some("month") => on.format("%Y-%m").to_string(),
+                _ => on.format("%Y-%m-%d").to_string(),
+            }
+        });
+        let title = format!(
+            "{} {} {}",
+            d.try_get::<String, _>("supplier")?,
+            d.try_get::<String, _>("assay")?.to_uppercase(),
+            d.try_get::<String, _>("build")?
+        );
+        let mut doc = json!({
+            "resourceType": "DocumentReference",
+            "id": id,
+            "status": if status == "retracted" { "entered-in-error" } else if status == "superseded" { "superseded" } else { "current" },
+            "type": {"text": "genome-delivery"},
+            "subject": patient_ref,
+            "date": py_isoformat_utc(&recorded),
+            "identifier": [
+                {"system": "urn:ownhealth:genome-delivery", "value": d.try_get::<Uuid, _>("lineage_id")?},
+                {"system": "urn:ownhealth:genome-sample", "value": d.try_get::<String, _>("sample_id")?},
+            ],
+            "content": [{"attachment": {"title": title}}],
+            "meta": {"source": format!("urn:ownhealth:src:{src}"), "tag": [{"system": LIFECYCLE_TAG, "code": status}]},
+        });
+        let mut ext = Vec::new();
+        if let Some(r) = received {
+            ext.push(json!({"url": "urn:ownhealth:genome-received", "valueString": r}));
+        }
+        for key in ["revision", "source_ref"] {
+            if let Some(v) = d.try_get::<Option<String>, _>(key)? {
+                ext.push(json!({"url": format!("urn:ownhealth:genome-{}", key.replace('_', "-")), "valueString": v}));
+            }
+        }
+        if !ext.is_empty() {
+            doc["extension"] = json!(ext);
+        }
+        if let Some(prev) = supersedes {
+            doc["relatesTo"] =
+                json!([{"code": "replaces", "target": {"reference": format!("DocumentReference/{prev}")}}]);
+        }
+        cites.entry(src).or_default().push(format!("DocumentReference/{id}"));
+        out.push(doc);
+    }
+    let links: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select delivery_id, dataset_id from genome_delivery_dataset where profile_id = $1 order by delivery_id, dataset_id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let assets = sqlx::query(
+        "select id, delivery_id, role, label, parent_asset_id, byte_size, sha256, storage, status, src_id, \
+         recorded_at, pipeline_version, reference_version from genome_asset where profile_id = $1 order by recorded_at, id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for a in &assets {
+        let id: Uuid = a.try_get("id")?;
+        let delivery: Uuid = a.try_get("delivery_id")?;
+        let role: String = a.try_get("role")?;
+        let status: String = a.try_get("status")?;
+        let src: String = a.try_get("src_id")?;
+        let recorded: DateTime<Utc> = a.try_get("recorded_at")?;
+        let mut attachment = Map::new();
+        if let Some(label) = a.try_get::<Option<String>, _>("label")? {
+            attachment.insert("title".into(), json!(label));
+        }
+        if let Some(size) = a.try_get::<Option<i64>, _>("byte_size")? {
+            attachment.insert("size".into(), json!(size));
+        }
+        let mut related = vec![json!({"reference": format!("DocumentReference/{delivery}")})];
+        related.extend(
+            links
+                .iter()
+                .filter(|(d, _)| *d == delivery)
+                .map(|(_, ds)| json!({"identifier": {"system": "urn:ownhealth:genome-dataset", "value": ds}})),
+        );
+        let mut ext =
+            vec![json!({"url": "urn:ownhealth:genome-storage", "valueString": a.try_get::<String, _>("storage")?})];
+        if let Some(sha) = a.try_get::<Option<String>, _>("sha256")? {
+            ext.push(json!({"url": "urn:ownhealth:sha256", "valueString": sha}));
+        }
+        for key in ["pipeline_version", "reference_version"] {
+            if let Some(v) = a.try_get::<Option<String>, _>(key)? {
+                ext.push(json!({"url": format!("urn:ownhealth:genome-{}", key.replace('_', "-")), "valueString": v}));
+            }
+        }
+        let mut doc = json!({
+            "resourceType": "DocumentReference",
+            "id": id,
+            "status": if status == "retracted" { "entered-in-error" } else { "current" },
+            "type": {"text": format!("genome-asset:{role}")},
+            "subject": patient_ref,
+            "date": py_isoformat_utc(&recorded),
+            "content": [{"attachment": attachment}],
+            "context": {"related": related},
+            "extension": ext,
+            "meta": {"source": format!("urn:ownhealth:src:{src}"), "tag": [{"system": LIFECYCLE_TAG, "code": status}]},
+        });
+        if let Some(parent) = a.try_get::<Option<Uuid>, _>("parent_asset_id")? {
+            doc["relatesTo"] =
+                json!([{"code": "transforms", "target": {"reference": format!("DocumentReference/{parent}")}}]);
+        }
+        cites.entry(src).or_default().push(format!("DocumentReference/{id}"));
+        out.push(doc);
+    }
+    Ok(out)
+}
+
+/// The manifest's `genome_assets`: for each genome file, where its bytes are in this archive (a managed
+/// file) or where the install keeps it (`storage_id` and `location_ref` of a reference, for the owner's
+/// protected copy only).
+async fn genome_asset_entries(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    doc_paths: &HashMap<Uuid, String>,
+    genome_paths: &HashMap<(Uuid, &str), String>,
+) -> Result<Vec<Value>> {
+    type AssetRow = (
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<AssetRow> = sqlx::query_as(
+        "select id, role, storage, sha256, byte_size, document_id, dataset_id, dataset_file, storage_id, location_ref \
+         from genome_asset where profile_id = $1 order by recorded_at, id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, role, storage, sha, size, doc, dataset, file, storage_id, location)| {
+                let path = doc.and_then(|d| doc_paths.get(&d).cloned()).or_else(|| {
+                    dataset
+                        .zip(file.as_deref())
+                        .and_then(|(ds, f)| genome_paths.get(&(ds, f)).cloned())
+                });
+                json!({
+                    "asset_id": id, "role": role, "storage": storage, "sha256": sha, "bytes": size,
+                    "path": path, "storage_id": storage_id, "location_ref": location,
+                })
+            },
+        )
+        .collect())
 }
 
 #[cfg(test)]

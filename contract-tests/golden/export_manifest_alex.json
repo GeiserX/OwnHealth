@@ -16,7 +16,10 @@
     "ownhealth/family_ancestor_document": "int",
     "ownhealth/family_edge": "int",
     "ownhealth/family_member_document": "int",
+    "ownhealth/genome_asset": "int",
     "ownhealth/genome_dataset": "int",
+    "ownhealth/genome_delivery": "int",
+    "ownhealth/genome_delivery_dataset": "int",
     "ownhealth/genome_event": "int",
     "ownhealth/genome_finding": "int",
     "ownhealth/medication_label": "int",
@@ -56,6 +59,9 @@
   },
   "format": "string",
   "generated_at": "datetime_offset",
+  "genome_assets": {
+    "[]": "empty"
+  },
   "missing_blobs": {
     "[]": "empty"
   },
