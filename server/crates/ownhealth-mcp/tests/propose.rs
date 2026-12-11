@@ -408,6 +408,35 @@ async fn a_proposal_that_cannot_read_document_text_never_waits_for_the_document(
     Ok(())
 }
 
+/// A token that may not read sensitive documents never grounds rows in one either, so its proposal does
+/// not wait for a change that holds a sensitive document.
+#[tokio::test]
+async fn a_proposal_that_cannot_read_a_sensitive_document_never_waits_for_it() -> R {
+    let w = world().await?;
+    sqlx::query("update document set flags = flags || '{\"sensitive\": 1}' where id = $1")
+        .bind(w.doc_id)
+        .execute(&w.db.pool)
+        .await?;
+    let mut holder = w.db.pool.begin().await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(w.doc_id)
+        .execute(&mut *holder)
+        .await?;
+    let c = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    let args = json!({"profile": "alex", "kind": "observations", "payload": {
+        "doc_id": w.doc_id, "rows": [
+            {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
+        ]
+    }});
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), c.call_tool("propose", args)).await;
+    holder.rollback().await?;
+    let answer = answer
+        .map_err(|_| anyhow::anyhow!("the proposal waited for a sensitive document its token cannot read"))??
+        .ok();
+    assert_eq!(answer["data"]["rows"][0]["grounded"], false, "{answer}");
+    Ok(())
+}
+
 /// A retry of an open proposal that a reviewer settles while the retry computes its outcome answers
 /// with that proposal and queues no second one.
 #[tokio::test]
@@ -455,11 +484,25 @@ async fn a_retry_whose_original_is_settled_meanwhile_queues_nothing_new() -> R {
         })
         .await
         .map_err(|_| anyhow::anyhow!("the retry never waited for the document"))??;
-        // the reviewer settles the original while the retry waits
-        sqlx::query("update review_item set status = 'rejected' where id = $1")
-            .bind(original)
-            .execute(&w.db.pool)
+        // The reviewer settles the original while the retry waits, in a transaction of its own with a
+        // lock timeout: if the retry held the item while it waited for the document, the update fails
+        // instead of waiting forever, and the holder still lets the retry go.
+        let mut reviewer = w.db.pool.begin().await?;
+        sqlx::query("set local lock_timeout = '5s'")
+            .execute(&mut *reviewer)
             .await?;
+        let settled = sqlx::query("update review_item set status = 'rejected' where id = $1")
+            .bind(original)
+            .execute(&mut *reviewer)
+            .await;
+        match settled {
+            Ok(_) => reviewer.commit().await?,
+            Err(error) => {
+                reviewer.rollback().await?;
+                holder.commit().await?;
+                anyhow::bail!("the reviewer waited for the retry's lock on the proposal: {error}");
+            }
+        }
         holder.commit().await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -472,5 +515,9 @@ async fn a_retry_whose_original_is_settled_meanwhile_queues_nothing_new() -> R {
         "the retry queued a second proposal: {answer}"
     );
     assert_eq!(answer["data"]["proposal_id"], first["data"]["proposal_id"], "{answer}");
+    // it says the proposal was reviewed, not that it waits for review
+    assert_eq!(answer["data"]["status"], "already_reviewed", "{answer}");
+    assert_eq!(answer["data"]["review_status"], "rejected", "{answer}");
+    assert!(answer["data"].get("duplicate_of_open_proposal").is_none(), "{answer}");
     Ok(())
 }

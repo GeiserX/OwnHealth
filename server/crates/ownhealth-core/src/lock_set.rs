@@ -431,11 +431,12 @@ impl LockSet {
             if found.is_none() {
                 found = sqlx::query_scalar(nowait).bind(id).fetch_optional(&mut *conn).await?;
             }
-            order.record(rank, lock.mode as u8);
+            // only a row the statements found is locked, so only that one goes on record
             if found.is_none() {
                 held.missing_profiles.insert(id);
                 continue;
             }
+            order.record(rank, lock.mode as u8);
             for &user in &lock.grants {
                 let rank = Rank::Profile(id, Some(user));
                 order.check(&rank, 0)?;
@@ -458,8 +459,8 @@ impl LockSet {
                     .fetch_optional(&mut *conn)
                     .await?;
                 }
-                order.record(rank, 0);
                 if grant.is_some() {
+                    order.record(rank, 0);
                     held.granted.insert((id, user));
                 }
             }
