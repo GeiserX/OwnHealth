@@ -1,0 +1,1 @@
+- **Dependencies.** owned_ttf_parser is now 0.25.3. Version 0.25.1 was yanked, so the `cargo deny` CI check failed. It is a transitive dependency of the OCR engine's image tools.
