@@ -112,6 +112,29 @@ async fn wait_for_lock(pool: &PgPool, blocker: i32) -> Result<()> {
     Ok(())
 }
 
+/// The statement, in lower case, with which backend `waiter` waits for a lock that `blocker` holds.
+async fn waiting_query(pool: &PgPool, waiter: i32, blocker: i32) -> Result<String> {
+    let query = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let query: Option<String> = sqlx::query_scalar(
+                "select lower(ltrim(query)) from pg_stat_activity
+                 where pid = $1 and wait_event_type = 'Lock' and $2 = any(pg_blocking_pids(pid))",
+            )
+            .bind(waiter)
+            .bind(blocker)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(query) = query {
+                return Ok::<_, sqlx::Error>(query);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("backend {waiter} never waited behind backend {blocker}"))??;
+    Ok(query.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 async fn delete_after_wait(f: &Fixture, mut tx: Transaction<'_, Postgres>, pid: i32) -> Result<()> {
     wait_for_lock(&f.db.pool, pid).await?;
     ownhealth_auth::household::delete_profile(&mut tx, f.profile())
@@ -874,7 +897,7 @@ async fn review_lock_order_export_retraction_takes_a_child_that_became_active_wh
     .execute(&f.db.pool)
     .await?;
     let (mut gate, gate_pid) = gate_row(&f, child).await?;
-    let (retracting, _) = transaction(&f.db.pool).await?;
+    let (retracting, retracting_pid) = transaction(&f.db.pool).await?;
     let principal = Principal::session(f.family.user("sam"), f.family.household_id);
     let reactivating = async {
         wait_for_lock(&f.db.pool, gate_pid).await?;
@@ -894,8 +917,26 @@ async fn review_lock_order_export_retraction_takes_a_child_that_became_active_wh
         let waited = wait_for_lock(&f.db.pool, writer_pid)
             .await
             .context("the retry did not wait for the late child's profile");
+        // Another transaction holds the late child's row before the writer lets the profile go. The
+        // retry then has to wait for it in its own row-locking read, before it writes: a retry that left
+        // the row out of its locks would wait in the retraction's UPDATE instead.
+        let (mut holder, holder_pid) = transaction(&f.db.pool).await?;
+        let held = sqlx::query("select id from document where id = $1 for share")
+            .bind(late)
+            .execute(&mut *holder)
+            .await;
         writer.rollback().await?;
-        waited?;
+        let waiting = match (waited, held) {
+            (Ok(()), Ok(_)) => waiting_query(&f.db.pool, retracting_pid, holder_pid).await,
+            (Err(error), _) => Err(error),
+            (_, Err(error)) => Err(error.into()),
+        };
+        holder.rollback().await?;
+        let waiting = waiting.context("the retry did not wait for the late child's row")?;
+        anyhow::ensure!(
+            waiting.starts_with("select") && waiting.contains(" for "),
+            "the retry waited for the late child's row in a statement that is no row-locking read: {waiting}"
+        );
         Ok::<_, anyhow::Error>(())
     };
     let (retracted, reactivated) = tokio::join!(retract(retracting, &principal, export), reactivating);
@@ -949,7 +990,50 @@ async fn review_lock_order_file_plans_find_their_documents_by_the_digest_index()
         export > 0,
         "the export's document lookup did not use document_profile_blob"
     );
+    // Both plans read through the one lookup, and its plan seeks the index by digest: the digest is in
+    // the index condition, not a filter over every document of the owner.
+    let mut tx = f.db.pool.begin().await?;
+    sqlx::query("set local enable_seqscan = off").execute(&mut *tx).await?;
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "explain (format json) {}",
+        ownhealth_core::review_locks::DOCUMENTS_FOR_FILES
+    )))
+    .bind(f.profile())
+    .bind(std::slice::from_ref(&sha))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    let conditions = digest_index_conditions(&plan);
+    assert!(
+        conditions.iter().any(|condition| condition.contains("blob_sha256")),
+        "document_profile_blob is not sought by digest: {conditions:?} in {plan:#}"
+    );
     Ok(())
+}
+
+/// The index conditions of every scan of `document_profile_blob` in an `EXPLAIN (FORMAT JSON)` plan.
+fn digest_index_conditions(plan: &serde_json::Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut nodes = vec![plan];
+    while let Some(node) = nodes.pop() {
+        match node {
+            serde_json::Value::Array(items) => nodes.extend(items),
+            serde_json::Value::Object(fields) => {
+                if fields.get("Index Name").and_then(|name| name.as_str()) == Some("document_profile_blob") {
+                    found.push(
+                        fields
+                            .get("Index Cond")
+                            .and_then(|condition| condition.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                }
+                nodes.extend(fields.values());
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Files of one upload queue their imports in the order they were sent, not in hash order. The queue
@@ -1647,7 +1731,15 @@ async fn review_lock_order_a_plan_whose_copy_lock_is_refused_fails() -> Result<(
     // The same set taken directly: the acquisition answers that the copy lock was refused, and while
     // its transaction is still open, the document row after it is not locked.
     let mut tx = f.db.pool.begin().await?;
-    let direct = tokio::time::timeout(Duration::from_secs(5), set.acquire(&mut tx)).await;
+    let held = match tokio::time::timeout(Duration::from_secs(5), set.acquire(&mut tx)).await {
+        Ok(held) => held,
+        Err(_) => {
+            // the backup lets go first, so the abandoned wait ends and the rollback can run
+            end_copy(&mut backup).await?;
+            tx.rollback().await.ok();
+            anyhow::bail!("the acquisition waited for the backup instead of refusing");
+        }
+    };
     let direct_row_held = row_locked(&f.db.pool, document).await;
     tx.rollback().await?;
     end_copy(&mut backup).await?;
@@ -1657,7 +1749,7 @@ async fn review_lock_order_a_plan_whose_copy_lock_is_refused_fails() -> Result<(
     };
     assert!(error.to_string().contains("backup"), "{error:?}");
     assert!(!row_held?, "the refused plan left its document row locked");
-    let held = direct.map_err(|_| anyhow::anyhow!("the acquisition waited for the backup instead of refusing"))??;
+    let held = held?;
     assert!(!held.copy_free(), "the copy lock was taken while a backup copied");
     assert!(
         !direct_row_held?,

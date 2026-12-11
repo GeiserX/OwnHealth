@@ -24,6 +24,15 @@ use crate::{Error, Result};
 pub const MAX_REASSIGN_RETRIES: usize = MAX_LOCK_ATTEMPTS;
 pub const SOURCE_CHANGED: &str = "the review item's source changed repeatedly during the decision";
 
+/// The documents profile `$1` holds for the files of digests `$2` (lower-case hex), as an upload and an
+/// export import read them: the predicates match `document_profile_blob` (owner, digest), so the read
+/// is one index lookup per file, never a pass over every document of the profile. Public for the plan
+/// test in `ownhealth/tests/review_lock_order.rs`.
+#[doc(hidden)]
+pub const DOCUMENTS_FOR_FILES: &str = "select id from document where coalesce(profile_id, household_id) = $1 \
+    and profile_id = $1 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) \
+    order by id";
+
 /// Profile deletion must fence off every decision before following its foreign keys.
 pub(crate) async fn lock_profile_for_delete(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
     lock_profile(conn, id, RowMode::Update).await
@@ -610,11 +619,7 @@ impl LockPlan for ExportWithFiles<'_> {
             for sha in self.files {
                 set.blob(self.profile, sha, BlobMode::Shared);
             }
-            let filed: Vec<Uuid> = sqlx::query_scalar(
-                // matches `document_profile_blob` (owner, digest), so the read is an index lookup per file
-                "select id from document where coalesce(profile_id, household_id) = $1 and profile_id = $1 \
-                 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) order by id",
-            )
+            let filed: Vec<Uuid> = sqlx::query_scalar(DOCUMENTS_FOR_FILES)
             .bind(self.profile)
             .bind(self.files)
             .fetch_all(&mut *conn)
@@ -1030,11 +1035,7 @@ impl LockPlan for UploadFiles<'_> {
 
     fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, BTreeSet<Uuid>> {
         Box::pin(async move {
-            let documents: Vec<Uuid> = sqlx::query_scalar(
-                // matches `document_profile_blob` (owner, digest), so the read is an index lookup per file
-                "select id from document where coalesce(profile_id, household_id) = $1 and profile_id = $1 \
-                 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) order by id",
-            )
+            let documents: Vec<Uuid> = sqlx::query_scalar(DOCUMENTS_FOR_FILES)
             .bind(self.owner)
             .bind(self.hashes)
             .fetch_all(&mut *conn)

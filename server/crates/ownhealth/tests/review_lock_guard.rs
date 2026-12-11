@@ -14,7 +14,8 @@
 //!
 //! The tokens come from the literal as the program sees it (Rust escapes decoded), without SQL comments
 //! (as PostgreSQL cuts them, nested), string constants (`''` inside a string, backslash escapes only in
-//! `E''`) and the quotes of quoted identifiers. So `for /* x */ update`, a `--` comment inside a lock
+//! `E''`, dollar-quoted bodies with any tag PostgreSQL accepts) and the quotes of quoted identifiers, all
+//! read in one pass as PostgreSQL's lexer reads them (`lex`). So `for /* x */ update`, a `--` comment inside a lock
 //! clause, a table name inside a constant and an escaped advisory key are all read right. Test modules
 //! in their own files (`tests.rs`, `tests/`) are skipped: their gates lock rows on purpose.
 //!
@@ -184,9 +185,10 @@ impl Scan {
     }
 
     /// Why a literal's lock needs review, if it does.
-    fn verdict(&self, sql: &str) -> Option<&'static str> {
-        let (code, closed) = without_constants(sql);
-        let statement = Statement::parse(&tokens(&code));
+    fn verdict(&self, literal: &str) -> Option<&'static str> {
+        let lexed = lex(&literal_text(literal));
+        let closed = lexed.closed;
+        let statement = Statement::parse(&tokens(&squeeze(&lexed.code)));
         if statement.locks.is_empty() && !statement.lock_table {
             return None;
         }
@@ -216,7 +218,7 @@ impl Scan {
         self.literals_in(source)
             .into_iter()
             .filter_map(|(start, literal)| {
-                let why = self.verdict(&decode(literal))?;
+                let why = self.verdict(literal)?;
                 Some((line_of(source, start), normalize(literal), why))
             })
             .collect()
@@ -293,16 +295,24 @@ fn block_comment_end(source: &str, start: usize) -> usize {
     source.len()
 }
 
-/// A literal as the scan reads it: the text the program sees, without SQL comments (each becomes a
-/// space, as PostgreSQL reads it), lower case, one space between words. A quoted identifier keeps its
-/// quotes, so it is a name and never a keyword.
-fn decode(literal: &str) -> String {
+/// The text a Rust literal holds, as the program sees it.
+fn literal_text(literal: &str) -> String {
     let raw = literal.starts_with('r');
     let body = literal.trim_start_matches(['r', '#']).trim_end_matches('#');
     let body = body.strip_prefix('"').and_then(|b| b.strip_suffix('"')).unwrap_or(body);
-    let text = if raw { body.to_string() } else { unescape(body) };
-    let sql = without_comments(&text).to_ascii_lowercase();
-    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+    if raw { body.to_string() } else { unescape(body) }
+}
+
+/// Lower case, one space between words.
+fn squeeze(sql: &str) -> String {
+    sql.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A literal as the scan audits it: the text the program sees, without SQL comments (each becomes a
+/// space, as PostgreSQL reads it), lower case, one space between words. String constants stay as they
+/// are, and a quoted identifier keeps its quotes, so it is a name and never a keyword.
+fn decode(literal: &str) -> String {
+    squeeze(&lex(&literal_text(literal)).kept)
 }
 
 /// A literal as the scan reports and audits it: [`decode`] without double quotes, so a quoted
@@ -346,43 +356,145 @@ fn unescape(body: &str) -> String {
     out
 }
 
-/// `sql` (normalized) with each string constant cut down to `''`, as PostgreSQL lexes them with
-/// `standard_conforming_strings` on: `''` stays inside a string, and a backslash escapes only in an
-/// `E'...'` string (an `e` that does not end a longer word). A quote the scan cannot close leaves the
-/// rest in view, so a constant never hides SQL, and answers false: the literal is no whole statement.
-fn without_constants(sql: &str) -> (String, bool) {
-    let chars: Vec<char> = sql.chars().collect();
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-    let mut out = String::with_capacity(sql.len());
+/// One SQL text as the lock scan reads it, lexed in a single pass as PostgreSQL 17 lexes it
+/// (`src/backend/parser/scan.l`, `standard_conforming_strings` on), so comments, string constants,
+/// dollar quotes and quoted identifiers never disagree about where one of them starts.
+struct Lexed {
+    /// The text with each comment cut to a space: what the audit list and the advisory-key scan match.
+    kept: String,
+    /// The same with each string constant (`'...'`, `E'...'`, `$$...$$`, `$tag$...$tag$`) cut down to
+    /// `''`: what the lock classification reads, so no constant hides SQL or shows a lock clause.
+    code: String,
+    /// False when a quote, a dollar quote or a block comment never closes. The rest of the text then
+    /// stays in view in both, so nothing hides SQL, and the literal is no whole statement.
+    closed: bool,
+}
+
+/// PostgreSQL's `ident_start`: a letter, `_`, or any non-ASCII character.
+fn ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+}
+
+/// PostgreSQL's `ident_cont`: an identifier goes on through digits and `$`, so no dollar quote starts
+/// inside one (`a$x$` is a name).
+fn ident_cont(c: char) -> bool {
+    ident_start(c) || c.is_ascii_digit() || c == '$'
+}
+
+/// The length of the dollar-quote delimiter `chars` starts with (`$$`, or `$tag$` with PostgreSQL's
+/// `dolq_start` then `dolq_cont` characters: letters, `_` and non-ASCII, then digits too), if any. A
+/// parameter (`$1`) is none.
+fn dollar_delimiter(chars: &[char]) -> Option<usize> {
+    if chars.first() != Some(&'$') || chars.get(1).is_some_and(char::is_ascii_digit) {
+        return None;
+    }
+    let tag = chars[1..]
+        .iter()
+        .take_while(|c| ident_start(**c) || c.is_ascii_digit())
+        .count();
+    (chars.get(1 + tag) == Some(&'$')).then_some(tag + 2)
+}
+
+/// The index of the quote that closes the quoted text opened by `quote` at `start`, with a doubled
+/// quote inside, and a backslash escape when `escapes` (an `E''` string).
+fn closing_quote(chars: &[char], start: usize, quote: char, escapes: bool) -> Option<usize> {
+    let mut j = start + 1;
+    loop {
+        match chars.get(j) {
+            None => return None,
+            Some('\\') if escapes => j += 2,
+            Some(&q) if q == quote && chars.get(j + 1) == Some(&quote) => j += 2,
+            Some(&q) if q == quote => return Some(j),
+            Some(_) => j += 1,
+        }
+    }
+}
+
+fn lex(text: &str) -> Lexed {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Lexed {
+        kept: String::with_capacity(text.len()),
+        code: String::with_capacity(text.len()),
+        closed: true,
+    };
+    let both = |out: &mut Lexed, piece: &[char]| {
+        out.kept.extend(piece);
+        out.code.extend(piece);
+    };
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] != '\'' {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        let escapes = i >= 1 && chars[i - 1] == 'e' && (i < 2 || !word(chars[i - 2]));
-        let mut j = i + 1;
-        let end = loop {
-            match chars.get(j) {
-                None => break None,
-                Some('\\') if escapes => j += 2,
-                Some('\'') if chars.get(j + 1) == Some(&'\'') => j += 2,
-                Some('\'') => break Some(j),
-                Some(_) => j += 1,
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        // the end of the token that starts at `i`, and whether it is a string constant
+        let (end, constant) = if c == '-' && next == Some('-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
             }
+            out.kept.push(' ');
+            out.code.push(' ');
+            continue;
+        } else if c == '/' && next == Some('*') {
+            let (mut depth, mut j) = (1, i + 2);
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
+                    depth += 1;
+                    j += 2;
+                } else if chars[j] == '*' && chars.get(j + 1) == Some(&'/') {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if depth > 0 {
+                (None, false)
+            } else {
+                out.kept.push(' ');
+                out.code.push(' ');
+                i = j;
+                continue;
+            }
+        } else if let Some(delimiter) = dollar_delimiter(&chars[i..]) {
+            // the body runs to the same delimiter
+            let close = (i + delimiter..=chars.len().saturating_sub(delimiter))
+                .find(|&j| chars[j..j + delimiter] == chars[i..i + delimiter]);
+            (close.map(|j| j + delimiter), true)
+        } else if matches!(c, 'e' | 'E') && next == Some('\'') {
+            (closing_quote(&chars, i + 1, '\'', true).map(|j| j + 1), true)
+        } else if c == '\'' {
+            (closing_quote(&chars, i, '\'', false).map(|j| j + 1), true)
+        } else if c == '"' {
+            (closing_quote(&chars, i, '"', false).map(|j| j + 1), false)
+        } else if ident_start(c) {
+            let len = chars[i..].iter().take_while(|c| ident_cont(**c)).count();
+            (Some(i + len), false)
+        } else if c.is_ascii_digit() {
+            let len = chars[i..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == '_' || **c == '.')
+                .count();
+            (Some(i + len), false)
+        } else if c == '$' {
+            // a parameter, or a `$` alone
+            let len = 1 + chars[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            (Some(i + len), false)
+        } else {
+            (Some(i + 1), false)
         };
         let Some(end) = end else {
-            out.extend(&chars[i..]);
-            return (out, false);
+            both(&mut out, &chars[i..]);
+            out.closed = false;
+            break;
         };
-        if escapes {
-            out.pop();
+        if constant {
+            out.kept.extend(&chars[i..end]);
+            out.code.push_str("''");
+        } else {
+            both(&mut out, &chars[i..end]);
         }
-        out.push_str("''");
-        i = end + 1;
+        i = end;
     }
-    (out, true)
+    out
 }
 
 /// A token of SQL with its comments and string constants gone: a word (a keyword, a name, `$1`), a
@@ -600,20 +712,6 @@ fn lock_mode(tokens: &[Token], i: usize, statement: bool) -> Option<usize> {
     }
 }
 
-/// The length of the dollar-quote tag that `chars` starts with (`$$` or `$name$`, the name a letter or
-/// `_` and then letters, digits or `_`), if it starts with one. A parameter (`$1`) is none.
-fn dollar_tag(chars: &[char]) -> Option<usize> {
-    if chars.first() != Some(&'$') {
-        return None;
-    }
-    let name = chars[1..]
-        .iter()
-        .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
-        .count();
-    let starts_well = chars.get(1).is_none_or(|c| !c.is_ascii_digit());
-    (starts_well && chars.get(1 + name) == Some(&'$')).then_some(name + 2)
-}
-
 /// Whether the `OF` list that starts at `i` names a piece.
 fn of_list_has_hole(tokens: &[Token], mut i: usize) -> bool {
     loop {
@@ -628,78 +726,6 @@ fn of_list_has_hole(tokens: &[Token], mut i: usize) -> bool {
             _ => return false,
         }
     }
-}
-
-/// `text` (a decoded literal) with each SQL comment cut to a space, as PostgreSQL lexes them: `--` up to
-/// the end of its line, `/* ... */` nested. A comment marker inside a string constant (`'...'`, with
-/// `''` and `E''` escapes, or `$$...$$` and `$tag$...$tag$`) or a quoted identifier (`"..."`) starts
-/// nothing. A quote or a block comment the scan cannot close leaves the rest of the text in view, so a
-/// comment never hides SQL.
-fn without_comments(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if let Some(tag) = (i == 0 || !word(chars[i - 1]))
-            .then(|| dollar_tag(&chars[i..]))
-            .flatten()
-        {
-            // the body runs to the same tag; an unclosed one leaves the rest in view
-            let end = (i + tag..=chars.len().saturating_sub(tag))
-                .find(|&j| chars[j..j + tag] == chars[i..i + tag])
-                .map_or(chars.len(), |j| j + tag);
-            out.extend(&chars[i..end]);
-            i = end;
-        } else if c == '\'' || c == '"' {
-            let escapes = c == '\'' && i >= 1 && matches!(chars[i - 1], 'e' | 'E') && (i < 2 || !word(chars[i - 2]));
-            let mut j = i + 1;
-            let end = loop {
-                match chars.get(j) {
-                    None => break None,
-                    Some('\\') if escapes => j += 2,
-                    Some(&q) if q == c && chars.get(j + 1) == Some(&c) => j += 2,
-                    Some(&q) if q == c => break Some(j),
-                    Some(_) => j += 1,
-                }
-            };
-            let Some(end) = end else {
-                out.extend(&chars[i..]);
-                break;
-            };
-            out.extend(&chars[i..=end]);
-            i = end + 1;
-        } else if c == '-' && chars.get(i + 1) == Some(&'-') {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            out.push(' ');
-        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
-            let (mut depth, mut j) = (1, i + 2);
-            while j < chars.len() && depth > 0 {
-                if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
-                    depth += 1;
-                    j += 2;
-                } else if chars[j] == '*' && chars.get(j + 1) == Some(&'/') {
-                    depth -= 1;
-                    j += 2;
-                } else {
-                    j += 1;
-                }
-            }
-            if depth > 0 {
-                out.extend(&chars[i..]);
-                break;
-            }
-            out.push(' ');
-            i = j;
-        } else {
-            out.push(c);
-            i += 1;
-        }
-    }
-    out
 }
 
 fn line_of(source: &str, at: usize) -> usize {
@@ -901,6 +927,12 @@ fn comments_schema_prefixes_and_escaped_keys_hide_no_lock() -> anyhow::Result<()
         // a `--` inside a dollar-quoted string starts no comment either
         "select id from document where filename = $$--report.pdf$$ for update",
         "select id from document where filename = $name$a -- b$name$ for update",
+        // a tag of non-ASCII letters is a tag too, so its `--` starts no comment
+        "select id from document where filename = $é$--$é$ for update",
+        // a `$` inside a name starts no dollar quote, so the `$x$` of the comment closes nothing
+        "select id from document d$x$ where id = $1 for update -- $x$",
+        // a dollar body is a constant: its apostrophe opens no string that hides the lock clause
+        "select * from (select id from document where filename = $$'$$ for update) d where 'x' = 'x'",
     ];
     let found = scan.source_locks(&literals(&probes));
     assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
@@ -910,6 +942,9 @@ fn comments_schema_prefixes_and_escaped_keys_hide_no_lock() -> anyhow::Result<()
         "select id from document where id = $1 /* for update */",
         // a real comment after a dollar-quoted string still hides what follows it
         "select id from document where filename = $$--report.pdf$$ -- for update",
+        // lock words inside a dollar body are text
+        "select id from document where filename = $$ for update $$",
+        "select id from document where filename = $é$ for update $é$",
     ];
     let found = scan.source_locks(&literals(&commented));
     assert!(found.is_empty(), "{found:#?}");
