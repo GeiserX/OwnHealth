@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Add or edit one inbox: mailbox (IMAP), watched folder, Paperless-ngx, Health Auto Export, iOS
 	// Shortcut, Nightscout. Secrets go to the server once and are sealed there; they never come back,
 	// so editing leaves the field empty and an empty field keeps the stored one.
@@ -65,7 +66,7 @@
 	const addBlocked = $derived(folderOff && !editing);
 </script>
 
-<form class="card p2form sf" onsubmit={submit} aria-labelledby="sf-h" use:focusOnOpen={{ oncancel }}>
+<form use:appForm class="card p2form sf" onsubmit={submit} aria-labelledby="sf-h" use:focusOnOpen={{ oncancel }}>
 	<h3 id="sf-h">{editing ? tf('fu_edit_t', { label: source?.label ?? '' }) : t('fu_add_t')}<span class="r">{t('fu_add_r')}</span></h3>
 	{#if !editing}
 		<div class="kinds" role="radiogroup" aria-label={t('fu_kind')}>
@@ -81,7 +82,7 @@
 	{#if folderOff}<FeatureOff feature="inbox_folder" compact />{/if}
 
 	<div class="two">
-		<label>{t('fu_f_label')}<input class="p2in" bind:value={f.label} required maxlength="80" placeholder={t('fu_ph_' + f.kind)} /></label>
+		<label>{t('fu_f_label')}<input autocomplete="off" class="p2in" bind:value={f.label} required maxlength="80" placeholder={t('fu_ph_' + f.kind)} /></label>
 		<label
 			>{t('fu_f_profile')}
 			<select class="p2in" bind:value={f.profile_id} required={profileRequired}>
@@ -96,7 +97,7 @@
 	{#if f.kind === 'email'}
 		<div class="two">
 			<label>{t('fu_f_host')}<input class="p2in mono" bind:value={f.host} required placeholder="imap.rivera.example" autocomplete="off" /></label>
-			<label>{t('fu_f_port')}<input class="p2in num" bind:value={f.port} inputmode="numeric" required style="max-width:100px" /></label>
+			<label>{t('fu_f_port')}<input autocomplete="off" class="p2in num" bind:value={f.port} inputmode="numeric" required style="max-width:100px" /></label>
 			<label
 				>{t('fu_f_tls')}
 				<select
@@ -114,20 +115,21 @@
 		</div>
 		<div class="two">
 			<label>{t('fu_f_user')}<input class="p2in mono" bind:value={f.username} required autocomplete="off" placeholder="salud@rivera.example" /></label>
-			<label>{t('fu_f_folder')}<input class="p2in mono" bind:value={f.folder} placeholder="INBOX" /></label>
+			<label>{t('fu_f_folder')}<input autocomplete="off" class="p2in mono" bind:value={f.folder} placeholder="INBOX" /></label>
 		</div>
 		<div class="two">
-			<label>{t('fu_f_done')}<input class="p2in mono" bind:value={f.done_folder} placeholder="OwnHealth/Done" /></label>
-			<label>{t('fu_f_authserv')}<input class="p2in mono" bind:value={f.trusted_authserv_id} placeholder="mx.rivera.example" /></label>
+			<label>{t('fu_f_done')}<input autocomplete="off" class="p2in mono" bind:value={f.done_folder} placeholder="OwnHealth/Done" /></label>
+			<label>{t('fu_f_authserv')}<input autocomplete="off" class="p2in mono" bind:value={f.trusted_authserv_id} placeholder="mx.rivera.example" /></label>
 		</div>
 		<div class="note">{t('fu_f_authserv_d')}</div>
 	{:else if f.kind === 'folder'}
-		<label>{t('fu_f_path')}<input class="p2in mono" bind:value={f.path} placeholder="scans" /></label>
-		<div class="note mono">OWNHEALTH_INBOX_DIR/{f.path.replace(/^\/+|\/+$/g, '') ? f.path.replace(/^\/+|\/+$/g, '') + '/' : ''}{f.profile_id ? '' : '<profile>/'}… · {t('fu_f_path_d')}</div>
+		<label>{t('fu_f_path')}<input autocomplete="off" class="p2in mono" bind:value={f.path} placeholder="scans" /></label>
+		<!-- in words, as SourceCard shows it: the folder's env var name means nothing to most readers -->
+		<div class="note">{[t('fu_inbox_dir'), f.path.replace(/^\/+|\/+$/g, ''), f.profile_id ? '' : t('fu_f_profile')].filter(Boolean).join(' › ')} · {t('fu_f_path_d')}</div>
 	{:else if f.kind === 'paperless' || f.kind === 'nightscout'}
-		<label>{t('fu_f_url')}<input class="p2in mono" type="url" bind:value={f.url} required placeholder={f.kind === 'paperless' ? 'https://paperless.rivera.example' : 'https://ns.rivera.example'} /></label>
+		<label>{t('fu_f_url')}<input autocomplete="off" class="p2in mono" type="url" bind:value={f.url} required placeholder={f.kind === 'paperless' ? 'https://paperless.rivera.example' : 'https://ns.rivera.example'} /></label>
 		{#if f.kind === 'paperless'}
-			<label>{t('fu_f_tag')}<input class="p2in mono" bind:value={f.tag} placeholder="health" style="max-width:200px" /></label>
+			<label>{t('fu_f_tag')}<input autocomplete="off" class="p2in mono" bind:value={f.tag} placeholder="health" style="max-width:200px" /></label>
 		{/if}
 		<label class="ck"><input type="checkbox" bind:checked={f.allow_private} /> {t('fu_f_lan')}</label>
 		<div class="note">{t('fu_f_lan_d')}</div>
@@ -136,13 +138,13 @@
 	{#if secretKey}
 		<label
 			>{t('fu_s_' + secretKey)}
-			<input class="p2in mono" type="password" bind:value={f.secret} autocomplete="new-password" required={!editing} placeholder={editing && source?.has_secret !== false ? t('fu_f_secret_keep') : ''} />
+			<input class="p2in mono" type="password" bind:value={f.secret} autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" required={!editing} placeholder={editing && source?.has_secret !== false ? t('fu_f_secret_keep') : ''} />
 		</label>
 		<div class="note">🔒 {t('fu_f_secret_d')}</div>
 	{/if}
 
 	{#if POLL_KINDS.includes(f.kind)}
-		<label>{t('fu_f_poll')}<input class="p2in num" type="number" min="1" max="1440" bind:value={f.poll_minutes} style="max-width:100px" /></label>
+		<label>{t('fu_f_poll')}<input autocomplete="off" class="p2in num" type="number" min="1" max="1440" bind:value={f.poll_minutes} style="max-width:100px" /></label>
 	{:else}
 		<div class="note">{t('fu_f_push_d')}</div>
 	{/if}

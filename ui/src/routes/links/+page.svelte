@@ -257,10 +257,13 @@
 			</div>
 			<label
 				>{t('shl_pin')}
-				<!-- no maxlength: it counts UTF-16 units, the server counts characters (pinProblem) -->
-				<input class="p2in" type="password" autocomplete="off" spellcheck="false" aria-invalid={!!pinWrong} aria-describedby="shl-pin-d" bind:value={pin} />
+				<!-- no maxlength: it counts UTF-16 units, the server counts characters (pinProblem).
+				     Plain text, not a password: the owner reads it out to the recipient, and the browser must
+				     not offer to save it as this site's login. -->
+				<input class="p2in mono" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" aria-invalid={!!pinWrong} aria-describedby={pinWrong ? 'shl-pin-d shl-pin-err' : 'shl-pin-d'} bind:value={pin} />
 			</label>
-			<div class="note" id="shl-pin-d">{pinWrong ? t(pinWrong) : t('shl_pin_d')}</div>
+			<div class="note" id="shl-pin-d">{t('shl_pin_d')}</div>
+			{#if pinWrong}<div class="p2err" id="shl-pin-err">{t(pinWrong)}</div>{/if}
 			{#if error}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
 			<div class="p2row">
 				<button class="btn pri" disabled={busy || !!pinWrong} aria-busy={busy} aria-describedby="shl-new-d" onclick={make}>{busy ? t('shl_making') : t('shl_make')}</button>

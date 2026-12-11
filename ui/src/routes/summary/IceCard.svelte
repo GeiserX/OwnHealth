@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	import { onMount } from 'svelte';
 	import { ApiError, get, p, post } from '#lib/api/core';
 	import { tick } from 'svelte';
@@ -128,13 +129,13 @@
 	<h3 id="ice-title">{t('ice_title')}</h3>
 	<p class="dim">{t('ice_about')}</p>
 	{#if options}
-		<form onsubmit={(e) => { e.preventDefault(); void issue(); }}>
+		<form use:appForm onsubmit={(e) => { e.preventDefault(); void issue(); }}>
 			<fieldset disabled={pending}>
 				<legend>{t('ice_contacts')}</legend>
 				{#each contacts as contact, index (contact)}
 					<div class="contact">
-						<label>{t('ice_name')}<input maxlength="50" bind:value={contact.name} /></label>
-						<label>{t('ice_phone')}<input type="tel" maxlength="32" bind:value={contact.phone} /></label>
+						<label>{t('ice_name')}<input autocomplete="off" maxlength="50" bind:value={contact.name} /></label>
+						<label>{t('ice_phone')}<input autocomplete="off" type="tel" maxlength="32" bind:value={contact.phone} /></label>
 						{#if contacts.length > 1}
 							<button class="btn sm" type="button" onclick={() => contacts.splice(index, 1)}>{t('ice_remove')}</button>
 						{/if}
@@ -180,7 +181,7 @@
 				<!-- the offline card still works; the online copy needs sharing -->
 				<FeatureOff feature="sharing" compact />
 			{/if}
-			<label class="days">{t('ice_days')}<input type="number" min="1" max="365" required bind:value={days} disabled={pending} aria-describedby="ice-until" /></label>
+			<label class="days">{t('ice_days')}<input autocomplete="off" type="number" min="1" max="365" required bind:value={days} disabled={pending} aria-describedby="ice-until" /></label>
 			<p class="dim" id="ice-until">{until ? tf('ice_until', { date: day(until) }) : ''}</p>
 			<p class="dim">{t('ice_replace')}</p>
 			<div><button class="btn pri" disabled={pending} aria-busy={pending}>{t(pending ? 'ice_making' : 'ice_create')}</button></div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Mockup screen #due: the screenings and vaccines the profile country's guideline lists for this
 	// person's age and sex, and the rule pack's lab gaps, from GET /profiles/{p}/due
 	// (ownhealth.prevention/v1). The server computes every status and date; this page groups and shows.
@@ -316,9 +317,9 @@
 		</div>
 	</div>
 	{#if open === i.key && panel === 'record' && i.record && !isHidden}
-		<form class="p2form recform" onsubmit={(e) => save(e, i)} use:focusOnOpen={{ oncancel: () => (open = null) }} aria-label={t('due_record')}>
+		<form use:appForm class="p2form recform" onsubmit={(e) => save(e, i)} use:focusOnOpen={{ oncancel: () => (open = null) }} aria-label={t('due_record')}>
 			<div class="p2row">
-				<label style="flex:1;min-width:160px">{t(i.record.kind === 'immunization' ? 'due_f_vaccine' : 'due_f_procedure')}<input class="p2in" bind:value={name} required maxlength="200" /></label>
+				<label style="flex:1;min-width:160px">{t(i.record.kind === 'immunization' ? 'due_f_vaccine' : 'due_f_procedure')}<input autocomplete="off" class="p2in" bind:value={name} required maxlength="200" /></label>
 				<label>{t('me_f_date')}<input class="p2in" type="date" bind:value={date} max={today} required /></label>
 			</div>
 			{#if error}<div class="p2err" role="alert">{error}</div>{/if}
@@ -330,7 +331,7 @@
 		</form>
 	{/if}
 	{#if open === i.key && panel === 'act' && !isHidden}
-		<form class="p2form recform" onsubmit={(e) => saveAct(e, i)} use:focusOnOpen={{ oncancel: () => (open = null) }} aria-label="{t('due_act_t')} · {i.title ?? i.key}">
+		<form use:appForm class="p2form recform" onsubmit={(e) => saveAct(e, i)} use:focusOnOpen={{ oncancel: () => (open = null) }} aria-label="{t('due_act_t')} · {i.title ?? i.key}">
 			<div class="seg" role="group" aria-label={t('due_act_t')}>
 				{#each ACTS as a (a)}<button type="button" class:on={act === a} aria-pressed={act === a} onclick={() => ((act = a), (error = null))}>{t('due_' + a)}</button>{/each}
 			</div>
@@ -361,7 +362,7 @@
 					</div>
 				{/if}
 			{/if}
-			<label>{t(act === 'dismiss' ? 'due_reason' : 'due_note_opt')}<input class="p2in" bind:value={reason} maxlength="500" required={act === 'dismiss'} /></label>
+			<label>{t(act === 'dismiss' ? 'due_reason' : 'due_note_opt')}<input autocomplete="off" class="p2in" bind:value={reason} maxlength="500" required={act === 'dismiss'} /></label>
 			{#if error}<div class="p2err" role="alert">{error}</div>{/if}
 			<div class="p2row">
 				<button class="btn pri sm" type="submit" disabled={busy || !actReady}>{t('me_save')}</button>
