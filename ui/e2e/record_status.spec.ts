@@ -207,10 +207,13 @@ test.describe('record status on a narrow screen', () => {
 				const save = async () => {
 					await dialog.getByLabel(words.reason).fill('Synthetic correction');
 					const response = page.waitForResponse((r) => r.url().includes(`${url}/`) && r.url().endsWith('/correct'));
+					// the list reloads after a save; the next Correct must not open the version just replaced
+					const reloaded = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === url);
 					await dialog.getByRole('button', { name: words.save }).click();
 					const saved = await response;
 					expect(saved.ok()).toBe(true);
 					await expect(dialog).toBeHidden();
+					await (await reloaded).finished();
 					return saved.request().postDataJSON();
 				};
 

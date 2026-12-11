@@ -136,6 +136,10 @@ fn distance(a: &str, b: &str) -> usize {
 pub fn unknown_drug_help(pack: &Pack, name: &str) -> (usize, Vec<String>) {
     let wanted = crate::engine::norm_drug(name);
     let wanted = wanted.split_whitespace().next().unwrap_or_default().to_string();
+    // nothing typed: nothing is near it
+    if wanted.is_empty() {
+        return (pack.drugs.len(), Vec::new());
+    }
     let n = wanted.chars().count();
     let near = n.div_ceil(4).clamp(1, 2);
     let mut best: Vec<(usize, String)> = Vec::new();
@@ -840,6 +844,17 @@ mod tests {
         assert!(unknown_drug_help(&pack, "paracetamol").1.is_empty());
         assert!(unknown_drug_help(&pack, "paracetamolx").1.is_empty());
         assert_eq!(distance("abc", "acb"), 1);
+        Ok(())
+    }
+
+    /// A name of only spaces suggests nothing, even beside a one-letter name in the table, and still
+    /// says the table's size.
+    #[test]
+    fn an_empty_drug_name_gets_no_suggestions() -> Result<()> {
+        let mut pack = (*load_pack()?).clone();
+        pack.drugs.insert("x".into(), serde_json::json!([]));
+        assert_eq!(unknown_drug_help(&pack, "   "), (pack.drugs.len(), Vec::new()));
+        assert_eq!(unknown_drug_help(&pack, "y").1, ["x"]);
         Ok(())
     }
 

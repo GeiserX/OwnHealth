@@ -108,7 +108,8 @@
 	);
 	const body = () => recordBody(kind, { ...f, verification_choice: verificationChoice }, today, correcting?.detail);
 	// Marking a medicine as no longer taken asks only for the day it ended, which may stay empty; alone,
-	// that field is named as an end date, not as the "until" that pairs with "since".
+	// that field is named as an end date, not as the "until" that pairs with "since". An active diagnosis
+	// shows an end only when one is stored, and that end stays editable, so a wrong one can be cleared.
 	const shown = $derived(
 		stopping
 			? FIELDS[kind].filter(([k]) => k === 'stopped').map(([k, , ty, req]): typeof FIELDS[EntryKind][number] => [k, 'me_f_end', ty, req])
@@ -318,7 +319,7 @@
 							maxlength={MANUAL_RESULT_MAX_LENGTH}
 							oninput={checkValue}
 							aria-describedby="{uid}-val-hint"
-						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' ? (bounded(k) ? 1 : undefined) : minDate(k)} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} min={type === 'number' ? (bounded(k) ? 1 : undefined) : minDate(k)} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
 				{#if isValue(k)}
 					<div class="dim mehint" id="{uid}-val-hint">{t('me_val_hint')}</div>

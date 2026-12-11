@@ -694,11 +694,29 @@ fn common(profile_id: Uuid, effective_at: Option<DateTime<FixedOffset>>, r: &Val
     }
 }
 
-fn record(record: RecordIn, checks: Vec<Check>) -> Mapped {
+/// Every mapped record passes here: an end before its start is dropped and flagged
+/// ([`reversed_end_check`]), so the record waits in review instead of being refused.
+fn record(mut record: RecordIn, mut checks: Vec<Check>) -> Mapped {
+    checks.extend(reversed_end_check(&mut record));
     Mapped::Record {
         record: Box::new(record),
         checks,
     }
+}
+
+/// A diagnosis, medicine or visit whose end is before its start loses the end (from the columns and
+/// the stored resource, [`RecordIn::drop_reversed_end`]) and gets the failed check that holds it in
+/// review. An import and the approval of an item held before imports did this share it.
+pub(crate) fn reversed_end_check(record: &mut RecordIn) -> Option<Check> {
+    let (field, detail) = match record.drop_reversed_end()? {
+        "abatement" => ("abatement", "the condition ends before it starts"),
+        "stopped" => ("stopped", "the medicine stops before it starts"),
+        _ => ("period", "the visit ends before it starts"),
+    };
+    Some(Check {
+        detail: Some(detail.into()),
+        ..Check::fail(field, "date_invalid")
+    })
 }
 
 /// `x.get(a) or (x.get(b) or {}).get(c)`.
@@ -721,33 +739,18 @@ pub fn condition(r: &Value, profile_id: Uuid) -> Mapped {
     let Some(text) = concept_text(r.get("code")).filter(|t| !t.is_empty()) else {
         return unmapped("Condition without a code or text");
     };
-    let mut checks = code_check(&code);
-    let onset = parse_date(or_period(r, "onsetDateTime", "onsetPeriod", "start"));
-    let mut abatement = parse_date(or_period(r, "abatementDateTime", "abatementPeriod", "start"));
-    // an end before the start is dropped and the condition waits in review (date_range), as a visit's
-    // does; the stored resource drops it too, so the export never says a date the columns do not
-    let mut kept = r.clone();
-    if ownhealth_core::date_range::reversed(onset, abatement) {
-        abatement = None;
-        if let Value::Object(resource) = &mut kept {
-            resource.shift_remove("abatementDateTime");
-            resource.shift_remove("abatementPeriod");
-        }
-        checks.push(Check {
-            detail: Some("the condition ends before it starts".into()),
-            ..Check::fail("abatement", "date_invalid")
-        });
-    }
+    let checks = code_check(&code);
+    // an end before the start is dropped and the condition waits in review (record)
     record(
         RecordIn::Condition(ConditionIn {
-            common: common(profile_id, effective(r, &["recordedDate", "onsetDateTime"]), &kept),
+            common: common(profile_id, effective(r, &["recordedDate", "onsetDateTime"]), r),
             text,
             code_system,
             code,
             clinical_status: status_code(r.get("clinicalStatus"), "active"),
             verification_status: ver,
-            onset,
-            abatement,
+            onset: parse_date(or_period(r, "onsetDateTime", "onsetPeriod", "start")),
+            abatement: parse_date(or_period(r, "abatementDateTime", "abatementPeriod", "start")),
         }),
         checks,
     )
@@ -1059,28 +1062,10 @@ pub fn medication<'a>(r: &'a Value, profile_id: Uuid, resolve: impl Fn(Option<&s
     let reason_text = list(Some(r), "reasonCode")
         .iter()
         .find_map(|c| concept_text(Some(c)).filter(|t| !t.is_empty()));
-    let mut checks = code_check(&code);
-    // an end before the start is dropped and the medicine waits in review (date_range); the stored
-    // resource drops the end it came from, so the export never says a date the columns do not
-    let mut kept = r.clone();
-    if ownhealth_core::date_range::reversed(started, stopped) {
-        stopped = None;
-        let period = if rtype == "MedicationStatement" {
-            kept.get_mut("effectivePeriod")
-        } else {
-            kept.get_mut("dispenseRequest")
-                .and_then(|d| d.get_mut("validityPeriod"))
-        };
-        if let Some(Value::Object(period)) = period {
-            period.shift_remove("end");
-        }
-        checks.push(Check {
-            detail: Some("the medicine stops before it starts".into()),
-            ..Check::fail("stopped", "date_invalid")
-        });
-    }
+    // an end before the start is dropped and the medicine waits in review (record)
+    let checks = code_check(&code);
     let (decision, decision_reason, decision_on) = recorded_decision(r);
-    let mut common = common(profile_id, effective_at, &kept);
+    let mut common = common(profile_id, effective_at, r);
     if let Some(medication) = named_by {
         let tags: BTreeSet<String> = common.sensitivity.drain(..).chain(sensitivity(medication)).collect();
         common.sensitivity = tags.into_iter().collect();

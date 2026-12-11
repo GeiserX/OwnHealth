@@ -121,13 +121,40 @@ export function conditionLabel(name: string, kind: string, text: string | null |
 	return kind === 'other' ? detail : `${name}: ${detail}`;
 }
 
+/** The first or last day a stored date of YYYY, YYYY-MM or YYYY-MM-DD can mean, as YYYY-MM-DD. */
+function dayOf(date: string, last: boolean): string | null {
+	const m = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(date.trim());
+	if (!m) return null;
+	const [, y, mo, d] = m;
+	if (d) return `${y}-${mo}-${d}`;
+	if (!last) return `${y}-${mo ?? '01'}-01`;
+	if (!mo) return `${y}-12-31`;
+	// day 0 of the next month is the last day of this one
+	return `${y}-${mo}-${String(new Date(Date.UTC(Number(y), Number(mo), 0)).getUTCDate()).padStart(2, '0')}`;
+}
+
+/** Whole years from one YYYY-MM-DD day to another, as a birthday counts them; null when negative. */
+function yearsSince(from: string, to: string): number | null {
+	const years = Number(to.slice(0, 4)) - Number(from.slice(0, 4)) - (to.slice(5) < from.slice(5) ? 1 : 0);
+	return years < 0 ? null : years;
+}
+
 /**
  * The oldest a relative is or was, so no condition starts later in life: the age at death, else the
- * years from the birth year to this year; null when neither is known. The server holds the same limit.
+ * whole years from the earliest birth day (the stored birth date while the birth year still matches
+ * it, else 1 January of the birth year) to the latest death day or to today; null when no birth is
+ * known. The server holds the same limit (ownhealth-core family.rs, `age_limit`).
  */
-export function onsetLimit(bornYear: number | null | undefined, deathAge: number | null | undefined, thisYear: number): number | null {
-	if (deathAge != null) return deathAge;
-	return bornYear == null ? null : Math.max(0, thisYear - bornYear);
+export function onsetLimit(
+	m: { born_year?: number | null; born_date?: string | null; deceased?: boolean; death_age?: number | null; death_date?: string | null },
+	today: string
+): number | null {
+	if (m.deceased && m.death_age != null) return m.death_age;
+	if (m.born_year == null) return null;
+	const stored = m.born_date && m.born_date.startsWith(String(m.born_year).padStart(4, '0')) ? dayOf(m.born_date, false) : null;
+	const born = stored ?? `${String(m.born_year).padStart(4, '0')}-01-01`;
+	const died = m.deceased && m.death_date ? dayOf(m.death_date, true) : null;
+	return yearsSince(born, died && died < today ? died : today);
 }
 
 /** The first condition whose onset age is above the limit, with both ages; null when every onset fits. */

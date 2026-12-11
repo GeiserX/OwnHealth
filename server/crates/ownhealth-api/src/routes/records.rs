@@ -794,7 +794,8 @@ async fn correct(
     Ok((StatusCode::CREATED, Json(row)))
 }
 
-/// `RetractIn.reason`: a string of 1 to 500 characters.
+/// `RetractIn.reason`: a string of 1 to 500 characters, and not only spaces (a reason of spaces says
+/// nothing, so it is refused here as too short, never later as a conflict).
 fn retract_reason(body: &Map<String, Value>) -> Result<String, Failure> {
     match body.get("reason") {
         None => Err(invalid(
@@ -803,7 +804,7 @@ fn retract_reason(body: &Map<String, Value>) -> Result<String, Failure> {
             "Field required",
             Value::Object(body.clone()),
         )),
-        Some(Value::String(s)) if s.chars().count() < 1 => Err(invalid(
+        Some(Value::String(s)) if s.trim().is_empty() => Err(invalid(
             "string_too_short",
             &["body", "reason"],
             "String should have at least 1 character",
@@ -1396,6 +1397,18 @@ async fn manual_observation(
     } else {
         None
     };
+    // A correction that names only the stored value's day keeps the stored time and precision: the
+    // biomarker screen corrects what was measured, never when, and sends only the day it shows.
+    let kept_time = previous.as_ref().and_then(|prev| {
+        let same_day = [prev.local_date(), prev.effective_at.date_naive()].contains(&effective_at.date_naive());
+        // only an exact stored time has one to keep
+        prev.effective_at_with_offset()
+            .filter(|_| body.effective_precision == EffectivePrecision::Date && same_day)
+    });
+    let (effective_at, precision) = match kept_time {
+        Some(at) => (at, EffectivePrecision::Exact),
+        None => (effective_at, body.effective_precision),
+    };
     let obs = match prepare_manual_observation(
         &mut tx,
         &ManualBuildIn {
@@ -1436,7 +1449,7 @@ async fn manual_observation(
                 );
             }
             let reason = body.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("corrected");
-            correct_observation(&mut tx, &previous, obs, &src, reason, user_id, body.effective_precision).await?
+            correct_observation(&mut tx, &previous, obs, &src, reason, user_id, precision).await?
         }
         None => {
             // the same entry already stored exactly as typed (a result saved twice): cite this entry as

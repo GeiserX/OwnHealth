@@ -42,7 +42,9 @@ test('a field that fails gets our words, with the limit it broke', () => {
 	assert.deepEqual(validityKey({ valueMissing: true }, { type: 'text' }), { key: 'val_required' });
 	assert.deepEqual(validityKey({ rangeUnderflow: true }, { type: 'date', min: '2020-02-01' }), { key: 'val_date_min', vars: { min: '2020-02-01' } });
 	assert.deepEqual(validityKey({ rangeOverflow: true }, { type: 'number', max: '68' }), { key: 'val_num_max', vars: { max: '68' } });
-	assert.deepEqual(validityKey({ rangeOverflow: true }, { type: 'datetime-local', max: '2026-05-12T10:00' }), { key: 'val_date_max', vars: { max: '2026-05-12' } });
+	// a date with a time names the time too: an end at 09:00 on the start's day reads "on or after ... 10:00"
+	assert.deepEqual(validityKey({ rangeOverflow: true }, { type: 'datetime-local', max: '2026-05-12T10:00' }), { key: 'val_date_max', vars: { max: '2026-05-12 10:00' } });
+	assert.deepEqual(validityKey({ rangeUnderflow: true }, { type: 'datetime-local', min: '2026-05-12T10:00' }), { key: 'val_date_min', vars: { min: '2026-05-12 10:00' } });
 	assert.deepEqual(validityKey({ patternMismatch: true }, { type: 'text' }), { key: 'val_format' });
 	assert.equal(validityKey({}, { type: 'text' }), null);
 	for (const l of LANGS) {

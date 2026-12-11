@@ -290,6 +290,14 @@ impl RecordIn {
 
     /// `MODELS[kind].model_validate(data)`.
     pub fn from_json(kind: &str, v: Value) -> Result<RecordIn> {
+        let r = RecordIn::parse_json(kind, v)?;
+        r.validate()?;
+        Ok(r)
+    }
+
+    /// The record of a kind read from JSON, not yet validated (a caller that mends it first, such as
+    /// [`Self::drop_reversed_end`], validates it after).
+    pub fn parse_json(kind: &str, v: Value) -> Result<RecordIn> {
         let invalid = |e: serde_json::Error| Error::Invalid(e.to_string());
         let r = match kind {
             "condition" => RecordIn::Condition(serde_json::from_value(v).map_err(invalid)?),
@@ -300,8 +308,48 @@ impl RecordIn {
             "visit" => RecordIn::Visit(serde_json::from_value(v).map_err(invalid)?),
             other => return Err(Error::Invalid(format!("unknown record kind {other}"))),
         };
-        r.validate()?;
         Ok(r)
+    }
+
+    /// Drops an end before the start (a diagnosis, a medicine or a visit) from the columns and from
+    /// the stored resource, so the record passes [`date_range::check`] and an export never says a date
+    /// the columns do not. Returns the end field it dropped. An import uses it and holds the record
+    /// for review; the approval of an item held before imports did so uses it too, so the two never
+    /// differ.
+    pub fn drop_reversed_end(&mut self) -> Option<&'static str> {
+        let (end, resource) = match self {
+            RecordIn::Condition(c) if date_range::reversed(c.onset, c.abatement) => {
+                c.abatement = None;
+                ("abatement", &mut c.common.fhir)
+            }
+            RecordIn::Medication(m) if date_range::reversed(m.started, m.stopped) => {
+                m.stopped = None;
+                ("stopped", &mut m.common.fhir)
+            }
+            RecordIn::Visit(v) if date_range::reversed(v.period_start, v.period_end) => {
+                v.period_end = None;
+                ("period_end", &mut v.common.fhir)
+            }
+            _ => return None,
+        };
+        if let Some(Value::Object(r)) = resource {
+            let period = match end {
+                "abatement" => {
+                    r.shift_remove("abatementDateTime");
+                    r.shift_remove("abatementPeriod");
+                    None
+                }
+                "stopped" if r.get("resourceType").and_then(Value::as_str) == Some("MedicationStatement") => {
+                    r.get_mut("effectivePeriod")
+                }
+                "stopped" => r.get_mut("dispenseRequest").and_then(|d| d.get_mut("validityPeriod")),
+                _ => r.get_mut("period"),
+            };
+            if let Some(Value::Object(period)) = period {
+                period.shift_remove("end");
+            }
+        }
+        Some(end)
     }
 
     /// The Literal checks of the pydantic models.

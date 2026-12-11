@@ -663,6 +663,110 @@ test('correcting a medication in the Spanish Timeline keeps its on-hold status o
 	});
 });
 
+// A diagnosis stored before ends were checked can be active with an end before its start. Correcting
+// it must leave a way out: the end stays editable, and clearing it saves the correction.
+test('a stored active diagnosis with an end before its start can have that end cleared', async ({ page }) => {
+	const before = 'Rinitis sintética invertida';
+	const after = 'Rinitis sintética corregida';
+	const created = await page.request.post('/api/profiles/lucia/records/condition', {
+		data: { text: before, clinical_status: 'active', onset: '2020-02-01' }
+	});
+	expect(created.ok()).toBe(true);
+	const original = (await created.json()) as { id: string };
+	// the row as an older release stored it: the record rules refuse it now, so it is planted with psql
+	const db = process.env.OWNHEALTH_E2E_DB ?? '';
+	execFileSync('docker', [
+		'exec', 'ownhealth-testpg', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', db, '-qAtc',
+		`set session_replication_role = replica; update condition set abatement = '2019-01-01' where id = '${original.id}'`
+	], { encoding: 'utf8' });
+	await page.goto('/timeline?lang=es');
+	const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
+	await card.getByRole('group', { name: 'Qué añadir' }).getByRole('button', { name: 'Diagnóstico' }).click();
+	await card.locator('.p2row', { hasText: before }).getByRole('button', { name: 'Corregir' }).click();
+
+	const dialog = page.getByRole('dialog');
+	const end = dialog.getByLabel('Finalizó el');
+	await expect(end).toHaveValue('2019-01-01');
+	await expect(end).toBeEditable();
+	await dialog.getByLabel('Diagnóstico').fill(after);
+	await dialog.getByLabel('Motivo del cambio').fill('Corrección del nombre');
+	// kept as it is, the end is refused on the field, in the page's language
+	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect.poll(() => end.evaluate((el) => (el as HTMLInputElement).validationMessage)).toBe('Elige una fecha igual o posterior al 2020-02-01.');
+	await expect(dialog).toBeVisible();
+	await end.fill('');
+	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(dialog).toBeHidden();
+	await expect(card.getByText(after, { exact: true })).toBeVisible();
+	const res = await page.request.get('/api/profiles/lucia/records/condition');
+	const current = ((await res.json()) as { items: { supersedes: string | null; detail: { text: string; onset: string | null; abatement: string | null } }[] }).items;
+	expect(current.find((c) => c.detail.text === after)).toMatchObject({ supersedes: original.id, detail: { onset: '2020-02-01', abatement: null } });
+});
+
+// A lab value is corrected or withdrawn from its biomarker table. A correction keeps the time of day
+// the value was drawn (the form names only the day), and a withdrawal needs a reason that says something.
+test('a lab value corrected from its table keeps its draw time, and a reason of spaces withdraws nothing', async ({ page }) => {
+	const db = process.env.OWNHEALTH_E2E_DB ?? '';
+	const sql = (statement: string) => execFileSync('docker', [
+		'exec', 'ownhealth-testpg', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', db, '-qAtc', statement
+	], { encoding: 'utf8' }).trim();
+	const created = await page.request.post('/api/profiles/lucia/manual-observations', {
+		data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value: '105', effective_at: '2025-03-04T08:00:00+01:00' }
+	});
+	expect(created.ok()).toBe(true);
+	const first = (await created.json()) as { id: string; alias_group: string };
+	await page.goto(`/biomarkers?code=${encodeURIComponent(first.alias_group)}&lang=es`);
+	const row = page.locator('tr', { hasText: '2025-03-04' });
+	await row.getByRole('button', { name: 'Corregir' }).click();
+	const form = page.locator('form.p2row');
+	await expect(form.getByLabel('Valor')).toHaveValue('105');
+	await form.getByLabel('Valor').fill('95');
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
+	await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
+	// the corrected value keeps 08:00 in Madrid, not the day alone
+	expect(sql(`select effective_precision || ' ' || to_char(effective_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI') from observation where supersedes = '${first.id}'`)).toBe('exact 2025-03-04T07:00');
+
+	await page.locator('tr', { hasText: '2025-03-04' }).getByRole('button', { name: 'Retirar' }).click();
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('   ');
+	await form.getByRole('button', { name: 'Retirar' }).click();
+	await expect(form.getByRole('alert')).toHaveText('Hace falta un motivo para retirar este registro.');
+	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('current');
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Muestra equivocada');
+	await form.getByRole('button', { name: 'Retirar' }).click();
+	await expect(page.getByRole('status').filter({ hasText: 'Retirado.' })).toBeVisible();
+	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('retracted');
+});
+
+// The drug check on the medicines screen asks again after each change to the medicines, so a medicine
+// just added or stopped shows there at once, without a reload.
+test('the drug check asks again when a medicine is added or stopped', async ({ page }) => {
+	const checks: string[] = [];
+	page.on('request', (r) => {
+		// only the card's own check: the page also asks for other drugs while it loads
+		if (r.url().includes('/api/') && r.url().includes('/drug-check') && r.url().includes('drug=clopidogrel')) checks.push(r.url());
+	});
+	await page.goto('/drug-check?drug=clopidogrel&lang=es');
+	await expect(page.getByRole('heading', { name: 'Consultar un fármaco' })).toBeVisible();
+	await expect.poll(() => checks.length).toBeGreaterThan(0);
+	await page.waitForLoadState('networkidle');
+	let before = checks.length;
+	const current = page.locator('section[aria-labelledby="med-current"]');
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	const add = current.getByRole('form', { name: 'Añadir a mano' });
+	await add.getByLabel('Medicamento o suplemento').fill('Omeprazol sintético');
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	const row = current.locator('.medrow', { hasText: 'Omeprazol sintético' });
+	await expect(row).toBeVisible();
+	await expect.poll(() => checks.length).toBeGreaterThan(before);
+	await page.waitForLoadState('networkidle');
+	before = checks.length;
+	await row.getByRole('button', { name: 'Ya no se toma' }).click();
+	await row.getByRole('form', { name: 'Ya no se toma' }).getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(row).toHaveCount(0);
+	await expect.poll(() => checks.length).toBeGreaterThan(before);
+});
+
 test('a manual observation sends an exact timestamp when Time is filled and a date-only value when left empty', async ({ page }) => {
 	await page.goto('/biomarkers?lang=es');
 	await page.getByRole('button', { name: 'Añadir un valor' }).click();

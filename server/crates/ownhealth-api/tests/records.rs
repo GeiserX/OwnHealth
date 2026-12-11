@@ -289,6 +289,10 @@ async fn a_lab_value_can_be_withdrawn_with_a_reason() -> R {
     let uri = format!("/profiles/alex/observations/{id}/retract");
     let (s, refused) = post(&a, "alex", &uri, json!({})).await?;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    // a reason of spaces says nothing: refused as too short, before any change
+    let (s, refused) = post(&a, "alex", &uri, json!({"reason": "   "})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["detail"][0]["loc"], json!(["body", "reason"]), "{refused}");
     let (s, refused) = post(
         &a,
         "alex",
@@ -317,6 +321,186 @@ async fn a_lab_value_can_be_withdrawn_with_a_reason() -> R {
     // a second withdrawal of the same row is a conflict, not a second change
     let (s, _) = post(&a, "alex", &uri, json!({"reason": "again"})).await?;
     assert_eq!(s, StatusCode::CONFLICT);
+    // one audit row says who withdrew which value
+    let audited: Vec<(String, Option<String>, Option<Vec<String>>)> = sqlx::query_as(
+        "select action, resource_type, resource_ids from audit_event where profile_id = $1 and tool = 'records' \
+         and action = 'retract'",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        audited,
+        vec![(
+            "retract".to_string(),
+            Some("observation".to_string()),
+            Some(vec![id.clone()])
+        )]
+    );
+
+    // a sensitive value is unknown to a writer without read:sensitive (Alex on Carmen), and stays
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let hidden = commit_observation(
+        &mut *a.rt.pool.acquire().await?,
+        &ObservationIn::from_json(json!({
+            "profile_id": a.family.profile("carmen"), "category": "vital-signs", "printed_name": "Synthetic weight",
+            "printed_value": "65", "alias_group": "synthetic_weight", "derivation_version": "test",
+            "effective_at": "2024-01-01T14:00:00Z", "sensitivity": ["reproductive"]
+        }))?,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    let (s, refused) = post(
+        &a,
+        "alex",
+        &format!("/profiles/carmen/observations/{}/retract", hidden.id),
+        json!({"reason": "Synthetic reason"}),
+    )
+    .await?;
+    assert_eq!(
+        (s, &refused["detail"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("unknown")),
+        "{refused}"
+    );
+    let row = get_observation(&mut *a.rt.pool.acquire().await?, hidden.id)
+        .await?
+        .expect("kept");
+    assert_eq!(row.status, "current");
+    Ok(())
+}
+
+/// A withdrawn value leaves every reader, not only the trend: the rules no longer weigh it, the
+/// International Patient Summary leaves it out, and an agent's trend over MCP no longer lists it.
+#[tokio::test]
+async fn a_withdrawn_lab_value_leaves_the_rules_the_export_and_mcp() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let today = chrono::Utc::now().date_naive();
+    let body = json!({"name": "Glucose", "loinc": "2345-7", "value": "141.7", "unit": "mg/dL",
+                      "effective_at": "2026-11-06T08:00:00+01:00"});
+    let (s, made) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap_or_default().to_string();
+    let group = made["alias_group"].as_str().unwrap_or_default().to_string();
+
+    ownhealth_mcp::register();
+    let token = ownhealth_auth::tokens::create_token(
+        &mut *a.rt.pool.acquire().await?,
+        &ownhealth_auth::tokens::TokenIn {
+            user_id: a.family.user("alex"),
+            label: "synthetic labs reader",
+            profile_ids: vec![alex],
+            scopes: vec!["read:summary".into(), "read:labs".into()],
+            default_profile: None,
+            days: 30,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?
+    .plaintext;
+    let mcp_points = async |a: &App| -> anyhow::Result<Value> {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_trend", "arguments": {"profile": "alex", "code": group, "window": "all"},
+                       "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                 "io.modelcontextprotocol/clientCapabilities": {}}}});
+        let req = Request::post("/mcp")
+            .header("host", "127.0.0.1:8080")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "get_trend")
+            .body(Body::from(call.to_string()))?;
+        let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await?;
+        let answer: Value = serde_json::from_slice(&bytes)?;
+        Ok(answer["result"]["structuredContent"]["data"]["points"].clone())
+    };
+    let ips = async |a: &App| -> anyhow::Result<String> {
+        let mut tx = a.rt.pool.begin().await?;
+        let out = ownhealth_ops::ips::build(&mut tx, alex, &ownhealth_core::access::all_scopes(), "en", today).await?;
+        tx.rollback().await?;
+        Ok(out.bundle.to_string())
+    };
+    let rules = async |a: &App| -> anyhow::Result<&'static str> {
+        Ok(ownhealth_rules::status_word(&mut *a.rt.pool.acquire().await?, alex, &group, today).await?)
+    };
+
+    // each reader sees the value before it is withdrawn
+    let points = mcp_points(&a).await?;
+    assert_eq!(points.as_array().map(Vec::len), Some(1), "{points}");
+    assert!(ips(&a).await?.contains("141.7"));
+    assert_ne!(rules(&a).await?, "nodata");
+
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/observations/{id}/retract"),
+        json!({"reason": "Synthetic wrong sample"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let points = mcp_points(&a).await?;
+    assert!(points.as_array().is_none_or(Vec::is_empty), "{points}");
+    assert!(!ips(&a).await?.contains("141.7"));
+    assert_eq!(rules(&a).await?, "nodata");
+    Ok(())
+}
+
+/// A correction from the biomarker screen names only the day it shows: the corrected value keeps the
+/// time it was drawn, so two draws on one day keep their order. A correction to another day is dated
+/// that day.
+#[tokio::test]
+async fn a_same_day_correction_keeps_the_time_it_was_drawn() -> R {
+    let a = app().await?;
+    let body = json!({"name": "Glucosa", "value": "105", "unit": "mg/dL", "effective_at": "2026-11-06T08:00:00+01:00"});
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let (s, fixed) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Glucosa", "value": "95", "unit": "mg/dL", "effective_at": "2026-11-06",
+               "corrects": first["id"], "reason": "typo"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{fixed}");
+    let row = get_observation(
+        &mut *a.rt.pool.acquire().await?,
+        Uuid::parse_str(fixed["id"].as_str().unwrap_or_default())?,
+    )
+    .await?
+    .expect("the correction");
+    assert_eq!(
+        (row.effective_precision.as_str(), row.effective_at.to_rfc3339()),
+        ("exact", "2026-11-06T07:00:00+00:00".to_string())
+    );
+    assert_eq!(row.effective_offset_minutes, Some(60));
+
+    let (s, moved) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Glucosa", "value": "95", "unit": "mg/dL", "effective_at": "2026-11-07",
+               "corrects": fixed["id"], "reason": "wrong day"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{moved}");
+    let row = get_observation(
+        &mut *a.rt.pool.acquire().await?,
+        Uuid::parse_str(moved["id"].as_str().unwrap_or_default())?,
+    )
+    .await?
+    .expect("the correction");
+    assert_eq!(
+        (row.effective_precision.as_str(), row.effective_at.date_naive()),
+        ("date", chrono::NaiveDate::from_ymd_opt(2026, 11, 7).expect("a day"))
+    );
     Ok(())
 }
 

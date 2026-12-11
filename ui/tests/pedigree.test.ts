@@ -871,9 +871,19 @@ test('overlapping explicit parent links route onto separate horizontal lanes whi
 // An onset age cannot be above the relative's age: a living father born 68 years ago has no onset at 99,
 // a mother who died at 60 none at 75. With no birth year and no death age there is nothing to compare.
 test('an onset age above the relative\'s age is caught before saving', () => {
-	assert.equal(onsetLimit(1958, null, 2026), 68);
-	assert.equal(onsetLimit(1958, 60, 2026), 60);
-	assert.equal(onsetLimit(null, null, 2026), null);
+	const today = '2026-12-11';
+	assert.equal(onsetLimit({ born_year: 1958 }, today), 68);
+	assert.equal(onsetLimit({ born_year: 1958, deceased: true, death_age: 60 }, today), 60);
+	assert.equal(onsetLimit({ born_year: null }, today), null);
+	// a stored birth date counts whole years as the server does: 67 until the birthday on 20 December
+	assert.equal(onsetLimit({ born_year: 1958, born_date: '1958-12-20' }, today), 67);
+	assert.equal(onsetLimit({ born_year: 1958, born_date: '1958-12-20' }, '2026-12-20'), 68);
+	assert.equal(onsetLimit({ born_year: 1958, born_date: '1958-12' }, today), 68);
+	// a birth year typed over the stored date replaces it, as on the server
+	assert.equal(onsetLimit({ born_year: 1960, born_date: '1958-12-20' }, today), 66);
+	// a death date ends the count at its last possible day
+	assert.equal(onsetLimit({ born_year: 1930, born_date: '1930-06-15', deceased: true, death_date: '2000-06' }, today), 70);
+	assert.equal(onsetLimit({ born_year: 1930, born_date: '1930-06-15', deceased: true, death_date: '2000-06-14' }, today), 69);
 	assert.deepEqual(onsetTooOld([{ onset_age: 40 }, { onset_age: 99 }], 68), { index: 1, onset: 99, age: 68 });
 	assert.equal(onsetTooOld([{ onset_age: 68 }, { onset_age: null }], 68), null);
 	assert.equal(onsetTooOld([{ onset_age: 99 }], null), null);

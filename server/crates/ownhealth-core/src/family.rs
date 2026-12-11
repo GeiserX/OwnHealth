@@ -473,6 +473,11 @@ pub struct MemberIn {
     /// compared an age at death with the years since birth.
     #[serde(skip)]
     pub queued_before_dates: bool,
+    /// A relative a release before 1.1 held for review: its condition ages are not weighed against
+    /// the relative's age, which that release never did, so the item stays approvable as it came.
+    /// Kept apart from `queued_before_dates`, which every correction that keeps the dates also sets.
+    #[serde(skip)]
+    pub queued_before_onset_limit: bool,
     /// A relative read from an imported file, or a correction of one that kept the file's flag
     /// ([`Member::keeps_stated_deceased`]): its deceased flag is what the file states, as in 1.0.4,
     /// so a condition that contributed to death does not set it.
@@ -501,6 +506,7 @@ impl MemberIn {
             notes: None,
             fhir: None,
             queued_before_dates: false,
+            queued_before_onset_limit: false,
             from_file: false,
         }
     }
@@ -646,6 +652,7 @@ impl MemberIn {
             }
             if let (Some(onset), Some(limit)) = (c.onset_age, age_limit)
                 && onset > limit
+                && !self.queued_before_onset_limit
             {
                 return invalid(format!(
                     "conditions: onset_age {onset} is above the relative's age ({limit})"
@@ -2076,6 +2083,17 @@ mod tests {
 
         // no birth and no death: nothing to compare with
         assert!(with_onset("FTH", 99).normalized().is_ok());
+
+        // an item a release before this one held is approved as it came
+        let mut held = with_onset("FTH", 99);
+        held.born_year = Some(year - 68);
+        held.queued_before_onset_limit = true;
+        assert!(held.normalized().is_ok());
+        // a correction that keeps the dates is still checked: only the held item is spared
+        let mut kept = with_onset("FTH", 99);
+        kept.born_year = Some(year - 68);
+        kept.queued_before_dates = true;
+        assert!(kept.normalized().is_err());
     }
 
     #[test]

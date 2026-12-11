@@ -2595,6 +2595,152 @@ async fn a_family_item_held_before_this_version_is_approved_under_its_old_checks
     Ok(())
 }
 
+/// A diagnosis or medicine a release before this one held for review with its end before its start
+/// is approved as a new import of it would be: the end is dropped from the columns and the stored
+/// resource, and the item is flagged with the same check. An end the reviewer types is checked.
+#[tokio::test]
+async fn a_held_record_ending_before_it_starts_is_approved_without_the_end() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let reviewer = fam.user("alex");
+    let held = async |tx: &mut PgConnection, id: &str, kind: &str, record: Value| -> anyhow::Result<Uuid> {
+        let mut record = record;
+        record["profile_id"] = json!(profile);
+        Ok(review::create_item(
+            tx,
+            &review::ReviewItemIn {
+                kind: "fhir_unmapped".into(),
+                household_id: Some(fam.household_id),
+                profile_id: Some(profile),
+                payload: json!({
+                    "projection": "record",
+                    "record_kind": kind,
+                    "record": record,
+                    "checks": [],
+                    "src": {
+                        "profile_id": profile, "kind": "fhir_import", "actor_kind": "user", "actor_id": reviewer,
+                        "label": "Synthetic FHIR import", "import_ref": format!("urn:labnorte/{kind}/{id}"),
+                    },
+                }),
+                ..review::ReviewItemIn::default()
+            },
+        )
+        .await?)
+    };
+    let condition = json!({
+        "text": "Synthetic asthma", "clinical_status": "resolved", "verification_status": "confirmed",
+        "onset": "2020-02-01", "abatement": "2019-01-01",
+        "fhir": {"resourceType": "Condition", "id": "synthetic-reversed", "code": {"text": "Synthetic asthma"},
+                 "onsetDateTime": "2020-02-01", "abatementDateTime": "2019-01-01"},
+    });
+    let item = held(&mut tx, "synthetic-reversed", "condition", condition.clone()).await?;
+    let accepted = review::accept(&mut tx, item, reviewer, None).await?;
+    let [id] = accepted.as_slice() else {
+        anyhow::bail!("expected one condition, got {accepted:?}");
+    };
+    let row = ownhealth_core::records::get_record(&mut tx, "condition", *id)
+        .await?
+        .expect("the condition");
+    assert_eq!(
+        (row["onset"].as_str(), row["abatement"].as_str()),
+        (Some("2020-02-01"), None)
+    );
+    assert!(row["fhir"].get("abatementDateTime").is_none(), "{}", row["fhir"]);
+    let flagged = review::get_item(&mut tx, item).await?.expect("the item");
+    assert_eq!(flagged.payload["checks"][0]["name"], "abatement", "{}", flagged.payload);
+    assert_eq!(flagged.payload["checks"][0]["ok"], false);
+
+    let medicine = json!({
+        "name": "Synthetic levothyroxine", "med_status": "stopped",
+        "started": "2020-03-01", "stopped": "2020-01-01",
+        "fhir": {"resourceType": "MedicationStatement", "id": "synthetic-reversed-med", "status": "completed",
+                 "medicationCodeableConcept": {"text": "Synthetic levothyroxine"},
+                 "effectivePeriod": {"start": "2020-03-01", "end": "2020-01-01"}},
+    });
+    let item = held(&mut tx, "synthetic-reversed-med", "medication", medicine).await?;
+    let accepted = review::accept(&mut tx, item, reviewer, None).await?;
+    let [id] = accepted.as_slice() else {
+        anyhow::bail!("expected one medicine, got {accepted:?}");
+    };
+    let row = ownhealth_core::records::get_record(&mut tx, "medication", *id)
+        .await?
+        .expect("the medicine");
+    assert_eq!(
+        (row["started"].as_str(), row["stopped"].as_str()),
+        (Some("2020-03-01"), None)
+    );
+    assert!(row["fhir"]["effectivePeriod"].get("end").is_none(), "{}", row["fhir"]);
+
+    // an end the reviewer types before the start is refused, naming both dates
+    let item = held(&mut tx, "synthetic-reversed-typed", "condition", condition).await?;
+    let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
+    let typed = json!({"abatement": "2018-05-05"});
+    let refused = review::accept(&mut attempt, item, reviewer, Some(&typed)).await;
+    attempt.rollback().await?;
+    assert!(matches!(refused, Err(Error::DateRange { .. })), "{refused:?}");
+    Ok(())
+}
+
+/// A relative a release before this one held with a condition older than the relative is approved
+/// as it came; the same item queued by this release is refused, naming both ages.
+#[tokio::test]
+async fn a_family_item_held_before_the_onset_limit_is_approved_as_it_came() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let reviewer = fam.user("alex");
+    use chrono::Datelike;
+    let born = chrono::Utc::now().date_naive().year() - 68;
+    let item = async |tx: &mut PgConnection, id: &str, marked: bool| -> anyhow::Result<Uuid> {
+        let mut payload = json!({
+            "projection": "family_member",
+            "member": {
+                "profile_id": profile, "relationship": "FTH", "born_year": born,
+                "conditions": [{"kind": "mi", "onset_age": 99}],
+            },
+            "src": {
+                "profile_id": profile, "kind": "fhir_import", "actor_kind": "user", "actor_id": reviewer,
+                "label": "Synthetic FHIR import", "import_ref": format!("urn:labnorte/FamilyMemberHistory/{id}"),
+            },
+            "resource_type": "FamilyMemberHistory",
+        });
+        if marked {
+            payload["vital_dates"] = json!(true);
+        }
+        Ok(review::create_item(
+            tx,
+            &review::ReviewItemIn {
+                kind: "fhir_unmapped".into(),
+                household_id: Some(fam.household_id),
+                profile_id: Some(profile),
+                payload,
+                ..review::ReviewItemIn::default()
+            },
+        )
+        .await?)
+    };
+    let legacy = item(&mut tx, "synthetic-legacy-onset", false).await?;
+    let accepted = review::accept(&mut tx, legacy, reviewer, None).await?;
+    let [row] = accepted.as_slice() else {
+        anyhow::bail!("expected one relative, got {accepted:?}");
+    };
+    let row = ownhealth_core::family::get(&mut tx, *row).await?.expect("the relative");
+    assert_eq!(row.conditions.first().and_then(|c| c.onset_age), Some(99));
+
+    let current = item(&mut tx, "synthetic-current-onset", true).await?;
+    let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
+    let refused = review::accept(&mut attempt, current, reviewer, None).await;
+    attempt.rollback().await?;
+    assert!(
+        matches!(&refused, Err(Error::Invalid(m)) if m.contains("onset_age 99 is above the relative's age (68)")),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
 /// A file that 1.0.4 could read stores the relative 1.0.4 stored: an onset age of 42.8 years is 43,
 /// and a condition that contributed to death leaves a relative the file does not mark deceased living.
 #[tokio::test]

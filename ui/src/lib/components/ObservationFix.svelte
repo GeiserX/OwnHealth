@@ -52,8 +52,13 @@
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
 		if (busy) return;
-		busy = true;
 		error = null;
+		// a withdrawal's reason of spaces says nothing: asked for here, as an empty one is
+		if (mode === 'retract' && !reason.trim()) {
+			error = t('cp_reason_required');
+			return;
+		}
+		busy = true;
 		try {
 			if (mode === 'retract') {
 				await retractObservation(profile, point.id, reason.trim());
