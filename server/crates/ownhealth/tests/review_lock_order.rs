@@ -915,7 +915,7 @@ async fn review_lock_order_file_plans_find_their_documents_by_the_digest_index()
     let mut tx = f.db.pool.begin().await?;
     sqlx::query("set local enable_seqscan = off").execute(&mut *tx).await?;
     let before = digest_index_scans(&mut tx).await?;
-    ownhealth_core::review_locks::lock_upload_profiles(&mut tx, f.profile(), &[&sha]).await?;
+    let _ = ownhealth_core::review_locks::lock_upload_profiles(&mut tx, f.profile(), &[&sha]).await?;
     let upload = digest_index_scans(&mut tx).await? - before;
     tx.rollback().await?;
     let mut tx = f.db.pool.begin().await?;
