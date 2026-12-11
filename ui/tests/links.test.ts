@@ -88,7 +88,7 @@ test('the PIN is empty or 4 to 64 characters, counted as the server counts them'
 	assert.equal(pinProblem('🔒🔒🔒🔒'), null);
 	assert.equal(pinProblem('🔒🔒🔒'), 'shl_pin_len');
 	// no maxlength on the PIN: the browser counts UTF-16 units, so 33 to 64 such characters could not be typed
-	const input = page.match(/<input[^>]*type="password"[^>]*>/)?.[0] ?? '';
+	const input = page.match(/<input[^>]*bind:value=\{pin\}[^>]*>/)?.[0] ?? '';
 	assert.ok(input, 'the PIN input');
 	assert.doesNotMatch(input, /maxlength/);
 });
@@ -178,7 +178,12 @@ test('the page never puts the PIN in a URL or a log, and keeps the link in memor
 	// no input of the form has a name, so even a native submit could not serialize the PIN or the label
 	assert.doesNotMatch(page, /<input[^>]*\bname=/);
 	assert.doesNotMatch(page, /<form\b/);
-	assert.match(page, /type="password"[^>]*autocomplete="off"/);
+	// The PIN is a plain text field the browser leaves alone: a password field makes the browser offer to
+	// save the PIN as this site's login, with the link's label as the user name.
+	const pinInput = page.match(/<input[^>]*bind:value=\{pin\}[^>]*>/)?.[0] ?? '';
+	assert.match(pinInput, /type="text"/);
+	assert.match(pinInput, /autocomplete="off"/);
+	assert.doesNotMatch(page, /type="password"/);
 	// every file of the page but the vendored encoder: no log, no storage, no history, no URL write
 	const dir = new URL('../src/routes/links/', import.meta.url);
 	const files = readdirSync(dir).filter((f) => f !== 'qrcodegen.ts');

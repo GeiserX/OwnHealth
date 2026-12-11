@@ -2,7 +2,7 @@
 // joined, and the name toggle that leaves no name anywhere in the drawing's text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, parentLinksFor,
+import { abbreviations, addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, parentLinksFor,
 	pickParentLink, reconcileParentLinks, saveMemberAndParentLink,
 	selectParentLink, sexOnRelChange, type ParentLinkDraft, type PedigreeEdge, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
@@ -866,4 +866,25 @@ test('overlapping explicit parent links route onto separate horizontal lanes whi
 	assert.ok(l.segs.some((seg) => seg.y1 === lane1Y && seg.y2 === lane1Y && seg.x1 === Math.min(p2.x, c2.x) && seg.x2 === Math.max(p2.x, c2.x)));
 	assert.ok(l.segs.some((seg) => seg.y1 === lane0Y && seg.y2 === lane0Y && seg.x1 === Math.min(p3.x, c3.x) && seg.x2 === Math.max(p3.x, c3.x)));
 	assert.notEqual(lane0Y, lane1Y);
+});
+
+// Walkthrough W54: a pedigree with only the profile showed a lone generation mark "I" beside it.
+test('generation numbers show only once there are two generations', () => {
+	const alone: Pedigree = { ...rivera, nodes: [] };
+	assert.deepEqual(layout(alone, 'en', false, words).gens, []);
+	const siblings: Pedigree = { ...rivera, nodes: rivera.nodes.filter((n) => n.generation === 0) };
+	assert.deepEqual(layout(siblings, 'en', false, words).gens, []);
+	assert.deepEqual(layout(rivera, 'en', false, words).gens.map((g) => g.label), ['I', 'II', 'III']);
+});
+
+// Walkthrough W52, W71: the drawing shows "IAM 99" and "MI 52"; the legend spells each short name out.
+test('the legend spells out every short condition name the drawing shows, once', () => {
+	const two = [mi, { ...mi, onset_age: 60 }];
+	const nodes = [node({ id: 'a', relationship: 'FTH', generation: -1, slot: 1, conditions: two as PedigreeNode['conditions'] }), node({ id: 'b', relationship: 'MTH', generation: -1, slot: 2, conditions: [mi] as PedigreeNode['conditions'] })];
+	assert.deepEqual(abbreviations(nodes, 'es'), [['IAM', 'infarto de miocardio']]);
+	assert.deepEqual(abbreviations(nodes, 'en'), [['MI', 'heart attack']]);
+	// a short name that is the full name, or a masked relative, adds nothing
+	const same = { ...mi, short_en: 'Heart attack' };
+	assert.deepEqual(abbreviations([node({ id: 'c', relationship: 'SIS', generation: 0, slot: 3, conditions: [same] as PedigreeNode['conditions'] })], 'en'), []);
+	assert.deepEqual(abbreviations([node({ id: 'd', relationship: 'SIS', generation: 0, slot: 3, masked: true, conditions: [mi] as PedigreeNode['conditions'] })], 'en'), []);
 });
