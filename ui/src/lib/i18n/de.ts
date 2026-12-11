@@ -419,6 +419,8 @@ export const de: Table = {
 	i2_tile_review: "zu prüfen",
 	i2_count_unavailable: "Anzahl zu prüfender Einträge nicht verfügbar",
 	i2_count_unavailable_note: "Anzahlen nicht verfügbar: Der Server hat sie nicht gemeldet",
+	i2_link_gone: "Dieses Prüfelement ist nicht mehr offen: Jemand hat es bereits angenommen, abgelehnt oder verworfen, oder du hast keinen Zugriff darauf.",
+	i2_cited_page_only: "Der zitierte Wert steht auf dieser Seite; seine genaue Stelle wurde nicht gespeichert.",
 	i2_cv_failing: "ClinVar-Prüfung schlägt fehl",
 	i2_in_held: "in Quarantäne",
 	i2_queue_empty: "Für dieses Profil wartet nichts auf Prüfung.",

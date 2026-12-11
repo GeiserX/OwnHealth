@@ -419,6 +419,8 @@ export const ca: Table = {
 	i2_tile_review: "per revisar",
 	i2_count_unavailable: "Recompte de revisió no disponible",
 	i2_count_unavailable_note: "Recomptes no disponibles: el servidor no els ha proporcionat",
+	i2_link_gone: "Aquest element de revisió ja no és obert: algú ja l'ha acceptat, rebutjat o descartat, o no hi tens accés.",
+	i2_cited_page_only: "El valor citat és en aquesta pàgina; no se’n va desar la posició exacta.",
 	i2_cv_failing: "la revisió de ClinVar falla",
 	i2_in_held: "en quarantena",
 	i2_queue_empty: "No hi ha res pendent de revisar en aquest perfil.",

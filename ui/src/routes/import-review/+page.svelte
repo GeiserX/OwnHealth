@@ -10,6 +10,7 @@
 		getImportReview,
 		getMe,
 		getReviewItem,
+		getSource,
 		addAlias,
 		bulkAccept,
 		dismissReview,
@@ -22,7 +23,7 @@
 		rejectReview,
 		retractDocument
 	} from '#lib/api';
-	import type { DocumentDetail, DocumentSummary, JobInfo, McpChangeReview, ReviewItem } from '#lib/api/types';
+	import type { DocumentDetail, DocumentSummary, JobInfo, McpChangeReview, ReviewItem, SourceDetail } from '#lib/api/types';
 	import type { InboxSource } from '#lib/api/inbox';
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
@@ -59,7 +60,7 @@
 	};
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
-	const queue = new Loader<{ slug: string; items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
+	const queue = new Loader<{ slug: string; items: ReviewItem[]; linked: ReviewItem | null; linkGone: boolean; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
@@ -102,6 +103,14 @@
 		confirmDismiss = null;
 	}
 	const itemParam = $derived(page.url.searchParams.get('item'));
+	// A citation link (an agent's crop_url) names the source: its page and box are selected on its document.
+	const srcParam = $derived(page.url.searchParams.get('src'));
+	const cited = new Loader<{ src: string; detail: SourceDetail | null }>();
+	$effect(() => {
+		const src = srcParam;
+		if (src) cited.run(async () => ({ src, detail: await getSource(src).catch(() => null) }), src);
+	});
+	const citedSel = $derived(srcParam ? 'src:' + srcParam : null);
 	const documentSummary = (id: string | null) =>
 		doc.data?.id === id ? doc.data : queue.data?.docs.find((d) => d.id === id);
 	const docName = (id: string | null) => {
@@ -126,8 +135,10 @@
 				listInboxes().catch((e) => (e instanceof ApiError && e.status === 403 ? { items: [] as InboxSource[] } : { items: null })),
 				linkedId ? getReviewItem(linkedId).catch(() => null) : null
 			]);
-			const linkedChange = linked?.kind === 'mcp_change' && linked.status === 'open' ? linked : null;
-			return { slug, items: r.items, linkedChange, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
+			// any open item a link names (an agent's proposal, a record change, an import row) opens here;
+			// a settled or unavailable one says so instead of showing an unrelated queue
+			const open = linked?.status === 'open' ? linked : null;
+			return { slug, items: r.items, linked: open, linkGone: !!linkedId && !open, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
 		}, `${slug}:${linkedId ?? ''}`);
 	}
 	$effect(() => {
@@ -135,10 +146,11 @@
 		load();
 	});
 
-	const linkedChange = $derived(queue.data?.linkedChange?.id === itemParam ? queue.data?.linkedChange : null);
+	const linkedItem = $derived(queue.data?.linked?.id === itemParam ? queue.data?.linked : null);
+	const linkGone = $derived(!!itemParam && !!queue.data?.linkGone && !queue.loading);
 	const items = $derived.by(() => {
 		const rows = queue.data?.items ?? [];
-		const linked = linkedChange;
+		const linked = linkedItem;
 		if (linked && linked.profile_id === prof?.id && !rows.some((row) => row.id === linked.id)) {
 			return [linked, ...rows];
 		}
@@ -153,7 +165,7 @@
 	// A proposal link can point to another profile or beyond the first queue page.
 	let revealedChange: string | null = null;
 	$effect(() => {
-		const item = linkedChange;
+		const item = linkedItem;
 		if (!item) {
 			revealedChange = null;
 			return;
@@ -182,6 +194,17 @@
 		return it && (it.kind === 'candidate_row' || isObsProposal(it)) ? it.document_id : null;
 	});
 	const docId = $derived(page.url.searchParams.get('doc') ?? itemDoc ?? docsWithRows[0]?.id ?? null);
+	// where the cited source sits, once its answer is for this link and this document
+	const citedAt = $derived.by(() => {
+		const c = cited.data;
+		if (!c || c.src !== srcParam || !c.detail?.location || c.detail.document?.id !== docId) return null;
+		return { ...c.detail.location, label: c.detail.label ?? '' };
+	});
+	// a link with no page of its own opens on the cited page
+	$effect(() => {
+		const at = citedAt;
+		if (at && !page.url.searchParams.get('page')) pageNo = at.page;
+	});
 	// The select always holds the open document, also one with no rows left (a scan, a link from MCP).
 	const docOptions = $derived.by(() => {
 		if (!docId || docsWithRows.some((d) => d.id === docId)) return docsWithRows;
@@ -205,7 +228,7 @@
 	$effect(() => {
 		const id = docId;
 		if (!id) return;
-		selected = itemParam;
+		selected = itemParam ?? citedSel;
 		checked = {};
 		pageNo = Number(page.url.searchParams.get('page')) || 1;
 		doc.run(() => getDocument(id), id);
@@ -252,6 +275,8 @@
 				tone: (i.reasons.includes('possible_injection') || rowGrounding(i) === 'ungrounded' ? 'bad' : i.reasons.length ? 'low' : '') as Box['tone'],
 				label: String(((i.payload as { observation?: { printed_name?: string } }).observation ?? {}).printed_name ?? '')
 			})),
+		// The cited source's box, selected; a citation with only a page draws none and says so.
+		...(citedAt?.bbox && citedAt.page === pageNo && citedSel ? [{ id: citedSel, bbox: citedAt.bbox as number[], tone: '' as Box['tone'], label: citedAt.label }] : []),
 		// An agent's rows the server found on this page; a row not found has no box to draw.
 		...docProposals.flatMap((p) =>
 			p.rows
@@ -560,6 +585,7 @@
 
 {#if actionError}<div class="p2err" role="alert" style="margin-bottom:8px" title={actionError.raw}>{actionError.text}</div>{/if}
 {#if notice}<div class="p2ok" role="status" style="margin-bottom:8px;font-size:12px">{notice}</div>{/if}
+{#if linkGone}<p class="note" role="status" data-testid="link-gone">{t('i2_link_gone')}</p>{/if}
 
 {#if queue.error}
 	<NotReady error={queue.error} onretry={load} />
@@ -605,6 +631,7 @@
 				<div class="empty"><DocumentFileLink id={docId} label={t('i2_open_doc')} filename={plain(doc.data.filename)} docType={doc.data.doc_type} profile={prof} class="btn sm" /></div>
 			{:else if doc.data && pinfo && docId && doc.data.id === docId}
 				<PageView documentId={docId} page={pageNo} width={pinfo.width_pt} height={pinfo.height_pt} {boxes} {selected} {zoom} onpick={pick} />
+				{#if citedAt && !citedAt.bbox && citedAt.page === pageNo}<div class="note" role="status" style="margin-top:6px">{t('i2_cited_page_only')}</div>{/if}
 			{:else if doc.data && docId && doc.data.id === docId && doc.data.mime.startsWith('image/')}
 				<img class="scan" src={documentFileUrl(docId)} alt={tf('i2_scan_alt', { doc: plain(doc.data.filename) })} />
 				<div class="note" style="margin-top:6px">{t('i2_no_pages_image')}</div>
@@ -730,7 +757,7 @@
 					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
 					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
-					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change ? -1 : undefined}>
+					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change || it.id === itemParam ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
 							{#if line.rows}
