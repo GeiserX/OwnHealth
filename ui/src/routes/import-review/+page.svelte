@@ -31,7 +31,7 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
-	import { isGenomeDocument } from '#lib/logic/documents';
+	import { isGenomeDocument, uploadStartsOpen } from '#lib/logic/documents';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
@@ -59,7 +59,7 @@
 	};
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
-	const queue = new Loader<{ items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
+	const queue = new Loader<{ slug: string; items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
@@ -75,13 +75,10 @@
 	}
 	let showUpload = $state(false);
 	// With nothing waiting for review, the page is where a file goes in: the upload panel starts open,
-	// once per profile, and the person can still close it.
-	let uploadShownFor = '';
+	// once per profile, and the person can still close it (uploadStartsOpen).
+	const uploadDecided = new Set<string>();
 	$effect(() => {
-		const slug = prof?.slug ?? '';
-		if (!slug || uploadShownFor === slug || !queue.data || queue.loading) return;
-		uploadShownFor = slug;
-		if (!queue.data.items.length && !page.url.searchParams.get('doc')) showUpload = true;
+		if (uploadStartsOpen(uploadDecided, prof?.slug ?? '', queue.data, queue.loading, !!page.url.searchParams.get('doc'))) showUpload = true;
 	});
 	let showShc = $state(false);
 	let busy = $state(false);
@@ -130,7 +127,7 @@
 				linkedId ? getReviewItem(linkedId).catch(() => null) : null
 			]);
 			const linkedChange = linked?.kind === 'mcp_change' && linked.status === 'open' ? linked : null;
-			return { items: r.items, linkedChange, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
+			return { slug, items: r.items, linkedChange, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
 		}, `${slug}:${linkedId ?? ''}`);
 	}
 	$effect(() => {
