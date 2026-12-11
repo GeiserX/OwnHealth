@@ -12,6 +12,7 @@ use crate::observations::{EffectivePrecision, EffectiveTiming, Observation, Obse
 use crate::pyjson::{py_date, py_isoformat, py_num};
 use crate::records::{AllergyIn, ConditionIn, ImmunizationIn, MedicationIn, ProcedureIn, VisitIn};
 
+pub mod file;
 pub mod time;
 pub mod versions;
 
