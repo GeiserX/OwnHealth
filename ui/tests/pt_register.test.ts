@@ -9,7 +9,8 @@ import { pt } from '../src/lib/i18n/pt.ts';
 // "a escolha", "o uso"), and phrases that address the reader as "você".
 // A second imperative after ", ou" is lower case ("Carrega …, ou liga …"), so the verbs match in either case.
 const VOCE_IMPERATIVE = /(^|[.!?:;]\s+|,\s+ou\s+)(Preencha|Escolha|Escreva|Verifique|Carregue|Use|Marque|Deixe|Experimente|Envie|Abra|Adicione|Tente|Clique|Introduza|Selecione|Confirme|Guarde|Indique|Importe|Copie|Cole|Volte|Corrija|Peça|Veja|Ative|Ligue)\b/i;
-const VOCE_PHRASE = /\b(você|se não souber|o seu direito|o seu teste|dos seus genes|experimente o|carregue o|envie-o|Verifique o que escreveu)\b/i;
+// JavaScript's \b counts "ê" as a non-word letter, so the boundaries are Unicode-aware lookarounds.
+const VOCE_PHRASE = /(?<![\p{L}\p{N}_])(você|se não souber|o seu direito|o seu teste|dos seus genes|experimente o|carregue o|envie-o|Verifique o que escreveu)(?![\p{L}\p{N}_])/iu;
 
 function voce(text: string): boolean {
 	return VOCE_IMPERATIVE.test(text) || VOCE_PHRASE.test(text);
@@ -29,7 +30,7 @@ test('the "tu" table is the majority it is aligned to', () => {
 });
 
 test('control: the check sees a "você" string', () => {
-	for (const s of ['Preencha este campo.', 'Deixe vazio se não souber.', 'O seu direito a pedir uma cópia', 'Não está na tabela. Verifique a ortografia ou experimente o nome.', 'Carrega uma exportação, ou ligue Oura.'])
+	for (const s of ['Preencha este campo.', 'Deixe vazio se não souber.', 'O seu direito a pedir uma cópia', 'Não está na tabela. Verifique a ortografia ou experimente o nome.', 'Carrega uma exportação, ou ligue Oura.', 'Você pode continuar.', 'Pode continuar, você.', 'Isto é para você'])
 		assert.ok(voce(s), s);
 	for (const s of ['Preenche este campo.', 'A tabela depende da escolha do titular.', 'o seu registo no ficheiro', 'Carrega uma exportação, ou liga Oura.'])
 		assert.ok(!voce(s), s);
