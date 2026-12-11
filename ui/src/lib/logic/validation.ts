@@ -54,7 +54,7 @@ export function fieldMessage(f: FieldFacts): FieldMessage | null {
 		if (v.typeMismatch && f.type === 'url') return { key: 'fv_url' };
 		return { key: 'fv_format' };
 	}
-	if (v.tooShort) return { key: 'fv_too_short', vars: { n: f.minLength, len: [...f.value].length } };
+	if (v.tooShort) return { key: 'fv_too_short', vars: { n: f.minLength, len: f.value.length } };
 	if (v.tooLong) return { key: 'fv_too_long', vars: { n: f.maxLength } };
 	if (v.rangeUnderflow) return { key: isDate ? 'fv_min_date' : 'fv_min', vars: { min: f.min } };
 	if (v.rangeOverflow) return { key: isDate ? 'fv_max_date' : 'fv_max', vars: { max: f.max } };
