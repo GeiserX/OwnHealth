@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// One extracted row waiting in the review queue: the mockup's `.xr` grid, with accept, edit,
 	// reject (with a reason), "add alias" for unknown names, and quarantine for untrusted text.
 	import type { Check, ReviewItem } from '#lib/api/types';
@@ -167,21 +168,21 @@
 	{#if mode === 'view'}
 		<div class="why"><pre class="p2untrusted">{rowText}</pre><span class="dim" style="font-size:10.5px">trust: untrusted_text</span></div>
 	{:else if mode === 'reject'}
-		<form class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onreject(reason.trim())); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
-			<input class="p2in" style="flex:1" bind:value={reason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
+		<form use:appForm class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onreject(reason.trim())); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
+			<input autocomplete="off" class="p2in" style="flex:1" bind:value={reason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
 			<button class="btn sm no" type="submit" disabled={busy}>{t('i2_reject')}</button>
 			<button class="btn sm" type="button" onclick={() => (mode = '')}>{t('i2_cancel')}</button>
 		</form>
 	{:else if mode === 'edit'}
 		<div class="why">
-			<ReviewRowEditor {obs} {busy} onsave={(edits) => run(() => onaccept(edits))}
+			<ReviewRowEditor {obs} {busy} onsave={(edits) => run(() => onaccept(Object.keys(edits).length ? edits : undefined))}
 				oncancel={() => (mode = '')} />
 		</div>
 	{:else if mode === 'alias'}
-		<form class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onalias({ alias_group: alias.alias_group.trim(), loinc: alias.loinc.trim() || null })); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
+		<form use:appForm class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onalias({ alias_group: alias.alias_group.trim(), loinc: alias.loinc.trim() || null })); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
 			<span class="dim">“{obs.printed_name}” →</span>
-			<input class="p2in mono" style="width:130px" bind:value={alias.alias_group} required aria-label={t('i2_group')} placeholder={t('i2_group')} />
-			<input class="p2in mono" style="width:90px" bind:value={alias.loinc} aria-label="LOINC" placeholder="LOINC" />
+			<label class="rf" title={t('i2_group_key_d')}>{t('i2_group_key')}<input autocomplete="off" class="p2in mono" style="width:130px" bind:value={alias.alias_group} required /></label>
+			<label class="rf">{t('i2_loinc_code')}<input autocomplete="off" class="p2in mono" style="width:90px" bind:value={alias.loinc} /></label>
 			<button class="btn sm" type="submit" disabled={busy}>{t('i2_add_alias')}</button>
 			<button class="btn sm" type="button" onclick={() => (mode = '')}>{t('i2_cancel')}</button>
 		</form>
@@ -208,6 +209,11 @@
 	.why {
 		grid-column: 2/-1;
 		font-size: 11px;
+	}
+	.rf {
+		display: grid;
+		gap: 2px;
+		color: var(--muted);
 	}
 	.sel {
 		box-shadow: inset 3px 0 0 var(--accent);

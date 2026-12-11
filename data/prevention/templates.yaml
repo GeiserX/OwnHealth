@@ -95,19 +95,19 @@ reasons:
 answers:
   smoking_history:
     question:
-      en: "A smoking history of 20 pack-years or more, with smoking now or stopped within the last 15 years (one pack a day for one year is one pack-year)"
-      es: "Un historial de tabaquismo de 20 paquetes-año o más, con consumo actual o abandonado en los últimos 15 años (un paquete al día durante un año es un paquete-año)"
-      de: "Eine Rauchanamnese von 20 Packungsjahren oder mehr, mit Rauchen derzeit oder Aufhören innerhalb der letzten 15 Jahre (eine Packung am Tag über ein Jahr ist ein Packungsjahr)"
-      fr: "Un tabagisme de 20 paquets-années ou plus, actuel ou arrêté depuis moins de 15 ans (un paquet par jour pendant un an correspond à un paquet-année)"
-      ca: "Un historial de tabaquisme de 20 paquets-any o més, amb consum actual o abandonat en els últims 15 anys (un paquet al dia durant un any és un paquet-any)"
-      it: "Una storia di fumo di 20 pacchetti-anno o più, con fumo attuale o cessato negli ultimi 15 anni (un pacchetto al giorno per un anno è un pacchetto-anno)"
-      pt: "Uma história de tabagismo de 20 unidades maço-ano ou mais, com consumo atual ou abandonado nos últimos 15 anos (um maço por dia durante um ano é uma unidade maço-ano)"
+      en: "Have you smoked 20 pack-years or more, and do you smoke now, or did you stop within the last 15 years? (One pack a day for one year is one pack-year.)"
+      es: "¿Has fumado 20 paquetes-año o más, y fumas ahora o lo dejaste en los últimos 15 años? (Un paquete al día durante un año es un paquete-año.)"
+      de: "Hast du 20 Packungsjahre oder mehr geraucht, und rauchst du noch oder hast du in den letzten 15 Jahren aufgehört? (Eine Packung am Tag über ein Jahr ist ein Packungsjahr.)"
+      fr: "Avez-vous fumé 20 paquets-années ou plus, et fumez-vous encore ou avez-vous arrêté depuis moins de 15 ans ? (Un paquet par jour pendant un an correspond à un paquet-année.)"
+      ca: "Has fumat 20 paquets-any o més, i fumes ara o ho vas deixar en els últims 15 anys? (Un paquet al dia durant un any és un paquet-any.)"
+      it: "Hai fumato 20 pacchetti-anno o più, e fumi ancora o hai smesso negli ultimi 15 anni? (Un pacchetto al giorno per un anno è un pacchetto-anno.)"
+      pt: "Fumaste 20 unidades maço-ano ou mais, e fumas atualmente ou deixaste de fumar nos últimos 15 anos? (Um maço por dia durante um ano é uma unidade maço-ano.)"
   hysterectomy:
     question:
-      en: "A hysterectomy that removed the cervix, and no history of cervical cancer or a high-grade precancer"
-      es: "Una histerectomía con extirpación del cuello del útero, sin antecedentes de cáncer de cuello de útero ni de lesión precancerosa de alto grado"
-      de: "Eine Hysterektomie mit Entfernung des Gebärmutterhalses und ohne Vorgeschichte von Gebärmutterhalskrebs oder einer hochgradigen Krebsvorstufe"
-      fr: "Une hystérectomie avec ablation du col de l'utérus, sans antécédent de cancer du col ni de lésion précancéreuse de haut grade"
-      ca: "Una histerectomia amb extirpació del coll de l'úter, sense antecedents de càncer de coll d'úter ni de lesió precancerosa d'alt grau"
-      it: "Un'isterectomia con asportazione della cervice, senza storia di tumore della cervice né di lesione precancerosa di alto grado"
-      pt: "Uma histerectomia com remoção do colo do útero, sem antecedentes de cancro do colo do útero nem de lesão pré-cancerosa de alto grau"
+      en: "Have you had a hysterectomy that removed the cervix, with no history of cervical cancer or a high-grade precancer?"
+      es: "¿Te han hecho una histerectomía con extirpación del cuello del útero, sin antecedentes de cáncer de cuello de útero ni de lesión precancerosa de alto grado?"
+      de: "Hattest du eine Hysterektomie mit Entfernung des Gebärmutterhalses, ohne Vorgeschichte von Gebärmutterhalskrebs oder einer hochgradigen Krebsvorstufe?"
+      fr: "Avez-vous eu une hystérectomie avec ablation du col de l'utérus, sans antécédent de cancer du col ni de lésion précancéreuse de haut grade ?"
+      ca: "T'han fet una histerectomia amb extirpació del coll de l'úter, sense antecedents de càncer de coll d'úter ni de lesió precancerosa d'alt grau?"
+      it: "Hai fatto un'isterectomia con asportazione della cervice, senza storia di tumore della cervice né di lesione precancerosa di alto grado?"
+      pt: "Fizeste uma histerectomia com remoção do colo do útero, sem antecedentes de cancro do colo do útero nem de lesão pré-cancerosa de alto grau?"

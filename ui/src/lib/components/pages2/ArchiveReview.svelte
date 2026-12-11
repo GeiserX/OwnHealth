@@ -4,6 +4,7 @@
 	import { Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import ReviewRowEditor from './ReviewRowEditor.svelte';
+	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 
 	let { id, name, person, ondone }: { id: string; name: string; person: string; ondone: () => void } = $props();
@@ -180,9 +181,9 @@
 							{/if}
 							{#if row.line == null}
 								{#if rejecting}
-									<form class="p2row" onsubmit={(event) => { event.preventDefault(); reject(row); }}
+									<form use:appForm class="p2row" onsubmit={(event) => { event.preventDefault(); reject(row); }}
 										use:focusOnOpen={{ oncancel: () => (rejecting = false) }}>
-										<input class="p2in" bind:value={reason} required aria-label={t('i2_reject_reason')}
+										<input autocomplete="off" class="p2in" bind:value={reason} required aria-label={t('i2_reject_reason')}
 											placeholder={t('i2_reject_reason')} />
 										<button type="submit" class="btn sm no" disabled={busy || data.loading || !reason.trim()}>{t('i2_reject')}</button>
 										<button type="button" class="btn sm" onclick={() => (rejecting = false)}>{t('i2_cancel')}</button>

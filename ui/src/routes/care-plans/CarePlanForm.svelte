@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	import { untrack } from 'svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import {
@@ -157,19 +158,19 @@
 	}
 </script>
 
-<form class="p2form" onsubmit={submit} use:focusOnOpen={{ oncancel }}>
+<form use:appForm class="p2form" onsubmit={submit} use:focusOnOpen={{ oncancel }}>
 	<fieldset disabled={busy}>
 		{#if retracting}
 			<p class="muted">{t('cp_retract_note')}</p>
-			<label>{t('me_reason')}<input class="p2in" bind:value={reason} maxlength={MAX_TEXT} required /></label>
+			<label>{t('me_reason')}<input autocomplete="off" class="p2in" bind:value={reason} maxlength={MAX_TEXT} required /></label>
 		{:else}
 			{#if appointments}
-				<label>{t('cp_appointment_title')}<input class="p2in" bind:value={appointment.title} maxlength={MAX_TEXT} required /></label>
+				<label>{t('cp_appointment_title')}<input autocomplete="off" class="p2in" bind:value={appointment.title} maxlength={MAX_TEXT} required /></label>
 				<div class="fields">
 					<label>{t('cp_start_time')}<input class="p2in" type="datetime-local" bind:value={appointment.start} required /></label>
 					<label>{t('cp_end_time')}<input class="p2in" type="datetime-local" bind:value={appointment.end} /></label>
-					<label>{t('cp_provider')}<input class="p2in" bind:value={appointment.provider} maxlength={MAX_TEXT} /></label>
-					<label>{t('cp_location')}<input class="p2in" bind:value={appointment.location} maxlength={MAX_TEXT} /></label>
+					<label>{t('cp_provider')}<input autocomplete="off" class="p2in" bind:value={appointment.provider} maxlength={MAX_TEXT} /></label>
+					<label>{t('cp_location')}<input autocomplete="off" class="p2in" bind:value={appointment.location} maxlength={MAX_TEXT} /></label>
 				</div>
 				<label>
 					{t('me_f_cstatus')}
@@ -179,11 +180,11 @@
 				</label>
 				<label>
 					{t('cp_preparation')}
-					<textarea class="p2in" rows="4" bind:value={appointment.prep}></textarea>
+					<textarea autocomplete="off" class="p2in" rows="4" bind:value={appointment.prep}></textarea>
 					<span class="dim">{tf('cp_preparation_limit', { max: MAX_PREP })}</span>
 				</label>
 			{:else}
-				<label>{t('cp_plan_name')}<input class="p2in" bind:value={supplement.name} maxlength={MAX_TEXT} required /></label>
+				<label>{t('cp_plan_name')}<input autocomplete="off" class="p2in" bind:value={supplement.name} maxlength={MAX_TEXT} required /></label>
 				<label>
 					{t('med_sup_decision')}
 					<select class="p2in" bind:value={supplement.decision}>
@@ -191,10 +192,10 @@
 					</select>
 				</label>
 				<div class="fields">
-					<label>{t('me_f_dose')}<input class="p2in" bind:value={supplement.dose} maxlength={MAX_TEXT} /></label>
-					<label>{t('med_f_schedule')}<input class="p2in" bind:value={supplement.schedule} maxlength={MAX_TEXT} /></label>
+					<label>{t('me_f_dose')}<input autocomplete="off" class="p2in" bind:value={supplement.dose} maxlength={MAX_TEXT} /></label>
+					<label>{t('med_f_schedule')}<input autocomplete="off" class="p2in" bind:value={supplement.schedule} maxlength={MAX_TEXT} /></label>
 				</div>
-				<label>{t('med_reason')}<textarea class="p2in" rows="2" maxlength={MAX_TEXT} bind:value={supplement.reason}></textarea></label>
+				<label>{t('med_reason')}<textarea autocomplete="off" class="p2in" rows="2" maxlength={MAX_TEXT} bind:value={supplement.reason}></textarea></label>
 				<div class="fields">
 					<label>{t('cp_start_date')}<input class="p2in" type="date" bind:value={supplement.start} /></label>
 					<label>{t('me_f_end')}<input class="p2in" type="date" bind:value={supplement.end} /></label>
@@ -226,7 +227,7 @@
 					<span class="dim">{t(appointments ? 'cp_no_visits' : 'cp_no_courses')}</span>
 				{/if}
 			{/if}
-			{#if row}<label>{t('me_reason')}<input class="p2in" bind:value={reason} maxlength={MAX_TEXT} /></label>{/if}
+			{#if row}<label>{t('me_reason')}<input autocomplete="off" class="p2in" bind:value={reason} maxlength={MAX_TEXT} /></label>{/if}
 		{/if}
 	</fieldset>
 	{#if error}<div class="p2err" role="alert">{error}</div>{/if}

@@ -80,7 +80,7 @@ for (const mime of ['application/pdf', 'image/png']) {
 			items: accepted ? [] : [candidate], open: Number(!accepted)
 		} }));
 		await page.route(`**/api/review/${itemId}/accept`, route => {
-			expect(route.request().postDataJSON()).toEqual({ edits: { value_num: '94' } });
+			expect(route.request().postDataJSON()).toEqual({ edits: { value_num: '94.5' } });
 			accepted = true;
 			return route.fulfill({ json: { id: itemId, status: 'accepted', result_ids: [] } });
 		});
@@ -88,8 +88,13 @@ for (const mime of ['application/pdf', 'image/png']) {
 		await expect(page.locator('.dochd').getByText(documentName, { exact: true })).toBeVisible();
 		const row = page.locator(`[data-row="${itemId}"]`);
 		await row.getByRole('button', { name: 'Edit', exact: true }).click();
-		await row.getByRole('textbox', { name: 'Value', exact: true }).fill('94');
-		await row.getByRole('button', { name: 'Save and accept' }).click();
+		const value = row.getByRole('textbox', { name: 'Value', exact: true });
+		const save = row.getByRole('button', { name: 'Save and accept' });
+		await value.fill('invalid');
+		await save.click();
+		await expect(row.getByRole('alert')).toHaveText('Type a number, with a point or a comma for decimals.');
+		await value.fill('94,5');
+		await save.click();
 		await expect(row).toHaveCount(0);
 		expect(accepted).toBe(true);
 	});

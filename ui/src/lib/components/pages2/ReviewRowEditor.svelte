@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm, fieldError } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
@@ -33,16 +34,23 @@
 
 	function checkDecimal(e: Event) {
 		const el = e.currentTarget as HTMLInputElement;
-		el.setCustomValidity(el.value.trim() && decimalText(el.value) == null ? t('err_decimal') : '');
+		fieldError(el, el.value.trim() && decimalText(el.value) == null ? 'err_decimal' : null);
 	}
 </script>
 
-<form class="p2row" onsubmit={save} use:focusOnOpen={{ oncancel }}>
-	<input class="p2in num" style="width:80px" inputmode="decimal" bind:value={ed[0]} oninput={checkDecimal} aria-label={t('i2_value')} placeholder={t('i2_value')} />
-	<input class="p2in" style="width:90px" bind:value={ed[1]} aria-label={t('i2_unit')} placeholder={t('i2_unit')} />
-	<input class="p2in mono" style="width:90px" bind:value={ed[2]} aria-label="LOINC" placeholder="LOINC" />
-	<input class="p2in mono" style="width:120px" bind:value={ed[3]} aria-label={t('i2_group')} placeholder={t('i2_group')} required />
+<form use:appForm class="p2row" onsubmit={save} use:focusOnOpen={{ oncancel }}>
+	{#if obs.printed_name}<span class="dim printed">“{obs.printed_name}”</span>{/if}
+	<label>{t('i2_value')}<input autocomplete="off" class="p2in num" style="width:80px" inputmode="decimal" bind:value={ed[0]} oninput={checkDecimal} /></label>
+	<label>{t('i2_unit')}<input autocomplete="off" class="p2in" style="width:90px" bind:value={ed[1]} /></label>
+	<label>{t('i2_loinc_code')}<input autocomplete="off" class="p2in mono" style="width:90px" bind:value={ed[2]} /></label>
+	<label title={t('i2_group_key_d')}>{t('i2_group_key')}<input autocomplete="off" class="p2in mono" style="width:120px" bind:value={ed[3]} required /></label>
 	<button class="btn sm ok" type="submit" disabled={busy}>{t('i2_save_accept')}</button>
 	<button class="btn sm" type="button" onclick={oncancel}>{t('i2_cancel')}</button>
 	{#if invalid}<span role="alert">{t('err_decimal')}</span>{/if}
 </form>
+
+<style>
+	form { align-items: end; }
+	.printed { flex-basis: 100%; }
+	label { display: grid; gap: 2px; color: var(--muted); }
+</style>

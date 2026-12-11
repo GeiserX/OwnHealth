@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Family > Break-glass, for an owner of the profile on screen (routes/break_glass.rs): the contacts
 	// they named and what each would read, the requests (cancel while one waits, end one that is open)
 	// with where each stands, and the earlier ones. Naming a contact needs the owner's own calendar feed
@@ -180,7 +181,7 @@
 		{/if}
 
 		{#if editing !== null}
-			<form class="p2form" onsubmit={save} aria-labelledby="bg-form-h" use:focusOnOpen={{ oncancel: () => ((editing = null), (error = null)) }}>
+			<form use:appForm class="p2form" onsubmit={save} aria-labelledby="bg-form-h" use:focusOnOpen={{ oncancel: () => ((editing = null), (error = null)) }}>
 				<h4 id="bg-form-h">{editing ? (v.contacts.find((c) => c.user_id === editing)?.display_name ?? '') : t('bgl_add')}</h4>
 				{#if !editing}
 					<label>{t('bgl_who')}
@@ -200,7 +201,7 @@
 					{/each}
 				</fieldset>
 				<label>{t('bgl_delay')}
-					<input class="p2in" type="number" min={v.defaults.min_delay_hours} max={v.defaults.max_delay_hours} step="1" bind:value={delay} required style="width:90px" />
+					<input autocomplete="off" class="p2in" type="number" min={v.defaults.min_delay_hours} max={v.defaults.max_delay_hours} step="1" bind:value={delay} required style="width:90px" />
 				</label>
 				<div class="note">{tf('bgl_delay_d', { min: v.defaults.min_delay_hours, max: v.defaults.max_delay_hours })}</div>
 				{#if error?.where === 'form'}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}

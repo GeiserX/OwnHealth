@@ -310,7 +310,9 @@ pre.code{background:#091017;border:1px solid var(--line);border-radius:8px;paddi
 @media (max-width:760px){
 .app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr;height:auto;min-height:100vh}
 .side{flex-direction:row;align-items:center;overflow-x:auto;overflow-y:hidden;padding:8px;gap:6px;border-right:0;border-bottom:1px solid var(--line)}
-.side.fade{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}
+/* More views wait to the right: a chevron stays at the row's right edge over a fade, so the cut-off
+   row reads as one that scrolls (a soft fade alone went unnoticed). */
+.side.fade::after{content:'›';position:sticky;right:-8px;flex:none;align-self:stretch;display:flex;align-items:center;margin-left:-34px;padding:0 6px 0 22px;font-size:22px;line-height:1;color:var(--text);background:linear-gradient(to right,rgba(15,24,32,0),#0f1820 55%);pointer-events:none}
 .side .plabel,.side .foot,.side .brand small,.side .brand>div:last-child{display:none}
 .side .profiles{flex-direction:row;gap:4px;flex:none}
 .side .prof{width:auto;padding:4px;gap:0}
@@ -354,3 +356,8 @@ table.stack td[data-label]::before{content:attr(data-label) ': ';color:var(--dim
 table.stack tr:hover td{background:none}
 .xr.h{display:none}
 }
+/* A field's validation message (src/lib/actions/appForm.ts): under the field, in the app's language,
+   in place of the browser's bubble. A popover, so no card or dialog clips it. */
+.fv-tip{position:fixed;inset:auto;margin:0;z-index:30;background:#2a1418;color:var(--text);border:1px solid var(--out);border-radius:7px;padding:5px 9px;font-size:12px;line-height:1.35;box-shadow:0 4px 14px rgba(0,0,0,.45);overflow-wrap:anywhere}
+.fv-tip[hidden]{display:none}
+:is(input,select,textarea)[aria-invalid=true]{border-color:var(--out)}

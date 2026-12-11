@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Documents vault: every file imported for the profile, newest first, by type, with full-text search
 	// over the page text (needs read:documents_text; filenames are always searchable).
 	import '#lib/components/pages2/pages2.css';
@@ -104,7 +105,7 @@
 	<div class="card"><NotReady error={docs.error} /></div>
 {:else}
 
-<form
+<form use:appForm
 	class="search big"
 	role="search"
 	onsubmit={(e) => {
@@ -113,7 +114,7 @@
 	}}
 >
 	<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9aa3b2" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-	<input bind:value={q} placeholder={canText ? t('i2_docs_q') : t('i2_docs_q_name')} aria-label={t('i2_docs_q')} />
+	<input autocomplete="off" bind:value={q} placeholder={canText ? t('i2_docs_q') : t('i2_docs_q_name')} aria-label={t('i2_docs_q')} />
 	{#if applied}<button type="button" class="btn sm" onclick={() => { q = ''; applied = ''; }}>{t('i2_clear')}</button>{/if}
 </form>
 <div class="filters">
@@ -175,9 +176,9 @@
 						{#if retracting === d.id}
 							<tr>
 								<td colspan="7">
-									<form class="p2row" onsubmit={(e) => { e.preventDefault(); retract(d.id); }} use:focusOnOpen={{ oncancel: () => (retracting = null) }}>
+									<form use:appForm class="p2row" onsubmit={(e) => { e.preventDefault(); retract(d.id); }} use:focusOnOpen={{ oncancel: () => (retracting = null) }}>
 										<span class="muted" style="font-size:12px">{t('i2_retract_d')}</span>
-										<input class="p2in" style="flex:1;min-width:140px" bind:value={reason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
+										<input autocomplete="off" class="p2in" style="flex:1;min-width:140px" bind:value={reason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
 										<button class="btn sm" type="button" onclick={() => (retracting = null)}>{t('i2_cancel')}</button>
 										<button class="btn sm no" type="submit" disabled={retractBusy}>{t('i2_retract')}</button>
 									</form>
