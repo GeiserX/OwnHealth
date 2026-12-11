@@ -1101,7 +1101,7 @@ async fn dispatch_classified_uploads(
                     payload["files"] = Value::Object(attached);
                 }
                 if job == "import.fhir_bundle"
-                    && let IntakePolicy::Reviewed { existing } = policy
+                    && let IntakePolicy::Reviewed { existing, .. } = policy
                 {
                     // Bind a known document. For new bytes the worker publishes the document
                     // only after the FHIR import has checked it for sensitive content.

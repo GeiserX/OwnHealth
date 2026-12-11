@@ -68,7 +68,7 @@ fn schema() -> Value {
 pub static SPEC: ToolSpec = ToolSpec {
     name: "propose",
     title: "Propose a change for review",
-    description: "The only way to write. Propose observations read from a document (with doc_id, page and value), a \
+    description: "Propose observations read from a document (with doc_id, page and value), a \
 note, a genome finding status change, or a medication start, stop or change. OwnHealth checks each \
 row (code, unit, plausibility, the value grounded on the page) and puts the proposal in the review \
 queue; nothing is saved until a person confirms it. Rows that fail a check are still queued and marked. \
