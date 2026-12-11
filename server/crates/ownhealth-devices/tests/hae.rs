@@ -493,6 +493,66 @@ async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
     Ok(())
 }
 
+/// A push holds its body's file lock until it commits. A removal of the same bytes that an earlier
+/// prune queued waits for the push's row and then keeps the file, instead of removing it while the push
+/// is still running.
+#[tokio::test]
+async fn a_queued_removal_waits_for_a_running_push_of_the_same_body() -> R {
+    let env = Env::new().await?;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(env.fam.profile("alex"));
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = push(start() + Duration::hours(3));
+    import(&env, &source, &body).await?;
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from source_item where source_id = $1")
+        .bind(source.id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    sqlx::query("update source_item set seen_at = now() - make_interval(days => $2) where source_id = $1")
+        .bind(source.id)
+        .bind(i32::try_from(hae::PUSH_KEEP_DAYS)? + 1)
+        .execute(&env.db.pool)
+        .await?;
+    // a later push prunes the old body and queues the removal of its file
+    import(&env, &source, &push(start() + Duration::hours(4))).await?;
+    // the same body again, on a second inbox, in a push that has not committed yet
+    let other = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let mut pushing = env.db.pool.begin().await?;
+    let pushing_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *pushing)
+        .await?;
+    hae::import_push(&mut pushing, &env.blobs, &other, &serde_json::to_vec(&body)?).await?;
+    let commit = async {
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "select exists (select 1 from pg_stat_activity where datname = current_database()
+                     and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+                )
+                .bind(pushing_pid)
+                .fetch_one(&env.db.pool)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        pushing.commit().await?;
+        waited
+            .map_err(|_| anyhow::anyhow!("the removal did not wait for the running push of its bytes"))?
+            .map_err(anyhow::Error::from)
+    };
+    let (removed, committed) = tokio::join!(run_removals(&env), commit);
+    removed?;
+    committed?;
+    assert!(
+        env.blobs.exists(owner, &sha),
+        "the removal took the file of a push that was still running"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_push_drops_points_more_than_a_day_ahead() -> R {
     let env = Env::new().await?;

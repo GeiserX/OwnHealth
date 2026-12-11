@@ -359,11 +359,12 @@ impl LockSet {
                 RowMode::Update => "select id from profile where id = $1 for update",
             };
             let found: Option<Uuid> = sqlx::query_scalar(sql).bind(id).fetch_optional(&mut *conn).await?;
-            order.record(rank, lock.mode as u8);
+            // only a row the statement found is locked, so only that one goes on record
             if found.is_none() {
                 held.missing_profiles.insert(id);
                 continue;
             }
+            order.record(rank, lock.mode as u8);
             for &user in &lock.grants {
                 let rank = Rank::Profile(id, Some(user));
                 order.check(&rank, 0)?;
@@ -373,8 +374,8 @@ impl LockSet {
                         .bind(user)
                         .fetch_optional(&mut *conn)
                         .await?;
-                order.record(rank, 0);
                 if grant.is_some() {
+                    order.record(rank, 0);
                     held.granted.insert((id, user));
                 }
             }
@@ -436,9 +437,8 @@ impl LockSet {
             for (&id, &mode) in ids {
                 order.check(&Rank::Row(step, id), mode as u8)?;
             }
-            lock_rows(&mut *conn, table, ids).await?;
-            for (&id, &mode) in ids {
-                order.record(Rank::Row(step, id), mode as u8);
+            for id in lock_rows(&mut *conn, table, ids).await? {
+                order.record(Rank::Row(step, id), ids[&id] as u8);
             }
         }
         Ok(held)
@@ -737,8 +737,10 @@ fn updates(ids: &BTreeSet<Uuid>) -> BTreeMap<Uuid, RowMode> {
     ids.iter().map(|id| (*id, RowMode::Update)).collect()
 }
 
-/// Lock rows of `table` in id order, one statement for each run of rows that share a mode.
-async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap<Uuid, RowMode>) -> Result<()> {
+/// Lock rows of `table` in id order, one statement for each run of rows that share a mode, and answer
+/// the ids the statements found: a row that does not exist is not locked.
+async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap<Uuid, RowMode>) -> Result<Vec<Uuid>> {
+    let mut locked = Vec::new();
     let mut rows = rows.iter().peekable();
     while let Some((&first, &mode)) = rows.next() {
         let mut run = vec![first];
@@ -749,12 +751,13 @@ async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap
             "select id from {table} where id = any($1) order by id {}",
             mode.clause()
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        let found: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(&run)
-            .execute(&mut *conn)
+            .fetch_all(&mut *conn)
             .await?;
+        locked.extend(found);
     }
-    Ok(())
+    Ok(locked)
 }
 
 fn blob_key(profile: Uuid, sha256: &str) -> String {

@@ -146,9 +146,11 @@ struct Scan {
 impl Scan {
     fn new() -> Result<Self, regex::Error> {
         Ok(Self {
-            // Skip comments and character literals before looking at ordinary and raw strings.
+            // Skip comments and character literals before looking at ordinary and raw strings. A raw
+            // string's opener is matched here; its end, the quote with as many `#` as the opener, is
+            // found in `literals_in`.
             literals: Regex::new(
-                r#####"(?s)//[^\n]*|/\*.*?\*/|b?'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'|(?P<sql>r###".*?"###|r##".*?"##|r#".*?"#|r".*?"|"(?:\\.|[^"\\])*")"#####,
+                r#"(?s)//[^\n]*|/\*.*?\*/|b?'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'|(?P<raw>r(?P<hashes>#*)")|(?P<sql>"(?:\\.|[^"\\])*")"#,
             )?,
         })
     }
@@ -160,7 +162,16 @@ impl Scan {
         let mut at = 0;
         while let Some(token) = self.literals.captures_at(source, at) {
             let whole = token.get(0).expect("a match has its whole text");
-            if let Some(literal) = token.name("sql") {
+            if let Some(opener) = token.name("raw") {
+                let hashes = token.name("hashes").map_or("", |h| h.as_str());
+                let closer = format!("\"{hashes}");
+                // an unclosed raw string runs to the end of the file, as in an unclosed quote
+                let end = source[opener.end()..]
+                    .find(&closer)
+                    .map_or(source.len(), |at| opener.end() + at + closer.len());
+                out.push((opener.start(), &source[opener.start()..end]));
+                at = end;
+            } else if let Some(literal) = token.name("sql") {
                 out.push((literal.start(), literal.as_str()));
                 at = whole.end();
             } else if whole.as_str().starts_with("/*") {
@@ -589,6 +600,20 @@ fn lock_mode(tokens: &[Token], i: usize, statement: bool) -> Option<usize> {
     }
 }
 
+/// The length of the dollar-quote tag that `chars` starts with (`$$` or `$name$`, the name a letter or
+/// `_` and then letters, digits or `_`), if it starts with one. A parameter (`$1`) is none.
+fn dollar_tag(chars: &[char]) -> Option<usize> {
+    if chars.first() != Some(&'$') {
+        return None;
+    }
+    let name = chars[1..]
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+        .count();
+    let starts_well = chars.get(1).is_none_or(|c| !c.is_ascii_digit());
+    (starts_well && chars.get(1 + name) == Some(&'$')).then_some(name + 2)
+}
+
 /// Whether the `OF` list that starts at `i` names a piece.
 fn of_list_has_hole(tokens: &[Token], mut i: usize) -> bool {
     loop {
@@ -607,8 +632,9 @@ fn of_list_has_hole(tokens: &[Token], mut i: usize) -> bool {
 
 /// `text` (a decoded literal) with each SQL comment cut to a space, as PostgreSQL lexes them: `--` up to
 /// the end of its line, `/* ... */` nested. A comment marker inside a string constant (`'...'`, with
-/// `''` and `E''` escapes) or a quoted identifier (`"..."`) starts nothing. A quote or a block comment
-/// the scan cannot close leaves the rest of the text in view, so a comment never hides SQL.
+/// `''` and `E''` escapes, or `$$...$$` and `$tag$...$tag$`) or a quoted identifier (`"..."`) starts
+/// nothing. A quote or a block comment the scan cannot close leaves the rest of the text in view, so a
+/// comment never hides SQL.
 fn without_comments(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
@@ -616,7 +642,17 @@ fn without_comments(text: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c == '\'' || c == '"' {
+        if let Some(tag) = (i == 0 || !word(chars[i - 1]))
+            .then(|| dollar_tag(&chars[i..]))
+            .flatten()
+        {
+            // the body runs to the same tag; an unclosed one leaves the rest in view
+            let end = (i + tag..=chars.len().saturating_sub(tag))
+                .find(|&j| chars[j..j + tag] == chars[i..i + tag])
+                .map_or(chars.len(), |j| j + tag);
+            out.extend(&chars[i..end]);
+            i = end;
+        } else if c == '\'' || c == '"' {
             let escapes = c == '\'' && i >= 1 && matches!(chars[i - 1], 'e' | 'E') && (i < 2 || !word(chars[i - 2]));
             let mut j = i + 1;
             let end = loop {
@@ -862,6 +898,9 @@ fn comments_schema_prefixes_and_escaped_keys_hide_no_lock() -> anyhow::Result<()
         "select id from note where body = E'\\'--' or id in (select id from document) for update",
         // an unclosed block comment leaves the rest in view
         "select id from document where id = $1 for share /* no end",
+        // a `--` inside a dollar-quoted string starts no comment either
+        "select id from document where filename = $$--report.pdf$$ for update",
+        "select id from document where filename = $name$a -- b$name$ for update",
     ];
     let found = scan.source_locks(&literals(&probes));
     assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
@@ -869,6 +908,8 @@ fn comments_schema_prefixes_and_escaped_keys_hide_no_lock() -> anyhow::Result<()
     let commented = [
         "select id from document where id = $1 -- for update",
         "select id from document where id = $1 /* for update */",
+        // a real comment after a dollar-quoted string still hides what follows it
+        "select id from document where filename = $$--report.pdf$$ -- for update",
     ];
     let found = scan.source_locks(&literals(&commented));
     assert!(found.is_empty(), "{found:#?}");
@@ -888,6 +929,18 @@ fn comments_schema_prefixes_and_escaped_keys_hide_no_lock() -> anyhow::Result<()
     "#;
     let keys: Vec<_> = scan.advisory_keys(source).into_iter().map(|(_, key)| key).collect();
     assert_eq!(keys, ["ownhealth.blob:", "ownhealth.mail_move"]);
+    Ok(())
+}
+
+/// A raw string ends at a quote with as many `#` as its opener, however many that is: a quote with
+/// fewer inside it, here in an SQL comment, ends nothing.
+#[test]
+fn a_raw_string_ends_at_its_own_delimiter() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = "let _ = r####\"select id from document where id = $1 /* \"## */ for update\"####;\n";
+    let found = scan.source_locks(source);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].1.ends_with("for update"), "{found:#?}");
     Ok(())
 }
 

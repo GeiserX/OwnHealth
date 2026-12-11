@@ -351,6 +351,8 @@ A `medication` payload is `{action: "start"|"stop"|"change", name, kind?: "medic
 "limitations": ["Nothing is saved until a person confirms it in the review queue."]
 ```
 
+The same call again while its proposal is open answers with that proposal and `duplicate_of_open_proposal: true`, and queues nothing new. If a person reviews the proposal while the repeated call runs, the answer is that proposal with `status: "already_reviewed"` and `review_status` (`accepted`, `rejected` or `dismissed`), and nothing is queued.
+
 ## Errors
 
 A refused call is a tool error (`isError: true`) with a `code`, a one-line `message` and a `fix`:

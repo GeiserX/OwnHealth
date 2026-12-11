@@ -117,6 +117,11 @@ async fn delete_after_wait(f: &Fixture, mut tx: Transaction<'_, Postgres>, pid: 
     ownhealth_auth::household::delete_profile(&mut tx, f.profile())
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let left: bool = sqlx::query_scalar("select exists (select 1 from profile where id = $1)")
+        .bind(f.profile())
+        .fetch_one(&mut *tx)
+        .await?;
+    anyhow::ensure!(!left, "the profile row is still there after the delete");
     tx.commit().await?;
     Ok(())
 }
@@ -437,6 +442,11 @@ async fn review_lock_order_upload_locks_its_documents_before_filing() -> Result<
         wait_for_lock(&f.db.pool, upload_pid)
             .await
             .context("the retraction did not wait for the upload's document locks")?;
+        // the upload holds the document it restores as well, not only the one the retraction wants
+        anyhow::ensure!(
+            row_locked(&f.db.pool, ids[1]).await?,
+            "the upload did not lock the retracted file's document"
+        );
         let filed = dispatch_classified_upload_in_zone(
             &mut upload,
             f.family.household_id,
@@ -790,6 +800,21 @@ async fn review_lock_order_crossed_export_retractions() -> Result<()> {
     let (alex, sam) = (f.profile(), f.family.profile("sam"));
     let (first, first_child) = export_with_child(&f, alex, sam, ["c1", "c3"]).await?;
     let (second, second_child) = export_with_child(&f, sam, alex, ["c2", "c4"]).await?;
+    // Each file an export of its own kind, so each retraction takes an export key on each profile and
+    // no key is shared between the two.
+    let kinds = [
+        (first, "garmin"),
+        (first_child, "strava"),
+        (second, "cgm_csv"),
+        (second_child, "fitbit_takeout"),
+    ];
+    for (document, kind) in kinds {
+        sqlx::query("update document set flags = flags || jsonb_build_object($2::text, true) where id = $1")
+            .bind(document)
+            .bind(kind)
+            .execute(&f.db.pool)
+            .await?;
+    }
     // The gate holds the second retraction at the second export's row.
     let (gate, gate_pid) = gate_row(&f, second).await?;
     let (second_tx, second_pid) = transaction(&f.db.pool).await?;
@@ -802,11 +827,22 @@ async fn review_lock_order_crossed_export_retractions() -> Result<()> {
     };
     let opening = async {
         wait_for_lock(&f.db.pool, gate_pid).await?;
-        wait_for_lock(&f.db.pool, second_pid)
-            .await
-            .context("the first retraction did not wait for the second")?;
+        let held = async {
+            wait_for_lock(&f.db.pool, second_pid)
+                .await
+                .context("the first retraction did not wait for the second")?;
+            // the second retraction holds the export keys of both profiles before it waits for a row
+            for (profile, kind) in [(sam, "cgm_csv"), (alex, "fitbit_takeout")] {
+                anyhow::ensure!(
+                    export_key_held(&f, profile, kind).await?,
+                    "the second retraction waits at the gate without the {kind} key of {profile}"
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
         gate.rollback().await?;
-        Ok::<_, anyhow::Error>(())
+        held
     };
     let (second_done, first_done, opened) = tokio::join!(retract(second_tx, &sam_user, second), first_run, opening);
     opened?;
@@ -846,7 +882,20 @@ async fn review_lock_order_export_retraction_takes_a_child_that_became_active_wh
             .bind(late)
             .execute(&mut *gate)
             .await?;
+        // A writer of the late child's profile, which the first attempt did not lock: the retry has to
+        // wait for it. NOWAIT, so a retraction that held the profile already fails here at once.
+        let (mut writer, writer_pid) = transaction(&f.db.pool).await?;
+        let locked = sqlx::query("select id from profile where id = $1 for update nowait")
+            .bind(alex)
+            .execute(&mut *writer)
+            .await;
         gate.commit().await?;
+        locked.context("the retraction held the late child's profile before it saw the child")?;
+        let waited = wait_for_lock(&f.db.pool, writer_pid)
+            .await
+            .context("the retry did not wait for the late child's profile");
+        writer.rollback().await?;
+        waited?;
         Ok::<_, anyhow::Error>(())
     };
     let (retracted, reactivated) = tokio::join!(retract(retracting, &principal, export), reactivating);
@@ -857,7 +906,49 @@ async fn review_lock_order_export_retraction_takes_a_child_that_became_active_wh
             .bind(vec![export, child, late])
             .fetch_all(&f.db.pool)
             .await?;
+    assert_eq!(statuses.len(), 3, "{statuses:?}");
     assert!(statuses.iter().all(|(_, status)| status == "retracted"), "{statuses:?}");
+    Ok(())
+}
+
+/// How many scans of the owner and digest index this transaction made so far.
+async fn digest_index_scans(tx: &mut sqlx::PgConnection) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("select pg_stat_get_xact_numscans('document_profile_blob'::regclass)")
+            .fetch_one(tx)
+            .await?,
+    )
+}
+
+/// An upload and an export import find the documents they hold for their files through the owner and
+/// digest index (`document_profile_blob`), one lookup per file, never by hashing every document of the
+/// profile. Sequential scans are off, so a plan that cannot use that index shows on another one.
+#[tokio::test]
+async fn review_lock_order_file_plans_find_their_documents_by_the_digest_index() -> Result<()> {
+    let f = Fixture::new().await?;
+    let document = f.document().await?;
+    let sha = "ab".repeat(32);
+    let mut tx = f.db.pool.begin().await?;
+    sqlx::query("set local enable_seqscan = off").execute(&mut *tx).await?;
+    let before = digest_index_scans(&mut tx).await?;
+    ownhealth_core::review_locks::lock_upload_profiles(&mut tx, f.profile(), &[&sha]).await?;
+    let upload = digest_index_scans(&mut tx).await? - before;
+    tx.rollback().await?;
+    let mut tx = f.db.pool.begin().await?;
+    sqlx::query("set local enable_seqscan = off").execute(&mut *tx).await?;
+    let before = digest_index_scans(&mut tx).await?;
+    ownhealth_core::review_locks::lock_export_with_files(&mut tx, document, f.profile(), std::slice::from_ref(&sha))
+        .await?;
+    let export = digest_index_scans(&mut tx).await? - before;
+    tx.rollback().await?;
+    assert!(
+        upload > 0,
+        "the upload's document lookup did not use document_profile_blob"
+    );
+    assert!(
+        export > 0,
+        "the export's document lookup did not use document_profile_blob"
+    );
     Ok(())
 }
 
@@ -941,6 +1032,22 @@ async fn advisory_free(f: &Fixture, sha: &str) -> Result<(bool, bool)> {
         };
     }
     Ok((free[0], free[1]))
+}
+
+/// Whether another transaction holds the export advisory lock of `profile` and `kind`: a probe with a
+/// short lock timeout times out then.
+async fn export_key_held(f: &Fixture, profile: Uuid, kind: &str) -> Result<bool> {
+    let mut other = f.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '300ms'")
+        .execute(&mut *other)
+        .await?;
+    let took = ownhealth_core::lock_set::lock_exports(&mut other, profile, kind).await;
+    other.rollback().await?;
+    match took {
+        Ok(()) => Ok(false),
+        Err(error) if lock_timed_out(&error) => Ok(true),
+        Err(error) => Err(anyhow::anyhow!("an export key probe failed: {error:?}")),
+    }
 }
 
 /// Whether `error` is PostgreSQL's lock timeout (`55P03`).
@@ -1222,15 +1329,8 @@ async fn review_lock_order_a_second_plan_after_a_document_lock_refuses_a_lower_l
     let mut tx = f.db.pool.begin().await?;
     ownhealth_core::review_locks::lock_document_for_change(&mut tx, export, Some(f.profile())).await?;
     // The child comes back on Lucía's profile, which a profile writer holds.
-    sqlx::query("update document set status = 'active', status_reason = null where id = $1")
-        .bind(child)
-        .execute(&f.db.pool)
-        .await?;
-    let mut writer = f.db.pool.begin().await?;
-    sqlx::query("select id from profile where id = $1 for update")
-        .bind(lucia)
-        .execute(&mut *writer)
-        .await?;
+    reactivate(&f, child).await?;
+    let writer = lock_profile_now(&f, lucia).await?;
     let again = tokio::time::timeout(
         Duration::from_secs(5),
         ownhealth_core::review_locks::lock_document_for_change(&mut tx, export, Some(f.profile())),
@@ -1242,6 +1342,32 @@ async fn review_lock_order_a_second_plan_after_a_document_lock_refuses_a_lower_l
     writer.rollback().await?;
     tx.rollback().await?;
     Ok(())
+}
+
+/// Make a retracted child active again, in a transaction with a lock timeout: if the open transaction of
+/// the test holds the child's row, the update fails instead of waiting for it forever.
+async fn reactivate(f: &Fixture, document: Uuid) -> Result<()> {
+    let mut tx = f.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '5s'").execute(&mut *tx).await?;
+    sqlx::query("update document set status = 'active', status_reason = null where id = $1")
+        .bind(document)
+        .execute(&mut *tx)
+        .await
+        .context("the reactivation waited for a lock the open transaction holds")?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A profile writer's lock, taken at once or not at all: a profile the open transaction of the test
+/// already holds fails the test here instead of hanging it.
+async fn lock_profile_now(f: &Fixture, profile: Uuid) -> Result<Transaction<'static, Postgres>> {
+    let mut writer = f.db.pool.begin().await?;
+    sqlx::query("select id from profile where id = $1 for update nowait")
+        .bind(profile)
+        .execute(&mut *writer)
+        .await
+        .context("the profile was locked before the writer came")?;
+    Ok(writer)
 }
 
 /// A route that locked a move passes its locks to the move. A child that became active since is not in
@@ -1267,15 +1393,8 @@ async fn review_lock_order_a_locked_move_takes_no_lock_for_a_child_that_came_lat
     let locked = try_lock_document_change(&mut tx, export, Some(sam), true, Some(f.profile()), &modes)
         .await?
         .context("the route's locks fit the move")?;
-    sqlx::query("update document set status = 'active', status_reason = null where id = $1")
-        .bind(child)
-        .execute(&f.db.pool)
-        .await?;
-    let mut writer = f.db.pool.begin().await?;
-    sqlx::query("select id from profile where id = $1 for update")
-        .bind(lucia)
-        .execute(&mut *writer)
-        .await?;
+    reactivate(&f, child).await?;
+    let writer = lock_profile_now(&f, lucia).await?;
     tokio::time::timeout(
         Duration::from_secs(5),
         ownhealth_ingest_pdf::assign_locked_document(
@@ -1411,6 +1530,49 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
     Ok(())
 }
 
+/// Only a row that a lock statement found is on record as held. A document that does not exist holds
+/// nothing, so a file lock after it is not refused; one that exists still closes the order. A profile
+/// that does not exist opens no profile gate: a file lock of that profile after a document is refused.
+#[tokio::test]
+#[cfg_attr(not(debug_assertions), ignore = "the lock order check runs in debug builds")]
+async fn review_lock_order_records_only_the_rows_it_locked() -> Result<()> {
+    use ownhealth_core::lock_set::{BlobMode, LockSet, RowMode, lock_blob};
+    use sqlx::Connection;
+    let f = Fixture::new().await?;
+    let mut tx = f.db.pool.begin().await?;
+    LockSet::new()
+        .document(Uuid::new_v4(), RowMode::Update)
+        .acquire(&mut tx)
+        .await?;
+    lock_blob(&mut tx, f.profile(), &"ea".repeat(32), BlobMode::Shared)
+        .await
+        .context("a file lock after a document that does not exist")?;
+    let document = f.document().await?;
+    LockSet::new()
+        .document(document, RowMode::Update)
+        .acquire(&mut tx)
+        .await?;
+    let mut attempt = (*tx).begin().await?;
+    let refused = lock_blob(&mut attempt, f.profile(), &"eb".repeat(32), BlobMode::Shared).await;
+    attempt.rollback().await?;
+    let error = refused.expect_err("a file lock after a document row must be refused");
+    assert!(error.to_string().contains("lock order: blob"), "{error:?}");
+    tx.rollback().await?;
+    // A profile the set names but the statement did not find is not held, so its gate stays shut.
+    let gone = Uuid::new_v4();
+    let mut tx = f.db.pool.begin().await?;
+    LockSet::new()
+        .profile(gone, RowMode::NoKeyUpdate)
+        .document(document, RowMode::Update)
+        .acquire(&mut tx)
+        .await?;
+    let refused = lock_blob(&mut tx, gone, &"ec".repeat(32), BlobMode::Shared).await;
+    tx.rollback().await?;
+    let error = refused.expect_err("a missing profile opened the profile gate");
+    assert!(error.to_string().contains("lock order: blob"), "{error:?}");
+    Ok(())
+}
+
 /// The copy lock is checked against the order before it waits: a removal asked after a document row is
 /// refused at once, even while a backup copies the files, and never waits for that backup while it holds
 /// the row.
@@ -1483,16 +1645,23 @@ async fn review_lock_order_a_plan_whose_copy_lock_is_refused_fails() -> Result<(
     let mut set = LockSet::new();
     set.copy(CopyLock::Try).document(document, RowMode::Update);
     let mut tx = f.db.pool.begin().await?;
-    let planned = match tokio::time::timeout(Duration::from_secs(5), lock_planned(&mut tx, &mut Fixed(set))).await {
-        Ok(planned) => planned,
-        Err(_) => {
-            // the backup lets go first, so the abandoned wait ends and the rollback can run
-            end_copy(&mut backup).await?;
-            tx.rollback().await.ok();
-            anyhow::bail!("the plan waited for the backup instead of refusing its copy lock");
-        }
-    };
+    let planned =
+        match tokio::time::timeout(Duration::from_secs(5), lock_planned(&mut tx, &mut Fixed(set.clone()))).await {
+            Ok(planned) => planned,
+            Err(_) => {
+                // the backup lets go first, so the abandoned wait ends and the rollback can run
+                end_copy(&mut backup).await?;
+                tx.rollback().await.ok();
+                anyhow::bail!("the plan waited for the backup instead of refusing its copy lock");
+            }
+        };
     let row_held = row_locked(&f.db.pool, document).await;
+    tx.rollback().await?;
+    // The same set taken directly: the acquisition answers that the copy lock was refused, and while
+    // its transaction is still open, the document row after it is not locked.
+    let mut tx = f.db.pool.begin().await?;
+    let direct = tokio::time::timeout(Duration::from_secs(5), set.acquire(&mut tx)).await;
+    let direct_row_held = row_locked(&f.db.pool, document).await;
     tx.rollback().await?;
     end_copy(&mut backup).await?;
     let error = match planned {
@@ -1501,6 +1670,12 @@ async fn review_lock_order_a_plan_whose_copy_lock_is_refused_fails() -> Result<(
     };
     assert!(error.to_string().contains("backup"), "{error:?}");
     assert!(!row_held?, "the refused plan left its document row locked");
+    let held = direct.map_err(|_| anyhow::anyhow!("the acquisition waited for the backup instead of refusing"))??;
+    assert!(!held.copy_free(), "the copy lock was taken while a backup copied");
+    assert!(
+        !direct_row_held?,
+        "the acquisition locked the document after its refused copy lock"
+    );
     Ok(())
 }
 
@@ -1509,7 +1684,7 @@ async fn review_lock_order_a_plan_whose_copy_lock_is_refused_fails() -> Result<(
 /// PostgreSQL's "current transaction is aborted".
 #[tokio::test]
 async fn review_lock_order_a_failed_lock_answers_its_own_error() -> Result<()> {
-    use ownhealth_core::lock_set::{RowMode, lock_profile};
+    use ownhealth_core::lock_set::{LockSet, RowMode, lock_profile};
     let f = Fixture::new().await?;
     let mut holder = f.db.pool.begin().await?;
     lock_profile(&mut holder, f.profile(), RowMode::Update).await?;
@@ -1522,5 +1697,26 @@ async fn review_lock_order_a_failed_lock_answers_its_own_error() -> Result<()> {
     holder.rollback().await?;
     let error = failed.expect_err("the profile row is held for update");
     assert!(lock_timed_out(&error), "the lock answered another error: {error:?}");
+    // The same in one set that takes a lock first and fails on a later one: the order record then has
+    // a lock to write, and still writes nothing into the aborted transaction.
+    let document = f.document().await?;
+    let mut holder = f.db.pool.begin().await?;
+    LockSet::new()
+        .document(document, RowMode::Update)
+        .acquire(&mut holder)
+        .await?;
+    let mut tx = f.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '200ms'")
+        .execute(&mut *tx)
+        .await?;
+    let failed = LockSet::new()
+        .profile(f.profile(), RowMode::KeyShare)
+        .document(document, RowMode::Share)
+        .acquire(&mut tx)
+        .await;
+    tx.rollback().await?;
+    holder.rollback().await?;
+    let error = failed.expect_err("the document row is held for update");
+    assert!(lock_timed_out(&error), "the set answered another error: {error:?}");
     Ok(())
 }

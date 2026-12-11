@@ -599,6 +599,14 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     } else {
         None
     };
+    // Nor does a token that may not read a sensitive document wait for one: the check below would
+    // drop it after the lock anyway.
+    if let Some(found) = &doc
+        && !perm.may_read_sensitive("read:documents_text")
+        && document_is_sensitive(&mut *call.conn, found.id).await?
+    {
+        doc = None;
+    }
     if let Some(found) = &doc {
         // A move can finish while this call waits. Re-read the active document and its owner
         // before resolving any rows and before the proposal acquires its review item lock.
@@ -1188,7 +1196,24 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     );
     let mut data = Map::new();
     data.insert("proposal_id".into(), json!(handle));
-    data.insert("status".into(), json!("queued_for_review"));
+    // A proposal a person reviewed while this retry ran is not queued: say how it was decided.
+    let reviewed: Option<String> = match settled {
+        Some(id) => sqlx::query_scalar("select status from review_item where id = $1")
+            .bind(id)
+            .fetch_optional(&mut *call.conn)
+            .await?
+            .filter(|status: &String| status != "open"),
+        None => None,
+    };
+    match &reviewed {
+        Some(status) => {
+            data.insert("status".into(), json!("already_reviewed"));
+            data.insert("review_status".into(), json!(status));
+        }
+        None => {
+            data.insert("status".into(), json!("queued_for_review"));
+        }
+    }
     data.insert("kind".into(), json!(kind));
     data.extend(out.shown);
     let base = call.rt.settings.base_url.trim_end_matches('/');
@@ -1196,7 +1221,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
         "review_url".into(),
         json!(format!("{base}/import-review?item={item_id}")),
     );
-    if existing.is_some() || settled.is_some() {
+    if existing.is_some() || (settled.is_some() && reviewed.is_none()) {
         data.insert("duplicate_of_open_proposal".into(), Value::Bool(true));
     }
     let mut a = Answer::new(data);

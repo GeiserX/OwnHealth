@@ -2571,6 +2571,15 @@ async fn transfer_lock_waiter(pool: &sqlx::PgPool, blocker: i32) -> anyhow::Resu
     .map_err(Into::into)
 }
 
+/// Roll the gate back unless the race already did. A race that stops early, on a failed check, must
+/// still let the requests the gate holds go on, or the test waits for them forever instead of failing.
+async fn open_gate(gate: &mut Option<sqlx::Transaction<'_, sqlx::Postgres>>) -> anyhow::Result<()> {
+    if let Some(gate) = gate.take() {
+        gate.rollback().await?;
+    }
+    Ok(())
+}
+
 /// Hold approval at a known query, then see whether the second decision can commit first.
 async fn staged_approval_race(
     a: &App,
@@ -2587,20 +2596,26 @@ async fn staged_approval_race(
     let accept = format!("/review/{proposal}/accept");
     let approving = a.post("alex", &accept, Some(json!({})));
     let competing = async {
-        let (approval_pid, query) = transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
-        anyhow::ensure!(query.starts_with(approval_query), "approval waited at {query}");
-        let deciding = a.post("alex", decision, Some(json!({"reason": "Duplicate upload"})));
-        tokio::pin!(deciding);
-        let (reply, blocked_at) = tokio::select! {
-            reply = &mut deciding => (Some(reply), None),
-            blocked = transfer_lock_waiter(&a.rt.pool, approval_pid) => (None, Some(blocked?.1)),
-        };
-        gate.rollback().await?;
-        let reply = match reply {
-            Some(reply) => reply,
-            None => deciding.await,
-        }?;
-        Ok::<_, anyhow::Error>((reply, blocked_at))
+        let mut gate = Some(gate);
+        let raced = async {
+            let (approval_pid, query) = transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
+            anyhow::ensure!(query.starts_with(approval_query), "approval waited at {query}");
+            let deciding = a.post("alex", decision, Some(json!({"reason": "Duplicate upload"})));
+            tokio::pin!(deciding);
+            let (reply, blocked_at) = tokio::select! {
+                reply = &mut deciding => (Some(reply), None),
+                blocked = transfer_lock_waiter(&a.rt.pool, approval_pid) => (None, Some(blocked?.1)),
+            };
+            open_gate(&mut gate).await?;
+            let reply = match reply {
+                Some(reply) => reply,
+                None => deciding.await,
+            }?;
+            Ok::<_, anyhow::Error>((reply, blocked_at))
+        }
+        .await;
+        open_gate(&mut gate).await?;
+        raced
     };
     let (approved, competing) = tokio::join!(approving, competing);
     let ((status, decision), blocked_at) = competing?;
@@ -2665,14 +2680,18 @@ async fn while_staged_approval_verifies<T>(
         .await?;
     let accept = format!("/review/{proposal}/accept");
     let competing = async {
-        let (_, query) = transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
-        anyhow::ensure!(
-            query.starts_with("select byte_offset, ciphertext"),
-            "approval waited at {query}"
-        );
-        let result = compete.await;
-        gate.rollback().await?;
-        result
+        let mut gate = Some(gate);
+        let raced = async {
+            let (_, query) = transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
+            anyhow::ensure!(
+                query.starts_with("select byte_offset, ciphertext"),
+                "approval waited at {query}"
+            );
+            compete.await
+        }
+        .await;
+        open_gate(&mut gate).await?;
+        raced
     };
     let (approval, competing) = tokio::join!(a.post("alex", &accept, Some(json!({}))), competing);
     Ok((approval?, competing?))
@@ -2924,9 +2943,14 @@ async fn staged_approval_commit_failure_removes_the_published_blob() -> R {
     let (gate, blocker) = fail_staged_approval_commit(&a).await?;
     let accept = format!("/review/{}/accept", queued.proposal_id);
     let observe = async {
-        let (_, query) = transfer_lock_waiter(&a.rt.pool, blocker).await?;
-        let published = a.rt.blobs.is_sealed(owner, &sha)?;
-        gate.rollback().await?;
+        let mut gate = Some(gate);
+        let seen = async {
+            let (_, query) = transfer_lock_waiter(&a.rt.pool, blocker).await?;
+            Ok::<_, anyhow::Error>((query, a.rt.blobs.is_sealed(owner, &sha)?))
+        }
+        .await;
+        open_gate(&mut gate).await?;
+        let (query, published) = seen?;
         anyhow::ensure!(query.eq_ignore_ascii_case("commit"), "approval waited at {query}");
         anyhow::ensure!(published, "approval reached COMMIT before publishing the blob");
         Ok::<_, anyhow::Error>(())
@@ -3054,13 +3078,17 @@ async fn staged_approval_rollback_keeps_a_blob_adopted_by_another_upload() -> R 
     let (gate, blocker) = fail_staged_approval_commit(&a).await?;
     let accept = format!("/review/{}/accept", queued.proposal_id);
     let adopt = async {
-        let (_, query) = transfer_lock_waiter(&a.rt.pool, blocker).await?;
-        anyhow::ensure!(query.eq_ignore_ascii_case("commit"), "approval waited at {query}");
-        anyhow::ensure!(a.rt.blobs.is_sealed(owner, &sha)?, "the provisional blob did not land");
-        // Ordinary upload producers may store before they obtain the database blob lock.
-        let adopted = a.rt.blobs.put_bytes(owner, &pdf);
-        gate.rollback().await?;
-        Ok::<_, anyhow::Error>(adopted?)
+        let mut gate = Some(gate);
+        let adopted = async {
+            let (_, query) = transfer_lock_waiter(&a.rt.pool, blocker).await?;
+            anyhow::ensure!(query.eq_ignore_ascii_case("commit"), "approval waited at {query}");
+            anyhow::ensure!(a.rt.blobs.is_sealed(owner, &sha)?, "the provisional blob did not land");
+            // Ordinary upload producers may store before they obtain the database blob lock.
+            Ok::<_, anyhow::Error>(a.rt.blobs.put_bytes(owner, &pdf)?)
+        }
+        .await;
+        open_gate(&mut gate).await?;
+        adopted
     };
     let (approved, adopted) = tokio::join!(a.post("alex", &accept, Some(json!({}))), adopt);
     assert_eq!(adopted?, sha);
@@ -3137,31 +3165,37 @@ async fn staged_approval_replays_when_two_verified_requests_queue_for_the_blob()
     let accept = format!("/review/{}/accept", queued.proposal_id);
     let approve = |who| a.post(who, &accept, Some(json!({})));
     let second = async {
-        let (_, query) = transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
-        anyhow::ensure!(
-            query.starts_with("select pg_advisory_xact_lock"),
-            "first approval waited at {query}"
-        );
-        let release = async {
-            // The second request waits for the first one's verification, before it spools a copy.
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                while approvals_waiting_to_verify(queued.proposal_id) != 1 {
-                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                }
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("the second approval did not wait for the first"))?;
-            let spools = std::fs::read_dir(a.rt.settings.blobs_path().join("tmp"))?
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with("copy-import-transfer-"))
-                .count();
-            anyhow::ensure!(spools == 1, "{spools} verification copies while one approval verified");
-            gate.rollback().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let (second, released) = tokio::join!(approve("sam"), release);
-        released?;
-        second
+        let mut gate = Some(gate);
+        let raced = async {
+            let (_, query) = transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
+            anyhow::ensure!(
+                query.starts_with("select pg_advisory_xact_lock"),
+                "first approval waited at {query}"
+            );
+            let release = async {
+                // The second request waits for the first one's verification, before it spools a copy.
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    while approvals_waiting_to_verify(queued.proposal_id) != 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("the second approval did not wait for the first"))?;
+                let spools = std::fs::read_dir(a.rt.settings.blobs_path().join("tmp"))?
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("copy-import-transfer-"))
+                    .count();
+                anyhow::ensure!(spools == 1, "{spools} verification copies while one approval verified");
+                open_gate(&mut gate).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (second, released) = tokio::join!(approve("sam"), release);
+            released?;
+            second
+        }
+        .await;
+        open_gate(&mut gate).await?;
+        raced
     };
     let (first, second) = tokio::join!(approve("alex"), second);
     let (status, body) = first?;
@@ -3388,6 +3422,46 @@ async fn reviewed_approval_does_not_reactivate_a_duplicate_hidden_from_the_propo
         a.count("select count(*) from import_transfer where document_id is not null")
             .await?,
         0
+    );
+    Ok(())
+}
+
+/// An approval that lands no file of its own, here because the duplicate is hidden from the proposer,
+/// settles its upload under the blob locks, as a rollback does: it never clears a marker that another
+/// approval of the same name has just made. While a backup copies the files, it leaves the settle to
+/// its job.
+#[tokio::test]
+async fn reviewed_approval_that_lands_no_file_settles_under_the_blob_locks() -> R {
+    use ownhealth_core::blobs::{end_copy, hold_for_copy};
+
+    let a = app().await?;
+    let pdf = glucose_pdf("LN-HIDDEN-SETTLE");
+    let (code, upload) = a
+        .upload("alex", &[("profile", "alex")], &[("synthetic.pdf", &pdf)])
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{upload}");
+    sqlx::query("update document set doc_type = 'lab_report', status = 'retracted', flags = '{\"sensitive\": 1}'")
+        .execute(&a.rt.pool)
+        .await?;
+    let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
+    let mut backup = a.rt.pool.acquire().await?;
+    hold_for_copy(&mut backup).await?;
+    let accept = format!("/review/{}/accept", queued.proposal_id);
+    let accepted = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        a.post("alex", &accept, Some(json!({}))),
+    )
+    .await;
+    let settles = a
+        .count("select count(*) from job where kind = 'blobs.settle_reviewed' and state = 'queued'")
+        .await;
+    end_copy(&mut backup).await?;
+    let (code, result) = accepted.map_err(|_| anyhow::anyhow!("the approval waited for the backup"))??;
+    assert_eq!(code, StatusCode::OK, "{result}");
+    assert_eq!(result["result_ids"], json!([]));
+    assert_eq!(
+        settles?, 1,
+        "the approval settled its upload without the blob locks while a backup copied"
     );
     Ok(())
 }
@@ -4195,38 +4269,44 @@ async fn staged_approval_waiting_for_its_turn_holds_no_connection() -> R {
     let accept = format!("/review/{}/accept", queued.proposal_id);
     let approve = |who| a.post(who, &accept, Some(json!({})));
     let second = async {
-        transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
-        // the first approval verifies, held at the gate; what it and the gate hold stays as it is
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let before = in_use();
-        let watch = async {
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                while approvals_waiting_to_verify(queued.proposal_id) != 1 {
-                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let mut gate = Some(gate);
+        let raced = async {
+            transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
+            // the first approval verifies, held at the gate; what it and the gate hold stays as it is
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let before = in_use();
+            let watch = async {
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    while approvals_waiting_to_verify(queued.proposal_id) != 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("the second approval did not wait for the first"))?;
+                // a connection the waiting request gave back may take a moment to return to the pool
+                let mut held = in_use();
+                for _ in 0..100 {
+                    if held <= before {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    held = in_use();
                 }
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("the second approval did not wait for the first"))?;
-            // a connection the waiting request gave back may take a moment to return to the pool
-            let mut held = in_use();
-            for _ in 0..100 {
-                if held <= before {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                held = in_use();
-            }
-            let extra = held.saturating_sub(before);
-            gate.rollback().await?;
-            anyhow::ensure!(
-                extra == 0,
-                "the approval waiting for its turn held {extra} connection(s)"
-            );
-            Ok::<_, anyhow::Error>(())
-        };
-        let (second, watched) = tokio::join!(approve("sam"), watch);
-        watched?;
-        second
+                let extra = held.saturating_sub(before);
+                open_gate(&mut gate).await?;
+                anyhow::ensure!(
+                    extra == 0,
+                    "the approval waiting for its turn held {extra} connection(s)"
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            let (second, watched) = tokio::join!(approve("sam"), watch);
+            watched?;
+            second
+        }
+        .await;
+        open_gate(&mut gate).await?;
+        raced
     };
     let (first, second) = tokio::join!(approve("alex"), second);
     let (status, body) = first?;

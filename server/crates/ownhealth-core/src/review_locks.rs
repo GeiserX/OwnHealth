@@ -611,7 +611,9 @@ impl LockPlan for ExportWithFiles<'_> {
                 set.blob(self.profile, sha, BlobMode::Shared);
             }
             let filed: Vec<Uuid> = sqlx::query_scalar(
-                "select id from document where profile_id = $1 and encode(blob_sha256, 'hex') = any($2) order by id",
+                // matches `document_profile_blob` (owner, digest), so the read is an index lookup per file
+                "select id from document where coalesce(profile_id, household_id) = $1 and profile_id = $1 \
+                 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) order by id",
             )
             .bind(self.profile)
             .bind(self.files)
@@ -1029,7 +1031,9 @@ impl LockPlan for UploadFiles<'_> {
     fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, BTreeSet<Uuid>> {
         Box::pin(async move {
             let documents: Vec<Uuid> = sqlx::query_scalar(
-                "select id from document where profile_id = $1 and encode(blob_sha256, 'hex') = any($2) order by id",
+                // matches `document_profile_blob` (owner, digest), so the read is an index lookup per file
+                "select id from document where coalesce(profile_id, household_id) = $1 and profile_id = $1 \
+                 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) order by id",
             )
             .bind(self.owner)
             .bind(self.hashes)

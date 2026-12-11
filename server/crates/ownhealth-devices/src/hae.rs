@@ -32,9 +32,11 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::error::{Error, Result};
+use ownhealth_core::lock_set::BlobMode;
 use ownhealth_core::sources::{RunOutcome, RunProblem, Source};
 use ownhealth_ingest_structured::apple_health::parse::parse_time;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
 use crate::store::{self, Conflict, Sample};
@@ -327,11 +329,18 @@ async fn import_push_in(
     if body.len() > MAX_BODY_BYTES {
         return Err(Error::Invalid("the push is larger than 50 MB".into()));
     }
-    let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
-    let (sha, _) = ownhealth_core::arrive::store_bytes(blobs, owner, body.to_vec()).await?;
+    let data = body.to_vec();
+    let (sha, data) = tokio::task::spawn_blocking(move || (hex::encode(Sha256::digest(&data)), data))
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("push hash task failed: {e}")))?;
     let item = format!("push:{sha}");
-    ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
     prune_pushes(&mut *conn, source, profile_id, &item).await?;
+    // The body's file lock, shared, before its file lands and held until this push commits: a removal
+    // of the same bytes that an earlier prune queued waits for this push's row and then keeps the file.
+    ownhealth_core::lock_set::lock_blob(&mut *conn, profile_id, &sha, BlobMode::Shared).await?;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
+    ownhealth_core::arrive::store_bytes(blobs, owner, data).await?;
+    ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
     let raw = body.to_vec();
     let parsed = tokio::task::spawn_blocking(move || parse(&raw))
         .await
