@@ -44,7 +44,7 @@ export const ca: Table = {
 	err_date_range: "La data de fi és anterior a la d'inici. Tria una fi igual o posterior a l'inici, o deixa-la buida.",
 	fam_onset_too_old: "L'edat d'inici ({onset}) és més gran que l'edat d'aquest familiar ({age}).",
 	err_onset_after_age: "Una edat d'inici és més gran que l'edat del familiar. Revisa l'any de naixement, l'edat en morir i les edats d'inici.",
-	i2_drug_covers: "La taula només té els {n} fàrmacs amb recomanacions gen–fàrmac de CPIC. Un fàrmac que no hi és no té aquí recomanacions gen–fàrmac. Això no diu res sobre si et convé.",
+	i2_drug_covers: "La taula coneix {n} fàrmacs. Un fàrmac que no hi és no rep aquí cap comprovació gen–fàrmac. Això no diu res sobre si et convé.",
 	i2_drug_near: "Noms semblants de la taula:",
 	bio_th_change: "Canviar",
 	bio_fix_t: "Corregir el valor del {date}",

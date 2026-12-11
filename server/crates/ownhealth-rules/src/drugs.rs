@@ -130,7 +130,8 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// What the drug table covers and the names closest to one it does not know: how many drugs it
-/// holds (each with CPIC gene-drug guidance), and up to three names, as written in the table (a
+/// knows (those with CPIC gene-drug guidance and the ones without, such as the FDA's CYP inhibitors,
+/// that a check still names), and up to three names, as written in the table (a
 /// generic or brand name in English or Spanish), that are one or two letters away or start the
 /// same way. One name per drug, nearest first.
 pub fn unknown_drug_help(pack: &Pack, name: &str) -> (usize, Vec<String>) {

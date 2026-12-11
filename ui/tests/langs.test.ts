@@ -174,3 +174,13 @@ test('a browser language the registry lacks reads the shared default, the server
 	assert.equal(pickLang(null, null, 'ja-JP'), BROWSER_DEFAULT);
 	assert.ok(isLang(BROWSER_DEFAULT));
 });
+
+// The drug table's count includes drugs without CPIC guidance (the FDA's CYP inhibitors, piperine):
+// the "not in the table" note says how many drugs it knows, never that each has CPIC guidance.
+test('the unknown-drug note counts every drug the table knows, not only CPIC ones', () => {
+	for (const l of LANGS) {
+		const w = (l.table as Record<string, string>).i2_drug_covers;
+		assert.ok(w?.includes('{n}'), `${l.code}: no count`);
+		assert.ok(!/CPIC/.test(w), `${l.code}: calls every drug in the table a CPIC drug`);
+	}
+});

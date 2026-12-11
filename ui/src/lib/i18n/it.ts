@@ -44,7 +44,7 @@ export const it: Table = {
 	err_date_range: "La data di fine è precedente a quella di inizio. Scegli una fine uguale o successiva all'inizio, o lasciala vuota.",
 	fam_onset_too_old: "L'età di esordio ({onset}) supera l'età di questo familiare ({age}).",
 	err_onset_after_age: "Un'età di esordio supera l'età del familiare. Controlla l'anno di nascita, l'età al decesso e le età di esordio.",
-	i2_drug_covers: "La tabella contiene solo i {n} farmaci con raccomandazioni gene–farmaco del CPIC. Un farmaco che non c'è non ha qui raccomandazioni gene–farmaco. Questo non dice nulla sul fatto che sia adatto a te.",
+	i2_drug_covers: "La tabella conosce {n} farmaci. Un farmaco che non c'è non riceve qui alcun controllo gene–farmaco. Questo non dice nulla sul fatto che sia adatto a te.",
 	i2_drug_near: "Nomi simili nella tabella:",
 	bio_th_change: "Modifica",
 	bio_fix_t: "Correggi il valore del {date}",

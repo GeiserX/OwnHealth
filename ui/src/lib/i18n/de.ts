@@ -44,7 +44,7 @@ export const de: Table = {
 	err_date_range: "Das Enddatum liegt vor dem Startdatum. Wähle ein Ende am oder nach dem Start, oder lass es leer.",
 	fam_onset_too_old: "Das Alter bei Beginn ({onset}) ist höher als das Alter dieses Angehörigen ({age}).",
 	err_onset_after_age: "Ein Alter bei Beginn ist höher als das Alter des Angehörigen. Prüfe Geburtsjahr, Sterbealter und das Alter bei Beginn.",
-	i2_drug_covers: "Die Tabelle enthält nur die {n} Arzneimittel mit Gen-Arzneimittel-Empfehlungen von CPIC. Ein Arzneimittel außerhalb hat hier keine Gen-Arzneimittel-Empfehlung. Das sagt nichts darüber, ob es zu dir passt.",
+	i2_drug_covers: "Die Tabelle kennt {n} Arzneimittel. Ein Arzneimittel außerhalb bekommt hier keine Gen-Arzneimittel-Prüfung. Das sagt nichts darüber, ob es zu dir passt.",
 	i2_drug_near: "Ähnliche Namen in der Tabelle:",
 	bio_th_change: "Ändern",
 	bio_fix_t: "Den Wert vom {date} korrigieren",

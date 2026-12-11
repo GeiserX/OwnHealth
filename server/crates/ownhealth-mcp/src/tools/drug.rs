@@ -94,8 +94,9 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
                     ToolError::fix(
                         "drug_unknown",
                         format!(
-                            "'{drug}' is not in the drug table. The table holds the {drug_count} drugs with CPIC \
-                             gene-drug guidance; a drug outside it has no gene-drug guidance here."
+                            "'{drug}' is not in the drug table, which knows {drug_count} drugs: those with CPIC \
+                             gene-drug guidance and others a check can name, such as the FDA's CYP inhibitors. A drug \
+                             outside it gets no gene-drug check here."
                         ),
                         format!(
                             "{near}Use the generic name (for example atorvastatin) or its RxNorm id (RxNorm:83367)."
