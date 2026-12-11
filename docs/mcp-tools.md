@@ -38,16 +38,16 @@ Each token carries its own language (`es`, `en`), unit preference (`as_reported`
 
 | Scope | What it opens | Tools |
 |---|---|---|
-| `read:summary` | Status snapshot, profile list, freshness | `get_health_status` |
-| `read:labs` | Lab results | `search_observations`, `get_trend`, `check_drug` (labs part) |
-| `read:vitals` | Blood pressure, weight, temperature | `search_observations`, `get_trend` |
-| `read:wearables` | Wearable rollups | `search_observations`, `get_trend` |
-| `read:records` | Conditions, medications, allergies, document metadata | `check_drug` (medications part), `get_source` |
-| `read:genome` | Curated genome findings | `get_genome_findings`, `check_drug` (PGx part) |
+| `read:summary` | Status snapshot, profile list, freshness | `get_health_status`, `list_profiles`, `get_source` |
+| `read:labs` | Lab results | `search_observations`, `get_trend`, `list_records`, `get_timeline`, `list_documents`, `check_drug` (labs part), `get_source` |
+| `read:vitals` | Blood pressure, weight, temperature | `search_observations`, `get_trend`, `list_records`, `get_source` |
+| `read:wearables` | Wearable rollups | `get_wearables`, `search_observations`, `get_trend`, `list_records`, `list_documents`, `get_source` |
+| `read:records` | Conditions, medications, allergies, family history, document metadata | `list_records`, `get_timeline`, `get_family_history`, `list_documents`, `check_drug` (medications part), `get_source` |
+| `read:genome` | Curated genome findings | `get_genome_findings`, `list_genome_comparisons`, `check_drug` (PGx part), `get_source` |
 | `read:genome_raw` | One position at a time from the VCF | `lookup_variant`, together with `read:genome` |
 | `read:sensitive` | Mental, reproductive and sexual health facts | widens every read tool |
 | `read:documents_text` | Raw text from documents | `get_source` with `include_text`; `get_document_page` together with `write:propose` |
-| `write:propose` | Proposals to the review queue | `propose`, `list_pending_documents` |
+| `write:propose` | Proposals to the review queue | `propose`, `list_pending_documents`; `propose_change` with any read scope; the reviewed import tools with `read:records` |
 
 `tools/list` shows only the tools the token's scopes allow. A token without `read:genome` sees no genome tool and no genome fact anywhere. On a family member's profile, the token gets what both the token and your grant on that profile allow, minus any category that person locked.
 
@@ -83,7 +83,9 @@ Every tool returns `structuredContent` plus a text block with the same facts, on
 
 ## Tools
 
-All tools take `profile` (a slug such as `alex`, or `me`), except `get_source` and `get_document_page`, which take an id. Writes use `propose`, `propose_change` or the reviewed import tools below.
+Start with `list_profiles`: it takes no `profile` and names every profile the token may read. Every other tool takes `profile`, except `get_source` and `get_document_page`, which take an id. In full and pseudonymous mode `profile` is a slug such as `alex`, or `me`; in minimal mode it is the `profile_…` handle `list_profiles` returns, and slugs are refused. With no `profile`, a tool that allows it uses the token's default profile. Writes use `propose`, `propose_change` or the reviewed import tools below.
+
+A typical correction runs read, correct, review, retry: `list_records` with `kind` and `id` gives the record's `id` and `version`; `propose_change` with `op: "correct"`, `target: {id, version}`, the changed `fields`, a `reason` and a fresh UUID `request_id` queues it; a person accepts or rejects it in Import & review; if the response is lost, the same call with the same `request_id` returns the first answer, and a changed call with that id is refused.
 
 ### get_health_status
 
@@ -350,6 +352,34 @@ A `medication` payload is `{action: "start"|"stop"|"change", name, kind?: "medic
 },
 "limitations": ["Nothing is saved until a person confirms it in the review queue."]
 ```
+
+### list_profiles
+
+The profiles the token may read with `read:summary`, each with its age band, relationship, freshness by data type and a source citation. It takes no `profile`. In minimal mode each profile is named by an opaque `profile_…` handle, the only name the other tools accept for it there.
+
+### list_records
+
+Clinical records, observations, appointments and supplement plans of one profile, with their revisions and source citations. Pass `kind` (for example `condition`, `medication`, `observation`), and `id` to read one record with its history; `from` and `to` narrow by date. Each record carries the `id` and `version` that `propose_change` needs. Needs the read scope of the kind: `read:records` for clinical records, `read:labs`, `read:vitals` or `read:wearables` for observations of that category. `limit` and `cursor` page the list.
+
+### propose_change
+
+Queue a new record (`op: "add"`), a correction (`op: "correct"`, with `target: {id, version}` and only the fields that change) or a retraction (`op: "retract"`) for a person to review. Every call needs `record_kind`, a UUID `request_id` and, on a correction or retraction, a `reason`. A new record needs the fields that kind cannot do without. Nothing changes until a person accepts it in Import & review. Needs `write:propose` and the read scope of the record kind on the profile.
+
+### get_timeline
+
+Dated events of one profile: lab draws, conditions, medications, immunizations, procedures, visits, imaging studies and documents, each with its source citation and the handle of the record behind it. Filter with `from`, `to` and `kinds`; `limit` and `cursor` page it. Events are derived views: read or correct the record by its handle. Lab events need `read:labs` and the other events `read:records`; vitals and wearable data are read with `search_observations` and `get_wearables`.
+
+### get_family_history
+
+A profile's family history: relatives (`view: "relatives"`), the parent-link pedigree, or derived clinical family patterns. `staged_evidence` finds files uploaded for an ancestor. Sensitive branches and evidence need `read:sensitive`. Needs `read:records`; changes go through `propose_change` with a family record kind.
+
+### get_wearables
+
+Daily rollups of a profile's wearable metrics between `from` and `to`: with `view: "summary"` the latest value and coverage of every metric, with `view: "series"` and a `metric` one metric's daily series. Days from vendors whose terms keep their data from AI agents are counted in `withheld.vendor_terms` and never shown. Needs `read:wearables`.
+
+### list_genome_comparisons
+
+ClinVar comparison coverage by genome dataset, or the visible ClinVar change events of a profile (`view`). Each entry names the releases compared and the facts release in use. Needs `read:genome`.
 
 ## Errors
 
