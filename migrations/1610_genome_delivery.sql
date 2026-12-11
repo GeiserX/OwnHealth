@@ -12,6 +12,10 @@
 --                leaves the owner's app
 --   unavailable  reported by the supplier, not available to this install
 -- Only the lifecycle and the result of the last integrity check ever change on an asset.
+--
+-- Deliveries, assets and dataset links share one point-in-time rule (`lifecycle::visible_sql`): a row
+-- is valid at T when it was recorded by T and had not left the current view (`superseded_at`) by T.
+-- So every revision, retraction and unlink sets `superseded_at`, and links are retired, never deleted.
 
 create table genome_delivery (
   id uuid primary key default gen_random_uuid(),
@@ -65,6 +69,7 @@ create table genome_asset (
   verified_at timestamptz,
   status text not null default 'current' check (status in ('current', 'retracted')),
   status_reason text,
+  superseded_at timestamptz,                                     -- when it was retracted
   src_id text not null references src,
   recorded_at timestamptz not null default now(),
   check (
@@ -80,7 +85,7 @@ create index on genome_asset (profile_id, delivery_id);
 
 create function oh_genome_asset_guard() returns trigger language plpgsql as $$
 declare
-  open_cols text[] := array['status', 'status_reason', 'verification_state', 'verified_at'];
+  open_cols text[] := array['status', 'status_reason', 'superseded_at', 'verification_state', 'verified_at'];
 begin
   if (to_jsonb(new) - open_cols) is distinct from (to_jsonb(old) - open_cols) then
     raise exception 'genome assets are immutable: retract the asset and add a new one'
@@ -90,8 +95,9 @@ begin
     raise exception 'lifecycle transition % -> % not allowed (table genome_asset)', old.status, new.status
       using errcode = 'check_violation';
   end if;
-  if new.status_reason is distinct from old.status_reason and new.status is not distinct from old.status then
-    raise exception 'status_reason changes only with the lifecycle (table genome_asset)'
+  if (new.status_reason is distinct from old.status_reason or new.superseded_at is distinct from old.superseded_at)
+     and new.status is not distinct from old.status then
+    raise exception 'status_reason and superseded_at change only with the lifecycle (table genome_asset)'
       using errcode = 'check_violation';
   end if;
   return new;
@@ -100,10 +106,17 @@ create trigger genome_asset_immutable before update on genome_asset
   for each row execute function oh_genome_asset_guard();
 
 create table genome_delivery_dataset (
+  id uuid primary key default gen_random_uuid(),
   delivery_id uuid not null references genome_delivery,          -- the delivery's lineage_id
   dataset_id uuid not null references genome_dataset,
   profile_id uuid not null references profile,
   src_id text not null references src,
-  linked_at timestamptz not null default now(),
-  primary key (delivery_id, dataset_id));
-create index on genome_delivery_dataset (profile_id);
+  status text not null default 'current' check (status in ('current', 'retracted')),
+  status_reason text,
+  superseded_at timestamptz,                                     -- when the link was removed
+  recorded_at timestamptz not null default now());
+create unique index genome_delivery_dataset_one_current on genome_delivery_dataset (delivery_id, dataset_id)
+  where status = 'current';
+create index on genome_delivery_dataset (profile_id, delivery_id);
+create trigger genome_delivery_dataset_lifecycle before update on genome_delivery_dataset
+  for each row execute function oh_clinical_lifecycle_guard();

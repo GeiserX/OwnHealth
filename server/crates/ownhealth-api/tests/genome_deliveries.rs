@@ -295,3 +295,36 @@ async fn a_caregiver_without_genome_access_sees_nothing() -> R {
     assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_guardian_manages_deliveries_only_while_the_profile_is_a_minors() -> R {
+    let e = env().await?;
+    let body = json!({"manifest": manifest().to_string()});
+    let (status, list) = e.get("alex", "/api/profiles/lucia/genome/deliveries").await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["can_manage"], true, "{list}");
+    let (status, review) = e
+        .post(
+            "alex",
+            true,
+            "/api/profiles/lucia/genome/deliveries/review",
+            body.clone(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{review}");
+
+    // the same guardian grant once Lucía is an adult: reads, never records
+    sqlx::query("update profile set birth_date = '1990-01-01' where id = $1")
+        .bind(e.fam.profile("lucia"))
+        .execute(&e.db.pool)
+        .await?;
+    let (status, list) = e.get("alex", "/api/profiles/lucia/genome/deliveries").await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["can_manage"], false, "{list}");
+    assert_eq!(list["roots"], json!([]));
+    let (status, out) = e
+        .post("alex", true, "/api/profiles/lucia/genome/deliveries/review", body)
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    Ok(())
+}

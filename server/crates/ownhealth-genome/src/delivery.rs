@@ -215,7 +215,9 @@ pub struct DeliveryFields {
     pub source_ref: Option<String>,
 }
 
-fn bounded(field: &str, value: &str, max: usize) -> Result<String> {
+/// The one check of a delivery or file text field, from a manifest, the owner or an agent's proposal:
+/// 1 to `max` characters of plain text (no control character), trimmed.
+pub fn bounded(field: &str, value: &str, max: usize) -> Result<String> {
     let v = value.trim();
     if v.is_empty() || v.chars().count() > max || v.chars().any(char::is_control) {
         return Err(Error::Invalid(format!(
@@ -225,7 +227,8 @@ fn bounded(field: &str, value: &str, max: usize) -> Result<String> {
     Ok(v.to_string())
 }
 
-fn optional(field: &str, value: Option<&str>, max: usize) -> Result<Option<String>> {
+/// [`bounded`] for an optional field: absent or blank is None.
+pub fn optional(field: &str, value: Option<&str>, max: usize) -> Result<Option<String>> {
     value
         .filter(|v| !v.trim().is_empty())
         .map(|v| bounded(field, v, max))
@@ -330,6 +333,24 @@ pub fn check_relative_path(path: &str) -> Result<&str> {
         return Err(bad());
     }
     Ok(path)
+}
+
+/// The longest `location_ref` the database keeps (`genome_asset.location_ref`).
+pub const LOCATION_REF_MAX: usize = 1024;
+
+/// The `location_ref` of a file under a root, `<root>:<relative path>`, checked once for every caller:
+/// a path relative to its root, and at most [`LOCATION_REF_MAX`] characters with the root's name.
+pub fn location_ref(root: &str, path: &str) -> Result<String> {
+    check_relative_path(path)?;
+    let at = format!("{root}:{path}");
+    let n = at.chars().count();
+    if root.is_empty() || root.contains(':') || root.chars().any(char::is_control) || n > LOCATION_REF_MAX {
+        return Err(Error::Invalid(format!(
+            "location.root and location.path together are at most {} characters",
+            LOCATION_REF_MAX - 1
+        )));
+    }
+    Ok(at)
 }
 
 /// The stable opaque id of a file under a root: the same root and path always give the same id, and
@@ -437,7 +458,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
             )));
         }
         if let Some(loc) = &f.location {
-            check_relative_path(&loc.path)?;
+            location_ref(&loc.root, &loc.path)?;
             if f.size.is_none() || f.sha256.is_none() {
                 return Err(Error::Invalid(format!(
                     "files[{}] has a location, so it needs size and sha256 to be checked",
@@ -586,7 +607,7 @@ pub async fn review_manifest(
                 }),
                 Some(root) => {
                     r.storage = "reference";
-                    r.location_ref = Some(format!("{}:{}", loc.root, loc.path));
+                    r.location_ref = Some(location_ref(&loc.root, &loc.path)?);
                     let size = crate::delivery_verify::file_size(root, &loc.path).await;
                     r.found = Some(size.is_some());
                     r.size_matches = size.map(|s| Some(s as i64) == f.size);
@@ -685,14 +706,28 @@ impl Writer {
     }
 }
 
-/// Link datasets to a delivery lineage, replacing its links. Each must be a dataset of the profile
-/// that is not retracted.
+/// The database clock (the transaction's start): one instant for every row a write touches, so a
+/// revision leaves the current view exactly when its successor enters it.
+async fn db_now(conn: &mut PgConnection) -> Result<DateTime<Utc>> {
+    Ok(sqlx::query_scalar("select now()").fetch_one(conn).await?)
+}
+
+/// The one point-in-time rule of every delivery read: rows of `alias` valid at the timestamptz bind
+/// `param`, or the current rows when it is null. Deliveries, files and dataset links all follow it.
+fn valid_at(alias: &str, param: &str) -> String {
+    ownhealth_core::lifecycle::visible_sql(alias, param)
+}
+
+/// Link datasets to a delivery lineage, replacing its links as of `at`: a link no longer wanted is
+/// retired (kept for reads as of an earlier time), a new one recorded. Each must be a dataset of the
+/// profile that is not retracted.
 pub async fn set_dataset_links(
     conn: &mut PgConnection,
     profile_id: Uuid,
     lineage: Uuid,
     dataset_ids: &[Uuid],
     src_id: &str,
+    at: DateTime<Utc>,
 ) -> Result<()> {
     let ok: i64 = sqlx::query_scalar(
         "select count(*) from genome_dataset where id = any($1) and profile_id = $2 and status <> 'retracted'",
@@ -707,42 +742,51 @@ pub async fn set_dataset_links(
             "dataset_ids names a genome dataset this profile does not have".into(),
         ));
     }
-    sqlx::query("delete from genome_delivery_dataset where delivery_id = $1 and profile_id = $2")
-        .bind(lineage)
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
-    for id in wanted {
-        sqlx::query(
-            "insert into genome_delivery_dataset (delivery_id, dataset_id, profile_id, src_id) values ($1, $2, $3, $4)",
-        )
-        .bind(lineage)
-        .bind(id)
-        .bind(profile_id)
-        .bind(src_id)
-        .execute(&mut *conn)
-        .await?;
-    }
+    let wanted: Vec<Uuid> = wanted.into_iter().collect();
+    sqlx::query(
+        "update genome_delivery_dataset set status = 'retracted', status_reason = 'unlinked', superseded_at = $4 \
+         where delivery_id = $1 and profile_id = $2 and status = 'current' and not (dataset_id = any($3))",
+    )
+    .bind(lineage)
+    .bind(profile_id)
+    .bind(&wanted)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into genome_delivery_dataset (delivery_id, dataset_id, profile_id, src_id, recorded_at) \
+         select $1, x, $3, $4, $5 from unnest($2::uuid[]) x where not exists (select 1 from genome_delivery_dataset l \
+         where l.delivery_id = $1 and l.dataset_id = x and l.status = 'current')",
+    )
+    .bind(lineage)
+    .bind(&wanted)
+    .bind(profile_id)
+    .bind(src_id)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
+/// Insert one revision. `prior`: the lineage and the revision this one supersedes (none for a first
+/// revision, whose id is its lineage).
 async fn insert_delivery(
     conn: &mut PgConnection,
     profile_id: Uuid,
     fields: &DeliveryFields,
-    lineage: Option<Uuid>,
-    supersedes: Option<Uuid>,
+    prior: Option<(Uuid, Uuid)>,
     manifest: Option<&str>,
     src_id: &str,
+    at: DateTime<Utc>,
 ) -> Result<Uuid> {
     let id = Uuid::new_v4();
     sqlx::query(
         "insert into genome_delivery (id, lineage_id, profile_id, sample_id, assay, supplier, build, received_on, \
-         received_precision, revision, source_ref, manifest_sha256, supersedes, src_id) \
-         values ($1, coalesce($2, $1), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+         received_precision, revision, source_ref, manifest_sha256, supersedes, src_id, recorded_at) \
+         values ($1, coalesce($2, $1), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(id)
-    .bind(lineage)
+    .bind(prior.map(|(lineage, _)| lineage))
     .bind(profile_id)
     .bind(&fields.sample_id)
     .bind(&fields.assay)
@@ -753,8 +797,9 @@ async fn insert_delivery(
     .bind(&fields.revision)
     .bind(&fields.source_ref)
     .bind(manifest)
-    .bind(supersedes)
+    .bind(prior.map(|(_, old)| old))
     .bind(src_id)
+    .bind(at)
     .execute(&mut *conn)
     .await?;
     Ok(id)
@@ -769,9 +814,10 @@ pub async fn add_delivery(
     writer: &Writer,
 ) -> Result<(Uuid, String)> {
     let fields = fields.validate()?;
+    let at = db_now(&mut *conn).await?;
     let src = writer.src(&mut *conn, profile_id, "").await?;
-    let id = insert_delivery(&mut *conn, profile_id, &fields, None, None, None, &src).await?;
-    set_dataset_links(&mut *conn, profile_id, id, dataset_ids, &src).await?;
+    let id = insert_delivery(&mut *conn, profile_id, &fields, None, None, &src, at).await?;
+    set_dataset_links(&mut *conn, profile_id, id, dataset_ids, &src, at).await?;
     Ok((id, src))
 }
 
@@ -810,11 +856,13 @@ pub async fn correct_delivery(
     if old.id != revision_id {
         return Err(Error::Lifecycle("This delivery changed since it was read.".into()));
     }
+    let at = db_now(&mut *conn).await?;
     sqlx::query(
-        "update genome_delivery set status = 'superseded', status_reason = $2, superseded_at = now() where id = $1",
+        "update genome_delivery set status = 'superseded', status_reason = $2, superseded_at = $3 where id = $1",
     )
     .bind(old.id)
     .bind(reason)
+    .bind(at)
     .execute(&mut *conn)
     .await?;
     let src = writer.src(&mut *conn, profile_id, "").await?;
@@ -822,19 +870,20 @@ pub async fn correct_delivery(
         &mut *conn,
         profile_id,
         &fields,
-        Some(lineage),
-        Some(old.id),
+        Some((lineage, old.id)),
         old.manifest_sha256.as_deref(),
         &src,
+        at,
     )
     .await?;
     if let Some(ids) = dataset_ids {
-        set_dataset_links(&mut *conn, profile_id, lineage, ids, &src).await?;
+        set_dataset_links(&mut *conn, profile_id, lineage, ids, &src, at).await?;
     }
     Ok((id, src))
 }
 
-/// Retract the current revision of a delivery (by any revision id of it).
+/// Retract a delivery by the id of its current revision (`revision_id`); an older revision's id is
+/// `Error::Lifecycle`, as for a correction. It leaves the current view now (`superseded_at`).
 pub async fn retract_delivery(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -842,7 +891,7 @@ pub async fn retract_delivery(
     reason: &str,
 ) -> Result<()> {
     let n = sqlx::query(
-        "update genome_delivery set status = 'retracted', status_reason = $3 \
+        "update genome_delivery set status = 'retracted', status_reason = $3, superseded_at = now() \
          where id = $1 and profile_id = $2 and status = 'current'",
     )
     .bind(revision_id)
@@ -886,7 +935,8 @@ impl NewAsset {
 }
 
 /// Add one asset to a current delivery lineage. A parent must be a current asset of the same
-/// delivery; a document must be an active document of the profile holding exactly these bytes.
+/// delivery; a document must be an active document of the profile holding exactly these bytes, and a
+/// dataset file a file of a genome dataset of the profile (not retracted) holding exactly these bytes.
 pub async fn add_asset(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -896,6 +946,14 @@ pub async fn add_asset(
 ) -> Result<Uuid> {
     if !ROLES.contains(&asset.role.as_str()) {
         return Err(Error::Invalid(format!("role is one of {ROLES:?}")));
+    }
+    let label = optional("label", asset.label.as_deref(), 200)?;
+    let pipeline_version = optional("pipeline_version", asset.pipeline_version.as_deref(), 120)?;
+    let reference_version = optional("reference_version", asset.reference_version.as_deref(), 120)?;
+    if asset.document_id.is_some() && asset.dataset.is_some() {
+        return Err(Error::Invalid(
+            "a file is held by a document or a dataset, not both".into(),
+        ));
     }
     if asset.sha256.as_deref().is_some_and(|s| !is_sha256_hex(s)) || asset.byte_size.is_some_and(|s| s < 0) {
         return Err(Error::Invalid(
@@ -939,12 +997,35 @@ pub async fn add_asset(
             return Err(Error::Invalid("sha256 differs from the document's bytes".into()));
         }
     }
+    if let Some((dataset, file)) = &asset.dataset {
+        let column = DATASET_FILES
+            .iter()
+            .find(|(f, _)| f == file)
+            .map(|(_, c)| *c)
+            .ok_or_else(|| Error::Invalid(format!("dataset_file is one of {:?}", DATASET_FILES.map(|(f, _)| f))))?;
+        let sha = asset
+            .sha256
+            .as_deref()
+            .ok_or_else(|| Error::Invalid("a stored file needs size and sha256".into()))?;
+        let bytes = hex::decode(sha).map_err(|e| Error::Invalid(e.to_string()))?;
+        let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select exists (select 1 from genome_dataset where id = $1 and profile_id = $2 \
+             and status <> 'retracted' and {column} = $3)"
+        )))
+        .bind(dataset)
+        .bind(profile_id)
+        .bind(&bytes)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !held {
+            return Err(Error::Invalid(
+                "dataset names no genome dataset file of this profile with these bytes".into(),
+            ));
+        }
+    }
     let storage = asset.storage();
     let (storage_id, location_ref) = match &asset.location {
-        Some((root, path)) if storage == "reference" => {
-            check_relative_path(path)?;
-            (Some(storage_id(root, path)), Some(format!("{root}:{path}")))
-        }
+        Some((root, path)) if storage == "reference" => (Some(storage_id(root, path)), Some(location_ref(root, path)?)),
         _ => (None, None),
     };
     if storage != "unavailable" && (asset.byte_size.is_none() || asset.sha256.is_none()) {
@@ -958,7 +1039,7 @@ pub async fn add_asset(
     .bind(lineage)
     .bind(profile_id)
     .bind(&asset.role)
-    .bind(&asset.label)
+    .bind(&label)
     .bind(asset.parent_asset_id)
     .bind(asset.byte_size)
     .bind(&asset.sha256)
@@ -968,8 +1049,8 @@ pub async fn add_asset(
     .bind(asset.dataset.as_ref().map(|(_, f)| f.as_str()))
     .bind(storage_id)
     .bind(location_ref)
-    .bind(&asset.pipeline_version)
-    .bind(&asset.reference_version)
+    .bind(&pipeline_version)
+    .bind(&reference_version)
     .bind(src_id)
     .fetch_one(&mut *conn)
     .await?;
@@ -998,7 +1079,7 @@ pub async fn queue_verify(conn: &mut PgConnection, profile_id: Uuid, asset_id: U
 /// Retract one asset. Its row and checksum stay for the record.
 pub async fn retract_asset(conn: &mut PgConnection, profile_id: Uuid, asset_id: Uuid, reason: &str) -> Result<()> {
     let n = sqlx::query(
-        "update genome_asset set status = 'retracted', status_reason = $3 \
+        "update genome_asset set status = 'retracted', status_reason = $3, superseded_at = now() \
          where id = $1 and profile_id = $2 and status = 'current'",
     )
     .bind(asset_id)
@@ -1038,18 +1119,19 @@ pub async fn import_manifest(
     }
     let m = parse_manifest(bytes)?;
     let writer = Writer::person(actor_user, format!("genome-delivery:{}", review.manifest_sha256));
+    let at = db_now(&mut *conn).await?;
     let src = writer.src(&mut *conn, profile_id, "").await?;
     let lineage = insert_delivery(
         &mut *conn,
         profile_id,
         &review.delivery,
         None,
-        None,
         Some(&review.manifest_sha256),
         &src,
+        at,
     )
     .await?;
-    set_dataset_links(&mut *conn, profile_id, lineage, dataset_ids, &src).await?;
+    set_dataset_links(&mut *conn, profile_id, lineage, dataset_ids, &src, at).await?;
     let mut ids: BTreeMap<String, Uuid> = BTreeMap::new();
     for i in parent_order(&m.files)? {
         let f = &review.files[i];
@@ -1208,18 +1290,19 @@ pub const ASSET_COLUMNS: &str = "a.id, a.delivery_id, a.profile_id, a.role, a.la
      a.src_id, a.recorded_at, exists (select 1 from job j where j.kind = 'genome.verify_asset' \
      and j.state in ('queued', 'running') and j.dedupe_key = 'genome.verify_asset:' || a.id::text) as checking";
 
-/// The current deliveries of a profile (newest first) with their current assets (in [`ROLES`] order) and
-/// linked datasets, each asset kept or counted by [`asset_withheld`]. `cutoff`: only what was recorded by then.
+/// The deliveries of a profile (newest first) with their assets (in [`ROLES`] order) and linked
+/// datasets, each asset kept or counted by [`asset_withheld`]. Without `cutoff` the current ones; with
+/// it, the revision, files and links valid at that time ([`valid_at`]), as the profile stood then.
 pub async fn catalogue(
     conn: &mut PgConnection,
     profile_id: Uuid,
     gate: &Gate,
     cutoff: Option<DateTime<Utc>>,
 ) -> Result<Catalogue> {
-    let rows: Vec<DeliveryRow> = sqlx::query_as(
-        "select * from genome_delivery where profile_id = $1 and status = 'current' \
-         and ($2::timestamptz is null or recorded_at <= $2) order by recorded_at desc, id",
-    )
+    let rows: Vec<DeliveryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select * from genome_delivery d where d.profile_id = $1 and {} order by d.recorded_at desc, d.id",
+        valid_at("d", "$2")
+    )))
     .bind(profile_id)
     .bind(cutoff)
     .fetch_all(&mut *conn)
@@ -1227,8 +1310,8 @@ pub async fn catalogue(
     let lineages: Vec<Uuid> = rows.iter().map(|r| r.lineage_id).collect();
     let assets: Vec<AssetRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {ASSET_COLUMNS} from genome_asset a where a.profile_id = $1 and a.delivery_id = any($2) \
-         and a.status = 'current' and ($3::timestamptz is null or a.recorded_at <= $3) \
-         order by array_position($4::text[], a.role), a.recorded_at, a.id"
+         and {} order by array_position($4::text[], a.role), a.recorded_at, a.id",
+        valid_at("a", "$3")
     )))
     .bind(profile_id)
     .bind(&lineages)
@@ -1236,21 +1319,25 @@ pub async fn catalogue(
     .bind(&ROLES[..])
     .fetch_all(&mut *conn)
     .await?;
-    let links: Vec<LinkedDataset> = sqlx::query_as(
+    let links: Vec<LinkedDataset> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select l.delivery_id, d.id, d.assay, d.build, d.status, d.imported_at, d.src_id \
          from genome_delivery_dataset l join genome_dataset d on d.id = l.dataset_id and d.profile_id = l.profile_id \
-         where l.profile_id = $1 and l.delivery_id = any($2) and d.status <> 'retracted' order by d.imported_at desc, d.id",
-    )
+         where l.profile_id = $1 and l.delivery_id = any($2) and {} and d.status <> 'retracted' \
+         and ($3::timestamptz is null or d.imported_at <= $3) order by d.imported_at desc, d.id",
+        valid_at("l", "$3")
+    )))
     .bind(profile_id)
     .bind(&lineages)
+    .bind(cutoff)
     .fetch_all(&mut *conn)
     .await?;
     let revisions: Vec<(Uuid, i64)> = sqlx::query_as(
         "select lineage_id, count(*) from genome_delivery where profile_id = $1 and lineage_id = any($2) \
-         group by lineage_id",
+         and ($3::timestamptz is null or recorded_at <= $3) group by lineage_id",
     )
     .bind(profile_id)
     .bind(&lineages)
+    .bind(cutoff)
     .fetch_all(&mut *conn)
     .await?;
     let revisions: HashMap<Uuid, i64> = revisions.into_iter().collect();
@@ -1278,26 +1365,43 @@ pub async fn catalogue(
     Ok(out)
 }
 
-/// One current asset of a profile with its delivery's current revision, whatever the gate says (the
-/// caller applies [`asset_withheld`]).
+/// The ids of a profile's assets valid at `cutoff` ([`valid_at`]; the current ones without it).
+pub async fn asset_ids(conn: &mut PgConnection, profile_id: Uuid, cutoff: Option<DateTime<Utc>>) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select a.id from genome_asset a where a.profile_id = $1 and {}",
+        valid_at("a", "$2")
+    )))
+    .bind(profile_id)
+    .bind(cutoff)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// One asset of a profile with its delivery's revision, both valid at `cutoff` ([`valid_at`]; the
+/// current ones without it), whatever the gate says (the caller applies [`asset_withheld`]).
 pub async fn get_asset(
     conn: &mut PgConnection,
     profile_id: Uuid,
     asset_id: Uuid,
+    cutoff: Option<DateTime<Utc>>,
 ) -> Result<Option<(AssetRow, DeliveryRow)>> {
     let asset: Option<AssetRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select {ASSET_COLUMNS} from genome_asset a where a.id = $1 and a.profile_id = $2 and a.status = 'current'"
+        "select {ASSET_COLUMNS} from genome_asset a where a.id = $1 and a.profile_id = $2 and {}",
+        valid_at("a", "$3")
     )))
     .bind(asset_id)
     .bind(profile_id)
+    .bind(cutoff)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(asset) = asset else { return Ok(None) };
-    let delivery: Option<DeliveryRow> = sqlx::query_as(
-        "select * from genome_delivery where lineage_id = $1 and profile_id = $2 and status = 'current'",
-    )
+    let delivery: Option<DeliveryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select * from genome_delivery d where d.lineage_id = $1 and d.profile_id = $2 and {}",
+        valid_at("d", "$3")
+    )))
     .bind(asset.delivery_id)
     .bind(profile_id)
+    .bind(cutoff)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(delivery.map(|d| (asset, d)))

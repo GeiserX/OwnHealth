@@ -331,3 +331,336 @@ async fn agents_propose_deliveries_and_files_that_the_owner_reviews() -> R {
     assert_eq!(ans["data"]["items"], json!([]));
     Ok(())
 }
+
+async fn list_page(mcp: &Client, cursor: Option<&str>) -> anyhow::Result<Value> {
+    let mut args = json!({"profile": "alex", "limit": 1});
+    if let Some(c) = cursor {
+        args["cursor"] = json!(c);
+    }
+    Ok(mcp.call("list_genome_deliveries", args).await?.ok())
+}
+
+async fn first_delivery(mcp: &Client) -> anyhow::Result<Value> {
+    Ok(mcp
+        .call("list_genome_deliveries", json!({"profile": "alex"}))
+        .await?
+        .ok()["data"]["items"][0]
+        .clone())
+}
+
+/// A paged list keeps the time of its first page: a delivery corrected, and a file retracted, between
+/// two pages still show on the next page as they stood, with the dataset link they had then.
+#[tokio::test]
+async fn later_pages_show_each_delivery_as_it_stood_at_the_first_page() -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    let dataset = add_dataset(&mut c, w.pid("alex")).await?;
+    drop(c);
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    let add = |sample: &str, supplier: &str, datasets: Value| {
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "genome_delivery", "op": "add",
+               "fields": {"sample_id": sample, "assay": "wgs", "supplier": supplier, "build": "GRCh38",
+                          "dataset_ids": datasets}})
+    };
+    let older = propose(&mcp, add("LN-SAMPLE-7", "LabNorte", json!([dataset]))).await?;
+    accept(&w, &owner, older).await?;
+    let d = first_delivery(&mcp).await?;
+    let delivery = d["id"].as_str().context("delivery id")?.to_string();
+    let file = propose(
+        &mcp,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "genome_asset", "op": "add",
+               "fields": {"delivery_id": delivery, "role": "alignment", "byte_size": 10, "sha256": "ab".repeat(32)}}),
+    )
+    .await?;
+    let file = accept(&w, &owner, file).await?[0].to_string();
+    let newer = propose(&mcp, add("LS-SAMPLE-1", "LabSur", json!([]))).await?;
+    accept(&w, &owner, newer).await?;
+
+    let page1 = list_page(&mcp, None).await?;
+    assert_eq!(page1["data"]["items"][0]["supplier"]["text"], "LabSur", "{page1}");
+    let cursor = page1["next_cursor"].as_str().context("next_cursor")?.to_string();
+
+    // between the pages: the older delivery is corrected (renamed, link dropped) and its file retracted
+    let version = mcp
+        .call("get_genome_asset", json!({"profile": "alex", "asset_id": file}))
+        .await?
+        .ok()["data"]["asset"]["version"]
+        .clone();
+    let fix = propose(
+        &mcp,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "genome_delivery", "op": "correct",
+               "target": {"id": delivery, "version": d["version"]}, "reason": "Lab renamed",
+               "fields": {"supplier": "LabNorte Genómica", "dataset_ids": []}}),
+    )
+    .await?;
+    accept(&w, &owner, fix).await?;
+    let gone = propose(
+        &mcp,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "genome_asset", "op": "retract",
+               "target": {"id": file, "version": version}, "reason": "Wrong file"}),
+    )
+    .await?;
+    accept(&w, &owner, gone).await?;
+
+    let page2 = list_page(&mcp, Some(&cursor)).await?;
+    let items = page2["data"]["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        items.len(),
+        1,
+        "the corrected delivery must not vanish from the next page: {page2}"
+    );
+    let d = &items[0];
+    assert_eq!(d["id"], delivery.as_str());
+    assert_eq!(d["supplier"]["text"], "LabNorte", "{page2}");
+    assert_eq!(d["revisions"], 1);
+    assert_eq!(d["datasets"][0]["id"], dataset.to_string());
+    assert_eq!(d["assets"][0]["id"], file.as_str());
+
+    // a fresh list reads now: the second revision, no link, no file
+    let now = first_delivery(&mcp).await?;
+    let now = if now["id"] == delivery.as_str() {
+        now
+    } else {
+        mcp.call("list_genome_deliveries", json!({"profile": "alex"}))
+            .await?
+            .ok()["data"]["items"][1]
+            .clone()
+    };
+    assert_eq!(now["supplier"]["text"], "LabNorte Genómica", "{now}");
+    assert_eq!(now["revisions"], 2);
+    assert_eq!(now["datasets"], json!([]));
+    assert_eq!(now["assets"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn proposed_text_is_plain_and_errors_name_the_field() -> R {
+    let w = world().await?;
+    let lab = lab()?;
+    let mut c = w.conn().await?;
+    gd::import_manifest(&mut c, &lab.roots, w.pid("alex"), &manifest("LN-SAMPLE-7"), &[], None).await?;
+    drop(c);
+    let mcp = w.connect(&w.tok().await?).await?;
+    let delivery = first_delivery(&mcp).await?["id"]
+        .as_str()
+        .context("delivery id")?
+        .to_string();
+    let base = json!({"sample_id": "LN-SAMPLE-8", "assay": "wgs", "supplier": "LabNorte", "build": "GRCh38"});
+    let file = json!({"delivery_id": delivery, "role": "other"});
+    let cases = [
+        ("genome_asset", &file, "label", "Report\u{7}A"),
+        ("genome_asset", &file, "pipeline_version", "aligner\u{7}9"),
+        ("genome_asset", &file, "reference_version", "\u{1b}[31mGRCh38"),
+        ("genome_delivery", &base, "revision", "v1\nline2"),
+        ("genome_delivery", &base, "source_ref", "LN\u{b}1"),
+        ("genome_delivery", &base, "sample_id", "LN\u{1}7"),
+        ("genome_delivery", &base, "supplier", "Lab\tNorte"),
+    ];
+    for (kind, fields, field, bad) in cases {
+        let mut fields = fields.clone();
+        fields[field] = json!(bad);
+        let err = mcp
+            .call(
+                "propose_change",
+                json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind, "op": "add",
+                       "fields": fields}),
+            )
+            .await?
+            .err();
+        assert_eq!(err["code"], "bad_input", "{kind}.{field}: {err}");
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("fields.{field} is invalid")),
+            "{kind}.{field}: {text}"
+        );
+    }
+    // a NUL anywhere in a proposal is refused before the domain looks at it
+    let mut fields = file.clone();
+    fields["label"] = json!("Report\u{0}A");
+    let err = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "genome_asset", "op": "add",
+                   "fields": fields}),
+        )
+        .await?
+        .err();
+    assert_eq!(err["code"], "bad_input", "{err}");
+    // nothing was queued
+    let queued: i64 =
+        sqlx::query_scalar("select count(*) from review_item where profile_id = $1 and kind = 'agent_proposal'")
+            .bind(w.pid("alex"))
+            .fetch_one(&w.db.pool)
+            .await?;
+    assert_eq!(queued, 0);
+    Ok(())
+}
+
+async fn asset_now(mcp: &Client, asset: &str) -> anyhow::Result<ToolRes> {
+    mcp.call("get_genome_asset", json!({"profile": "alex", "asset_id": asset}))
+        .await
+}
+
+#[tokio::test]
+async fn a_proposed_file_with_held_bytes_becomes_managed_and_retracts_through_review() -> R {
+    let w = world().await?;
+    let lab = lab()?;
+    let mut c = w.conn().await?;
+    let dataset = add_dataset(&mut c, w.pid("alex")).await?;
+    gd::import_manifest(&mut c, &lab.roots, w.pid("alex"), &manifest("LN-SAMPLE-7"), &[], None).await?;
+    let held: String = sqlx::query_scalar("select encode(facts_blob, 'hex') from genome_dataset where id = $1")
+        .bind(dataset)
+        .fetch_one(&mut *c)
+        .await?;
+    drop(c);
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mcp = w.connect(&w.tok().await?).await?;
+    let delivery = first_delivery(&mcp).await?["id"]
+        .as_str()
+        .context("delivery id")?
+        .to_string();
+
+    let add = propose(
+        &mcp,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "genome_asset", "op": "add",
+               "fields": {"delivery_id": delivery, "role": "other", "label": "Facts copy", "byte_size": 100,
+                          "sha256": held}}),
+    )
+    .await?;
+    let ids = accept(&w, &owner, add).await?;
+    let asset = ids[0].to_string();
+    let f = asset_now(&mcp, &asset).await?.ok();
+    assert_eq!(f["data"]["asset"]["storage"], "managed", "{f}");
+    assert_eq!(f["data"]["asset"]["managed_by"], "dataset", "{f}");
+    no_path(&lab, &f);
+
+    // a stale version is refused; the right one queues, and only approval retracts
+    let stale = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "genome_asset", "op": "retract",
+                   "target": {"id": asset, "version": "v0"}, "reason": "Duplicate"}),
+        )
+        .await?
+        .err();
+    assert_eq!(stale["code"], "stale_version", "{stale}");
+    let retract = propose(
+        &mcp,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "genome_asset", "op": "retract",
+               "target": {"id": asset, "version": f["data"]["asset"]["version"]}, "reason": "Duplicate"}),
+    )
+    .await?;
+    assert_eq!(
+        asset_now(&mcp, &asset).await?.ok()["data"]["asset"]["storage"],
+        "managed"
+    );
+    accept(&w, &owner, retract).await?;
+    assert_eq!(asset_now(&mcp, &asset).await?.err()["code"], "unknown");
+    let status: String = sqlx::query_scalar("select status from genome_asset where id = $1")
+        .bind(ids[0])
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(status, "retracted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deliveries_page_newest_first_by_cursor() -> R {
+    let w = world().await?;
+    let lab = lab()?;
+    let mut c = w.conn().await?;
+    let old = gd::import_manifest(&mut c, &lab.roots, w.pid("alex"), &manifest("LN-SAMPLE-7"), &[], None).await?;
+    let new = gd::import_manifest(&mut c, &lab.roots, w.pid("alex"), &manifest("LN-SAMPLE-8"), &[], None).await?;
+    drop(c);
+    let mcp = w.connect(&w.tok().await?).await?;
+    let first = mcp
+        .call("list_genome_deliveries", json!({"profile": "alex", "limit": 1}))
+        .await?
+        .ok();
+    assert_eq!(first["data"]["items"].as_array().map(Vec::len), Some(1), "{first}");
+    assert_eq!(first["data"]["items"][0]["id"], new.to_string());
+    let cursor = first["next_cursor"].as_str().context("next_cursor")?.to_string();
+    let second = mcp
+        .call(
+            "list_genome_deliveries",
+            json!({"profile": "alex", "limit": 1, "cursor": cursor}),
+        )
+        .await?
+        .ok();
+    assert_eq!(second["data"]["items"].as_array().map(Vec::len), Some(1), "{second}");
+    assert_eq!(second["data"]["items"][0]["id"], old.to_string());
+    assert!(second["next_cursor"].is_null(), "{second}");
+    Ok(())
+}
+
+/// The source of a profile's delivery, or of its file with `role`.
+async fn src_of(w: &World, profile: &str, role: Option<&str>) -> anyhow::Result<String> {
+    let sql = match role {
+        None => "select src_id from genome_delivery where profile_id = $1 and $2::text is null",
+        Some(_) => "select src_id from genome_asset where profile_id = $1 and role = $2",
+    };
+    Ok(sqlx::query_scalar(sql)
+        .bind(w.pid(profile))
+        .bind(role)
+        .fetch_one(&w.db.pool)
+        .await?)
+}
+
+/// Whether `get_source` answers for `sid`.
+async fn get(mcp: &Client, sid: &str) -> anyhow::Result<bool> {
+    Ok(!mcp.call("get_source", json!({"src_id": sid})).await?.is_error)
+}
+
+#[tokio::test]
+async fn sources_of_deliveries_and_files_follow_the_file_rule() -> R {
+    let w = world().await?;
+    let lab = lab()?;
+    let mut c = w.conn().await?;
+    gd::import_manifest(&mut c, &lab.roots, w.pid("alex"), &manifest("LN-SAMPLE-7"), &[], None).await?;
+    gd::import_manifest(&mut c, &lab.roots, w.pid("lucia"), &manifest("LN-SAMPLE-9"), &[], None).await?;
+    drop(c);
+    let delivery = src_of(&w, "alex", None).await?;
+    let bam = src_of(&w, "alex", Some("alignment")).await?;
+    let report = src_of(&w, "alex", Some("report")).await?;
+    let lucia_bam = src_of(&w, "lucia", Some("alignment")).await?;
+    let lucia_report = src_of(&w, "lucia", Some("report")).await?;
+
+    // every scope, agents switch off: the report waits for it
+    let full = w.connect(&w.tok().await?).await?;
+    assert!(get(&full, &delivery).await?);
+    assert!(get(&full, &bam).await?);
+    assert!(!get(&full, &report).await?);
+    w.set_switch("alex", true).await?;
+    assert!(get(&full, &report).await?);
+
+    // without read:genome_raw: raw files answer unknown, the report and delivery stay
+    let no_raw = w.connect(&w.tok_scopes(without(&["read:genome_raw"])).await?).await?;
+    assert!(get(&no_raw, &delivery).await?);
+    assert!(!get(&no_raw, &bam).await?);
+    assert!(get(&no_raw, &report).await?);
+
+    // without read:genome: nothing of a delivery
+    let no_genome = w
+        .connect(&w.tok_scopes(without(&["read:genome", "read:genome_raw"])).await?)
+        .await?;
+    for sid in [&delivery, &bam, &report] {
+        assert!(!get(&no_genome, sid).await?, "{sid}");
+    }
+
+    // a minor's report stays with the minor rule, whatever the switch says
+    w.set_switch("lucia", true).await?;
+    let minor = w
+        .connect(
+            &w.token(Tok {
+                profiles: vec!["lucia"],
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    assert!(get(&minor, &lucia_bam).await?);
+    assert!(!get(&minor, &lucia_report).await?);
+    Ok(())
+}

@@ -124,6 +124,7 @@ extractor: &str,
 
 == ownhealth-genome/src/delivery.rs
 -- a genome file's own label from its delivery manifest, shown to the profile's owner; not a document's issuer
+let label = optional("label", asset.label.as_deref(), 200)?;
 label: optional("label", f.label.as_deref(), 200)?,
 "label": a.label,
 

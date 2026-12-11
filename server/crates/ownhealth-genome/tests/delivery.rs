@@ -302,3 +302,234 @@ async fn the_catalogue_holds_back_what_the_gate_does_not_allow() -> R {
     assert_eq!(cat.withheld.raw, 5);
     Ok(())
 }
+
+async fn clock(conn: &mut sqlx::PgConnection) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    Ok(sqlx::query_scalar("select clock_timestamp()").fetch_one(conn).await?)
+}
+
+/// The fields of the current revision of `lineage`, with a new supplier.
+async fn renamed(
+    conn: &mut sqlx::PgConnection,
+    alex: Uuid,
+    lineage: Uuid,
+) -> anyhow::Result<(Uuid, gd::DeliveryFields)> {
+    let row = gd::lock_current(conn, alex, lineage).await?;
+    let mut fields = row.fields();
+    fields.supplier = "LabNorte Genómica".into();
+    Ok((row.id, fields))
+}
+
+#[tokio::test]
+async fn reads_as_of_a_time_see_the_revision_files_and_links_valid_then() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let (dataset, sample, vcf_sha, vcf_size) = alex_vcf(&e, &mut c).await?;
+    let lab = lab()?;
+    let alex = e.profile("alex");
+    let gate = full_gate();
+    let bytes = serde_json::to_vec(&manifest(&sample, &vcf_sha, vcf_size))?;
+    let before = clock(&mut c).await?;
+    let lineage = gd::import_manifest(&mut c, &lab.roots, alex, &bytes, &[dataset], None).await?;
+    let bam = asset_id(&mut c, "alignment").await?;
+    let imported = clock(&mut c).await?;
+
+    // a correction renames the lab and drops the dataset link
+    let (rev1, fields) = renamed(&mut c, alex, lineage).await?;
+    let writer = gd::Writer::person(None, "test".into());
+    gd::correct_delivery(&mut c, alex, rev1, fields, Some(&[][..]), "Lab renamed", &writer).await?;
+    let corrected = clock(&mut c).await?;
+    gd::retract_asset(&mut c, alex, bam, "wrong file").await?;
+    let file_retracted = clock(&mut c).await?;
+    let rev2 = gd::lock_current(&mut c, alex, lineage).await?.id;
+    gd::retract_delivery(&mut c, alex, rev2, "entered in error").await?;
+
+    // before the import: nothing
+    assert!(
+        catalogue(&mut c, alex, &gate, Some(before))
+            .await?
+            .deliveries
+            .is_empty()
+    );
+    assert!(gd::get_asset(&mut c, alex, bam, Some(before)).await?.is_none());
+
+    // between the import and the correction: the first revision, its link and every file
+    let cat = catalogue(&mut c, alex, &gate, Some(imported)).await?;
+    assert_eq!(
+        cat.deliveries.len(),
+        1,
+        "the corrected delivery is still there as it stood"
+    );
+    let d = &cat.deliveries[0];
+    assert_eq!((d.row.id, d.row.supplier.as_str(), d.revisions), (rev1, "LabNorte", 1));
+    assert_eq!(d.datasets.iter().map(|l| l.id).collect::<Vec<_>>(), [dataset]);
+    assert_eq!(d.assets.len(), 5);
+    let (asset, delivery) = gd::get_asset(&mut c, alex, bam, Some(imported))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("bam as of the import"))?;
+    assert_eq!(
+        (asset.id, delivery.id, delivery.supplier.as_str()),
+        (bam, rev1, "LabNorte")
+    );
+
+    // after the correction: the second revision, no link, the files unmoved
+    let cat = catalogue(&mut c, alex, &gate, Some(corrected)).await?;
+    let d = &cat.deliveries[0];
+    assert_eq!(
+        (d.row.id, d.row.supplier.as_str(), d.revisions),
+        (rev2, "LabNorte Genómica", 2)
+    );
+    assert!(d.datasets.is_empty(), "{:?}", d.datasets);
+    assert_eq!(d.assets.len(), 5);
+    let (_, delivery) = gd::get_asset(&mut c, alex, bam, Some(corrected))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("bam as of the correction"))?;
+    assert_eq!(delivery.id, rev2);
+
+    // after the file's retraction: four files; it is gone from that time on
+    let cat = catalogue(&mut c, alex, &gate, Some(file_retracted)).await?;
+    assert_eq!(cat.deliveries[0].assets.len(), 4);
+    assert!(gd::get_asset(&mut c, alex, bam, Some(file_retracted)).await?.is_none());
+
+    // now: the delivery is retracted, yet every earlier time still reads as it stood
+    assert!(catalogue(&mut c, alex, &gate, None).await?.deliveries.is_empty());
+    assert!(gd::get_asset(&mut c, alex, bam, None).await?.is_none());
+    assert_eq!(
+        catalogue(&mut c, alex, &gate, Some(corrected)).await?.deliveries.len(),
+        1
+    );
+
+    // every row that left the current view says when
+    let open: i64 = sqlx::query_scalar(
+        "select (select count(*) from genome_delivery where status <> 'current' and superseded_at is null) \
+         + (select count(*) from genome_asset where status <> 'current' and superseded_at is null) \
+         + (select count(*) from genome_delivery_dataset where status <> 'current' and superseded_at is null)",
+    )
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(open, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_location_longer_than_the_database_keeps_is_refused_before_any_write() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let lab = lab()?;
+    let alex = e.profile("alex");
+    let root = "r".repeat(32);
+    let roots = vec![(root.clone(), lab.roots[0].1.clone())];
+    let mut m = manifest("LN-SAMPLE-7", &"cd".repeat(32), 10);
+    m["files"][1]["location"] = json!({"root": root, "path": format!("run1/{}", "x".repeat(990))});
+    let bytes = serde_json::to_vec(&m)?;
+    let r = gd::import_manifest(&mut c, &roots, alex, &bytes, &[], None).await;
+    assert!(
+        matches!(&r, Err(Error::Invalid(msg)) if msg.contains("at most 1023 characters")),
+        "{r:?}"
+    );
+    assert_eq!(count(&mut c, "genome_delivery", alex).await?, 0);
+    // the longest location the database keeps still goes in
+    m["files"][1]["location"]["path"] = json!(format!("run1/{}", "x".repeat(1024 - 33 - 5)));
+    gd::import_manifest(&mut c, &roots, alex, &serde_json::to_vec(&m)?, &[], None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_file_is_checked_against_what_it_names_before_any_write() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let (dataset, sample, vcf_sha, vcf_size) = alex_vcf(&e, &mut c).await?;
+    let lab = lab()?;
+    let alex = e.profile("alex");
+    let bytes = serde_json::to_vec(&manifest(&sample, &vcf_sha, vcf_size))?;
+    let lineage = gd::import_manifest(&mut c, &lab.roots, alex, &bytes, &[], None).await?;
+    let src: String = sqlx::query_scalar("select src_id from genome_delivery where id = $1")
+        .bind(lineage)
+        .fetch_one(&mut *c)
+        .await?;
+    let held = gd::NewAsset {
+        role: "variant_calls".into(),
+        byte_size: Some(vcf_size),
+        sha256: Some(vcf_sha.clone()),
+        dataset: Some((dataset, "vcf".into())),
+        ..gd::NewAsset::default()
+    };
+    let bad = [
+        (
+            "a dataset of no one",
+            gd::NewAsset {
+                dataset: Some((Uuid::new_v4(), "vcf".into())),
+                ..held.clone()
+            },
+        ),
+        (
+            "another file's bytes",
+            gd::NewAsset {
+                sha256: Some("ef".repeat(32)),
+                ..held.clone()
+            },
+        ),
+        (
+            "an unknown dataset file",
+            gd::NewAsset {
+                dataset: Some((dataset, "bam".into())),
+                ..held.clone()
+            },
+        ),
+        (
+            "a NUL in the label",
+            gd::NewAsset {
+                label: Some("Calls\u{0}A".into()),
+                ..held.clone()
+            },
+        ),
+        (
+            "a control character in the pipeline",
+            gd::NewAsset {
+                pipeline_version: Some("v1\u{7}".into()),
+                ..held.clone()
+            },
+        ),
+    ];
+    for (what, asset) in bad {
+        let r = gd::add_asset(&mut c, alex, lineage, &asset, &src).await;
+        assert!(matches!(&r, Err(Error::Invalid(_))), "{what}: {r:?}");
+    }
+    gd::add_asset(&mut c, alex, lineage, &held, &src).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_held_as_a_document_is_checked_while_the_document_is_active() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let (doc, _, _) = e.alex_genome(&mut c).await?;
+    let alex = e.profile("alex");
+    let doc_sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+    let size = e.blobs.size(BlobOwner::Profile(alex), &doc_sha)? as i64;
+    let lab = lab()?;
+    let m = json!({
+        "schema": gd::MANIFEST_SCHEMA,
+        "subject": {"sample_id": "LN-SAMPLE-7"},
+        "delivery": {"supplier": "LabNorte", "assay": "wgs", "build": "GRCh38"},
+        "files": [{"key": "facts", "role": "interpretation", "size": size, "sha256": doc_sha}]
+    });
+    gd::import_manifest(&mut c, &lab.roots, alex, &serde_json::to_vec(&m)?, &[], None).await?;
+    let (asset, held_by): (Uuid, Option<Uuid>) =
+        sqlx::query_as("select id, document_id from genome_asset where role = 'interpretation'")
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(held_by, Some(doc));
+    let pool = &e.db.pool;
+    assert_eq!(verify_asset(pool, &e.blobs, &lab.roots, asset).await?, "verified");
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(doc)
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(verify_asset(pool, &e.blobs, &lab.roots, asset).await?, "missing");
+    Ok(())
+}

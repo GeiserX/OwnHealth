@@ -379,32 +379,24 @@ fn match_handle(h: &Handles<'_>, kind: &str, handle: &str, ids: impl IntoIterato
     ids.into_iter().find(|id| h.of(kind, *id) == handle)
 }
 
-async fn asset_ids(conn: &mut PgConnection, profile_id: Uuid) -> ToolResult<Vec<Uuid>> {
-    Ok(
-        sqlx::query_scalar("select id from genome_asset where profile_id = $1 and status = 'current'")
-            .bind(profile_id)
-            .fetch_all(conn)
-            .await?,
-    )
-}
-
 pub async fn get_genome_asset(call: &mut Call<'_>) -> ToolResult<Answer> {
     let perm = call.perm()?.clone();
     let gate = lane_gate(&perm, call.gate()?);
     let secret = call.rt.settings.secret_key.clone();
     let principal = call.principal;
     let handle = call.arg_str("asset_id").unwrap_or_default().to_owned();
-    let ids = asset_ids(&mut *call.conn, perm.profile.id).await?;
+    // one point in time for the file, its delivery revision and the delivery's datasets
+    let cutoff = call.as_of.at_utc();
+    let ids = gd::asset_ids(&mut *call.conn, perm.profile.id, cutoff).await?;
     let h = Handles {
         secret: &secret,
         principal,
     };
     let id = match_handle(&h, "genome_asset", &handle, ids).ok_or_else(unknown_asset)?;
-    let Some((asset, delivery)) = gd::get_asset(&mut *call.conn, perm.profile.id, id).await? else {
+    let Some((asset, delivery)) = gd::get_asset(&mut *call.conn, perm.profile.id, id, cutoff).await? else {
         return Err(unknown_asset().into());
     };
-    let cutoff = call.as_of.at_utc();
-    if asset_withheld(&asset.role, &gate).is_some() || cutoff.is_some_and(|at| asset.recorded_at > at) {
+    if asset_withheld(&asset.role, &gate).is_some() {
         return Err(unknown_asset().into());
     }
     let found = gd::catalogue(&mut *call.conn, perm.profile.id, &gate, cutoff).await?;
@@ -559,11 +551,32 @@ struct DeliveryChange {
     before: Map<String, Value>,
 }
 
+/// An optional text field of a proposal: null, or what `delivery::bounded` accepts (the one text
+/// check the manifest and the database writes use), so nothing queued fails on approval.
 fn opt_text(value: &Value, field: &str, max: usize) -> ToolResult<Option<String>> {
     match value {
         Value::Null => Ok(None),
-        Value::String(s) if !s.trim().is_empty() && s.chars().count() <= max => Ok(Some(s.trim().to_string())),
-        _ => Err(field_error(field, &format!("1 to {max} characters, or null")).into()),
+        Value::String(s) => gd::bounded(field, s, max)
+            .map(Some)
+            .map_err(|_| text_error(field, max).into()),
+        _ => Err(text_error(field, max).into()),
+    }
+}
+
+fn text_error(field: &str, max: usize) -> ToolError {
+    field_error(
+        field,
+        &format!("1 to {max} characters of plain text without control characters, or null"),
+    )
+}
+
+/// The proposal field a `DeliveryFields::validate` error is about: each of its messages starts with
+/// the field's name.
+fn delivery_error_field(message: &str) -> &'static str {
+    let first = message.split_whitespace().next().unwrap_or_default();
+    match first {
+        "received_precision" => "received_on",
+        _ => DELIVERY_FIELDS.into_iter().find(|f| *f == first).unwrap_or("sample_id"),
     }
 }
 
@@ -628,6 +641,15 @@ async fn prepare_delivery(
                 let Some(s) = value.as_str() else {
                     return Err(field_error(key, "a string").into());
                 };
+                if matches!(key.as_str(), "sample_id" | "supplier") {
+                    let max = if key == "sample_id" { 120 } else { 200 };
+                    gd::bounded(key, s, max).map_err(|_| {
+                        field_error(
+                            key,
+                            &format!("1 to {max} characters of plain text without control characters"),
+                        )
+                    })?;
+                }
                 match key.as_str() {
                     "sample_id" => f.sample_id = s.to_string(),
                     "supplier" => f.supplier = s.to_string(),
@@ -655,14 +677,15 @@ async fn prepare_delivery(
         }
     }
     let fields = fields.map(DeliveryFields::validate).transpose().map_err(|e| {
-        let message = e.to_string();
-        let field = ["sample_id", "supplier", "assay", "build"]
-            .into_iter()
-            .find(|f| message.contains(f))
-            .unwrap_or("sample_id");
-        field_error(
-            field,
-            "required: sample_id, assay, supplier and build, each from its allowed values",
+        let message = match &e {
+            ownhealth_core::Error::Invalid(m) => m.clone(),
+            other => other.to_string(),
+        };
+        let field = delivery_error_field(&message);
+        ToolError::fix(
+            "bad_input",
+            format!("fields.{field} is invalid."),
+            format!("{message}; sample_id, assay, supplier and build are required."),
         )
     })?;
     Ok(DeliveryChange {
@@ -843,9 +866,9 @@ async fn prepare_asset(
     let h = handles(ctx);
     if draft.op == ChangeOp::Retract {
         let t = draft.target.as_ref().ok_or_else(v2::bad_input)?;
-        let ids = asset_ids(&mut *conn, profile_id).await?;
+        let ids = gd::asset_ids(&mut *conn, profile_id, None).await?;
         let id = match_handle(&h, "genome_asset", &t.id, ids).ok_or_else(unknown_target)?;
-        let (asset, _) = gd::get_asset(&mut *conn, profile_id, id)
+        let (asset, _) = gd::get_asset(&mut *conn, profile_id, id, None)
             .await?
             .ok_or_else(unknown_target)?;
         if asset_withheld(&asset.role, &gate).is_some() {
@@ -888,10 +911,10 @@ async fn prepare_asset(
     let parent = match fields.get("parent_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(handle)) => {
-            let ids = asset_ids(&mut *conn, profile_id).await?;
+            let ids = gd::asset_ids(&mut *conn, profile_id, None).await?;
             let id = match_handle(&h, "genome_asset", handle, ids)
                 .ok_or_else(|| field_error("parent_id", "a file id of the same delivery"))?;
-            let (p, _) = gd::get_asset(&mut *conn, profile_id, id)
+            let (p, _) = gd::get_asset(&mut *conn, profile_id, id, None)
                 .await?
                 .ok_or_else(|| field_error("parent_id", "a file id of the same delivery"))?;
             if p.delivery_id != lineage || asset_withheld(&p.role, &gate).is_some() {
