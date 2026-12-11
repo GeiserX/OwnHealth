@@ -2,7 +2,7 @@
   {
     "name": "get_family_history",
     "title": "Family history",
-    "description": "Read a profile's family history: relatives, parent-link pedigree edges, or derived clinical family patterns. Use staged_evidence to find files you uploaded for an ancestor. Sensitive branches and evidence are visible only with read:sensitive.",
+    "description": "Read a profile's family history: relatives, parent-link pedigree edges, or derived clinical family patterns. Use staged_evidence to find files you uploaded for an ancestor. For one shared relative (id from members), evidence says where each fact comes from, whether files disagree, and the claims that report, document or dispute it; revisions lists its change sets, newest first. Sensitive branches and evidence are visible only with read:sensitive.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -30,7 +30,9 @@
             "members",
             "pedigree",
             "patterns",
-            "staged_evidence"
+            "staged_evidence",
+            "evidence",
+            "revisions"
           ],
           "default": "members"
         },
@@ -99,7 +101,9 @@
                 "members",
                 "pedigree",
                 "patterns",
-                "staged_evidence"
+                "staged_evidence",
+                "evidence",
+                "revisions"
               ]
             },
             "items": {
@@ -1128,6 +1132,7 @@
             "allergy",
             "appointment",
             "condition",
+            "family_claim",
             "family_edge",
             "family_member",
             "immunization",
@@ -1439,6 +1444,61 @@
                         "sexual_health"
                       ]
                     }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "family_claim"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "required": [
+                  "relative",
+                  "field",
+                  "assertion"
+                ],
+                "properties": {
+                  "relative": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "The id of a household ancestor record (an ancestor_record relative) from get_family_history view members."
+                  },
+                  "field": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "A field the relative shows, as get_family_history view evidence names it: display_name, sex_at_birth, born, born_place, death, death_place, notes, or condition:<slot>."
+                  },
+                  "assertion": {
+                    "enum": [
+                      "reported",
+                      "documented",
+                      "disputed"
+                    ],
+                    "description": "reported: someone said so; documented: one of the relative's files shows it (needs document); disputed: someone or something says otherwise."
+                  },
+                  "document": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "For documented: a file id from the relative's documents (get_family_history view members)."
+                  },
+                  "note": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500
                   }
                 },
                 "additionalProperties": false

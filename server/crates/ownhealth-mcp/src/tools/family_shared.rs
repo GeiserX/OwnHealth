@@ -284,7 +284,7 @@ fn claim_fields_schema() -> Value {
         "properties": {
             "relative": {
                 "type": "string", "minLength": 1, "maxLength": 128,
-                "description": "The id of a shared relative from get_family_history view members.",
+                "description": "The id of a household ancestor record (an ancestor_record relative) from get_family_history view members.",
             },
             "field": {
                 "type": "string", "minLength": 1, "maxLength": 200,
