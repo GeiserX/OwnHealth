@@ -351,7 +351,7 @@ A `medication` payload is `{action: "start"|"stop"|"change", name, kind?: "medic
 "limitations": ["Nothing is saved until a person confirms it in the review queue."]
 ```
 
-The same call again while its proposal is open answers with that proposal and `duplicate_of_open_proposal: true`, and queues nothing new. If a person reviews the proposal while the repeated call runs, the answer is that proposal with `status: "already_reviewed"` and `review_status` (`accepted`, `rejected` or `dismissed`), and nothing is queued.
+The same call again while its proposal is open answers with that proposal and `duplicate_of_open_proposal: true`, and queues nothing new. If the repeated call finds the proposal open and a person reviews it before the call locks it, the answer is that proposal with `status: "already_reviewed"` and `review_status` (`accepted`, `rejected` or `dismissed`), without rows or checks, and nothing is queued. If the earlier proposal is already reviewed when the repeated call first looks for it, the call is a new proposal and queues one.
 
 ## Errors
 

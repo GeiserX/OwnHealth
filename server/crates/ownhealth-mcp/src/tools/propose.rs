@@ -1080,7 +1080,6 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
         Payload::FindingStatus(p) => finding_status(call, p).await?,
         Payload::Medication(p) => medication(call, p).await?,
     };
-    limitations.extend(out.limitations.iter().map(|l| json!(l)));
 
     let existing = lock_open_agent_proposal(call.conn, call.principal.token_id, &phash, pid).await?;
     // Settled while this call ran: answer with that item and queue nothing new.
@@ -1215,7 +1214,12 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
         }
     }
     data.insert("kind".into(), json!(kind));
-    data.extend(out.shown);
+    // The rows, checks and limitations this call computed describe a proposal it would queue. A reviewed
+    // one was decided on what it held then, so they are not shown as part of it.
+    if reviewed.is_none() {
+        data.extend(out.shown);
+        limitations.extend(out.limitations.iter().map(|l| json!(l)));
+    }
     let base = call.rt.settings.base_url.trim_end_matches('/');
     data.insert(
         "review_url".into(),
