@@ -12,6 +12,7 @@
     "ownhealth/audit_event": "int",
     "ownhealth/care_directive": "int",
     "ownhealth/cycle_entry": "int",
+    "ownhealth/device_use": "int",
     "ownhealth/document": "int",
     "ownhealth/dose_event": "int",
     "ownhealth/family_ancestor_document": "int",
