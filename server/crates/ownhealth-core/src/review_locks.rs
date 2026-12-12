@@ -247,20 +247,25 @@ impl DocumentChange {
                 set.study(study);
             }
         }
-        let mut tree = BTreeMap::new();
-        let mut frontier = vec![self.id];
-        while let Some(parent) = frontier.pop() {
-            if tree.contains_key(&parent) {
-                continue;
+        // The active documents it brought in, at any depth, one level of the tree per query: no index
+        // serves the parent flag, so a query per node would scan `document` once per child.
+        let mut tree: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+        let mut level = vec![self.id];
+        loop {
+            let parents: BTreeSet<Uuid> = level.drain(..).filter(|id| !tree.contains_key(id)).collect();
+            if parents.is_empty() {
+                break;
             }
-            let children = active_children(conn, parent).await?;
-            for &child in &children {
+            for &parent in &parents {
+                tree.insert(parent, Vec::new());
+            }
+            for (parent, child) in active_children(conn, &parents).await? {
                 if let Some(row) = export_document(conn, child).await? {
                     row.add_to(&mut set, child);
                 }
+                tree.entry(parent).or_default().push(child);
+                level.push(child);
             }
-            frontier.extend(children.iter().copied());
-            tree.insert(parent, children);
         }
         // A retraction that removes samples imports the profile's other exports of the kind again,
         // which writes their rows: they are locked with the tree, in the same id order.
@@ -298,13 +303,21 @@ impl LockPlan for DocumentChange {
     }
 }
 
-async fn active_children(conn: &mut PgConnection, document: Uuid) -> Result<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "select id from document where flags->>'parent_document' = $1 and status = 'active' order by id",
+/// The active children of `parents`, as (parent, child) pairs, each parent's children in id order: one
+/// statement, so one pass over `document` for the whole level.
+async fn active_children(conn: &mut PgConnection, parents: &BTreeSet<Uuid>) -> Result<Vec<(Uuid, Uuid)>> {
+    let keys: Vec<String> = parents.iter().map(Uuid::to_string).collect();
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        "select flags->>'parent_document', id from document \
+         where flags->>'parent_document' = any($1) and status = 'active' order by 1, id",
     )
-    .bind(document.to_string())
+    .bind(&keys)
     .fetch_all(conn)
-    .await?)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(parent, child)| Some((Uuid::parse_str(&parent).ok()?, child)))
+        .collect())
 }
 
 async fn lock_document_change(

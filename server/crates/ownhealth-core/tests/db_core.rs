@@ -1596,7 +1596,7 @@ async fn a_report_filed_after_its_study_row_never_waits_for_its_file() -> R {
     let mut upload = db.pool.begin().await?;
     LockSet::new()
         .blob(profile, &sha, BlobMode::Exclusive)
-        .acquire(&mut upload)
+        .acquire_unplanned(&mut upload)
         .await?;
     let mut filing = db.pool.begin().await?;
     let doc = NewDocument::upload(f.household_id, Some(profile), &sha, "application/pdf", 10);

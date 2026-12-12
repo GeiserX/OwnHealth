@@ -478,6 +478,16 @@ async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
     let mut conn = env.db.pool.acquire().await?;
     let failed = hae::import_push(&mut conn, &env.blobs, &source, b"{").await;
     assert!(failed.is_err(), "a body that does not parse imported");
+    // The rollback took the removal its prune queued with it: no job is left to remove the file.
+    let queued: i64 = sqlx::query_scalar(
+        "select count(*) from job where kind = $1 and payload->>'profile_id' = $2 and payload->>'blob' = $3",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(env.fam.profile("alex").to_string())
+    .bind(&old_sha)
+    .fetch_one(&env.db.pool)
+    .await?;
+    assert_eq!(queued, 0, "a removal of the pruned file outlived the rollback");
     run_removals(&env).await?;
     let rows: i64 =
         sqlx::query_scalar("select count(*) from source_item where source_id = $1 and blob_sha256 = decode($2, 'hex')")
@@ -489,6 +499,209 @@ async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
     assert!(
         env.blobs.exists(owner, &old_sha),
         "the pruned file went though its row came back"
+    );
+    Ok(())
+}
+
+/// The hex SHA-256 of a push body, as the push names its file.
+async fn body_sha(env: &Env, body: &[u8]) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar("select encode(sha256($1), 'hex')")
+        .bind(body)
+        .fetch_one(&env.db.pool)
+        .await?)
+}
+
+/// A transaction that holds `profile`'s file lock of `sha` exclusively, as an upload of the same bytes
+/// does, and its backend.
+async fn blob_gate(
+    env: &Env,
+    profile: uuid::Uuid,
+    sha: &str,
+) -> anyhow::Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    let mut gate = env.db.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    ownhealth_core::lock_set::lock_blob(&mut gate, profile, sha, ownhealth_core::lock_set::BlobMode::Exclusive).await?;
+    Ok((gate, pid))
+}
+
+/// Wait until a backend waits for `profile`'s file lock of `sha` behind `blocker`.
+async fn wait_for_blob(env: &Env, blocker: i32, profile: uuid::Uuid, sha: &str) -> anyhow::Result<()> {
+    let key = ownhealth_core::lock_set::blob_lock_key(profile, sha);
+    for _ in 0..1000 {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks l
+             where l.database = (select oid from pg_database where datname = current_database())
+             and l.locktype = 'advisory' and not l.granted and l.objsubid = 1
+             and ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended($2, 0)
+             and $1 = any(pg_blocking_pids(l.pid)))",
+        )
+        .bind(blocker)
+        .bind(&key)
+        .fetch_one(&env.db.pool)
+        .await?;
+        if waiting {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    anyhow::bail!("no push waited for the file lock {key}")
+}
+
+/// Run `change` once a push waits for the file lock the gate holds, then let the push go. The gate goes
+/// whatever `change` answers, so a failed step never leaves the push waiting.
+async fn while_the_push_waits(
+    env: &Env,
+    gate: sqlx::Transaction<'static, sqlx::Postgres>,
+    gate_pid: i32,
+    profile: uuid::Uuid,
+    sha: &str,
+    change: &str,
+    binds: &[uuid::Uuid],
+) -> anyhow::Result<()> {
+    let changed = async {
+        wait_for_blob(env, gate_pid, profile, sha).await?;
+        let mut tx = env.db.pool.begin().await?;
+        sqlx::query("set local lock_timeout = '5s'").execute(&mut *tx).await?;
+        let query = binds.iter().fold(sqlx::query(change), |query, id| query.bind(*id));
+        query.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    gate.rollback().await?;
+    changed
+}
+
+/// An inbox that moves to another person while its push waits for a lock is read again under the push's
+/// locks: the push files its body and its item under the person the inbox names now, never under the
+/// one the request found.
+#[tokio::test]
+async fn a_push_files_under_the_profile_its_inbox_names_after_the_wait() -> R {
+    let env = Env::new().await?;
+    let (alex, sam) = (env.fam.profile("alex"), env.fam.profile("sam"));
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(3)))?;
+    let sha = body_sha(&env, &body).await?;
+    let (gate, gate_pid) = blob_gate(&env, alex, &sha).await?;
+    let pushing = async {
+        let mut conn = env.db.pool.acquire().await?;
+        Ok::<_, anyhow::Error>(hae::import_push(&mut conn, &env.blobs, &source, &body).await?)
+    };
+    let moving = while_the_push_waits(
+        &env,
+        gate,
+        gate_pid,
+        alex,
+        &sha,
+        "update source set profile_id = $2 where id = $1",
+        &[source.id, sam],
+    );
+    let (pushed, moved) = tokio::join!(pushing, moving);
+    moved?;
+    pushed?;
+    let filed: Option<uuid::Uuid> =
+        sqlx::query_scalar("select profile_id from source_item where source_id = $1 and external_id = 'push:' || $2")
+            .bind(source.id)
+            .bind(&sha)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(
+        filed,
+        Some(sam),
+        "the push filed its item under the inbox's old profile"
+    );
+    let owner = ownhealth_core::blobs::BlobOwner::Profile;
+    assert!(
+        env.blobs.exists(owner(sam), &sha),
+        "the push did not store its body for Sam"
+    );
+    assert!(
+        !env.blobs.exists(owner(alex), &sha),
+        "the push stored its body under the inbox's old profile"
+    );
+    Ok(())
+}
+
+/// An inbox deleted while its push waits for a lock answers not found, before the push stores anything.
+#[tokio::test]
+async fn a_push_whose_inbox_goes_while_it_waits_stores_nothing() -> R {
+    let env = Env::new().await?;
+    let alex = env.fam.profile("alex");
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(3)))?;
+    let sha = body_sha(&env, &body).await?;
+    let (gate, gate_pid) = blob_gate(&env, alex, &sha).await?;
+    let pushing = async {
+        let mut conn = env.db.pool.acquire().await?;
+        Ok::<_, anyhow::Error>(hae::import_push(&mut conn, &env.blobs, &source, &body).await)
+    };
+    let deleting = while_the_push_waits(
+        &env,
+        gate,
+        gate_pid,
+        alex,
+        &sha,
+        "delete from source where id = $1",
+        &[source.id],
+    );
+    let (pushed, deleted) = tokio::join!(pushing, deleting);
+    deleted?;
+    let error = pushed?.expect_err("a push of a deleted inbox imported");
+    assert!(matches!(&error, ownhealth_core::Error::NotFound(_)), "{error:?}");
+    assert!(
+        !env.blobs.exists(ownhealth_core::blobs::BlobOwner::Profile(alex), &sha),
+        "the push stored its body for an inbox that is gone"
+    );
+    Ok(())
+}
+
+/// A removal whose unlink kept failing ends dead, and its job row is then the only record of a file no
+/// row names. A later push of the profile puts it back in the queue, once a day at most.
+#[tokio::test]
+async fn a_later_push_puts_a_dead_removal_back_in_the_queue() -> R {
+    let env = Env::new().await?;
+    let alex = env.fam.profile("alex");
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let mut conn = env.db.pool.acquire().await?;
+    let mut dead = Vec::new();
+    for (blob, hours) in [("ab", 48), ("cd", 2)] {
+        let payload = json!({"household_id": env.fam.household_id, "profile_id": alex, "blob": blob.repeat(32)});
+        let id = ownhealth_core::jobs::enqueue(
+            &mut conn,
+            ownhealth_core::blobs::REMOVE_UPLOAD_JOB,
+            &payload,
+            ownhealth_core::jobs::EnqueueOptions::default(),
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the removal was not queued"))?;
+        sqlx::query(
+            "update job set state = 'dead', attempts = max_attempts, \
+             finished_at = now() - make_interval(hours => $2) where id = $1",
+        )
+        .bind(id)
+        .bind(hours)
+        .execute(&mut *conn)
+        .await?;
+        dead.push(id);
+    }
+    drop(conn);
+    import(&env, &source, &push(start() + Duration::hours(3))).await?;
+    let state = |id: i64| {
+        sqlx::query_scalar::<_, String>("select state from job where id = $1")
+            .bind(id)
+            .fetch_one(&env.db.pool)
+    };
+    assert_eq!(
+        state(dead[0]).await?,
+        "queued",
+        "a removal dead for two days stayed dead"
+    );
+    assert_eq!(
+        state(dead[1]).await?,
+        "dead",
+        "a removal dead for two hours went back already"
     );
     Ok(())
 }

@@ -26,6 +26,23 @@
 //! A write may touch only rows of the set the plan returned: a row that appears after the second read
 //! is not locked, so the path leaves it alone.
 //!
+//! **One door.** Outside this crate a path takes these locks in one of two ways, and no other:
+//!
+//! - [`lock_planned`], for a set that spans steps (a profile and then a row, a file lock and then a
+//!   row). It hands back only what the plan read under the locks. [`LockSet::acquire`] is private to
+//!   this crate, so another crate cannot take such a set without that read.
+//! - A one-step helper, which takes locks of one kind and answers what it found: [`lock_profile`],
+//!   [`lock_profiles`], [`lock_exports`], [`lock_blob`], [`lock_blob_removal`], [`removal_lock`],
+//!   [`lock_source`], [`lock_rows`] (rows only, steps 3 to 6), [`lock_document`], [`lock_study`] and
+//!   [`lock_imaging_upload`]. A row helper answers [`RowLock`], which a caller cannot drop unread.
+//!
+//! **The retry rule.** A plan's output is what it read under its locks, and the path acts only on that
+//! output, never on what it read before it waited. Each lock is taken in a mode that conflicts with
+//! every write to the fields the path read (a field it reads must stay as read until it commits: `FOR
+//! SHARE` or stronger, not `FOR KEY SHARE`, when the path reads more than the key). A row the read did
+//! not find, or found already decided, is not the path's to change: it answers "gone" or "already
+//! decided" instead.
+//!
 //! Profile deletion locks the profile exclusively before any dependent rows. Its foreign-key passes can
 //! then visit those tables in another order.
 //!
@@ -322,8 +339,17 @@ impl LockSet {
     /// [`CopyLock::Try`] ([`Held::copy_free`]) and takes nothing after it; a plan ([`lock_planned`]) fails
     /// there instead. A debug build refuses a lock of an earlier kind than a row the transaction holds
     /// (see the module notes), before the lock's statement can wait.
-    pub async fn acquire(&self, conn: &mut PgConnection) -> Result<Held> {
+    pub(crate) async fn acquire(&self, conn: &mut PgConnection) -> Result<Held> {
         self.acquire_checked(conn, Check::Helper).await
+    }
+
+    /// [`LockSet::acquire`] for the lock tests, which take sets by hand and out of order on purpose.
+    /// Only with the `testing` feature; `ownhealth/tests/review_lock_guard.rs` fails on a call of it in
+    /// any crate's `src`.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub async fn acquire_unplanned(&self, conn: &mut PgConnection) -> Result<Held> {
+        self.acquire(conn).await
     }
 
     async fn acquire_checked(&self, conn: &mut PgConnection, check: Check) -> Result<Held> {
@@ -439,9 +465,11 @@ impl LockSet {
             for (&id, &mode) in ids {
                 order.check(&Rank::Row(step, id), mode as u8)?;
             }
-            for id in lock_rows(&mut *conn, table, ids).await? {
+            let found = lock_table_rows(&mut *conn, table, ids).await?;
+            for &id in &found {
                 order.record(Rank::Row(step, id), ids[&id] as u8);
             }
+            held.missing_rows.extend(ids.keys().filter(|id| !found.contains(id)));
         }
         Ok(held)
     }
@@ -741,7 +769,11 @@ fn updates(ids: &BTreeSet<Uuid>) -> BTreeMap<Uuid, RowMode> {
 
 /// Lock rows of `table` in id order, one statement for each run of rows that share a mode, and answer
 /// the ids the statements found: a row that does not exist is not locked.
-async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap<Uuid, RowMode>) -> Result<Vec<Uuid>> {
+async fn lock_table_rows(
+    conn: &mut PgConnection,
+    table: &'static str,
+    rows: &BTreeMap<Uuid, RowMode>,
+) -> Result<Vec<Uuid>> {
     let mut locked = Vec::new();
     let mut rows = rows.iter().peekable();
     while let Some((&first, &mode)) = rows.next() {
@@ -762,6 +794,14 @@ async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap
     Ok(locked)
 }
 
+/// The text of the advisory key of `profile`'s copy of `sha256`, as PostgreSQL hashes it
+/// (`hashtextextended(key, 0)`). Public for the lock tests in `ownhealth/tests/review_lock_order.rs`,
+/// which check in `pg_locks` that a backend waits on this exact lock.
+#[doc(hidden)]
+pub fn blob_lock_key(profile: Uuid, sha256: &str) -> String {
+    blob_key(profile, sha256)
+}
+
 fn blob_key(profile: Uuid, sha256: &str) -> String {
     format!("ownhealth.blob:{}:{}", profile.simple(), sha256.to_ascii_lowercase())
 }
@@ -774,6 +814,7 @@ fn export_key(profile: Uuid, kind: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     missing_profiles: BTreeSet<Uuid>,
+    missing_rows: BTreeSet<Uuid>,
     granted: BTreeSet<(Uuid, Uuid)>,
     copy_refused: bool,
 }
@@ -782,6 +823,12 @@ impl Held {
     /// False for a profile of the set that no longer exists.
     pub fn has_profile(&self, id: Uuid) -> bool {
         !self.missing_profiles.contains(&id)
+    }
+
+    /// False for a row of the set (a document, an imaging upload, a candidate row, a source, a dataset,
+    /// a study or a review item) that no longer exists.
+    pub fn has_row(&self, id: Uuid) -> bool {
+        !self.missing_rows.contains(&id)
     }
 
     /// Whether `user`'s grant on profile `id` exists (only for a profile locked with that grant).
@@ -876,6 +923,86 @@ pub async fn lock_profile(conn: &mut PgConnection, id: Uuid, mode: RowMode) -> R
 pub async fn lock_source(conn: &mut PgConnection, id: Uuid, mode: RowMode) -> Result<()> {
     LockSet::new().source(id, mode).acquire(conn).await?;
     Ok(())
+}
+
+/// What a one-step row helper found: the row, locked, or no row at all. A caller cannot drop it
+/// unread, so a path that waited for a row another transaction deleted stops instead of writing on.
+#[must_use = "a row lock answers whether the row is still there"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowLock {
+    Taken,
+    Gone,
+}
+
+impl RowLock {
+    fn of(held: &Held, id: Uuid) -> RowLock {
+        if held.has_row(id) {
+            RowLock::Taken
+        } else {
+            RowLock::Gone
+        }
+    }
+
+    pub fn taken(self) -> bool {
+        self == RowLock::Taken
+    }
+}
+
+/// Profiles alone (step 1), each in its mode and, with `user`, with that user's grant on it `FOR SHARE`
+/// ([`Held::granted`]), in UUID order. A deleted profile is reported by [`Held::has_profile`].
+pub async fn lock_profiles(
+    conn: &mut PgConnection,
+    profiles: &BTreeMap<Uuid, RowMode>,
+    user: Option<Uuid>,
+) -> Result<Held> {
+    let mut set = LockSet::new();
+    for (&id, &mode) in profiles {
+        match user {
+            Some(user) => set.profile_with_grant(id, mode, user),
+            None => set.profile(id, mode),
+        };
+    }
+    set.acquire(conn).await
+}
+
+/// The rows of `set`, which must hold rows only (steps 3 to 6: documents, imaging uploads, candidate
+/// rows, sources, datasets, studies, review items), in the lock order. A set with a profile, a key or a
+/// file lock spans steps: it goes through a [`LockPlan`] instead, and this refuses it.
+pub async fn lock_rows(conn: &mut PgConnection, set: &LockSet) -> Result<Held> {
+    let rows_only = LockSet {
+        documents: set.documents.clone(),
+        imaging_imports: set.imaging_imports.clone(),
+        candidate_rows: set.candidate_rows.clone(),
+        sources: set.sources.clone(),
+        datasets: set.datasets.clone(),
+        studies: set.studies.clone(),
+        review_items: set.review_items.clone(),
+        ..LockSet::default()
+    };
+    if rows_only != *set {
+        return Err(Error::Other(anyhow::anyhow!(
+            "lock_rows takes rows only; a set with profiles, keys or file locks goes through lock_planned"
+        )));
+    }
+    set.acquire(conn).await
+}
+
+/// A document row alone, in `mode`.
+pub async fn lock_document(conn: &mut PgConnection, id: Uuid, mode: RowMode) -> Result<RowLock> {
+    let held = LockSet::new().document(id, mode).acquire(conn).await?;
+    Ok(RowLock::of(&held, id))
+}
+
+/// An imaging study row alone, `FOR UPDATE`.
+pub async fn lock_study(conn: &mut PgConnection, id: Uuid) -> Result<RowLock> {
+    let held = LockSet::new().study(id).acquire(conn).await?;
+    Ok(RowLock::of(&held, id))
+}
+
+/// An imaging upload (`imaging_import`) row alone, in `mode`.
+pub async fn lock_imaging_upload(conn: &mut PgConnection, id: Uuid, mode: RowMode) -> Result<RowLock> {
+    let held = LockSet::new().imaging_import(id, mode).acquire(conn).await?;
+    Ok(RowLock::of(&held, id))
 }
 
 /// Serialize import, replay, retraction and move for a profile's exports of this kind.

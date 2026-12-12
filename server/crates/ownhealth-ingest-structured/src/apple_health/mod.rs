@@ -32,7 +32,7 @@ use ownhealth_core::access::get_profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::lock_set::{LockSet, RowMode};
+use ownhealth_core::lock_set::{RowMode, lock_document};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
 use ownhealth_core::review_locks;
 use ownhealth_core::{Error, Result};
@@ -439,10 +439,9 @@ pub(crate) async fn import_apple_health_for_profile(
     if let Some(done) = flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
         if queued_profile.is_some() {
             ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
-            LockSet::new()
-                .document(document_id, RowMode::Update)
-                .acquire(&mut *conn)
-                .await?;
+            if !lock_document(&mut *conn, document_id, RowMode::Update).await?.taken() {
+                return Ok(not_assigned_or_retracted(document_id));
+            }
             let current: Option<Value> = sqlx::query_scalar(
                 "select flags from document where id = $1 and profile_id = $2 and status = 'active'",
             )

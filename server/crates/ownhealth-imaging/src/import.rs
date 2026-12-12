@@ -994,10 +994,8 @@ async fn import_study(
         .fetch_optional(&mut *tx)
         .await?;
     if let Some(id) = study_id {
-        ownhealth_core::lock_set::LockSet::new()
-            .study(id)
-            .acquire(&mut tx)
-            .await?;
+        // A study deleted meanwhile: the read below finds no row, as a study that never existed.
+        let _ = ownhealth_core::lock_set::lock_study(&mut tx, id).await?;
     }
     let record: Option<RecordRow> = sqlx::query_as(
         "select profile_id, status, orthanc_id, study_date, description, report_document_id, fhir \
