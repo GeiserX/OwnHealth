@@ -771,6 +771,54 @@ async fn a_document_handle_two_documents_share_names_neither() -> R {
 }
 
 #[tokio::test]
+async fn a_document_handle_counts_only_documents_the_caller_may_read() -> R {
+    let w = world().await?;
+    let tok = token(
+        &w,
+        Tok {
+            scopes: without(&["read:sensitive"]),
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let cl = w.connect(&tok).await?;
+    let prefix = w.doc_id.simple().to_string()[..8].to_string();
+    // a sensitive document of the same profile whose id starts with the same 8 digits
+    let twin = Uuid::parse_str(&format!("{prefix}-eeee-4eee-beee-eeeeeeeeeeee"))?;
+    sqlx::query(
+        "insert into document select (jsonb_populate_record(null::document, to_jsonb(d) \
+         || jsonb_build_object('id', $2::uuid, 'created_at', now() + interval '1 minute', \
+         'flags', jsonb_build_object('sensitive', true), \
+         'blob_sha256', encode(sha256(convert_to($2::text, 'UTF8')), 'hex')))).* \
+         from document d where id = $1",
+    )
+    .bind(w.doc_id)
+    .bind(twin)
+    .execute(&w.db.pool)
+    .await?;
+    let text = "Synthetic note on the ordinary report.";
+    let r = cl
+        .call(
+            "propose",
+            json!({"profile": "alex", "kind": "note", "based_on": [format!("doc_redacted_{prefix}")],
+                   "payload": {"text": text}}),
+        )
+        .await?;
+    assert!(!r.is_error, "{}", r.raw);
+    let docs: Option<Vec<Uuid>> = sqlx::query_scalar(
+        "select context_documents from review_item where kind = 'agent_proposal' and profile_id = $1 \
+         and payload->'payload'->>'text' = $2",
+    )
+    .bind(w.pid("alex"))
+    .bind(text)
+    .fetch_one(&w.db.pool)
+    .await?;
+    // the only document this token may read behind the handle is the ordinary one
+    assert_eq!(docs.unwrap_or_default(), vec![w.doc_id]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_scope_error_names_only_the_scopes_the_token_lacks() -> R {
     let w = world().await?;
     let tok = token(

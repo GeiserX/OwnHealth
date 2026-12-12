@@ -527,15 +527,23 @@ async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<D
             .await?
         }
         (None, Some(m)) => {
-            // a handle names 8 hex digits: it names a document only when exactly one matches
-            let rows: Vec<Row> = sqlx::query_as(
+            // a handle names 8 hex digits: it names a document only when exactly one the caller may
+            // read matches, so a sensitive document it cannot read never makes the handle ambiguous
+            let found: Vec<Row> = sqlx::query_as(
                 "select id, pages, collected_at, reported_at from document where status = 'active' and profile_id = $1 \
-                 and replace(id::text, '-', '') like $2 order by created_at limit 2",
+                 and replace(id::text, '-', '') like $2 order by created_at",
             )
             .bind(pid)
             .bind(format!("{m}%"))
             .fetch_all(&mut *call.conn)
             .await?;
+            let sensitive_ok = call.perm()?.may_read_sensitive("read:documents_text");
+            let mut rows = Vec::new();
+            for row in found {
+                if sensitive_ok || !document_is_sensitive(&mut *call.conn, row.0).await? {
+                    rows.push(row);
+                }
+            }
             match rows.as_slice() {
                 [one] => Some(*one),
                 _ => None,
