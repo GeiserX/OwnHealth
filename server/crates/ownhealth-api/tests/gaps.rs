@@ -346,3 +346,192 @@ async fn an_access_token_gets_no_letter_in_any_identity_mode() -> R {
     }
     Ok(())
 }
+
+async fn grant_reader(a: &App, extra: &[&str]) -> R {
+    let mut c = a.conn().await?;
+    let scopes = ownhealth_core::access::scope_set(
+        ["read:summary", "read:records"]
+            .into_iter()
+            .chain(extra.iter().copied()),
+    );
+    ownhealth_core::access::set_grant(
+        &mut c,
+        a.family.user("sam"),
+        a.family.profile("carmen"),
+        "caregiver",
+        Some(&scopes),
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn report(a: &App, date: &str) -> anyhow::Result<uuid::Uuid> {
+    Ok(sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, reported_at, provider_name) \
+         values ($1, $2, sha256(convert_to($3, 'UTF8')), 'application/pdf', 10, 'other', \
+         $3::text::date + time '12:00', 'Hospital Norte') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(a.family.profile("carmen"))
+    .bind(date)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+async fn classify(a: &App, doc: uuid::Uuid, kind: &str, flags: &Value) -> R {
+    sqlx::query("update document set doc_type = $2, flags = $3 where id = $1")
+        .bind(doc)
+        .bind(kind)
+        .bind(flags)
+        .execute(&a.rt.pool)
+        .await?;
+    Ok(())
+}
+
+const DUE: &str = "/profiles/carmen/due?lang=en";
+const GAPS: &str = "/profiles/carmen/gaps?lang=en";
+const SCREENING: &str = "/profiles/carmen/due/es.cancer.breast/decision";
+
+fn screening(doc: &Value) -> &Value {
+    doc["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["key"] == "es.cancer.breast")
+        .expect("screening")
+}
+
+async fn records_status(a: &App) -> anyhow::Result<Option<Value>> {
+    let mut c = a.conn().await?;
+    let pid = a.family.profile("carmen");
+    let today = ownhealth_core::access::today_utc();
+    let body = ownhealth_rules::build_state(&mut c, pid, today, None).await?;
+    let pack = ownhealth_rules::load_pack()?;
+    let scopes = ownhealth_core::access::scope_set(["read:summary", "read:records"]);
+    Ok(ownhealth_rules::prevention::status_section(&mut c, pid, today, &body, &pack, &scopes).await?)
+}
+
+#[tokio::test]
+async fn document_visibility_rebuilds_done_for_each_reader() -> R {
+    let a = app().await?;
+    grant_reader(&a, &[]).await?;
+    let day = (ownhealth_core::access::today_utc() - chrono::Duration::days(10)).to_string();
+    let id = report(&a, &day).await?;
+    let status = records_status(&a).await?;
+    let (s, control) = a.get("sam", DUE).await?;
+    assert_eq!(s, StatusCode::OK);
+    let body = json!({"kind": "done", "reason": "Filed copy", "evidence": {"table": "document", "id": id}});
+    let (s, v) = a.post("sam", SCREENING, Some(body)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (_, done) = a.get("sam", DUE).await?;
+    assert_eq!(screening(&done)["status"], "up_to_date");
+    assert_eq!(screening(&done)["decision"]["evidence"]["id"], json!(id));
+    assert_eq!(screening(&done)["last"]["date"], day);
+    assert_ne!(records_status(&a).await?, status);
+    for (kind, flags, scope) in [
+        ("other", json!({"sensitive": true}), "read:sensitive"),
+        ("lab_report", json!({}), "read:labs"),
+        ("other", json!({"cgm_csv": {}}), "read:wearables"),
+    ] {
+        classify(&a, id, kind, &flags).await?;
+        grant_reader(&a, &[]).await?;
+        assert_eq!(a.get("sam", DUE).await?.1, control, "{scope}");
+        assert_eq!(records_status(&a).await?, status, "{scope}");
+        grant_reader(&a, &[scope]).await?;
+        let (_, restored) = a.get("sam", DUE).await?;
+        assert_eq!(screening(&restored), screening(&done), "{scope}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn document_visibility_blocks_unreadable_new_evidence() -> R {
+    let a = app().await?;
+    grant_reader(&a, &[]).await?;
+    let id = report(&a, "2025-11-12").await?;
+    let body = json!({"kind": "done", "evidence": {"table": "document", "id": id}});
+    for (kind, flags) in [
+        ("lab_report", json!({})),
+        ("other", json!({"cgm_csv": {}})),
+        ("other", json!({"sensitive": true})),
+    ] {
+        classify(&a, id, kind, &flags).await?;
+        let (s, v) = a.post("sam", SCREENING, Some(body.clone())).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert_eq!(v["detail"]["code"], "evidence_refused");
+        assert!(v["detail"]["message"].as_str().is_some_and(|m| m.contains("evidence")));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn document_visibility_precedes_gap_boundaries_and_visit_matching() -> R {
+    let a = app().await?;
+    grant_reader(&a, &[]).await?;
+    let key = visit_of(&a, "carmen").await?;
+    let (_, gaps) = a.get("sam", GAPS).await?;
+    let (_, due) = a.get("sam", DUE).await?;
+    let edge = report(&a, "2021-02-03").await?;
+    let provider = report(&a, "2025-11-12").await?;
+    let uri = format!("/profiles/carmen/gaps/{key}/letter.pdf");
+    for (kind, flags, scope) in [
+        ("lab_report", json!({}), "read:labs"),
+        ("other", json!({"cgm_csv": {}}), "read:wearables"),
+    ] {
+        for id in [edge, provider] {
+            classify(&a, id, kind, &flags).await?;
+        }
+        grant_reader(&a, &[]).await?;
+        assert_eq!(a.get("sam", GAPS).await?.1, gaps, "{scope}");
+        assert_eq!(a.get("sam", DUE).await?.1, due, "{scope}");
+        let req = Request::get(&uri)
+            .header(header::COOKIE, a.cookie("sam").await?)
+            .body(Body::empty())?;
+        assert_eq!(a.send_raw(req).await?.0, StatusCode::OK);
+        grant_reader(&a, &[scope]).await?;
+        let (_, visible) = a.get("sam", GAPS).await?;
+        assert_eq!(visible["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(visible["items"][0]["key"], "hole:2021-02-03:2025-11-10");
+        assert_eq!(visible["items"][0]["documents"], json!([edge]));
+        let (_, shown) = a.get("sam", DUE).await?;
+        assert!(shown.to_string().contains("gap:hole:2021-02-03:2025-11-10"));
+        assert!(!shown.to_string().contains(&key));
+        let req = Request::get(&uri)
+            .header(header::COOKIE, a.cookie("sam").await?)
+            .body(Body::empty())?;
+        assert_eq!(a.send_raw(req).await?.0, StatusCode::NOT_FOUND);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn document_visibility_reopens_visit_and_lab_decisions_for_the_reader() -> R {
+    let a = app().await?;
+    grant_reader(&a, &["read:labs"]).await?;
+    let key = visit_of(&a, "carmen").await?;
+    // Outside the matching window, so the decision alone closes the visit.
+    let id = report(&a, "2025-11-01").await?;
+    let draw = "/profiles/carmen/next-draw?lang=en";
+    let (_, gaps) = a.get("sam", GAPS).await?;
+    let (_, plan) = a.get("sam", draw).await?;
+    assert!(plan["sections"].as_array().is_some_and(|ss| !ss.is_empty()));
+    for item in [format!("gap:{key}"), "never:lipid.lpa.once_adult:lpa".into()] {
+        let uri = format!("/profiles/carmen/due/{item}/decision");
+        let body = json!({"kind": "done", "evidence": {"table": "document", "id": id}});
+        let (s, v) = a.post("sam", &uri, Some(body)).await?;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let (_, done) = a.get("sam", GAPS).await?;
+    assert_eq!(done["hidden"][0]["decision"]["evidence"]["id"], json!(id));
+    let (_, closed) = a.get("sam", draw).await?;
+    assert_ne!(closed["sections"], plan["sections"]);
+    classify(&a, id, "other", &json!({"sensitive": true})).await?;
+    assert_eq!(a.get("sam", GAPS).await?.1, gaps);
+    assert_eq!(a.get("sam", draw).await?.1, plan);
+    grant_reader(&a, &["read:labs", "read:sensitive"]).await?;
+    assert_eq!(a.get("sam", GAPS).await?.1, done);
+    assert_eq!(a.get("sam", draw).await?.1, closed);
+    Ok(())
+}
