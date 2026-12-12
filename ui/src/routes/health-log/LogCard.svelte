@@ -5,9 +5,9 @@
 	import type { ProfileSummary, RecordOut } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { errText, Loader } from '#lib/components/pages1/util.svelte';
-	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
+	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
-	import { fieldKey, optionKey, split, when, type FieldUi, type KindUi } from './kinds';
+	import { amount, fieldKey, optionKey, split, when, type FieldUi, type KindUi } from './kinds';
 	import LogForm from './LogForm.svelte';
 
 	let { profile, spec, canWrite }: { profile: ProfileSummary; spec: KindUi; canWrite: boolean } = $props();
@@ -83,7 +83,7 @@
 		if (field.type === 'datetime') return dateTime.format(new Date(String(value)));
 		if (field.type === 'date') return dateOnly.format(new Date(String(value)));
 		if (field.type === 'enum') return t(optionKey(spec.kind, field.name, String(value)));
-		if (field.type === 'number') return typeof value === 'number' ? fmtNum(value) : String(value);
+		if (field.type === 'number') return typeof value === 'number' ? amount(value, intlLocale(i18n.lang)) : String(value);
 		if (field.type === 'link') {
 			const target = (links.data?.[field.name] ?? []).find((r) => r.id === value);
 			return target ? target.title : t('hl_link_unavailable');

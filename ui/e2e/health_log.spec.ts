@@ -181,3 +181,29 @@ test('a caregiver logs a dose without seeing or sending a private course', async
 		await context.close();
 	}
 });
+
+test('dose picker distinguishes versions, rejects a clock gap and shows a small amount', async ({ page, profile }) => {
+	const path = profile + '/records/medication';
+	const plan = { kind: 'medication', name: 'Synthetic tablets', strength: '1 mg', med_status: 'active', started: '2026-03-02' };
+	const first = await create(page, path, { ...plan, dose_text: '1 tablet' });
+	await create(page, path + '/' + first.id + '/correct', { ...plan, dose_text: '2 tablets', reason: 'Plan changed' });
+	await page.goto('/health-log?lang=en');
+	const card = page.getByRole('region', { name: 'Doses', exact: true });
+	await card.getByRole('button', { name: 'Log a dose' }).click();
+	const dialog = page.getByRole('dialog');
+	const picker = dialog.getByRole('combobox', { name: 'Medicine from your list' });
+	await expect(picker.locator('option').filter({ hasText: /1 tablet · 2026-03-02 · Replaced/ })).toHaveCount(1);
+	await expect(picker.locator('option').filter({ hasText: /2 tablets · 2026-03-02 · Current/ })).toHaveCount(1);
+	await picker.selectOption(first.id);
+	await dialog.getByRole('combobox', { name: /What happened/ }).selectOption('taken');
+	await dialog.getByLabel('Taken at').fill('2026-03-29T02:30');
+	await dialog.getByLabel('Amount').fill('0.001');
+	await dialog.getByLabel('Unit', { exact: true }).fill('mg');
+	const save = dialog.getByRole('button', { name: 'Save', exact: true });
+	await save.click();
+	await expect(dialog.getByRole('alert')).toHaveText('This time does not exist on this date in your time zone.');
+	await dialog.getByLabel('Taken at').fill('2026-03-29T01:30');
+	await save.click();
+	await expect(dialog).toBeHidden();
+	await expect(card.getByText('0.001', { exact: true })).toBeVisible();
+});

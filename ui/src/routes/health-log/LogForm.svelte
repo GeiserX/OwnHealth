@@ -7,8 +7,9 @@
 	import type { RecordOut } from '#lib/api/types';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
-	import { t } from '#lib/i18n/index.svelte';
-	import { body, draftValue, errorField, fieldKey, missing, optionKey, type KindUi } from './kinds';
+	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { intlLocale } from '#lib/i18n/langs';
+	import { body, courseLabel, InvalidLocalTime, draftValue, errorField, fieldKey, missing, optionKey, type KindUi } from './kinds';
 
 	let {
 		profile, spec, row, retracting, canChangeLink, targets, loadingLinks, busy = $bindable(),
@@ -64,7 +65,9 @@
 			}
 			onsaved();
 		} catch (err) {
-			if (err instanceof ApiError && row && (err.status === 409 || err.status === 404)) {
+			if (err instanceof InvalidLocalTime) {
+				error = t('err_local_time');
+			} else if (err instanceof ApiError && row && (err.status === 409 || err.status === 404)) {
 				stale = true;
 				error = t('hl_stale');
 				onstale();
@@ -103,7 +106,7 @@
 									<option value={draft[field.name]}>{t('hl_link_unavailable')}</option>
 								{/if}
 								{#each targets[field.name] ?? [] as target (target.id)}
-									<option value={target.id}>{target.title}</option>
+									<option value={target.id}>{courseLabel(target, t('src_st_' + target.status), intlLocale(i18n.lang))}</option>
 								{/each}
 							</select>
 						{:else if field.type === 'enum'}
