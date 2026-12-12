@@ -107,6 +107,15 @@ function withKey(shlink: string, key: string): string {
 }
 
 /** Fills the new-link form of the profile on screen and returns the link it shows once. */
+async function expectReadyReference(page: Page, label: string) {
+	const row = page.getByTestId('shl-row').filter({ hasText: label });
+	await expect(row).toHaveAttribute('id', /^shl-row-[0-9a-f-]{36}$/);
+	const id = (await row.getAttribute('id'))!.slice('shl-row-'.length);
+	const message = `The link “${label}” is ready · #${id}`;
+	await expect(page.locator('.sr-only[aria-live="polite"]')).toHaveText(message);
+	await expect(page.locator('#shl-made')).toHaveText(message);
+}
+
 async function makeLink(page: Page, opts: { label: string; pin?: string; make: string; ready: RegExp }): Promise<string> {
 	await page.getByLabel(/^(Label|Etiqueta)/).fill(opts.label);
 	if (opts.pin) await page.getByLabel(/^PIN/).fill(opts.pin);
@@ -171,7 +180,7 @@ test('a link with a PIN opens in the viewer, the owner sees who opened it, and a
 	await page.getByLabel('Language of the summary').selectOption({ label: 'Español' });
 	const link = await makeLink(page, { label, pin, make: 'Create link', ready: /The link “For Dr. Ortega \(e2e PIN\)” is ready/ });
 	await expect(page.getByRole('heading', { name: /The link “For Dr\. Ortega/ })).toBeFocused();
-	await expect(live).toHaveText('The link “For Dr. Ortega (e2e PIN)” is ready');
+	await expectReadyReference(page, label);
 	const p = payload(link);
 	expect(p.flag).toBe('P');
 	expect(p.label).toBe(label);
@@ -344,7 +353,7 @@ test('a link made just before a profile switch never shows as the next profile\'
 	await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
 	await expect(page.getByTestId('shl-row').filter({ hasText: label })).toBeVisible();
 	await expect(page.getByRole('heading', { name: `The link “${label}” is ready` })).toBeVisible();
-	await expect(page.locator('.sr-only[aria-live="polite"]')).toHaveText(`The link “${label}” is ready`);
+	await expectReadyReference(page, label);
 	const link = (await page.getByTestId('shl-link').textContent())?.trim() ?? '';
 	expect(payload(link).label).toBe(label);
 	await expect(page.locator('svg.sl-qr')).toHaveCount(1);
