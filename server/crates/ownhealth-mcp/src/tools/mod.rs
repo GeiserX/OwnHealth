@@ -937,7 +937,7 @@ fn spec_scope_missing(spec: &ToolSpec, held: Option<&Scopes>) -> ToolError {
         .map(|s| s.to_string())
         .collect();
     let mut needs: Vec<String> = spec.all_scopes.iter().map(|s| s.to_string()).collect();
-    if !spec.any_scope.is_empty() {
+    if !spec.any_scope.is_empty() && !spec.any_scope.iter().any(|s| spec.all_scopes.contains(s)) {
         let one_of = format!("one of {}", spec.any_scope.join(", "));
         if spec.any_scope.iter().all(|s| lacks(s)) {
             missing.push(one_of.clone());
@@ -955,13 +955,18 @@ fn v2_schema_error(v: &jsonschema::Validator, instance: &Value) -> Option<ToolEr
     let best = v
         .iter_errors(instance)
         .max_by_key(|e| e.instance_path().as_str().split('/').count())?;
-    let path: Vec<String> = best
+    let mut path: Vec<String> = best
         .instance_path()
         .as_str()
         .split('/')
         .skip(1)
         .map(|s| s.replace("~1", "/").replace("~0", "~"))
         .collect();
+    if let jsonschema::error::ValidationErrorKind::Required { property } = best.kind()
+        && let Some(name) = property.as_str()
+    {
+        path.push(name.to_owned());
+    }
     let allowed = match best.kind() {
         jsonschema::error::ValidationErrorKind::Enum { options } => options.as_array().cloned(),
         jsonschema::error::ValidationErrorKind::Constant { expected_value } => Some(vec![(**expected_value).clone()]),

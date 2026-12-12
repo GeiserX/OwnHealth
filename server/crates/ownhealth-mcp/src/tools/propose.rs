@@ -841,12 +841,7 @@ async fn note(call: &mut Call<'_>, p: &NotePayload) -> ToolResult<Outcome> {
 
 async fn finding_status(call: &mut Call<'_>, p: &FindingStatusPayload) -> ToolResult<Outcome> {
     if !call.has("read:genome") {
-        return Err(ToolError::fix(
-            "scope_missing",
-            "Proposals about genome findings need read:genome.",
-            "Use a token with read:genome.",
-        )
-        .into());
+        return Err(crate::v2_contract::scope_missing_on(call.perm()?, &["write:propose", "read:genome"]).into());
     }
     if p.verification.is_none() && p.lifecycle.is_none() {
         return Err(ToolError::fix(
@@ -980,12 +975,7 @@ async fn agent_context(
 
 pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     if !READ_SCOPES.iter().any(|s| call.has(s)) {
-        return Err(ToolError::fix(
-            "scope_missing",
-            "Proposing needs read access to the profile.",
-            "Add a read scope.",
-        )
-        .into());
+        return Err(crate::v2_contract::scope_missing_for(&READ_SCOPES, &READ_SCOPES, true).into());
     }
     let kind = call.arg_str("kind").unwrap_or_default().to_string();
     let based_on: Vec<String> = call

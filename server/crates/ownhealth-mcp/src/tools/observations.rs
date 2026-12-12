@@ -393,8 +393,8 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
         "code",
         r.loinc
             .as_deref()
-            .filter(|l| !l.is_empty())
-            .map_or(Value::Null, |l| json!(format!("LOINC:{l}"))),
+            .and_then(display_loinc)
+            .map_or(Value::Null, Value::String),
     );
     insert_some(&mut out, "value", value);
     insert_some(&mut out, "cmp", opt_str(r.value_cmp.as_deref()));
@@ -448,6 +448,11 @@ fn slug_of(name: &str) -> String {
         .replace_all(&name.to_lowercase(), "_")
         .trim_matches('_')
         .to_string()
+}
+
+/// Imports may already carry a prefix. Rows and the resolved code list use the same input form.
+fn display_loinc(stored: &str) -> Option<String> {
+    crate::v2_contract::loinc(stored).map(|code| format!("LOINC:{code}"))
 }
 
 /// Alias groups for a query or a LOINC code, and how they were found (shown to the agent).
@@ -518,14 +523,14 @@ async fn resolve(
     }
     // one analyte may arrive under two codes (calculated and direct LDL): keep both
     let list: Vec<String> = groups.iter().cloned().collect();
-    let mut codes: Vec<String> = sqlx::query_scalar(
+    let codes: Vec<String> = sqlx::query_scalar(
         "select distinct loinc from observation where profile_id = $1 and alias_group = any($2) and loinc is not null",
     )
     .bind(pid)
     .bind(&list)
     .fetch_all(&mut *call.conn)
     .await?;
-    codes.sort();
+    let codes: BTreeSet<_> = codes.iter().filter_map(|code| display_loinc(code)).collect();
     // the lab part of an unmapped group shows only with the scope of every report behind it
     let perm = call.perm()?.clone();
     let shown = groups_shown_at(&mut *call.conn, &perm, pid, &list, call.as_of.at_utc()).await?;
@@ -533,10 +538,7 @@ async fn resolve(
     // two groups whose labs are hidden read the same: list it once, or the answer counts the labs
     let shown: BTreeSet<String> = shown.into_values().collect();
     resolved.insert("alias_groups".into(), json!(shown));
-    resolved.insert(
-        "codes".into(),
-        json!(codes.iter().map(|c| format!("LOINC:{c}")).collect::<Vec<_>>()),
-    );
+    resolved.insert("codes".into(), json!(codes));
     resolved.insert("method".into(), json!(method));
     Ok((groups, resolved))
 }

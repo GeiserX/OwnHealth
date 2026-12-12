@@ -554,8 +554,9 @@ async fn observation_input(
     let unit = text("unit")
         .map(|unit| if edited("unit") { unit.trim() } else { unit })
         .filter(|unit| !unit.is_empty());
-    let loinc = text("loinc").map(|code| v2::loinc(code).unwrap_or_else(|| code.trim().to_string()));
-    let loinc = loinc.as_deref();
+    // propose_change normalizes supplied codes before queuing. An inherited code belongs to
+    // the imported row and must not turn an unrelated correction into a code change.
+    let loinc = text("loinc");
     if fields
         .get("note")
         .and_then(Value::as_str)

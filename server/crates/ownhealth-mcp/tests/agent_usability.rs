@@ -749,3 +749,92 @@ async fn a_scope_error_names_only_the_scopes_the_token_lacks() -> R {
     assert_eq!(e["missing"], json!(["one of read:genome_raw"]), "{e}");
     Ok(())
 }
+
+#[tokio::test]
+async fn finding_proposals_name_the_missing_genome_scope() -> R {
+    let w = world().await?;
+    let tok = w.tok_scopes(scopes(&["write:propose", "read:records"])).await?;
+    let e = w
+        .connect(&tok)
+        .await?
+        .call(
+            "propose",
+            json!({
+                "profile": "alex", "kind": "finding_status",
+                "payload": {"finding_id": "f_1234", "verification": "confirmed", "reason": "Synthetic review"}
+            }),
+        )
+        .await?
+        .err();
+    assert_eq!(e["code"], "scope_missing", "{e}");
+    assert_eq!(e["needs"], json!(["write:propose", "read:genome"]), "{e}");
+    assert_eq!(e["missing"], json!(["read:genome"]), "{e}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn required_fields_name_the_missing_property() -> R {
+    let w = world().await?;
+    let cl = w.connect(&w.tok().await?).await?;
+    let e = cl.call("list_records", json!({"profile": "alex"})).await?.err();
+    assert_eq!(e["field"], "kind", "{e}");
+    let e = cl
+        .call(
+            "propose_change",
+            json!({
+                "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "condition", "op": "correct",
+                "target": {"id": Uuid::new_v4()}, "reason": "Synthetic correction", "fields": {"text": "Synthetic"}
+            }),
+        )
+        .await?
+        .err();
+    assert_eq!(e["field"], "target.version", "{e}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn page_scope_requirements_do_not_repeat_a_required_alternative() -> R {
+    let w = world().await?;
+    let tok = w.tok_scopes(without(&["write:propose"])).await?;
+    let e = w
+        .connect(&tok)
+        .await?
+        .call(
+            "get_document_page",
+            json!({"doc_id": "doc_undated_12345678", "page": 1}),
+        )
+        .await?
+        .err();
+    assert_eq!(e["needs"], json!(["read:documents_text", "write:propose"]), "{e}");
+    assert_eq!(e["missing"], json!(["write:propose"]), "{e}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolved_codes_round_trip_once_per_loinc() -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    for (day, code) in [("2025-01-01", "LOINC:2093-3"), ("2025-02-01", "2093-3")] {
+        add_obs(
+            &mut c,
+            w.pid("alex"),
+            obs("Colesterol total", "190", Some("mg/dL"), "chol_total", Some(code), day),
+            None,
+        )
+        .await?;
+    }
+    drop(c);
+    let cl = w.connect(&w.tok().await?).await?;
+    let r = cl
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "loinc": "2093-3", "detail": "full"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(r["data"]["resolved"]["codes"], json!(["LOINC:2093-3"]));
+    let rows = r["data"]["results"].as_array().expect("results");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["code"] == "LOINC:2093-3"), "{rows:?}");
+    Ok(())
+}
