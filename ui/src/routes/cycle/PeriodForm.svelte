@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	import { untrack } from 'svelte';
 	import {
 		INTERVAL_CLASSIFICATIONS, INTERVAL_PRECISIONS, retractPeriod, savePeriod,
@@ -89,7 +90,7 @@
 	}
 </script>
 
-<form class="p2form" onsubmit={submit}>
+<form use:appForm class="p2form" onsubmit={submit}>
 	<fieldset disabled={busy}>
 		{#if retracting}
 			<p class="muted">{t('cp_retract_note')}</p>
@@ -103,7 +104,7 @@
 				</label>
 				<label>
 					{t('i2_mc_start_on')}
-					<input class="p2in" type={inputType(form.startPrecision)} inputmode={form.startPrecision === "year" ? "numeric" : undefined} placeholder={placeholder(form.startPrecision)} bind:value={form.start} required />
+					<input class="p2in" autocomplete="off" type={inputType(form.startPrecision)} inputmode={form.startPrecision === "year" ? "numeric" : undefined} placeholder={placeholder(form.startPrecision)} bind:value={form.start} required />
 				</label>
 			</div>
 			<label class="check">
@@ -120,7 +121,7 @@
 					</label>
 					<label>
 						{t('i2_mc_end_on')}
-						<input class="p2in" type={inputType(form.endPrecision)} inputmode={form.endPrecision === "year" ? "numeric" : undefined} placeholder={placeholder(form.endPrecision)} bind:value={form.end} required />
+						<input class="p2in" autocomplete="off" type={inputType(form.endPrecision)} inputmode={form.endPrecision === "year" ? "numeric" : undefined} placeholder={placeholder(form.endPrecision)} bind:value={form.end} required />
 					</label>
 				</div>
 			{/if}
@@ -131,7 +132,7 @@
 				</select>
 			</label>
 		{/if}
-		{#if row}<label>{t('me_reason')}<input class="p2in" bind:value={reason} maxlength="500" required /></label>{/if}
+		{#if row}<label>{t('me_reason')}<input class="p2in" autocomplete="off" bind:value={reason} maxlength="500" required /></label>{/if}
 	</fieldset>
 	{#if error}<div class="p2err" role="alert">{error}</div>{/if}
 	<div class="p2row actions">

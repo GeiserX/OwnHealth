@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	import { untrack } from 'svelte';
 	import { CYCLE_FLOWS, retractEntry, saveEntry, type CycleEntry } from '#lib/api/cycle';
 	import { ApiError } from '#lib/api/core';
@@ -73,7 +74,7 @@
 	}
 </script>
 
-<form class="p2form" onsubmit={submit} aria-labelledby={formId}>
+<form use:appForm class="p2form" onsubmit={submit} aria-labelledby={formId}>
 	<fieldset disabled={busy}>
 		<legend id={formId} class="sr">{t(retracting ? 'me_retract' : row ? 'me_correct' : 'cy_log_day')}</legend>
 		{#if retracting}
@@ -89,7 +90,7 @@
 				</label>
 				<label>
 					{t('cy_pain_label')}
-					<input class="p2in" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" bind:value={form.pain} />
+					<input class="p2in" autocomplete="off" type="text" inputmode="numeric" pattern="[0-9]*" data-hint="cy_pain_range" maxlength="2" bind:value={form.pain} />
 				</label>
 			</div>
 			<fieldset class="symptoms">
@@ -101,9 +102,9 @@
 					</label>
 				{/each}
 			</fieldset>
-			<label>{t('i2_mc_note')}<textarea class="p2in" rows="2" maxlength="4000" bind:value={form.note}></textarea></label>
+			<label>{t('i2_mc_note')}<textarea class="p2in" autocomplete="off" rows="2" maxlength="4000" bind:value={form.note}></textarea></label>
 		{/if}
-		{#if row}<label>{t('me_reason')}<input class="p2in" bind:value={reason} maxlength="500" required /></label>{/if}
+		{#if row}<label>{t('me_reason')}<input class="p2in" autocomplete="off" bind:value={reason} maxlength="500" required /></label>{/if}
 	</fieldset>
 	{#if error}<div class="p2err" role="alert">{error}</div>{/if}
 	<div class="p2row actions">

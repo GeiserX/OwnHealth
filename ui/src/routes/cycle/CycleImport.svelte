@@ -169,7 +169,7 @@
 		{#if replacing}
 			<label class="reason">
 				{t('cy_reason_label')}
-				<input type="text" bind:value={reason} placeholder={t('cy_import_reason')} maxlength="500" required />
+				<input type="text" autocomplete="off" bind:value={reason} placeholder={t('cy_import_reason')} maxlength="500" required />
 			</label>
 		{/if}
 		<div class="p2row actions">
