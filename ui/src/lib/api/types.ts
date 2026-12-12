@@ -1,6 +1,7 @@
 // REST API types. This file mirrors CONTRACTS.md "REST API": change both together.
 // Ids are UUID strings, dates ISO 8601 strings, decimals arrive as JSON numbers or strings.
 
+import type { Features } from '#lib/logic/features';
 import type { Lang, Localized, McpLang } from '../i18n/langs';
 
 export type Uuid = string;
@@ -62,6 +63,8 @@ export interface Me {
 	profiles: ProfileSummary[];
 	review_open: number;
 	demo: boolean;
+	/** The install's optional features (ownhealth-core features.rs); an older server sends none. */
+	features?: Features;
 }
 
 export type SourceContentWithheld = 'step_up_required' | 'consent_required' | 'minor_rule' | 'insufficient_scope' | 'sensitive';

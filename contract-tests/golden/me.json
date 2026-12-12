@@ -3,6 +3,38 @@
     "kind": "=dev"
   },
   "demo": "bool",
+  "features": {
+    "imaging": {
+      "on": "bool",
+      "settings": {
+        "[]": "string"
+      }
+    },
+    "inbox_folder": {
+      "on": "bool",
+      "settings": {
+        "[]": "string"
+      }
+    },
+    "ocr": {
+      "on": "bool",
+      "settings": {
+        "[]": "string"
+      }
+    },
+    "sharing": {
+      "on": "bool",
+      "settings": {
+        "[]": "string"
+      }
+    },
+    "wearables": {
+      "on": "bool",
+      "settings": {
+        "[]": "string"
+      }
+    }
+  },
   "household": {
     "id": "uuid",
     "name": "string"

@@ -1,7 +1,10 @@
 //! App assembly (`app.py`): REST under /api, MCP at /mcp, health probes, the UI at /,
 //! and the startup steps (migrations, demo seed, job workers) with a graceful shutdown.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{MatchedPath, Request, State};
@@ -286,6 +289,59 @@ pub async fn check_profile_keys(rt: &Runtime) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether this process can keep profile keys (`keyfile::check_ready`); Ok without a secrets key,
+/// where no key is kept. The error names the folder, the user and what to change: for the server
+/// log only. It blocks on the disk.
+pub fn keyring_ready(rt: &Runtime) -> Result<(), String> {
+    if rt.blobs.kek().is_none() {
+        return Ok(());
+    }
+    ownhealth_core::keyfile::check_ready(&rt.settings).map_err(|e| e.0)
+}
+
+/// How long `/readyz` reuses a keyring answer: at most one disk check per window, however often an
+/// unauthenticated caller asks. A fixed folder shows ready again within it.
+pub const KEYRING_CHECK_TTL: Duration = Duration::from_secs(5);
+
+/// The last keyring answer per keyring folder, and when it was made. Behind an async lock, so
+/// concurrent probes wait for one check instead of each writing to the disk.
+type KeyringChecks = tokio::sync::Mutex<HashMap<PathBuf, (Instant, bool)>>;
+static KEYRING_CHECKS: LazyLock<KeyringChecks> = LazyLock::new(Default::default);
+
+/// [`keyring_ready`] for the probes: off the async workers, at most once per [`KEYRING_CHECK_TTL`].
+/// A failure goes to the server log in full; the caller learns only that the keyring is unusable.
+async fn keyring_usable(rt: &Runtime) -> bool {
+    let mut checks = KEYRING_CHECKS.lock().await;
+    let key = rt.settings.keyring_path();
+    if let Some((at, usable)) = checks.get(&key)
+        && at.elapsed() < KEYRING_CHECK_TTL
+    {
+        return *usable;
+    }
+    let probe = rt.clone();
+    let answer = tokio::task::spawn_blocking(move || keyring_ready(&probe))
+        .await
+        .unwrap_or_else(|e| Err(format!("the keyring check stopped: {e}")));
+    if let Err(why) = &answer {
+        tracing::error!(error = %why, "the keyring folder is not usable: uploads and new profiles fail");
+    }
+    let usable = answer.is_ok();
+    checks.insert(key, (Instant::now(), usable));
+    usable
+}
+
+/// What an unauthenticated caller of `/readyz` learns: the folder's role and the documented fix,
+/// never a path, a user id or an OS error. The server log has those.
+pub const KEYRING_UNUSABLE: &str = "This server cannot keep profile keys, so uploads and new profiles fail. Its keyring folder \
+     has the wrong owner or mode, or holds the keyring of another install. The server log names the folder and the cause. \
+     The folder command in docs/quickstart.md step 1 gives the folder to the app; then restart the app.";
+
+fn keyring_unusable() -> Response {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "keyring_unusable", KEYRING_UNUSABLE).into_response()
+}
+
+/// Liveness: the process serves HTTP. Never fails on storage, so an orchestrator does not restart a
+/// server that still serves reads; `/readyz` carries the storage checks.
 async fn healthz() -> Json<serde_json::Value> {
     Json(json!({"status": "ok", "version": VERSION}))
 }
@@ -312,6 +368,7 @@ async fn readyz(State(rt): State<Runtime>) -> Response {
         .into_response(),
         Ok(Ok(_)) => match rt.blobs.health() {
             Err(missing) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "blob_dir_missing", missing).into_response(),
+            Ok(()) if !keyring_usable(&rt).await => keyring_unusable(),
             Ok(()) => Json(json!({"status": "ready"})).into_response(),
         },
     }
@@ -341,6 +398,11 @@ pub async fn start(rt: &Runtime) -> Result<Background, Error> {
         }
     }
     check_profile_keys(rt).await?;
+    // Reading still works with a keyring the app cannot write, so the start goes on; /readyz fails
+    // until the folder is fixed.
+    if let Err(why) = keyring_ready(rt) {
+        tracing::error!("{why}. Uploads and new profiles fail until this is fixed.");
+    }
     sweep_spools(rt);
     sweep_unkeyed(rt).await;
     if rt.settings.demo {

@@ -9,6 +9,8 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS, type Lang } from '#lib/i18n/langs';
 	import { iceUntil, utcMidnights } from '#lib/logic/ice';
+	import FeatureOff from '#lib/components/FeatureOff.svelte';
+	import { isOn } from '#lib/state/app.svelte';
 
 	let { slug }: { slug: string } = $props();
 	type Contact = { name: string; phone: string };
@@ -172,9 +174,12 @@
 					{/each}
 				</details>
 			{/if}
-			{#if options.online}
+			{#if options.online && isOn('sharing')}
 				<label class="choice"><input type="checkbox" bind:checked={online} disabled={pending} />{t('ice_online')}</label>
 				{#if online}<p class="dim">{t('ice_online_d')}</p>{/if}
+			{:else if !isOn('sharing')}
+				<!-- the offline card still works; the online copy needs sharing -->
+				<FeatureOff feature="sharing" compact />
 			{/if}
 			<label class="days">{t('ice_days')}<input autocomplete="off" type="number" min="1" max="365" required bind:value={days} disabled={pending} aria-describedby="ice-until" /></label>
 			<p class="dim" id="ice-until">{until ? tf('ice_until', { date: day(until) }) : ''}</p>

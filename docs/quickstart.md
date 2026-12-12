@@ -19,8 +19,10 @@ openssl rand -hex 32     # paste as OWNHEALTH_APP_DB_PASSWORD in .env
 openssl rand -hex 48     # paste as OWNHEALTH_SECRET_KEY in .env
 mkdir -m 700 secrets && openssl rand -base64 32 | tr -d '\n' > secrets/secrets_key && chmod 644 secrets/secrets_key
                          # seals every profile's files and inbox secrets: keep a copy with your backups
-mkdir -p inbox && sudo chown 10001:10001 inbox   # the watched folder; the app runs as user 10001
-mkdir -p -m 700 keyring/ownhealth && sudo chown 10001:10001 keyring/ownhealth   # the profile keys: never version this folder
+mkdir -p inbox keyring/ownhealth   # the watched folder, and the profile keys: never version keyring/
+docker compose run --rm --no-deps --user 0 --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE --entrypoint sh app -c 'chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring'
+                         # the app runs as user 10001: this gives it both folders. It works on Linux,
+                         # Docker Desktop and colima, where `sudo chown` on the Mac never reaches the VM
 docker compose up -d
 ```
 
@@ -34,8 +36,10 @@ Check that it runs:
 
 ```sh
 docker compose ps -a                     # app and db: healthy; admin: exited (0)
-curl -s http://localhost:8080/healthz    # {"status":"ok","version":"..."}
+curl -s http://localhost:8080/readyz     # {"status":"ready"}
 ```
+
+When the app cannot keep the profile keys, for example because another user owns the `keyring/ownhealth` folder or others may write it, `/readyz` answers 503 `keyring_unusable` and `docker compose ps` shows the app as unhealthy. `docker compose logs app` names the folder and the cause. Run the `chown` command above again, then `docker compose restart app`. Until then, the app still shows your records, and uploads fail with a message that the administrator must act.
 
 `admin` is a one-shot container: it runs the migrations as the database owner `ownhealth`, gives the app its own role `ownhealth_app`, and exits. The app connects as `ownhealth_app`, which can add to the audit log but not change or delete it.
 
@@ -75,13 +79,28 @@ Ask Claude Code "how is my health right now?". It calls `get_health_status` and 
 To see every screen with data before you import your own, start a throwaway copy with the synthetic Rivera family:
 
 ```sh
-mkdir -p -m 700 keyring/ownhealth-demo && sudo chown 10001:10001 keyring/ownhealth-demo
+mkdir -p keyring/ownhealth-demo
+docker compose -p ownhealth-demo run --rm --no-deps --user 0 --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE --entrypoint sh app -c 'chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring'
 OWNHEALTH_DEMO=1 OWNHEALTH_DEV_AUTH=1 OWNHEALTH_HTTP_PORT=8081 docker compose -p ownhealth-demo up -d
 ```
 
 Open http://localhost:8081. It needs the same `.env` as step 1 and runs beside your real install, with its own volumes and keyring folder.
 
 `OWNHEALTH_DEV_AUTH=1` logs every visitor in as the first owner. Never set it, or `OWNHEALTH_DEMO`, on an install that holds real data. Remove the demo with `docker compose -p ownhealth-demo down -v`.
+
+## Optional features
+
+These are off in a new install. A page whose feature is off says so before you fill in a form or pick a file, and names the settings below. Set them in `.env` (`.env.example` explains each), then run `docker compose up -d`.
+
+| Feature | Settings in `.env` | More |
+|---|---|---|
+| Share links to a doctor, and the online emergency card | `OWNHEALTH_SHARE_URL`: the public https address of a tunnel that serves only the link routes | [Sharing a summary](https://github.com/GeiserX/OwnHealth/blob/main/deploy/README.md#sharing-a-summary) |
+| Reading scans and photos (OCR) | `COMPOSE_PROFILES=ocr` and `OWNHEALTH_OCR=1` | [Inboxes and OCR](https://github.com/GeiserX/OwnHealth/blob/main/deploy/README.md#inboxes-and-ocr) |
+| Medical imaging: CDs and zips of DICOM images, with a viewer | `imaging` in `COMPOSE_PROFILES`, `OWNHEALTH_ORTHANC_URL=http://orthanc:8042` and `OWNHEALTH_ORTHANC_PASSWORD` (the output of `openssl rand -hex 32`) | the comment above the `orthanc` service in `compose.yaml` |
+| Oura, Whoop, Polar and Withings | `wearables` in `COMPOSE_PROFILES`, and the three secrets in `openwearables.env` | [Wearables](https://github.com/GeiserX/OwnHealth/blob/main/deploy/README.md#wearables) |
+| Login with your own OpenID Connect provider | `OWNHEALTH_OIDC_ISSUER`, `OWNHEALTH_OIDC_CLIENT_ID`, `OWNHEALTH_OIDC_CLIENT_SECRET` | `.env.example` |
+
+Several profiles go on one line, such as `COMPOSE_PROFILES=ocr,imaging`: a second `COMPOSE_PROFILES` line replaces the first. The watched folder needs no setting: `compose.yaml` mounts `./inbox`.
 
 ## Day to day
 

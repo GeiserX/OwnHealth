@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { invalidateAll } from '$app/navigation';
+	import FeatureOff from '#lib/components/FeatureOff.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import { tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { copyText } from '#lib/logic/inbox';
+	import { isOn } from '#lib/state/app.svelte';
 	import type { PageData } from './$types';
 
 	let { data }: { data: PageData } = $props();
@@ -100,6 +102,7 @@
 	<PageHeader title={t('ow_setup_index')} sub={t('ow_setup_intro')}>
 		{#snippet right()}<a class="btn" href="/connections">{t('con_nav')}</a>{/snippet}
 	</PageHeader>
+	{#if !isOn('wearables')}<FeatureOff feature="wearables" />{/if}
 	<ul class="choices" aria-label={t('ow_setup_providers')} role="list">
 		{#each setup.providers as item (item.id)}
 			{@const choice = vendorFor(item.id)}
@@ -112,6 +115,7 @@
 	<PageHeader title={tf('ow_setup_connect', { vendor: vendor.name })}>
 		{#snippet right()}<a class="btn" href="/connections/wearables">{t('ow_setup_providers')}</a>{/snippet}
 	</PageHeader>
+	{#if !isOn('wearables')}<FeatureOff feature="wearables" />{/if}
 	<div class="guide">
 		<div class="policy">
 			<span class="pill" class:p-watch={provider.mcp === 'withheld'} class:p-ok={provider.mcp === 'served'}>
