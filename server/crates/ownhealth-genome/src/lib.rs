@@ -123,17 +123,7 @@ pub async fn list_findings_typed(
     gate: &Gate,
     q: &FindingsQuery<'_>,
 ) -> Result<Findings> {
-    findings::collect_findings(
-        conn,
-        profile_id,
-        gate,
-        q.category,
-        q.gene,
-        q.min_evidence.unwrap_or("E2"),
-        q.as_of,
-        q.known_at,
-    )
-    .await
+    findings::collect_findings(conn, profile_id, gate, q).await
 }
 
 /// The `Findings` JSON: findings, not_assessed, withheld_sensitive, withheld_minor, db_versions,
