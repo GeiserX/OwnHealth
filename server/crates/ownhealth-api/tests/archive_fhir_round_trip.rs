@@ -101,7 +101,10 @@ async fn export_fhir(env: &Env, profile: Uuid) -> anyhow::Result<Vec<Value>> {
     export_profile(&mut tx, &env.blobs, profile, &mut bytes, "zip").await?;
     tx.commit().await?;
     let mut z = zip::ZipArchive::new(Cursor::new(bytes.into_inner()))?;
-    let names: Vec<String> = z.file_names().map(String::from).collect();
+    let names: Vec<String> = z
+        .file_names()
+        .map(|n| n.map(|n| n.into_owned()))
+        .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     let mut files: Vec<&String> = names
         .iter()
