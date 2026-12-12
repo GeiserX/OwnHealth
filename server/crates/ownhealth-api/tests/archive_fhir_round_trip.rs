@@ -124,7 +124,7 @@ async fn import_fresh(env: &Env, household: &str, lines: &[Value]) -> anyhow::Re
     let mut c = env.db.pool.acquire().await?;
     let fresh = new_profile(&mut c, household).await?;
     let ndjson: Vec<u8> = lines.iter().map(|l| format!("{l}\n")).collect::<String>().into_bytes();
-    let sha = env.blobs.put_bytes(BlobOwner::Reference, &ndjson)?;
+    let sha = env.blobs.put_bytes(BlobOwner::Profile(fresh), &ndjson)?;
     let household_id: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
         .bind(fresh)
         .fetch_one(&mut *c)
@@ -400,5 +400,95 @@ async fn withdrawn_versions_stay_out_after_an_archive_transfer() -> R {
         .await?;
         assert_eq!(held, 1, "order {i}: {waiting:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_keeps_reaction_order_and_source_on_the_summary() -> R {
+    let env = env().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let from = new_profile(&mut c, "Synthetic origin").await?;
+    let reactions = json!([
+        {"manifestation":[{"text":"Itching"}],"severity":"mild"},
+        {"description":"Tightness","manifestation":[{"text":"Wheezing"}],"severity":"severe"}
+    ]);
+    let id = add(
+        &mut c,
+        from,
+        "allergy",
+        json!({
+            "substance":"Synthetic pollen",
+            "fhir":{"resourceType":"AllergyIntolerance",
+                "code":{"text":"Synthetic pollen","coding":[{"system":"http://snomed.info/sct","code":"900000051"}]},
+                "reaction":reactions}
+        }),
+    )
+    .await?;
+    let lines = export_fhir(&env, from).await?;
+    let (to, summary) = import_fresh(&env, "Synthetic copy", &lines).await?;
+    assert_eq!(summary.accepted, 1, "{summary:?}");
+    let (received, reference, doc): (Value, String, Uuid) = sqlx::query_as(
+        "select a.fhir, s.import_ref, s.document_id from allergy a join src s on s.id = a.src_id where a.profile_id = $1"
+    ).bind(to).fetch_one(&mut *c).await?;
+    assert_eq!(received["reaction"], reactions);
+    assert_eq!(reference, format!("restore/AllergyIntolerance/{id}"));
+    assert_eq!(doc.to_string(), summary.document_id);
+    let opts = ownhealth_rules::summary::Options {
+        lang: "en".into(),
+        specialty: "gp".into(),
+        sensitive_open: false,
+        as_of: chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("valid date"),
+    };
+    let sheet = ownhealth_rules::summary::build(&mut c, to, &["read:records".into()].into(), &opts).await?;
+    assert_eq!(
+        sheet["allergies"][0]["reaction"],
+        "Itching (mild); Wheezing, Tightness (severe)"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_omits_an_invalid_stored_dose_without_rewriting_the_source() -> R {
+    let env = env().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let from = new_profile(&mut c, "Synthetic origin").await?;
+    let id = add(
+        &mut c,
+        from,
+        "immunization",
+        json!({
+            "vaccine":"Synthetic shot",
+            "fhir":{"resourceType":"Immunization","vaccineCode":{"text":"Synthetic shot"},
+                "protocolApplied":[{"doseNumberPositiveInt":-1},{"doseNumberPositiveInt":2}]}
+        }),
+    )
+    .await?;
+    let lines = export_fhir(&env, from).await?;
+    let shot = lines
+        .iter()
+        .find(|r| r["resourceType"] == "Immunization")
+        .expect("shot");
+    assert_eq!(shot["protocolApplied"], json!([{"doseNumberPositiveInt":2}]));
+    let source: Value = sqlx::query_scalar("select fhir from immunization where id = $1")
+        .bind(id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(source["protocolApplied"][0]["doseNumberPositiveInt"], -1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_archive_privacy_labels_keep_the_file_restricted() -> R {
+    let env = env().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let from = new_profile(&mut c, "Synthetic origin").await?;
+    let mut lines = export_fhir(&env, from).await?;
+    lines.push(json!({"resourceType":"Condition","id":"held",
+        "code":{"text":"Synthetic visit","coding":[{"system":"http://snomed.info/sct","code":"900000052"}]},
+        "meta":{"tag":[{"system":"urn:ownhealth:sensitivity","code":"future"}]}}));
+    let (_, summary) = import_fresh(&env, "Synthetic copy", &lines).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1));
+    let document = Uuid::parse_str(&summary.document_id)?;
+    assert!(ownhealth_core::documents::document_is_sensitive(&mut c, document).await?);
     Ok(())
 }

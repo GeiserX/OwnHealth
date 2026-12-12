@@ -175,6 +175,28 @@ pub fn annotate(table: &str, row: &Map<String, Value>, res: &mut Map<String, Val
         label_sensitivity(&mut meta, &sensitivity);
         res.insert("meta".into(), Value::Object(meta));
     }
+    // The archive starts with the stored resource, even for legacy rows and outside sources.
+    // Omit impossible numbers only in the export copy, keeping other protocol details intact.
+    if table == "immunization"
+        && let Some(Value::Array(protocols)) = res.get_mut("protocolApplied")
+    {
+        protocols.retain_mut(|protocol| {
+            let Some(fields) = protocol.as_object_mut() else {
+                return true;
+            };
+            if fields
+                .get("doseNumberPositiveInt")
+                .is_some_and(|dose| !dose.as_i64().is_some_and(crate::records::valid_dose_number))
+            {
+                fields.shift_remove("doseNumberPositiveInt");
+                return !fields.is_empty();
+            }
+            true
+        });
+        if protocols.is_empty() {
+            res.shift_remove("protocolApplied");
+        }
+    }
     if table == "medication_statement" {
         annotate_medication(res, row);
     }

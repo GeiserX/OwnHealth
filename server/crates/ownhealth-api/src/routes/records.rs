@@ -181,6 +181,14 @@ fn record_out(kind: &str, r: &Map<String, Value>) -> Value {
     // every records route is annotated `-> dict`: pydantic writes the row datetimes with `Z`
     let mut detail = Value::Object(detail);
     pydantic_datetimes(&mut detail, &["effective_at", "period_start", "period_end"]);
+    if kind == "immunization"
+        && detail["dose_number"]
+            .as_i64()
+            .is_some_and(|n| !rec::valid_dose_number(n))
+    {
+        detail["dose_number"] = Value::Null;
+        detail["dose_number_invalid"] = Value::Bool(true);
+    }
     let mut out = json!({
         "id": field("id"),
         "kind": kind,

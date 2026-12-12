@@ -376,7 +376,7 @@ pub fn immunization(i: &ImmunizationIn) -> Value {
         (
             "protocolApplied",
             i.dose_number
-                .filter(|n| (1..=99).contains(n))
+                .filter(|n| crate::records::valid_dose_number(i64::from(*n)))
                 .map_or(Value::Null, |n| json!([{"doseNumberPositiveInt": n}])),
         ),
     ])

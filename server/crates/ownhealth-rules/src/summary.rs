@@ -881,7 +881,7 @@ pub async fn read_for(
                     "vaccine": s(v, "vaccine"),
                     "date": s(v, "occurred"),
                     // a dose outside 1..99 is a legacy entry waiting for a correction, never a dose
-                    "dose": v.get("dose_number").filter(|x| x.as_i64().is_some_and(|n| (1..=99).contains(&n))),
+                    "dose": v.get("dose_number").filter(|x| x.as_i64().is_some_and(ownhealth_core::records::valid_dose_number)),
                     "src": s(v, "src_id"),
                 })
             })

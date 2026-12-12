@@ -304,8 +304,9 @@ pub fn sensitivity(resource: &Value) -> Vec<String> {
     let has_reproductive = exact.iter().any(|t| t == "reproductive");
     let mut tags: BTreeSet<&str> = list(resource.get("meta"), "security")
         .iter()
-        .filter_map(|s| s.get("code").and_then(Value::as_str).and_then(security_tag))
-        .filter(|t| !(has_reproductive && *t == "sexual_health"))
+        .filter_map(|s| s.get("code").and_then(Value::as_str))
+        .filter(|code| !(has_reproductive && *code == "SEX"))
+        .filter_map(security_tag)
         .collect();
     tags.extend(exact.iter().map(String::as_str));
     if resource["resourceType"] == "Observation"
@@ -833,7 +834,9 @@ pub fn immunization(r: &Value, profile_id: Uuid) -> Mapped {
     for pa in list(Some(r), "protocolApplied") {
         // a number outside 1..99 is not a dose we can show: the stored resource keeps it
         if let Some(n) = pa.get("doseNumberPositiveInt").and_then(Value::as_i64) {
-            dose = i32::try_from(n).ok().filter(|n| (1..=99).contains(n));
+            dose = i32::try_from(n)
+                .ok()
+                .filter(|n| ownhealth_core::records::valid_dose_number(i64::from(*n)));
         }
     }
     let occurred = parse_date(r.get("occurrenceDateTime"));
@@ -2189,6 +2192,9 @@ mod tests {
             "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "SEX"}],
                      "tag": [{"system": family::SENSITIVITY_TAG, "code": "reproductive"}]}});
         assert_eq!(sensitivity(&r), ["reproductive"]);
+        let mut mixed = r;
+        mixed["meta"]["security"] = json!([{"code":"SEX"}, {"code":"HIV"}]);
+        assert_eq!(sensitivity(&mixed), ["reproductive", "sexual_health"]);
         let r = json!({"meta": {"tag": [{"system": family::SENSITIVITY_TAG, "code": "mental_health"}]}});
         assert_eq!(sensitivity(&r), ["mental_health"]);
     }

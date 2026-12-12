@@ -409,7 +409,7 @@ pub async fn export_profile<W: Write + Seek>(
              ) then m.conditions end, m.ancestor_id,
              case when a.id is not null then r.facts || jsonb_build_object('profile_id', m.profile_id,
                 'relationship', m.relationship, 'deceased', true) end,
-             to_jsonb(m.*) - 'fhir'
+             jsonb_build_object('sensitivity', m.sensitivity)
              from family_member m join src s on s.id = m.src_id
              left join family_ancestor a on a.id = m.ancestor_id and a.household_id = (select household_id from profile where id = $1)
              left join family_ancestor_revision r on r.id = a.revision_id
@@ -428,9 +428,17 @@ pub async fn export_profile<W: Write + Seek>(
             } else {
                 "null::text"
             };
+            let local = if table == "medication_statement" {
+                "jsonb_build_object('sensitivity', sensitivity, 'kind', kind, 'name', name, \
+                 'strength', strength, 'ingredient', ingredient)"
+            } else if cols.contains("sensitivity") {
+                "jsonb_build_object('sensitivity', sensitivity)"
+            } else {
+                "null::jsonb"
+            };
             format!(
-                "select id::text, fhir, {status}, {src}, null::jsonb, null::uuid, null::jsonb, to_jsonb(t.*) - 'fhir' \
-                 from {} t where profile_id = $1 order by id",
+                "select id::text, fhir, {status}, {src}, null::jsonb, null::uuid, null::jsonb, {local} \
+                 from {} where profile_id = $1 order by id",
                 quote(table)
             )
         };

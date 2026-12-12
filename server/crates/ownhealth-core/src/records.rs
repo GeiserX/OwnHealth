@@ -187,6 +187,11 @@ pub struct AllergyIn {
     pub verification_status: String,
 }
 
+/// The same range applies to manual entries, reviewed changes and clinical projections.
+pub fn valid_dose_number(n: i64) -> bool {
+    (1..=99).contains(&n)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImmunizationIn {
     #[serde(flatten)]
@@ -345,7 +350,7 @@ impl RecordIn {
                 None => Ok(()),
             },
             RecordIn::Immunization(i) => match i.dose_number {
-                Some(n) if !(1..=99).contains(&n) => Err(Error::Invalid(format!(
+                Some(n) if !valid_dose_number(n.into()) => Err(Error::Invalid(format!(
                     "dose_number: {n} is not a dose; give 1 to 99 or leave it empty"
                 ))),
                 _ => Ok(()),
@@ -494,7 +499,7 @@ pub fn prepare_record_patch(
             ("verification_status", Value::String(status)) if kind == "allergy" => {
                 crate::fhir::ALLERGY_VERIFICATION.contains(&status.as_str()) || stored(field) == Some(value)
             }
-            ("dose_number", _) => value.as_i64().is_some_and(|n| (1..=99).contains(&n)),
+            ("dose_number", _) => value.as_i64().is_some_and(valid_dose_number),
             ("codes", Value::Array(codes)) => codes.iter().all(valid_med_code),
             (_, Value::String(text)) => valid_patch_text(text),
             _ => true, // The typed model checks types, enum values and nested sensitivity.
