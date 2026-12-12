@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { generatedFiles } from '#lib/logic/generated_files';
 	// Mockup screen #due, tab "Next draw": every test the record lists for the next blood draw, from
 	// GET /profiles/{p}/next-draw (read:labs). The server joins the overdue retests, the tests never
 	// measured and the last values outside the lab range, lists each once with every reason, and groups
@@ -19,11 +20,18 @@
 	import Tabs from './Tabs.svelte';
 
 	const prof = $derived(currentProfile());
+	let asOf = $state(todayIso());
+	$effect(() => {
+		const update = () => { asOf = todayIso(); };
+		const timer = setInterval(update, 30000);
+		document.addEventListener('visibilitychange', update);
+		return () => { clearInterval(timer); document.removeEventListener('visibilitychange', update); };
+	});
 	const plan = new Loader<NextDraw>();
 	function load() {
 		const slug = prof?.slug;
 		const lang = i18n.lang;
-		if (slug) plan.run(() => getNextDraw(slug, lang, todayIso()), `${slug}/${lang}`);
+		if (slug) plan.run(() => getNextDraw(slug, lang, asOf), `${slug}/${lang}/${asOf}`);
 	}
 	$effect(load);
 
@@ -33,38 +41,28 @@
 	let pdf = $state<{ url: string; filename: string } | null>(null);
 	let pdfErr = $state<unknown>(null);
 	let busy = $state(false);
-	let seq = 0;
-	function drop() {
-		if (pdf) URL.revokeObjectURL(pdf.url);
+	const sheet = generatedFiles();
+	async function retryPdf() {
+		const made = sheet.begin();
 		pdf = null;
-	}
-	// another profile or option makes another sheet; only the latest request fills the preview
-	async function makePdf(slug: string, l: Lang, h: boolean) {
-		const mine = ++seq;
-		busy = true;
 		pdfErr = null;
+		busy = false;
+		if (!prof?.scopes.includes('read:labs')) return;
+		busy = true;
 		try {
-			const { blob, filename } = await nextDrawPdf(slug, { lang: l, hide_name: h, as_of: todayIso() });
-			if (mine !== seq) return;
-			drop();
-			pdf = { url: URL.createObjectURL(new Blob([blob], { type: 'application/pdf' })), filename };
+			const { blob, filename } = await nextDrawPdf(prof.slug, { lang, hide_name: hide, as_of: asOf });
+			if (made.current()) pdf = { url: made.pdf(blob), filename };
 		} catch (e) {
-			if (mine === seq) pdfErr = e;
+			if (made.current()) pdfErr = e;
 		} finally {
-			if (mine === seq) busy = false;
+			if (made.current()) busy = false;
 		}
 	}
-	// without read:labs the list says the view is not shared; no sheet is asked for either
 	$effect(() => {
-		const slug = prof?.slug;
-		if (slug && (prof.scopes as string[]).includes('read:labs')) makePdf(slug, lang, hide);
+		JSON.stringify(prof);
+		void retryPdf();
+		return sheet.clear;
 	});
-	// a sheet is one person's: it goes with the page or the profile
-	$effect(() => {
-		void prof?.slug;
-		return drop;
-	});
-	const retryPdf = () => prof && makePdf(prof.slug, lang, hide);
 
 	function download() {
 		if (!pdf) return;

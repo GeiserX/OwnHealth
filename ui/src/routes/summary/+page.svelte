@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { generatedFiles } from '#lib/logic/generated_files';
 	// Mockup screen #doctor-summary: the printed doctor summary. The options sit on the left (specialty,
 	// language of the sheet, sensitive findings for this print); the server renders the PDF, shown on
 	// the right with a download. Printing needs a fresh step-up, so the PDF is made on request only.
@@ -19,7 +20,7 @@
 	let sensitive = $state(false);
 	let busy = $state(false);
 	let error = $state<unknown>(null);
-	let pdf = $state<{ url: string; filename: string; key: string } | null>(null);
+	let pdf = $state<{ url: string; filename: string } | null>(null);
 	let ipsBusy = $state(false);
 	let ipsNote = $state<'done' | 'failed' | null>(null);
 	const specName = (s: SummarySpecialty) => (s === 'ips' ? t('ips_spec') : t('sum_spec_' + s));
@@ -27,21 +28,25 @@
 	const canGenome = $derived(!!prof?.scopes.includes('read:genome'));
 	const sensitiveWhy = $derived(prof?.is_minor ? t('sum_sens_minor') : prof && !prof.genome_sensitive_ui ? t('sum_sens_off') : null);
 	const partial = $derived(!!prof && !['read:labs', 'read:records', 'read:genome'].every((s) => (prof.scopes as string[]).includes(s)));
-	// What the shown PDF was made from; a change of profile or option makes it out of date.
-	const key = $derived(`${prof?.slug}|${specialty}|${lang}|${sensitive && !sensitiveWhy}`);
-	const outdated = $derived(!!pdf && pdf.key !== key);
-
-	function drop() {
-		if (pdf) URL.revokeObjectURL(pdf.url);
+	const sheet = generatedFiles();
+	const exportFile = generatedFiles();
+	const access = $derived(JSON.stringify(prof));
+	function invalidate() {
+		sheet.clear();
 		pdf = null;
+		error = null;
+		busy = false;
 	}
-	// Another profile: its sheet is another person's, so the old one goes, and the sensitive tick
-	// was a choice for that person's print, so it is cleared too.
 	$effect(() => {
 		void prof?.slug;
+		void access;
+		void specialty;
+		void lang;
 		sensitive = false;
 		ipsNote = null;
-		return drop;
+		ipsBusy = false;
+		invalidate();
+		return () => { sheet.clear(); exportFile.clear(); };
 	});
 
 	async function show() {
@@ -49,20 +54,20 @@
 		if (!slug || busy) return;
 		busy = true;
 		error = null;
-		const made = key;
+		pdf = null;
+		const made = sheet.begin();
 		try {
 			// the options as they were when asked: a retry after the step-up sends these, not later ones
-			const body = { lang, specialty, include_sensitive: sensitive && !sensitiveWhy };
+			const body = { lang, specialty, include_sensitive: sensitive && canGenome && !sensitiveWhy };
+			sensitive = false;
 			const { blob, filename } = await withStepUp(() => printSummary(slug, body));
-			// the profile changed while it was made: this sheet is another person's
-			if (prof?.slug !== slug) return;
-			drop();
-			pdf = { url: URL.createObjectURL(new Blob([blob], { type: 'application/pdf' })), filename, key: made };
+			if (!made.current()) return;
+			pdf = { url: made.pdf(blob), filename };
 		} catch (e) {
-			// a cancelled "confirm it is you" is not a failure: the page stays as it was
+			if (!made.current()) return;
 			if (!(e instanceof ApiError && e.code === 'step_up_required')) error = e;
 		} finally {
-			busy = false;
+			if (made.current()) busy = false;
 		}
 	}
 
@@ -83,18 +88,20 @@
 		const slug = prof?.slug;
 		if (!slug || ipsBusy) return;
 		ipsBusy = true;
+		const made = exportFile.begin();
+		const language = lang;
 		ipsNote = null;
 		try {
-			const { blob, filename } = await withStepUp(() => exportIps(slug, lang));
-			if (prof?.slug !== slug) return;
-			const url = URL.createObjectURL(new Blob([blob], { type: 'application/fhir+json' }));
+			const { blob, filename } = await withStepUp(() => exportIps(slug, language));
+			if (!made.current()) return;
+			const url = made.keep(URL.createObjectURL(new Blob([blob], { type: 'application/fhir+json' })));
 			save(url, filename);
-			setTimeout(() => URL.revokeObjectURL(url), 1000);
+			setTimeout(() => { if (made.current()) exportFile.clear(); }, 1000);
 			ipsNote = 'done';
 		} catch (e) {
-			if (!(e instanceof ApiError && e.code === 'step_up_required')) ipsNote = 'failed';
+			if (made.current() && !(e instanceof ApiError && e.code === 'step_up_required')) ipsNote = 'failed';
 		} finally {
-			ipsBusy = false;
+			if (made.current()) ipsBusy = false;
 		}
 	}
 </script>
@@ -124,7 +131,7 @@
 		</fieldset>
 		{#if canGenome}
 			<fieldset>
-				<label class="opt"><input type="checkbox" bind:checked={sensitive} disabled={!!sensitiveWhy} aria-describedby="sum-sens-d" />{t('sum_sens')}</label>
+				<label class="opt"><input type="checkbox" bind:checked={sensitive} onchange={invalidate} disabled={!!sensitiveWhy} aria-describedby="sum-sens-d" />{t('sum_sens')}</label>
 				<div class="dim hint" id="sum-sens-d">{sensitiveWhy ?? t('sum_sens_d')}</div>
 			</fieldset>
 		{/if}
@@ -132,9 +139,8 @@
 		<div class="acts">
 			<button class="btn pri" onclick={show} disabled={!prof || busy} aria-busy={busy}>{busy ? t('sum_making') : t('sum_show')}</button>
 			{#if pdf}
-				<button class="btn" onclick={download} disabled={outdated}>{t('sum_download')}</button>
-				<!-- out of date: no href and out of the tab order, so neither a click nor Enter opens the old sheet -->
-				<a class="btn" href={outdated ? undefined : pdf.url} target="_blank" rel="noopener" aria-disabled={outdated} tabindex={outdated ? -1 : undefined}>{t('sum_open')}</a>
+				<button class="btn" onclick={download}>{t('sum_download')}</button>
+				<a class="btn" href={pdf.url} target="_blank" rel="noopener">{t('sum_open')}</a>
 			{/if}
 		</div>
 		<div class="ips">
@@ -148,7 +154,6 @@
 		{#if error}
 			<NotReady {error} onretry={show} />
 		{:else if pdf}
-			{#if outdated}<div class="banner">{t('sum_changed')}</div>{/if}
 			<iframe src={pdf.url} title={t('sum_frame')}></iframe>
 			<!-- phone browsers often show no PDF inside a page: there the sheet opens or downloads -->
 			<div class="empty ready">{t('sum_ready')}</div>
@@ -159,7 +164,7 @@
 </div>
 
 {#if prof?.role === 'owner' && !prof.break_glass}
-	{#key prof.slug}
+	{#key access}
 		<IceCard slug={prof.slug} />
 	{/key}
 {/if}
@@ -210,10 +215,6 @@
 	.bad {
 		color: var(--out);
 	}
-	.acts a[aria-disabled='true'] {
-		pointer-events: none;
-		opacity: 0.5;
-	}
 	.sheet {
 		min-height: 420px;
 	}
@@ -225,9 +226,6 @@
 		border: 0;
 		border-radius: 6px;
 		background: #f4f2ee;
-	}
-	.banner {
-		margin-bottom: 8px;
 	}
 	.ready {
 		display: none;

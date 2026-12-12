@@ -1,0 +1,1 @@
+- Changing a print option removes old previews and downloads immediately. Sensitive summary choices apply to one print, and editing an emergency card explains what happens to its online link.

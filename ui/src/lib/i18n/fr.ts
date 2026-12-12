@@ -2268,6 +2268,7 @@ export const fr: Table = {
 	ice_online: "Ajouter un QR pour le résumé à jour",
 	ice_online_d: "Toute personne qui a ce QR peut ouvrir le résumé à jour dans un lecteur SMART Health Links jusqu'à ce que la carte expire ou que vous la révoquiez. Les données sensibles restent hors du résumé en ligne.",
 	ice_days: "Jours avant expiration",
+	ice_prior: "Le QR précédent reste actif jusqu’au remplacement, à la révocation ou à l’expiration de la carte.",
 	ice_replace: "Créer une carte remplace la précédente et met fin à son accès en ligne.",
 	ice_create: "Créer la carte d'urgence",
 	ice_making: "Création de la carte d'urgence…",

@@ -2268,6 +2268,7 @@ export const de: Table = {
 	ice_online: "Einen QR für die aktuelle Zusammenfassung hinzufügen",
 	ice_online_d: "Wer diesen QR hat, kann die aktuelle Zusammenfassung in einem SMART-Health-Links-Reader öffnen, bis die Karte abläuft oder du sie widerrufst. Sensible Einträge bleiben aus der Online-Zusammenfassung heraus.",
 	ice_days: "Tage bis zum Ablauf",
+	ice_prior: "Der bisherige QR-Code bleibt aktiv, bis du die Karte ersetzt, widerrufst oder sie abläuft.",
 	ice_replace: "Eine neue Karte ersetzt die vorige und beendet deren Online-Zugriff.",
 	ice_create: "Notfallkarte erstellen",
 	ice_making: "Notfallkarte wird erstellt…",

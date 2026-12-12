@@ -2268,6 +2268,7 @@ export const it: Table = {
 	ice_online: "Aggiungi un QR per il riepilogo aggiornato",
 	ice_online_d: "Chiunque abbia questo QR può aprire il riepilogo aggiornato in un lettore SMART Health Links finché la tessera non scade o non la revochi. I dati sensibili restano fuori dal riepilogo online.",
 	ice_days: "Giorni alla scadenza",
+	ice_prior: "Il QR precedente resta attivo finché non sostituisci o revochi la tessera o finché non scade.",
 	ice_replace: "Creare una tessera sostituisce la precedente e ne chiude l'accesso online.",
 	ice_create: "Crea tessera di emergenza",
 	ice_making: "Creazione della tessera di emergenza…",

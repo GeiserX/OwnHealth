@@ -2268,6 +2268,7 @@ export const ca: Table = {
 	ice_online: "Afegir un QR per al resum actualitzat",
 	ice_online_d: "Qualsevol que tingui aquest QR pot obrir el resum actualitzat en un lector d'enllaços SMART Health fins que la targeta caduqui o la revoquis. El resum en línia exclou les dades sensibles.",
 	ice_days: "Dies fins que caduqui",
+	ice_prior: "El QR anterior continua actiu fins que substitueixis o revoquis la targeta o fins que caduqui.",
 	ice_replace: "Crear una targeta substitueix l'anterior i en tanca l'accés en línia.",
 	ice_create: "Crear targeta d'emergència",
 	ice_making: "Creant la targeta d'emergència…",

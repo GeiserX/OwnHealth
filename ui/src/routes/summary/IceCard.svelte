@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { generatedFiles } from '#lib/logic/generated_files';
 	import { appForm } from '#lib/actions/appForm';
 	import { onMount } from 'svelte';
 	import { ApiError, get, p, post } from '#lib/api/core';
@@ -38,13 +39,14 @@
 	let now = $state(Date.now());
 	const until = $derived(iceUntil(days, now));
 
-	function clearFiles() {
-		if (files) {
-			URL.revokeObjectURL(files.pdf);
-			URL.revokeObjectURL(files.png);
-		}
+	const downloads = generatedFiles();
+	let priorOnline = $state(false);
+	$effect.pre(() => {
+		// Read nested fields as well as the array identities.
+		JSON.stringify([slug, lang, contacts, selected, leftOut, online, days, until, options]);
 		files = null;
-	}
+		return downloads.clear;
+	});
 
 	function errorKey(e: unknown): string {
 		const code = e instanceof ApiError ? e.code : '';
@@ -78,7 +80,6 @@
 			mounted = false;
 			stop();
 			document.removeEventListener('visibilitychange', onVisible);
-			clearFiles();
 		};
 	});
 
@@ -94,17 +95,19 @@
 	async function issue() {
 		problem = '';
 		pending = true;
+		files = null;
+		const result = downloads.begin();
 		const body = {
 			lang, days, online, sensitive_ids: [...selected], left_out: [...leftOut],
 			contacts: contacts.filter((c) => c.name.trim() || c.phone.trim()).map((c) => ({ name: c.name.trim(), phone: c.phone.trim() }))
 		};
 		try {
 			const made = await withStepUp(() => post<Files>(`${p(slug)}/ice`, body));
-			if (!mounted) return;
-			clearFiles();
+			if (!result.current()) return;
+			priorOnline = body.online;
 			files = {
-				pdf: urlFor(made.pdf, 'application/pdf'),
-				png: urlFor(made.png, 'image/png'),
+				pdf: result.keep(urlFor(made.pdf, 'application/pdf')),
+				png: result.keep(urlFor(made.png, 'image/png')),
 				expires_at: made.expires_at
 			};
 			// the button that had focus is disabled while it works: move focus to the result
@@ -112,7 +115,9 @@
 			await tick();
 			ready?.focus();
 		} catch (e) {
-			if (!mounted || (e instanceof ApiError && e.code === 'step_up_required')) return;
+			if (!result.current()) return;
+			downloads.clear();
+			if (e instanceof ApiError && e.code === 'step_up_required') return;
 			if (e instanceof ApiError && e.code === 'ice_picks') await readOptions();
 			problem = errorKey(e);
 			// too long: the list where records can be left out
@@ -185,6 +190,9 @@
 		<p class="dim" role="status">{t('loading')}</p>
 	{/if}
 	{#if problem}<p class="problem" role="alert">{t(problem)}</p>{/if}
+	{#if priorOnline && !files}
+		<p role="status">{t('ice_prior')} <a href="/links">{t('ice_manage')}</a></p>
+	{/if}
 	{#if files}
 		<div class="result">
 			<div role="status" tabindex="-1" bind:this={ready}>{t('ice_ready')} · {tf('ice_until', { date: day(files.expires_at) })}</div>

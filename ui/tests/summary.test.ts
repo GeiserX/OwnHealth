@@ -14,7 +14,7 @@ test('summary: a change of profile clears the sensitive tick, so it is chosen ag
 
 test('summary: the IPS (FHIR) button asks the export for the IPS in the language of the sheet', () => {
 	const manage = readFileSync(new URL('../src/lib/api/manage.ts', import.meta.url), 'utf8');
-	assert.match(page, /exportIps\(slug, lang\)/);
+	assert.match(page, /exportIps\(slug, language\)/);
 	assert.match(manage, /\{ fmt: 'ips', lang \}/);
 	assert.match(manage, /SUMMARY_SPECIALTIES = \[[^\]]*'ips'\]/);
 });
