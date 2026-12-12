@@ -145,6 +145,10 @@ const AUDITED: &[(&str, &str)] = &[
         "select {note_cols} from note where id = $1 for update",
     ),
     (
+        "ownhealth-core/src/notes.rs",
+        "select {note_cols} from note where profile_id = $1 and kind = $2 and status = 'current' for update",
+    ),
+    (
         "ownhealth-core/src/private_records.rs",
         "select {directive_cols} from care_directive where id = $1 for update",
     ),
@@ -203,6 +207,7 @@ const BUILDERS: &[(&str, &str)] = &[];
 const LOCKED_GUARDED: &str = "names a table of the review order in a statement that locks";
 const UNPARSED: &str = "is a fragment of SQL with a lock clause that PostgreSQL cannot parse";
 const PIECE: &str = "is a fragment: a statement `format!` fills in, with a lock clause, cannot be checked";
+const NOT_PLAIN: &str = "locks in SQL that is not plain (a U& name or string, UESCAPE, an E'' or dollar-quoted constant, a carriage return, or an alias spelled as a table of the review order): write it plainly";
 const BODY: &str =
     "runs SQL the parser reads as a string (a DO block, a function body, EXECUTE) that locks or is out of view";
 
@@ -382,14 +387,21 @@ impl Scan {
             // a piece supplies, or that cannot be read, is out of view and fails.
             let bodies: Vec<&str> = tokens
                 .iter()
-                .filter(|(kind, _)| *kind == Token::Sconst as i32)
+                .filter(|(kind, _)| *kind == Token::Sconst as i32 || *kind == Token::Usconst as i32)
                 .map(|(_, word)| word.as_str())
                 .collect();
             if bodies.is_empty() && pieces && starts_a_statement(&lexed) {
                 return Some(BODY);
             }
             for body in bodies {
-                if unquote(body).is_none_or(|body| self.verdict(&body).is_some()) {
+                // Only a plain '...' or $tag$...$tag$ body is read: an E'' or U&'' one can spell any word
+                // with escapes. A body gets the full verdict (its own bodies too); a PL/pgSQL body, which
+                // PostgreSQL's SQL parser does not read, also fails on any lock word, wherever it stands.
+                let Some(body) = unquote(body) else {
+                    return Some(BODY);
+                };
+                let unparsed = pg_query::parse(&body).is_err();
+                if self.verdict(&body).is_some() || (unparsed && words(&body).is_none_or(|words| lock_words(&words))) {
                     return Some(BODY);
                 }
             }
@@ -403,6 +415,10 @@ impl Scan {
                     // What a piece holds is unknown SQL, whatever the tree around it names.
                     if pieces && (found.lock || has_lock(&lexed)) {
                         return Some(PIECE);
+                    }
+                    // A lock in SQL the guard does not model is refused, not read.
+                    if found.lock && (found.alias_guarded || not_plain(&sql, &tokens)) {
+                        return Some(NOT_PLAIN);
                     }
                     if found.lock && found.guarded {
                         return Some(LOCKED_GUARDED);
@@ -589,24 +605,15 @@ fn runs_a_body(words: &[String]) -> bool {
     })
 }
 
-/// The text of a string constant as PostgreSQL's scanner cut it (`'...'`, `E'...'`, `$tag$...$tag$`).
-/// None for a shape it does not read, which the caller treats as unreadable.
+/// The text of a string constant as PostgreSQL's scanner cut it, for the plain forms only (`'...'`,
+/// `$tag$...$tag$`). None for any other (`E'...'`, `U&'...'`), which the caller treats as unreadable.
 fn unquote(constant: &str) -> Option<String> {
     if let Some(rest) = constant.strip_prefix('$') {
         let tag_end = rest.find('$')?;
         let tag = &constant[..tag_end + 2];
         return constant.strip_prefix(tag)?.strip_suffix(tag).map(str::to_string);
     }
-    let (escapes, quoted) = match constant.strip_prefix(['e', 'E']) {
-        Some(rest) => (true, rest),
-        None => (false, constant),
-    };
-    let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
-    let inner = if escapes {
-        inner.replace("\\'", "'")
-    } else {
-        inner.to_string()
-    };
+    let inner = constant.strip_prefix('\'')?.strip_suffix('\'')?;
     Some(inner.replace("''", "'"))
 }
 
@@ -629,11 +636,39 @@ fn has_lock(words: &[String]) -> bool {
     })
 }
 
+/// Any lock word among PostgreSQL's tokens, wherever it stands: `LOCK`, or `FOR` before a lock strength.
+/// For a PL/pgSQL body, whose statements the SQL parser does not read.
+fn lock_words(words: &[String]) -> bool {
+    words.iter().enumerate().any(|(i, word)| {
+        word == "lock"
+            || (word == "for"
+                && matches!(
+                    words.get(i + 1).map(String::as_str),
+                    Some("update" | "share" | "no" | "key")
+                ))
+    })
+}
+
+/// SQL the guard does not model, by PostgreSQL's own tokens: a `U&` name or string, `UESCAPE`, an `E''`
+/// or dollar-quoted constant, or a carriage return. Plain SQL never needs them, so a statement that locks
+/// and uses one is refused instead of read.
+fn not_plain(sql: &str, tokens: &[(i32, String)]) -> bool {
+    sql.contains('\r')
+        || tokens.iter().any(|(kind, word)| {
+            [Token::Uident, Token::Usconst, Token::Uescape]
+                .iter()
+                .any(|token| *kind == *token as i32)
+                || (*kind == Token::Sconst as i32 && (word.starts_with('e') || word.starts_with('$')))
+        })
+}
+
 /// What a statement's parse tree holds.
 #[derive(Default)]
 struct Found {
     lock: bool,
     guarded: bool,
+    /// An alias (of a table, a subquery or a function) spelled as a table of the review order.
+    alias_guarded: bool,
 }
 
 impl Found {
@@ -644,6 +679,9 @@ impl Found {
             Value::Object(map) => {
                 if map.contains_key("LockingClause") || map.contains_key("LockStmt") {
                     self.lock = true;
+                }
+                if let Some(alias) = map.get("aliasname").and_then(Value::as_str) {
+                    self.alias_guarded |= GUARDED.contains(&alias.to_ascii_lowercase().as_str());
                 }
                 if map.contains_key("relname") && map.contains_key("inh") {
                     let name = |key: &str| map.get(key).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
@@ -953,8 +991,8 @@ fn locks_of_other_tables_and_lock_words_in_comments_pass() -> anyhow::Result<()>
         let _ = "select id from family_ancestor_document where id = any($1) for update";
         let _ = "select id from document where id = $1";
         let _ = "select household_id from profile where id = $1 for key share";
-        // table names inside string constants name no relation
-        let _ = "select id from job where kind <> 'source.poll' and note = E'document\\' for update' for update skip locked";
+        // a table name inside a plain string constant names no relation
+        let _ = "select id from job where kind <> 'source.poll' and note = 'document for update' for update skip locked";
         let _ = "lock table only wearable_sample in access share mode";
         // a column, a function or an alias with a guarded name is no relation
         let _ = "select j.source, j.document from job j where j.id = $1 for update";
@@ -978,7 +1016,7 @@ fn an_advisory_key_of_the_lock_order_outside_the_primitive_needs_review() -> any
         // "ownhealth.blob:" in a comment is not a lock
         let _ = format!("ownhealth.blob:{}:{}", profile.simple(), sha);
         let _ = "select pg_advisory_xact_lock(hashtext('ownhealth.blob_copy'))";
-        let _ = format!("ownhealth.blob_plain:{sha}");
+        let _ = format!("ownhealth:exports:{kind}:{profile}");
         let _ = "select pg_advisory_xact_lock(hashtext('ownhealth.mail_move'), hashtext($1))";
         let _ = "ownhealth.import.staging:";
     "#;
@@ -988,7 +1026,7 @@ fn an_advisory_key_of_the_lock_order_outside_the_primitive_needs_review() -> any
         [
             "ownhealth.blob:",
             "ownhealth.blob_copy",
-            "ownhealth.blob_plain",
+            "ownhealth:exports:",
             "ownhealth.mail_move"
         ]
     );
@@ -1139,8 +1177,6 @@ fn sql_text_in_constants_and_comments_is_no_relation() -> anyhow::Result<()> {
     let probes = [
         "select id from job where note = 'select id from document for update' for update skip locked",
         "select id from job /* join document d on true */ for update skip locked",
-        "select id from job where note = $$ from document $$ for update skip locked",
-        "select id from job where note = $tag$ ' from document $tag$ for update skip locked",
         "select id from job -- , document\n for update skip locked",
         "select id from job where note = 'lock document in share mode'",
         // a column named like a guarded table
@@ -1218,8 +1254,13 @@ fn rust_escapes_and_postgres_lexing_are_read_by_their_own_parsers() -> anyhow::R
         let crlf = "select id from document where id = $1 -- note\r\nfor update";
         let commented = "select id from document where id = $1 -- note for update";
     "#;
-    let lines: Vec<_> = scan.source_locks(source).iter().map(|(line, ..)| *line).collect();
-    assert_eq!(lines, [2, 3, 4]);
+    let found = scan.source_locks(source);
+    let reasons: Vec<_> = found.iter().map(|(line, _, why)| (*line, *why)).collect();
+    assert_eq!(
+        reasons,
+        [(2, NOT_PLAIN), (3, LOCKED_GUARDED), (4, NOT_PLAIN)],
+        "{found:#?}"
+    );
     // `U&"..."` is a quoted name with Unicode escapes: the relation `document`.
     let probes = [
         r#"select id from U&"document" where id = $1 for update"#,
@@ -1228,12 +1269,18 @@ fn rust_escapes_and_postgres_lexing_are_read_by_their_own_parsers() -> anyhow::R
     ];
     let found = scan.source_locks(&literals(&probes));
     assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
-    assert!(found.iter().all(|(.., why)| *why == LOCKED_GUARDED), "{found:#?}");
-    // `IS [NOT] DISTINCT FROM document` compares a row value: no relation, so `job` alone is locked.
-    let passes = [
+    assert!(found.iter().all(|(.., why)| *why == NOT_PLAIN), "{found:#?}");
+    // `IS [NOT] DISTINCT FROM document` compares a row value. The alias that spells `document` is the
+    // trap, and it is refused whatever the parse: write it with another alias.
+    let aliased = [
         "select id from job as document where null is distinct from document for update",
         "select id from job as document where null is not distinct from document for update",
     ];
+    let found = scan.source_locks(&literals(&aliased));
+    assert_eq!(found.len(), aliased.len(), "missed: {found:#?}");
+    assert!(found.iter().all(|(.., why)| *why == NOT_PLAIN), "{found:#?}");
+    // With a plain alias it is plain SQL: `job` alone is locked.
+    let passes = ["select id from job as j where null is distinct from j.id for update"];
     let found = scan.source_locks(&literals(&passes));
     assert!(found.is_empty(), "{found:#?}");
     // ... while a real `FROM document` beside it stays guarded.
@@ -1271,5 +1318,64 @@ fn a_literal_inside_a_concat_argument_is_read_alone() -> anyhow::Result<()> {
         "{found:#?}"
     );
     assert_eq!(scan.advisory_keys(source), [(3, "ownhealth.blob:")]);
+    Ok(())
+}
+
+/// The fail-closed rule: a statement that locks and uses SQL the guard does not model is refused, on
+/// any table, with a message to write it plainly. Production SQL never needs these.
+#[test]
+fn a_lock_in_sql_that_is_not_plain_is_refused() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let probes = [
+        // escape strings and dollar quotes, even around another table
+        "select id from job where note = E'document\\' for update' for update skip locked",
+        "select id from job where note = $$ from document $$ for update skip locked",
+        "select id from job where note = $tag$ ' from document $tag$ for update skip locked",
+        // Unicode-quoted names and strings, with or without UESCAPE
+        r#"select id from U&"job" for update"#,
+        r#"select id from job where note = U&'x' for update"#,
+        r#"select id from u&"jo!0062" uescape '!' for update"#,
+        // a carriage return anywhere in a locking statement
+        "select id from job\rfor update",
+        // an alias spelled as a table of the order
+        "select document.id from job document for update",
+        "select r.id from (select id from job) review_item, job r for update of r",
+    ];
+    let found = scan.source_locks(&literals(&probes));
+    assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
+    assert!(found.iter().all(|(.., why)| *why == NOT_PLAIN), "{found:#?}");
+    // The same constructs in a statement that locks nothing are not the guard's business.
+    let passes = [
+        "select id from job where note = E'a\\'b'",
+        "select $$ for update $$ from job",
+        r#"select id from U&"job""#,
+        "select document.id from job document",
+    ];
+    let found = scan.source_locks(&literals(&passes));
+    assert!(found.is_empty(), "{found:#?}");
+    Ok(())
+}
+
+/// A body the guard cannot read plainly fails closed: an escape string body (whatever its escapes
+/// spell), and a PL/pgSQL body with any lock word. A body without lock words passes.
+#[test]
+fn a_body_the_guard_cannot_read_plainly_fails() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = r#"
+        let a = r"DO E'BEGIN PERFORM id FROM document FOR \x75pdate; END;'";
+        let b = r"DO E'BEGIN PERFORM id FROM document FOR UPDATE; END;'";
+        let c = "DO $$ BEGIN LOCK TABLE document IN SHARE MODE; END; $$";
+        let d = "do $$ begin lock job; end $$";
+        let e = "DO U&'BEGIN PERFORM id FROM document FOR UPDATE; END;'";
+        let f = "do $a$ begin execute $b$ select id from document for update $b$; end $a$";
+        let ok = "DO $$ BEGIN PERFORM 1; END; $$";
+    "#;
+    let found = scan.source_locks(source);
+    let reasons: Vec<_> = found.iter().map(|(line, _, why)| (*line, *why)).collect();
+    assert_eq!(
+        reasons,
+        [(2, BODY), (3, BODY), (4, BODY), (5, BODY), (6, BODY), (7, BODY)],
+        "{found:#?}"
+    );
     Ok(())
 }

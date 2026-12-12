@@ -557,7 +557,7 @@ async fn while_the_push_waits(
     gate_pid: i32,
     profile: uuid::Uuid,
     sha: &str,
-    change: &str,
+    change: &'static str,
     binds: &[uuid::Uuid],
 ) -> anyhow::Result<()> {
     let changed = async {
@@ -735,26 +735,10 @@ async fn a_queued_removal_waits_for_a_running_push_of_the_same_body() -> R {
         .await?;
     hae::import_push(&mut pushing, &env.blobs, &other, &serde_json::to_vec(&body)?).await?;
     let commit = async {
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "select exists (select 1 from pg_stat_activity where datname = current_database()
-                     and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
-                )
-                .bind(pushing_pid)
-                .fetch_one(&env.db.pool)
-                .await?;
-                if waiting {
-                    return Ok::<_, sqlx::Error>(());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-            }
-        })
-        .await;
+        // the removal waits on the file lock of these bytes, not on any other lock the push holds
+        let waited = wait_for_blob(&env, pushing_pid, env.fam.profile("alex"), &sha).await;
         pushing.commit().await?;
         waited
-            .map_err(|_| anyhow::anyhow!("the removal did not wait for the running push of its bytes"))?
-            .map_err(anyhow::Error::from)
     };
     let (removed, committed) = tokio::join!(run_removals(&env), commit);
     removed?;

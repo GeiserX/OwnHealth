@@ -1514,8 +1514,20 @@ async fn a_note_locks_the_documents_it_quotes_in_id_order() -> R {
     let (added, probed) = tokio::join!(adding, probe);
     let second_free = probed?;
     added?;
+    // once the note holds the first document, it takes the second too, before it commits
+    let mut writer = db.pool.begin().await?;
+    let second_held = sqlx::query("select 1 from document where id = $1 for no key update nowait")
+        .bind(*second)
+        .execute(&mut *writer)
+        .await;
+    writer.rollback().await?;
     note.rollback().await?;
     second_free.map_err(|e| anyhow::anyhow!("the note held the second document while it waited for the first: {e}"))?;
+    let error = second_held
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the note did not lock the second document"))?;
+    let code = error.as_database_error().and_then(|e| e.code()).map(|c| c.into_owned());
+    assert_eq!(code.as_deref(), Some("55P03"), "{error:?}");
     Ok(())
 }
 

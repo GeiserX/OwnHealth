@@ -31,10 +31,12 @@ impl Fixture {
         let mut db = TestDb::new().await?;
         // Every connection of these tests gives up on a lock after 20 s (55P03). A regression that makes
         // a transaction wait behind one that waits for the test fails then, never hangs the run.
-        sqlx::query(&format!(
+        // Safe to format: the name is this test's own database, its quotes doubled, in an identifier
+        // position a bind parameter cannot fill.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "alter database \"{}\" set lock_timeout = '20s'",
             db.name.replace('"', "\"\"")
-        ))
+        )))
         .execute(&db.pool)
         .await?;
         db.pool.close().await;
