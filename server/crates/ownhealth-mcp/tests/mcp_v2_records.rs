@@ -1971,7 +1971,7 @@ async fn timing_correction_resolves_an_imported_loinc_stored_with_padding() -> R
     let checks = queued["data"]["checks"].to_string();
     assert!(!checks.contains("loinc_unknown"), "{checks}");
     let id = accept_correction(&w, queued).await?;
-    let saved = get_observation(&mut *w.conn().await?, id)
+    let saved = ownhealth_core::observations::get_observation(&mut *w.conn().await?, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
     assert_eq!(saved.alias_group, "glucose");
