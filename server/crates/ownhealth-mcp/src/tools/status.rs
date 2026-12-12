@@ -86,6 +86,13 @@ pub async fn status_data(call: &mut Call<'_>) -> ToolResult<(Map<String, Value>,
     let view = ownhealth_rules::state_view(&mut *call.conn, Audience::of(&perm), pid, &body, call.as_of.day).await?;
     let groups = ownhealth_rules::groups_of(&mut *call.conn, &perm, &view).await?;
     let rendered = call.svc.render(&view, &call.lang, &call.units, &call.mode, &groups)?;
+    // the renderer names every domain the token lacks, whatever the profile holds
+    let named: Vec<String> = rendered["withheld"]["by_scope"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
     let mut rendered = match rendered {
         Value::Object(mut m) => match m.shift_remove("data") {
             Some(Value::Object(d)) => d,
@@ -139,7 +146,7 @@ pub async fn status_data(call: &mut Call<'_>) -> ToolResult<(Map<String, Value>,
     }
 
     let scopes = call.scopes();
-    let mut by_scope: BTreeSet<String> = BTreeSet::new();
+    let mut by_scope: BTreeSet<String> = named.into_iter().collect();
     // open review rows are not facts: a count of what waits for a person, as the review list shows
     // this grant (GET /api/review, the same rule)
     let review_open = crate::review_shown::count_shown_on_profile(&mut *call.conn, &perm).await?;

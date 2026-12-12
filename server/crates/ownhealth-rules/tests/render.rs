@@ -244,14 +244,24 @@ fn si_and_conventional_targets() {
 #[tokio::test]
 async fn a_pending_or_corrected_group_names_its_lab_only_to_a_lab_reader() -> R {
     let s = seeded().await?;
-    let mut tx = s.pool().begin().await?;
-    let mut body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
-    body["pending"] = json!([{"group": "indice_q@labnorte", "date": "2025-09-01", "src": "src_pending"}]);
-    body["corrections"] = json!([{
-        "group": "indice_q@labnorte", "value": "5", "unit": "mg/dL", "date": "2025-09-01",
-        "status": "retracted", "reason": null, "on": "2025-09-02", "src": "src_corrected",
-    }]);
     let pid = s.pid("alex");
+    put(
+        s.pool(),
+        pid,
+        &[
+            Row {
+                provisional: true,
+                ..row("laboratory", "indice_q@labnorte", "2025-09-01", "5")
+            },
+            Row {
+                retracted_on: Some("2026-11-01"),
+                ..row("laboratory", "indice_q@labnorte", "2025-08-01", "6")
+            },
+        ],
+    )
+    .await?;
+    let mut tx = s.pool().begin().await?;
+    let body = build_state(&mut tx, pid, as_of(), None).await?;
     let lab_reader = scope_set(["read:summary", "read:labs"]);
     let summary_reader = scope_set(["read:summary"]);
     let view = common::view(&mut tx, pid, &body, &lab_reader).await?;
@@ -273,8 +283,10 @@ async fn a_pending_or_corrected_group_names_its_lab_only_to_a_lab_reader() -> R 
     Ok(())
 }
 
+/// A labs reader's flags come from its own rows: an exam row it may not read is neither cited nor
+/// counted. Minor and genome counts need read:genome.
 #[tokio::test]
-async fn one_hidden_input_hides_the_whole_flag_and_minor_counts_need_genome() -> R {
+async fn a_readers_flags_cite_only_its_rows_and_minor_counts_need_genome() -> R {
     let s = seeded().await?;
     let pid = s.pid("alex");
     let mut tx = s.pool().begin().await?;
@@ -303,8 +315,10 @@ async fn one_hidden_input_hides_the_whole_flag_and_minor_counts_need_genome() ->
     assert_eq!(shown["withheld"]["sensitive"], 0);
     assert!(!shown["limitations"].to_string().contains("sensitive categories"));
     assert!(!shown.to_string().contains(&row.src_id));
-    assert_eq!(shown["data"]["flags"].as_array().map(Vec::len), Some(1));
-    assert_eq!(shown["data"]["flags"][0]["rank"], 1);
+    let flags = shown["data"]["flags"].as_array().cloned().unwrap_or_default();
+    assert_eq!(flags.len(), 4, "{flags:?}");
+    assert!(flags.iter().all(|f| f["kind"] != "gene_drug"), "{flags:?}");
+    assert_eq!(flags[0]["rank"], 1);
     let view = common::view(&mut tx, pid, &body, &all_scopes()).await?;
     let full = render(&view, "en", "as_reported", "full")?;
     assert_eq!(full["withheld"]["minor_rule"], 3);

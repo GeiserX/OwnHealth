@@ -27,6 +27,7 @@ use std::sync::OnceLock;
 use chrono::{Duration, NaiveDate};
 use ownhealth_core::access::Scopes;
 use ownhealth_core::records::{active_medications, list_records};
+use ownhealth_core::visibility::Audience;
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::tables::fold;
 use rust_decimal::Decimal;
@@ -484,9 +485,11 @@ pub async fn facts(
         "select o.alias_group, o.value_num, o.value_cmp, o.value_code, o.printed_value, \
          coalesce(o.unit_ucum, o.printed_unit) as unit, o.effective_at, o.src_id, o.method \
          from observation o where o.profile_id = $1 and {} and o.effective_at < $3 \
-         and o.alias_group in ('smoking_status', 'bp_systolic') and cardinality(o.sensitivity) = 0 \
+         and o.alias_group in ('smoking_status', 'bp_systolic') and cardinality(o.sensitivity) = 0 and {} \
          order by o.effective_at desc, o.recorded_at desc, o.id desc",
-        visible_sql("o", "$2")
+        visible_sql("o", "$2"),
+        // a reading stored as activity (a wearable export) needs read:wearables, like any activity row
+        Audience::of_scopes(scopes).observation_sql("o")
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(profile_id)

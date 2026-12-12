@@ -4,14 +4,15 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::NaiveDate;
 use ownhealth_core::issuer::{self, GroupsShown, Reader};
+use ownhealth_core::observations::CATEGORIES;
 use ownhealth_core::text::untrusted;
 use ownhealth_core::visibility::{Audience, Domain};
 use ownhealth_core::{Error, Result};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::engine::{parse_date, rcv_percent};
@@ -105,29 +106,48 @@ fn list<'a>(body: &'a Value, key: &str) -> impl Iterator<Item = &'a Map<String, 
         .filter_map(Value::as_object)
 }
 
-fn has_items(body: &Value, key: &str) -> bool {
-    body.get(key).is_some_and(truthy)
+/// The observation categories `audience` may read, as a SQL boolean on `alias`, sensitive rows
+/// included: [`Audience::observation_sql`] without its sensitivity half. The engine counts sensitive
+/// rows itself and never evaluates them.
+fn categories_sql(audience: &Audience, alias: &str) -> String {
+    let quoted = |held: bool| -> String {
+        CATEGORIES
+            .iter()
+            .filter(|c| !held || audience.has(Domain::of_observation(c)))
+            .map(|c| format!("'{c}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut clauses = Vec::new();
+    let held = quoted(true);
+    if !held.is_empty() {
+        clauses.push(format!("{alias}.category in ({held})"));
+    }
+    // a category outside the table counts as labs, as category_scope does
+    if audience.has(Domain::Labs) {
+        clauses.push(format!("{alias}.category not in ({})", quoted(false)));
+    }
+    if clauses.is_empty() {
+        "false".into()
+    } else {
+        format!("({})", clauses.join(" or "))
+    }
 }
 
-/// A projection of one immutable state body for one reader. Observation categories
-/// and the split of the sensitive count are deliberately outside the hashed schema.
+/// One reader's view of one current state body (`known_at` None). The body and its hash stay the
+/// same for every reader. A reader who lacks an observation category gets the flags, stale and
+/// never-measured gaps, pending and corrected rows and lab freshness of its own rows: the body
+/// evaluates the newest point of each group across every category, so a newer hidden row would
+/// hide the reader's own flag or gap, and its absence would tell the reader that row exists.
 pub struct StateView<'a> {
     body: &'a Value,
+    /// The reader's own evaluation as a body, when its categories leave rows out. Never hashed or
+    /// stored.
+    own: Option<Value>,
     profile_id: Uuid,
     audience: Audience,
-    hidden: BTreeSet<String>,
     sensitive: i64,
-    labs_date: Option<NaiveDate>,
-}
-
-fn sources(item: &Map<String, Value>) -> impl Iterator<Item = &str> {
-    item.get("src")
-        .into_iter()
-        .flat_map(|v| match v {
-            Value::Array(ids) => ids.as_slice(),
-            value => std::slice::from_ref(value),
-        })
-        .filter_map(Value::as_str)
+    minor: i64,
 }
 
 impl StateView<'_> {
@@ -135,21 +155,22 @@ impl StateView<'_> {
         self.body
     }
 
-    fn visible(&self, item: &Map<String, Value>) -> bool {
-        !sources(item).any(|id| self.hidden.contains(id))
+    /// Where the observation sections come from: the reader's own evaluation, else the body.
+    fn own(&self) -> &Value {
+        self.own.as_ref().unwrap_or(self.body)
     }
 
     fn named_groups(&self) -> impl Iterator<Item = &str> {
         ["pending", "corrections"]
             .into_iter()
-            .flat_map(|key| list(self.body, key))
-            .filter(|item| self.visible(item))
+            .flat_map(|key| list(self.own(), key))
             .filter_map(|m| s(m, "group"))
     }
 }
 
-/// Resolve the dependencies of the current evaluation before rendering or
-/// looking up group labels. Even a withdrawn observation still governs its src.
+/// The view of `body` for `audience`. A reader with every observation category and the genome reads
+/// the body as it is. Any other reader's observation sections and counts come from an evaluation of
+/// the rows it may read; the sensitive count covers only the domains it holds.
 pub async fn state_view<'a>(
     conn: &mut PgConnection,
     audience: Audience,
@@ -157,63 +178,32 @@ pub async fn state_view<'a>(
     body: &'a Value,
     as_of: NaiveDate,
 ) -> Result<StateView<'a>> {
-    let ids: Vec<_> = ["flags", "stale", "pending", "corrections"]
+    let genome = audience.has(Domain::Genome);
+    let every = [Domain::Labs, Domain::Vitals, Domain::Wearables]
         .into_iter()
-        .flat_map(|key| list(body, key))
-        .flat_map(sources)
-        .collect();
-    let mut hidden = BTreeSet::new();
-    if !ids.is_empty() {
-        let sql = format!(
-            "select distinct o.src_id from observation o where o.profile_id = $1 \
-             and o.src_id = any($2) and not {}",
-            audience.observation_sql("o")
-        );
-        hidden.extend(
-            sqlx::query_scalar::<_, String>(AssertSqlSafe(sql))
-                .bind(profile_id)
-                .bind(ids)
-                .fetch_all(&mut *conn)
-                .await?,
-        );
-    }
-
-    // load_points counts sensitive rows before grouping and takes the newest
-    // non-sensitive date across all series. Repeat those aggregates per category.
-    let mut genome = body["withheld"]["sensitive"].as_i64().unwrap_or(0);
-    let mut sensitive = 0;
-    let mut labs_date = None;
-    if genome > 0 || (audience.has(Domain::Labs) && body["freshness"]["labs"].is_string()) {
-        let sql = format!(
-            "select o.category, count(*) filter (where cardinality(o.sensitivity) > 0), \
-             max(o.effective_at) filter (where cardinality(o.sensitivity) = 0) \
-             from observation o where {} group by o.category",
-            crate::engine::point_predicates().join(" and ")
-        );
-        let rows: Vec<(String, i64, Option<DateTime<Utc>>)> = sqlx::query_as(AssertSqlSafe(sql))
-            .bind(profile_id)
-            .bind(None::<DateTime<Utc>>)
-            .bind(crate::engine::day_end(as_of))
-            .fetch_all(&mut *conn)
-            .await?;
-        for (category, count, latest) in rows {
-            genome -= count;
-            if audience.has(Domain::of_observation(&category)) {
-                sensitive += count;
-                labs_date = labs_date.max(latest.map(|t| t.date_naive()));
-            }
-        }
-    }
-    if audience.has(Domain::Genome) {
-        sensitive += genome.max(0);
-    }
+        .all(|d| audience.has(d));
+    let (own, sensitive, minor) = if every && genome {
+        let count = |k: &str| body["withheld"][k].as_i64().unwrap_or(0);
+        (None, count("sensitive"), count("minor_rule"))
+    } else {
+        let pack = crate::load_pack()?;
+        let within = categories_sql(&audience, "o");
+        let ev = crate::engine::evaluate_within(&mut *conn, profile_id, as_of, &pack, None, None, &within).await?;
+        let (sensitive, minor) = if genome {
+            (ev.genome_withheld_sensitive, ev.genome_withheld_minor)
+        } else {
+            (0, 0)
+        };
+        let own = crate::body_from(&ev, &pack);
+        (Some(own), ev.withheld_sensitive + sensitive, minor)
+    };
     Ok(StateView {
         body,
+        own,
         profile_id,
         audience,
-        hidden,
         sensitive,
-        labs_date,
+        minor,
     })
 }
 
@@ -241,6 +231,7 @@ pub fn render_shown(
     groups: &GroupsShown,
 ) -> Result<Value> {
     let body = view.body;
+    let own = view.own();
     let lang = ownhealth_core::langs::lang_or_default(lang);
     let as_of = body
         .get("as_of")
@@ -253,7 +244,18 @@ pub fn render_shown(
         "pseudonymous"
     };
     let allowed = |domain| view.audience.has(domain);
-    let mut by_scope: BTreeSet<&str> = BTreeSet::new();
+    // every domain the reader lacks, whatever the body holds: a name that appeared with the first lab
+    // or genome row would tell the reader that row exists
+    let by_scope: BTreeSet<&str> = [
+        ("genome", Domain::Genome),
+        ("labs", Domain::Labs),
+        ("records", Domain::Records),
+        ("wearables", Domain::Wearables),
+    ]
+    .into_iter()
+    .filter(|(_, domain)| !allowed(*domain))
+    .map(|(name, _)| name)
+    .collect();
     let when = |d: Option<&str>| -> Result<Value> {
         let Some(d) = d else { return Ok(Value::Null) };
         if mode != "minimal" {
@@ -277,7 +279,7 @@ pub fn render_shown(
     };
 
     let mut flags: Vec<Value> = Vec::new();
-    for f in list(body, "flags").filter(|item| view.visible(item)) {
+    for f in list(own, "flags") {
         let reason = s(f, "reason").unwrap_or_default();
         let rule_id = s(f, "rule").unwrap_or_default();
         // A pack override may map a lab flag to its own reason code: the rule's kind then says what it is.
@@ -297,15 +299,6 @@ pub fn render_shown(
             allowed(Domain::Genome) && allowed(Domain::Records)
         };
         if !domain_ok {
-            if is_lab {
-                by_scope.insert("labs");
-            } else {
-                for (name, domain) in [("genome", Domain::Genome), ("records", Domain::Records)] {
-                    if !allowed(domain) {
-                        by_scope.insert(name);
-                    }
-                }
-            }
             continue;
         }
         let mut out = Map::new();
@@ -447,12 +440,9 @@ pub fn render_shown(
     }
 
     let labs_ok = allowed(Domain::Labs);
-    if !labs_ok && (has_items(body, "stale") || has_items(body, "never_measured") || has_items(body, "pending")) {
-        by_scope.insert("labs");
-    }
     let mut stale = Vec::new();
     if labs_ok {
-        for st in list(body, "stale").filter(|item| view.visible(item)) {
+        for st in list(own, "stale") {
             let rule = s(st, "rule").unwrap_or_default();
             let months = window_months(pack, rule);
             let name = pack.name(s(st, "group").unwrap_or_default(), lang);
@@ -473,7 +463,7 @@ pub fn render_shown(
     }
     let mut never = Vec::new();
     if labs_ok {
-        for n in list(body, "never_measured") {
+        for n in list(own, "never_measured") {
             let name = pack.name(s(n, "group").unwrap_or_default(), lang);
             never.push(json!({
                 "name": name,
@@ -483,11 +473,6 @@ pub fn render_shown(
         }
     }
     let records_ok = allowed(Domain::Records);
-    if !records_ok
-        && (has_items(body, "medications") || has_items(body, "supplements") || has_items(body, "conditions"))
-    {
-        by_scope.insert("records");
-    }
     let meds = |key: &str| -> Result<Vec<Value>> {
         if !records_ok {
             return Ok(Vec::new());
@@ -536,7 +521,7 @@ pub fn render_shown(
     let group_name = |g: &str| pack.name(&groups.group_shown(g), lang);
     let mut pending = Vec::new();
     if labs_ok {
-        for p in list(body, "pending").filter(|item| view.visible(item)) {
+        for p in list(own, "pending") {
             pending.push(json!({
                 "name": group_name(s(p, "group").unwrap_or_default()),
                 "date": when(s(p, "date"))?,
@@ -546,7 +531,7 @@ pub fn render_shown(
     }
     let mut corrections = Vec::new();
     if labs_ok {
-        for c in list(body, "corrections").filter(|item| view.visible(item)) {
+        for c in list(own, "corrections") {
             let fact = format!(
                 "{} {} {}",
                 group_name(s(c, "group").unwrap_or_default()),
@@ -570,27 +555,20 @@ pub fn render_shown(
         }
     }
     let empty = Map::new();
-    let fresh = body.get("freshness").and_then(Value::as_object).unwrap_or(&empty);
+    let fresh = own.get("freshness").and_then(Value::as_object).unwrap_or(&empty);
     let mut freshness = Map::new();
     for (domain, scope) in [
         ("labs", Domain::Labs),
         ("wearables", Domain::Wearables),
         ("genome", Domain::Genome),
     ] {
-        if let Some(d) = fresh.get(domain).filter(|v| truthy(v)) {
-            if !allowed(scope) {
-                by_scope.insert(domain);
-            } else if scope == Domain::Labs {
-                if let Some(date) = view.labs_date {
-                    freshness.insert(domain.into(), when(Some(&crate::engine::iso(date)))?);
-                }
-            } else {
-                freshness.insert(domain.into(), when(d.as_str())?);
-            }
+        if let Some(d) = fresh.get(domain).filter(|v| truthy(v))
+            && allowed(scope)
+        {
+            freshness.insert(domain.into(), when(d.as_str())?);
         }
     }
 
-    let withheld = body.get("withheld").and_then(Value::as_object).unwrap_or(&empty);
     let mut limitations: Vec<String> = pack
         .limitations
         .iter()
@@ -600,11 +578,7 @@ pub fn render_shown(
     if sensitive > 0 {
         limitations.push(pack.text("SENSITIVE_EXCLUDED", lang, &[("n", P::I(sensitive))])?);
     }
-    let minor = if allowed(Domain::Genome) {
-        withheld.get("minor_rule").and_then(Value::as_i64).unwrap_or(0)
-    } else {
-        0
-    };
+    let minor = view.minor;
     Ok(json!({
         "profile": body.get("profile"),
         "as_of": body.get("as_of"),

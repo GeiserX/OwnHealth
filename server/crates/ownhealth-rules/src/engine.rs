@@ -280,15 +280,6 @@ impl Evaluation {
 
 // ------------------------------------------------------------------ loading ----
 
-/// Also used when projecting sensitive counts and freshness for a reader.
-pub(crate) fn point_predicates() -> Vec<String> {
-    vec![
-        "o.profile_id = $1".to_string(),
-        visible_sql("o", "$2"),
-        "o.effective_at < $3".to_string(),
-    ]
-}
-
 async fn load_points(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -296,8 +287,14 @@ async fn load_points(
     known_at: Option<DateTime<Utc>>,
     group: Option<&str>,
     pack: &Pack,
+    within: &str,
 ) -> Result<(HashMap<String, Vec<Point>>, i64)> {
-    let mut where_ = point_predicates();
+    let mut where_ = vec![
+        "o.profile_id = $1".to_string(),
+        visible_sql("o", "$2"),
+        "o.effective_at < $3".to_string(),
+        within.to_string(),
+    ];
     let mut codes: Vec<String> = Vec::new();
     if let Some(g) = group {
         codes = pack
@@ -836,12 +833,27 @@ pub async fn evaluate(
     known_at: Option<DateTime<Utc>>,
     only_group: Option<&str>,
 ) -> Result<Evaluation> {
+    evaluate_within(conn, profile_id, as_of, pack, known_at, only_group, "true").await
+}
+
+/// [`evaluate`] over the observations `within` (a SQL boolean on `o`) lets through: one reader's own
+/// series, pending and corrected rows ([`crate::state_view`]). Such an evaluation is never hashed or
+/// stored.
+pub async fn evaluate_within(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    pack: &Pack,
+    known_at: Option<DateTime<Utc>>,
+    only_group: Option<&str>,
+    within: &str,
+) -> Result<Evaluation> {
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("profile {profile_id} not found")))?;
     let minor = profile.is_minor(as_of, majority(&mut *conn, profile.household_id).await?);
     let age = profile.age_on(as_of);
-    let (series, sensitive) = load_points(&mut *conn, profile_id, as_of, known_at, only_group, pack).await?;
+    let (series, sensitive) = load_points(&mut *conn, profile_id, as_of, known_at, only_group, pack, within).await?;
 
     let mut flags: Vec<Map<String, Value>> = Vec::new();
     let mut stale: Vec<Map<String, Value>> = Vec::new();
@@ -1260,7 +1272,7 @@ pub async fn evaluate(
     };
     let sql = format!(
         "select o.alias_group, o.effective_at, o.src_id from observation o where o.profile_id = $1 \
-         and o.status = 'provisional' and o.effective_at < $2 and o.sensitivity = '{{}}' {know} \
+         and o.status = 'provisional' and o.effective_at < $2 and o.sensitivity = '{{}}' {know} and {within} \
          order by o.effective_at desc, o.id limit 3"
     );
     let pending: Vec<(String, DateTime<Utc>, String)> = sqlx::query_as(AssertSqlSafe(sql))
@@ -1284,7 +1296,7 @@ pub async fn evaluate(
          o.superseded_at, o.src_id from observation o where o.profile_id = $1 \
          and o.status in ('superseded', 'retracted') and o.superseded_at < $2 \
          and o.superseded_at >= $3 and o.sensitivity = '{{}}' {corr_know} \
-         and coalesce(o.status_reason, '') not like 'rederive norm-%' \
+         and coalesce(o.status_reason, '') not like 'rederive norm-%' and {within} \
          order by o.superseded_at desc, o.id limit 3"
     );
     type Corr = (
