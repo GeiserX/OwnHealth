@@ -1,14 +1,28 @@
 import { expect, test } from '@playwright/test';
 
-test('01 card creation sends every reviewed version even if excluded', async ({page}) => {
+test('01 a changed card needs another review before generation', async ({page}) => {
+	const submitted: {reviewed_ids: string[]; left_out: string[]}[] = [];
+	await page.route('**/api/profiles/alex/ice', route => {
+		if (route.request().method() === 'GET') {
+			const items = (submitted.length ? ['B','C'] : ['A']).map(id => ({id, name:'Synthetic '+id, kind:'medication', sensitive:false}));
+			return route.fulfill({json:{online:false,items}});
+		}
+		submitted.push(route.request().postDataJSON());
+		if (submitted.length === 1) return route.fulfill({status:409,json:{detail:{code:'ice_changed'}}});
+		return route.fulfill({json:{pdf:'JVBERg==',png:'UE5H',expires_at:'2030-01-03T00:00:00Z'}});
+	});
 	await page.goto('/summary?lang=en');
 	const card = page.locator('.ice');
 	await card.locator('details summary').first().click();
 	await card.locator('details input').first().uncheck();
-	const request = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/ice'));
 	await card.locator('button.pri').click();
-	const body = (await request).postDataJSON();
-	expect(body.reviewed_ids).toContain(body.left_out[0]);
+	await expect(card.getByRole('alert')).toBeVisible();
+	expect(submitted).toEqual([expect.objectContaining({reviewed_ids:['A'],left_out:['A']})]);
+	await expect(card.locator('li')).toHaveText(['− Synthetic A','+ Synthetic B','+ Synthetic C']);
+	await expect(card.locator('a[download]')).toHaveCount(0);
+	await card.locator('button.pri').click();
+	await expect(card.locator('a[download]')).toHaveCount(2);
+	expect(submitted[1].reviewed_ids).toEqual(['B','C']);
 });
 
 test('07 changing profile clears pinned preview parameters', async ({page}) => {
@@ -47,8 +61,11 @@ test('16 confirming a release retries the same person and sender choice', async 
 	const items = ['a','b'].map(id => ({id, source_id:'source',received_at:new Date().toISOString(),sender:{text:id+'@rivera.example'},reason:'unknown_sender',attachments:[]}));
 	await page.route('**/api/inboxes/quarantine?*',route => route.fulfill({json:{items}}));
 	const calls: unknown[] = [];
-	await page.route('**/quarantine/a/release', route => {
+	let confirm!: () => void;
+	const pending = new Promise<void>(resolve => { confirm = resolve; });
+	await page.route('**/quarantine/a/release', async route => {
 		calls.push(route.request().postDataJSON());
+		if (calls.length === 1) await pending;
 		return calls.length === 1 ? route.fulfill({status:403,json:{detail:{code:'step_up_required'}}}) : route.fulfill({json:{document_ids:[]}});
 	});
 	await page.route('**/step-up/begin',route => route.fulfill({json:{method:'password'}}));
@@ -58,9 +75,15 @@ test('16 confirming a release retries the same person and sender choice', async 
 	await release.first().click();
 	await page.locator('.rel select').selectOption({label:'Lucía Rivera'});
 	await page.getByRole('button',{name:'Release and allow sender'}).click();
+	try {
+		await expect.poll(() => calls.length).toBe(1);
+		await expect(release.last()).toBeDisabled();
+		await expect(page.locator('.rel select')).toBeDisabled();
+	} finally {
+		confirm();
+	}
 	const dialog = page.getByRole('dialog');
 	await expect(dialog).toContainText('Lucía Rivera');
-	await expect(release.last()).toBeDisabled();
 	await dialog.getByLabel('Password').fill('synthetic-pass-phrase-10');
 	await dialog.getByRole('button',{name:'Confirm'}).click();
 	await expect.poll(() => calls.length).toBe(2);

@@ -2563,6 +2563,10 @@ async fn bulk_review_skips_items_outside_the_ordinary_category_scope() -> R {
     let mut sam = b.sam().await?;
     b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
     let path = "/api/review/bulk-accept";
+    let mixed = json!({"document_id": doc, "profile_id": b.alex_id(), "item_ids": [lab_row, records_row]});
+    let denied = sam.post(path, &mixed).await?;
+    assert_eq!((denied.status.as_u16(), denied.code()), (409, "review_changed"));
+    // The authorized row must still be open after the mixed batch was refused.
     let body = json!({"document_id": doc, "profile_id": b.alex_id(), "item_ids": [lab_row]});
     let r = sam.post(path, &body).await?;
     assert_eq!(r.status, 200, "{:?}", r.json);
