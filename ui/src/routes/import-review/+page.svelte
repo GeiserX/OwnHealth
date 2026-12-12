@@ -37,6 +37,7 @@
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
 	import ReviewRow from '#lib/components/pages2/ReviewRow.svelte';
 	import UploadPanel from '#lib/components/pages2/UploadPanel.svelte';
+	import ArchiveReview from '#lib/components/pages2/ArchiveReview.svelte';
 	import ShcPanel from '#lib/components/pages2/ShcPanel.svelte';
 	import ShcDocument from '#lib/components/pages2/ShcDocument.svelte';
 	import { shcCards, shcWaiting, shcWithheld } from '#lib/logic/shc';
@@ -55,7 +56,7 @@
 
 	const THRESHOLD = 0.95;
 	const transferFormats: Readonly<Record<string, string>> = {
-		pdf: 'PDF', image: 'PNG / JPEG', fhir_json: 'FHIR (JSON)', fhir_ndjson: 'FHIR (NDJSON)', ccda: 'C-CDA',
+		pdf: 'PDF', image: 'PNG / JPEG', fhir_json: 'FHIR (JSON)', fhir_ndjson: 'FHIR (NDJSON)', ccda: 'C-CDA', clinical_archive_jsonl: 'JSONL',
 	};
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
@@ -63,6 +64,10 @@
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
+	const documentProfile = $derived(app.me?.profiles.find((profile) => profile.id === doc.data?.profile_id));
+	const canReviewArchive = $derived(
+		documentProfile && ['owner', 'guardian', 'caregiver'].includes(documentProfile.role)
+	);
 	const transfer = new Loader<Awaited<ReturnType<typeof getImportReview>>>();
 	let inspectingTransfer = $state<string | null>(null);
 	function inspectTransfer(id: string) {
@@ -491,6 +496,7 @@
 		<UploadPanel
 			profile={prof.slug}
 			profileName={prof.display_name}
+			archiveAllowed={prof.scopes.includes('read:records') && prof.scopes.includes('read:sensitive') && prof.role !== 'viewer'}
 			rowsOf={(id) => items.filter((i) => i.kind === 'candidate_row' && i.document_id === id).length}
 			failedOf={(id) => failedDocs.has(id)}
 			ondone={(ids) => {
@@ -617,6 +623,8 @@
 				</div>
 			{:else if doc.data && docId && doc.data.id === docId && exportDoc}
 				<GarminResult summary={exportDoc} />
+			{:else if doc.data?.flags?.clinical_archive}
+				<a class="btn sm" href={documentFileUrl(docId)}>{t('i2_open_doc')}</a>
 			{:else if doc.data && !doc.data.pages_info.length}
 				<div class="empty">{t('i2_no_pages')}</div>
 			{:else}
@@ -624,6 +632,11 @@
 			{/if}
 		</div>
 
+		{#if canReviewArchive && doc.data?.id === docId && doc.data.status === 'active' && (doc.data.flags?.clinical_archive || doc.data.flags?.archive_source)}
+			{#key docId}
+				<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
+			{/key}
+		{:else}
 		<div class="card" style="padding:0;overflow:hidden;align-self:start">
 			<div class="rowshd">
 				<b style="white-space:nowrap">{t('i2_rows')}</b>
@@ -714,6 +727,7 @@
 				{/if}
 			</div>
 		</div>
+		{/if}
 	</div>
 {/if}
 

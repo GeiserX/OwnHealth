@@ -658,3 +658,258 @@ async fn overlapping_submit_retries_leave_a_connection_available() -> R {
     assert_eq!(observed?, submitted?.ok()["data"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn existing_record_reads_show_corroboration_only_while_source_is_visible() -> R {
+    use ownhealth_core::archive::{RecordKind, link};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let w = world().await?;
+    let profile_id = w.pid("alex");
+    let doc = document(&w, "alex", "Synthetic archive source", "other", json!({})).await?;
+    let observation = ObservationIn::from_json(json!({
+        "profile_id": profile_id, "category": "laboratory", "source_kind": "self_reported",
+        "printed_name": "Glucose", "printed_value": "92", "alias_group": "glucose",
+        "derivation_version": "test", "effective_at": "2026-09-14T00:00:00Z",
+    }))?;
+    let mut tx = w.db.pool.begin().await?;
+    let fact = commit_observation(
+        &mut tx,
+        &observation,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    link(
+        &mut tx,
+        RecordKind::Observation,
+        fact.id,
+        SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(doc),
+            page_no: Some(2),
+            import_ref: Some("archive:synthetic#L2".into()),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let src: String = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(fact.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let args = json!({"profile":"alex","kind":"observation","id":fact.id});
+    let limited = w.connect(&w.tok_scopes(scopes(&["read:labs"])).await?).await?;
+    let listed = limited.call("list_records", args.clone()).await?.ok();
+    assert_eq!(listed["data"]["records"][0]["src"], fact.src_id);
+    assert!(listed["data"]["records"][0].get("corroborating_sources").is_none());
+    assert_eq!(
+        limited.call("get_source", json!({"src_id":src})).await?.err()["code"],
+        "unknown"
+    );
+
+    let full = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "read:records"])).await?)
+        .await?;
+    let listed = full.call("list_records", args.clone()).await?.ok();
+    assert_eq!(listed["data"]["records"][0]["corroborating_sources"], json!([src]));
+    let evidence = full.call("get_source", json!({"src_id":src})).await?.ok();
+    assert_eq!(evidence["data"]["status"], "current");
+    assert_eq!(evidence["data"]["location"]["page"], 2, "{evidence}");
+
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    let listed = full.call("list_records", args).await?.ok();
+    assert!(listed["data"]["records"][0].get("corroborating_sources").is_none());
+    assert_eq!(
+        full.call("get_source", json!({"src_id":src})).await?.err()["code"],
+        "unknown"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrected_pdf_source_remains_visible_with_just_lab_scope() -> R {
+    use ownhealth_core::observations::{
+        CommitOptions, EffectivePrecision, ObservationIn, commit_observation, correct_observation, get_observation,
+    };
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let w = world().await?;
+    let profile_id = w.pid("alex");
+    let user = w.user("alex");
+    let doc = document(
+        &w,
+        "alex",
+        "Synthetic corrected PDF",
+        "lab_report",
+        json!({"sensitive": true}),
+    )
+    .await?;
+    let mut observation = ObservationIn::from_json(json!({
+        "profile_id": profile_id, "document_id": doc, "category": "laboratory", "source_kind": "clinical",
+        "printed_name": "Glucose", "printed_value": "92", "alias_group": "glucose",
+        "derivation_version": "test", "effective_at": "2026-09-14T00:00:00Z",
+    }))?;
+    let mut tx = w.db.pool.begin().await?;
+    let old = commit_observation(
+        &mut tx,
+        &observation,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0., 0., 1., 1.]),
+            ..SrcIn::new("document_region")
+        }),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let previous = get_observation(&mut tx, old.id).await?.context("previous reading")?;
+    observation.printed_value = "94".into();
+    correct_observation(
+        &mut tx,
+        &previous,
+        observation,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        "synthetic correction",
+        user,
+        EffectivePrecision::Date,
+    )
+    .await?;
+    tx.commit().await?;
+
+    let reader = w.connect(&w.tok_scopes(scopes(&["read:labs"])).await?).await?;
+    let evidence = reader.call_tool("get_source", json!({"src_id":old.src_id})).await?.ok();
+    assert_eq!(evidence["data"]["status"], "superseded", "{evidence}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sensitive_archive_corroboration_requires_sensitive_scope() -> R {
+    use ownhealth_core::archive::{RecordKind, link};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let w = world().await?;
+    let profile_id = w.pid("alex");
+    let doc = document(&w, "alex", "Synthetic sensitive archive", "lab_report", json!({})).await?;
+    let observation = ObservationIn::from_json(json!({
+        "profile_id": profile_id, "category": "laboratory", "source_kind": "self_reported",
+        "printed_name": "Glucose", "printed_value": "92", "alias_group": "glucose",
+        "derivation_version": "test", "effective_at": "2026-09-14T00:00:00Z", "sensitivity": ["mental_health"],
+    }))?;
+    let mut tx = w.db.pool.begin().await?;
+    let fact = commit_observation(
+        &mut tx,
+        &observation,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    link(
+        &mut tx,
+        RecordKind::Observation,
+        fact.id,
+        SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(doc),
+            page_no: Some(1),
+            import_ref: Some("archive:synthetic#L2".into()),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let src: String = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(fact.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    // Exercise the fact's sensitivity even when the origin document itself can be opened.
+    sqlx::query("update document set flags = '{}' where id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let args = json!({"src_id":src});
+    let restricted = w.connect(&w.tok_scopes(scopes(&["read:labs"])).await?).await?;
+    assert_eq!(
+        restricted.call_tool("get_source", args.clone()).await?.err()["code"],
+        "unknown"
+    );
+    let allowed = w
+        .connect(&w.tok_scopes(scopes(&["read:labs", "read:sensitive"])).await?)
+        .await?;
+    assert_eq!(
+        allowed.call_tool("get_source", args).await?.ok()["data"]["status"],
+        "current"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_transfer_rechecks_sensitive_grant_before_begin_and_append_replays() -> R {
+    let w = world().await?;
+    let token = w
+        .tok_scopes(scopes(&["read:records", "read:sensitive", "write:propose"]))
+        .await?;
+    let client = w.connect(&token).await?;
+    let bytes = b"{\"schema\":\"ownhealth.clinical-archive/v1\"}\n{}\n";
+    let begin = json!({
+        "profile": "alex", "purpose": "document", "format": "clinical_archive_jsonl",
+        "filename": "synthetic.jsonl", "bytes": bytes.len(),
+        "sha256": hex::encode(Sha256::digest(bytes)), "request_id": Uuid::new_v4(),
+    });
+    let staged = client.call_tool("begin_import", begin.clone()).await?.ok();
+    let id = &staged["data"]["transfer_id"];
+    let chunk = json!({
+        "profile": "alex", "transfer_id": id, "offset": 0,
+        "bytes_base64": STANDARD.encode(&bytes[..1]), "request_id": Uuid::new_v4(),
+    });
+    client.call_tool("append_import_chunk", chunk.clone()).await?.ok();
+    sqlx::query("update profile_grant set categories = array_remove(categories, 'read:sensitive') where profile_id = $1 and user_id = $2")
+        .bind(w.pid("alex")).bind(w.user("alex")).execute(&w.db.pool).await?;
+    let denied = client.call_tool("begin_import", begin).await?.err();
+    assert_eq!(denied["code"], "scope_missing", "{denied}");
+    let denied = client.call_tool("append_import_chunk", chunk).await?.err();
+    assert_eq!(denied["code"], "scope_missing", "{denied}");
+    let denied = client
+        .call_tool(
+            "append_import_chunk",
+            json!({
+                "profile":"alex", "transfer_id":id, "offset":1, "bytes_base64":STANDARD.encode(&bytes[1..]),
+                "request_id":Uuid::new_v4(),
+            }),
+        )
+        .await?
+        .err();
+    assert_eq!(denied["code"], "scope_missing", "{denied}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn begin_import_schema_limits_each_document_format() -> R {
+    let w = world().await?;
+    let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let client = w.connect(&token).await?;
+    let tools = client.list_tools().await?;
+    let schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "begin_import")
+        .context("begin_import")?["inputSchema"];
+    assert_eq!(
+        schema.pointer("/else/if/properties/format/const"),
+        Some(&json!(ownhealth_core::archive::FORMAT))
+    );
+    assert_eq!(
+        schema.pointer("/else/then/properties/bytes/maximum"),
+        Some(&json!(ownhealth_core::archive::MAX_BYTES))
+    );
+    assert_eq!(
+        schema.pointer("/then/properties/bytes/maximum"),
+        Some(&json!(ownhealth_core::documents::import_transfer::FHIR_BYTES_MAX))
+    );
+    Ok(())
+}

@@ -40,6 +40,8 @@ use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
 use crate::validate::{Errors, Params, body_str, json_object, param, pydantic_datetimes, uuid_path};
 
+pub const ARCHIVE_REVIEW_REQUIRED: &str = "Open the clinical archive preview to reconcile this row.";
+
 pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/review", get(list))
@@ -633,6 +635,9 @@ async fn accept(
             }
         }
     }
+    if review::archive_pdf(&item) {
+        return Err(Error::Review(ARCHIVE_REVIEW_REQUIRED.into()).into());
+    }
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_document)
     let created = review::accept_with(
         &mut tx,
@@ -862,7 +867,7 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let items = review::bulk_candidates(&mut tx, document_id, min_row_conf).await?;
     let mut accepted = Vec::new();
     for item in items {
-        if item.profile_id == Some(profile_id) && visible(&item, &own) {
+        if item.profile_id == Some(profile_id) && visible(&item, &own) && !review::archive_pdf(&item) {
             review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), None).await?;
             accepted.push(item.id);
         }

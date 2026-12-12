@@ -9,7 +9,7 @@ pub mod page_words;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -301,7 +301,39 @@ pub fn sniff(filename: &str, head: &[u8], blob_path: Option<&Path>) -> UploadKin
     })
 }
 
+fn jsonl_name(filename: &str) -> bool {
+    filename
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson"))
+}
+
+fn archive_header(reader: impl Read) -> Result<bool> {
+    let mut line = Vec::new();
+    BufReader::new(reader.take(crate::archive::MAX_BYTES as u64)).read_until(b'\n', &mut line)?;
+    Ok(crate::archive::has_header(&line))
+}
+
+pub const ARCHIVE_SIDECAR_TOO_LARGE: &str = "A clinical archive sidecar can hold up to 8 MiB.";
+pub const ARCHIVE_EXISTING_PDF: &str = "This PDF is already in Documents and was not staged for archive review.";
+pub const ARCHIVE_EXISTING_SIDECAR: &str = "These sidecar bytes are already stored as another kind of document.";
+
+pub fn check_archive_spool(filename: &str, path: &Path) -> Result<()> {
+    if jsonl_name(filename) {
+        let file = std::fs::File::open(path)?;
+        if file.metadata()?.len() > crate::archive::MAX_BYTES as u64 && archive_header(file)? {
+            return Err(Error::Upload(ARCHIVE_SIDECAR_TOO_LARGE.into()));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn sniff_reader(filename: &str, mut reader: impl Read + Seek) -> Result<UploadKind> {
+    if jsonl_name(filename) {
+        if archive_header(&mut reader)? {
+            return Ok(crate::archive::FORMAT);
+        }
+        reader.rewind()?;
+    }
     let mut head = Vec::with_capacity(4096);
     (&mut reader).take(4096).read_to_end(&mut head)?;
     Ok(sniff_with_zip(filename, &head, || classify_zip(reader)))
@@ -309,6 +341,9 @@ pub(crate) fn sniff_reader(filename: &str, mut reader: impl Read + Seek) -> Resu
 
 fn sniff_with_zip(filename: &str, head: &[u8], zip_kind: impl FnOnce() -> UploadKind) -> UploadKind {
     let name = filename.to_lowercase();
+    if jsonl_name(filename) && crate::archive::has_header(head) {
+        return crate::archive::FORMAT;
+    }
     if head.starts_with(b"%PDF-") {
         return "pdf";
     }
@@ -911,7 +946,49 @@ pub async fn dispatch_upload_in_zone(
 #[derive(Clone, Copy)]
 pub(super) enum IntakePolicy {
     Ordinary,
+    Archive,
     Reviewed { existing: Option<Uuid>, format: UploadKind },
+}
+
+/// Stage browser archive originals. The worker queues PDF rows for a reviewer.
+pub async fn dispatch_archive_upload(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    permission: &crate::access::Permission,
+    files: &[StoredFile],
+) -> Result<Value> {
+    if !permission.can("import") || !permission.may_read_sensitive("read:records") {
+        return Err(Error::access_denied(
+            "insufficient_scope",
+            "Clinical archive intake needs read:records and read:sensitive.",
+        ));
+    }
+    crate::archive::lock_profile(conn, permission.profile.id).await?;
+    for file in files {
+        lock_blob(conn, permission.profile.id, &file.sha256, true).await?;
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "select id from document where profile_id = $1 and blob_sha256 = decode($2, 'hex') for share",
+        )
+        .bind(permission.profile.id)
+        .bind(&file.sha256)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = existing
+            && !file_opens(conn, permission, id).await?
+        {
+            return Err(Error::Upload("An archive file is unavailable on this profile.".into()));
+        }
+    }
+    dispatch_upload_with_policy(
+        conn,
+        blobs,
+        permission.profile.household_id,
+        permission.profile.id,
+        files,
+        None,
+        IntakePolicy::Archive,
+    )
+    .await
 }
 
 pub(super) async fn dispatch_upload_with_policy(
@@ -923,7 +1000,7 @@ pub(super) async fn dispatch_upload_with_policy(
     zone: Option<&str>,
     policy: IntakePolicy,
 ) -> Result<Value> {
-    let reviewed = matches!(policy, IntakePolicy::Reviewed { .. });
+    let reviewed = !matches!(policy, IntakePolicy::Ordinary);
     let mut kinds: Vec<(&StoredFile, UploadKind)> = Vec::new();
     for f in files {
         if let IntakePolicy::Reviewed { format, .. } = policy {
@@ -938,9 +1015,36 @@ pub(super) async fn dispatch_upload_with_policy(
         );
         // Off the runtime: a plain file of an older install is hashed once when it opens.
         // ZIP classification reads the central directory and the first bytes of a few XML members.
-        let kind = tokio::task::spawn_blocking(move || sniff_reader(&name, store.open_seek(owner, &sha)?))
-            .await
-            .map_err(std::io::Error::other)??;
+        let kind = tokio::task::spawn_blocking(move || {
+            let mut reader = store.open_seek(owner, &sha)?;
+            let kind = sniff_reader(&name, &mut reader)?;
+            if kind == crate::archive::FORMAT {
+                if !reviewed || !crate::archive::valid_archive(&mut reader)? {
+                    return Err(Error::Upload(
+                        "Use Clinical archive to upload a valid archive JSONL file.".into(),
+                    ));
+                }
+                return Ok(kind);
+            }
+            if matches!(policy, IntakePolicy::Archive) {
+                if kind == "unknown"
+                    && [".txt", ".md", ".html", ".htm"]
+                        .iter()
+                        .any(|ext| name.to_ascii_lowercase().ends_with(ext))
+                {
+                    return Ok("archive_support");
+                }
+                if !matches!(kind, "pdf" | "image" | "fhir_json" | "fhir_ndjson" | "ccda") {
+                    return Err(Error::Upload(
+                        "Clinical archive accepts PDF, image, FHIR, C-CDA, JSONL, text, Markdown and HTML files."
+                            .into(),
+                    ));
+                }
+            }
+            Ok(kind)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
         kinds.push((f, kind));
     }
     let has_facts = kinds.iter().any(|(_, k)| *k == "genome_facts");
@@ -978,6 +1082,52 @@ pub(super) async fn dispatch_upload_with_policy(
                 }
                 item.insert("attached_to".into(), json!("genome_facts"));
             }
+            crate::archive::FORMAT | "archive_support" => {
+                let mime = if *kind == crate::archive::FORMAT {
+                    crate::archive::MIME
+                } else {
+                    "application/octet-stream"
+                };
+                let r = create_document(
+                    &mut *conn,
+                    &NewDocument {
+                        filename: Some(&f.filename),
+                        doc_type: Some("other"),
+                        ..NewDocument::upload(household_id, Some(profile_id), &f.sha256, mime, f.size)
+                    },
+                )
+                .await?;
+                if r.created {
+                    sqlx::query("update document set flags = flags || $2 where id = $1")
+                        .bind(r.id)
+                        .bind(json!({"sensitive": true, "archive_private": true, "clinical_archive": *kind == crate::archive::FORMAT}))
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                let mut promoted = false;
+                if !r.created && *kind == crate::archive::FORMAT {
+                    let flags: Value = sqlx::query_scalar("select flags from document where id = $1")
+                        .bind(r.id)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    if flags["clinical_archive"] != true {
+                        if flags["archive_private"] != true {
+                            return Err(Error::Lifecycle(ARCHIVE_EXISTING_SIDECAR.into()));
+                        }
+                        sqlx::query(
+                            "update document set flags = flags || '{\"clinical_archive\":true}', mime = $2, filename = $3 where id = $1",
+                        )
+                        .bind(r.id)
+                        .bind(mime)
+                        .bind(short_filename(Some(&f.filename)))
+                        .execute(&mut *conn)
+                        .await?;
+                        promoted = true;
+                    }
+                }
+                item.insert("document_id".into(), json!(r.id));
+                item.insert("duplicate".into(), json!(!(r.created || r.reactivated || promoted)));
+            }
             "pdf" | "image" => {
                 let m = mime(kind).unwrap_or(if f.filename.to_lowercase().ends_with(".png") {
                     "image/png"
@@ -992,12 +1142,35 @@ pub(super) async fn dispatch_upload_with_policy(
                     },
                 )
                 .await?;
+                let archive_pdf = matches!(policy, IntakePolicy::Archive) && *kind == "pdf";
+                if archive_pdf && !(r.created || r.reactivated) {
+                    let archived: bool = sqlx::query_scalar(
+                        "select flags->'archive_source' is not distinct from 'true'::jsonb from document where id = $1",
+                    )
+                    .bind(r.id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    if !archived {
+                        return Err(Error::Lifecycle(ARCHIVE_EXISTING_PDF.into()));
+                    }
+                }
                 item.insert("document_id".into(), json!(r.id.to_string()));
                 item.insert("duplicate".into(), json!(!(r.created || r.reactivated)));
                 // Images too: the PDF handler files them as pending_document items.
                 if r.created || r.reactivated {
                     if reviewed {
                         mark_reviewed_ingest(&mut *conn, r.id).await?;
+                    }
+                    if archive_pdf {
+                        sqlx::query("update document set flags = flags || '{\"archive_source\":true}' where id = $1")
+                            .bind(r.id)
+                            .execute(&mut *conn)
+                            .await?;
+                    } else if r.reactivated && *kind == "pdf" {
+                        sqlx::query("update document set flags = flags - 'archive_source' where id = $1")
+                            .bind(r.id)
+                            .execute(&mut *conn)
+                            .await?;
                     }
                     let mut payload = json!({
                         "document_id": r.id.to_string(),
@@ -1024,6 +1197,10 @@ pub(super) async fn dispatch_upload_with_policy(
                 });
                 if reviewed {
                     payload["reviewed_ingest"] = json!(true);
+                    if job == "import.fhir_bundle" {
+                        // An unbound reviewed job checks the file before publishing its document.
+                        payload["document_id"] = Value::Null;
+                    }
                 }
                 if *kind == "fhir_ndjson" {
                     payload["format"] = json!("ndjson");

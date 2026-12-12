@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { appForm, fieldError } from '#lib/actions/appForm';
+	import { appForm } from '#lib/actions/appForm';
 	// One extracted row waiting in the review queue: the mockup's `.xr` grid, with accept, edit,
 	// reject (with a reason), "add alias" for unknown names, and quarantine for untrusted text.
 	import type { Check, ReviewItem } from '#lib/api/types';
@@ -8,9 +8,10 @@
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { repeatsLabel, reviewChecks, rowGrounding } from '#lib/logic/inbox';
-	import { decimalText, sameNumber, unitLabel } from '#lib/logic/format';
+	import { sameNumber, unitLabel } from '#lib/logic/format';
 	import { dict } from '#lib/i18n/dict';
 	import { day } from './fmt';
+	import ReviewRowEditor from './ReviewRowEditor.svelte';
 
 	type Obs = Record<string, string | number | null | undefined>;
 	let {
@@ -76,7 +77,6 @@
 
 	let mode = $state<'' | 'edit' | 'reject' | 'alias' | 'view'>('');
 	let reason = $state('');
-	let ed = $state({ value_num: '', unit_ucum: '', loinc: '', alias_group: '' });
 	let alias = $state({ alias_group: '', loinc: '' });
 	let err = $state<{ text: string; raw: string } | null>(null);
 
@@ -93,25 +93,8 @@
 	function open(m: typeof mode) {
 		err = null;
 		mode = mode === m ? '' : m;
-		if (m === 'edit') ed = { value_num: String(obs.value_num ?? ''), unit_ucum: String(obs.unit_ucum ?? ''), loinc: String(obs.loinc ?? ''), alias_group: String(obs.alias_group ?? '') };
 		if (m === 'alias') alias = { alias_group: String(obs.alias_group ?? ''), loinc: String(obs.loinc ?? '') };
 		reason = '';
-	}
-	function saveEdit(e: SubmitEvent) {
-		e.preventDefault();
-		// '14,8' is how a Spanish reader types it; the server takes '14.8'. Anything else is said here.
-		const v = ed.value_num.trim() === '' ? '' : decimalText(ed.value_num);
-		if (v == null) {
-			err = { text: t('err_decimal'), raw: ed.value_num };
-			return;
-		}
-		const edits: Record<string, unknown> = {};
-		for (const [k, raw] of Object.entries({ ...ed, value_num: v })) if (raw !== String(obs[k] ?? '')) edits[k] = raw === '' ? null : raw;
-		run(() => onaccept(Object.keys(edits).length ? edits : undefined));
-	}
-	function checkDecimal(e: Event) {
-		const el = e.currentTarget as HTMLInputElement;
-		fieldError(el, el.value.trim() && decimalText(el.value) == null ? 'err_decimal' : null);
 	}
 	// The translated reason is the line; the backend's detail (English, with specifics) is the tooltip,
 	// and in English a dim second part. A detail that is only a code never stands in for the reason.
@@ -191,16 +174,10 @@
 			<button class="btn sm" type="button" onclick={() => (mode = '')}>{t('i2_cancel')}</button>
 		</form>
 	{:else if mode === 'edit'}
-		<!-- Every box has its visible name; the printed name says which row this is. -->
-		<form use:appForm class="why p2row rform" onsubmit={saveEdit} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
-			<span class="dim rname">“{obs.printed_name}”</span>
-			<label class="rf">{t('i2_value')}<input autocomplete="off" class="p2in num" style="width:80px" inputmode="decimal" bind:value={ed.value_num} oninput={checkDecimal} /></label>
-			<label class="rf">{t('i2_unit')}<input autocomplete="off" class="p2in" style="width:90px" bind:value={ed.unit_ucum} /></label>
-			<label class="rf">{t('i2_loinc_code')}<input autocomplete="off" class="p2in mono" style="width:90px" bind:value={ed.loinc} /></label>
-			<label class="rf" title={t('i2_group_key_d')}>{t('i2_group_key')}<input autocomplete="off" class="p2in mono" style="width:120px" bind:value={ed.alias_group} required /></label>
-			<button class="btn sm ok" type="submit" disabled={busy}>{t('i2_save_accept')}</button>
-			<button class="btn sm" type="button" onclick={() => (mode = '')}>{t('i2_cancel')}</button>
-		</form>
+		<div class="why">
+			<ReviewRowEditor {obs} {busy} onsave={(edits) => run(() => onaccept(Object.keys(edits).length ? edits : undefined))}
+				oncancel={() => (mode = '')} />
+		</div>
 	{:else if mode === 'alias'}
 		<form use:appForm class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onalias({ alias_group: alias.alias_group.trim(), loinc: alias.loinc.trim() || null })); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
 			<span class="dim">“{obs.printed_name}” →</span>
@@ -232,12 +209,6 @@
 	.why {
 		grid-column: 2/-1;
 		font-size: 11px;
-	}
-	.rform {
-		align-items: end;
-	}
-	.rname {
-		flex-basis: 100%;
 	}
 	.rf {
 		display: grid;

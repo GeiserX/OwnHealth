@@ -20,12 +20,14 @@
 	let {
 		profile,
 		profileName,
+		archiveAllowed = false,
 		ondone,
 		rowsOf = () => 0,
 		failedOf = () => false
 	}: {
 		profile: string;
 		profileName: string;
+		archiveAllowed?: boolean;
 		ondone: (documentIds: string[]) => void;
 		rowsOf?: (documentId: string) => number;
 		failedOf?: (documentId: string) => boolean;
@@ -38,13 +40,15 @@
 	let busy = $state(false);
 	let over = $state(false);
 	let fileEl: HTMLInputElement | undefined = $state();
+	let archiveEl: HTMLInputElement | undefined = $state();
 	let dirEl: HTMLInputElement | undefined = $state();
 
 	// OwnGenome folders hold reports too; only these travel.
 	const GENOME_FILE = /(\.json|\.ndjson|\.vcf\.gz|\.vcf\.bgz|\.tbi)$/i;
 	const TERMINAL = new Set(['done', 'failed', 'dead']);
+	const batchPending = $derived(items.some((item) => item.job_id != null && !TERMINAL.has(jobs[item.job_id]?.state)));
 
-	async function send(list: File[], fromFolder = false) {
+	async function send(list: File[], fromFolder = false, archive = false) {
 		// A drop does not go through the disabled buttons, so a second upload is refused here.
 		if (busy) return;
 		const files = fromFolder ? list.filter((f) => GENOME_FILE.test(f.name)) : list;
@@ -56,7 +60,7 @@
 		}
 		busy = true;
 		try {
-			const res = await uploadFiles(profile, files);
+			const res = await uploadFiles(profile, files, archive);
 			// the panel closed or moved to another profile while the files travelled: their rows stay out
 			if (gone) return;
 			items = res.items;
@@ -89,7 +93,7 @@
 	const exportDocument = (job: JobInfo | undefined) =>
 		job && isActivityExportJob(job.kind) && job.state === 'done' && typeof job.result?.document_id === 'string'
 			? job.result.document_id : undefined;
-	const docIds = () => items.filter((i) => (i.job_id == null || jobs[i.job_id]?.state === 'done')).map(docOf).filter((x): x is string => !!x);
+	const docIds = () => [...items.filter((i) => i.kind === 'clinical_archive_jsonl'), ...items.filter((i) => i.kind !== 'clinical_archive_jsonl')].filter((i) => (i.job_id == null || jobs[i.job_id]?.state === 'done')).map(docOf).filter((x): x is string => !!x);
 	let gone = false;
 	$effect(() => () => {
 		gone = true;
@@ -102,7 +106,10 @@
 		if (i.duplicate) return { word: t('i2_up_dup'), cls: 'p-stale' };
 		if (i.attached_to) return { word: t('i2_up_attached'), cls: 'p-stale' };
 		const j = i.job_id != null ? jobs[i.job_id] : undefined;
-		if (!j) return { word: t('i2_job_queued'), cls: 'p-info' };
+		if (!j) {
+			const stored = i.job_id == null && i.document_id != null;
+			return { word: t(stored ? 'i2_imported' : 'i2_job_queued'), cls: stored ? 'p-ok' : 'p-info' };
+		}
 		if (exportNothing(j)) return { word: t('i2_garmin_nothing'), cls: 'p-stale' };
 		return { word: t('i2_job_' + j.state), cls: j.state === 'done' ? 'p-ok' : j.state === 'failed' || j.state === 'dead' ? 'p-out' : 'p-info' };
 	}
@@ -135,9 +142,15 @@
 	<div class="p2row">
 		<button class="btn pri" onclick={() => fileEl?.click()} disabled={busy}>{t('i2_up_files')}</button>
 		<button class="btn" onclick={() => dirEl?.click()} disabled={busy}>{t('i2_up_folder')}</button>
+		{#if archiveAllowed}
+			<button class="btn" onclick={() => archiveEl?.click()} disabled={busy}>{t('arc_upload')}</button>
+		{/if}
 		<span class="muted" style="font-size:12px">{t('i2_up_drop')}</span>
 		<input bind:this={fileEl} type="file" multiple hidden accept=".pdf,image/*,.heic,.zip,.json,.ndjson,.fit,.gz,.bgz,.tbi,.db,.sqlite,.sqlite3,.csv,text/csv,.xml,text/xml,application/xml,application/vnd.sqlite3,application/x-sqlite3,application/octet-stream" onchange={(e) => send(files(e))} />
 		<input bind:this={dirEl} type="file" hidden {...{ webkitdirectory: true }} onchange={(e) => send(files(e), true)} />
+		{#if archiveAllowed}
+			<input bind:this={archiveEl} type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.heic,.heif,.jsonl,.ndjson,.json,.xml,.txt,.md,.html,.htm" onchange={(e) => send(files(e), false, true)} />
+		{/if}
 	</div>
 	<!-- scans and photos still upload with OCR off; this says before the upload that they wait for a person -->
 	{#if !isOn('ocr')}<div style="margin-top:8px"><FeatureOff feature="ocr" compact /></div>{/if}
@@ -160,8 +173,8 @@
 					{@const fit = j?.state === 'done' ? fitLines(j.result) : null}
 					{@const archive = j && isActivityExportJob(j.kind) && TERMINAL.has(j.state) ? exportSummary(j.result) : null}
 					<tr>
-						<td class="fname">{#if d && (j?.state === 'done' || i.duplicate)}<a href="?doc={d}">{i.filename}</a>{:else}{i.filename}{/if}</td>
-						<td class="dim" title={i.kind}>{t('i2_ik_' + i.kind) !== 'i2_ik_' + i.kind ? t('i2_ik_' + i.kind) : i.kind}</td>
+						<td class="fname">{#if d && (i.kind !== 'clinical_archive_jsonl' || !batchPending) && (j?.state === 'done' || i.duplicate || i.job_id == null)}<a href="?doc={d}">{i.filename}</a>{:else}{i.filename}{/if}</td>
+						<td class="dim" title={i.kind}>{i.kind === 'clinical_archive_jsonl' ? t('arc_review') : i.kind === 'archive_support' ? t('i2_doc') : t('i2_ik_' + i.kind) !== 'i2_ik_' + i.kind ? t('i2_ik_' + i.kind) : i.kind}</td>
 						<td style="white-space:nowrap"><span class="pill {s.cls}"><i aria-hidden="true"></i>{s.word}</span>{#if n}<a class="dim" style="font-size:11.5px;margin-left:8px" href="?doc={d}">{tp('i2_up_rows', n)}</a>{/if}</td>
 						<td class="dim" style="font-size:11.5px" title={j?.last_error ?? undefined}>{j?.last_error ? errText(new Error(j.last_error)) : ''}</td>
 					</tr>

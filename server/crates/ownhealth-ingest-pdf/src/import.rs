@@ -20,7 +20,7 @@ use ownhealth_core::observations::{
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
-    submit_candidate,
+    submit_archive_candidate, submit_candidate,
 };
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
@@ -90,13 +90,15 @@ struct Doc {
     /// The locked original of an email PDF (`flags.encrypted`); its unlocked copy is the one read.
     encrypted: bool,
     reviewed_ingest: bool,
+    archive_source: bool,
 }
 
 async fn lock_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
     let row = sqlx::query(
         "select id, household_id, profile_id, status, mime, blob_sha256, doc_type, created_at, \
          coalesce(flags->>'encrypted' = 'true', false) as encrypted, \
-         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest from document where id = $1 for update",
+         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest, \
+         coalesce(flags->'archive_source' = 'true'::jsonb, false) as archive_source from document where id = $1 for update",
     )
     .bind(document_id)
     .fetch_optional(conn)
@@ -113,6 +115,7 @@ async fn lock_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Opt
             created_at: r.try_get("created_at")?,
             encrypted: r.try_get("encrypted")?,
             reviewed_ingest: r.try_get("reviewed_ingest")?,
+            archive_source: r.try_get("archive_source")?,
         })
     })
     .transpose()
@@ -411,7 +414,7 @@ async fn import_inner(
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
     // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart
-    let time_known = ext.cls.collected_at.is_some_and(|t| t.time() != chrono::NaiveTime::MIN);
+    let time_known = ext.cls.collection_clock_printed;
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 
@@ -564,8 +567,13 @@ async fn import_inner(
             observation,
             checks,
         };
-        if doc.reviewed_ingest {
-            let result = submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?;
+        if doc.reviewed_ingest || doc.archive_source {
+            let result = if doc.archive_source {
+                submit_archive_candidate(&mut *conn, run_id, &cand, identity, threshold, provisional, time_known)
+                    .await?
+            } else {
+                submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
+            };
             summary.queued += 1;
             for reason in &result.reasons {
                 bump(&mut summary, reason);

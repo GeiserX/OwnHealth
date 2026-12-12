@@ -710,3 +710,69 @@ async fn cr287_proposal_refresh_preserves_the_original_context() -> R {
     assert_eq!(item["context_src_ids"], json!([old_src, new_src]), "{item}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_sidecar_link_does_not_open_unextracted_page_text() -> R {
+    use ownhealth_core::archive::{RecordKind, link};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let w = world().await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(&w, doc, &[("Synthetic private page text", [40., 40., 100., 50.])]).await?;
+    sqlx::query("update review_item set status = 'dismissed' where document_id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    let profile = w.pid("alex");
+    let obs = ObservationIn::from_json(json!({
+        "profile_id": profile, "source_kind": "self_reported", "printed_name": "Glucose",
+        "printed_value": "92", "alias_group": "glucose", "derivation_version": "test",
+        "effective_at": "2026-09-14T00:00:00Z",
+    }))?;
+    let mut tx = w.db.pool.begin().await?;
+    let saved = commit_observation(
+        &mut tx,
+        &obs,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    link(
+        &mut tx,
+        RecordKind::Observation,
+        saved.id,
+        SrcIn {
+            profile_id: Some(profile),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([40., 40., 100., 50.]),
+            import_ref: Some("archive:synthetic#L2".into()),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let reader = w
+        .connect_real(
+            &w.tok_scopes(scopes(&[
+                "read:labs",
+                "read:records",
+                "read:documents_text",
+                "write:propose",
+            ]))
+            .await?,
+        )
+        .await?;
+    let result = reader
+        .call_tool(
+            "get_document_page",
+            json!({
+                "doc_id":doc, "page":1, "include":["words"],
+            }),
+        )
+        .await?;
+    assert_eq!(result.sc["code"], "page_withheld", "{}", result.raw);
+    assert!(!dumps(&result.raw).contains("Synthetic private page text"));
+    Ok(())
+}

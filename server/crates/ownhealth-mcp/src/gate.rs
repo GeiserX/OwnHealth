@@ -208,6 +208,31 @@ pub(crate) async fn hidden_reasons_for(
         }
     }
 
+    let attached = sqlx::query_as::<_, ownhealth_core::archive::Corroboration>(
+        "select c.src_id, c.record_id, c.profile_id, d.id as document_id, c.category, c.sensitivity
+         from corroborated_fact c join src s on s.id = c.src_id
+         left join document d on d.id = s.document_id and d.profile_id = c.profile_id and d.status = 'active'
+         where c.src_id = any($1) and s.import_ref like 'archive:%'",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let docs: Vec<_> = attached.iter().filter_map(|r| r.document_id).collect();
+    let opened = ownhealth_core::documents::files_open(conn, perm, &docs).await?;
+    for row in attached {
+        let scope = row
+            .category
+            .as_deref()
+            .map_or("read:records", ownhealth_core::observations::category_scope);
+        if row.profile_id != pid || !row.document_id.is_some_and(|d| opened.contains(&d)) {
+            hide(&mut out, &row.src_id, Why::Foreign);
+        } else if !perm.has(scope) {
+            need(&mut out, &row.src_id, scope);
+        } else if !row.sensitivity.is_empty() && !perm.may_read_sensitive(scope) {
+            hide(&mut out, &row.src_id, Why::Sensitive);
+        }
+    }
+
     // A private record's source carries the record's own scope and sensitivity rules.
     let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
         "select src_id, profile_id, sensitivity from care_directive where src_id = any($1) \
@@ -567,11 +592,14 @@ pub async fn page_refusal(
             GenomeDocumentRefusal::Consent => PageRefusal::Sensitive,
         }));
     }
-    let src_ids: Vec<String> = sqlx::query_scalar("select id from src where document_id = $1 and page_no = $2")
-        .bind(document_id)
-        .bind(page_no)
-        .fetch_all(&mut *conn)
-        .await?;
+    let sources: Vec<(String, bool)> = sqlx::query_as(
+        "select id, (import_ref like 'archive:%' and import_ref not like 'archive:review:%') is true
+         from src where document_id = $1 and page_no = $2",
+    )
+    .bind(document_id)
+    .bind(page_no)
+    .fetch_all(&mut *conn)
+    .await?;
     // rows read from the page that wait in the review queue are on the page too
     let queued: Vec<Option<Value>> = sqlx::query_scalar(
         "select payload->'observation' from review_item where document_id = $1 and status = 'open' \
@@ -581,7 +609,8 @@ pub async fn page_refusal(
     .bind(page_no.to_string())
     .fetch_all(&mut *conn)
     .await?;
-    let unextracted = src_ids.is_empty() && queued.is_empty();
+    // Sidecar links are evidence for their selected facts. They do not index the rest of the page.
+    let unextracted = sources.iter().all(|(_, sidecar)| *sidecar) && queued.is_empty();
     if unextracted || page_pending(&mut *conn, document_id, page_no).await? {
         let missing: Vec<String> = PAGE_ALL_SCOPES
             .iter()
@@ -597,8 +626,8 @@ pub async fn page_refusal(
         if !gate.include_sensitive {
             return Ok(Some(PageRefusal::Sensitive));
         }
-        return Ok(None);
     }
+    let src_ids: Vec<_> = sources.into_iter().map(|(id, _)| id).collect();
     let mut reasons: Vec<Why> = hidden_reasons(&mut *conn, perm, gate, &src_ids)
         .await?
         .into_values()

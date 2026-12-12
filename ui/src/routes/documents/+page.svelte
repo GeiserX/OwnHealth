@@ -7,6 +7,7 @@
 	import { listDocuments, listJobs, retractDocument } from '#lib/api';
 	import type { DocumentSummary, JobInfo } from '#lib/api/types';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
+	import DocumentFacts from '#lib/components/pages2/DocumentFacts.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { errText, Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { ApiError } from '#lib/api/core';
@@ -31,6 +32,7 @@
 		applied = urlQ;
 	});
 	let retracting = $state<string | null>(null);
+	let showingFacts = $state<string | null>(null);
 	let reason = $state('');
 	let actionError = $state<string | null>(null);
 
@@ -60,6 +62,7 @@
 	$effect(() => {
 		void prof?.slug;
 		seenTypes = [];
+		showingFacts = null;
 		type = '';
 	});
 	// A viewer reads; uploading and retracting are for the roles that write.
@@ -157,10 +160,19 @@
 								{:else}<span class="pill p-ok"><i aria-hidden="true"></i>{t('i2_imported')}</span>{/if}
 								{#each flagWords(d.flags) as fw (fw)} <span class="pill p-out" title="trust: untrusted_text"><i aria-hidden="true"></i>{t('i2_flag_' + fw)}</span>{/each}
 							</td>
-							<td class="acts-cell" style="text-align:right;white-space:nowrap">
+							<td class="acts-cell" style="text-align:right">
+								{#if d.status === 'active'}
+									<button class="btn sm" aria-expanded={showingFacts === d.id} onclick={() => (showingFacts = showingFacts === d.id ? null : d.id)}>{t('arc_facts')}</button>
+									{#if canWrite && (d.flags?.clinical_archive || d.flags?.archive_source)}
+										<a class="btn sm" href="/import-review?doc={d.id}">{t('arc_review')}</a>
+									{/if}
+								{/if}
 								{#if canWrite && d.status !== 'retracted'}<button class="btn sm no" onclick={() => { retracting = retracting === d.id ? null : d.id; reason = ''; actionError = null; }} aria-expanded={retracting === d.id}>{t('i2_retract')}</button>{/if}
 							</td>
 						</tr>
+						{#if d.status === 'active' && showingFacts === d.id}
+							<tr><td colspan="7"><DocumentFacts id={d.id} name={plain(d.filename)} /></td></tr>
+						{/if}
 						{#if retracting === d.id}
 							<tr>
 								<td colspan="7">

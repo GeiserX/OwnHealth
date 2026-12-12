@@ -30,6 +30,7 @@ const SLUGS: [&str; 4] = ["alex", "sam", "lucia", "carmen"];
 /// Every user-facing output we compute. One line per source.
 const SOURCES: &[(&str, Source)] = &[
     ("status", |s| Box::pin(status(s))),
+    ("clinical_archive", |_| Box::pin(async { archive_words() })),
     ("fitbit_takeout", |_| Box::pin(async { fitbit_takeout_words() })),
     ("dashboard", |s| Box::pin(dashboards(s))),
     ("check_drug", |s| Box::pin(drug_checks(s))),
@@ -246,6 +247,28 @@ fn rust_message_sentences(code: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+fn archive_words() -> anyhow::Result<Vec<Value>> {
+    use ownhealth_api::routes::review::ARCHIVE_REVIEW_REQUIRED;
+    use ownhealth_core::documents::{ARCHIVE_EXISTING_PDF, ARCHIVE_EXISTING_SIDECAR, ARCHIVE_SIDECAR_TOO_LARGE};
+    let mut words = dict_words("arc_")?;
+    let route = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ownhealth-api/src/routes/archive.rs"
+    ));
+    words.extend(rust_message_sentences(route).into_iter().map(Value::String));
+    words.extend(
+        [
+            ARCHIVE_REVIEW_REQUIRED,
+            ARCHIVE_EXISTING_PDF,
+            ARCHIVE_EXISTING_SIDECAR,
+            ARCHIVE_SIDECAR_TOO_LARGE,
+        ]
+        .into_iter()
+        .map(|message| json!(message)),
+    );
+    Ok(words)
 }
 
 fn session_report_words() -> anyhow::Result<Vec<Value>> {

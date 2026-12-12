@@ -85,6 +85,7 @@ pub fn data_schema() -> Value {
                         "recorded_at": {"type": "string"},
                         "fields": {"type": "object"},
                         "src": v2::src_schema(),
+                        "corroborating_sources": {"type": "array", "items": v2::src_schema()},
                     },
                     "additionalProperties": false,
                 },
@@ -627,6 +628,23 @@ async fn add_links(
     Ok(())
 }
 
+pub(super) async fn add_corroborating<T>(
+    call: &mut Call<'_>,
+    perm: &Permission,
+    records: &mut [Value],
+    backing: &HashMap<String, (Uuid, T)>,
+) -> ToolResult<()> {
+    let id_for = |row: &Value| backing.get(row["id"].as_str()?).map(|(id, _)| *id);
+    let ids: Vec<_> = records.iter().filter_map(id_for).collect();
+    let sources = ownhealth_core::archive::visible_corroborations(call.conn, perm, &ids, call.as_of.at_utc()).await?;
+    for row in records {
+        if let Some(sources) = id_for(row).and_then(|id| sources.get(&id)) {
+            row["corroborating_sources"] = json!(sources);
+        }
+    }
+    Ok(())
+}
+
 pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
     match call.arg_str("kind") {
         Some("appointment" | "supplement_plan") if !call.perm()?.has(CLINICAL_SCOPE) => {
@@ -697,6 +715,7 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
     let more = records.len() > limit;
     records.truncate(limit);
     add_links(call, &perm, kind, &mut records, &backing).await?;
+    add_corroborating(call, &perm, &mut records, &backing).await?;
     let audit = records
         .iter()
         .filter_map(|row| {

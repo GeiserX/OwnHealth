@@ -73,7 +73,7 @@ impl ImportKind {
 
     fn for_format(format: &str) -> Option<Self> {
         Some(match format {
-            "pdf" | "image" | "fhir_json" | "fhir_ndjson" | "ccda" => Self::Document,
+            "pdf" | "image" | "fhir_json" | "fhir_ndjson" | "ccda" | crate::archive::FORMAT => Self::Document,
             "fit" | "fit_gz" | "apple_health_zip" | "garmin_zip" | "strava_zip" | "fitbit_takeout"
             | "gadgetbridge_db" | "libreview_csv" | "dexcom_clarity_csv" => Self::Wearables,
             "genome_facts" => Self::Genome,
@@ -135,6 +135,7 @@ pub enum DocumentFormat {
     FhirJson,
     FhirNdjson,
     Ccda,
+    ClinicalArchiveJsonl,
 }
 
 impl DocumentFormat {
@@ -145,6 +146,7 @@ impl DocumentFormat {
             Self::FhirJson => "fhir_json",
             Self::FhirNdjson => "fhir_ndjson",
             Self::Ccda => "ccda",
+            Self::ClinicalArchiveJsonl => crate::archive::FORMAT,
         }
     }
 
@@ -170,6 +172,7 @@ impl DocumentFormat {
                 Ok((name.ends_with(".png") && head.starts_with(b"\x89PNG\r\n\x1a\n"))
                     || ((name.ends_with(".jpg") || name.ends_with(".jpeg")) && head.starts_with(b"\xff\xd8\xff")))
             }
+            Self::ClinicalArchiveJsonl => crate::archive::valid_archive(reader),
         }
     }
 }
@@ -187,6 +190,7 @@ pub struct BeginImport<'a> {
 struct Transfer {
     id: Uuid,
     kind: String,
+    archive_access_required: bool,
     metadata: Vec<u8>,
     expected_bytes: i64,
     next_offset: i64,
@@ -262,6 +266,14 @@ impl TransferAccess {
         }
         access.document_only = true;
         Ok(access)
+    }
+
+    pub fn require_archive_access(&self) -> Result<()> {
+        if self.permission.may_read_sensitive("read:records") {
+            Ok(())
+        } else {
+            Err(missing_scope())
+        }
     }
 
     pub fn scope(&self, kind: ImportKind) -> Result<&'static str> {
@@ -361,6 +373,10 @@ pub async fn begin_document(
     }
     let max_bytes = match format {
         DocumentFormat::FhirJson | DocumentFormat::FhirNdjson => FHIR_BYTES_MAX,
+        DocumentFormat::ClinicalArchiveJsonl => {
+            access.require_archive_access()?;
+            crate::archive::MAX_BYTES as i64
+        }
         _ => DOCUMENT_BYTES_MAX,
     };
     if input.bytes > max_bytes {
@@ -414,7 +430,8 @@ async fn begin_with_format(
         .map_err(Error::from)?;
     let expires_at = sqlx::query_scalar(
         "insert into import_transfer (id, token_id, household_id, profile_id, kind, metadata,
-          expected_bytes, expires_at) values ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + interval '24 hours')
+          expected_bytes, archive_access_required, expires_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp() + interval '24 hours')
          returning expires_at",
     )
     .bind(id)
@@ -424,6 +441,7 @@ async fn begin_with_format(
     .bind(input.kind.name())
     .bind(sealed)
     .bind(input.bytes)
+    .bind(matches!(format, Some(DocumentFormat::ClinicalArchiveJsonl)))
     .fetch_one(&mut *conn)
     .await?;
     audit(conn, access, id, "import_begin", input.kind.name(), None).await?;
@@ -450,6 +468,9 @@ async fn authorized_transfer(conn: &mut PgConnection, access: &TransferAccess, i
     .await?
     .ok_or(TransferError::Unknown)?;
     access.scope(ImportKind::parse(&transfer.kind)?)?;
+    if transfer.archive_access_required {
+        access.require_archive_access()?;
+    }
     Ok(transfer)
 }
 
@@ -628,7 +649,9 @@ pub async fn queue_verified(
     let CompleteImport { transfer, .. } = prepare_queue(conn, access, id).await?;
     let kind = ImportKind::parse(&transfer.kind)?;
     let profile = &access.permission.profile;
-    let category = if declared_format {
+    let category = if format == crate::archive::FORMAT {
+        format_scope(format, kind, &access.permission)
+    } else if declared_format {
         access.permission.has("read:records").then_some("read:records")
     } else {
         format_scope(format, kind, &access.permission)
@@ -658,7 +681,7 @@ pub async fn queue_verified(
             based_on: Vec::new(),
         },
         category: category.into(),
-        sensitive: false,
+        sensitive: format == crate::archive::FORMAT,
         manage: false,
         checks: Vec::new(),
         previous_fields: Map::new(),
@@ -801,6 +824,7 @@ async fn verify(
 
 fn format_scope(format: &str, kind: ImportKind, permission: &Permission) -> Option<&'static str> {
     match format {
+        crate::archive::FORMAT => permission.may_read_sensitive("read:records").then_some("read:records"),
         "fhir_json" | "fhir_ndjson" | "ccda" if permission.has("read:records") => Some("read:records"),
         "fhir_json" | "fhir_ndjson" | "ccda" => None,
         _ => kind.allowed_scope(permission),

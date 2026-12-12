@@ -640,13 +640,16 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
 }
 
 pub fn parse_datetime(s: &str) -> Option<NaiveDateTime> {
+    datetime_with_clock(s).map(|(date, _)| date)
+}
+
+fn datetime_with_clock(s: &str) -> Option<(NaiveDateTime, bool)> {
     let d = parse_date(s)?;
     let rest = DATE_NUM.replace_all(&fold(s), " ").into_owned();
     let t = TIME
         .captures(&rest)
-        .and_then(|m| NaiveTime::from_hms_opt(num(&m, 1)? as u32, num(&m, 2)? as u32, 0))
-        .unwrap_or(NaiveTime::MIN);
-    Some(d.and_time(t))
+        .and_then(|m| NaiveTime::from_hms_opt(num(&m, 1)? as u32, num(&m, 2)? as u32, 0));
+    Some((d.and_time(t.unwrap_or(NaiveTime::MIN)), t.is_some()))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -658,6 +661,7 @@ pub struct Classification {
     pub birth_date: Option<NaiveDate>,
     pub sample_id: Option<String>,
     pub collected_at: Option<NaiveDateTime>,
+    pub collection_clock_printed: bool,
     pub reported_at: Option<NaiveDateTime>,
     pub report_status: String,
 }
@@ -672,6 +676,7 @@ impl Default for Classification {
             birth_date: None,
             sample_id: None,
             collected_at: None,
+            collection_clock_printed: false,
             reported_at: None,
             report_status: "final".into(),
         }
@@ -998,7 +1003,12 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
                         c.sample_id = Some(tok.to_string());
                     }
                 }
-                "collected" if c.collected_at.is_none() => c.collected_at = parse_datetime(&value),
+                "collected" if c.collected_at.is_none() => {
+                    if let Some((date, clock_printed)) = datetime_with_clock(&value) {
+                        c.collected_at = Some(date);
+                        c.collection_clock_printed = clock_printed;
+                    }
+                }
                 "reported" if c.reported_at.is_none() => c.reported_at = parse_datetime(&value),
                 _ => {}
             }

@@ -1,0 +1,52 @@
+import { get, post } from './core';
+
+export type ArchiveOutcome = 'exact' | 'linked' | 'ambiguous' | 'conflict' | 'unmatched' | 'identity' | 'source_unavailable' | 'skipped';
+
+export interface ArchiveMatch {
+	id: string;
+	label: string | null;
+	value: string | null;
+	unit: string | null;
+	date: string | null;
+	detail: string | null;
+	exact: boolean;
+}
+
+export interface ArchiveRow {
+	key: string;
+	line: number | null;
+	kind: string | null;
+	label: string | null;
+	value: string | null;
+	unit: string | null;
+	detail: string | null;
+	date: string | null;
+	reasons: string[];
+	page: number | null;
+	document_id: string | null;
+	outcome: ArchiveOutcome;
+	matches: ArchiveMatch[];
+	matches_truncated: boolean;
+	can_edit: boolean;
+}
+
+interface ArchivePreview {
+	version: string;
+	rows: ArchiveRow[];
+}
+
+export interface AcceptedDocumentFact {
+	id: string;
+	kind: string;
+	label: string | null;
+	value: string | null;
+	unit: string | null;
+	src_id: string;
+	page: number | null;
+}
+
+export const previewArchive = (id: string) => get<ArchivePreview>(`/documents/${encodeURIComponent(id)}/archive`);
+export const approveArchive = (id: string, version: string, key?: string, target?: string, edits?: Record<string, unknown>) =>
+	post<{ accepted: number }>(`/documents/${encodeURIComponent(id)}/archive`, { version, key, target, edits });
+export const documentFacts = (id: string) =>
+	get<{ facts: AcceptedDocumentFact[] }>(`/documents/${encodeURIComponent(id)}/facts`);

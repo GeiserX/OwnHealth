@@ -1,0 +1,970 @@
+//! Review archive evidence against immutable versions of existing clinical facts.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek};
+
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sqlx::{AssertSqlSafe, PgConnection};
+use uuid::Uuid;
+
+use crate::access::Permission;
+use crate::dedup::{DrawMatch, DrawTime, compare_draw};
+use crate::observations::ObservationIn;
+use crate::provenance::{SrcIn, create_sources, region_label_text};
+use crate::{Error, Result};
+
+pub const FORMAT: &str = "clinical_archive_jsonl";
+pub const MIME: &str = "application/x-ndjson";
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ROWS: usize = 5000;
+const MAX_MATCH_DETAILS: usize = 10;
+const SCHEMA: &str = "ownhealth.clinical-archive/v1";
+
+pub fn has_header(head: &[u8]) -> bool {
+    let first = head.split(|b| *b == b'\n').next().unwrap_or_default();
+    serde_json::from_slice::<Value>(first.trim_ascii())
+        .is_ok_and(|header| header.get("schema").and_then(Value::as_str) == Some(SCHEMA))
+}
+
+pub(crate) fn valid_archive(mut reader: impl Read + Seek) -> Result<bool> {
+    reader.rewind()?;
+    let mut bytes = Vec::new();
+    reader.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(parse(&bytes).is_ok())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    Observation,
+    Condition,
+    MedicationStatement,
+    Allergy,
+    Immunization,
+    Procedure,
+    Encounter,
+    Appointment,
+    SupplementPlan,
+}
+
+impl RecordKind {
+    pub fn table(self) -> &'static str {
+        match self {
+            Self::Observation => "observation",
+            Self::Condition => "condition",
+            Self::MedicationStatement => "medication_statement",
+            Self::Allergy => "allergy",
+            Self::Immunization => "immunization",
+            Self::Procedure => "procedure",
+            Self::Encounter => "encounter",
+            Self::Appointment => "appointment",
+            Self::SupplementPlan => "supplement_plan",
+        }
+    }
+
+    pub fn scope(self) -> &'static str {
+        match self {
+            Self::Observation => "read:labs",
+            _ => "read:records",
+        }
+    }
+
+    pub fn label_field(self) -> &'static str {
+        match self {
+            Self::Observation => "printed_name",
+            Self::Condition | Self::Procedure => "text",
+            Self::MedicationStatement | Self::SupplementPlan => "name",
+            Self::Allergy => "substance",
+            Self::Immunization => "vaccine",
+            Self::Encounter => "reason_text",
+            Self::Appointment => "title",
+        }
+    }
+
+    pub fn date_field(self) -> &'static str {
+        match self {
+            Self::Condition => "onset",
+            Self::MedicationStatement => "started",
+            Self::Immunization => "occurred",
+            Self::Procedure => "performed",
+            Self::Encounter => "period_start",
+            Self::Appointment => "starts_at",
+            Self::SupplementPlan => "starts_on",
+            _ => "effective_at",
+        }
+    }
+
+    pub fn detail_field(self) -> &'static str {
+        match self {
+            Self::Observation => "printed_ref_range",
+            Self::Condition => "clinical_status",
+            Self::MedicationStatement => "dose_text",
+            Self::Allergy => "reaction_text",
+            Self::Immunization => "lot",
+            Self::Procedure => "code",
+            Self::Encounter => "class",
+            Self::Appointment => "location",
+            Self::SupplementPlan => "decision",
+        }
+    }
+
+    fn fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Observation => &[],
+            Self::Condition => &[
+                "text",
+                "code",
+                "code_system",
+                "onset",
+                "abatement",
+                "clinical_status",
+                "verification_status",
+            ],
+            Self::MedicationStatement => &[
+                "name",
+                "kind",
+                "started",
+                "stopped",
+                "ingredient",
+                "strength",
+                "dose_text",
+                "med_status",
+                "code",
+                "code_system",
+            ],
+            Self::Allergy => &[
+                "substance",
+                "code",
+                "code_system",
+                "reaction_text",
+                "criticality",
+                "clinical_status",
+            ],
+            Self::Immunization => &["vaccine", "code", "code_system", "occurred", "dose_number", "lot"],
+            Self::Procedure => &["text", "code", "code_system", "performed"],
+            Self::Encounter => &["reason_text", "class", "provider_name", "period_start", "period_end"],
+            Self::Appointment => &[
+                "title",
+                "starts_at",
+                "ends_at",
+                "appointment_status",
+                "provider",
+                "location",
+            ],
+            Self::SupplementPlan => &["name", "decision", "starts_on", "ends_on", "dose_text", "schedule_text"],
+        }
+    }
+}
+
+pub const RECORD_KINDS: &[RecordKind] = &[
+    RecordKind::Observation,
+    RecordKind::Condition,
+    RecordKind::MedicationStatement,
+    RecordKind::Allergy,
+    RecordKind::Immunization,
+    RecordKind::Procedure,
+    RecordKind::Encounter,
+    RecordKind::Appointment,
+    RecordKind::SupplementPlan,
+];
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Locator {
+    pub sha256: String,
+    pub page: i32,
+    pub bbox: Option<[f64; 4]>,
+}
+
+impl Locator {
+    fn valid(&self) -> bool {
+        self.sha256.len() == 64
+            && self
+                .sha256
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && self.page > 0
+            && self.bbox.is_none_or(|[x1, y1, x2, y2]| {
+                [x1, y1, x2, y2].iter().all(|x| x.is_finite() && *x >= 0.0) && x1 < x2 && y1 < y2
+            })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Lab {
+    pub alias_group: String,
+    pub date: NaiveDate,
+    pub at: Option<DateTime<FixedOffset>>,
+    pub name: String,
+    pub value: String,
+    pub unit: Option<String>,
+    pub comparator: Option<String>,
+    pub range: Option<String>,
+    pub flag: Option<String>,
+    pub specimen: Option<String>,
+    pub method: Option<String>,
+    #[serde(default, with = "crate::pyjson::opt_decimal")]
+    pub numeric_value: Option<Decimal>,
+}
+
+impl Lab {
+    fn valid(&self) -> bool {
+        [&self.alias_group, &self.name, &self.value]
+            .iter()
+            .all(|s| !s.trim().is_empty())
+            && self.at.is_none_or(|at| at.date_naive() == self.date)
+            && self
+                .comparator
+                .as_deref()
+                .is_none_or(|cmp| ["<", "<=", ">", ">="].contains(&cmp))
+    }
+
+    pub fn from_pdf(obs: &ObservationIn, time_known: bool) -> Self {
+        Self {
+            alias_group: obs.alias_group.clone(),
+            date: obs.effective_at.date_naive(),
+            at: time_known.then_some(obs.effective_at),
+            name: obs.printed_name.clone(),
+            value: obs.printed_value.clone(),
+            unit: obs.printed_unit.clone(),
+            comparator: obs.value_cmp.clone(),
+            range: obs.printed_ref_range.clone(),
+            flag: obs.printed_flag.clone(),
+            specimen: obs.specimen.clone(),
+            method: obs.method.clone(),
+            numeric_value: obs.value_num,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Row {
+    pub source: Locator,
+    pub kind: RecordKind,
+    pub lab: Option<Lab>,
+    pub fields: Option<Map<String, Value>>,
+    pub record_id: Option<Uuid>,
+}
+
+fn parse_row(line: &str) -> std::result::Result<Row, &'static str> {
+    let value: Value = serde_json::from_str(line).map_err(|_| "invalid_line")?;
+    let fields = value.as_object().ok_or("invalid_line")?;
+    if fields
+        .keys()
+        .any(|key| !["source", "kind", "lab", "fields", "record_id"].contains(&key.as_str()))
+    {
+        return Err("unknown_field");
+    }
+    let source: Locator = serde_json::from_value(value["source"].clone()).map_err(|_| "bad_source")?;
+    if !source.valid() {
+        return Err("bad_source");
+    }
+    let row: Row = serde_json::from_value(value).map_err(|_| "invalid_line")?;
+    if row.kind == RecordKind::Observation {
+        return if row.fields.is_none() && row.lab.as_ref().is_some_and(Lab::valid) {
+            Ok(row)
+        } else {
+            Err("invalid_line")
+        };
+    }
+    let fields = row.fields.as_ref().ok_or("invalid_line")?;
+    if fields.keys().any(|key| !row.kind.fields().contains(&key.as_str())) {
+        return Err("unknown_field");
+    }
+    if row.lab.is_some()
+        || !fields
+            .get(row.kind.label_field())
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || (row.kind == RecordKind::MedicationStatement
+            && !matches!(
+                fields.get("kind").and_then(Value::as_str),
+                Some("medication" | "supplement")
+            ))
+    {
+        return Err("invalid_line");
+    }
+    Ok(row)
+}
+
+/// Preserve the input as a document blob. Invalid lines stay in place and get a skip result.
+pub type ParsedRow = (usize, std::result::Result<Row, &'static str>);
+
+pub fn parse(bytes: &[u8]) -> Result<Vec<ParsedRow>> {
+    let input = std::str::from_utf8(bytes).ok();
+    if bytes.len() > MAX_BYTES || input.is_none() || !has_header(bytes) {
+        return Err(Error::Upload(
+            "Use UTF-8 JSONL with an ownhealth.clinical-archive/v1 header, up to 8 MiB.".into(),
+        ));
+    }
+    let rows: Vec<_> = input
+        .unwrap_or_default()
+        .lines()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, line)| !line.trim().is_empty())
+        .take(MAX_ROWS + 1)
+        .map(|(index, line)| (index + 1, parse_row(line)))
+        .collect();
+    if rows.len() > MAX_ROWS || rows.is_empty() {
+        return Err(Error::Upload(
+            "An archive sidecar needs 1 to 5000 rows after the header.".into(),
+        ));
+    }
+    Ok(rows)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Exact,
+    Linked,
+    Ambiguous,
+    Conflict,
+    Unmatched,
+    Identity,
+    SourceUnavailable,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct Fact {
+    pub id: Uuid,
+    pub label: Option<String>,
+    pub value: Option<String>,
+    pub unit: Option<String>,
+    pub date: Option<String>,
+    pub detail: Option<String>,
+    #[sqlx(default)]
+    pub exact: bool,
+}
+
+#[derive(Debug)]
+pub struct Match {
+    pub outcome: Outcome,
+    pub matches: Vec<Fact>,
+    pub matches_truncated: bool,
+}
+
+fn fold(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn same_field(submitted: &Value, saved: &Value) -> bool {
+    match (submitted.as_str(), saved.as_str()) {
+        (Some(a), Some(b)) => {
+            fold(a) == fold(b)
+                || DateTime::parse_from_rfc3339(a)
+                    .ok()
+                    .zip(DateTime::parse_from_rfc3339(b).ok())
+                    .is_some_and(|(a, b)| a == b)
+        }
+        _ => submitted == saved,
+    }
+}
+
+fn number(text: &str) -> Option<Decimal> {
+    // A lone comma is the decimal separator in the staged Spanish values. Grouped numbers
+    // need the existing PDF normalizer or an ungrouped sidecar value.
+    text.trim()
+        .trim_start_matches(['<', '>', '='])
+        .trim()
+        .replace(',', ".")
+        .parse()
+        .ok()
+}
+
+fn lab_value_matches(lab: &Lab, saved: &Value) -> bool {
+    let field = |key: &str| saved[key].as_str();
+    let cmp = field("value_cmp");
+    let value = field("printed_value").unwrap_or_default();
+    let saved_unit = field("printed_unit").or_else(|| field("unit_ucum"));
+    let printed = number(&lab.value);
+    if printed
+        .zip(lab.numeric_value)
+        .is_some_and(|(printed, numeric)| printed != numeric)
+    {
+        return false;
+    }
+    let same_value = match (
+        printed.or(lab.numeric_value),
+        saved["value_num"]
+            .as_number()
+            .and_then(|n| n.to_string().parse::<Decimal>().ok()),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => fold(&lab.value) == fold(value),
+    };
+    let optional_same = |value: Option<&str>, stored: Option<&str>| {
+        value
+            .zip(stored)
+            .is_none_or(|(value, stored)| fold(value) == fold(stored))
+    };
+    same_value
+        && lab.comparator.as_deref() == cmp
+        && lab.unit.as_deref().map(str::trim) == saved_unit.map(str::trim)
+        && optional_same(lab.range.as_deref(), field("printed_ref_range"))
+        && optional_same(lab.flag.as_deref(), field("printed_flag"))
+        && optional_same(lab.specimen.as_deref(), field("specimen"))
+        && lab.method.as_deref().map(fold) == field("method").map(fold)
+}
+
+fn draw_time(lab: &Lab) -> DrawTime {
+    lab.at.map_or(DrawTime::Date(lab.date), DrawTime::Timed)
+}
+
+fn saved_draw(fields: &Value) -> Option<DrawTime> {
+    let at = DateTime::parse_from_rfc3339(fields["effective_at"].as_str()?).ok()?;
+    Some(match fields["effective_precision"].as_str() {
+        Some("date") => DrawTime::Date(
+            fields["effective_date"]
+                .as_str()
+                .and_then(|date| date.parse().ok())
+                .unwrap_or(at.date_naive()),
+        ),
+        Some("exact") => DrawTime::Timed(at),
+        _ => DrawTime::legacy(at.to_utc()),
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct ComparisonInput<'a> {
+    pub kind: RecordKind,
+    pub lab: Option<&'a Lab>,
+    pub provider: Option<&'a str>,
+    pub fields: Option<&'a Map<String, Value>>,
+    pub record_id: Option<Uuid>,
+}
+
+fn classify(input: ComparisonInput<'_>, matches: &[IndexedFact]) -> Match {
+    let matches_truncated = matches.len() > MAX_MATCH_DETAILS;
+    let mut exact_count = 0;
+    let mut needs_decision = false;
+    let mut results = Vec::new();
+    for candidate in matches.iter().take(MAX_MATCH_DETAILS) {
+        let mut fact = candidate.fact.clone();
+        if let Some(lab) = input.lab {
+            let Some(stored) = saved_draw(&candidate.fields) else {
+                continue;
+            };
+            let draw = compare_draw(draw_time(lab), stored, input.provider, candidate.provider.as_deref());
+            let date = fact.date.as_deref().and_then(|date| date.get(..10));
+            if draw == DrawMatch::DifferentDayOrTime && date != Some(lab.date.to_string().as_str()) {
+                continue;
+            }
+            let same_value = lab_value_matches(lab, &candidate.fields);
+            needs_decision |= draw == DrawMatch::DifferentLab
+                || (draw == DrawMatch::Possible && (same_value || stored.utc_day() != draw_time(lab).utc_day()));
+            fact.exact = same_value && matches!(draw, DrawMatch::SameDate | DrawMatch::SameTime | DrawMatch::Possible);
+            exact_count += usize::from(fact.exact && matches!(draw, DrawMatch::SameDate | DrawMatch::SameTime));
+        } else {
+            fact.exact = input.fields.is_some_and(|fields| {
+                fields
+                    .iter()
+                    .all(|(key, value)| same_field(value, &candidate.fields[key]))
+            });
+            exact_count += usize::from(fact.exact);
+        }
+        results.push(fact);
+    }
+    let same = results.iter().any(|f| f.exact);
+    let strong_key = input.lab.is_some()
+        || input.record_id.is_some()
+        || input.fields.is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|(key, value)| key != input.kind.label_field() && key != "kind" && !value.is_null())
+        });
+    let outcome = match results.len() {
+        _ if matches_truncated => Outcome::Ambiguous,
+        0 => Outcome::Unmatched,
+        1 if strong_key && exact_count == 1 => Outcome::Exact,
+        _ if same || needs_decision => Outcome::Ambiguous,
+        _ => Outcome::Conflict,
+    };
+    Match {
+        outcome,
+        matches: results,
+        matches_truncated,
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct IndexedFact {
+    row_index: i32,
+    #[sqlx(flatten)]
+    fact: Fact,
+    fields: Value,
+    provider: Option<String>,
+}
+
+/// Compare all rows of a preview with one query per record kind. SQL narrows the candidates
+/// by key and date window. The same draw rule runs here and during ordinary deduplication.
+pub async fn compare_many(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    inputs: &[ComparisonInput<'_>],
+) -> Result<Vec<Match>> {
+    let mut results: Vec<_> = inputs
+        .iter()
+        .map(|_| Match {
+            outcome: Outcome::Skipped,
+            matches: Vec::new(),
+            matches_truncated: false,
+        })
+        .collect();
+    for kind in RECORD_KINDS.iter().copied().filter(|kind| perm.has(kind.scope())) {
+        let mut keys = Vec::new();
+        let mut key_indices = HashMap::new();
+        let mut rows = Vec::new();
+        for (index, input) in inputs.iter().enumerate().filter(|(_, input)| input.kind == kind) {
+            let (alias, day, date) = input.lab.map_or((None, None, None), |lab| {
+                (Some(&lab.alias_group), Some(draw_time(lab).utc_day()), Some(lab.date))
+            });
+            let label = input
+                .fields
+                .and_then(|fields| fields.get(kind.label_field()))
+                .and_then(Value::as_str)
+                .map(fold);
+            let key_index = *key_indices.entry((input.record_id, alias, day, date, label.clone())).or_insert_with(|| {
+                let key_index = keys.len();
+                keys.push(serde_json::json!({
+                    "row_index": key_index, "id": input.record_id, "alias": alias, "day": day, "date": date, "label": label,
+                }));
+                key_index
+            });
+            rows.push((index, key_index));
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        let label = kind.label_field();
+        let (provider, join, filter) = if kind == RecordKind::Observation {
+            (
+                "d.provider_name",
+                "left join document d on d.id = f.document_id and d.profile_id = f.profile_id",
+                "c.category = 'laboratory' and c.alias_group = k.alias
+                   and ((c.effective_at at time zone 'UTC')::date between k.day - 1 and k.day + 1
+                     or c.effective_date = k.date)"
+                    .to_string(),
+            )
+        } else {
+            (
+                "null::text",
+                "",
+                format!(r"k.id is not null or lower(regexp_replace(btrim(c.{label}), '\s+', ' ', 'g')) = k.label"),
+            )
+        };
+        // Select at most one extra ID to detect overflow before loading full fact details.
+        let sql = format!(
+            "select k.row_index, f.id, f.{label} as label, to_jsonb(f)->>'printed_value' as value,
+             to_jsonb(f)->>'printed_unit' as unit,
+             coalesce(to_jsonb(f)->>'effective_date', to_jsonb(f)->>'{date}') as date,
+             to_jsonb(f)->>'{detail}' as detail, to_jsonb(f) - 'fhir' as fields, {provider} as provider
+             from jsonb_to_recordset($3) as k(row_index int, id uuid, alias text, day date, date date, label text)
+             cross join lateral (
+               select c.id from {table} c where c.profile_id = $1 and (k.id is null or c.id = k.id)
+                 and c.status in ('current', 'provisional') and ($2 or cardinality(c.sensitivity) = 0)
+                 and ({filter})
+               order by c.id limit $4
+             ) candidate
+             join {table} f on f.id = candidate.id
+             {join}
+             order by k.row_index, f.id",
+            date = kind.date_field(),
+            detail = kind.detail_field(),
+            table = kind.table(),
+        );
+        let mut candidates: Vec<Vec<IndexedFact>> = (0..keys.len()).map(|_| Vec::new()).collect();
+        for row in sqlx::query_as::<_, IndexedFact>(AssertSqlSafe(sql))
+            .bind(perm.profile.id)
+            .bind(perm.may_read_sensitive(kind.scope()))
+            .bind(sqlx::types::Json(keys))
+            .bind((MAX_MATCH_DETAILS + 1) as i64)
+            .fetch_all(&mut *conn)
+            .await?
+        {
+            candidates[row.row_index as usize].push(row);
+        }
+        for (input_index, key_index) in rows {
+            results[input_index] = classify(inputs[input_index], &candidates[key_index]);
+        }
+    }
+    Ok(results)
+}
+
+pub async fn compare(conn: &mut PgConnection, perm: &Permission, input: ComparisonInput<'_>) -> Result<Match> {
+    Ok(compare_many(conn, perm, &[input]).await?.remove(0))
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct Page {
+    pub id: Uuid,
+    pub identity_match: Option<String>,
+    pub provider_name: Option<String>,
+    width_pt: f32,
+    height_pt: f32,
+    sha: String,
+    page: i32,
+}
+
+#[derive(Default)]
+pub struct Pages(HashMap<(String, i32), Page>);
+
+impl Pages {
+    pub fn get(&self, source: &Locator) -> Option<&Page> {
+        self.0.get(&(source.sha256.clone(), source.page)).filter(|page| {
+            source
+                .bbox
+                .is_none_or(|[_, _, x2, y2]| x2 <= f64::from(page.width_pt) && y2 <= f64::from(page.height_pt))
+        })
+    }
+}
+
+/// Load each requested page once and check file access as a set. Approval holds the source
+/// documents until the transaction ends, so moved and retracted originals cannot be cited.
+pub async fn resolve_pages<'a>(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    sources: impl Iterator<Item = &'a Locator>,
+    approving: bool,
+) -> Result<Pages> {
+    let keys: HashSet<_> = sources.map(|source| (source.sha256.as_str(), source.page)).collect();
+    if keys.is_empty() {
+        return Ok(Pages::default());
+    }
+    let (shas, numbers): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
+    let lock = if approving { " for share of d, p" } else { "" };
+    let sql = format!(
+        "select d.id, d.identity_match, d.provider_name, p.width_pt, p.height_pt,
+                k.sha, k.page
+         from unnest($2::text[], $3::int[]) k(sha, page)
+         join document d on d.blob_sha256 = decode(k.sha, 'hex')
+         join document_page p on p.document_id = d.id and p.page_no = k.page
+         where d.profile_id = $1 and d.status = 'active' and d.identity_match is distinct from 'mismatch'
+         order by d.id, p.page_no{lock}"
+    );
+    let pages: Vec<Page> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(perm.profile.id)
+        .bind(&shas)
+        .bind(&numbers)
+        .fetch_all(&mut *conn)
+        .await?;
+    let ids: Vec<_> = pages
+        .iter()
+        .map(|page| page.id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let open = crate::documents::files_open(conn, perm, &ids).await?;
+    Ok(Pages(
+        pages
+            .into_iter()
+            .filter(|page| open.contains(&page.id))
+            .map(|page| ((page.sha.clone(), page.page), page))
+            .collect(),
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct PageTarget {
+    pub kind: RecordKind,
+    pub target: Uuid,
+    pub document: Uuid,
+    pub page: i32,
+}
+
+pub async fn linked_pages(conn: &mut PgConnection, keys: &[PageTarget]) -> Result<HashSet<PageTarget>> {
+    let mut linked = HashSet::new();
+    for kind in RECORD_KINDS.iter().copied() {
+        let keys: Vec<_> = keys
+            .iter()
+            .filter(|key| key.kind == kind)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "select k.target, k.document, k.page
+             from jsonb_to_recordset($1) k(target uuid, document uuid, page int)
+             where exists (
+                select 1 from src s where s.document_id = k.document and s.page_no = k.page
+                and (exists (select 1 from {table} f where f.id = k.target and f.src_id = s.id)
+                    or exists (select 1 from corroborated_fact c where c.src_id = s.id
+                      and c.record_kind = $2 and c.record_id = k.target))
+             )",
+            table = kind.table(),
+        );
+        let rows: Vec<(Uuid, Uuid, i32)> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(sqlx::types::Json(keys))
+            .bind(kind.table())
+            .fetch_all(&mut *conn)
+            .await?;
+        for (target, document, page) in rows {
+            linked.insert(PageTarget {
+                kind,
+                target,
+                document,
+                page,
+            });
+        }
+    }
+    Ok(linked)
+}
+
+pub async fn lock_profile(conn: &mut PgConnection, profile: Uuid) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('ownhealth.archive:' || $1::uuid::text, 0))")
+        .bind(profile)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+struct Citation {
+    key: PageTarget,
+    profile: Uuid,
+    source: SrcIn,
+}
+
+impl Citation {
+    fn new(kind: RecordKind, target: Uuid, source: SrcIn) -> Result<Self> {
+        let document = source
+            .document_id
+            .ok_or_else(|| Error::Review("Source document is unavailable.".into()))?;
+        let page = source
+            .page_no
+            .ok_or_else(|| Error::Review("Source page is unavailable.".into()))?;
+        let profile = source
+            .profile_id
+            .ok_or_else(|| Error::Review("Source profile is unavailable.".into()))?;
+        Ok(Self {
+            key: PageTarget {
+                kind,
+                target,
+                document,
+                page,
+            },
+            profile,
+            source,
+        })
+    }
+}
+
+pub async fn link(conn: &mut PgConnection, kind: RecordKind, target: Uuid, source: SrcIn) -> Result<Option<String>> {
+    Ok(link_many(conn, None, vec![(kind, target, source)]).await?.pop())
+}
+
+/// Add one citation per target and page. Lock the facts and check for existing citations before
+/// inserting, within the profile's archive approval transaction.
+pub async fn link_many(
+    conn: &mut PgConnection,
+    permission: Option<&Permission>,
+    sources: Vec<(RecordKind, Uuid, SrcIn)>,
+) -> Result<Vec<String>> {
+    let citations = sources
+        .into_iter()
+        .map(|(kind, target, source)| Citation::new(kind, target, source))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(profile) = citations.first().map(|cite| cite.profile) else {
+        return Ok(Vec::new());
+    };
+    if permission.is_some_and(|perm| perm.profile.id != profile) || citations.iter().any(|cite| cite.profile != profile)
+    {
+        return Err(Error::Review("Archive sources must be on the same profile.".into()));
+    }
+    let mut sensitive_documents = HashSet::new();
+    for kind in RECORD_KINDS.iter().copied() {
+        let ids: HashSet<_> = citations
+            .iter()
+            .filter(|cite| cite.key.kind == kind)
+            .map(|cite| cite.key.target)
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "select id, cardinality(sensitivity) > 0 from {}
+             where profile_id = $1 and id = any($2) and status in ('current', 'provisional') order by id for share",
+            kind.table(),
+        );
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(profile)
+            .bind(ids.iter().copied().collect::<Vec<_>>())
+            .fetch_all(&mut *conn)
+            .await?;
+        if rows.len() != ids.len() {
+            return Err(Error::Review("The saved record changed. Refresh the preview.".into()));
+        }
+        let sensitive: HashSet<_> = rows
+            .into_iter()
+            .filter_map(|(id, sensitive)| sensitive.then_some(id))
+            .collect();
+        if !sensitive.is_empty() && permission.is_some_and(|perm| !perm.may_read_sensitive(kind.scope())) {
+            return Err(Error::Review("The saved record changed. Refresh the preview.".into()));
+        }
+        sensitive_documents.extend(
+            citations
+                .iter()
+                .filter(|cite| cite.key.kind == kind && sensitive.contains(&cite.key.target))
+                .map(|cite| cite.key.document),
+        );
+    }
+    if !sensitive_documents.is_empty() {
+        // The page can still hold sensitive material after the corroborated fact is revised.
+        sqlx::query(
+            "update document set flags = flags || '{\"sensitive\":true}' where profile_id = $1 and id = any($2)",
+        )
+        .bind(profile)
+        .bind(sensitive_documents.into_iter().collect::<Vec<_>>())
+        .execute(&mut *conn)
+        .await?;
+    }
+    let keys: Vec<_> = citations.iter().map(|cite| cite.key).collect();
+    let mut linked = linked_pages(conn, &keys).await?;
+    let (keys, inputs): (Vec<_>, Vec<_>) = citations
+        .into_iter()
+        .filter_map(|cite| linked.insert(cite.key).then_some((cite.key, cite.source)))
+        .unzip();
+    let sources = create_sources(conn, inputs).await?;
+    for kind in RECORD_KINDS.iter().copied() {
+        let citations: Vec<_> = keys
+            .iter()
+            .zip(&sources)
+            .filter(|(key, _)| key.kind == kind)
+            .map(|(key, src)| serde_json::json!({"target": key.target, "src": src, "document": key.document}))
+            .collect();
+        if citations.is_empty() {
+            continue;
+        }
+        let sql = if kind == RecordKind::Observation {
+            "insert into observation_link (observation_id, src_id, document_id)
+             select target, src, document from jsonb_to_recordset($1) as k(target uuid, src text, document uuid)"
+        } else {
+            "insert into archive_record_source (src_id, profile_id, record_kind, record_id)
+             select src, $2, $3, target from jsonb_to_recordset($1) as k(target uuid, src text)"
+        };
+        let query = sqlx::query(sql).bind(sqlx::types::Json(citations));
+        if kind == RecordKind::Observation {
+            query.execute(&mut *conn).await?;
+        } else {
+            query.bind(profile).bind(kind.table()).execute(&mut *conn).await?;
+        }
+    }
+    Ok(sources)
+}
+
+pub fn manifest_citation(
+    profile_id: Uuid,
+    actor_id: Uuid,
+    page: &Page,
+    locator: &Locator,
+    manifest_sha: &str,
+    line: usize,
+) -> SrcIn {
+    SrcIn {
+        profile_id: Some(profile_id),
+        document_id: Some(page.id),
+        page_no: Some(locator.page),
+        bbox: locator.bbox,
+        label: Some(region_label_text(page.provider_name.as_deref(), locator.page, None)),
+        import_ref: Some(format!("archive:{manifest_sha}#L{line}")),
+        actor_id: Some(actor_id),
+        actor_kind: "user".into(),
+        ..SrcIn::new("document_region")
+    }
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct AcceptedFact {
+    pub id: Uuid,
+    pub kind: String,
+    pub label: Option<String>,
+    pub value: Option<String>,
+    pub unit: Option<String>,
+    pub src_id: String,
+    pub page: Option<i32>,
+}
+
+/// Only current accepted facts of the document's current owner. The caller checks file access.
+pub async fn accepted_facts(conn: &mut PgConnection, perm: &Permission, document: Uuid) -> Result<Vec<AcceptedFact>> {
+    let mut facts = Vec::new();
+    for kind in RECORD_KINDS.iter().copied().filter(|k| perm.has(k.scope())) {
+        let is_observation = matches!(kind, RecordKind::Observation);
+        let sql = format!(
+            "select f.id, $3::text as kind, to_jsonb(f)->>'{label}' as label, to_jsonb(f)->>'printed_value' as value,
+            to_jsonb(f)->>'printed_unit' as unit, s.id as src_id, s.page_no as page
+            from {table} f join src s on s.id = f.src_id
+            where s.document_id = $1 and s.profile_id = $2 and f.profile_id = $2 and f.status in ('current', 'provisional')
+            and ($4 or cardinality(f.sensitivity) = 0) {lab}
+            union all
+            select c.record_id, c.record_kind, c.fields->>'{label}', c.fields->>'printed_value', c.fields->>'printed_unit', s.id, s.page_no
+            from src s join corroborated_fact c on c.src_id = s.id
+            where s.document_id = $1 and s.profile_id = $2 and c.profile_id = $2 and c.record_kind = $3
+            and c.status in ('current', 'provisional') and ($4 or cardinality(c.sensitivity) = 0) {linked_lab}
+            order by page nulls last, label, src_id",
+            table = kind.table(), label = kind.label_field(),
+            lab = if is_observation { "and f.category = 'laboratory'" } else { "" },
+            linked_lab = if is_observation { "and c.category = 'laboratory'" } else { "" },
+        );
+        let rows = sqlx::query_as::<_, AcceptedFact>(AssertSqlSafe(sql))
+            .bind(document)
+            .bind(perm.profile.id)
+            .bind(kind.table())
+            .bind(perm.may_read_sensitive(kind.scope()))
+            .fetch_all(&mut *conn)
+            .await?;
+        if !rows.is_empty() {
+            perm.record_read(&[kind.scope()]);
+        }
+        facts.extend(rows);
+    }
+    Ok(facts)
+}
+
+#[derive(sqlx::FromRow)]
+pub struct Corroboration {
+    pub src_id: String,
+    pub record_id: Uuid,
+    pub profile_id: Uuid,
+    pub document_id: Option<Uuid>,
+    pub category: Option<String>,
+    pub sensitivity: Vec<String>,
+}
+
+pub async fn visible_corroborations(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    record_ids: &[Uuid],
+    at: Option<DateTime<Utc>>,
+) -> Result<std::collections::HashMap<Uuid, Vec<String>>> {
+    let rows = sqlx::query_as::<_, Corroboration>(
+        "select c.src_id, c.record_id, c.profile_id, s.document_id, c.category, c.sensitivity
+         from corroborated_fact c join src s on s.id = c.src_id
+         join document d on d.id = s.document_id and d.profile_id = c.profile_id and d.status = 'active'
+         where c.profile_id = $1 and s.profile_id = $1 and s.import_ref like 'archive:%' and c.record_id = any($2) and ($3::timestamptz is null or s.created_at <= $3)
+         order by c.record_id, s.created_at, c.src_id",
+    ).bind(perm.profile.id).bind(record_ids).bind(at).fetch_all(&mut *conn).await?;
+    let docs: Vec<_> = rows.iter().filter_map(|r| r.document_id).collect();
+    let open = crate::documents::files_open(conn, perm, &docs).await?;
+    let mut out: std::collections::HashMap<Uuid, Vec<String>> = std::collections::HashMap::new();
+    for row in rows {
+        let scope = row
+            .category
+            .as_deref()
+            .map_or("read:records", crate::observations::category_scope);
+        if perm.has(scope)
+            && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
+            && row.document_id.is_some_and(|id| open.contains(&id))
+        {
+            let sources = out.entry(row.record_id).or_default();
+            if sources.len() < 50 {
+                sources.push(row.src_id);
+            }
+        }
+    }
+    Ok(out)
+}
