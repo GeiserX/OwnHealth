@@ -112,6 +112,7 @@
 	<div class="right">
 		<!-- The emergency card is made on the summary page, by the profile's owner. -->
 		{#if profile?.role === 'owner' && !profile.break_glass}<a class="btn" href="/summary#ice-title">{t('ice')}</a>{/if}
+		<a class="btn" href="/notes">{t('notes_current_state')}</a>
 		<a class="btn" href="/summary">{t('prep')}</a>
 	</div>
 </div>
