@@ -20,8 +20,20 @@ test('05 a failed anonymous request cannot expose the named PDF', async ({ page 
 	await page.goto('/due/next-draw?lang=en');
 	const sheet = page.locator('.ndgrid');
 	await expect(sheet.locator('iframe')).toHaveCount(1);
-	await page.route('**/next-draw.pdf?*', route => route.fulfill({ status: 500 }));
+	let fail!: () => void;
+	const pending = new Promise<void>(resolve => { fail = resolve; });
+	await page.route('**/next-draw.pdf?*', async route => {
+		await pending;
+		await route.fulfill({ status: 500 });
+	});
 	await sheet.getByRole('checkbox').check();
+	try {
+		await expect(sheet.locator('iframe')).toHaveCount(0);
+		await expect(sheet.locator('.acts a[href]')).toHaveCount(0);
+	} finally {
+		fail();
+	}
+	await expect(sheet.getByRole('button', { name: 'Retry' })).toBeVisible();
 	await expect(sheet.locator('iframe')).toHaveCount(0);
 	await expect(sheet.locator('.acts button')).toBeDisabled();
 	await expect(sheet.locator('.acts a[href]')).toHaveCount(0);
@@ -50,5 +62,7 @@ test('29 consent covers a single generation and failure removes the sheet', asyn
 	await expect(page.locator('.sheet iframe')).toHaveCount(0);
 	await show.click();
 	await expect.poll(() => requests).toEqual([true, false]);
+	await expect(page.locator('.sheet').getByRole('button', { name: 'Retry' })).toBeVisible();
+	await expect(page.locator('.sheet iframe')).toHaveCount(0);
 	await expect(page.locator('.acts a[href]')).toHaveCount(0);
 });
