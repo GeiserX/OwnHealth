@@ -1,0 +1,1 @@
+- Keep focus in a field you select as a form opens so the first keystrokes reach the intended field.
