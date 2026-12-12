@@ -1,5 +1,6 @@
 // Entering records by hand (ManualEntry.svelte): the fields each kind asks for, the body a form sends,
 // and the half-typed forms kept per kind while the person switches between kinds.
+import { rangeAfterEdit } from './date_range.ts';
 import { visitPeriod } from './visit.ts';
 
 export type EntryKind = 'observation' | 'medication' | 'condition' | 'allergy' | 'immunization' | 'visit' | 'procedure' | 'smoking';
@@ -102,6 +103,22 @@ export function statusParts(kind: string, d: Record<string, unknown>): { k: stri
 export const fieldText = (v: FieldValue) => String(v ?? '').trim() || null;
 const val = (f: Fields, k: string) => fieldText(f[k]);
 
+/**
+ * The "no longer taken" box of a medicine. Checked with no end date, the end becomes today; unchecked,
+ * only that filled-in day goes again, so a day the person typed stays. `filled` is the day the box
+ * filled in last time (null when it filled in none); the answer is the day it fills in now.
+ */
+export function toggleNoLonger(f: Fields, checked: boolean, today: string, filled: string | null): string | null {
+	f.no_longer = checked ? '1' : '';
+	if (checked) {
+		if (val(f, 'stopped')) return null;
+		f.stopped = today;
+		return today;
+	}
+	if (filled != null && val(f, 'stopped') === filled) f.stopped = '';
+	return null;
+}
+
 /** Leave an unchanged future end date valid when correcting an existing diagnosis. */
 export function conditionEndMax(end: FieldValue, today: string, storedEnd?: unknown): string | undefined {
 	return typeof storedEnd === 'string' && storedEnd > today && end === storedEnd ? undefined : today;
@@ -142,10 +159,14 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 			? f.clinical_status
 			: val(f, 'clinical_status') ?? 'active';
 		out.clinical_status = status;
-		// An Active choice clears the end date. Keep a legacy combination on an unrelated correction.
-		if (status === 'active' && (stored?.clinical_status !== status || stored?.abatement !== out.abatement)) {
-			out.abatement = null;
-		}
+		// Choosing Active clears the end in the form. An already active diagnosis can still
+		// have a stored end to correct. Only a new Active choice overrides that edit.
+		const dates = rangeAfterEdit(
+			{ start: stored?.onset, end: stored?.abatement },
+			{ start: 'onset' in f ? out.onset : undefined, end: 'abatement' in f ? out.abatement : undefined }
+		);
+		out.onset = dates.start ?? null;
+		out.abatement = status === 'active' && stored?.clinical_status !== status ? null : dates.end ?? null;
 	}
 	if (kind === 'condition' || kind === 'allergy') {
 		// a stored status the form does not offer is kept as it was (a correction merges the stored record)
@@ -391,6 +412,18 @@ export type ParsedManualValue =
 	| { kind: 'number'; value: string; comparator: Comparator | null }
 	| { kind: 'qualitative'; text: string }
 	| { kind: 'titre'; text: string; comparator: Comparator | null };
+
+/** Seed a correction in the manual grammar. A report can use grouping commas ("5,000"),
+ * while a manual comma is always decimal. Preserve exact digits when they already agree with
+ * the reported number, and never send grouping separators or an exponent to the manual parser. */
+export function correctionValue(value: number | null, comparator: Comparator | null | undefined, printed: string): string {
+	if (value == null) return printed;
+	const parsed = parseManualValue(printed);
+	const digits = parsed?.kind === 'number' && Number(parsed.value) === value
+		? parsed.value
+		: value.toLocaleString('en-US', { useGrouping: false, maximumSignificantDigits: 21 });
+	return (comparator ?? '') + digits;
+}
 
 /** The value a manual observation sends: a number as typed (trimmed), so the stored printed value is what the person saw; its comparator travels apart. */
 export function manualValueToSend(raw: string, parsed: ParsedManualValue): string {
