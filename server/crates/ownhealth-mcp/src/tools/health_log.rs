@@ -61,6 +61,11 @@ pub(super) fn schema_error(args: &Map<String, Value>, path: &str) -> Option<Tool
     };
     let message = match field.ty {
         Ty::Enum(choices) => format!("{}: choose one of {}.", field.name, choices.join(", ")),
+        Ty::Int { min, max } => format!("{}: expected a whole number from {min} to {max}.", field.name),
+        Ty::TextList { items, len } => format!(
+            "{}: expected up to {items} strings of 1 to {len} characters each.",
+            field.name
+        ),
         _ => format!("{}: missing or invalid value.", field.name),
     };
     Some(ToolError::fix(

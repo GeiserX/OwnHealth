@@ -215,6 +215,11 @@ async fn symptom_episodes_use_condition_handles_and_review_each_change() -> R {
         .find(|row| row["fields"]["text"]["text"] == "Synthetic condition").context("condition")?["id"].clone();
     assert_ne!(handle, json!(condition_id));
     let query = json!({"profile":"alex","kind":"symptom_episode"});
+    let invalid = mcp.call("propose_change", json!({
+        "profile":"alex", "request_id":Uuid::new_v4(), "record_kind":"symptom_episode", "op":"add",
+        "fields":{"symptom":"Headache", "started_on":"2026-03-02", "intensity":11}
+    })).await?.err();
+    assert!(invalid.to_string().contains("intensity") && invalid.to_string().contains("0 to 10"), "{invalid}");
     let add = proposed(&mcp, json!({
         "profile":"alex", "request_id":Uuid::new_v4(), "record_kind":"symptom_episode", "op":"add",
         "fields":{"symptom":"Headache", "started_on":"2026-03-02", "condition_id":handle, "triggers":["Light"]}

@@ -137,6 +137,10 @@ test('a caregiver logs a dose without seeing or sending a private course', async
 		kind: 'medication', name: courseName, med_status: 'active', sensitivity: ['mental_health']
 	});
 	await create(owner, profile + '/dose-events', { course_id: course.id, dose_state: 'taken', occurred_at: '2026-09-05T08:00:00Z' });
+	const privateCycle = await create(owner, profile + '/cycle', { date: '2026-09-05', pain: 3 });
+	await create(owner, profile + '/symptom-episodes', {
+		symptom: 'Private cramps', started_on: '2026-09-05', cycle_entry_id: privateCycle.id
+	});
 	const slug = profile.split('/').at(-1)!;
 	const headers = { Origin: baseURL! };
 	const invite = await owner.request.post('/api/household/invites', {
@@ -177,6 +181,13 @@ test('a caregiver logs a dose without seeing or sending a private course', async
 		await expect(dialog.getByText('Only someone who can see every record can change a link.', { exact: false })).toBeVisible();
 		await page.screenshot({ path: testInfo.outputPath('health-log-caregiver-dark.png'), animations: 'disabled', fullPage: true });
 		expect(await page.content()).not.toContain(courseName);
+		await dialog.getByRole('button', { name: 'Cancel' }).click();
+		const symptoms = page.getByRole('region', { name: 'Symptom episodes' });
+		await expect(symptoms.getByText('No symptoms logged yet.')).toBeVisible();
+		await symptoms.getByRole('button', { name: 'Log a symptom' }).click();
+		await expect(dialog.getByLabel('Cycle entry')).toHaveCount(0);
+		expect(await page.content()).not.toContain(privateCycle.id);
+		expect(await page.content()).not.toContain('Private cramps');
 	} finally {
 		await context.close();
 	}
