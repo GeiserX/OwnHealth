@@ -103,7 +103,9 @@
 	}
 	let editing = $state<FamilyMember | null>(null);
 	let draft = $state<Draft | null>(null);
-	let busy = $state(false);
+	let saving = $state(false);
+	// A save replaces the member and its link IDs. Keep editing locked until the list has those new IDs.
+	const busy = $derived(saving || fam.loading);
 	let error = $state<{ text: string; raw: string } | null>(null);
 	let confirming = $state(false);
 	let staleSharedDraft = $state(false);
@@ -186,7 +188,7 @@
 		if (id) tick().then(() => svgwrap?.querySelector<SVGGElement>(`g[data-id="${id}"]`)?.focus());
 	}
 	async function act(fn: () => Promise<unknown>, activeDraft: Draft | null = null) {
-		busy = true;
+		saving = true;
 		error = null;
 		try {
 			await fn();
@@ -195,7 +197,7 @@
 		} catch (e) {
 			if (!activeDraft || draft === activeDraft) error = { text: errText(e), raw: errRaw(e) };
 		} finally {
-			busy = false;
+			saving = false;
 		}
 	}
 	function save(e: SubmitEvent) {
