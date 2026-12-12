@@ -2728,3 +2728,152 @@ async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn measurement_comments_follow_the_result_across_relinks_and_versions() -> R {
+    use ownhealth_core::access::{Principal, effective_permission, scope_set, set_grant};
+    use ownhealth_core::notes::note_history;
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let reader = Principal::session(a.family.user("sam"), a.family.household_id);
+    let mut conn = a.rt.pool.acquire().await?;
+    let standalone: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, body) values ($1, 'journal', 'person', 'Afternoon walk') returning id",
+    )
+    .bind(profile)
+    .fetch_one(&mut *conn)
+    .await?;
+    let result = json!({
+        "name": "Synthetic marker", "value": "4.2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let save = |note: &str| {
+        post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            merge(&result, json!({"note": note})),
+        )
+    };
+    let (s, first) = save("First reading 4.2").await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let (s, second) = save("Repeat reading 4.2").await?;
+    assert_eq!(s, StatusCode::OK, "{second}");
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["linked"], true);
+    let src = first["src"].as_str().expect("observation source");
+    let (repeat, repeat_src): (Uuid, String) =
+        sqlx::query_as("select id, src_id from note where attach_to = $1 and src_id <> $1")
+            .bind(src)
+            .fetch_one(&mut *conn)
+            .await?;
+    let (s, corrected) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/notes/{repeat}/correct"),
+        json!({"kind":"journal", "body":"Confirmed 4.2", "reason":"Checked result", "attach_to":"status"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{corrected}");
+    assert_eq!(corrected["attach_to"], src);
+    let current: Uuid = serde_json::from_value(corrected["id"].clone())?;
+    let current_src = corrected["src"].as_str().expect("correction source");
+
+    for (extra, visible) in [
+        (vec![], false),
+        (vec!["read:sensitive"], false),
+        (vec!["read:labs"], true),
+        (vec!["read:labs", "read:sensitive"], true),
+    ] {
+        let scopes = scope_set(std::iter::once("read:summary").chain(extra));
+        set_grant(
+            &mut conn,
+            a.family.user("sam"),
+            profile,
+            "caregiver",
+            Some(&scopes),
+            None,
+            None,
+        )
+        .await?;
+        let perm = effective_permission(&mut conn, &reader, profile).await?;
+        let (s, list) = get(&a, "sam", "/profiles/alex/notes?kind=journal&lifecycle=all").await?;
+        assert_eq!(s, StatusCode::OK, "{list}");
+        let items = list["items"].as_array().expect("notes");
+        assert!(items.iter().any(|n| n["id"] == json!(standalone)));
+        assert_eq!(items.len(), if visible { 4 } else { 1 }, "{scopes:?} {list}");
+        let history = note_history(&mut conn, &perm, current).await?;
+        assert_eq!(history.len(), if visible { 2 } else { 0 });
+        for (id, source, body) in [
+            (repeat, repeat_src.as_str(), "Repeat reading 4.2"),
+            (current, current_src, "Confirmed 4.2"),
+        ] {
+            let (s, detail) = get(&a, "sam", &format!("/profiles/alex/notes/{id}")).await?;
+            let (ss, citation) = get(&a, "sam", &format!("/sources/{source}")).await?;
+            let expected = if visible { StatusCode::OK } else { StatusCode::NOT_FOUND };
+            assert_eq!(s, expected, "{detail}");
+            assert_eq!(ss, expected, "{citation}");
+            if visible {
+                assert_eq!(detail["body"], body);
+                assert_eq!(detail["attach_to"], src);
+            }
+        }
+    }
+
+    // An existing source can also name a sensitive lab. The notes' own labels are still empty.
+    let sensitive = ObservationIn::from_json(json!({
+        "profile_id": profile, "category": "laboratory", "source_kind": "self_reported",
+        "printed_name": "Synthetic second marker", "printed_value": "7", "alias_group": "synthetic_second",
+        "derivation_version": "test", "effective_at": "2026-03-02T08:30:00+01:00",
+        "sensitivity": ["mental_health"]
+    }))?;
+    commit_observation(
+        &mut conn,
+        &sensitive,
+        &SrcRef::Id(src.to_owned()),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let ordinary = scope_set(["read:summary", "read:labs"]);
+    set_grant(
+        &mut conn,
+        a.family.user("sam"),
+        profile,
+        "caregiver",
+        Some(&ordinary),
+        None,
+        None,
+    )
+    .await?;
+    let (s, list) = get(&a, "sam", "/profiles/alex/notes?kind=journal&lifecycle=all").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(1), "{list}");
+    assert_eq!(list["items"][0]["id"], json!(standalone));
+    let uri = format!("/profiles/alex/notes/{current}");
+    assert_eq!(get(&a, "sam", &uri).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&a, "alex", &uri).await?.1["body"], "Confirmed 4.2");
+    assert_eq!(
+        post(&a, "sam", &format!("{uri}/retract"), json!({"reason":"test"}))
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    // A standalone predecessor remains visible but cannot disclose a newly attached successor.
+    let (s, successor) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/notes/{standalone}/correct"),
+        json!({"kind":"journal", "body":"Walk after test", "reason":"Result was 4.2", "attach_to":src}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{successor}");
+    let old = format!("/profiles/alex/notes/{standalone}");
+    let (s, predecessor) = get(&a, "sam", &old).await?;
+    assert_eq!(s, StatusCode::OK, "{predecessor}");
+    assert!(predecessor["status_reason"].is_null(), "{predecessor}");
+    assert_eq!(get(&a, "alex", &old).await?.1["status_reason"], "Result was 4.2");
+    Ok(())
+}

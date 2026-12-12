@@ -19,6 +19,7 @@ use crate::error::{Error, Result, is_unique_violation};
 use crate::lifecycle;
 use crate::observations::SENSITIVITY;
 use crate::provenance::{SrcRef, ensure_src};
+use crate::visibility::{Audience, Domain, Fact};
 
 /// Note kinds introduced by MCP v2.
 pub const NOTE_KINDS: [&str; 5] = ["note", "current_state", "visit_note", "visit_prep", "records_request"];
@@ -327,10 +328,14 @@ fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Optio
 
 /// The same kind-specific scope used by source lookup.
 pub fn read_scope(kind: &str) -> &'static str {
+    note_domain(kind).scope()
+}
+
+fn note_domain(kind: &str) -> Domain {
     if LEGACY_NOTE_KINDS.contains(&kind) {
-        "read:summary"
+        Domain::Summary
     } else {
-        "read:records"
+        Domain::Records
     }
 }
 
@@ -344,9 +349,32 @@ fn require_note_read(perm: &Permission) -> Result<()> {
     Ok(())
 }
 
-fn readable_note(perm: &Permission, row: &NoteRow) -> bool {
-    let scope = read_scope(&row.kind);
-    perm.has(scope) && (!row.is_sensitive() || perm.may_read_sensitive(scope))
+/// The attachment can cite a different source from the note itself (a repeated measurement
+/// or a correction). Every observation on that source, including older versions, must be visible.
+/// A standalone journal or a non-observation attachment adds no requirement.
+pub fn visible_attachment_sql(audience: &Audience, alias: &str) -> String {
+    let visible = audience.observation_sql("o");
+    format!(
+        "not exists (select 1 from observation o where o.profile_id = {alias}.profile_id \
+         and o.src_id = {alias}.attach_to and not ({visible}))"
+    )
+}
+
+async fn readable_note(conn: &mut PgConnection, perm: &Permission, row: &NoteRow) -> Result<bool> {
+    let audience = Audience::peek(perm);
+    if row.profile_id != perm.profile.id || !audience.sees(Fact::new(note_domain(&row.kind), row.is_sensitive())) {
+        return Ok(false);
+    }
+    if row.attach_to.is_none() {
+        return Ok(true);
+    }
+    let attachment = visible_attachment_sql(&audience, "note");
+    let sql = format!("select {attachment} from note where id = $1");
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(row.id)
+        .fetch_optional(conn)
+        .await?
+        .unwrap_or(false))
 }
 
 fn require_sensitive_write(perm: &Permission, kind: &str) -> Result<()> {
@@ -692,6 +720,26 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
     if rows.is_empty() {
         return Ok(());
     }
+    // Audit only emergency scopes used by attachments that passed the visibility check.
+    if perm.emergency.is_some() {
+        let sources: Vec<_> = rows.iter().filter_map(|row| row.attach_to.as_deref()).collect();
+        if !sources.is_empty() {
+            let facts: Vec<(String, bool)> = sqlx::query_as(
+                "select distinct category, cardinality(sensitivity) > 0 from observation \
+                 where profile_id = $1 and src_id = any($2)",
+            )
+            .bind(perm.profile.id)
+            .bind(sources)
+            .fetch_all(&mut *conn)
+            .await?;
+            for (category, sensitive) in facts {
+                perm.record_read(&[Domain::of_observation(&category).scope()]);
+                if sensitive {
+                    perm.record_read(&["read:sensitive"]);
+                }
+            }
+        }
+    }
     if !perm.has("read:records") {
         for row in rows {
             row.visit_id = None;
@@ -751,6 +799,9 @@ async fn quote_access(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uu
     if note_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let audience = Audience::peek(perm);
+    let visible = visible_version_sql("note", &audience);
+    let (kinds, sensitive_kinds) = visible_note_kinds(&audience);
     let scope = crate::documents::scope_sql();
     let sensitive = crate::documents::sensitive_document_sql("d.id");
     let sql = format!(
@@ -758,11 +809,14 @@ async fn quote_access(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uu
                 {sensitive} as sensitive from note_quote q \
          join document d on d.id = q.document_id and d.profile_id = $2 and d.status = 'active' \
          left join src s on s.id = q.src_id and s.document_id = d.id and s.profile_id = $2 \
-         where q.note_id = any($1)"
+         where q.note_id = any($1) and exists ( \
+             select 1 from note where note.id = q.note_id and note.profile_id = $2 and {visible})"
     );
     let mut quotes: Vec<QuoteAccess> = sqlx::query_as(AssertSqlSafe(sql))
         .bind(note_ids)
         .bind(perm.profile.id)
+        .bind(kinds)
+        .bind(sensitive_kinds)
         .fetch_all(&mut *conn)
         .await?;
     let can_read_text = perm.has("read:documents_text");
@@ -822,11 +876,12 @@ pub(crate) async fn redact_supersedes<'a>(
         return Ok(());
     }
     let ids: Vec<Uuid> = links.iter().filter_map(|link| **link).collect();
-    let visible_clause = visible_version_sql(table);
+    let audience = Audience::peek(perm);
+    let visible_clause = visible_version_sql(table, &audience);
     let sql = format!("select id from {table} where profile_id = $1 and id = any($2) and ({visible_clause})");
     let query = sqlx::query_scalar(AssertSqlSafe(sql)).bind(perm.profile.id).bind(ids);
     let query = if table == "note" {
-        let (kinds, sensitive_kinds) = visible_note_kinds(perm);
+        let (kinds, sensitive_kinds) = visible_note_kinds(&audience);
         query.bind(kinds).bind(sensitive_kinds)
     } else {
         query.bind(perm.may_read_sensitive("read:records"))
@@ -852,13 +907,14 @@ pub(crate) async fn redact_hidden_successor_reasons<'a>(
         return Ok(());
     }
     let ids: Vec<Uuid> = candidates.iter().map(|(id, _)| *id).collect();
-    let visible_clause = visible_version_sql(table);
+    let audience = Audience::peek(perm);
+    let visible_clause = visible_version_sql(table, &audience);
     let sql = format!(
         "select supersedes from {table} where supersedes = any($1) and (profile_id <> $2 or not ({visible_clause}))"
     );
     let query = sqlx::query_scalar(AssertSqlSafe(sql)).bind(ids).bind(perm.profile.id);
     let query = if table == "note" {
-        let (kinds, sensitive_kinds) = visible_note_kinds(perm);
+        let (kinds, sensitive_kinds) = visible_note_kinds(&audience);
         query.bind(kinds).bind(sensitive_kinds)
     } else {
         query.bind(perm.may_read_sensitive("read:records"))
@@ -872,29 +928,32 @@ pub(crate) async fn redact_hidden_successor_reasons<'a>(
     Ok(())
 }
 
-fn visible_note_kinds(perm: &Permission) -> (Vec<&'static str>, Vec<&'static str>) {
+fn visible_note_kinds(audience: &Audience) -> (Vec<&'static str>, Vec<&'static str>) {
     let kinds = NOTE_KINDS.into_iter().chain(LEGACY_NOTE_KINDS);
     (
-        kinds.clone().filter(|kind| perm.has(read_scope(kind))).collect(),
-        kinds.filter(|kind| perm.may_read_sensitive(read_scope(kind))).collect(),
+        kinds.clone().filter(|kind| audience.has(note_domain(kind))).collect(),
+        kinds
+            .filter(|kind| audience.sees(Fact::new(note_domain(kind), true)))
+            .collect(),
     )
 }
 
-fn visible_version_sql(table: &str) -> &'static str {
+fn visible_version_sql(table: &str, audience: &Audience) -> String {
     if table == "note" {
-        "kind = any($3) and (kind = any($4) or cardinality(sensitivity) = 0)"
+        let attachment = visible_attachment_sql(audience, "note");
+        format!("kind = any($3) and (kind = any($4) or cardinality(sensitivity) = 0) and {attachment}")
     } else {
-        "$3::bool or cardinality(sensitivity) = 0"
+        "$3::bool or cardinality(sensitivity) = 0".into()
     }
 }
 
-pub(crate) fn list_notes_sql(lifecycle: LifecycleFilter) -> String {
+pub(crate) fn list_notes_sql(lifecycle: LifecycleFilter, audience: &Audience) -> String {
     let lifecycle_clause = match lifecycle {
         LifecycleFilter::Current => "status = 'current'",
         LifecycleFilter::History => "status in ('superseded', 'retracted')",
         LifecycleFilter::All => "status in ('current', 'superseded', 'retracted')",
     };
-    let visible_clause = visible_version_sql("note");
+    let visible_clause = visible_version_sql("note", audience);
     format!(
         "select {NOTE_COLS} from note \
          where profile_id = $1 \
@@ -935,8 +994,9 @@ pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &Not
             return Ok(Vec::new());
         }
     }
-    let sql = list_notes_sql(filter.lifecycle);
-    let (kinds, sensitive_kinds) = visible_note_kinds(perm);
+    let audience = Audience::peek(perm);
+    let sql = list_notes_sql(filter.lifecycle, &audience);
+    let (kinds, sensitive_kinds) = visible_note_kinds(&audience);
     let mut rows: Vec<NoteRow> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
         .bind(perm.profile.id)
         .bind(filter.kind.as_deref())
@@ -1007,7 +1067,7 @@ pub async fn get_note(
     else {
         return Ok(None);
     };
-    if !readable_note(perm, &row) {
+    if !readable_note(conn, perm, &row).await? {
         return Ok(None);
     }
     redact_linked_handles(&mut *conn, perm, std::slice::from_mut(&mut row)).await?;
@@ -1059,7 +1119,7 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
         else {
             break;
         };
-        let visible = readable_note(perm, &row);
+        let visible = readable_note(conn, perm, &row).await?;
         if id == note_id && !visible {
             break;
         }
@@ -1114,6 +1174,27 @@ async fn check_predecessor_quotes(
     Ok(())
 }
 
+/// A new version must not turn a measurement comment into a standalone journal.
+async fn revision_attachment(
+    conn: &mut PgConnection,
+    old: &NoteRow,
+    requested: Option<String>,
+) -> Result<Option<String>> {
+    if let Some(src) = &old.attach_to
+        && requested.as_ref() != Some(src)
+        && sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from observation where profile_id = $1 and src_id = $2)",
+        )
+        .bind(old.profile_id)
+        .bind(src)
+        .fetch_one(conn)
+        .await?
+    {
+        return Ok(Some(src.clone()));
+    }
+    Ok(requested)
+}
+
 /// Add a new note. For `current_state`, atomically supersedes the existing current version
 /// (verifying `expected_supersedes` when supplied).
 pub async fn add_note(
@@ -1142,22 +1223,25 @@ pub async fn add_note(
     let resolved_quotes = resolve_quote_documents(&mut *conn, blobs, perm, &input.quotes, allow_genome_quotes).await?;
 
     let mut supersedes: Option<Uuid> = None;
+    let mut attach_to = input.attach_to.clone();
     if input.kind == "current_state" {
-        let existing: Option<(Uuid, Vec<String>)> = sqlx::query_as(
-            "select id, sensitivity from note \
-             where profile_id = $1 and kind = 'current_state' and status = 'current' \
-             for update",
-        )
-        .bind(perm.profile.id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let may_replace_sensitive = perm.own_only().may_read_sensitive("read:records");
+        let sql = format!(
+            "select {NOTE_COLS} from note \
+             where profile_id = $1 and kind = 'current_state' and status = 'current' for update"
+        );
+        let existing: Option<NoteRow> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(perm.profile.id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let own = perm.own_only();
+        let may_replace_sensitive = own.may_read_sensitive("read:records");
         match (existing, expected_supersedes) {
-            (Some((old_id, old_sens)), expected)
-                if (old_sens.is_empty() || may_replace_sensitive) && expected.is_none_or(|id| id == old_id) =>
+            (Some(old), expected)
+                if expected.is_none_or(|id| id == old.id) && readable_note(conn, &own, &old).await? =>
             {
-                check_predecessor_quotes(&mut *conn, perm, old_id, allow_genome_quotes).await?;
-                supersedes = Some(old_id);
+                check_predecessor_quotes(&mut *conn, perm, old.id, allow_genome_quotes).await?;
+                attach_to = revision_attachment(conn, &old, attach_to).await?;
+                supersedes = Some(old.id);
             }
             // Creating a first version and replacing a hidden head must answer alike.
             (None, None) if may_replace_sensitive => {}
@@ -1182,7 +1266,7 @@ pub async fn add_note(
     .bind(&input.author_kind)
     .bind(input.author_id)
     .bind(&input.lang)
-    .bind(&input.attach_to)
+    .bind(attach_to)
     .bind(&input.body)
     .bind(input.visit_id)
     .bind(&relative_ids)
@@ -1240,7 +1324,7 @@ pub async fn correct_note(
     else {
         return Err(Error::NotFound("No such note.".into()));
     };
-    if old.profile_id != perm.profile.id || !readable_note(&perm.own_only(), &old) {
+    if !readable_note(conn, &perm.own_only(), &old).await? {
         return Err(Error::NotFound("No such note.".into()));
     }
     if old.status != "current" {
@@ -1262,6 +1346,7 @@ pub async fn correct_note(
     };
     let allow_legacy = LEGACY_NOTE_KINDS.contains(&old.kind.as_str());
     let (title, sensitivity, relative_ids) = validate_note_input(&effective_input, allow_legacy)?;
+    effective_input.attach_to = revision_attachment(conn, &old, effective_input.attach_to).await?;
 
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
@@ -1319,7 +1404,7 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
     else {
         return Err(Error::NotFound("No such note.".into()));
     };
-    if old.profile_id != perm.profile.id || !readable_note(&perm.own_only(), &old) {
+    if !readable_note(conn, &perm.own_only(), &old).await? {
         return Err(Error::NotFound("No such note.".into()));
     }
     if old.status != "current" {
@@ -1346,7 +1431,8 @@ mod tests {
 
     #[test]
     fn list_notes_sql_filters_lifecycle_and_utc_date_in_sql() {
-        let current = list_notes_sql(LifecycleFilter::Current);
+        let audience = Audience::of_scopes(&crate::access::all_scopes());
+        let current = list_notes_sql(LifecycleFilter::Current, &audience);
         assert!(current.contains("status = 'current'"), "{current}");
         assert!(
             current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date >= $6"),
@@ -1357,10 +1443,10 @@ mod tests {
             "{current}"
         );
 
-        let history = list_notes_sql(LifecycleFilter::History);
+        let history = list_notes_sql(LifecycleFilter::History, &audience);
         assert!(history.contains("status in ('superseded', 'retracted')"), "{history}");
 
-        let all = list_notes_sql(LifecycleFilter::All);
+        let all = list_notes_sql(LifecycleFilter::All, &audience);
         assert!(
             all.contains("status in ('current', 'superseded', 'retracted')"),
             "{all}"

@@ -1951,3 +1951,30 @@ async fn a_rename_correction_with_same_value_and_unit_refreshes_canonical_units(
     assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
     Ok(())
 }
+
+#[tokio::test]
+async fn measurement_comments_require_the_lab_scope_on_their_own_source() -> R {
+    let w = world().await?;
+    let manual = SrcIn::manual(Some(w.user("alex")));
+    let lab = observation(&w, json!({"category":"laboratory"}), manual.clone()).await?;
+    let mut conn = w.conn().await?;
+    let src = ensure_src(&mut conn, &SrcRef::New(manual), Some(w.pid("alex"))).await?;
+    drop(conn);
+    attach_journal(
+        &w,
+        &lab.src_id,
+        "Synthetic measurement 7",
+        Some(SrcRef::Id(src.clone())),
+        false,
+    )
+    .await?;
+    let summary = w.connect(&w.tok_scopes(scopes(&["read:summary"])).await?).await?;
+    let hidden = summary.call("get_source", json!({"src_id": src})).await?.err();
+    assert_eq!(hidden["code"], "unknown");
+    let labs = w
+        .connect(&w.tok_scopes(scopes(&["read:summary", "read:labs"])).await?)
+        .await?;
+    let visible = labs.call("get_source", json!({"src_id": src})).await?.ok();
+    assert_eq!(visible["data"]["src_id"], src);
+    Ok(())
+}

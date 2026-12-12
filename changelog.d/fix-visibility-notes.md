@@ -1,0 +1,1 @@
+- **Measurement comments.** Reading a comment saved with a measurement now requires access to the measurement as well as the note. This also applies to repeat entries, earlier versions and their source links. Standalone journal entries keep their existing access rules.

@@ -15,6 +15,8 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::NaiveDate;
 use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
+use ownhealth_core::notes::visible_attachment_sql;
+use ownhealth_core::visibility::Audience;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
@@ -266,17 +268,19 @@ pub(crate) async fn hidden_reasons_for(
 
     // A manual observation and its optional journal note can share the observation's source.
     // get_source resolves that ID to the observation, so the attachment's scope is separate.
-    let rows: Vec<(String, Uuid, String, Vec<String>)> = sqlx::query_as(
-        "select n.src_id, n.profile_id, n.kind, n.sensitivity from note n where n.src_id = any($1) \
+    let attachment = visible_attachment_sql(&Audience::peek(perm), "n");
+    let sql = format!(
+        "select n.src_id, n.profile_id, n.kind, n.sensitivity, {attachment} from note n where n.src_id = any($1) \
          and (not $2 or n.attach_to is distinct from n.src_id or not exists \
-              (select 1 from observation o where o.src_id = n.src_id and o.profile_id = n.profile_id))",
-    )
-    .bind(&ids)
-    .bind(v2)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (sid, profile_id, kind, sensitivity) in rows {
-        if profile_id != pid {
+              (select 1 from observation o where o.src_id = n.src_id and o.profile_id = n.profile_id))"
+    );
+    let rows: Vec<(String, Uuid, String, Vec<String>, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(&ids)
+        .bind(v2)
+        .fetch_all(&mut *conn)
+        .await?;
+    for (sid, profile_id, kind, sensitivity, attachment_visible) in rows {
+        if profile_id != pid || !attachment_visible {
             hide(&mut out, &sid, Why::Foreign);
         } else if ownhealth_core::notes::read_scope(&kind) == "read:records" {
             if !perm.has("read:records") {
