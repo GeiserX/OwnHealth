@@ -71,7 +71,11 @@ test('a genome file shows why it is unavailable when consent is off', async ({ p
 	await expect(page.getByText(filename, { exact: true })).toBeVisible();
 	await expect(page.getByText('Turn on sensitive genome data for this profile to open this file.')).toBeVisible();
 	await expect(page.getByRole('link', { name: filename })).toHaveCount(0);
-	await expect(page.getByRole('button', { name: filename })).toHaveCount(0);
+	// Only the separate withdrawal action names this file. The filename itself cannot open it.
+	const actions = page.getByRole('button', { name: filename });
+	await expect(actions).toHaveCount(1);
+	await expect(actions).toHaveAccessibleName('Retract · ' + filename);
+	await expect(page.getByRole('button', { name: filename, exact: true })).toHaveCount(0);
 });
 
 async function openGenomeSource(page: Page, fresh: () => boolean, refusal?: string) {
