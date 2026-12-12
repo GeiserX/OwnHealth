@@ -1844,7 +1844,9 @@ async fn cr3_an_mcp_note_of_spaces_shows_as_no_note() -> R {
         .bind(proposal)
         .fetch_one(&a.rt.pool)
         .await?;
-    assert_eq!(payload["next_fields"].get("note"), None, "{payload}");
+    // The review card shows next_fields in place of the draft's value: null shows no note, where the
+    // draft still holds the spaces the agent sent.
+    assert_eq!(payload["next_fields"].get("note"), Some(&Value::Null), "{payload}");
     let (s, body) = post(&a, &format!("/review/{proposal}/accept"), json!({})).await?;
     assert!(s.is_success(), "{s} {body}");
     let note: Option<String> =
@@ -1893,9 +1895,10 @@ async fn cr3_a_legacy_emergency_grant_cannot_download_the_cycle_history() -> R {
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED);
-    let (s, _) = req(&a, "sam", Method::GET, "/profiles/lucia/cycle/export", None).await?;
+    // The download is CSV, not JSON: read it raw.
+    let (s, _, _) = raw(&a, "sam", Method::GET, "/profiles/lucia/cycle/export", None).await?;
     assert_eq!(s, StatusCode::OK, "control: Sam's own grant downloads it");
-    sqlx::query(
+    let changed = sqlx::query(
         "update profile_grant set break_glass = true, expires_at = now() + interval '14 days' \
          where user_id = $1 and profile_id = $2",
     )
@@ -1903,8 +1906,9 @@ async fn cr3_a_legacy_emergency_grant_cannot_download_the_cycle_history() -> R {
     .bind(a.family.profile("lucia"))
     .execute(&a.rt.pool)
     .await?;
-    let (s, body) = req(&a, "sam", Method::GET, "/profiles/lucia/cycle/export", None).await?;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(changed.rows_affected(), 1, "Sam's guardian grant on Lucía is now an emergency grant");
+    let (s, bytes, _) = raw(&a, "sam", Method::GET, "/profiles/lucia/cycle/export", None).await?;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&bytes));
     Ok(())
 }
 
