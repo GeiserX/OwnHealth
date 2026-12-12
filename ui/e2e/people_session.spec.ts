@@ -157,9 +157,11 @@ test('33 pending and refused imaging imports stay with their sender', async ({ p
 
 test('39 enrolling replaces a signed-in shell before Continue', async ({ page }) => {
 	let enrolled = false;
+	let refreshed = false;
 	await page.route('**/api/me', async r => {
 		const me = await (await r.fetch()).json();
 		if (enrolled) {
+			refreshed = true;
 			me.user = { ...me.user, id: 'new', display_name: 'New Demo' };
 			me.profiles = [{ ...me.profiles[0], ...profile, is_self: true }];
 			me.review_open = 0;
@@ -171,9 +173,13 @@ test('39 enrolling replaces a signed-in shell before Continue', async ({ page })
 		enrolled = true;
 		return r.fulfill({ json: { recovery_codes: ['synthetic'] } });
 	});
-	await page.goto('/enroll?code=demo&lang=en');
+	await page.goto('/share?lang=en');
+	await expect(page.locator('.profiles .on')).toContainText('Alex');
+	await follow(page, '/enroll?code=demo&lang=en');
 	await page.locator('input[type=password]').fill('synthetic-password-01');
 	await page.locator('button[type=submit]').click();
+	// A document reload on Continue could otherwise mask the old session.
+	await expect.poll(() => refreshed).toBe(true);
 	await page.locator('a[href="/"]').click();
 	await expect(page.locator('.profiles .on')).toContainText('Remote Demo');
 	await expect(page.locator('.profiles')).not.toContainText('Alex');
