@@ -21,6 +21,13 @@ async fn setup_owner(client: &mut Client, key: &mut SoftKey) -> anyhow::Result<V
         .await?
         .json;
     assert_eq!(opts["authenticatorSelection"]["residentKey"], "required");
+    // Only key types the server verifies: 1.0.5 offered EdDSA (-8) first, and an authenticator that
+    // took it could never finish (passkeys.rs `algorithms`).
+    let offered: Vec<i64> = opts["pubKeyCredParams"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|p| p["alg"].as_i64()).collect())
+        .unwrap_or_default();
+    assert_eq!(offered, vec![-7, -35, -257], "{opts}");
     let r = client
         .post(
             "/api/auth/setup/finish",
