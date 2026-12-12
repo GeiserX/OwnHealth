@@ -4851,3 +4851,46 @@ async fn page_only_note_quote_unopenable_sensitive_doc_returns_identical_404() -
 
     Ok(())
 }
+
+/// core-data-20: a current-state save that names no predecessor only creates the first version, and
+/// a replacement must name the head its writer loaded. A stale tab never replaces a newer note.
+#[tokio::test]
+async fn a_stale_current_state_draft_never_replaces_a_newer_one() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/notes";
+    let save = |text: &str, supersedes: Option<&Value>| {
+        let mut draft = json!({"kind": "current_state", "body": text});
+        if let Some(id) = supersedes {
+            draft["supersedes"] = id.clone();
+        }
+        draft
+    };
+    let (status, first) = req_as(&a, "alex", Method::POST, uri, Some(save("Synthetic tab one", None))).await?;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let (status, stale) = req_as(&a, "alex", Method::POST, uri, Some(save("Synthetic tab two", None))).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+
+    let (status, second) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        uri,
+        Some(save("Synthetic edit A", Some(&first["id"]))),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let (status, stale) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        uri,
+        Some(save("Synthetic edit B", Some(&first["id"]))),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+
+    let (_, current) = req_as(&a, "alex", Method::GET, "/profiles/alex/notes?kind=current_state", None).await?;
+    assert_eq!(current["items"].as_array().map(Vec::len), Some(1), "{current}");
+    assert_eq!(current["items"][0]["id"], second["id"]);
+    Ok(())
+}

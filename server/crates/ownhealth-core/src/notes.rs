@@ -1114,8 +1114,8 @@ async fn check_predecessor_quotes(
     Ok(())
 }
 
-/// Add a new note. For `current_state`, atomically supersedes the existing current version
-/// (verifying `expected_supersedes` when supplied).
+/// Add a new note. For `current_state`, `expected_supersedes` names the current version the writer
+/// saw: with it the note atomically replaces that version, without it the note is the first one.
 pub async fn add_note(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -1152,9 +1152,11 @@ pub async fn add_note(
         .fetch_optional(&mut *conn)
         .await?;
         let may_replace_sensitive = perm.own_only().may_read_sensitive("read:records");
+        // Replacing needs the id of the head the writer saw: an omitted predecessor only creates,
+        // so a stale draft can never replace a version its writer never loaded.
         match (existing, expected_supersedes) {
-            (Some((old_id, old_sens)), expected)
-                if (old_sens.is_empty() || may_replace_sensitive) && expected.is_none_or(|id| id == old_id) =>
+            (Some((old_id, old_sens)), Some(expected))
+                if (old_sens.is_empty() || may_replace_sensitive) && expected == old_id =>
             {
                 check_predecessor_quotes(&mut *conn, perm, old_id, allow_genome_quotes).await?;
                 supersedes = Some(old_id);

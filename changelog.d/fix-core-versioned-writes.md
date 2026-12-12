@@ -1,0 +1,3 @@
+- **Private corrections.** Appointment and supplement plan history hides links and correction reasons that would reveal a private version. Record corrections keep sensitivity labels unless an editor explicitly changes them. Updates from a source keep existing labels too.
+- **Current-state notes.** Replacing a note requires the ID of the version the writer saw. A stale draft now returns a conflict and leaves the newer note intact.
+- **Database upgrades.** OwnHealth checks all applied migration checksums before running any pending migrations.
