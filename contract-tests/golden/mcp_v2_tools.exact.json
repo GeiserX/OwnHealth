@@ -858,7 +858,7 @@
   {
     "name": "list_records",
     "title": "Clinical records",
-    "description": "List or read clinical records, observations, appointments, supplement plans and health log records (doses taken or skipped) with their revisions and source citations.",
+    "description": "List or read clinical records, observations, appointments, and supplement plans with their revisions and source citations.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -893,8 +893,7 @@
             "visit",
             "observation",
             "appointment",
-            "supplement_plan",
-            "dose_event"
+            "supplement_plan"
           ]
         },
         "id": {
@@ -977,8 +976,7 @@
                 "visit",
                 "observation",
                 "appointment",
-                "supplement_plan",
-                "dose_event"
+                "supplement_plan"
               ]
             },
             "records": {
@@ -1129,12 +1127,13 @@
           "enum": [
             "allergy",
             "appointment",
+            "care_directive",
             "condition",
-            "dose_event",
             "family_edge",
             "family_member",
             "immunization",
             "medication",
+            "note",
             "observation",
             "procedure",
             "supplement_plan",
@@ -1371,6 +1370,60 @@
           "if": {
             "properties": {
               "record_kind": {
+                "const": "care_directive"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "body": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4000
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "active",
+                      "retired"
+                    ]
+                  },
+                  "effective_on": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date"
+                  },
+                  "sensitivity": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "mental_health",
+                        "reproductive",
+                        "sexual_health"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
                 "const": "condition"
               }
             }
@@ -1445,113 +1498,6 @@
                   }
                 },
                 "additionalProperties": false
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "record_kind": {
-                "const": "dose_event"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "fields": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "course_id": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "minLength": 1,
-                    "maxLength": 128
-                  },
-                  "medicine": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "minLength": 1,
-                    "maxLength": 500
-                  },
-                  "dose_state": {
-                    "type": "string",
-                    "enum": [
-                      "taken",
-                      "skipped",
-                      "unknown"
-                    ]
-                  },
-                  "scheduled_at": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "format": "date-time"
-                  },
-                  "occurred_at": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "format": "date-time"
-                  },
-                  "dose": {
-                    "type": [
-                      "number",
-                      "null"
-                    ],
-                    "minimum": 0.0
-                  },
-                  "unit": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "minLength": 1,
-                    "maxLength": 50
-                  },
-                  "route": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "minLength": 1,
-                    "maxLength": 100
-                  },
-                  "reason": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "minLength": 1,
-                    "maxLength": 500
-                  },
-                  "note": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "minLength": 1,
-                    "maxLength": 4000
-                  },
-                  "sensitivity": {
-                    "type": "array",
-                    "uniqueItems": true,
-                    "items": {
-                      "enum": [
-                        "mental_health",
-                        "reproductive",
-                        "sexual_health"
-                      ]
-                    }
-                  }
-                }
               }
             }
           }
@@ -2082,6 +2028,93 @@
           "if": {
             "properties": {
               "record_kind": {
+                "const": "note"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "note",
+                      "current_state",
+                      "visit_note",
+                      "visit_prep",
+                      "records_request",
+                      "profile_narrative",
+                      "doctor_brief"
+                    ]
+                  },
+                  "title": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 500
+                  },
+                  "body": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 24000
+                  },
+                  "effective_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date-time"
+                  },
+                  "lang": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 2,
+                    "maxLength": 35
+                  },
+                  "sensitivity": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "mental_health",
+                        "reproductive",
+                        "sexual_health"
+                      ]
+                    }
+                  },
+                  "appointment_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "sources": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^src_[a-z0-9_]+$",
+                      "maxLength": 128
+                    },
+                    "maxItems": 20,
+                    "uniqueItems": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
                 "const": "observation"
               }
             }
@@ -2513,7 +2546,7 @@
           "if": {
             "properties": {
               "record_kind": {
-                "const": "dose_event"
+                "const": "note"
               },
               "op": {
                 "const": "add"
@@ -2524,7 +2557,30 @@
             "properties": {
               "fields": {
                 "required": [
-                  "dose_state"
+                  "kind",
+                  "body"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "care_directive"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "title",
+                  "body"
                 ]
               }
             }

@@ -1297,8 +1297,7 @@ async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() 
     )
     .await?;
     let unlinked_id = create_src(&mut tx, &unlinked).await?;
-    // Seed the quote as it was stored at 1380. Today's add_note checks document
-    // visibility against newer fact tables that do not exist until after the upgrade.
+    // The note is written as the 1380 schema stores it: today's note code writes later columns.
     let note_src = create_src(
         &mut tx,
         &SrcIn {
@@ -1307,15 +1306,20 @@ async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() 
         },
     )
     .await?;
-    sqlx::query(
-        "with n as (insert into note (profile_id, kind, author_kind, author_id, body, src_id) \
-         values ($1, 'note', 'person', $2, 'Synthetic note', $3) returning id) \
-         insert into note_quote (note_id, position, src_id, document_id, page_no, origin, quoted_text) \
-         select n.id, 0, $4, $5, 1, 'document_page', 'Synthetic excerpt' from n",
+    let note_id: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, author_id, body, src_id) \
+         values ($1, 'note', 'person', $2, 'Synthetic note', $3) returning id",
     )
     .bind(profile)
     .bind(user)
-    .bind(note_src)
+    .bind(&note_src)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, document_id, page_no, quoted_text) \
+         values ($1, 0, $2, $3, 1, 'Synthetic excerpt')",
+    )
+    .bind(note_id)
     .bind(&linked_id)
     .bind(doc.id)
     .execute(&mut *tx)

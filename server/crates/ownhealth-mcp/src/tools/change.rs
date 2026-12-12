@@ -84,8 +84,10 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
         .map(|domain| (domain.kind, *domain))
         .collect();
     domains.insert("appointment", &super::care_plans::APPOINTMENT);
+    domains.insert("care_directive", &super::notes::CARE_DIRECTIVE);
     domains.insert("family_edge", &super::family_records::EDGE_DOMAIN);
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
+    domains.insert("note", &super::notes::NOTE);
     domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);
     for domain in super::health_log::DOMAINS {
         domains.insert(domain.kind, *domain);
@@ -142,6 +144,7 @@ fn input_schema() -> Value {
     let health_log = super::health_log::add_required();
     let required = super::care_plans::ADD_REQUIRED
         .iter()
+        .chain(&super::notes::ADD_REQUIRED)
         .map(|(kind, required)| (*kind, required.to_vec()))
         .chain(health_log);
     branches.extend(required.map(|(kind, required)| {
@@ -318,7 +321,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     } = (domain.prepare)(&mut *call.conn, &context, draft).await?;
     let based_on = change.draft.based_on.clone();
     let mut payload = serde_json::to_value(&change).map_err(ownhealth_core::Error::from)?;
-    if care_plan_link_recheck(&change) && !permission.may_read_sensitive(&change.category) {
+    if hidden_link_recheck(&change) && !permission.may_read_sensitive(&change.category) {
         payload["allow_hidden_link_review"] = json!(true);
     }
     if !sources.is_empty() {
@@ -534,9 +537,14 @@ pub(super) async fn sources_require_sensitive_review(
         .is_empty())
 }
 
-fn care_plan_link_recheck(change: &McpChange) -> bool {
-    (matches!(change.draft.record_kind.as_str(), "appointment" | "supplement_plan")
-        || ownhealth_core::health_log::kind(&change.draft.record_kind).is_some())
+/// A change made sensitive by a link or citation its proposer cannot see: a care plan's linked
+/// record, a health-log entry's linked record, or a note's kept citations and appointment. Its
+/// proposer keeps the right to have it applied.
+fn hidden_link_recheck(change: &McpChange) -> bool {
+    (matches!(
+        change.draft.record_kind.as_str(),
+        "appointment" | "supplement_plan" | "note"
+    ) || ownhealth_core::health_log::kind(&change.draft.record_kind).is_some())
         && change.sensitive
         && !change.manage
 }
@@ -670,11 +678,11 @@ pub async fn accept_queued(
         .map_err(changed_grant)?;
     // The domain rechecks the target and any supplied link. A previously hidden link can
     // require sensitive review even when the proposer had no sensitive access to lose.
-    let recheck_care_plan = care_plan_link_recheck(&change)
+    let recheck_hidden_link = hidden_link_recheck(&change)
         && item.payload["allow_hidden_link_review"].as_bool() == Some(true)
         && proposer_permission.has(&change.category);
     if !proposer_permission.has("write:propose")
-        || (!recheck_care_plan && !shows_mcp_change(&item, &proposer_permission))
+        || (!recheck_hidden_link && !shows_mcp_change(&item, &proposer_permission))
     {
         return Err(v2::scope_missing().into());
     }

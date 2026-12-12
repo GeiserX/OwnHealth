@@ -19,6 +19,7 @@ pub mod genome;
 pub mod genome_comparisons;
 pub mod health_log;
 pub mod imports;
+pub mod notes;
 pub mod observations;
 pub mod page;
 pub mod pending;
@@ -337,7 +338,7 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 22] = [
+pub static REGISTRY: [&ToolSpec; 25] = [
     &imports::APPEND,
     &imports::BEGIN,
     &drug::SPEC,
@@ -346,12 +347,15 @@ pub static REGISTRY: [&ToolSpec; 22] = [
     &genome::FINDINGS_SPEC,
     &status::SPEC,
     &imports::STATUS,
+    &notes::GET_SPEC,
     &source::SPEC,
     &activity::SPEC,
     &observations::TREND_SPEC,
     &wearables::SPEC,
+    &notes::DIRECTIVES_SPEC,
     &documents::SPEC,
     &genome_comparisons::SPEC,
+    &notes::LIST_SPEC,
     &pending::SPEC,
     &profiles::SPEC,
     &records::SPEC,
@@ -375,6 +379,9 @@ const V2_REGISTRY: &[&ToolSpec] = &[
     &wearables::SPEC,
     &genome_comparisons::SPEC,
     &family_records::SPEC,
+    &notes::LIST_SPEC,
+    &notes::GET_SPEC,
+    &notes::DIRECTIVES_SPEC,
 ];
 
 pub fn spec(name: &str) -> Option<&'static ToolSpec> {
@@ -404,11 +411,14 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
         "get_family_history" => family_records::get_family_history(call).await,
         "get_genome_findings" => genome::get_genome_findings(call).await,
         "get_health_status" => status::get_health_status(call).await,
+        "get_note" => notes::get_note(call).await,
         "get_source" => source::get_source(call).await,
         "get_timeline" => activity::get_timeline(call).await,
         "get_trend" => observations::get_trend(call).await,
         "get_wearables" => wearables::get_wearables(call).await,
+        "list_care_directives" => notes::list_care_directives(call).await,
         "list_genome_comparisons" => genome_comparisons::list_genome_comparisons(call).await,
+        "list_notes" => notes::list_notes(call).await,
         "list_pending_documents" => pending::list_pending_documents(call).await,
         "list_profiles" => profiles::list_profiles(call).await,
         "list_records" => records::list_records(call).await,
@@ -1230,6 +1240,22 @@ async fn run(
             &data,
             "documents",
             "doc_id",
+            &audit_record_handles,
+        ));
+    } else if spec.name == notes::LIST_SPEC.name {
+        e.resource_type = Some("note".into());
+        e.resource_ids = Some(v2_contract::returned_ids(&data, "notes", "id", &audit_record_handles));
+    } else if spec.name == notes::GET_SPEC.name {
+        // One note, and only when the answer still carries it.
+        e.resource_type = Some("note".into());
+        let shown = json!({"notes": data.get("note").into_iter().cloned().collect::<Vec<_>>()});
+        e.resource_ids = Some(v2_contract::returned_ids(&shown, "notes", "id", &audit_record_handles));
+    } else if spec.name == notes::DIRECTIVES_SPEC.name {
+        e.resource_type = Some("care_directive".into());
+        e.resource_ids = Some(v2_contract::returned_ids(
+            &data,
+            "directives",
+            "id",
             &audit_record_handles,
         ));
     } else if let Some((kind, ids)) = audit_resources {
