@@ -6,6 +6,7 @@
 	// redirect URI, PKCE and the resource. Every profile and every requested scope is a checkbox in plain
 	// words; nothing is pre-checked beyond read:summary, and no profile is. Approving needs step-up.
 	import '#lib/components/pages2/pages2.css';
+	import { action } from '#lib/logic/people_actions';
 	import { onDestroy } from 'svelte';
 	import { page } from '$app/state';
 	import { approveOAuth, denyOAuth, getOAuthRequest, type IdentityMode, type OAuthRequestOut } from '#lib/api/inbox';
@@ -95,9 +96,13 @@
 		busy = true;
 		error = null;
 		try {
-			const r = await withStepUp(() =>
-				approveOAuth(id, { scopes: scopes as Scope[], profile_ids: profiles, default_profile: profiles[0], identity_mode: identity, days })
-			);
+			const decision = action(profiles[0], id, {
+				scopes: scopes as Scope[], profile_ids: profiles, default_profile: profiles[0], identity_mode: identity, days
+			}, (body, _, request) => {
+				if (!alive || request !== id) throw new Error(t('i2_cancelled'));
+				return approveOAuth(request, body);
+			});
+			const r = await withStepUp(decision);
 			if (alive) location.href = r.redirect;
 		} catch (err) {
 			error = errText(err);
@@ -156,7 +161,7 @@
 			</div>
 			<div class="note">{t('fu_oa_cimd_d')} {tf('fu_oa_back', { host: redirectHost })}</div>
 
-			<fieldset class="fs">
+			<fieldset disabled={busy} class="fs">
 				<legend>{t('fu_oa_profiles')}</legend>
 				{#each shownProfiles as p (p.id)}
 					<label class="ck"><input type="checkbox" value={p.id} bind:group={profiles} /> {p.display_name}</label>
@@ -165,7 +170,7 @@
 				{/each}
 			</fieldset>
 
-			<fieldset class="fs col">
+			<fieldset disabled={busy} class="fs col">
 				<legend>{t('fu_oa_scopes')}</legend>
 				{#each shownScopes as s (scopeOf(s))}
 					<label class="ck">
@@ -176,10 +181,10 @@
 			</fieldset>
 
 			<div class="p2row">
-				<label>{t('i2_tok_days')}<input autocomplete="off" class="p2in num" type="number" min="1" max={r.max_days ?? 365} required bind:value={days} style="width:90px" /></label>
+				<label>{t('i2_tok_days')}<input disabled={busy} autocomplete="off" class="p2in num" type="number" min="1" max={r.max_days ?? 365} required bind:value={days} style="width:90px" /></label>
 				<label
 					>{t('i2_tok_identity')}
-					<select class="p2in" bind:value={identity}>
+					<select class="p2in" disabled={busy} bind:value={identity}>
 						<option value="pseudonymous">{t('i2_id_pseudonymous')}</option>
 						<option value="minimal">{t('i2_id_minimal')}</option>
 						<option value="full">{t('i2_id_full')}</option>

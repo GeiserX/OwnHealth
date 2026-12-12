@@ -6,6 +6,7 @@
 	// until the app finds no session (a logout, an expired login), so another tab of the same login
 	// leaves it closed and the next login opens it again. Only owners get notices, so nobody else reads
 	// them. Only the newest load for the person signed in shows (noticeLoader).
+	import { action } from '#lib/logic/people_actions';
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { getNotices, readNotices } from '#lib/api/breakglass';
 	import type { Notices } from '#lib/api/types';
@@ -67,7 +68,7 @@
 
 	onMount(() => {
 		const onVisible = () => {
-			if (document.visibilityState === 'visible' && user && Date.now() - lastLoad > REFRESH_MS) load();
+			if (document.visibilityState === 'visible' && user && !busy && Date.now() - lastLoad >= REFRESH_MS) load();
 		};
 		const onFocus = (e: FocusEvent) => {
 			readFocus = !!readBtn && e.target === readBtn;
@@ -76,10 +77,12 @@
 		const onDown = (e: PointerEvent) => {
 			if (view.open && root && e.target instanceof Node && !root.contains(e.target)) view.open = false;
 		};
+		const timer = setInterval(onVisible, REFRESH_MS);
 		document.addEventListener('visibilitychange', onVisible);
 		document.addEventListener('pointerdown', onDown);
 		document.addEventListener('focusin', onFocus);
 		return () => {
+			clearInterval(timer);
 			document.removeEventListener('visibilitychange', onVisible);
 			document.removeEventListener('pointerdown', onDown);
 			document.removeEventListener('focusin', onFocus);
@@ -98,9 +101,12 @@
 		btn?.focus();
 	}
 	async function readAll() {
+		if (!data || busy) return;
+		const ids = data.unread_ids ?? data.items.filter(n => !n.read_at).map(n => n.id);
+		const mark = action(user, 'notices', { ids }, body => readNotices(body.ids));
 		busy = true;
 		try {
-			await readNotices();
+			await mark();
 			await load();
 		} catch (e) {
 			view.error = e;

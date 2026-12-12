@@ -2,6 +2,8 @@
 import type { Table } from './langs.ts';
 
 export const pt: Table = {
+	people_claim: "{who} será titular do perfil existente {profile}.",
+	people_stale: "Alguém alterou este perfil. Confere os dados atuais antes de guardar novamente.",
 	// ---- Care plans ----
 	cp_nav: "Planos de cuidados",
 	cp_appointments: "Consultas",

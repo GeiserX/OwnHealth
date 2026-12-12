@@ -274,6 +274,7 @@ async fn put_settings(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
 
 #[derive(Debug, Deserialize)]
 struct RelativeIn {
+    request_id: Option<Uuid>,
     display_name: String,
     role: String,
     #[serde(default)]
@@ -309,6 +310,37 @@ async fn add_relative(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
         return Err(ApiError::unauthenticated().into());
     };
     let mut tx = rt.pool.begin().await?;
+    // The existing append-only creation event is the receipt. Serialize retries by creator.
+    // Store only the random request ID, never a name, birth date or hash of those fields.
+    if let Some(key) = body.request_id {
+        sqlx::query("select id from app_user where id = $1 for update")
+            .bind(uid)
+            .execute(&mut *tx)
+            .await?;
+        let previous: Option<Uuid> = sqlx::query_scalar(
+            "select profile_id from audit_event where actor_id = $1 and tool = 'POST /api/household/profiles' \
+             and resource_type = 'creation_request' and resource_ids = array[$2::text] limit 1",
+        )
+        .bind(uid)
+        .bind(key.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(pid) = previous {
+            let perm = manage(&mut tx, &p, &pid.to_string()).await?;
+            let current = perm.profile;
+            if current.household_id != household_id
+                || body.role != "guardian"
+                || current.display_name != body.display_name.trim()
+                || current.relationship != body.relationship
+                || current.birth_date != birth
+                || current.sex_at_birth != body.sex_at_birth
+                || current.country != country
+            {
+                return Err(stale_edit());
+            }
+            return Ok(answer(StatusCode::CREATED, json!({"id": pid, "slug": current.slug}), &[]));
+        }
+    }
     let (pid, slug) = household::add_relative(
         &mut tx,
         &household::RelativeIn {
@@ -329,6 +361,8 @@ async fn add_relative(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
         &mut tx,
         &p,
         Audit {
+            resource_type: body.request_id.map(|_| "creation_request"),
+            resource_ids: body.request_id.map(|key| vec![key.to_string()]),
             args_summary: Some(format!("create;role={}", body.role)),
             ..Audit::new("grant_change", "POST /api/household/profiles", Some(pid))
         },
@@ -595,6 +629,7 @@ async fn delete_grant(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
 
 #[derive(Debug, Deserialize)]
 struct IdentityIn {
+    expected: Option<IdentitySnapshot>,
     display_name: String,
     #[serde(default)]
     birth_date: Option<String>,
@@ -604,6 +639,34 @@ struct IdentityIn {
     country: Option<String>,
     #[serde(default)]
     deceased: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IdentitySnapshot {
+    display_name: String,
+    birth_date: Option<NaiveDate>,
+    sex_at_birth: Option<String>,
+    country: Option<String>,
+    deceased: bool,
+}
+
+fn stale_edit() -> Fail {
+    detail(
+        StatusCode::CONFLICT,
+        "stale_edit",
+        "This profile changed. Review the current values before saving again.",
+    )
+}
+
+/// Compare with the values that populated the editor under the same lock as the write.
+/// A claim can change management rights while the caller waits for this lock.
+async fn locked_profile(conn: &mut PgConnection, p: &Principal, profile: &str) -> R<Permission> {
+    let found = manage(conn, p, profile).await?;
+    sqlx::query("select id from profile where id = $1 for update")
+        .bind(found.profile.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    manage(conn, p, &found.profile.id.to_string()).await
 }
 
 /// Whether `profile_id` has a non-retracted genome dataset (whose uploaded facts document is also
@@ -651,15 +714,18 @@ async fn put_identity(
     .done()?;
     person_fields(birth, body.country.as_deref())?;
     let mut tx = rt.pool.begin().await?;
-    let found = manage(&mut tx, &p, &profile).await?;
-    // the birth date and deceased flag as they are now, under the row lock that set_identity takes again
-    let (born, was_deceased): (Option<NaiveDate>, bool) =
-        sqlx::query_as("select birth_date, deceased from profile where id = $1 for update")
-            .bind(found.profile.id)
-            .fetch_one(&mut *tx)
-            .await?;
-    // a claim that committed while this waited on the lock ends a guardian's right: ask again
-    let perm = manage(&mut tx, &p, &profile).await?;
+    let perm = locked_profile(&mut tx, &p, &profile).await?;
+    let current = &perm.profile;
+    let (born, was_deceased) = (current.birth_date, current.deceased);
+    if let Some(saved) = body.expected
+        && (saved.display_name != current.display_name
+            || saved.birth_date != born
+            || saved.sex_at_birth != current.sex_at_birth
+            || saved.country != current.country
+            || saved.deceased != was_deceased)
+    {
+        return Err(stale_edit());
+    }
     let today = ownhealth_core::access::today();
     let aom = majority(&mut tx, perm.profile.household_id).await?;
     let with = |birth_date: Option<NaiveDate>| {
@@ -750,6 +816,7 @@ async fn put_identity(
 
 #[derive(Debug, Deserialize)]
 struct LocksIn {
+    expected_locks: Option<Vec<String>>,
     locks: Vec<String>,
 }
 
@@ -761,7 +828,12 @@ async fn put_locks(
     Body(body): Body<LocksIn>,
 ) -> R {
     let mut tx = rt.pool.begin().await?;
-    let perm = manage(&mut tx, &p, &profile).await?;
+    let perm = locked_profile(&mut tx, &p, &profile).await?;
+    if let Some(previous) = body.expected_locks
+        && scope_set(previous) != perm.profile.locks()
+    {
+        return Err(stale_edit());
+    }
     let new = scope_set(&body.locks);
     let unknown: Scopes = new.difference(&all_scopes()).cloned().collect();
     if !unknown.is_empty() {

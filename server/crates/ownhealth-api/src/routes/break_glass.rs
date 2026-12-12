@@ -535,7 +535,7 @@ struct ListedRow {
 /// The caller's unread count, the use counts and the listed notices, as one row of one statement (one
 /// snapshot), each part once.
 type Notices = (
-    i64,
+    Vec<Uuid>,
     sqlx::types::Json<Vec<UsesRow>>,
     sqlx::types::Json<Vec<IceRow>>,
     sqlx::types::Json<Vec<ListedRow>>,
@@ -551,7 +551,7 @@ async fn notices(State(rt): State<Runtime>, caller: Caller) -> R {
              select id from notification_outbox where user_id = $1 and read_at is null
              and kind not in ('break_glass.use', 'ice.access')
          ),
-         unread as (select count(*) as n from notification_outbox where user_id = $1 and read_at is null),
+         unread as (select array(select id from notification_outbox where user_id = $1 and read_at is null) as n),
          counted as (
              select request_id, count(*) as n, count(*) filter (where read_at is null) as unread,
                     max(created_at) as last_at
@@ -631,7 +631,7 @@ async fn notices(State(rt): State<Runtime>, caller: Caller) -> R {
                    "created_at": pydantic_datetime_utc(&n.created_at), "read_at": ts(&n.read_at)})
         })
         .collect();
-    ok(json!({"items": items, "uses": uses, "ice": ice, "unread": unread}))
+    ok(json!({"items": items, "uses": uses, "ice": ice, "unread": unread.len(), "unread_ids": unread}))
 }
 
 #[derive(Deserialize)]

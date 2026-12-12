@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { action } from '#lib/logic/people_actions';
 	import { appForm } from '#lib/actions/appForm';
 	// Family (mockup screen #family): the household's profiles, the profile switcher and the grant matrix.
 	// Profiles come from GET /me; the full matrix from GET /household (lane G). Pedigree and hints are
@@ -55,7 +56,7 @@
 	const blankRelative = { display_name: '', relationship: 'child', birth_date: '', sex_at_birth: '' };
 	let nr = $state({ ...blankRelative, role: 'guardian', country: 'ES' });
 	let inv = $state({ display_name: '', locale: i18n.lang, claim_profile: '' });
-	let invited = $state<{ name: string; url: string; code: string; days: number } | null>(null);
+	let invited = $state<{ claim: string; name: string; url: string; code: string; days: number } | null>(null);
 	// null: not tried yet; false: the browser refused the clipboard and the link is selected instead.
 	let copied = $state<boolean | null>(null);
 	let urlEl: HTMLElement | undefined = $state();
@@ -73,36 +74,70 @@
 			busy = false;
 		}
 	}
+	let created = $state<{ id: string; slug: string } | null>(null);
+	let pending: { input: string; id: string } | null = null;
+	async function showCreated() {
+		if (!created) return;
+		const id = created.id;
+		busy = true;
+		try {
+			const fresh = await refreshSession(getMe);
+			const person = fresh?.profiles.find(p => p.id === id);
+			if (!person || !setProfile(person.slug)) return;
+			created = null;
+		} catch {
+			// The POST committed. Keep its receipt and offer only a read retry.
+		} finally {
+			busy = false;
+		}
+	}
 	function saveRelative(e: SubmitEvent) {
 		e.preventDefault();
+		if (busy || created) return;
+		const body: RelativeIn = {
+			display_name: nr.display_name.trim(),
+			role: nr.role as RelativeIn['role'],
+			relationship: nr.relationship as RelativeIn['relationship'],
+			birth_date: nr.birth_date || null,
+			sex_at_birth: (nr.sex_at_birth || null) as RelativeIn['sex_at_birth'],
+			country: nr.country.trim().toUpperCase() || null
+		};
+		const input = JSON.stringify(body);
+		if (pending?.input !== input) {
+			// getRandomValues also works on the supported plain HTTP LAN setup.
+			const bytes = crypto.getRandomValues(new Uint8Array(16));
+			pending = { input, id: Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('') };
+		}
+		const send = action(me?.household.id ?? '', 'relative', { ...body, request_id: pending.id }, addRelative);
 		act('relative', async () => {
-			const body: RelativeIn = {
-				display_name: nr.display_name.trim(),
-				role: nr.role as RelativeIn['role'],
-				relationship: nr.relationship as RelativeIn['relationship'],
-				birth_date: nr.birth_date || null,
-				sex_at_birth: (nr.sex_at_birth || null) as RelativeIn['sex_at_birth'],
-				country: nr.country.trim().toUpperCase() || null
-			};
-			const made = await addRelative(body);
-			await refreshSession(getMe);
-			setProfile(made.slug);
-			load();
+			created = await send();
+			pending = null;
 			form = '';
 			nr = { ...nr, ...blankRelative };
+			await showCreated();
 		});
 	}
+	const claimLabel = (p: Household['profiles'][number]) => p.display_name + ' · ' + p.slug;
+	let transfer = $state<{ text: string; submit: () => void } | null>(null);
 	function sendInvite(e: SubmitEvent) {
 		e.preventDefault();
-		act('invite', async () => {
-			const name = inv.display_name.trim();
-			const r = await inviteMember({ display_name: name, locale: inv.locale, claim_profile: inv.claim_profile || null });
-			invited = { name, url: r.url, code: r.code, days: r.expires_in_days };
+		if (busy || transfer) return;
+		const name = inv.display_name.trim();
+		const person = unclaimed.find(p => p.slug === inv.claim_profile);
+		if (inv.claim_profile && !person) return;
+		const claim = person ? claimLabel(person) : '';
+		const send = action(person?.id ?? '', 'invite', {
+			display_name: name, locale: inv.locale, claim_profile: person?.slug ?? null
+		}, inviteMember);
+		const submit = () => act('invite', async () => {
+			const r = await send();
+			invited = { claim, name, url: r.url, code: r.code, days: r.expires_in_days };
 			copied = null;
 			load();
-			form = '';
-			inv = { ...inv, display_name: '', claim_profile: '' };
+			closeForm();
 		});
+		if (claim) transfer = { text: tf('people_claim', { who: name, profile: claim }), submit };
+		else submit();
 	}
 	async function copy(text: string) {
 		// No clipboard on a plain-HTTP LAN address: only a write that succeeded says "Copied"; otherwise
@@ -112,6 +147,8 @@
 	const otherOrigin = $derived(invited ? foreignOrigin(invited.url, typeof location === 'undefined' ? '' : location.origin) : null);
 	const sameName = $derived(nameTaken(nr.display_name, hh.data?.profiles ?? profiles));
 	const closeForm = () => {
+		transfer = null;
+		inv = { display_name: '', locale: i18n.lang, claim_profile: '' };
 		form = '';
 		error = null;
 	};
@@ -139,6 +176,7 @@
 		return s.sensitive ? `${list} ${t('xfer_what_sens')}` : list;
 	}
 	function inviteToTakeOver(p: HhProfile) {
+		closeForm();
 		inv = { ...inv, display_name: p.display_name, claim_profile: p.slug };
 		form = 'invite';
 		error = null;
@@ -162,12 +200,15 @@
 		{#if me}<div class="sub">{tp('h1_fam_sub', cols.length, { hh: me.household.name })}</div>{/if}
 	</div>
 	<div class="right">
-		<button class="btn" onclick={() => (form === 'relative' ? closeForm() : ((form = 'relative'), (error = null)))} aria-expanded={form === 'relative'}>{t('fm_add')}</button>
-		<button class="btn pri" onclick={() => (form === 'invite' ? closeForm() : ((form = 'invite'), (error = null)))} aria-expanded={form === 'invite'} disabled={!canInvite} aria-describedby={canInvite ? undefined : 'fm-inv-why'}>{t('fm_invite')}</button>
+		<button class="btn" disabled={busy || !!created} onclick={() => { const open = form !== 'relative'; closeForm(); if (open) form = 'relative'; }} aria-expanded={form === 'relative'}>{t('fm_add')}</button>
+		<button class="btn pri" onclick={() => { const open = form !== 'invite'; closeForm(); if (open) form = 'invite'; }} aria-expanded={form === 'invite'} disabled={busy || !canInvite} aria-describedby={canInvite ? undefined : 'fm-inv-why'}>{t('fm_invite')}</button>
 		{#if !canInvite && me}<span class="dim" id="fm-inv-why" style="font-size:11.5px;flex-basis:100%;text-align:right">{t('fm_inv_owner')}</span>{/if}
 	</div>
 </div>
 
+{#if created && !busy}
+	<div class="card" role="status">{created.slug} · {t('pid_me_stale')} <button class="btn" onclick={showCreated}>{t('retry')}</button></div>
+{/if}
 {#if form === 'relative'}
 	<form use:appForm class="card p2form" style="margin-bottom:12px" onsubmit={saveRelative} aria-labelledby="fm-rel-h" use:focusOnOpen={{ oncancel: closeForm }}>
 		<h3 id="fm-rel-h">{t('fm_add')}<span class="r">{t('fm_add_d')}</span></h3>
@@ -207,27 +248,32 @@
 	<form use:appForm class="card p2form" style="margin-bottom:12px" onsubmit={sendInvite} aria-labelledby="fm-inv-h" use:focusOnOpen={{ oncancel: closeForm }}>
 		<h3 id="fm-inv-h">{t('fm_invite')}<span class="r">{t('fm_inv_d')}</span></h3>
 		<div class="p2row">
-			<label style="flex:1;min-width:180px">{t('fm_name')}<input autocomplete="off" class="p2in" bind:value={inv.display_name} required maxlength="80" /></label>
+			<label style="flex:1;min-width:180px">{t('fm_name')}<input autocomplete="off" class="p2in" disabled={busy || !!transfer} bind:value={inv.display_name} required maxlength="80" /></label>
 			<label>{t('fm_lang')}
-				<select class="p2in" bind:value={inv.locale}>{#each LANGS as l (l.code)}<option value={l.code}>{l.name}</option>{/each}</select>
+				<select class="p2in" disabled={busy || !!transfer} bind:value={inv.locale}>{#each LANGS as l (l.code)}<option value={l.code}>{l.name}</option>{/each}</select>
 			</label>
 			<label>{t('fm_claim')}
-				<select class="p2in" bind:value={inv.claim_profile}>
+				<select class="p2in" disabled={busy || !!transfer} bind:value={inv.claim_profile}>
 					{#if isOwner}<option value="">{t('fm_claim_none')}</option>{/if}
-					{#each unclaimed as p (p.slug)}<option value={p.slug}>{p.display_name}</option>{/each}
+					{#each unclaimed as p (p.slug)}<option value={p.slug}>{claimLabel(p)}</option>{/each}
 				</select>
 			</label>
 		</div>
 		<div class="note">{t('fm_claim_d')}</div>
 		{#if error?.where === 'invite'}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
+		{#if transfer}
+			<ConfirmRow text={transfer.text} confirmLabel={t('fm_inv_make')} {busy} onconfirm={transfer.submit} oncancel={() => (transfer = null)} />
+		{:else}
 		<div class="p2row"><button class="btn pri" type="submit" disabled={busy}>{t('fm_inv_make')}</button><button class="btn" type="button" onclick={closeForm}>{t('i2_cancel')}</button></div>
+		{/if}
 	</form>
 {/if}
 
 {#if invited}
 	<section class="card p2form" style="margin-bottom:12px" aria-live="polite">
 		<h3>{tf('fm_inv_done', { name: invited.name })}<span class="r">{tf('fm_inv_exp', { n: invited.days })}</span></h3>
-		<div class="p2secret" data-testid="invite-url" bind:this={urlEl}>{invited.url}</div>
+		{#if invited.claim}<div class="note">{tf('people_claim', { who: invited.name, profile: invited.claim })}</div>{/if}
+		<div class="p2secret"  data-testid="invite-url" bind:this={urlEl}>{invited.url}</div>
 		{#if otherOrigin}<div class="note" style="color:var(--watch)">{tf('fm_inv_origin', { origin: otherOrigin })}</div>{/if}
 		<div class="muted" style="font-size:12px">{t('fm_inv_code')} <span class="mono" data-testid="invite-code">{invited.code}</span></div>
 		<div class="note" style="color:var(--watch)">{t('fm_inv_once')}</div>

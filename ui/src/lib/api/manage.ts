@@ -85,6 +85,7 @@ export const setSessionReportConsent = (enabled: boolean) => put<{ enabled: bool
 export const getHousehold = () => get<Household>('/household');
 // People (backend api/family.py): a profile without a login, an invite for a new login, deleting a profile.
 export type RelativeIn = {
+	request_id?: Uuid;
 	display_name: string;
 	role: 'guardian';
 	relationship?: Relationship | null;
@@ -137,7 +138,7 @@ export const addAlias = (body: { profile: string; alias: string; alias_group: st
 export const deleteGrant = (userId: Uuid, profile: string) =>
 	request<{ ok: true }>('DELETE', '/grants', { query: { user_id: userId, profile } });
 export const putGrant = (body: { user_id: Uuid; profile: string; role: Role; categories?: Scope[] | null; expires_at?: string | null }) => put<{ ok: true }>('/grants', body);
-export const putLocks = (profile: string, locks: Scope[]) => put<{ ok: true; locks: Scope[] }>(`${p(profile)}/locks`, { locks });
+export const putLocks = (profile: string, locks: Scope[], expected_locks: Scope[]) => put<{ ok: true; locks: Scope[] }>(`${p(profile)}/locks`, { locks, expected_locks });
 export const putSensitive = (profile: string, body: { ui?: boolean; agents?: boolean }) =>
 	put<{ ok: true; ui: boolean; agents: boolean }>(`${p(profile)}/sensitive`, body);
 

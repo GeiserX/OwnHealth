@@ -2,6 +2,8 @@
 import type { Table } from './langs.ts';
 
 export const de: Table = {
+	people_claim: "{who} übernimmt das vorhandene Profil {profile}.",
+	people_stale: "Dieses Profil wurde geändert. Prüfe die aktuellen Angaben, bevor du erneut speicherst.",
 	// ---- Care plans ----
 	cp_nav: "Versorgungspläne",
 	cp_appointments: "Termine",

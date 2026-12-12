@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { action, changeRole, identity, reapply } from '#lib/logic/people_actions';
+	import { lapsed } from '#lib/logic/transfer';
 	import { appForm } from '#lib/actions/appForm';
 	// Settings: your passkeys and recovery codes, and for each profile you manage its personal details
 	// (name, birth date, sex at birth, country), its locks, the two sensitive-genome switches, and who has
@@ -58,9 +60,9 @@
 	const loadAll = () => {
 		auth.run(getAuthState);
 		keys.run(async () => (await listPasskeys()).items);
-		hh.run(getHousehold);
+		return hh.run(getHousehold);
 	};
-	$effect(loadAll);
+	$effect(() => { void loadAll(); });
 
 	function changeAccess(slug: string, write: () => Promise<unknown>) {
 		return act(slug, async () => {
@@ -75,11 +77,11 @@
 		try {
 			await withStepUp(fn);
 			confirming = null;
-			if (reload) loadAll();
+			if (reload) await loadAll();
 		} catch (e) {
-			error = { where, text: errText(e), raw: errRaw(e) };
+			error = { where, text: e instanceof ApiError && e.code === 'stale_edit' ? t('people_stale') : errText(e), raw: errRaw(e) };
 			// The grant select shows what was picked, not g.role; reload so it matches the server again.
-			if (reload) loadAll();
+			if (reload) await loadAll();
 		} finally {
 			busy = false;
 		}
@@ -115,9 +117,9 @@
 	const freeProfiles = $derived(managed.filter((p) => ng.user_id && !hasGrant(ng.user_id, p.slug)));
 	function addGrant(e: SubmitEvent) {
 		e.preventDefault();
-		const body = { ...ng };
+		const send = action(ng.profile, ng.user_id, ng, putGrant);
 		act('grants', async () => {
-			await putGrant(body);
+			await send();
 			ng = { user_id: '', profile: '', role: 'viewer' };
 		});
 	}
@@ -178,7 +180,11 @@
 	const idSameName = $derived(
 		editing !== null && nameTaken(idf.display_name, (hh.data?.profiles ?? []).filter((x) => x.slug !== editing))
 	);
+	let original = $state<ReturnType<typeof identity>>();
+	let conflict = $state<ReturnType<typeof identity>>();
 	function editIdentity(p: HhProfile) {
+		original = identity(p);
+		conflict = undefined;
 		idf = { display_name: p.display_name, birth_date: p.birth_date ?? '', sex_at_birth: p.sex_at_birth ?? '', country: p.country ?? '', deceased: !!p.deceased };
 		savedFor = null;
 		idError = null;
@@ -202,17 +208,21 @@
 			return;
 		}
 		idError = null;
+		if (!original || busy) return;
+		const expected = original;
+		const submitted = {
+			display_name: idf.display_name.trim(),
+			birth_date: idf.birth_date || null,
+			sex_at_birth: (idf.sex_at_birth || null) as HhProfile['sex_at_birth'],
+			country: idf.country.trim().toUpperCase() || null,
+			deceased: idf.deceased
+		};
+		const save = action(slug, 'identity', { ...submitted, expected }, (body, profile) =>
+			put<{ ok: true; slug: string; changed: string[] }>(`${profilePath(profile)}/identity`, body)
+		);
 		busy = true;
 		try {
-			const r = await withStepUp(() =>
-				put<{ ok: true; slug: string; changed: string[] }>(`${profilePath(slug)}/identity`, {
-					display_name: idf.display_name.trim(),
-					birth_date: idf.birth_date || null,
-					sex_at_birth: (idf.sex_at_birth || null) as 'female' | 'male' | 'unknown' | null,
-					country: idf.country.trim().toUpperCase() || null,
-					deceased: idf.deceased
-				})
-			);
+			const r = await withStepUp(save);
 			editing = null;
 			// the Edit button that takes the focus back is disabled while busy; after a change it stays
 			// disabled until both the household and /me reload, so a second save cannot overlap
@@ -231,6 +241,17 @@
 			// a minor's birth date cannot lift the minor rule, and a child of age who has not claimed her
 			// profile keeps an adult's date: the server's own words are English only
 			const code = err instanceof ApiError ? err.code : '';
+			if (code === 'stale_edit') {
+				await hh.run(getHousehold);
+				const current = hh.data?.profiles.find(p => p.slug === slug);
+				if (current && editing === slug) {
+					conflict = original = identity(current);
+					const next = reapply(expected, submitted, original);
+					idf = { ...next, birth_date: next.birth_date ?? '', sex_at_birth: next.sex_at_birth ?? '', country: next.country ?? '' };
+				}
+				idError = { slug, text: t('people_stale'), raw: errRaw(err) };
+				return;
+			}
 			const text = code === 'minor' ? t('pid_minor') : code === 'of_age' ? t('pid_of_age') : errText(err);
 			idError = { slug, text, raw: errRaw(err) };
 		} finally {
@@ -241,7 +262,7 @@
 	const today = todayIso();
 	function toggleLock(slug: string, locks: Scope[], s: Scope, on: boolean) {
 		const next = on ? [...locks, s] : locks.filter((x) => x !== s);
-		changeAccess(slug, () => putLocks(slug, next));
+		changeAccess(slug, action(slug, 'locks', { next, locks }, (body, profile) => putLocks(profile, body.next, body.locks)));
 	}
 </script>
 
@@ -336,7 +357,7 @@
 								<td data-label={t('i2_person')}>{member(g.user_id)}</td>
 								<td data-label={t('profile')}>{profileName(g.profile)} <span class="dim mono" style="font-size:10.5px">{g.profile}</span></td>
 								<td data-label={t('i2_role')}>
-									<select class="p2in" value={g.role} aria-label="{t('i2_role')} {member(g.user_id)} · {profileName(g.profile)}" disabled={busy} onchange={(e) => act('grants', () => putGrant({ user_id: g.user_id, profile: g.profile, role: (e.currentTarget as HTMLSelectElement).value as Role }))}>
+									<select class="p2in" value={g.role} aria-label="{t('i2_role')} {member(g.user_id)} · {profileName(g.profile)}" disabled={busy || lapsed(g.expires_at)} onchange={(e) => act('grants', action(g.profile, g.user_id, changeRole(g, e.currentTarget.value as Role), putGrant))}>
 										{#each ROLES as r (r)}<option value={r}>{t('r_' + r)}</option>{/each}
 									</select>
 								</td>
@@ -416,6 +437,9 @@
 						</div>
 						<label class="check"><input type="checkbox" bind:checked={idf.deceased} /> {t('fam_deceased')}</label>
 						<div class="note">{tf('pid_slug', { slug: p.slug })} {t('pid_not_rechecked')}</div>
+						{#if conflict}
+							<div class="note">{conflict.display_name} · {day(conflict.birth_date)} · {sexWord(conflict.sex_at_birth)} · {conflict.country ?? '—'} · {t('fam_deceased')} {t(conflict.deceased ? 'i2_on' : 'i2_off')}</div>
+						{/if}
 						{#if idError?.slug === p.slug}<div class="p2err" role="alert" title={idError.raw}>{idError.text}</div>{/if}
 						<div class="p2row">
 							<button class="btn sm" type="button" onclick={() => (editing = null)}>{t('i2_cancel')}</button>
@@ -441,11 +465,11 @@
 				{/if}
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('i2_sensitive')}</div>
 				<div class="set">
-					<Switch on={p.genome_sensitive_ui} label="{t('i2_sens_ui')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_ui)} onchange={(on) => changeAccess(p.slug, () => putSensitive(p.slug, { ui: on }))} />
+					<Switch on={p.genome_sensitive_ui} label="{t('i2_sens_ui')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_ui)} onchange={(on) => changeAccess(p.slug, action(p.slug, 'sensitive', { ui: on }, (body, profile) => putSensitive(profile, body)))} />
 					<div style="flex:1;min-width:0"><div>{t('i2_sens_ui')}</div><div class="dim" style="font-size:11px">{t('i2_sens_ui_d')}</div></div>
 				</div>
 				<div class="set">
-					<Switch on={!!p.genome_sensitive_agents} label="{t('i2_sens_ag')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_agents)} onchange={(on) => changeAccess(p.slug, () => putSensitive(p.slug, { agents: on }))} />
+					<Switch on={!!p.genome_sensitive_agents} label="{t('i2_sens_ag')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_agents)} onchange={(on) => changeAccess(p.slug, action(p.slug, 'sensitive', { agents: on }, (body, profile) => putSensitive(profile, body)))} />
 					<div style="flex:1;min-width:0"><div>{t('i2_sens_ag')}</div><div class="dim" style="font-size:11px">{t('i2_sens_ag_d')}</div></div>
 				</div>
 				{#if p.is_minor}<div class="note">{t('i2_minor_d')}</div>{/if}

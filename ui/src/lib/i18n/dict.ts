@@ -3,6 +3,8 @@
 
 export const dict = {
 	en: {
+		people_claim: "{who} will own the existing profile {profile}.",
+		people_stale: "Someone changed this profile. Review the current details below before saving again.",
 		// ---- Care plans ----
 		cp_nav: "Care plans",
 		cp_appointments: "Appointments",
@@ -2818,6 +2820,8 @@ export const dict = {
 		fu_mon_token_d: "A token an uptime monitor (Uptime Kuma or similar) uses to read whether this inbox works. It reads nothing else.",
 	},
 	es: {
+		people_claim: "{who} será titular del perfil existente {profile}.",
+		people_stale: "Otra persona ha cambiado este perfil. Revisa los datos actuales antes de volver a guardar.",
 		// ---- Care plans ----
 		cp_nav: "Planes de cuidado",
 		cp_appointments: "Citas",

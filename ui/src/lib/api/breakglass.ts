@@ -40,5 +40,5 @@ export const askBreakGlass = (profile: string, reason: string) =>
 
 /** The caller's notices and unread count. */
 export const getNotices = () => get<Notices>('/notifications');
-/** Mark the named notices read, or every one when `ids` is left out. */
-export const readNotices = (ids?: Uuid[]) => post<{ read: number }>('/notifications/read', ids ? { ids } : {});
+/** Mark only the named notices read. */
+export const readNotices = (ids: Uuid[]) => post<{ read: number }>('/notifications/read', { ids });

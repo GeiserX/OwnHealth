@@ -615,3 +615,50 @@ async fn only_an_owner_invites_a_member() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_locks_reject_a_stale_replacement() -> R {
+    let env = Env::new(true).await?;
+    let mut c = env.as_user(env.user("alex")).await?;
+    let path = "/api/profiles/alex/locks";
+    let first = json!({"locks":["read:labs"],"expected_locks":[]});
+    assert_eq!(c.put(path, &first).await?.status, StatusCode::OK);
+    let second = json!({"locks":["read:records"],"expected_locks":[]});
+    assert_eq!(c.put(path, &second).await?.status, StatusCode::CONFLICT);
+    let both = json!({"locks":["read:labs","read:records"],"expected_locks":["read:labs"]});
+    assert_eq!(c.put(path, &both).await?.status, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_relative_retry_returns_the_same_profile() -> R {
+    let env = Env::new(true).await?;
+    let mut c = env.as_user(env.user("alex")).await?;
+    let path = "/api/household/profiles";
+    let mut body = json!({"display_name":"Noa Demo","role":"guardian","request_id":Uuid::new_v4()});
+    let first = c.post(path, &body).await?;
+    assert_eq!(first.status, StatusCode::CREATED);
+    assert_eq!(c.post(path, &body).await?.json, first.json);
+    body["display_name"] = json!("Other Demo");
+    assert_eq!(c.post(path, &body).await?.status, StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_identity_cannot_undo_another_edit() -> R {
+    let env = Env::new(true).await?;
+    let mut c = env.as_user(env.user("alex")).await?;
+    let path = "/api/profiles/alex/identity";
+    let household = c.get("/api/household").await?.json;
+    let alex = &household["profiles"][0];
+    let original = json!({"display_name":alex["display_name"],"birth_date":alex["birth_date"],
+        "sex_at_birth":alex["sex_at_birth"],"country":alex["country"],"deceased":false});
+    let mut body = original.clone();
+    body["expected"] = original;
+    body["deceased"] = json!(true);
+    assert_eq!(c.put(path, &body).await?.status, StatusCode::OK);
+    body["display_name"] = json!("Updated Demo");
+    body["deceased"] = json!(false);
+    assert_eq!(c.put(path, &body).await?.status, StatusCode::CONFLICT);
+    Ok(())
+}

@@ -1144,6 +1144,7 @@ export interface NoticeIce {
  * read count of each request that is in the list or has unread reads.
  */
 export interface Notices {
+	unread_ids?: Uuid[];
 	items: Notice[];
 	uses: NoticeUses[];
 	/** the opens of each profile's emergency card that is in the list or has unread opens */

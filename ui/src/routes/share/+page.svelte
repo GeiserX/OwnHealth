@@ -3,6 +3,7 @@
 	// the service worker; the person picks whose they are and sends them to /api/ingest/share. It also
 	// works as a plain file picker, so a phone without the share sheet can use it.
 	import '#lib/components/pages2/pages2.css';
+	import { reviewed } from '#lib/logic/reviewed';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { shareFiles } from '#lib/api/inbox';
@@ -57,16 +58,18 @@
 	const sendable = $derived(files.filter(shareAccepts));
 	async function send() {
 		if (!recipient || busy) return;
-		const batch = { id: recipient.id, slug: recipient.slug, name: recipient.display_name, files: [...files] };
+		// File bytes are immutable. Keep the original objects for queue removal by identity.
+		const batch = reviewed({ profile: recipient.id, target: recipient.slug, fields: { name: recipient.display_name } });
+		const submitted = Object.freeze([...files]);
 		busy = true;
 		error = null;
 		try {
-			const items = (await shareFiles(batch.slug, batch.files.filter(shareAccepts))).items;
-			const skipped = batch.files.filter((f) => !shareAccepts(f)).map((f) => ({ filename: f.name, outcome: 'unsupported' }));
-			results.push({ id: batch.id, name: batch.name, items: [...items, ...skipped] });
-			files = files.filter(f => !batch.files.includes(f));
+			const items = (await shareFiles(batch.target, submitted.filter(shareAccepts))).items;
+			const skipped = submitted.filter((f) => !shareAccepts(f)).map((f) => ({ filename: f.name, outcome: 'unsupported' }));
+			results.push({ id: batch.profile, name: batch.fields.name, items: [...items, ...skipped] });
+			files = files.filter(f => !submitted.includes(f));
 		} catch (e) {
-			error = { text: batch.name + ' · ' + errText(e), raw: errRaw(e) };
+			error = { text: batch.fields.name + ' · ' + errText(e), raw: errRaw(e) };
 		} finally {
 			busy = false;
 		}

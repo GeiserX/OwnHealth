@@ -1,0 +1,1 @@
+- Settings preserves grant restrictions and detects conflicting identity and lock edits. Family separates creating a profile from refreshing it. Verification, invitation, upload and notification actions use the choices you reviewed.

@@ -4313,3 +4313,29 @@ async fn a_timeline_records_emergency_use_only_for_the_events_it_returns() -> R 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_notices_leave_later_activity_unread() -> R {
+    let mut b = setup().await?;
+    let mut carmen = b.carmen().await?;
+    let request = b.open_for(b.carmen_id, &mut carmen, json!(["read:summary"])).await?;
+    let add = |count: i32| {
+        sqlx::query(
+            "insert into notification_outbox (user_id, profile_id, kind, request_id)
+             select $1, $2, 'break_glass.use', $3 from generate_series(1, $4)",
+        )
+        .bind(b.env.user("alex"))
+        .bind(b.alex_id())
+        .bind(request)
+        .bind(count)
+    };
+    add(201).execute(b.env.pool()).await?;
+    let before = b.alex.get("/api/notifications").await?.json;
+    add(1).execute(b.env.pool()).await?;
+    let body = json!({"ids":before["unread_ids"]});
+    let marked = b.alex.post("/api/notifications/read", &body).await?;
+    assert_eq!(marked.json["read"], before["unread"]);
+    let after = b.alex.get("/api/notifications").await?.json;
+    assert_eq!(after["unread"], 1);
+    Ok(())
+}
