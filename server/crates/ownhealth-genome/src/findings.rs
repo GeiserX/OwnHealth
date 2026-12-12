@@ -831,14 +831,12 @@ pub async fn collect_findings(
     conn: &mut PgConnection,
     profile_id: Uuid,
     gate: &Gate,
-    category: Option<&str>,
-    gene: Option<&str>,
-    min_evidence: &str,
-    as_of: Option<NaiveDate>,
-    known_at: Option<DateTime<Utc>>,
+    q: &crate::FindingsQuery<'_>,
 ) -> Result<Findings> {
-    // the store as it stood at the exact instant asked for, else at the end of the as_of day
-    let known_at = known_at.or_else(|| as_of_bound(as_of));
+    let category = q.category;
+    let gene = q.gene;
+    let min_evidence = q.min_evidence.unwrap_or("E2");
+    let known_at = q.known_at.or_else(|| as_of_bound(q.as_of));
     if !EVIDENCE.contains(&min_evidence) {
         return Err(Error::Invalid(format!(
             "min_evidence must be one of {}",
@@ -926,7 +924,7 @@ pub async fn collect_findings(
         shown.push(r);
     }
     shown.sort_by_key(sort_key);
-    let on = day_of(as_of);
+    let on = day_of(q.as_of);
     result.findings = shown
         .iter()
         .map(|r| {

@@ -423,13 +423,13 @@ fn parse_day(value: Option<&str>) -> ToolResult<Option<NaiveDate>> {
 /// ([`Observation::local_date`]), never to the UTC day of its instant, so a reading at 00:30+02:00
 /// is found, shown and bucketed on the day it was taken, as `list_records` shows it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Days {
-    pub from: Option<NaiveDate>,
-    pub to: Option<NaiveDate>,
+struct Days {
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
 }
 
 impl Days {
-    pub fn contains(&self, day: NaiveDate) -> bool {
+    fn contains(&self, day: NaiveDate) -> bool {
         self.from.is_none_or(|f| day >= f) && self.to.is_none_or(|t| day <= t)
     }
 
@@ -444,7 +444,7 @@ impl Days {
     }
 
     /// The window's days, both ends counted; None when it is open at the start.
-    pub fn len(&self) -> Option<i64> {
+    fn day_count(&self) -> Option<i64> {
         Some((self.to? - self.from?).num_days() + 1)
     }
 }
@@ -1441,7 +1441,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             from: since.or_else(|| raw.iter().map(|p| p.date).min()),
             to: Some(until),
         };
-        let window_days = covered.len().unwrap_or(1).max(1);
+        let window_days = covered.day_count().unwrap_or(1).max(1);
         let coverage = if raw.is_empty() {
             0
         } else {
@@ -1925,14 +1925,14 @@ mod tests {
             from: Some(d(5, 2)),
             to: Some(d(5, 2)),
         };
-        assert_eq!(w.len(), Some(1));
+        assert_eq!(w.day_count(), Some(1));
         assert!(w.contains(d(5, 2)) && !w.contains(d(5, 1)) && !w.contains(d(5, 3)));
         assert_eq!(
             Days {
                 from: Some(d(5, 1)),
                 to: Some(d(5, 7))
             }
-            .len(),
+            .day_count(),
             Some(7)
         );
         assert_eq!(
@@ -1940,7 +1940,7 @@ mod tests {
                 from: None,
                 to: Some(d(5, 7))
             }
-            .len(),
+            .day_count(),
             None
         );
         // the store read holds a reading taken on 2 May anywhere on Earth (UTC-12 to UTC+14)
