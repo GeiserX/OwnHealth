@@ -1498,6 +1498,7 @@ export const de: Table = {
 	i2_garmin_nothing_new: "Nichts Neues: Alle {n} Messwerte waren schon da",
 	i2_garmin_nothing_new_one: "Nichts Neues: Der Messwert war schon da",
 	i2_garmin_nothing: "Nichts importiert",
+	i2_gadgetbridge_mixed: "Diese Gadgetbridge-Datei enthält Messwerte mehrerer Personen. Es wurden keine Messwerte hinzugefügt. Lade für jede Person einen eigenen Export hoch.",
 	i2_garmin_reason_limit: "Über dem Importlimit für Größe oder Messwerte",
 	i2_garmin_reason_unsupported: "Dateityp wird nicht unterstützt",
 	i2_garmin_reason_invalid_json: "JSON ließ sich nicht lesen",

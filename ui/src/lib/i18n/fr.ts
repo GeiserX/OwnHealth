@@ -1498,6 +1498,7 @@ export const fr: Table = {
 	i2_garmin_nothing_new: "Rien de nouveau : les {n} mesures étaient déjà là",
 	i2_garmin_nothing_new_one: "Rien de nouveau : {n} mesure déjà là",
 	i2_garmin_nothing: "Rien d'importé",
+	i2_gadgetbridge_mixed: "Ce fichier Gadgetbridge contient les mesures de plusieurs personnes. Aucune mesure n’a été ajoutée. Importez un fichier distinct pour chaque personne.",
 	i2_garmin_reason_limit: "Dépasse la limite d'import en taille ou en mesures",
 	i2_garmin_reason_unsupported: "Type de fichier non pris en charge",
 	i2_garmin_reason_invalid_json: "JSON illisible",

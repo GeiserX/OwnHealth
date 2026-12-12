@@ -12,7 +12,7 @@
 	import { fitDocId, fitHidden, fitLines } from '#lib/logic/fit_import';
 	import FitResult from './FitResult.svelte';
 	import GarminResult from './GarminResult.svelte';
-	import { exportNothing, garminReadings, exportSummary, isActivityExportJob } from '#lib/logic/garmin_import';
+	import { exportNothing, garminReadings, exportSummary, isActivityExportJob, mixedGadgetbridge } from '#lib/logic/garmin_import';
 
 	// ondone gets the documents the finished jobs made, in upload order; rowsOf counts a document's rows to review.
 	let {
@@ -163,6 +163,9 @@
 					</tr>
 					{#if fit}<tr><td colspan="4"><FitResult lines={fit} label={i.filename} /></td></tr>
 					{:else if fitHidden(j)}<tr><td colspan="4" class="dim" style="font-size:12px">{t('i2_fit_hidden')}</td></tr>{/if}
+					{#if j?.state === 'done' && j.kind === 'import.gadgetbridge' && mixedGadgetbridge(j.result)}
+						<tr><td colspan="4" class="note">{t('i2_gadgetbridge_mixed')}</td></tr>
+					{/if}
 					{#if archive}<tr><td colspan="4"><GarminResult summary={archive} readings={j?.state === 'done' ? garminReadings(j.result) : null} /></td></tr>{/if}
 					{#if cgm}
 						<tr>

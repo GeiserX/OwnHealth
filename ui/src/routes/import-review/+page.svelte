@@ -47,7 +47,7 @@
 	import { focusOrder } from '#lib/logic/imaging';
 	import FitResult from '#lib/components/pages2/FitResult.svelte';
 	import GarminResult from '#lib/components/pages2/GarminResult.svelte';
-	import { exportSummary } from '#lib/logic/garmin_import';
+	import { exportSummary, mixedGadgetbridge } from '#lib/logic/garmin_import';
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
 	import { day, fileSize, plain } from '#lib/components/pages2/fmt';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
@@ -592,6 +592,8 @@
 				<NotReady error={doc.error} onretry={reloadDoc} />
 			{:else if doc.data && docFailed}
 				<div class="empty">{t('i2_doc_failed')}</div>
+			{:else if doc.data && docId && doc.data.id === docId && mixedGadgetbridge(doc.data.flags?.import)}
+				<div class="empty">{t('i2_gadgetbridge_mixed')}</div>
 			{:else if doc.data && docId && doc.data.id === docId && cgm}
 				<div class="empty cgmdoc">
 					<div>{tf('i2_doc_cgm', { vendor: vendorName(cgm.vendor) })}</div>

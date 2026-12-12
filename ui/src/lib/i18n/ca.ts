@@ -1498,6 +1498,7 @@ export const ca: Table = {
 	i2_garmin_nothing_new: "Res de nou: les {n} mesures ja hi eren",
 	i2_garmin_nothing_new_one: "Res de nou: la mesura ja hi era",
 	i2_garmin_nothing: "No s'ha importat res",
+	i2_gadgetbridge_mixed: "Aquest fitxer de Gadgetbridge conté lectures de diverses persones. No s’ha afegit cap lectura. Puja una exportació per a cada persona.",
 	i2_garmin_reason_limit: "Supera el límit de mida o de mesures de la importació",
 	i2_garmin_reason_unsupported: "Tipus de fitxer no compatible",
 	i2_garmin_reason_invalid_json: "No s'ha pogut llegir el JSON",
