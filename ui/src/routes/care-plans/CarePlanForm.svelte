@@ -2,6 +2,7 @@
 	import { appForm } from '#lib/actions/appForm';
 	import { untrack } from 'svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
+	import { endBeforeStart, endMin } from '#lib/logic/date_range';
 	import {
 		APPOINTMENT_STATUSES, SUPPLEMENT_DECISIONS, retractCarePlan, saveCarePlan,
 		type Appointment, type CarePlan, type CarePlanKind, type SupplementPlan
@@ -94,8 +95,8 @@
 					error = t('cp_required_appointment');
 					return;
 				}
-				if (end && Date.parse(end) < Date.parse(start)) {
-					error = t('cp_end_before_start');
+				if (endBeforeStart(start, end)) {
+					error = t('err_date_range');
 					return;
 				}
 				if (Array.from(appointment.prep.trim()).length > MAX_PREP) {
@@ -120,8 +121,8 @@
 					error = t('cp_name_required');
 					return;
 				}
-				if (supplement.end && supplement.start && supplement.end < supplement.start) {
-					error = t('cp_end_before_start');
+				if (endBeforeStart(supplement.start, supplement.end)) {
+					error = t('err_date_range');
 					return;
 				}
 				await withStepUp(() => saveCarePlan(profile, 'supplement_plan', {
@@ -198,7 +199,7 @@
 				<label>{t('med_reason')}<textarea autocomplete="off" class="p2in" rows="2" maxlength={MAX_TEXT} bind:value={supplement.reason}></textarea></label>
 				<div class="fields">
 					<label>{t('cp_start_date')}<input class="p2in" type="date" bind:value={supplement.start} /></label>
-					<label>{t('me_f_end')}<input class="p2in" type="date" bind:value={supplement.end} /></label>
+					<label>{t('me_f_end')}<input class="p2in" type="date" bind:value={supplement.end} min={endMin(supplement.start)} /></label>
 				</div>
 			{/if}
 			{#if !canChangeLink}
