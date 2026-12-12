@@ -26,23 +26,28 @@ function deferred() {
 	return { wait, release };
 }
 
-for (const late of [false, true]) test('03 raw lookup belongs to one profile, late=' + late, async ({ page }) => {
+for (const allowed of [false, true]) for (const late of [false, true]) test(`03 raw lookup stays with one profile (late=${late}, allowed=${allowed})`, async ({ page }) => {
+	await page.route('**/api/me', async route => {
+		const me = await (await route.fetch()).json();
+		me.profiles.find((p: { slug: string }) => p.slug === 'sam').scopes = allowed ? ['read:genome_raw'] : [];
+		await route.fulfill({ json: me });
+	});
 	const hold = deferred();
 	await page.route('**/genome/variant?*', async route => {
 		if (late) await hold.wait;
-		await route.fulfill({ json: { variant: { gene: 'DEMO', rsid: 'rs123' }, calls: [{ genotype: 'SYNTHETIC' }] } });
+		await route.fulfill({ json: { variant: { gene: 'DEMO', rsid: 'rs123' }, calls: [{ genotype: 'DEMO-CALL-123' }] } });
 	});
 	await page.goto('/genome?lang=en');
 	await page.getByRole('button', { name: 'Lookup variant' }).click();
 	await page.locator('#rsid').fill('rs123');
 	await Promise.all([page.waitForRequest('**/genome/variant?*'), page.locator('form:has(#rsid) button[type=submit]').click()]);
-	if (!late) await expect(page.getByText('SYNTHETIC').first()).toBeVisible();
+	if (!late) await expect(page.locator('dl.lk').getByText('DEMO-CALL-123', { exact: true }).first()).toBeVisible();
 	await switchTo(page, 'Sam');
 	hold.release();
 	await expect(page.locator('#rsid')).toHaveCount(0);
 	await switchTo(page, 'Alex');
 	await expect(page.locator('#rsid')).toHaveCount(0);
-	await expect(page.getByText('SYNTHETIC')).toHaveCount(0);
+	await expect(page.locator('dl.lk').getByText('DEMO-CALL-123', { exact: true })).toHaveCount(0);
 });
 
 test('08 revoked emergency access stays on Family', async ({ page }) => {
