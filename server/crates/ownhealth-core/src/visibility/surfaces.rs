@@ -372,7 +372,7 @@ mod tests {
         let declared = [s("GET /a", NoProfileData)];
         assert!(audit_against(Transport::Http, ids(&["GET /a", "GET /b"]), &declared, &["GET /b"]).is_ok());
         let err = audit_against(Transport::Http, ids(&["GET /a", "GET /c"]), &declared, &["GET /b"])
-            .expect_err("missing and stale policies must fail the audit");
+            .expect_err("missing and obsolete routes must fail the audit");
         assert!(err.iter().any(|e| e.starts_with("GET /c: no declared")), "{err:?}");
         assert!(err.iter().any(|e| e.starts_with("GET /b: listed")), "{err:?}");
     }
@@ -381,7 +381,7 @@ mod tests {
     fn an_output_is_listed_once() {
         let declared = [s("GET /a", Audience)];
         let err = audit_against(Transport::Http, ids(&["GET /a"]), &declared, &["GET /a"])
-            .expect_err("duplicate policies must fail the audit");
+            .expect_err("a route cannot be listed twice");
         assert!(err.iter().any(|e| e.contains("listed twice")), "{err:?}");
     }
 
