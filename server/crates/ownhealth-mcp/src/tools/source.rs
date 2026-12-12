@@ -107,6 +107,9 @@ fn printed(table: &str, row: &Map<String, Value>, origin: &str) -> Value {
     if matches!(table, "family_member" | "family_edge") {
         return json!({"relationship": row.get("relationship").cloned().unwrap_or(Value::Null)});
     }
+    if let Some(spec) = ownhealth_core::health_log::kind_for_table(table) {
+        return json!({"name": w(row.get(spec.title_field), origin)});
+    }
     for col in ["name", "title", "text", "substance", "vaccine", "description"] {
         if let Some(v) = row.get(col).filter(|v| !v.is_null()) {
             return json!({"name": w(Some(v), origin)});

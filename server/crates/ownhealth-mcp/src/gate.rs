@@ -29,32 +29,54 @@ pub fn obs_category_scope(category: Option<&str>) -> &'static str {
     }
 }
 
-/// Tables whose agent-proposed corrections inherit fields, and so the earlier citations.
-fn versioned_proposal_tables() -> impl Iterator<Item = &'static str> {
-    ["appointment", "supplement_plan"]
+/// Follow corrections, linked records (even withdrawn ones) and the evidence retained
+/// on accepted proposals. UNION stops cycles when sources are shared between versions.
+/// Only static table names and registry paths enter this query.
+pub(crate) async fn inherited_sources(conn: &mut PgConnection, ids: &[String]) -> Result<Vec<(String, String)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut edges = Vec::new();
+    for table in ["appointment", "supplement_plan"]
         .into_iter()
         .chain(ownhealth_core::health_log::tables())
-}
-
-/// For each cited source of a corrected version, the sources of the versions it inherits from
-/// through agent proposals, per versioned table. The table names are fixed constants.
-fn inherited_sources_sql() -> String {
-    let mut ctes = Vec::new();
-    let mut selects = Vec::new();
-    for (i, table) in versioned_proposal_tables().enumerate() {
-        ctes.push(format!(
-            "c{i}(root, src_id, previous) as (
-                 select src_id, src_id, supersedes from {table}
-                 where src_id = any($1) and supersedes is not null
-                 union
-                 select a.root, p.src_id, p.supersedes from c{i} a
-                 join src s on s.id = a.src_id and s.kind = 'agent_proposal'
-                 join {table} p on p.id = a.previous
-             )"
+    {
+        let log = ownhealth_core::health_log::kind_for_table(table);
+        let kinds = if log.is_some() {
+            "'agent_proposal', 'manual'"
+        } else {
+            "'agent_proposal'"
+        };
+        edges.push(format!(
+            "select p.src_id from {table} t join {table} p on p.id = t.supersedes
+             where t.src_id = i.src_id and s.kind in ({kinds})"
         ));
-        selects.push(format!("select root, src_id from c{i} where root <> src_id"));
+        if let Some(spec) = log {
+            for link in spec.link_fields() {
+                edges.push(format!(
+                    "select p.src_id from {table} t join {} p on {} and p.profile_id = t.profile_id
+                     where t.src_id = i.src_id",
+                    link.target.table,
+                    link.matches_sql("t", "p.id")
+                ));
+            }
+            edges.push(format!(
+                "select unnest(r.context_src_ids) from {table} t join review_item r on r.profile_id = t.profile_id
+                 and r.kind = 'mcp_change' and r.status = 'accepted' and t.id = any(r.result_ids)
+                 where t.src_id = i.src_id and s.kind = 'agent_proposal' and s.import_ref = 'proposal#' || r.id::text"
+            ));
+        }
     }
-    format!("with recursive {} {}", ctes.join(", "), selects.join(" union "))
+    let sql = format!(
+        "with recursive inherited(root, src_id) as (
+        select id, id from unnest($1::text[]) id
+        union
+        select i.root, edge.src_id from inherited i join src s on s.id = i.src_id
+        cross join lateral ({}) edge(src_id)
+    ) select root, src_id from inherited where root <> src_id order by root, src_id",
+        edges.join(" union all ")
+    );
+    Ok(sqlx::query_as(AssertSqlSafe(sql)).bind(ids).fetch_all(conn).await?)
 }
 
 const RECORD_TABLES: [&str; 9] = [
@@ -272,11 +294,13 @@ pub(crate) async fn hidden_reasons_for(
 
     for table in RECORD_TABLES.into_iter().chain(ownhealth_core::health_log::tables()) {
         let sens = if table == "imaging_study" {
-            "'{}'::text[] as sensitivity"
+            "'{}'::text[]".into()
+        } else if let Some(spec) = ownhealth_core::health_log::kind_for_table(table) {
+            spec.sensitivity_sql("t")
         } else {
-            "sensitivity"
+            "t.sensitivity".into()
         };
-        let sql = format!("select src_id, profile_id, {sens} from {table} where src_id = any($1)");
+        let sql = format!("select src_id, profile_id, {sens} from {table} t where src_id = any($1)");
         let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
             .bind(&ids)
             .fetch_all(&mut *conn)
@@ -417,12 +441,7 @@ pub(crate) async fn hidden_v2_record_sources(
     if src_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    // A proposal correction inherits fields from the previous version. Its own citation identifies
-    // the proposal, and the earlier citations still govern access to those inherited fields.
-    let inherited: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(inherited_sources_sql()))
-        .bind(src_ids)
-        .fetch_all(&mut *conn)
-        .await?;
+    let inherited = inherited_sources(conn, src_ids).await?;
     let sources: BTreeSet<_> = src_ids
         .iter()
         .chain(inherited.iter().map(|(_, ancestor)| ancestor))
@@ -437,8 +456,14 @@ pub(crate) async fn hidden_v2_record_sources(
         }
     }
     for (source, ancestor) in inherited {
-        if hidden.contains_key(&ancestor) {
-            hidden.insert(source, Why::Foreign);
+        if crate::tools::source::is_profile_source(&ancestor) && perm.has("read:summary") {
+            continue;
+        }
+        if let Some(reason) = hidden.get(&ancestor).cloned() {
+            // Unreadable files and providers always take precedence over countable labels.
+            if reason == Why::Foreign || !hidden.contains_key(&source) {
+                hidden.insert(source, reason);
+            }
         }
     }
     let roots: BTreeSet<_> = src_ids.iter().collect();

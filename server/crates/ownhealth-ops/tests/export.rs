@@ -1257,6 +1257,58 @@ async fn profile_export_writes_doses_as_medication_administration_and_raw_rows()
 }
 
 #[tokio::test]
+async fn exported_dose_references_the_issuer_course_id_and_inherits_live_labels() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let f = create_rivera_family(&mut tx, "Rivera (imported course)").await?;
+    let pid = f.profile("alex");
+    let src = SrcRef::New(SrcIn::manual(Some(f.user("alex"))));
+    let med = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid, "name":"Synthetic course",
+        "fhir":{"resourceType":"MedicationStatement","id":"issuer-course","status":"active"}}),
+    )?;
+    let course = add_record(&mut tx, &med, &src, RecordOptions::new("import")).await?.id;
+    let raw = json!({"course_id":course,"dose_state":"taken","occurred_at":"2026-03-02T08:00:00Z"});
+    log::add(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        raw.as_object().expect("dose"),
+        &[],
+        &src,
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    let private = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid,"name":"Synthetic course","sensitivity":["mental_health"]}),
+    )?;
+    supersede_record(&mut tx, course, &private, &src, "person", "label").await?;
+    tx.commit().await?;
+    let mut c = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let meds = ndjson(&read(&mut zip, "fhir/MedicationStatement.ndjson")?)?;
+    assert!(meds.iter().any(|m| m["id"] == "issuer-course"));
+    let doses = ndjson(&read(&mut zip, "fhir/MedicationAdministration.ndjson")?)?;
+    assert_eq!(
+        doses[0]["supportingInformation"][0]["reference"],
+        "MedicationStatement/issuer-course"
+    );
+    assert_eq!(log::fhir_labels(&doses[0]), ["mental_health"]);
+    let raw = ndjson(&read(&mut zip, "ownhealth/dose_event.ndjson")?)?;
+    assert_eq!(raw[0]["course_id"], json!(course));
+    assert_eq!(raw[0]["sensitivity"], json!(["mental_health"]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn profile_export_writes_pregnancies_as_episode_of_care_for_the_patient() -> R {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
 

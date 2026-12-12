@@ -184,3 +184,113 @@ async fn an_administration_entered_in_error_is_not_imported() -> R {
     assert!(rows.is_empty(), "{rows:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn upstream_changes_after_local_correction_or_retraction_wait_for_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let pid = fam.profile("carmen");
+    let spec = kinds::DOSE_EVENT;
+    let administrations = |at: &str| {
+        ["corrected", "retracted"].map(|id| {
+            json!({
+                "resourceType":"MedicationAdministration", "id":id, "status":"completed",
+                "medicationCodeableConcept":{"text":id}, "subject":{"reference":"Patient/carmen-ortega"},
+                "effectiveDateTime":at,
+            })
+        })
+    };
+    let original = serde_json::to_vec(&bundle("carmen-log", &administrations("2026-03-02T08:00:00Z")))?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "carmen", &original, "original.json", JSON).await?;
+    import_fhir(&mut tx, &env.blobs, doc).await?;
+    let rows = log::list(&mut tx, spec, pid, None, true, VersionView::Current).await?;
+    let id = |name: &str| {
+        rows.iter().find(|r| r["medicine"] == name).expect("imported")["id"]
+            .as_str()
+            .expect("id")
+            .parse::<uuid::Uuid>()
+            .expect("uuid")
+    };
+    let src = SrcRef::New(SrcIn::manual(Some(fam.user("alex"))));
+    let mut fixed = id("corrected");
+    for note in ["first", "second"] {
+        fixed = log::correct(
+            &mut tx,
+            spec,
+            pid,
+            fixed,
+            json!({"note":note}).as_object().expect("patch"),
+            None,
+            &src,
+            &WriteOptions::new("person", true),
+            "local edit",
+        )
+        .await?
+        .id;
+    }
+    log::retract(&mut tx, spec, pid, id("retracted"), "duplicate").await?;
+    let changed = serde_json::to_vec(&bundle("carmen-log", &administrations("2026-03-02T08:30:00Z")))?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "carmen", &changed, "changed.json", JSON).await?;
+    let result = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!(result.reasons.get("conflict"), Some(&2), "{result:?}");
+    let current = log::list(&mut tx, spec, pid, None, true, VersionView::Current).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(fixed));
+    let held = review::list_items(
+        &mut tx,
+        &ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        },
+    )
+    .await?;
+    let replacement = held
+        .iter()
+        .find(|i| i.payload["supersedes"] == json!(fixed))
+        .expect("targets latest edit");
+    review::accept(&mut tx, replacement.id, fam.user("alex"), None).await?;
+    let current = log::list(&mut tx, spec, pid, None, true, VersionView::Current).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["supersedes"], json!(fixed));
+    assert_eq!(current[0]["occurred_at"], "2026-03-02T08:30:00Z");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bundled_medication_supplies_the_dose_name_and_labels() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let pid = fam.profile("carmen");
+    let dose = json!({"resourceType":"MedicationAdministration","id":"by-ref","status":"completed",
+        "subject":{"reference":"Patient/carmen-ortega"}, "medicationReference":{"reference":"Medication/m"},
+        "effectiveDateTime":"2026-03-02T08:00:00Z"});
+    let med = json!({"resourceType":"Medication","id":"m","code":{"text":"Synthetic course"},
+        "meta":{"security":[{"code":"MH"}]}});
+    let mut missing = dose.clone();
+    missing["id"] = json!("unresolved");
+    missing["medicationReference"]["reference"] = json!("Medication/missing");
+    let data = serde_json::to_vec(&bundle("carmen-by-ref", &[dose, med, missing]))?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "carmen", &data, "by-ref.json", JSON).await?;
+    import_fhir(&mut tx, &env.blobs, doc).await?;
+    let rows = log::list(&mut tx, kinds::DOSE_EVENT, pid, None, true, VersionView::Current).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["medicine"], "Synthetic course");
+    assert_eq!(rows[0]["sensitivity"], json!(["mental_health"]));
+    assert!(rows[0]["course_id"].is_null());
+    assert!(
+        review::list_items(
+            &mut tx,
+            &ItemQuery {
+                document_id: Some(doc),
+                ..ItemQuery::default()
+            }
+        )
+        .await?
+        .iter()
+        .any(|i| i.payload["resource"]["id"] == "unresolved")
+    );
+    Ok(())
+}

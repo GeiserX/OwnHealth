@@ -387,3 +387,71 @@ async fn pregnancies_keep_an_uncertain_start_and_only_readers_of_sensitive_recor
     assert_eq!(items[0]["outcome"], "live_birth");
     Ok(())
 }
+
+#[tokio::test]
+async fn labelling_a_course_protects_earlier_doses_and_their_review_queue() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, supersede_record};
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let (_, course) = post(
+        &a,
+        "alex",
+        "/profiles/alex/records/medication",
+        json!({"kind":"medication","name":"Synthetic medicine"}),
+    )
+    .await?;
+    let (status, dose) = post(
+        &a,
+        "alex",
+        "/profiles/alex/dose-events",
+        json!({"course_id":id(&course),"dose_state":"taken","occurred_at":"2026-03-02T08:00:00Z"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{dose}");
+    let mut c = a.rt.pool.acquire().await?;
+    let held = create_item(
+        &mut c,
+        &ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(pid),
+            payload: json!({"projection":"health_log","record_kind":"dose_event","supersedes":id(&dose),
+            "record":{"medicine":"Synthetic medicine","sensitivity":[]}}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    grant(&a, "sam", "caregiver", &["read:records"]).await?;
+    let user = ownhealth_core::access::Principal::session(a.family.user("sam"), a.family.household_id);
+    let permission = ownhealth_core::access::effective_permission(&mut c, &user, pid).await?;
+    let item = ownhealth_core::review::get_item(&mut c, held).await?.expect("held");
+    assert!(ownhealth_mcp::review_shown::opens_document(&mut c, &item, &permission).await?);
+    let replacement = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid,"name":"Synthetic medicine","sensitivity":["mental_health"]}),
+    )?;
+    supersede_record(
+        &mut c,
+        id(&course).parse()?,
+        &replacement,
+        &SrcRef::New(SrcIn::manual(Some(a.family.user("alex")))),
+        "person",
+        "private",
+    )
+    .await?;
+    let path = format!("/profiles/alex/dose-events/{}", id(&dose));
+    assert_eq!(get(&a, "sam", &path).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&a, "sam", "/profiles/alex/dose-events?history=1").await?.1["items"],
+        json!([])
+    );
+    assert_eq!(get(&a, "alex", &path).await?.1["sensitivity"], json!(["mental_health"]));
+    assert!(!ownhealth_mcp::review_shown::opens_document(&mut c, &item, &permission).await?);
+    assert_eq!(
+        ownhealth_mcp::review_shown::count_shown_on_profile(&mut c, &permission).await?,
+        0
+    );
+    Ok(())
+}

@@ -1194,6 +1194,47 @@ for t in sys.argv[1:]:
 /// worker (another image).
 const UP: [&str; 6] = ["up", "-d", "app", "ow-app", "ow-worker", "ow-beat"];
 
+/// The quickstart's step that gives the app's user (10001) its watched folder and keyring folder, run
+/// as root in the app's own container: on Linux, Docker Desktop and colima alike. Without it Docker
+/// makes `keyring/<project>` as root, and /readyz fails (`keyring_unusable`). `-R` on the keyring
+/// only: a keyring.json or lock file a restore left there as root must change owner too. The homelab
+/// app drops every capability, so root needs three back for this one run: CHOWN, FOWNER (chmod a
+/// folder 10001 owns) and DAC_OVERRIDE (walk a keyring folder that is already 0700, on a rerun).
+const FOLDERS: [&str; 16] = [
+    "run",
+    "--rm",
+    "--no-deps",
+    "--user",
+    "0",
+    "--cap-add",
+    "CHOWN",
+    "--cap-add",
+    "FOWNER",
+    "--cap-add",
+    "DAC_OVERRIDE",
+    "--entrypoint",
+    "sh",
+    "app",
+    "-c",
+    "chown 10001:10001 /inbox && chown -R 10001:10001 /keyring && chmod 700 /keyring",
+];
+
+/// The docs give the same command the live test runs.
+#[test]
+fn the_quickstart_gives_the_app_its_folders_with_the_tested_command() -> R {
+    let (script, args) = FOLDERS.split_last().expect("FOLDERS is not empty");
+    let command = format!("docker compose {} '{script}'", args.join(" "));
+    for doc in ["docs/quickstart.md", "README.md"] {
+        let text = std::fs::read_to_string(root().join(doc))?;
+        assert!(text.contains(&command), "{doc} lacks `{command}`");
+        assert!(
+            !text.contains("sudo chown 10001"),
+            "{doc} still sends people to sudo chown"
+        );
+    }
+    Ok(())
+}
+
 fn bring_up(case: &str, compose: &Path, env_file: &Path, extra: &str) -> R {
     use ownhealth_core::ids::token_hex;
     let tag = token_hex(4);
@@ -1233,6 +1274,9 @@ fn bring_up(case: &str, compose: &Path, env_file: &Path, extra: &str) -> R {
     };
     // OwnHealth runs before the profile is on
     std::fs::write(dir.join(".env"), &env)?;
+    project.ok(&FOLDERS)?;
+    // again, as after a restore or a second read of the quickstart: the keyring is now 0700 and 10001's
+    project.ok(&FOLDERS)?;
     project.ok(&["up", "-d", "--wait", "app"])?;
     let before = project.service("app")?;
 
@@ -1830,6 +1874,10 @@ fn both_stacks_turn_the_callback_proxy_on_with_the_wearables_profile_flag() -> R
             );
             assert!(settings.ow_origin_fix.is_none(), "{case} {public}");
         }
+        // The CLI flag alone is invisible to the app. The explicit flag also reaches both stacks.
+        let services = render_wearables_flag(&compose, &env, &format!("\n{extra}OWNHEALTH_OW_ENABLED=1\n"))?;
+        assert!(rendered_wearables_settings(&services["app"])?.ow_on, "{case}");
+
         // A callback origin Open Wearables writes differently: no redirect URI, the guide names the fix.
         let public = "OWNHEALTH_OW_PUBLIC_URL=https://Share.Example.test:443\n";
         let services = render_wearables_flag(&compose, &env, &format!("\n{extra}{public}"))?;

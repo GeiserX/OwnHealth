@@ -146,27 +146,34 @@ pub enum Mapped {
 
 /// A health log resource: its kind's fields, checked against the kind, and its labels (the
 /// standard security codes and OwnHealth's own).
-pub fn health_log(r: &Value) -> Option<Mapped> {
+pub fn health_log(r: &Value, medication: Option<&Value>) -> Option<Mapped> {
     use ownhealth_core::health_log as log;
     let rtype = r["resourceType"].as_str()?;
     let spec = log::kind_for_fhir(r)?;
     if not_current(r) {
         return Some(skip("lifecycle_not_current"));
     }
-    let fields = match (spec.from_fhir)(r) {
+    let mut fields = match (spec.from_fhir)(r) {
         Ok(fields) => fields,
         Err(why) if why == "entered in error" => return Some(skip("entered-in-error")),
         Err(why) => return Some(unmapped(format!("{rtype}: {why}"))),
     };
+    let mut labels = sensitivity(r);
+    if spec == log::kinds::DOSE_EVENT
+        && let Some(med) = medication.filter(|m| m["resourceType"] == "Medication")
+    {
+        if let Some(name) = log::kinds::concept_text(&med["code"]) {
+            fields.insert("medicine".into(), Value::String(name));
+        }
+        labels.extend(sensitivity(med));
+        labels.sort();
+        labels.dedup();
+    }
     let fields = match log::normalize(spec, &fields, None) {
         Ok(fields) => fields,
         Err(e) => return Some(unmapped(format!("{rtype}: {e}"))),
     };
-    Some(Mapped::Log {
-        spec,
-        fields,
-        labels: sensitivity(r),
-    })
+    Some(Mapped::Log { spec, fields, labels })
 }
 
 fn skip(reason: &str) -> Mapped {
