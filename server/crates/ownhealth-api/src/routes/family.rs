@@ -338,7 +338,11 @@ async fn add_relative(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
             {
                 return Err(stale_edit());
             }
-            return Ok(answer(StatusCode::CREATED, json!({"id": pid, "slug": current.slug}), &[]));
+            return Ok(answer(
+                StatusCode::CREATED,
+                json!({"id": pid, "slug": current.slug}),
+                &[],
+            ));
         }
     }
     let (pid, slug) = household::add_relative(
