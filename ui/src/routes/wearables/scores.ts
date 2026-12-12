@@ -74,6 +74,23 @@ export function measurementDays(days: number, span: number): number {
 	return span > 0 ? Math.min(days, span) : days;
 }
 
+/**
+ * The newest measurement day of the charts when it is before the first day they show, else null: then
+ * every chart is empty although the devices have data, and the page names that day. The server rolls
+ * samples up into the device's local calendar days, so the charts' own newest day buckets (each entry's
+ * `latest_date`) are compared with the first shown day, never a sample's UTC instant.
+ */
+export function newestDayBeforeWindow(
+	metrics: readonly { latest_date: string | null; series: readonly { date: string }[] }[],
+	days: number
+): string | null {
+	const series = metrics[0]?.series ?? [];
+	if (!series.length || days < 1) return null;
+	const first = series[Math.max(0, series.length - days)].date;
+	const newest = metrics.map((m) => m.latest_date ?? '').sort().at(-1) ?? '';
+	return newest && newest < first ? newest : null;
+}
+
 /** The part of a summary entry that the HRV window rule reads. */
 interface Entry {
 	metric: string;
@@ -98,6 +115,25 @@ export function windowEntry<M extends Entry>(m: M, mDays: number, win: LoadState
 		error: win?.error ?? null,
 		loading: win?.loading ?? true
 	};
+}
+
+/**
+ * The empty-window day of what the charts really draw: each card's resolved entry (an HRV card can take
+ * another source from its shorter window read, with its own newest day), else null. While a window read
+ * runs or after it fails the page cannot know the charts are empty, so it gives no day then. A window
+ * read that leaves the metric out has no samples in the window, so that card keeps its summary day.
+ */
+export function shownDayBeforeWindow<M extends Entry & { latest_date: string | null; series: readonly { date: string }[] }>(
+	metrics: readonly M[],
+	days: number,
+	win: LoadState<M[]> | null
+): string | null {
+	const cards = metrics.map((m) => ({ m, c: windowEntry(m, days, win) }));
+	if (cards.some(({ c }) => c.loading || c.error)) return null;
+	return newestDayBeforeWindow(
+		cards.map(({ m, c }) => ({ latest_date: c.data ? c.data.latest_date : m.latest_date, series: m.series })),
+		days
+	);
 }
 
 /** The server's categories (ownhealth-devices scores::CATEGORIES), in the order the card lists them. */

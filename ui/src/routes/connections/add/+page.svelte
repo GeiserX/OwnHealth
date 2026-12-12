@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// The add-connection wizard (v1.0, slice 19): pick a US vendor of data/connectors/connectors.yaml,
 	// find its server (the US provider directory for vendors with many servers, the vendor's own list
 	// otherwise), register an app at the vendor with the redirect URI and scopes shown here, save the
@@ -248,13 +249,14 @@
 	<section class="card step" aria-labelledby="cw-vendor">
 		<h3 id="cw-vendor">{t('cw_vendor')}</h3>
 		<div class="dim d">{t('cw_vendor_d')}</div>
+		<div class="note" style="margin:4px 0 8px">{t('cw_us_only')} <a href="/import-review">{t('nav_imp')}</a> · <a href="/inbox">{t('fu_inbox')}</a></div>
 		<div class="vendors" role="radiogroup" aria-labelledby="cw-vendor">
 			{#each p.vendors as v (v.key)}
 				<label class="vd" class:on={vendorKey === v.key} data-vendor={v.key}>
 					<input type="radio" name="vendor" value={v.key} checked={vendorKey === v.key} onchange={() => pickVendor(v.key)} />
 					<span class="vn">{v.name}</span>
 					<span class="dim vt">{t(v.client_type === 'confidential' ? 'cw_confidential' : 'cw_public')}</span>
-					{#if !v.verified_live}<span class="pill p-watch"><i aria-hidden="true"></i>{t('cw_not_verified')}</span>{/if}
+					{#if !v.verified_live}<span class="pill p-watch" title={t('cw_not_verified_d')}><i aria-hidden="true"></i>{t('cw_not_verified')}</span>{/if}
 				</label>
 			{/each}
 		</div>
@@ -301,7 +303,7 @@
 			<h3 id="cw-server">{t('cw_server')}</h3>
 			{#if serverPick(vendor) === 'directory'}
 				<div class="dim d">{t('cw_server_dir_d')}</div>
-				<form class="p2row" onsubmit={search}>
+				<form use:appForm class="p2row" onsubmit={search}>
 					<label class="grow">{t('cw_search')}<input class="p2in" bind:value={q} maxlength="120" autocomplete="off" /></label>
 					<button class="btn" type="submit" disabled={searching || !q.trim()}>{t('cw_search_go')}</button>
 				</form>
@@ -373,11 +375,11 @@
 						<button class="btn sm" type="button" onclick={() => ((replacing = true), (saved = null))}>{t('cw_replace')}</button>
 					</div>
 				{:else if clients.data}
-					<form class="p2form" novalidate onsubmit={save} aria-labelledby="cw-client">
+					<form use:appForm class="p2form" onsubmit={save} aria-labelledby="cw-client">
 						{#if client}<div class="note" style="color:var(--watch)">{t('cw_replace_d')}</div>{/if}
 						<label>{t('cw_client_id')}<input class="p2in mono" bind:value={clientId} maxlength="200" autocomplete="off" spellcheck="false" /></label>
 						{#if needsSecret(vendor)}
-							<label>{t('cw_client_secret')}<input class="p2in mono" type="password" bind:value={secret} maxlength="1000" autocomplete="off" spellcheck="false" /></label>
+							<label>{t('cw_client_secret')}<input class="p2in mono" type="password" bind:value={secret} maxlength="1000" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" spellcheck="false" /></label>
 							<div class="dim d">{t('cw_secret_d')}</div>
 						{/if}
 						{#if saveError}<div class="p2err" role="alert" title={saveError.raw}>{saveError.text}</div>{/if}
@@ -398,13 +400,13 @@
 				{#if !mine.length}
 					<div class="note">{t('cw_no_profiles')}</div>
 				{:else}
-					<form class="p2form" novalidate onsubmit={connect} aria-labelledby="cw-connect">
+					<form use:appForm class="p2form" onsubmit={connect} aria-labelledby="cw-connect">
 						<label>{t('cw_profile')}
 							<select class="p2in" value={whose} onchange={(e) => (profileId = e.currentTarget.value)}>
 								{#each mine as m (m.id)}<option value={m.id}>{m.display_name}</option>{/each}
 							</select>
 						</label>
-						<label>{t('cw_label')}<input class="p2in" bind:value={label} maxlength="120" placeholder={defaultLabel(server, facility)} /></label>
+						<label>{t('cw_label')}<input autocomplete="off" class="p2in" bind:value={label} maxlength="120" placeholder={defaultLabel(server, facility)} /></label>
 						{#if launchError}<div class="p2err" role="alert" title={launchError.raw}>{launchError.text}</div>{/if}
 						<div class="p2row">
 							<button class="btn pri" type="submit" disabled={launching || removing}>{tf('cw_go', { vendor: vendor.name })}</button>

@@ -112,7 +112,7 @@
 			<fieldset class="pick" disabled={busy}>
 				<legend>{tf('gd_who', { name: profile.display_name })}</legend>
 				{#if !hasDetails}<div class="dim" style="font-size:11.5px">{t('gd_no_names')}</div>{/if}
-				<input class="p2in" type="search" bind:value={query} placeholder={searchLabel} aria-label={searchLabel} />
+				<input autocomplete="off" class="p2in" type="search" bind:value={query} placeholder={searchLabel} aria-label={searchLabel} />
 				<ul>
 					{#each shown as p (p.i)}
 						{@const local = hasDetails ? details[p.i] : undefined}

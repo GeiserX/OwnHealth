@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// The allowlist of one mailbox: who may send, into which profile, and the PDF passwords tried on
 	// that sender's locked PDFs (only that sender's, never a global list). Adding a sender widens what
 	// flows in, so it needs step-up; removing narrows and does not.
@@ -119,9 +120,9 @@
 						{#if pwFor === r.id}
 							<tr>
 								<td colspan="5">
-									<form class="p2row" onsubmit={(e) => savePw(e, r.id)}>
-										<input class="p2in mono" type="password" bind:value={pw.password} required autocomplete="new-password" placeholder={t('fu_pw')} aria-label={t('fu_pw')} />
-										<input class="p2in" bind:value={pw.label} maxlength="60" placeholder={t('fu_pw_label')} aria-label={t('fu_pw_label')} />
+									<form use:appForm class="p2row" onsubmit={(e) => savePw(e, r.id)}>
+										<input class="p2in mono" type="password" bind:value={pw.password} required autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" placeholder={t('fu_pw')} aria-label={t('fu_pw')} />
+										<input autocomplete="off" class="p2in" bind:value={pw.label} maxlength="60" placeholder={t('fu_pw_label')} aria-label={t('fu_pw_label')} />
 										<button class="btn sm pri" type="submit" disabled={busy}>{t('fu_pw_save')}</button>
 										<span class="dim" style="font-size:11px">🔒 {t('fu_pw_d')}</span>
 									</form>
@@ -135,8 +136,8 @@
 			</table>
 		</div>
 	{/if}
-	<form class="p2row add" onsubmit={add}>
-		<input class="p2in mono" style="flex:1;min-width:200px" bind:value={nr.pattern} required placeholder="resultados@labnorte.example" aria-label={t('fu_sender')} />
+	<form use:appForm class="p2row add" onsubmit={add}>
+		<input autocomplete="off" class="p2in mono" style="flex:1;min-width:200px" bind:value={nr.pattern} required placeholder="resultados@labnorte.example" aria-label={t('fu_sender')} />
 		<select class="p2in" bind:value={nr.profile_id} required aria-label={t('fu_f_profile')}>
 			<option value="" disabled>{t('fu_f_profile_pick')}</option>
 			{#each profiles as p (p.id)}<option value={p.id}>{p.display_name}</option>{/each}

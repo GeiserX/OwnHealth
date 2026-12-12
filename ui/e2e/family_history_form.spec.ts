@@ -172,7 +172,7 @@ test('the parent selector disables while Save is pending and retries finish an i
 	const form = page.locator('form.drawer');
 	await form.getByLabel(c.rel).selectOption('PRN');
 	await form.getByLabel(c.sex).selectOption('male');
-	const parentSel = form.getByLabel('→ this profile');
+	const parentSel = form.getByLabel('Parent of');
 	await parentSel.selectOption('__self__');
 	await form.getByRole('button', { name: c.save, exact: true }).click();
 	await expect(form).toHaveCount(0);
@@ -265,7 +265,7 @@ test('callers without read:sensitive do not get the parent-link control and can 
 	await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
 	await page.getByRole('button', { name: c.add, exact: true }).click();
 	const form = page.locator('form.drawer');
-	await expect(form.getByLabel('→ this profile')).toHaveCount(0);
+	await expect(form.getByLabel('Parent of')).toHaveCount(0);
 
 	await form.getByLabel(c.rel).selectOption('PRN');
 	await form.getByLabel(c.sex).selectOption('female');
@@ -301,7 +301,7 @@ test('a relative with multiple parent links can add a second link and clear a ch
 	await form.getByLabel(c.rel).selectOption('PRN');
 	await form.getByLabel(c.sex).selectOption('male');
 	await form.getByLabel('Name (optional)').fill('MultiLinkParent');
-	const targetSel = form.getByLabel('→ this profile');
+	const targetSel = form.getByLabel('Parent of');
 	await targetSel.selectOption('__self__');
 	await form.getByRole('button', { name: c.save, exact: true }).click();
 	await expect(form).toHaveCount(0);
@@ -372,7 +372,7 @@ test('after two saves whose link change failed, picking another parent link stil
 		const relatives = page.getByRole('list', { name: c.list });
 		await relatives.getByRole('button', { name: /FailedLinkParent/ }).first().click();
 		const linkPicker = form.getByRole('combobox', { name: 'Parent link', exact: true });
-		const targetSel = form.getByLabel('→ this profile');
+		const targetSel = form.getByLabel('Parent of');
 		const nameInput = form.getByLabel('Name (optional)');
 
 		// The first two link deletions fail; each save still stores the relative, which gives its links new ids.

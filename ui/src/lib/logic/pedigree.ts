@@ -126,6 +126,21 @@ function conditionLine(c: PedigreeNode['conditions'][number], lang: Lang): strin
 	return c.onset_age == null ? name : `${name} ${c.onset_approx ? '~' : ''}${c.onset_age}`;
 }
 
+/** The short condition names the drawing shows, each with its full name, once each, in drawing order:
+ *  the legend spells them out ("IAM" alone means nothing to most readers). */
+export function abbreviations(nodes: Pick<PedigreeNode, 'conditions' | 'masked'>[], lang: Lang): [string, string][] {
+	const seen = new Map<string, string>();
+	for (const n of nodes) {
+		if (n.masked) continue;
+		for (const c of n.conditions) {
+			const short = c[`short_${lang}`];
+			const full = c[lang];
+			if (typeof short === 'string' && typeof full === 'string' && short.trim() && short.toLocaleLowerCase() !== full.toLocaleLowerCase() && !seen.has(short)) seen.set(short, full);
+		}
+	}
+	return [...seen];
+}
+
 function conditionFull(c: PedigreeNode['conditions'][number], lang: Lang): string {
 	const name = conditionLabel(c[lang] ?? c.kind, c.kind, c.text, kindNames(c));
 	return c.onset_age == null ? name : `${name} (${c.onset_approx ? '~' : ''}${c.onset_age})`;
@@ -385,7 +400,8 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 	return {
 		width: maxX + 90,
 		height: yOf(gens[gens.length - 1]) + HALF + 14 + maxLines * 14,
-		gens: gens.map((g, i) => ({ y: yOf(g), label: ROMAN[i] ?? String(i + 1) })),
+		// Generation numbers only once there are two: a lone "I" beside one person reads as a stray mark.
+		gens: gens.length > 1 ? gens.map((g, i) => ({ y: yOf(g), label: ROMAN[i] ?? String(i + 1) })) : [],
 		// reading order, so the Tab key walks the tree generation by generation, left to right
 		nodes: [...nodes].sort((a, b) => a.y - b.y || a.x - b.x),
 		segs
