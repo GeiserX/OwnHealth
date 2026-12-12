@@ -23,15 +23,17 @@ test('09 amendment compares both readings and offers a decision',async({page})=>
 });
 test('10 assignment names only an eligible destination',async({page})=>{
 	const {profiles}=await (await page.request.get('/api/me')).json();
+	const destination=profiles.find((p:{role:string})=>p.role==='guardian');
+	expect(destination).toBeDefined();
 	await page.route('**/api/profiles/*/documents*',r=>r.fulfill({json:{items:[{id:doc,filename:'Sample.pdf',flags:{},doc_type:'laboratory',status:'active'}]}}));
 	await page.route('**/api/review/assign/accept',r=>r.fulfill({json:{status:'accepted',result_ids:[]}}));
-	await queue(page,[{...item('assign','document_identity',{suggested_profile_id:profiles[1].id}),document_id:doc},item('hidden','document_identity',{suggested_profile_id:'withheld-id'})]);
-	await expect(page.locator('[data-row=assign]')).toContainText(profiles[1].display_name);
+	await queue(page,[{...item('assign','document_identity',{suggested_profile_id:destination.id}),document_id:doc},item('hidden','document_identity',{suggested_profile_id:'withheld-id'})]);
+	await expect(page.locator('[data-row=assign]')).toContainText(destination.display_name);
 	await expect(page.locator('[data-row=hidden]')).not.toContainText('withheld-id');
 	await expect(page.locator('[data-row=hidden] button')).toHaveCount(1);
 	const sent=page.waitForRequest('**/api/review/assign/accept');
 	await page.locator('[data-row=assign]').getByRole('button',{name:/Move and import again/}).click();
-	expect((await sent).postDataJSON()).toEqual({edits:{profile_id:profiles[1].id}});
+	expect((await sent).postDataJSON()).toEqual({edits:{profile_id:destination.id}});
 });
 test('11 projected doses differ and an unsupported resource has no Accept',async({page})=>{
 	await queue(page,[...['1 mg','2 mg'].map((dose,i)=>item('dose'+i,'fhir_unmapped',{projection:'record',record_kind:'medication',record:{name:'Sample',dose_text:dose}})),
