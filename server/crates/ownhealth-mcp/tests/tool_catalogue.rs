@@ -48,6 +48,9 @@ fn the_guide_has_a_place_for_every_registered_tool() -> anyhow::Result<()> {
         .map(|s| s.name)
         .filter(|name| !tools.contains(&format!("\n### {name}\n")) && !imports.contains(&format!("`{name}`")))
         .collect();
-    assert!(missing.is_empty(), "tools with no place in docs/mcp-tools.md: {missing:?}");
+    assert!(
+        missing.is_empty(),
+        "tools with no place in docs/mcp-tools.md: {missing:?}"
+    );
     Ok(())
 }
