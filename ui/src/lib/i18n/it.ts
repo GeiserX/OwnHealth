@@ -3,7 +3,6 @@ import type { Table } from './langs.ts';
 
 export const it: Table = {
 	// ---- Care plans ----
-	bio_converted: "Intervallo di riferimento del laboratorio nell’unità visualizzata (convertito)",
 	cp_nav: "Piani di cura",
 	cp_appointments: "Appuntamenti",
 	cp_supplement_plans: "Piani per gli integratori",
@@ -215,6 +214,7 @@ export const it: Table = {
 	h1_lg_out: "fuori dai limiti",
 	h1_lg_shape: "forma = laboratorio:",
 	h1_lg_flags: "ogni segno usa l'intervallo stampato dal proprio laboratorio",
+	bio_converted: "Intervallo di riferimento del laboratorio nell’unità visualizzata (convertito)",
 	h1_band: "intervallo di riferimento del laboratorio, come stampato",
 	h1_meds_row: "Farmaci",
 	h1_ev_row: "Eventi",

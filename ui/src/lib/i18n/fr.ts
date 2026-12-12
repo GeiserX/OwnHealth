@@ -3,7 +3,6 @@ import type { Table } from './langs.ts';
 
 export const fr: Table = {
 	// ---- Care plans ----
-	bio_converted: "Intervalle de référence du laboratoire dans l’unité affichée (converti)",
 	cp_nav: "Plans de soins",
 	cp_appointments: "Rendez-vous",
 	cp_supplement_plans: "Plans de compléments",
@@ -215,6 +214,7 @@ export const fr: Table = {
 	h1_lg_out: "hors plage",
 	h1_lg_shape: "forme = laboratoire :",
 	h1_lg_flags: "chaque marque utilise la plage imprimée par son laboratoire",
+	bio_converted: "Intervalle de référence du laboratoire dans l’unité affichée (converti)",
 	h1_band: "plage de référence du laboratoire, telle qu'imprimée",
 	h1_meds_row: "Médicaments",
 	h1_ev_row: "Événements",

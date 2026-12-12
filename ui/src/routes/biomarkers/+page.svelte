@@ -108,8 +108,8 @@
 
 	// A point's colour: its status from lane E when present, else the lab's own flag (abnormal or not).
 	const ABN = new Set(['L', 'H', 'LL', 'HH', 'A']);
-	function ptColor(p: TrendPointStatus): string {
-		if (p.status && p.status !== 'nodata') return C[p.status];
+	function ptColor(p: (typeof pts)[number]): string {
+		if (p.status) return C[p.status];
 		if (p.flag && ABN.has(p.flag)) return C.out;
 		return p.flag === 'N' ? C.ok : C.accent;
 	}
@@ -305,7 +305,7 @@
 				<div class="card" style="padding:12px 14px 6px">
 					<div style="display:flex;align-items:center;gap:6px 16px;margin-bottom:4px;flex-wrap:wrap">
 						<div class="kv"><span class="big num">{fmtPtVal(last)}</span>{#if last.unit}<span class="muted">{unitLabel(last.unit)}</span>{/if}</div>
-						{#if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{/if}
+						{#if last.status}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{/if}
 						<span class="muted" style="font-size:12px"><span class="num" style="white-space:nowrap">{last.date}</span> · <SourceChip label={last.src_label ?? last.src} src={last.src} onopen={openSource} /></span>
 						{#if (trends.data?.length ?? 0) > 1}
 							<div class="seg" role="group" aria-label={t('h1_th_value')} style="margin-left:auto">
@@ -430,13 +430,13 @@
 							{#each pts.slice().reverse() as p, i (p.src + "|" + i)}
 								<tr>
 									<td class="num">{p.date}</td>
-									<td class="num" style="font-weight:600;color:{p.status && p.status !== 'ok' && p.status !== 'nodata' ? C[p.status] : p.flag && ABN.has(p.flag) ? C.out : 'inherit'}">{fmtPtVal(p)}{#if p.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span>{/if}</td>
+									<td class="num" style="font-weight:600;color:{p.status && p.status !== 'ok' ? C[p.status] : p.flag && ABN.has(p.flag) ? C.out : 'inherit'}">{fmtPtVal(p)}{#if p.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span>{/if}</td>
 									<td class="mono muted">{p.printed}</td>
 									<td class="num">{p.display.range}</td>
 									<td class="mono">{p.loinc ?? '—'}</td>
 									<td>{p.lab ?? '—'}</td>
 									<td>
-										{#if p.status && p.status !== 'nodata'}<StatusChip status={p.status} />
+										{#if p.status}<StatusChip status={p.status} />
 										{:else if p.flag}<span class="flag" style={ABN.has(p.flag) ? `color:${C.out};border-color:${C.out}` : p.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{p.flag}</span>
 										{:else}<span class="dim">—</span>{/if}
 									</td>
@@ -582,7 +582,7 @@
 {#if tip && numPts[tip.i]}
 	{@const p = numPts[tip.i]}
 	<Tip x={tip.x} y={tip.y}>
-		<b>{fmtPtVal(p)}{#if p.unit}&nbsp;{unitLabel(p.unit)}{/if}</b>{#if p.status && p.status !== 'nodata'}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<span class="flag">{p.flag}</span>{/if}<br />
+		<b>{fmtPtVal(p)}{#if p.unit}&nbsp;{unitLabel(p.unit)}{/if}</b>{#if p.status}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<span class="flag">{p.flag}</span>{/if}<br />
 		<span class="mono">{p.printed}</span><br />
 		<span class="num" style="white-space:nowrap">{p.date}</span> · {p.lab ?? '—'}{p.method ? ' · ' + methodLabel(p.method) : ''}<br />
 		<span class="dim">{t('h1_printed_range')} {p.display.range}{p.loinc ? ' · LOINC ' + p.loinc : ''}</span><br />

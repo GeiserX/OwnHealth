@@ -3,7 +3,6 @@ import type { Table } from './langs.ts';
 
 export const de: Table = {
 	// ---- Care plans ----
-	bio_converted: "Laborreferenzbereich in der angezeigten Einheit (umgerechnet)",
 	cp_nav: "Versorgungspläne",
 	cp_appointments: "Termine",
 	cp_supplement_plans: "Pläne für Nahrungsergänzungsmittel",
@@ -215,6 +214,7 @@ export const de: Table = {
 	h1_lg_out: "außerhalb des Bereichs",
 	h1_lg_shape: "Form = Labor:",
 	h1_lg_flags: "jede Markierung nutzt den gedruckten Bereich des jeweiligen Labors",
+	bio_converted: "Laborreferenzbereich in der angezeigten Einheit (umgerechnet)",
 	h1_band: "Referenzbereich des Labors, wie gedruckt",
 	h1_meds_row: "Medikamente",
 	h1_ev_row: "Ereignisse",

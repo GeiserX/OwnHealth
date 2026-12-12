@@ -4,7 +4,6 @@
 export const dict = {
 	en: {
 		// ---- Care plans ----
-		bio_converted: "Lab reference range in the displayed unit (converted)",
 		cp_nav: "Care plans",
 		cp_appointments: "Appointments",
 		cp_supplement_plans: "Supplement plans",
@@ -217,6 +216,7 @@ export const dict = {
 		h1_lg_out: "out of range",
 		h1_lg_shape: "shape = lab:",
 		h1_lg_flags: "flags use each lab's own printed range",
+		bio_converted: "Lab reference range in the displayed unit (converted)",
 		h1_band: "lab reference range, as printed",
 		h1_meds_row: "Meds",
 		h1_ev_row: "Events",
@@ -2820,7 +2820,6 @@ export const dict = {
 	},
 	es: {
 		// ---- Care plans ----
-		bio_converted: "Intervalo de referencia del laboratorio en la unidad mostrada (convertido)",
 		cp_nav: "Planes de cuidado",
 		cp_appointments: "Citas",
 		cp_supplement_plans: "Planes de suplementos",
@@ -3033,6 +3032,7 @@ export const dict = {
 		h1_lg_out: "fuera de rango",
 		h1_lg_shape: "forma = laboratorio:",
 		h1_lg_flags: "cada marca usa el rango impreso por su laboratorio",
+		bio_converted: "Intervalo de referencia del laboratorio en la unidad mostrada (convertido)",
 		h1_band: "rango de referencia del laboratorio, tal como se imprimió",
 		h1_meds_row: "Fármacos",
 		h1_ev_row: "Eventos",

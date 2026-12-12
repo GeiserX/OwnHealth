@@ -3,7 +3,6 @@ import type { Table } from './langs.ts';
 
 export const ca: Table = {
 	// ---- Care plans ----
-	bio_converted: "Interval de referència del laboratori en la unitat mostrada (convertit)",
 	cp_nav: "Plans de cures",
 	cp_appointments: "Cites",
 	cp_supplement_plans: "Plans de suplements",
@@ -215,6 +214,7 @@ export const ca: Table = {
 	h1_lg_out: "fora de rang",
 	h1_lg_shape: "forma = laboratori:",
 	h1_lg_flags: "cada marca fa servir el rang imprès pel seu laboratori",
+	bio_converted: "Interval de referència del laboratori en la unitat mostrada (convertit)",
 	h1_band: "rang de referència del laboratori, tal com es va imprimir",
 	h1_meds_row: "Fàrmacs",
 	h1_ev_row: "Esdeveniments",
