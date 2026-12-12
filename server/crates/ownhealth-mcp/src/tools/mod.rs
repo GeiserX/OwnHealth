@@ -1212,7 +1212,11 @@ async fn run(
     let audit_profile = answer.audit_profile_id;
     let audit_resources = answer.audit_resources.clone();
     let audit_profile_handles = answer.audit_profile_handles.clone();
-    let audit_record_handles = answer.audit_record_handles.clone();
+    let audit_record_handles = egress.shown_handles(
+        answer.audit_record_handles.clone(),
+        call.as_of.day,
+        v2_call(Some(spec), args),
+    );
     let extra_content = answer.extra_content.clone();
     let (sealed, body_text) = finish(&mut call, answer, &qhash, &secret, egress).await?;
     let env = sealed.value();

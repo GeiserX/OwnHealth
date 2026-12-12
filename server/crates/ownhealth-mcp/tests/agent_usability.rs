@@ -512,6 +512,48 @@ async fn the_timeline_lists_lab_report_files_to_readers_of_lab_reports() -> R {
 }
 
 #[tokio::test]
+async fn a_minimal_timeline_audits_the_documents_it_shows() -> R {
+    let w = world().await?;
+    let tok = token(
+        &w,
+        Tok {
+            identity_mode: "minimal",
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let prefix = w.doc_id.simple().to_string()[..8].to_string();
+    let env = w
+        .connect(&tok)
+        .await?
+        .call("get_timeline", json!({"profile": "me", "kinds": ["document"]}))
+        .await?
+        .ok();
+    // the dated handle reaches the agent with its date taken out
+    let shown = format!("doc_redacted_{prefix}");
+    assert!(
+        env["data"]["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["record_id"] == shown.as_str()),
+        "{env}"
+    );
+    let token_id = w.token_id(&tok).await?;
+    let ids: Option<Vec<String>> = sqlx::query_scalar(
+        "select resource_ids from audit_event where token_id = $1 and tool = 'get_timeline' order by id desc limit 1",
+    )
+    .bind(token_id)
+    .fetch_one(&w.db.pool)
+    .await?;
+    assert!(
+        ids.unwrap_or_default().contains(&w.doc_id.to_string()),
+        "the audit names the document the timeline returned"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_two_write_tools_say_which_is_for_what() -> R {
     let w = world().await?;
     let cl = w.connect(&token(&w, Tok::default()).await?).await?;
