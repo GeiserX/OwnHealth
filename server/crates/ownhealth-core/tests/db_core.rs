@@ -286,6 +286,43 @@ async fn migrations_are_idempotent_and_refuse_newer_or_edited_schemas() -> R {
     Ok(())
 }
 
+/// core-data-27: an edited applied migration is refused before any pending one commits.
+#[tokio::test]
+async fn an_edited_applied_migration_stops_before_an_earlier_pending_one() -> R {
+    let db = TestDb::new().await?;
+    let shipped = migrate::embedded()?;
+    let file = |version: i32, sql: &str| Migration {
+        version,
+        name: format!("synthetic_{version}"),
+        sql: sql.into(),
+        checksum: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(sql.as_bytes())),
+    };
+    let mut later = shipped.clone();
+    later.push(file(9999, "create table synthetic_later (id int);"));
+    assert_eq!(migrate::migrate(&db.pool, &later).await?, [9999]);
+
+    // A lower version lands after the higher one ran, and the higher file was edited meanwhile.
+    let mut out_of_order = shipped.clone();
+    out_of_order.push(file(9998, "create table synthetic_sentinel (id int);"));
+    out_of_order.push(file(9999, "create table synthetic_later (id bigint);"));
+    let e = migrate::migrate(&db.pool, &out_of_order)
+        .await
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(e.contains("forward-only"), "{e}");
+    let mut c = db.pool.acquire().await?;
+    let sentinel: Option<String> = sqlx::query_scalar("select to_regclass('synthetic_sentinel')::text")
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(sentinel, None, "the pending migration must not commit");
+    let ledger: i64 = sqlx::query_scalar("select count(*) from schema_migrations where version = 9998")
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(ledger, 0);
+    Ok(())
+}
+
 // ------------------------------------------------------------ observations ----
 
 #[tokio::test]

@@ -190,17 +190,22 @@ async fn migrate_locked(pool: &PgPool, migrations: &[Migration]) -> Result<Vec<i
         ))
         .into());
     }
+    // Check every applied file before applying any: a mismatch found halfway would leave the
+    // earlier pending migrations committed on a history that was already inconsistent.
+    if let Some(m) = migrations
+        .iter()
+        .find(|m| done.get(&m.version).is_some_and(|sum| sum != &m.checksum))
+    {
+        return Err(MigrationError(format!(
+            "migration {:04}_{} changed after it was applied; migrations are forward-only, add a new file \
+             instead",
+            m.version, m.name
+        ))
+        .into());
+    }
     let mut applied_now = Vec::new();
     for m in migrations {
-        if let Some(sum) = done.get(&m.version) {
-            if sum != &m.checksum {
-                return Err(MigrationError(format!(
-                    "migration {:04}_{} changed after it was applied; migrations are forward-only, add a new file \
-                     instead",
-                    m.version, m.name
-                ))
-                .into());
-            }
+        if done.contains_key(&m.version) {
             continue;
         }
         let mut tx = conn.begin().await?;
