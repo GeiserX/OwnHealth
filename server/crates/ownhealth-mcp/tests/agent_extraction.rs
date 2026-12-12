@@ -896,3 +896,48 @@ async fn a_count_is_read_with_the_report_separators_not_the_token_language() -> 
     assert_eq!(read, [Some(6800.into()), Some(6800.into())]);
     Ok(())
 }
+
+#[tokio::test]
+async fn printed_value_is_held_when_one_locale_reports_ambiguity_despite_equal_numbers() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(
+        &w,
+        doc,
+        &[
+            ("Glucose", [56.0, 166.0, 110.0, 176.0]),
+            ("6.800", [300.0, 166.0, 325.0, 176.0]),
+            ("mg/dL", [330.0, 166.0, 360.0, 176.0]),
+        ],
+    )
+    .await?;
+    let c = w.connect_real(&w.token(extraction_token()).await?).await?;
+    for language in [None, Some("en")] {
+        sqlx::query("update document set language = $1 where id = $2")
+            .bind(language)
+            .bind(doc)
+            .execute(&w.db.pool)
+            .await?;
+        let payload = json!({"doc_id": doc, "rows": [
+            {"name": "Glucose", "value": "6.800", "unit": "mg/dL", "date": "2026-11-03", "page": 1}]});
+        let r = c
+            .call(
+                "propose",
+                json!({"profile": "alex", "kind": "observations", "payload": payload}),
+            )
+            .await?;
+        assert!(!r.is_error, "{}", r.raw);
+        let item = review_item(&w, r.sc["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+        let row = &item["payload"]["rows"][0];
+        assert_eq!(row["grounded"], true);
+        let holds = row["checks"]
+            .as_array()
+            .expect("row checks")
+            .iter()
+            .filter(|c| c["ok"] == false && c["reason"] == "ambiguous_separator")
+            .count();
+        assert_eq!(holds, usize::from(language.is_none()), "{language:?}");
+    }
+    Ok(())
+}

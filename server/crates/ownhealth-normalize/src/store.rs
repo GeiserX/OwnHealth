@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::text::{is_literal_result, looks_like_range, py_repr};
 use crate::{
     DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, derive_measurement,
-    parse_range, parse_value, pick_range, tables,
+    parse_range, parse_value, pick_range, printed_language, tables,
 };
 
 const LANE: &str = "lane A (ownhealth-normalize)";
@@ -89,15 +89,7 @@ pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) 
             .flatten(),
         None => None,
     };
-    Ok(
-        match doc_lang
-            .as_deref()
-            .and_then(|l| tables::LANGS.iter().copied().find(|known| *known == l))
-        {
-            Some(known) => known,
-            _ => "en",
-        },
-    )
+    Ok(printed_language(doc_lang.as_deref(), "en").locale)
 }
 
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
@@ -164,12 +156,11 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    // a correction that types a new range is read and judged like a new entry; one that keeps the
-    // stored range reads it in the language it was printed in, as rederive does (the corrector's
-    // language applies to what they typed, not to the report's range)
+    // Even a replacement range is copied from the report. Only an unchanged range reuses
+    // stored bounds. Without a report, use the entry language.
     let kept_range = previous.filter(|old| old.printed_ref_range.as_deref().filter(|r| !r.is_empty()) == printed_range);
-    let range_lang = match kept_range {
-        Some(old) => range_language(&mut *conn, old.document_id).await?,
+    let range_lang = match previous.and_then(|old| old.document_id) {
+        Some(id) => range_language(&mut *conn, Some(id)).await?,
         None => row.lang,
     };
     let ranges = match printed_range {
@@ -641,10 +632,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
     for row in rows {
         let r = &row.o;
-        let lang = match row.doc_lang.as_deref() {
-            Some(l) if tables::LANGS.contains(&l) => l,
-            _ => "en",
-        };
+        let lang = printed_language(row.doc_lang.as_deref(), "en").locale;
         let sex = row.sex_at_birth.as_deref();
         let age_then = age_at(row.birth_date, row.effective_date);
         let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());

@@ -141,27 +141,51 @@ fn reads_as_proposed(words: &[Word], hit: &[f64; 4], value: &str, unit: Option<&
     }
     let unit = unit.map(str::trim).filter(|u| !u.is_empty())?;
     let n = value.split_whitespace().count().max(1);
-    // the unit: glued after the number, or the next word on the line
+    // Include the suffix of a numeric value (92H, 92g) in the same scan as separate words.
     let glued = printed.text.trim_start_matches(|c: char| "<>=≤≥+-~ ".contains(c));
-    let glued = glued.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
-    let next = line.get(first + n).map(|w| w.text.as_str());
-    let candidate = [glued, next.unwrap_or_default()]
-        .into_iter()
-        .map(str::trim)
-        .find(|t| looks_like_unit(t));
-    match candidate {
-        Some(printed_unit) if !same_unit(printed_unit, unit) => Some("unit"),
-        _ => None,
+    let suffix = glued.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
+    let tokens = std::iter::once(suffix)
+        .filter(|s| !s.is_empty() && s.len() < glued.len())
+        .chain(line.iter().skip(first + n).map(|w| w.text.trim()));
+    let mut candidate = None;
+    for token in tokens {
+        match printed_token(token) {
+            // L can mean low or litre. A following unit resolves it as a flag.
+            PrintedToken::Flag if token == "L" => candidate = Some(token),
+            PrintedToken::Flag | PrintedToken::Range => continue,
+            PrintedToken::Unit => {
+                candidate = Some(token);
+                break;
+            }
+            PrintedToken::Other => break,
+        }
     }
+    candidate.filter(|shown| !same_unit(shown, unit)).map(|_| "unit")
 }
 
-/// A printed word that names a unit, not a flag (`H`, `*`): it has a slash, a percent sign or a
-/// digit, or it reads as a unit of two letters or more.
-fn looks_like_unit(text: &str) -> bool {
-    !text.is_empty()
-        && (text.contains(['/', '%'])
-            || text.chars().any(|c| c.is_ascii_digit())
-            || (text.chars().count() >= 2 && ownhealth_normalize::to_ucum(text).is_some()))
+enum PrintedToken {
+    Flag,
+    Range,
+    Unit,
+    Other,
+}
+
+fn printed_token(text: &str) -> PrintedToken {
+    use ownhealth_normalize::text::{looks_like_range, printed_flag_code};
+
+    if looks_like_range(text)
+        || comparator(text).is_some()
+        || matches!(text, "-" | "–" | "—")
+        || (!text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',')))
+    {
+        PrintedToken::Range
+    } else if !matches!(text, "h" | "l") && printed_flag_code(Some(text)).is_some() {
+        PrintedToken::Flag
+    } else if ownhealth_normalize::to_ucum(text).is_some() || text.contains(['/', '%']) {
+        PrintedToken::Unit
+    } else {
+        PrintedToken::Other
+    }
 }
 
 /// Two spellings of one unit: the same UCUM code, or the same letters once folded.
@@ -330,6 +354,54 @@ mod tests {
             150.0,
         );
         assert!(ground_row(&flagged, "Glucosa", "92", Some("mg/dL"), None).is_some());
+    }
+
+    fn unit_mismatch(tail: &str, proposed: &str) -> Option<&'static str> {
+        let mut words = page();
+        words.truncate(2);
+        for (i, token) in tail.split_whitespace().enumerate() {
+            let x = 330.0 + 50.0 * i as f64;
+            words.push(w(token, x, 150.0, x + 40.0));
+        }
+        locate_row(&words, "Glucosa", "92", Some(proposed), None)
+            .expect("printed 92")
+            .mismatch
+    }
+
+    #[test]
+    fn printed_flags_do_not_hide_the_unit() {
+        for tail in ["H mmol/L", "L mmol/L", "* mmol/L", "↑ mmol/L", "mmol/L H"] {
+            assert_eq!(unit_mismatch(tail, "mg/dL"), Some("unit"), "{tail}");
+            assert_eq!(unit_mismatch(tail, "mmol/L"), None, "{tail}");
+        }
+        assert_eq!(unit_mismatch("H comment mmol/L", "mg/dL"), None);
+        let mut p = page();
+        p[1].text = "92H".into();
+        assert!(ground_row(&p, "Glucosa", "92", Some("mmol/L"), None).is_none());
+    }
+
+    #[test]
+    fn printed_ranges_do_not_become_units() {
+        for tail in [
+            "70-100 mg/dL",
+            "70 – 100 mg/dL",
+            "<100 mg/dL",
+            "mg/dL 70-100",
+            "H 70-100 mg/dL",
+        ] {
+            assert_eq!(unit_mismatch(tail, "mg/dL"), None, "{tail}");
+            assert_eq!(unit_mismatch(tail, "mmol/L"), Some("unit"), "{tail}");
+        }
+        assert_eq!(unit_mismatch("70-100", "mg/dL"), None);
+        assert_eq!(unit_mismatch("mm3", "mg/dL"), Some("unit"));
+    }
+
+    #[test]
+    fn printed_single_letter_units_are_checked() {
+        for (shown, wrong) in [("g", "kg"), ("L", "mL"), ("U", "mg"), ("h", "s")] {
+            assert_eq!(unit_mismatch(shown, wrong), Some("unit"), "{shown}");
+            assert_eq!(unit_mismatch(shown, shown), None, "{shown}");
+        }
     }
 
     #[test]

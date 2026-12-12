@@ -498,18 +498,18 @@ fn separator_ambiguity(value: &Scalar, unit: Option<&str>) -> Option<String> {
     let Scalar::Str(printed) = value else {
         return None;
     };
-    let read = |lang: &str| {
-        ownhealth_normalize::parse_value(printed, lang, unit)
-            .ok()
-            .and_then(|p| p.value)
-    };
-    let (en, other) = (read("en"), read("es"));
-    match (en, other) {
+    let en = ownhealth_normalize::parse_value(printed, "en", unit).ok()?;
+    let other = ownhealth_normalize::parse_value(printed, "es", unit).ok()?;
+    match (en.value, other.value) {
         (Some(a), Some(b)) if a != b => Some(format!(
             "the report's language is unknown and {} reads as {} or {}: confirm the number",
             dumps(&json!(printed)),
             a.normalize(),
             b.normalize()
+        )),
+        _ if [en.reason.as_deref(), other.reason.as_deref()].contains(&Some("ambiguous_separator")) => Some(format!(
+            "the report's language is unknown and {} has an ambiguous separator: confirm the number",
+            dumps(&json!(printed))
         )),
         _ => None,
     }
@@ -550,7 +550,7 @@ struct Doc {
     collected_at: Option<DateTime<Utc>>,
     reported_at: Option<DateTime<Utc>>,
     /// The report's language when the importer knew it: its numbers are read with its separators.
-    language: Option<&'static str>,
+    language: Option<String>,
 }
 
 async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<Doc>> {
@@ -598,12 +598,7 @@ async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<D
         pages,
         collected_at,
         reported_at,
-        language: language.as_deref().and_then(|l| {
-            ownhealth_normalize::tables::LANGS
-                .iter()
-                .copied()
-                .find(|known| *known == l)
-        }),
+        language,
     }))
 }
 
@@ -666,7 +661,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     let mut stored = Vec::new();
     let mut reasons = Vec::new();
     let mut any_ungrounded = false;
-    let report_lang = doc.as_ref().and_then(|d| d.language);
+    let language = ownhealth_normalize::printed_language(doc.as_ref().and_then(|d| d.language.as_deref()), &call.lang);
     for row in &p.rows {
         let page = i32::try_from(row.page).unwrap_or(i32::MAX);
         let row_doc = if let Some(doc) = &doc {
@@ -692,7 +687,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             printed_flag: row.flag.clone(),
             effective_at: start_of_day(row.date),
             // the report's numbers are read in the report's language, never the reader's
-            lang: report_lang.unwrap_or(call.lang.as_str()).to_string(),
+            lang: language.locale.to_string(),
         };
         // a savepoint, so a row the normalizer cannot read does not abort the call's transaction
         let mut observation: Option<ObservationIn> = None;
@@ -716,7 +711,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                     }
                 }
                 observation = Some(obs);
-                if report_lang.is_none()
+                if !language.known
                     && !checks.iter().any(|c| c["reason"] == "ambiguous_separator")
                     && let Some(detail) = separator_ambiguity(&row.value, row.unit.as_deref())
                 {

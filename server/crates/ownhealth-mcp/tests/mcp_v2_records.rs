@@ -1781,17 +1781,9 @@ async fn a_date_only_correction_refreshes_full_derived_identity_after_mapping_ch
     Ok(())
 }
 
-#[tokio::test]
-async fn a_timing_only_correction_preserves_stored_ucum_when_display_unit_differs() -> R {
-    use ownhealth_core::observations::get_observation;
-    use rust_decimal::Decimal;
-    use std::str::FromStr;
-
-    let w = world().await?;
-    let mcp = w.connect(&w.tok().await?).await?;
-
+async fn glucose_with_display_unit(w: &World) -> anyhow::Result<Uuid> {
     let row = observation(
-        &w,
+        w,
         json!({
             "category": "laboratory",
             "source_kind": "clinical",
@@ -1810,7 +1802,20 @@ async fn a_timing_only_correction_preserves_stored_ucum_when_display_unit_differ
     )
     .await?;
 
-    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2026-05-02"}}))
+    Ok(row.id)
+}
+
+#[tokio::test]
+async fn a_timing_only_correction_preserves_stored_ucum_when_display_unit_differs() -> R {
+    use ownhealth_core::observations::get_observation;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    let id = glucose_with_display_unit(&w).await?;
+    let queued = propose_correction(&mcp, id, json!({"timing": {"date": "2026-05-02"}}))
         .await?
         .ok();
     let id = accept_correction(&w, queued).await?;
@@ -2072,5 +2077,81 @@ async fn a_printed_range_and_flag_can_be_added_corrected_and_cleared() -> R {
     assert_eq!(cleared.printed_ref_range, None);
     assert_eq!((cleared.ref_low, cleared.ref_high), (None, None));
     assert_eq!(cleared.value_num, Some(92.into()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn printed_range_and_flag_reject_blank_edits() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let id = glucose_with_display_unit(&w).await?;
+    for field in ["range", "flag"] {
+        let response = propose_correction(&mcp, id, json!({(field): " \t "})).await?;
+        assert!(response.is_error, "{field} accepted a blank string");
+        assert_eq!(response.err()["code"], "bad_input");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn printed_range_and_flag_edits_keep_stored_ucum_and_canonical_value() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut id = glucose_with_display_unit(&w).await?;
+    for patch in [json!({"range": "< 90"}), json!({"flag": "H"})] {
+        let queued = propose_correction(&mcp, id, patch.clone()).await?.ok();
+        id = accept_correction(&w, queued).await?;
+        let saved = get_observation(&mut *w.conn().await?, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("corrected glucose"))?;
+        assert_eq!(saved.unit_ucum.as_deref(), Some("mg/dL"));
+        assert_eq!(saved.value_canonical, Some("5.27".parse()?));
+        assert_eq!(saved.unit_canonical.as_deref(), Some("mmol/L"));
+        assert_eq!(saved.printed_ref_range.as_deref(), Some("< 90"));
+        assert_eq!(saved.printed_flag.as_deref(), patch["flag"].as_str());
+        assert_eq!(saved.interpretation.as_deref(), Some("H"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn printed_range_replacement_uses_the_report_language() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    for (report, lang, bound, interpretation) in [
+        (Some("es"), "en", "1.2", "H"),
+        (Some("en"), "es", "1200", "N"),
+        (None, "es", "1.2", "H"),
+    ] {
+        let token = w.token(Tok { lang, ..Tok::default() }).await?;
+        let mcp = w.connect(&token).await?;
+        sqlx::query("update document set language = $1 where id = $2")
+            .bind(report)
+            .bind(document)
+            .execute(&w.db.pool)
+            .await?;
+        let doc = report.map(|_| document);
+        let row = observation(
+            &w,
+            json!({
+                "category": "laboratory", "source_kind": "clinical", "document_id": doc,
+                "printed_name": "Synthetic marker", "printed_value": "1.3", "value_num": "1.3",
+                "printed_ref_range": "< 2", "ref_high": "2", "interpretation": "N"
+            }),
+            SrcIn::manual(Some(w.user("alex"))),
+        )
+        .await?;
+        let queued = propose_correction(&mcp, row.id, json!({"range": "< 1,200"}))
+            .await?
+            .ok();
+        let id = accept_correction(&w, queued).await?;
+        let saved = get_observation(&mut *w.conn().await?, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("corrected range"))?;
+        assert_eq!(saved.ref_high, Some(bound.parse()?));
+        assert_eq!(saved.interpretation.as_deref(), Some(interpretation));
+    }
     Ok(())
 }

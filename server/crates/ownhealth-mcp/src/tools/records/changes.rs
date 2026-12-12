@@ -551,6 +551,14 @@ async fn observation_input(
         .map(|unit| if edited("unit") { unit.trim() } else { unit })
         .filter(|unit| !unit.is_empty());
     let loinc = text("loinc").map(str::trim);
+    if ["range", "flag", "note"]
+        .into_iter()
+        .filter_map(|key| fields.get(key).and_then(Value::as_str))
+        .any(|v| v.trim().is_empty())
+    {
+        return Err(v2::bad_input().into());
+    }
+
     // the lab's printed range and flag: left out keeps the stored ones, null clears them
     let printed = |key: &str| {
         text(key)
@@ -561,13 +569,6 @@ async fn observation_input(
     let flag = printed("flag");
     let printed_changed =
         old.is_some_and(|old| old.printed_ref_range.as_deref() != range || old.printed_flag.as_deref() != flag);
-    if fields
-        .get("note")
-        .and_then(Value::as_str)
-        .is_some_and(|note| note.trim().is_empty())
-    {
-        return Err(v2::bad_input().into());
-    }
 
     let value_changed = old.is_none_or(|old| old.printed_value != value);
     let requested_code = fields.get("value_code").and_then(Value::as_str).map(str::trim);
@@ -661,37 +662,33 @@ async fn observation_input(
         document_id: old.and_then(|row| row.document_id),
     };
     let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));
-    let mut obs = match old {
-        Some(old)
-            if !value_changed
-                && !printed_changed
-                && old.printed_name == name
-                && old.printed_unit.as_deref() == unit
-                && old.loinc.as_deref() == loinc
-                && requested_code.is_none_or(|code| Some(code) == old_code) =>
+    let mut obs = if let Some(old) = old {
+        let judged = normalize_correction(conn, &inputs, old, corrected_value)
+            .await?
+            .observation;
+        let identity = DerivedIdentity::from_observation(&judged);
+        let mut observation = if !value_changed
+            && !printed_changed
+            && old.printed_name == name
+            && old.printed_unit.as_deref() == unit
+            && old.loinc.as_deref() == loinc
+            && requested_code.is_none_or(|code| Some(code) == old_code)
         {
             let mut observation = old.correction_input(at);
-            let judged = normalize_correction(conn, &inputs, old, None).await?.observation;
-            apply_derived_identity(
-                &mut observation,
-                &DerivedIdentity::from_observation(&judged),
-                loinc,
-                false,
-                Some(old),
-            );
             // A different local date can select a different age-specific reference range.
             if at.date_naive() != old.local_date() && old.printed_ref_range.is_some() {
                 observation.ref_applies = judged.ref_applies;
                 observation.interpretation = judged.interpretation;
             }
             observation
-        }
-        Some(old) => {
-            normalize_correction(conn, &inputs, old, corrected_value)
-                .await?
-                .observation
-        }
-        None => normalize_row(conn, &inputs).await?.observation,
+        } else {
+            judged
+        };
+        // A display unit may not encode the structured source's UCUM and canonical values.
+        apply_derived_identity(&mut observation, &identity, loinc, false, Some(old));
+        observation
+    } else {
+        normalize_row(conn, &inputs).await?.observation
     };
     obs.category = category;
     obs.source_kind = "agent_written".into();
