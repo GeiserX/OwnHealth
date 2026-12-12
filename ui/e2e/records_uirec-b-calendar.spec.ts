@@ -53,3 +53,49 @@ test('34 the visit editor and list agree on the local day',async ({page})=>{
 	await row.getByRole('button',{name:/Correct/}).click();
 	await expect(page.getByRole('dialog').locator('input[type=date]')).toHaveValue('2026-02-13');
 });
+
+test('14, 38 a coded correction, pause and resume replace a single course', async ({ page }) => {
+	const profile = 'course-' + crypto.randomUUID().slice(0, 8);
+	const created = await page.request.post('/api/household/profiles', {
+		data: { slug: profile, display_name: 'Sample profile', role: 'guardian', relationship: 'other' }
+	});
+	expect(created.status()).toBe(201);
+	const base = '/api/profiles/' + profile;
+	try {
+		const url = base + '/records/medication';
+		const added = await page.request.post(url, { data: {
+			name: 'Sample brand A', ingredient: 'Sample ingredient', code: '123', code_system: 'example', started: '2025-01-01'
+		} });
+		expect(added.status()).toBe(201);
+		await page.addInitScript(slug=>localStorage.setItem('oh.profile',slug),profile);
+		await page.goto('/drug-check?lang=en');
+		const current = page.locator('section[aria-labelledby=med-current]');
+		await current.getByRole('button',{name:/Correct/}).click();
+		const form = current.getByRole('form');
+		await form.getByLabel('Medicine or supplement').fill('Sample brand B');
+		const decision = form.getByRole('combobox',{name:/medicine name changed/});
+		await expect(decision).toBeVisible();
+		await decision.selectOption('remove');
+		await form.getByLabel('Reason for the change').fill('Synthetic correction');
+		const query = page.waitForRequest(r => new URL(r.url()).searchParams.get('drug')==='Sample brand B');
+		await form.getByRole('button',{name:'Save as new version'}).click();
+		await query;
+		await expect(current).toContainText('Sample brand B');
+		for (const state of ['on_hold','active']) {
+			const section=state==='active'?page.locator('.hist'):current;
+			await section.getByRole('button',{name:/Correct/}).click();
+			const editor=section.getByRole('form');
+			await editor.getByLabel('Status',{exact:true}).selectOption(state);
+			await editor.getByLabel('Reason for the change').fill('Synthetic course change');
+			await editor.getByRole('button',{name:'Save as new version'}).click();
+			await expect(editor).toHaveCount(0);
+			await page.reload();
+			await expect(current.locator('.medrow')).toHaveCount(state==='active'?1:0);
+		}
+		const {items}=await (await page.request.get(url)).json();
+		expect(items).toHaveLength(1);
+		expect(items[0].detail).toMatchObject({name:'Sample brand B',ingredient:null,code:null,med_status:'active'});
+	} finally {
+		await page.request.delete(base,{params:{confirm:profile}});
+	}
+});
