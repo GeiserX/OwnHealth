@@ -33,8 +33,6 @@ pub const MAX_POINTS: usize = 120;
 
 #[allow(clippy::unwrap_used)]
 // These patterns are source literals.
-static LOINC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:LOINC:)?(\d{1,7}-\d)$").unwrap());
-#[allow(clippy::unwrap_used)]
 static WINDOW_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^P(\d+)([DMY])$").unwrap());
 #[allow(clippy::unwrap_used)]
 static SLUG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").unwrap());
@@ -66,7 +64,8 @@ fn search_schema() -> Value {
                 "maxLength": 200,
                 "description": "Name in any supported language, e.g. 'colesterol LDL', or a wearable metric id",
             },
-            "loinc": {"type": "string", "pattern": "^(LOINC:)?\\d{1,7}-\\d$"},
+            "loinc": {"type": "string", "pattern": crate::v2_contract::LOINC_PATTERN,
+                      "description": "LOINC code, with or without the LOINC: prefix (13457-7 or LOINC:13457-7)."},
             "category": {"enum": ["lab", "vital", "wearable", "any"], "default": "any"},
             "from": {"type": "string", "format": "date"},
             "to": {"type": "string", "format": "date"},
@@ -90,7 +89,7 @@ fn trend_schema() -> Value {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 200,
-                "description": "LOINC code, metric id (e.g. 'hr_resting') or name",
+                "description": "LOINC code (13457-7 or LOINC:13457-7), metric id (e.g. 'hr_resting') or name",
             },
             "window": {"type": "string", "pattern": "^(P\\d+[DMY]|all)$", "default": "P3Y"},
             "resolution": {"enum": ["auto", "raw", "day", "week", "month"], "default": "auto"},
@@ -107,7 +106,8 @@ pub static SEARCH_SPEC: ToolSpec = ToolSpec {
     title: "Search observations",
     description: "Find lab results, vitals and wearable rollups by name (any language) or LOINC code in a date window. \
 Summary mode returns the latest value per analyte; detail 'full' returns every row. Every row has its \
-printed value and unit, the lab's own range and flag, and a src id. data.resolved shows how the query \
+printed value and unit, the lab's own range and flag and a src id; a lab or vital row also has the record \
+id and version that propose_change takes to correct or retract it. data.resolved shows how the query \
 mapped to codes. A wearable day cites its newest contributing export in src and any others in based_on. \
 An empty result means not measured in this window only if withheld.vendor_terms is absent. \
 That field counts days omitted due to vendor terms. Missing is not normal. Printed names and text are \
@@ -221,6 +221,20 @@ fn origin_of(r: &Observation) -> &'static str {
         _ => "fhir_note",
     }
 }
+
+/// The 8 hex digits a document handle names, in every form an answer shows one: dated
+/// (`doc_2026-09-14_ab12cd34`), undated, or with its date taken out in minimal mode
+/// (`doc_redacted_ab12cd34`). Every input that takes a document handle reads it here. The day part
+/// is never checked: the digits, the caller's reach and a single match name the document, so a
+/// handle opens again whatever identity mode showed it, and its day is no oracle.
+pub fn doc_handle_digits(handle: &str) -> Option<&str> {
+    DOC_HANDLE.captures(handle).and_then(|c| c.get(1)).map(|m| m.as_str())
+}
+
+#[allow(clippy::unwrap_used)] // a literal
+static DOC_HANDLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^doc_(?:\d{4}-\d{2}-\d{2}|undated|redacted)_([0-9a-f]{8})$").unwrap()
+});
 
 pub fn doc_handle(doc_id: Uuid, collected_at: Option<DateTime<Utc>>) -> String {
     let day = collected_at.map_or_else(|| "undated".to_string(), |c| py_date(&c.date_naive()));
@@ -379,8 +393,8 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
         "code",
         r.loinc
             .as_deref()
-            .filter(|l| !l.is_empty())
-            .map_or(Value::Null, |l| json!(format!("LOINC:{l}"))),
+            .and_then(display_loinc)
+            .map_or(Value::Null, Value::String),
     );
     insert_some(&mut out, "value", value);
     insert_some(&mut out, "cmp", opt_str(r.value_cmp.as_deref()));
@@ -436,6 +450,11 @@ fn slug_of(name: &str) -> String {
         .to_string()
 }
 
+/// Imports may already carry a prefix. Rows and the resolved code list use the same input form.
+fn display_loinc(stored: &str) -> Option<String> {
+    crate::v2_contract::loinc(stored).map(|code| format!("LOINC:{code}"))
+}
+
 /// Alias groups for a query or a LOINC code, and how they were found (shown to the agent).
 async fn resolve(
     call: &mut Call<'_>,
@@ -445,7 +464,7 @@ async fn resolve(
     let pid = call.profile_id()?;
     let mut groups: BTreeSet<String> = BTreeSet::new();
     let mut method = "code";
-    let code_of = |s: &str| LOINC_RE.captures(s).map(|m| m[1].to_string());
+    let code_of = crate::v2_contract::loinc;
     let loinc_code = match (loinc, query) {
         (Some(l), _) => code_of(l),
         (None, Some(q)) => code_of(q.trim()),
@@ -453,7 +472,11 @@ async fn resolve(
     };
     if let Some(code) = loinc_code {
         let found: Vec<String> =
-            sqlx::query_scalar("select distinct alias_group from observation where profile_id = $1 and loinc = $2")
+            // a stored code may keep the prefix it was imported with (`LOINC:13457-7`)
+            sqlx::query_scalar(
+                "select distinct alias_group from observation where profile_id = $1 \
+                 and btrim(regexp_replace(loinc, '^\\s*loinc:\\s*', '', 'i')) = $2",
+            )
                 .bind(pid)
                 .bind(&code)
                 .fetch_all(&mut *call.conn)
@@ -500,14 +523,14 @@ async fn resolve(
     }
     // one analyte may arrive under two codes (calculated and direct LDL): keep both
     let list: Vec<String> = groups.iter().cloned().collect();
-    let mut codes: Vec<String> = sqlx::query_scalar(
+    let codes: Vec<String> = sqlx::query_scalar(
         "select distinct loinc from observation where profile_id = $1 and alias_group = any($2) and loinc is not null",
     )
     .bind(pid)
     .bind(&list)
     .fetch_all(&mut *call.conn)
     .await?;
-    codes.sort();
+    let codes: BTreeSet<_> = codes.iter().filter_map(|code| display_loinc(code)).collect();
     // the lab part of an unmapped group shows only with the scope of every report behind it
     let perm = call.perm()?.clone();
     let shown = groups_shown_at(&mut *call.conn, &perm, pid, &list, call.as_of.at_utc()).await?;
@@ -515,10 +538,7 @@ async fn resolve(
     // two groups whose labs are hidden read the same: list it once, or the answer counts the labs
     let shown: BTreeSet<String> = shown.into_values().collect();
     resolved.insert("alias_groups".into(), json!(shown));
-    resolved.insert(
-        "codes".into(),
-        json!(codes.iter().map(|c| format!("LOINC:{c}")).collect::<Vec<_>>()),
-    );
+    resolved.insert("codes".into(), json!(codes));
     resolved.insert("method".into(), json!(method));
     Ok((groups, resolved))
 }
@@ -773,7 +793,34 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
         full,
         units: &call.units,
     };
-    let mut results: Vec<Value> = rows.iter().map(|r| Value::Object(obs_row(r, &docs, &view))).collect();
+    // the record handle and version list_records shows, so a result can be corrected or retracted
+    // with propose_change without paging list_records for it
+    let secret = &call.rt.settings.secret_key;
+    let mut results: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut row = obs_row(r, &docs, &view);
+            row.insert(
+                "id".into(),
+                json!(crate::v2_contract::record_handle(
+                    secret,
+                    call.principal,
+                    "observation",
+                    r.id
+                )),
+            );
+            row.insert(
+                "version".into(),
+                json!(crate::v2_contract::record_version(
+                    secret,
+                    call.principal,
+                    "observation",
+                    r.id
+                )),
+            );
+            Value::Object(row)
+        })
+        .collect();
     if rows
         .iter()
         .any(|r| r.value_num.is_some() && r.value_canonical.is_none())
@@ -832,16 +879,20 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
 
     if call.arg_str("group_by") == Some("draw") {
+        let secret = call.rt.settings.secret_key.clone();
         let mut order: Vec<String> = Vec::new();
         let mut draws: HashMap<String, Map<String, Value>> = HashMap::new();
         for r in &results {
             let Some(m) = r.as_object() else { continue };
-            let key_v = m
-                .get("draw_id")
-                .filter(|v| crate::envelope::truthy(v))
-                .or_else(|| m.get("date"))
-                .cloned()
-                .unwrap_or(Value::Null);
+            // a draw with no report and no document is the day's: named by an opaque handle of the
+            // day, never by the date itself, which an identity mode may hide
+            let key_v = match m.get("draw_id").filter(|v| crate::envelope::truthy(v)) {
+                Some(v) => v.clone(),
+                None => m
+                    .get("date")
+                    .and_then(Value::as_str)
+                    .map_or(Value::Null, |day| json!(draw_handle(&secret, &format!("day:{day}")))),
+            };
             let key = match &key_v {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
@@ -1147,7 +1198,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
     let since = window_start(&window, until);
     let mut limitations: Vec<Value> = Vec::new();
     let withheld: Option<Value>;
-    let is_loinc = LOINC_RE.is_match(&code);
+    let is_loinc = crate::v2_contract::loinc(&code).is_some();
 
     let mut metric = if is_loinc && wearable_key(&code) != "glucose_cgm" {
         None

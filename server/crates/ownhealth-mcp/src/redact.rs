@@ -57,6 +57,32 @@ static DETECTORS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 #[allow(clippy::unwrap_used)] // literal pattern
 static ISO_DATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$").unwrap());
+/// An ISO date inside a longer string, a dated document handle, or a reference release.
+/// Check the patterns together at router startup, before accepting any requests.
+struct Patterns {
+    date: Regex,
+    document: Regex,
+    release: Regex,
+}
+
+static PATTERNS: LazyLock<Result<Patterns, regex::Error>> = LazyLock::new(|| {
+    Ok(Patterns {
+        date: Regex::new(r"[0-9]{4}-[0-9]{2}-[0-9]{2}|(?-u:\b[0-9]{8}\b)")?,
+        document: Regex::new(r"\bdoc_[0-9]{4}-[0-9]{2}-[0-9]{2}_([0-9a-f]{8})\b")?,
+        release: Regex::new(r"^[vVbB]?[0-9]{1,8}(?:[.-][0-9]{1,8}){0,5}$")?,
+    })
+});
+
+pub(crate) fn check_patterns() -> Result<(), &'static regex::Error> {
+    PATTERNS.as_ref().map(|_| ())
+}
+
+fn is_release(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| PATTERNS.as_ref().is_ok_and(|p| p.release.is_match(s)))
+}
+
 #[allow(clippy::unwrap_used)] // literal pattern
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d$").unwrap());
 #[allow(clippy::unwrap_used)] // literal pattern
@@ -258,6 +284,10 @@ pub fn relative(value: &str, as_of: NaiveDate) -> String {
     let Some(d) = parse_day(value) else {
         return value.to_string();
     };
+    relative_day(d, as_of)
+}
+
+fn relative_day(d: NaiveDate, as_of: NaiveDate) -> String {
     let days = (as_of - d).num_days();
     match days {
         0 => "same day as as_of".into(),
@@ -285,65 +315,269 @@ fn v2_date_key(key: &str) -> bool {
         )
 }
 
-fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[String], v2: bool) -> Value {
+/// Whether `key` names an identifier: an agent passes its value back, so it is rewritten to a
+/// stable token, never to a relative date.
+fn id_key(key: &str) -> bool {
+    key == "id" || key.ends_with("_id") || key.ends_with("_ids")
+}
+
+/// Keys that hold the release of shipped reference data (a ClinVar release, a rule pack version),
+/// not a fact about the person: their dates stay as they are.
+const REFERENCE_KEYS: [&str; 6] = [
+    "db_versions",
+    "facts_release",
+    "release_from",
+    "release_to",
+    "rules_version",
+    "clinvar",
+];
+
+/// The reference databases whose release `db_versions` may name. The object is copied from an
+/// imported genome dataset, so outside full mode only these keys, each with a release-shaped value,
+/// pass untouched; any other entry is dropped.
+const KNOWN_DB_VERSIONS: [&str; 19] = [
+    "acmg_sf",
+    "alphamissense",
+    "cadd",
+    "clinvar",
+    "cpic",
+    "dbnsfp",
+    "dbsnp",
+    "dbvar",
+    "ensembl",
+    "gencode",
+    "gnomad",
+    "hpo",
+    "omim",
+    "pharmcat",
+    "pharmcat_data",
+    "pharmgkb",
+    "revel",
+    "spliceai",
+    "vep",
+];
+
+/// The entries of a `db_versions` object that name a known database's release.
+fn known_releases(versions: &Map<String, Value>) -> Map<String, Value> {
+    versions
+        .iter()
+        .filter(|(k, v)| KNOWN_DB_VERSIONS.contains(&k.as_str()) && is_release(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Whether `value` is an analyte group that names a lab (`ldl_c@labnorte`): two slugs around one
+/// `@`, so an email address (its domain has a dot) is not one.
+fn names_lab(value: &str) -> bool {
+    let slug = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    value
+        .split_once('@')
+        .is_some_and(|(name, lab)| slug(name) && slug(lab) && lab != ownhealth_core::issuer::NO_ISSUER_SLUG)
+}
+
+/// minimal mode: every date inside a string that is not itself a date field. An identifier keeps
+/// its shape with the date replaced by `redacted` (`doc_redacted_ab12cd34` still opens the
+/// document); any other text gets the date relative to as_of.
+fn embedded_dates(value: &str, key: Option<&str>, as_of: NaiveDate) -> String {
+    let Ok(patterns) = PATTERNS.as_ref() else {
+        return "redacted".into();
+    };
+    let handles = patterns.document.replace_all(value, "doc_redacted_$1");
+    let value = handles.as_ref();
+    let ident = key.is_some_and(id_key);
+    if !ident
+        && ISO_DATE.is_match(value)
+        && let Some(date) = value.get(..10)
+    {
+        return relative(date, as_of);
+    }
+    patterns
+        .date
+        .replace_all(value, |c: &regex::Captures<'_>| {
+            let date = &c[0];
+            let format = if date.len() == 8 { "%Y%m%d" } else { "%Y-%m-%d" };
+            match NaiveDate::parse_from_str(date, format) {
+                Err(_) => date.to_string(),
+                Ok(_) if ident => "redacted".into(),
+                Ok(day) => relative_day(day, as_of),
+            }
+        })
+        .into_owned()
+}
+
+/// What one walk redacts: the mode, the day relative dates count from, the household names
+/// untrusted text is scrubbed of, the v2 date and drop keys, and in minimal mode the profiles whose
+/// slug (a first name) reads as the profile's opaque handle in a field that names a profile.
+struct Lens<'a> {
+    mode: &'a str,
+    as_of: NaiveDate,
+    names: &'a [String],
+    v2: bool,
+    profiles: &'a [(String, String)],
+}
+
+fn walk_map(map: &Map<String, Value>, lens: &Lens<'_>, envelope: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in map {
+        if envelope && matches!(k.as_str(), "as_of" | "generated_at" | "next_cursor") {
+            out.insert(k.clone(), v.clone());
+            continue;
+        }
+        if DROP_KEYS_PSEUDO.contains(&k.as_str()) || (lens.v2 && matches!(k.as_str(), "birth_date" | "country")) {
+            continue;
+        }
+        if PROVIDER_KEYS.contains(&k.as_str())
+            && !matches!(v, Value::Null | Value::Array(_) | Value::Number(_) | Value::Bool(_))
+        {
+            let role = if ["lab", "provider", "provider_name"].contains(&k.as_str()) {
+                "lab"
+            } else {
+                "clinician"
+            };
+            out.insert(k.clone(), Value::String(role.into()));
+            continue;
+        }
+        if k == "db_versions"
+            && let Value::Object(versions) = v
+        {
+            out.insert(k.clone(), Value::Object(known_releases(versions)));
+            continue;
+        }
+        if lens.mode == "minimal"
+            && matches!(k.as_str(), "facts_release" | "release_from" | "release_to")
+            && !is_release(v)
+            && !v.is_null()
+        {
+            out.insert(k.clone(), Value::String("redacted".into()));
+            continue;
+        }
+        out.insert(k.clone(), go(v, Some(k), lens));
+    }
+    out
+}
+
+/// Only the top-level clock and cursor are exempt from the ordinary field rules.
+pub(crate) fn envelope(
+    map: Map<String, Value>,
+    mode: &str,
+    as_of: NaiveDate,
+    names: &[String],
+    v2: bool,
+    profiles: &[(String, String)],
+) -> Map<String, Value> {
+    if mode == "full" {
+        return map;
+    }
+    walk_map(
+        &map,
+        &Lens {
+            mode,
+            as_of,
+            names,
+            v2,
+            profiles,
+        },
+        true,
+    )
+}
+
+fn go(node: &Value, key: Option<&str>, lens: &Lens<'_>) -> Value {
+    let mode = lens.mode;
     if is_untrusted(node) {
         if mode == "minimal" {
             return Value::Null;
         }
         let mut m = node.as_object().cloned().unwrap_or_default();
         if let Some(Value::String(t)) = m.get("text") {
-            let s = scrub_untrusted(t, names);
+            let s = scrub_untrusted(t, lens.names);
             m.insert("text".into(), Value::String(s));
         }
         return Value::Object(m);
     }
     match node {
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                if DROP_KEYS_PSEUDO.contains(&k.as_str()) || (v2 && matches!(k.as_str(), "birth_date" | "country")) {
-                    continue;
-                }
-                if PROVIDER_KEYS.contains(&k.as_str())
-                    && !matches!(v, Value::Null | Value::Array(_) | Value::Number(_) | Value::Bool(_))
-                {
-                    let role = if ["lab", "provider", "provider_name"].contains(&k.as_str()) {
-                        "lab"
-                    } else {
-                        "clinician"
-                    };
-                    out.insert(k.clone(), Value::String(role.into()));
-                    continue;
-                }
-                out.insert(k.clone(), go(v, Some(k), mode, as_of, names, v2));
+        Value::Object(map) => Value::Object(walk_map(map, lens, false)),
+        Value::Array(a) => Value::Array(a.iter().map(|v| go(v, key, lens)).collect()),
+        Value::String(s) => {
+            if let Some(handle) = granted_handle(s, key, lens.profiles) {
+                return Value::String(handle.to_owned());
             }
-            Value::Object(out)
-        }
-        Value::Array(a) => Value::Array(a.iter().map(|v| go(v, key, mode, as_of, names, v2)).collect()),
-        Value::String(s)
-            if mode == "minimal"
-                && key.is_some_and(|k| DATE_KEYS.contains(&k) || (v2 && v2_date_key(k)))
-                && ISO_DATE.is_match(s) =>
-        {
-            Value::String(relative(s, as_of))
+            let shown = if mode == "minimal"
+                && key.is_some_and(|k| DATE_KEYS.contains(&k) || (lens.v2 && v2_date_key(k)))
+                && ISO_DATE.is_match(s)
+            {
+                relative(s.get(..10).unwrap_or(s), lens.as_of)
+            } else if names_lab(s) {
+                // the lab part of a group names the lab the provider keys already hide;
+                // `name@provider` still names the analyte across every lab
+                ownhealth_core::issuer::group_without_issuer(s)
+            } else if mode == "minimal" && !key.is_some_and(|k| REFERENCE_KEYS.contains(&k)) {
+                embedded_dates(s, key, lens.as_of)
+            } else {
+                s.clone()
+            };
+            Value::String(shown)
         }
         other => other.clone(),
     }
 }
 
-/// A redacted copy of `data` (the envelope's data block or any part of a response).
-pub fn apply(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
-    if mode == "full" {
-        return data;
+/// Fields whose value names a profile.
+const PROFILE_KEYS: [&str; 3] = ["profile", "slug", "profile_slug"];
+
+/// minimal mode, as a second line behind the sites that name a profile by its handle already
+/// (resources, refusals, the envelope): a granted profile's slug as the whole value of a field
+/// that names a profile reads as its handle. Nothing else is rewritten: a slug may be any word
+/// ("may", "lab", "day") or two letters, so searching text for it would change other words and
+/// tell the agent the name.
+fn granted_handle<'p>(value: &str, key: Option<&str>, profiles: &'p [(String, String)]) -> Option<&'p str> {
+    if !key.is_some_and(|k| PROFILE_KEYS.contains(&k)) {
+        return None;
     }
-    go(&data, None, mode, as_of, names, false)
+    profiles
+        .iter()
+        .find(|(slug, _)| slug == value)
+        .map(|(_, handle)| handle.as_str())
 }
 
-pub(crate) fn apply_v2(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
+/// A redacted copy of `data` (the envelope's data block or any part of a response).
+pub fn apply(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
+    redact(data, mode, as_of, names, false, &[])
+}
+
+#[cfg(test)]
+fn apply_v2(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
+    redact(data, mode, as_of, names, true, &[])
+}
+
+/// [`apply`] with optional v2 fields that also writes each `(slug, handle)` of `profiles` as its handle in
+/// a field that names a profile, in minimal mode ([`crate::egress`]).
+pub(crate) fn redact(
+    data: Value,
+    mode: &str,
+    as_of: NaiveDate,
+    names: &[String],
+    v2: bool,
+    profiles: &[(String, String)],
+) -> Value {
     if mode == "full" {
         return data;
     }
-    go(&data, None, mode, as_of, names, true)
+    let profiles: &[(String, String)] = if mode == "minimal" { profiles } else { &[] };
+    go(
+        &data,
+        None,
+        &Lens {
+            mode,
+            as_of,
+            names,
+            v2,
+            profiles,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -397,6 +631,132 @@ mod tests {
             scrub("ALEXANDRA met alex, Lucía.", &names),
             "ALEXANDRA met [name], [name]."
         );
+    }
+
+    #[test]
+    fn minimal_mode_takes_dates_and_labs_out_of_ids_and_groups() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        let data = serde_json::json!({
+            "draw_id": "doc_2026-09-14_ab12cd34",
+            "record_id": "LN-20260914-AL9",
+            "group": "vitamin_d_25oh@labnorte",
+            "note": "stale since 2026-09-14",
+            "recorded_at": "2026-11-07T08:00:00Z",
+            "src": "src_20260914_x",
+            "sha256": "a20260914b2026",
+        });
+        let out = apply_v2(data.clone(), "minimal", as_of, &[]);
+        assert_eq!(out["draw_id"], "doc_redacted_ab12cd34");
+        assert_eq!(out["record_id"], "LN-redacted-AL9");
+        assert_eq!(out["group"], "vitamin_d_25oh@provider");
+        assert_eq!(out["note"], "stale since 54 days before as_of");
+        assert_eq!(out["recorded_at"], "same day as as_of");
+        assert_eq!(out["src"], "src_20260914_x");
+        assert_eq!(out["sha256"], "a20260914b2026");
+        let pseudo = apply(data.clone(), "pseudonymous", as_of, &[]);
+        assert_eq!(pseudo["group"], "vitamin_d_25oh@provider");
+        assert_eq!(pseudo["draw_id"], "doc_2026-09-14_ab12cd34");
+        assert_eq!(apply(data.clone(), "full", as_of, &[]), data);
+    }
+
+    #[test]
+    fn minimal_mode_writes_a_granted_slug_as_its_handle_only_where_a_field_names_a_profile() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        let profiles = vec![
+            ("alex".to_string(), "profile_aa".to_string()),
+            ("yo".to_string(), "profile_bb".to_string()),
+            ("may".to_string(), "profile_cc".to_string()),
+            ("lab".to_string(), "profile_dd".to_string()),
+        ];
+        let data = serde_json::json!({
+            "slug": "alex",
+            "profile": "yo",
+            "profile_slug": "may",
+            "kind": "lab",
+            "description": "Profiles this token may read.",
+            "uri": "ownhealth://profile/alex/status",
+            "word": "yo tengo",
+            "short": "yo",
+            "items": [{"profile": "lab", "kind": "lab"}],
+        });
+        let out = redact(data.clone(), "minimal", as_of, &[], false, &profiles);
+        assert_eq!(out["slug"], "profile_aa");
+        assert_eq!(out["profile"], "profile_bb");
+        assert_eq!(out["profile_slug"], "profile_cc");
+        assert_eq!(out["items"][0]["profile"], "profile_dd");
+        // any other field keeps its words: the sites that name a profile name it by its handle
+        for key in ["kind", "description", "uri", "word", "short"] {
+            assert_eq!(out[key], data[key], "{key}");
+        }
+        assert_eq!(out["items"][0]["kind"], "lab");
+        // pseudonymous mode names a profile by its slug
+        assert_eq!(redact(data.clone(), "pseudonymous", as_of, &[], false, &profiles), data);
+    }
+
+    #[test]
+    fn minimal_mode_takes_any_year_out_of_a_document_handle() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        let data = serde_json::json!({
+            "doc_id": "doc_1899-12-31_ab12cd34",
+            "draw_id": "doc_2150-01-02_00ff00ff",
+            "based_on": ["doc_0999-06-30_12345678"],
+            "note": "read doc_1850-03-04_abcdef01 again",
+        });
+        let out = apply_v2(data, "minimal", as_of, &[]);
+        assert_eq!(out["doc_id"], "doc_redacted_ab12cd34");
+        assert_eq!(out["draw_id"], "doc_redacted_00ff00ff");
+        assert_eq!(out["based_on"][0], "doc_redacted_12345678");
+        assert_eq!(out["note"], "read doc_redacted_abcdef01 again");
+    }
+
+    #[test]
+    fn only_known_release_versions_pass_untouched() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap();
+        let data = serde_json::json!({
+            "db_versions": {
+                "clinvar": "2026-10-28",
+                "cpic": "2026-09",
+                "acmg_sf": "v3.3",
+                "pharmcat": "2.13.0",
+                "collected": "2026-03-14",
+                "operator": "Alex Rivera",
+                "gnomad": "Alex Rivera 2026-03-14",
+            },
+        });
+        let kept = serde_json::json!({
+            "clinvar": "2026-10-28",
+            "cpic": "2026-09",
+            "acmg_sf": "v3.3",
+            "pharmcat": "2.13.0",
+        });
+        for mode in ["minimal", "pseudonymous"] {
+            assert_eq!(apply(data.clone(), mode, as_of, &[])["db_versions"], kept, "{mode}");
+        }
+        assert_eq!(apply(data.clone(), "full", as_of, &[]), data);
+    }
+
+    #[test]
+    fn envelope_exempts_only_its_own_clock_and_cursor() {
+        let day = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+        let input = serde_json::json!({
+            "generated_at": "1899-12-31T08:00:00Z",
+            "as_of": "1900-01-01",
+            "next_cursor": "page-18991231",
+            "data": {"as_of": "1899-12-31", "generated_at": "1899-12-31T08:00:00Z"},
+            "record_id": "LN-18991231-21000101",
+            "invalid_id": "LN-19000229",
+            "src": "src_18991231_x",
+            "hash": "a21000101b",
+        });
+        let out = envelope(input.as_object().unwrap().clone(), "minimal", day, &[], true, &[]);
+        assert!(out.keys().eq(input.as_object().unwrap().keys()));
+        for key in ["generated_at", "as_of", "next_cursor", "invalid_id", "src", "hash"] {
+            assert_eq!(out[key], input[key], "{key}");
+        }
+        for key in ["as_of", "generated_at"] {
+            assert_eq!(out["data"][key], "1 days before as_of");
+        }
+        assert_eq!(out["record_id"], "LN-redacted-redacted");
     }
 
     #[test]

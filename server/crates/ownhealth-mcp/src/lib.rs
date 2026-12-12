@@ -8,6 +8,7 @@
 pub mod auth;
 pub mod context;
 pub mod edge;
+pub mod egress;
 pub mod envelope;
 pub mod gate;
 pub mod grounding;
@@ -43,6 +44,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
+use crate::egress::{Egress, Sealed};
 use crate::services::{Lanes, Services};
 use crate::tools::Meta;
 
@@ -85,8 +87,10 @@ fn internal(e: impl std::fmt::Display) -> ErrorData {
 }
 
 /// A result as rmcp's type, tagged `resultType: "complete"` (the 2026-07-28 schema requires it;
-/// rmcp strips it again for a legacy peer, as the Python SDK's models do).
-fn complete<T: serde::de::DeserializeOwned>(mut v: Value) -> Result<T, ErrorData> {
+/// rmcp strips it again for a legacy peer, as the Python SDK's models do). Only a payload that
+/// crossed the identity boundary ([`egress`]) becomes a result.
+fn complete<T: serde::de::DeserializeOwned>(v: Sealed) -> Result<T, ErrorData> {
+    let mut v = v.into_value();
     if let Some(m) = v.as_object_mut() {
         m.entry("resultType").or_insert_with(|| json!("complete"));
     }
@@ -101,22 +105,24 @@ fn modern(ctx: &RequestContext<RoleServer>) -> bool {
 
 /// The cache hints (`ttlMs`, `cacheScope`) exist only in 2026-07-28: the Python SDK sieves them out
 /// of a result for a legacy peer, so this does too.
-fn hinted<T: serde::de::DeserializeOwned>(mut v: Value, modern: bool) -> Result<T, ErrorData> {
-    if !modern && let Some(m) = v.as_object_mut() {
-        m.shift_remove("ttlMs");
-        m.shift_remove("cacheScope");
-    }
-    complete(v)
+fn hinted<T: serde::de::DeserializeOwned>(v: Sealed, modern: bool) -> Result<T, ErrorData> {
+    complete(v.frame(|mut v| {
+        if !modern && let Some(m) = v.as_object_mut() {
+            m.shift_remove("ttlMs");
+            m.shift_remove("cacheScope");
+        }
+        v
+    }))
 }
 
 /// A list result with the cache hints every list carries.
 fn listed<T: serde::de::DeserializeOwned>(
     key: &str,
-    items: Vec<Value>,
+    items: Sealed,
     ctx: &RequestContext<RoleServer>,
 ) -> Result<T, ErrorData> {
     hinted(
-        json!({key: items, "ttlMs": LIST_TTL_MS, "cacheScope": "private"}),
+        items.frame(|items| json!({key: items, "ttlMs": LIST_TTL_MS, "cacheScope": "private"})),
         modern(ctx),
     )
 }
@@ -135,6 +141,10 @@ fn set_list_flags(caps: &mut ServerCapabilities, on: bool) {
 }
 
 impl OwnHealthMcp {
+    async fn egress(&self, principal: &Principal) -> Result<Egress, ErrorData> {
+        Egress::of(&self.rt, principal).await.map_err(internal)
+    }
+
     async fn scopes(&self, principal: &Principal) -> Result<ownhealth_core::access::Scopes, ErrorData> {
         let mut conn = self.rt.pool.acquire().await.map_err(internal)?;
         tools::union_scopes(&mut conn, principal).await.map_err(internal)
@@ -182,7 +192,7 @@ impl ServerHandler for OwnHealthMcp {
             .filter(|s| v2_contract::can_discover(s, &profiles, &scopes))
             .map(|s| s.as_mcp())
             .collect();
-        listed("tools", items, &context)
+        listed("tools", Sealed::reference(Value::Array(items)), &context)
     }
 
     async fn call_tool(
@@ -193,10 +203,10 @@ impl ServerHandler for OwnHealthMcp {
         let principal = principal_of(&context)?;
         let meta = meta_of(&context);
         let args = request.arguments.unwrap_or_default();
-        let v = tools::execute(&self.rt, self.svc.as_ref(), &request.name, args, &principal, &meta)
+        let sealed = tools::execute(&self.rt, self.svc.as_ref(), &request.name, args, &principal, &meta)
             .await
             .map_err(internal)?;
-        let r: CallToolResult = complete(v)?;
+        let r: CallToolResult = complete(sealed)?;
         Ok(r.into())
     }
 
@@ -207,10 +217,12 @@ impl ServerHandler for OwnHealthMcp {
     ) -> Result<ListResourcesResult, ErrorData> {
         let principal = principal_of(&context)?;
         let mut conn = self.rt.pool.acquire().await.map_err(internal)?;
-        let items = resources::list_resources(&mut conn, self.svc.as_ref(), &principal)
+        let items = resources::list_resources(&mut conn, self.svc.as_ref(), &principal, &self.rt.settings.secret_key)
             .await
             .map_err(internal)?;
-        listed("resources", items, &context)
+        drop(conn);
+        let sealed = self.egress(&principal).await?.resources(items);
+        listed("resources", sealed, &context)
     }
 
     async fn list_resource_templates(
@@ -219,7 +231,11 @@ impl ServerHandler for OwnHealthMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         principal_of(&context)?;
-        listed("resourceTemplates", resources::list_templates(), &context)
+        listed(
+            "resourceTemplates",
+            Sealed::reference(Value::Array(resources::list_templates())),
+            &context,
+        )
     }
 
     async fn read_resource(
@@ -230,8 +246,8 @@ impl ServerHandler for OwnHealthMcp {
         let principal = principal_of(&context)?;
         let meta = meta_of(&context);
         match resources::read(&self.rt, self.svc.as_ref(), &request.uri, &principal, &meta).await {
-            Ok(v) => {
-                let r: ReadResourceResult = hinted(v, modern(&context))?;
+            Ok(sealed) => {
+                let r: ReadResourceResult = hinted(sealed, modern(&context))?;
                 Ok(r.into())
             }
             Err((code, message)) => Err(ErrorData::new(ErrorCode(code), message, None)),
@@ -246,7 +262,7 @@ impl ServerHandler for OwnHealthMcp {
         let principal = principal_of(&context)?;
         let scopes = self.scopes(&principal).await?;
         let items: Vec<Value> = prompts::visible(&scopes).into_iter().map(prompts::as_mcp).collect();
-        listed("prompts", items, &context)
+        listed("prompts", Sealed::reference(Value::Array(items)), &context)
     }
 
     async fn get_prompt(
@@ -265,7 +281,8 @@ impl ServerHandler for OwnHealthMcp {
         let lang = ownhealth_core::langs::mcp_lang(&principal.lang);
         let v =
             prompts::render(spec, request.arguments.as_ref(), lang).map_err(|m| ErrorData::invalid_params(m, None))?;
-        let r: GetPromptResult = complete(v)?;
+        // a prompt is a shipped template filled with the caller's own arguments
+        let r: GetPromptResult = complete(Sealed::reference(v))?;
         Ok(r.into())
     }
 
@@ -285,6 +302,10 @@ pub fn router(rt: Runtime) -> Router {
 
 /// `router` with other backing services (tests).
 pub fn router_with(rt: Runtime, svc: Arc<dyn Services>) -> Router {
+    if let Err(error) = redact::check_patterns() {
+        tracing::error!(%error, "MCP disabled because its redaction patterns could not load");
+        return Router::new();
+    }
     // Python turned DNS-rebinding protection off; the guard checks Origin against the base URL.
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)

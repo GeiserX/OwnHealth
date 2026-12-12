@@ -32,7 +32,8 @@ async fn same_state_hash_for_every_language_unit_and_identity_mode() -> R {
         let env = w
             .connect(&tok)
             .await?
-            .call_tool("get_health_status", json!({"profile": "alex", "as_of": today}))
+            // minimal mode takes no slug: the token's own profile is `me` in every mode
+            .call_tool("get_health_status", json!({"profile": "me", "as_of": today}))
             .await?
             .ok();
         assert_eq!(env["lang"], lang);
@@ -103,7 +104,7 @@ async fn pseudonymous_and_minimal_redaction() -> R {
     let rows = cl
         .call_tool(
             "search_observations",
-            json!({"profile": "alex", "query": "Vitamina D", "as_of": as_of.format("%Y-%m-%d").to_string()}),
+            json!({"profile": "me", "query": "Vitamina D", "as_of": as_of.format("%Y-%m-%d").to_string()}),
         )
         .await?
         .ok();

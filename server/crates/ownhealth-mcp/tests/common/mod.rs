@@ -147,6 +147,19 @@ impl World {
             .await?)
     }
 
+    /// The opaque handle a token's answers name `slug`'s profile by outside full mode
+    /// (`v2_contract::minimal_profile_handle`): the only name minimal mode accepts for it.
+    pub async fn handle(&self, token: &str, slug: &str) -> anyhow::Result<String> {
+        use hmac::{Hmac, KeyInit, Mac};
+        let key = Sha256::digest(self.rt.settings.secret_key.as_bytes());
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key)?;
+        mac.update(b"OwnHealth MCP v2 handle");
+        mac.update(b"profile");
+        mac.update(self.token_id(token).await?.as_bytes());
+        mac.update(self.pid(slug).as_bytes());
+        Ok(format!("profile_{}", hex::encode(&mac.finalize().into_bytes()[..16])))
+    }
+
     pub async fn exec(&self, sql: &str) -> R {
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
             .execute(&self.db.pool)

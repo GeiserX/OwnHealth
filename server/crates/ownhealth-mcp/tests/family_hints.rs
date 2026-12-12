@@ -100,7 +100,8 @@ async fn the_family_section_names_a_hint_by_rule_and_relationship_the_same_for_e
                 ..Tok::default()
             })
             .await?;
-        let r = status(&w, &tok, "alex").await?;
+        // minimal mode takes no slug: the token's own profile is `me` in every mode
+        let r = status(&w, &tok, "me").await?;
         let env = r.ok();
         let fam = &env["data"]["family"];
         assert_eq!(fam["hints"], json!([{"rule": "lab.ldl_fh", "rel": "MTH"}]), "{env}");

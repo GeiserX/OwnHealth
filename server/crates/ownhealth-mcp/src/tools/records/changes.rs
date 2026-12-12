@@ -145,14 +145,16 @@ fn observation_schema() -> Value {
         "type": "object",
         "properties": {
             "name": text_schema(200, false),
-            "value": text_schema(100, false),
+            "value": {"type": "string", "minLength": 1, "maxLength": 100,
+                      "description": "The value as printed, as a string: \"124\", \"<5\"."},
             "unit": text_schema(50, true),
             "category": {"enum": ["lab", "vital", "wearable"]},
-            "timing": {"oneOf": [
+            "timing": {"description": "When it was measured: {\"date\": \"YYYY-MM-DD\"} or {\"effective_at\": \"RFC 3339 date-time\"}.", "oneOf": [
                 {"type": "object", "required": ["date"], "properties": {"date": date_schema(false, "date")}, "additionalProperties": false},
                 {"type": "object", "required": ["effective_at"], "properties": {"effective_at": date_schema(false, "date-time")}, "additionalProperties": false},
             ]},
-            "loinc": {"type": ["string", "null"], "pattern": "^[0-9]{1,7}-[0-9]$"},
+            "loinc": {"type": ["string", "null"], "pattern": v2::LOINC_PATTERN,
+                      "description": "LOINC code, with or without the LOINC: prefix (8480-6 or LOINC:8480-6)."},
             "value_code": text_schema(40, true),
             "note": text_schema(500, true),
         },
@@ -342,7 +344,16 @@ async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Cha
             perm.has(CLINICAL_SCOPE)
         }
     {
-        return Err(v2::scope_missing().into());
+        return Err(if !perm.can("write") && !observation {
+            v2::scope_missing_on(perm, &[CLINICAL_SCOPE, v2::WRITE_GRANT])
+        } else if !perm.can("write") {
+            v2::scope_missing_on(perm, &[v2::WRITE_GRANT])
+        } else if observation {
+            v2::scope_missing_for(super::OBSERVATION_SCOPES, super::OBSERVATION_SCOPES, true)
+        } else {
+            v2::scope_missing_on(perm, &[CLINICAL_SCOPE])
+        }
+        .into());
     }
     let old = target(conn, ctx, draft).await?;
     let old_observation = match &old {
@@ -357,7 +368,13 @@ async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Cha
     let sensitive = old.as_ref().is_some_and(Target::sensitive)
         || has_labels(draft.fields.as_ref().and_then(|fields| fields.get("sensitivity")));
     if !perm.has(scope) || (sensitive && !perm.may_read_sensitive(scope)) {
-        return Err(v2::scope_missing().into());
+        // a sensitive record or label needs read:sensitive on top of the category's scope
+        let needs: &[&str] = if sensitive {
+            &[scope, "read:sensitive"]
+        } else {
+            &[scope]
+        };
+        return Err(v2::scope_missing_on(perm, needs).into());
     }
     let label = label_document(conn, ctx, draft).await?;
     Ok(Authorized {
@@ -531,18 +548,21 @@ async fn observation_input(
             .map(|value| if edited(key) { value.trim() } else { value })
             .filter(|value| !value.trim().is_empty())
     };
-    let name = required_text("name").ok_or_else(v2::bad_input)?;
-    let value = required_text("value").ok_or_else(v2::bad_input)?;
+    let missing = |key: &str| v2::bad_input_at(&format!("fields.{key}"), "required for a new observation", None);
+    let name = required_text("name").ok_or_else(|| missing("name"))?;
+    let value = required_text("value").ok_or_else(|| missing("value"))?;
     let unit = text("unit")
         .map(|unit| if edited("unit") { unit.trim() } else { unit })
         .filter(|unit| !unit.is_empty());
-    let loinc = text("loinc").map(str::trim);
+    // propose_change normalizes supplied codes before queuing. An inherited code belongs to
+    // the imported row and must not turn an unrelated correction into a code change.
+    let loinc = text("loinc");
     if fields
         .get("note")
         .and_then(Value::as_str)
         .is_some_and(|note| note.trim().is_empty())
     {
-        return Err(v2::bad_input().into());
+        return Err(v2::bad_input_at("fields.note", "is blank", None).into());
     }
 
     let value_changed = old.is_none_or(|old| old.printed_value != value);

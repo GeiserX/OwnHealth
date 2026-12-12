@@ -1951,3 +1951,28 @@ async fn a_rename_correction_with_same_value_and_unit_refreshes_canonical_units(
     assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
     Ok(())
 }
+
+#[tokio::test]
+async fn timing_correction_preserves_an_imported_loinc_and_category() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let vital = observation(
+        &w,
+        json!({"source_kind": "clinical", "printed_name": "Smoking status", "printed_value": "never",
+               "value_text": "never", "value_code": "266919005", "loinc": "LOINC:72166-2"}),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, vital.id, json!({"timing": {"date": "2024-03-03"}}))
+        .await?
+        .ok();
+    let saved = accept_correction(&w, queued).await?;
+    let mut conn = w.conn().await?;
+    let row = ownhealth_core::observations::get_observation(&mut conn, saved)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected observation"))?;
+    assert_eq!(row.loinc.as_deref(), Some("LOINC:72166-2"));
+    assert_eq!(row.category, "vital-signs");
+    assert_eq!(row.value_code.as_deref(), Some("266919005"));
+    Ok(())
+}

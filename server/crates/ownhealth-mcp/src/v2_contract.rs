@@ -76,10 +76,13 @@ pub fn bad_cursor() -> ToolError {
     )
 }
 
+/// What a refused profile reads as.
+pub const PROFILE_UNAVAILABLE: &str = "This profile is unavailable.";
+
 pub fn profile_not_granted() -> ToolError {
     ToolError::fix(
         PROFILE_NOT_GRANTED,
-        "This profile is unavailable.",
+        PROFILE_UNAVAILABLE,
         "Call list_profiles for the available profiles.",
     )
 }
@@ -91,6 +94,112 @@ pub fn scope_missing() -> ToolError {
         "Check the token and profile grant.",
     )
 }
+
+/// What a profile grant that may not write is called in `needs` and `missing`.
+pub const WRITE_GRANT: &str = "write access to the profile";
+
+/// `scope_missing` that names what the call needs and what this token lacks of it, as v1 tools do.
+/// `needs` is read as all of them unless `any` is set.
+pub fn scope_missing_for(needs: &[&str], missing: &[&str], any: bool) -> ToolError {
+    let joiner = if any { " or " } else { " and " };
+    let message = if missing.is_empty() {
+        "This token does not have the required permissions.".to_string()
+    } else {
+        format!(
+            "This token does not have the required permissions: missing {}.",
+            missing.join(", ")
+        )
+    };
+    ToolError::fix(
+        SCOPE_MISSING,
+        message,
+        format!(
+            "Needs {}. Ask the profile's owner for a token with that access.",
+            needs.join(joiner)
+        ),
+    )
+    .with("needs", json!(needs))
+    .with("missing", json!(missing))
+}
+
+/// `scope_missing_for` from a permission: each of `needs` the permission does not hold.
+/// `read:sensitive` is judged with the category scope beside it in `needs`, as
+/// [`Permission::may_read_sensitive`] judges it.
+pub fn scope_missing_on(perm: &Permission, needs: &[&str]) -> ToolError {
+    const SENSITIVE: &str = "read:sensitive";
+    let category = needs
+        .iter()
+        .copied()
+        .find(|scope| *scope != SENSITIVE && *scope != WRITE_GRANT);
+    let missing: Vec<&str> = needs
+        .iter()
+        .copied()
+        .filter(|scope| match *scope {
+            WRITE_GRANT => !perm.can("write"),
+            SENSITIVE => category.is_none_or(|category| !perm.may_read_sensitive(category)),
+            other => !perm.has(other),
+        })
+        .collect();
+    scope_missing_for(needs, &missing, false)
+}
+
+/// `bad_input` that names the argument at fault (`fields.conditions.0.condition_kind`) and why.
+/// `allowed` lists the accepted values of a closed set.
+pub fn bad_input_at(path: &str, reason: &str, allowed: Option<&[Value]>) -> ToolError {
+    let place = if path.is_empty() { "arguments" } else { path };
+    let mut fix = "Check the tool's input schema.".to_string();
+    if let Some(values) = allowed {
+        let shown: Vec<String> = values
+            .iter()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+            .collect();
+        fix = format!("Use one of: {}.", shown.join(", "));
+    }
+    let mut error = ToolError::fix(BAD_INPUT, format!("Invalid {place}: {reason}"), fix).with("field", json!(place));
+    if let Some(values) = allowed {
+        error = error.with("allowed", json!(values));
+    }
+    error
+}
+
+/// A core validation error (`relationship: unknown code "x"`) as `bad_input` under `prefix`
+/// (`fields`); any other error stays as it is.
+pub fn invalid_field(prefix: &str, error: Error) -> crate::tools::Fail {
+    match error {
+        Error::Invalid(message) => {
+            let (field, reason) = message.split_once(": ").unwrap_or(("", message.as_str()));
+            let path = match (prefix.is_empty(), field.is_empty()) {
+                (_, true) => prefix.to_string(),
+                (true, false) => field.to_string(),
+                (false, false) => format!("{prefix}.{field}"),
+            };
+            bad_input_at(&path, reason, None).into()
+        }
+        other => other.into(),
+    }
+}
+
+/// A LOINC code as an agent may write it (`LOINC:8480-6`, `loinc:8480-6`, `8480-6`, with spaces
+/// around it) as OwnHealth stores it (`8480-6`); None when it is not a LOINC code. Every tool that
+/// takes a LOINC code reads it through this.
+pub fn loinc(value: &str) -> Option<String> {
+    // the white space `\s` matches in [`LOINC_PATTERN`] (ECMA-262: Unicode White_Space and U+FEFF)
+    let space = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let v = value.trim_matches(space);
+    let bare = match v.get(..6) {
+        Some(head) if head.eq_ignore_ascii_case("loinc:") => v[6..].trim_start_matches(space),
+        _ => v,
+    };
+    let (num, check) = bare.split_once('-')?;
+    let ok = (1..=7).contains(&num.len())
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && check.len() == 1
+        && check.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| bare.to_string())
+}
+
+/// The JSON Schema pattern [`loinc`] accepts, for tool input schemas.
+pub const LOINC_PATTERN: &str = r"^\s*([Ll][Oo][Ii][Nn][Cc]:\s*)?[0-9]{1,7}-[0-9]\s*$";
 
 pub fn stale_version() -> ToolError {
     ToolError::fix(
@@ -158,6 +267,11 @@ pub fn profile_handle(secret: &str, principal: &Principal, perm: &Permission) ->
     }
 }
 
+/// The profile's handle whatever the token's own mode, for an answer a call made minimal.
+pub fn minimal_profile_handle(secret: &str, principal: &Principal, perm: &Permission) -> String {
+    handle(secret, principal, "profile", perm.profile.id)
+}
+
 pub fn profile_source(secret: &str, principal: &Principal, profile: Uuid) -> String {
     handle(secret, principal, "src_profile", profile)
 }
@@ -193,8 +307,44 @@ pub(crate) fn is_profile_handle(name: &str) -> bool {
     })
 }
 
-/// A revoked handle, missing profile, and foreign profile have the same response.
-pub async fn require_profile(
+/// minimal mode names a profile by its opaque handle only: a slug is a first name, so a slug
+/// that opened a profile would confirm the name and bind it to the handle. An input names the
+/// profile by its handle or by `me`; any other name meets [`profile_refusal_by_handle`], without a
+/// lookup.
+pub fn by_handle_only(principal: &Principal) -> bool {
+    crate::redact::stricter(&principal.identity_mode, None) == "minimal"
+}
+
+/// `profile_not_granted` in minimal mode for a name that is not a handle: the profiles this token
+/// may name, each by its handle, in handle order (slug order would tell the names' order). The
+/// answer is the same whatever name was asked, and it is how an agent whose token cannot list
+/// profiles learns the handles.
+pub async fn profile_refusal_by_handle(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    secret: &str,
+    message: &str,
+) -> ToolResult<ToolError> {
+    let mut allowed: Vec<String> = access::accessible_profiles(conn, principal)
+        .await?
+        .iter()
+        .filter(|p| p.has_ordinary_grant)
+        .map(|p| minimal_profile_handle(secret, principal, p))
+        .collect();
+    allowed.sort();
+    let list = if allowed.is_empty() {
+        "none".to_string()
+    } else {
+        allowed.join(", ")
+    };
+    Ok(ToolError::fix(PROFILE_NOT_GRANTED, message, format!("Use one of: {list}.")).with("allowed", json!(allowed)))
+}
+
+/// The profile an input names: its slug (not in minimal mode, [`by_handle_only`]), `me`, or a
+/// handle an answer named it by (`profile_<hex>`, the handle of either identity mode), resolved
+/// among this token's own grants only. A revoked handle, a missing profile and a foreign one have
+/// the same response.
+pub async fn named_profile(
     conn: &mut PgConnection,
     principal: &Principal,
     secret: &str,
@@ -204,14 +354,33 @@ pub async fn require_profile(
         return access::accessible_profiles(conn, principal)
             .await?
             .into_iter()
-            .find(|p| p.has_ordinary_grant && profile_handle(secret, principal, p) == name)
-            .map(|p| p.own_only())
+            .find(|p| {
+                profile_handle(secret, principal, p) == name || minimal_profile_handle(secret, principal, p) == name
+            })
             .ok_or_else(|| profile_not_granted().into());
     }
+    if by_handle_only(principal) && name != "me" {
+        return Err(profile_refusal_by_handle(conn, principal, secret, PROFILE_UNAVAILABLE)
+            .await?
+            .into());
+    }
     match access::require(conn, principal, ProfileRef::Name(name), None, None).await {
-        Ok(p) if p.has_ordinary_grant => Ok(p.own_only()),
-        Ok(_) | Err(Error::AccessDenied { .. } | Error::NotFound(_)) => Err(profile_not_granted().into()),
+        Ok(p) => Ok(p),
+        Err(Error::AccessDenied { .. } | Error::NotFound(_)) => Err(profile_not_granted().into()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// [`named_profile`] through an ordinary grant, without emergency access: what a v2 call reads.
+pub async fn require_profile(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    secret: &str,
+    name: &str,
+) -> ToolResult<Permission> {
+    match named_profile(conn, principal, secret, name).await? {
+        p if p.has_ordinary_grant => Ok(p.own_only()),
+        _ => Err(profile_not_granted().into()),
     }
 }
 

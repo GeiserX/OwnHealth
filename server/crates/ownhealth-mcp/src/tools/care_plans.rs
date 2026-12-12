@@ -653,11 +653,11 @@ async fn appointment_permission(
     draft: &ChangeDraft,
 ) -> ToolResult<()> {
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", v2::WRITE_GRANT]).into());
     }
     let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
     if sensitive(new_labels) && !ctx.permission.may_read_sensitive("read:records") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", "read:sensitive"]).into());
     }
     appointment_target(&mut *conn, ctx, draft).await?;
     if let Some(visit_val) = draft.fields.as_ref().and_then(|fields| fields.get("visit_id")) {
@@ -1033,11 +1033,11 @@ async fn supplement_plan_permission(
     draft: &ChangeDraft,
 ) -> ToolResult<()> {
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", v2::WRITE_GRANT]).into());
     }
     let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
     if sensitive(new_labels) && !ctx.permission.may_read_sensitive("read:records") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", "read:sensitive"]).into());
     }
     supplement_plan_target(&mut *conn, ctx, draft).await?;
     if let Some(course_val) = draft.fields.as_ref().and_then(|fields| fields.get("course_id")) {

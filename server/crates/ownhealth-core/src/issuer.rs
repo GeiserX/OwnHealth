@@ -14,7 +14,13 @@
 //! - the vendor template that read a value, named after its lab ([`parser_shown`]).
 //!
 //! A label or group that names an issuer and has no document to judge it by is hidden unless the
-//! reader may read lab reports: it fails closed. `tests/issuer_surfaces.rs` lists every place that
+//! reader may read lab reports: it fails closed.
+//!
+//! A reader whose identity mode is not `full` (a token in pseudonymous or minimal mode,
+//! [`Reader::names_issuers`]) sees no issuer inside a string, whatever its scopes: every group reads
+//! `name@provider` and so names every lab behind it, a lab name it types reads as a lab that does not
+//! exist, and a label or template id shows no lab. A provider name under its own key
+//! ([`DocIssuer::shown`]) still reaches the MCP identity boundary, which shows its role instead. `tests/issuer_surfaces.rs` lists every place that
 //! emits a source label, a provider or an alias group, so a new one cannot skip this module.
 //!
 //! A shown issuer is a read through the document's scope, so a [`Permission`] records it
@@ -56,6 +62,18 @@ pub trait Reader {
     /// Count a read through `scope`: something it opens was shown.
     fn record(&self, _scope: &str) {}
 
+    /// Whether the reader is shown an issuer's name inside a group, a label or a template id. A
+    /// reader whose identity mode hides providers is not, whatever its scopes.
+    fn names_issuers(&self) -> bool {
+        true
+    }
+
+    /// [`Reader::shows`] for an issuer written inside a string: false when the reader is shown no
+    /// issuer names at all, and then nothing is recorded.
+    fn shows_name(&self, scope: &str) -> bool {
+        self.names_issuers() && self.shows(scope)
+    }
+
     /// Whether the reader may see what `scope` opens, counting the read when they may.
     fn shows(&self, scope: &str) -> bool {
         let ok = self.may(scope);
@@ -74,6 +92,10 @@ impl Reader for Permission {
     fn record(&self, scope: &str) {
         self.record_read(&[scope]);
     }
+
+    fn names_issuers(&self) -> bool {
+        !self.issuers_hidden
+    }
 }
 
 impl Reader for Scopes {
@@ -88,6 +110,10 @@ struct Quiet<'a, R: ?Sized>(&'a R);
 impl<R: Reader + ?Sized> Reader for Quiet<'_, R> {
     fn may(&self, scope: &str) -> bool {
         self.0.may(scope)
+    }
+
+    fn names_issuers(&self) -> bool {
+        self.0.names_issuers()
     }
 }
 
@@ -145,7 +171,7 @@ pub fn src_label_shown<'a>(
         _ => return Cow::Borrowed(label),
     };
     let scope = issuer.map_or(NO_DOCUMENT_SCOPE, DocIssuer::scope);
-    if neutral == label || reader.shows(scope) {
+    if neutral == label || reader.shows_name(scope) {
         Cow::Borrowed(label)
     } else {
         Cow::Owned(neutral)
@@ -341,7 +367,7 @@ pub async fn groups_shown_at(
         needs.sort_unstable();
         needs.dedup();
         // every scope is asked first: a group that stays hidden records no read
-        if needs.iter().all(|s| reader.may(s)) {
+        if reader.names_issuers() && needs.iter().all(|s| reader.may(s)) {
             needs.iter().for_each(|s| reader.record(s));
         } else {
             out.insert(group.to_string(), group_without_issuer(group));
@@ -434,7 +460,9 @@ pub async fn groups_named(
 /// it. A vendor template is named after its lab (`template:es/labnorte`), so its id and version show
 /// only with the scope of the document it read; otherwise it reads `template`.
 pub fn parser_shown(issuer: Option<&DocIssuer>, reader: &impl Reader, extractor: &str, version: &str) -> String {
-    if extractor.starts_with(TEMPLATE_EXTRACTOR) && !reader.shows(issuer.map_or(NO_DOCUMENT_SCOPE, DocIssuer::scope)) {
+    if extractor.starts_with(TEMPLATE_EXTRACTOR)
+        && !reader.shows_name(issuer.map_or(NO_DOCUMENT_SCOPE, DocIssuer::scope))
+    {
         return "template".into();
     }
     format!("{extractor} {version}")
@@ -513,6 +541,44 @@ mod tests {
             parser_shown(Some(&lab), &vitals, "rules:generic-table", "3"),
             "rules:generic-table 3"
         );
+    }
+
+    /// A reader that holds every scope but is shown no issuer names (pseudonymous or minimal mode).
+    struct Masked(Scopes);
+
+    impl Reader for Masked {
+        fn may(&self, scope: &str) -> bool {
+            self.0.contains(scope)
+        }
+
+        fn names_issuers(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_reader_shown_no_issuer_names_sees_none_inside_a_string() {
+        let lab = DocIssuer::new(Some("LabNorte".into()), Some("lab_report"), false);
+        let masked = Masked(["read:labs".to_string()].into_iter().collect());
+        assert_eq!(
+            parser_shown(Some(&lab), &masked, "template:es/labnorte", "1.0"),
+            "template"
+        );
+        assert_eq!(
+            lab.label(&masked, "LabNorte · 2026-09-14 · p1"),
+            "Lab report · 2026-09-14 · p1"
+        );
+        assert_eq!(
+            src_label_shown(
+                None,
+                &masked,
+                "fhir_import",
+                "Hospital Norte · Observation · 2026-09-14"
+            ),
+            "FHIR import · Observation · 2026-09-14"
+        );
+        // under its own key the name still reaches the identity boundary, which shows the role
+        assert_eq!(lab.shown(&masked), Some("LabNorte"));
     }
 
     #[test]

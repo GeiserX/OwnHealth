@@ -185,7 +185,7 @@
   {
     "name": "get_timeline",
     "title": "Dated history",
-    "description": "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, visits, imaging studies and documents, each with its source citation and the handle of the record behind it. Events are derived views: read or correct the record by its handle.",
+    "description": "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, visits, imaging studies and documents (lab report files included), each with its source citation and the handle of the record behind it. Events are derived views: read or correct the record by its handle.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -858,7 +858,7 @@
   {
     "name": "list_records",
     "title": "Clinical records",
-    "description": "List or read clinical records, observations, appointments, and supplement plans with their revisions and source citations.",
+    "description": "List or read clinical records, observations, appointments, and supplement plans with their revisions and source citations. Each record has the id and version that propose_change takes. For observations, query and loinc narrow the list.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -916,6 +916,17 @@
             "all"
           ],
           "default": "current"
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "kind observation only: keep rows whose printed name or analyte group contains this text (any case)."
+        },
+        "loinc": {
+          "type": "string",
+          "pattern": "^\\s*([Ll][Oo][Ii][Nn][Cc]:\\s*)?[0-9]{1,7}-[0-9]\\s*$",
+          "description": "kind observation only: keep rows with this LOINC code (13457-7 or LOINC:13457-7)."
         }
       },
       "additionalProperties": false
@@ -1104,7 +1115,7 @@
   {
     "name": "propose_change",
     "title": "Propose a record change",
-    "description": "Queue a new record, correction, or retraction for a person to review in OwnHealth.",
+    "description": "Propose, for a person to review, a new record (op add), a correction (op correct) or a retraction (op retract) of a condition, medication, allergy, immunization, procedure, visit, observation, appointment, supplement plan or family history entry. A correction or retraction names the target's id and version from list_records (or, for an observation, from search_observations; for a family_member, from get_family_history view members; for a family_edge, from get_family_history view pedigree). fields follow the record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off a document page, notes and genome finding statuses go through propose.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -1495,9 +1506,45 @@
                 "additionalProperties": false,
                 "properties": {
                   "relationship": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 64
+                    "enum": [
+                      "GGRPRN",
+                      "GGRFTH",
+                      "GGRMTH",
+                      "EXT",
+                      "GRPRN",
+                      "PGRFTH",
+                      "PGRMTH",
+                      "MGRFTH",
+                      "MGRMTH",
+                      "PUNCLE",
+                      "PAUNT",
+                      "FTH",
+                      "PRN",
+                      "MTH",
+                      "MUNCLE",
+                      "MAUNT",
+                      "FTHINLAW",
+                      "MTHINLAW",
+                      "PCOUSN",
+                      "HBRO",
+                      "HSIS",
+                      "HSIB",
+                      "BRO",
+                      "SIS",
+                      "SIB",
+                      "SPS",
+                      "HUSB",
+                      "WIFE",
+                      "MCOUSN",
+                      "NEPHEW",
+                      "NIECE",
+                      "SON",
+                      "DAU",
+                      "CHILD",
+                      "GRNDSON",
+                      "GRNDDAU"
+                    ],
+                    "description": "The relative's relationship to this profile, an HL7 v3 RoleCode: GGRPRN = great-grandparent; GGRFTH = great-grandfather; GGRMTH = great-grandmother; EXT = extended family member; GRPRN = grandparent; PGRFTH = paternal grandfather; PGRMTH = paternal grandmother; MGRFTH = maternal grandfather; MGRMTH = maternal grandmother; PUNCLE = paternal uncle; PAUNT = paternal aunt; FTH = father; PRN = parent; MTH = mother; MUNCLE = maternal uncle; MAUNT = maternal aunt; FTHINLAW = father-in-law; MTHINLAW = mother-in-law; PCOUSN = paternal cousin; HBRO = half-brother; HSIS = half-sister; HSIB = half-sibling; BRO = brother; SIS = sister; SIB = sibling; SPS = spouse or partner; HUSB = husband; WIFE = wife; MCOUSN = maternal cousin; NEPHEW = nephew; NIECE = niece; SON = son; DAU = daughter; CHILD = child; GRNDSON = grandson; GRNDDAU = granddaughter."
                   },
                   "display_name": {
                     "type": [
@@ -1630,9 +1677,27 @@
                       "additionalProperties": false,
                       "properties": {
                         "condition_kind": {
-                          "type": "string",
-                          "minLength": 1,
-                          "maxLength": 64
+                          "enum": [
+                            "mi",
+                            "cad",
+                            "stroke",
+                            "hypertension",
+                            "hypercholesterolemia",
+                            "t2d",
+                            "t1d",
+                            "cancer_breast",
+                            "cancer_colon",
+                            "cancer_prostate",
+                            "cancer_ovary",
+                            "cancer_pancreas",
+                            "cancer_other",
+                            "alzheimer",
+                            "dementia",
+                            "asthma",
+                            "hereditary_variant",
+                            "other"
+                          ],
+                          "description": "The condition, a code of OwnHealth's family catalog ('other' needs detail): mi = heart attack; cad = coronary artery disease; stroke = stroke; hypertension = high blood pressure; hypercholesterolemia = high cholesterol; t2d = type 2 diabetes; t1d = type 1 diabetes; cancer_breast = breast cancer; cancer_colon = colon cancer; cancer_prostate = prostate cancer; cancer_ovary = ovarian cancer; cancer_pancreas = pancreatic cancer; cancer_other = cancer (other site); alzheimer = Alzheimer's disease; dementia = dementia; asthma = asthma; hereditary_variant = known hereditary gene variant; other = other condition."
                         },
                         "detail": {
                           "type": [
@@ -1989,7 +2054,8 @@
                   "value": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 100
+                    "maxLength": 100,
+                    "description": "The value as printed, as a string: \"124\", \"<5\"."
                   },
                   "unit": {
                     "type": [
@@ -2007,6 +2073,7 @@
                     ]
                   },
                   "timing": {
+                    "description": "When it was measured: {\"date\": \"YYYY-MM-DD\"} or {\"effective_at\": \"RFC 3339 date-time\"}.",
                     "oneOf": [
                       {
                         "type": "object",
@@ -2041,7 +2108,8 @@
                       "string",
                       "null"
                     ],
-                    "pattern": "^[0-9]{1,7}-[0-9]$"
+                    "pattern": "^\\s*([Ll][Oo][Ii][Nn][Cc]:\\s*)?[0-9]{1,7}-[0-9]\\s*$",
+                    "description": "LOINC code, with or without the LOINC: prefix (8480-6 or LOINC:8480-6)."
                   },
                   "value_code": {
                     "type": [

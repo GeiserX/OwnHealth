@@ -186,10 +186,6 @@ const PROVIDER_KEYS: [&str; 5] = ["provider", "provider_name", "lab", "clinician
 let role = if ["lab", "provider", "provider_name"].contains(&k.as_str()) {
 "lab"
 
-== ownhealth-mcp/src/text.rs
--- an example answer in the MCP text format docs
-"resolved": {"alias_groups": ["ldl_c"], "codes": [], "method": "code"},
-
 == ownhealth-mcp/src/tools/activity.rs
 -- a visit's own provider, read under the visit's own scope; not a document's issuer
 "select e.id, e.reason_text, e.provider_name, coalesce(e.period_start, e.effective_at)::date as day, \

@@ -32,14 +32,11 @@ use crate::gate::{self, READ_SCOPES};
 use crate::limits::MAX_PROPOSAL_ROWS;
 use crate::services::ProposedRow;
 
-const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
+pub(super) const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
 
 #[allow(clippy::unwrap_used)]
 // These validation patterns are source literals.
 static SRC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^src_[a-z0-9_]+$").unwrap());
-#[allow(clippy::unwrap_used)]
-static DOC_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^doc_(?:\d{4}-\d{2}-\d{2}|undated)_([0-9a-f]{8})$").unwrap());
 #[allow(clippy::unwrap_used)]
 static FINDING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^f_[0-9a-f]{4,16}$").unwrap());
 
@@ -65,11 +62,15 @@ fn schema() -> Value {
 pub static SPEC: ToolSpec = ToolSpec {
     name: "propose",
     title: "Propose a change for review",
-    description: "Propose observations read from a document (with doc_id, page and value), a \
-note, a genome finding status change, or a medication start, stop or change. OwnHealth checks each \
-row (code, unit, plausibility, the value grounded on the page) and puts the proposal in the review \
-queue; nothing is saved until a person confirms it. Rows that fail a check are still queued and marked. \
-List in based_on the src or doc ids you read. Never propose a value that is not on the page.",
+    description: "Propose, for a person to review, one of four things: observations read off a stored document \
+(kind observations, with doc_id, page, bbox and value), a note (kind note), a genome finding status (kind \
+finding_status), or a medication start, stop or change (kind medication). OwnHealth checks each row (code, \
+unit, plausibility, the value grounded on the page) and queues the proposal; rows that fail a check are \
+still queued and marked. To add, correct or retract any other record (conditions, allergies, \
+immunizations, procedures, visits, appointments, supplement plans, family history, or one observation \
+by its record id), use propose_change. Nothing is saved until a person confirms it in the review queue. \
+The answer's proposal_id is prop_ and 8 hex digits; review_url opens the item. List in based_on the src \
+or doc ids you read. Never propose a value that is not on the page.",
     input_schema: schema,
     any_scope: &["write:propose"],
     all_scopes: &[],
@@ -504,7 +505,7 @@ struct Doc {
 }
 
 async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<Doc>> {
-    let m = DOC_RE.captures(doc_id);
+    let m = super::observations::doc_handle_digits(doc_id);
     let uid = match &m {
         Some(_) => None,
         None => match Uuid::parse_str(doc_id) {
@@ -526,14 +527,19 @@ async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<D
             .await?
         }
         (None, Some(m)) => {
-            sqlx::query_as(
+            // a handle names 8 hex digits: it names a document only when exactly one matches
+            let rows: Vec<Row> = sqlx::query_as(
                 "select id, pages, collected_at, reported_at from document where status = 'active' and profile_id = $1 \
-                 and replace(id::text, '-', '') like $2 order by created_at limit 1",
+                 and replace(id::text, '-', '') like $2 order by created_at limit 2",
             )
             .bind(pid)
-            .bind(format!("{}%", &m[1]))
-            .fetch_optional(&mut *call.conn)
-            .await?
+            .bind(format!("{m}%"))
+            .fetch_all(&mut *call.conn)
+            .await?;
+            match rows.as_slice() {
+                [one] => Some(*one),
+                _ => None,
+            }
         }
         (None, None) => None,
     };
@@ -835,12 +841,7 @@ async fn note(call: &mut Call<'_>, p: &NotePayload) -> ToolResult<Outcome> {
 
 async fn finding_status(call: &mut Call<'_>, p: &FindingStatusPayload) -> ToolResult<Outcome> {
     if !call.has("read:genome") {
-        return Err(ToolError::fix(
-            "scope_missing",
-            "Proposals about genome findings need read:genome.",
-            "Use a token with read:genome.",
-        )
-        .into());
+        return Err(crate::v2_contract::scope_missing_on(call.perm()?, &["write:propose", "read:genome"]).into());
     }
     if p.verification.is_none() && p.lifecycle.is_none() {
         return Err(ToolError::fix(
@@ -974,12 +975,7 @@ async fn agent_context(
 
 pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     if !READ_SCOPES.iter().any(|s| call.has(s)) {
-        return Err(ToolError::fix(
-            "scope_missing",
-            "Proposing needs read access to the profile.",
-            "Add a read scope.",
-        )
-        .into());
+        return Err(crate::v2_contract::scope_missing_for(&READ_SCOPES, &READ_SCOPES, true).into());
     }
     let kind = call.arg_str("kind").unwrap_or_default().to_string();
     let based_on: Vec<String> = call
@@ -1047,7 +1043,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             let mut docs: Vec<Uuid> = Vec::new();
             let mut kept: Vec<String> = Vec::new();
             for b in &based_on {
-                if DOC_RE.is_match(b) {
+                if super::observations::doc_handle_digits(b).is_some() {
                     if let Some(d) = find_document(call, b).await? {
                         docs.push(d.id);
                         kept.push(b.clone());
