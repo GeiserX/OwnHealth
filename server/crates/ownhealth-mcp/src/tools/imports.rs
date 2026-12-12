@@ -98,7 +98,7 @@ pub static BEGIN: ToolSpec = spec(
     "begin_import",
     "Start a file import",
     "Reserve encrypted staging for a document or daily wearable CSV. \
-     Use purpose document with a document format, or wearable_derived_import with wearable_daily_csv. \
+     Set purpose to document for a document file. For daily values, set purpose to wearable_derived_import and format to wearable_daily_csv. \
      Supply the filename, byte length and SHA-256. \
      Use transfer_id with append_import_chunk. Staging expires after 24 hours. \
      Each token can have four open transfers, including those waiting for review. \

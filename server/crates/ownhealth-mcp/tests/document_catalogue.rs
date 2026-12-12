@@ -242,7 +242,13 @@ async fn transfer_requires_an_import_role_on_the_selected_profile() -> R {
         assert!(!description(name)?.contains("  "), "{name}");
     }
     let begin = description("begin_import")?;
-    for term in ["purpose to document", "24 hours", "four open transfers"] {
+    for term in [
+        "purpose to document",
+        "purpose to wearable_derived_import",
+        "format to wearable_daily_csv",
+        "24 hours",
+        "four open transfers",
+    ] {
         assert!(begin.contains(term), "{begin}");
     }
     assert!(description("get_import_status")?.contains("unknown after 24 hours"));
