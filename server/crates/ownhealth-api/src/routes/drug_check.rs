@@ -18,8 +18,9 @@ use ownhealth_core::audit::{hash_arg, write_audit};
 use ownhealth_core::{Error, Runtime};
 use serde_json::{Value, json};
 
-use super::auth::{Check, R, detail, ok};
+use super::auth::{Check, Fail, R, detail, ok};
 use super::status::event;
+use crate::error::ApiError;
 use crate::extract::Caller;
 
 const SCOPES: [&str; 3] = ["read:genome", "read:records", "read:labs"];
@@ -38,10 +39,16 @@ pub async fn drug_check(rt: &Runtime, principal: &Principal, p: &str, drug: &str
     let scopes = perm.read_scopes_for_sensitive("read:records");
     let out = match ownhealth_rules::check_drug(&mut tx, perm.profile.id, drug, &scopes, lang, None).await {
         Err(Error::NotFound(_)) => {
-            return Err(detail(
-                StatusCode::NOT_FOUND,
-                "drug_unknown",
-                "This drug name is not in the drug table.",
+            // say what the table covers and the nearest names it knows, so the page can offer them
+            let (drug_count, suggestions) = ownhealth_rules::unknown_drug_help(drug)?;
+            return Err(Fail::Api(
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "drug_unknown",
+                    "This drug name is not in the drug table.",
+                )
+                .with("drug_count", json!(drug_count))
+                .with("suggestions", json!(suggestions)),
             ));
         }
         other => other?,
