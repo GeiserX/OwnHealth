@@ -48,7 +48,10 @@ test('02 a slow household refresh cannot drop the first lock', async ({ page }) 
 	await page.goto('/settings?lang=en');
 	const labs = page.getByRole('switch', { name: /Lock Read lab results.*Alex/ });
 	const records = page.getByRole('switch', { name: /Lock Read records.*Alex/ });
+	await expect(labs).toBeEnabled();
+	// Wait for the follow-up GET (not the initial household read) and the next paint.
 	await Promise.all([page.waitForRequest('**/api/household'), labs.click()]);
+	await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
 	await expect(records).toBeDisabled();
 	release();
 	await records.click();
@@ -101,7 +104,8 @@ test('15 a committed relative retries only the refresh', async ({ page }) => {
 	await page.getByRole('button', { name: 'Add relative' }).click();
 	await page.locator('form:has(#fm-rel-h) input').first().fill('Noa Demo');
 	await page.getByRole('button', { name: 'Add profile' }).click();
-	await page.getByRole('button', { name: /Retry|Try again/ }).first().click({ timeout: 5000 });
+	await expect(page.locator('form:has(#fm-rel-h)')).toHaveCount(0);
+	await page.getByRole('status').filter({ hasText: 'made' }).getByRole('button').click();
 	await expect(page.locator('.profiles .on')).toContainText('Noa Demo');
 	expect(created).toBe(1);
 });
