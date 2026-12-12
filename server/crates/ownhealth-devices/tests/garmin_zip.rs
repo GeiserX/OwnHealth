@@ -113,6 +113,15 @@ async fn uploads_garmin_history_and_accounts_for_every_file() -> R {
         let profile = env.fam.profile("lucia");
         assert_eq!(out["accepted"], 41, "{out}");
         let details = &out["garmin"];
+        // a finished day's step total covers its whole day, not one hour of 24
+        let day_coverage: Option<f32> = sqlx::query_scalar(
+            "select coverage from wearable_rollup where profile_id = $1 and metric = 'steps' and bucket = 'day' \
+             and t = '2024-01-04T00:00:00Z'",
+        )
+        .bind(profile)
+        .fetch_optional(&env.db.pool)
+        .await?;
+        assert_eq!(day_coverage, Some(1.0));
         // five JSON files and one FIT file: the UploadedFiles part that holds it is no file of its own
         assert_eq!(details["files_imported"], 6);
         assert_eq!(details["gps_left_out"], true);

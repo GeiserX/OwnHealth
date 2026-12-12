@@ -42,9 +42,10 @@ export function inWindow(scores: VendorScore[], days: number, now: number): Vend
 }
 
 /** The windows the Wearables page offers: 7 days always, 30 days and a year once the longest span, of a
- * measurement series or of the vendor scores, fills them. */
-export function windowChoices(span: number): number[] {
-	return [7, 30, 365].filter((d) => d === 7 || span >= d);
+ * measurement series or of the vendor scores, fills them. A vendor score older than 30 days (`scoreSpan`)
+ * also opens the year, so no score the card read is out of every window the page offers. */
+export function windowChoices(span: number, scoreSpan = 0): number[] {
+	return [7, 30, 365].filter((d) => d === 7 || span >= d || scoreSpan > 30);
 }
 
 /** The page's window before any choice. */

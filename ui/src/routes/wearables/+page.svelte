@@ -14,7 +14,8 @@
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { hoursMinutes } from '#lib/logic/duration';
-	import { sliceStats } from '#lib/logic/health';
+	import { sliceSources, sliceStats } from '#lib/logic/health';
+	import { todayIso } from '#lib/logic/people';
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
@@ -48,9 +49,21 @@
 	function load() {
 		const slug = profile?.slug;
 		const lang = i18n.lang;
-		if (slug) w.run(() => getWearables(slug, lang), slug);
+		// the reader's own calendar day ends the window, not the server's UTC date
+		if (slug) w.run(() => getWearables(slug, lang, undefined, todayIso()), slug);
 		if (slug) cgm.run(() => getCgmSummary(slug), slug);
 	}
+	// No glucose in the last 14 days but an older CGM report: the card shows the 14 days to its newest
+	// reading, and says which days, so an imported old report is never "no readings yet".
+	const cgmLast = $derived(w.data?.metrics.find((m) => m.metric === 'glucose_cgm')?.latest_date ?? null);
+	const cgmOld = new Loader<CgmSummary>();
+	const cgmOldEnd = $derived(cgm.data && cgm.data.readings === 0 ? cgmLast : null);
+	$effect(() => {
+		const slug = profile?.slug;
+		const end = cgmOldEnd;
+		if (slug && end) cgmOld.run(() => getCgmSummary(slug, 14, end), `${slug}:${end}`);
+	});
+	const cgmShown = $derived(cgmOldEnd && cgmOld.data && cgmOld.data.readings > 0 ? cgmOld.data : cgm.data);
 	// The five consensus ranges, very low to very high, as one stacked bar.
 	type Band = 'very_low_pct' | 'low_pct' | 'in_range_pct' | 'high_pct' | 'very_high_pct';
 	const CGM_BANDS: [Band, string, string][] = [
@@ -80,7 +93,7 @@
 	// window the data cannot fill. The card gives no span (null) while it reads.
 	const span = $derived(Math.max(0, ...metrics.map((m) => m.series.length)));
 	let scoreSpan = $state<number | null>(null);
-	const windows = $derived(windowChoices(Math.max(span, scoreSpan ?? 0)));
+	const windows = $derived(windowChoices(Math.max(span, scoreSpan ?? 0), scoreSpan ?? 0));
 	// After a profile switch the chosen window may be one the new profile cannot fill: once both reads are
 	// in, the page falls back to the longest window it offers. Never while one runs, when the list is short.
 	$effect(() => {
@@ -115,7 +128,7 @@
 		const lang = i18n.lang;
 		const n = mDays;
 		requestedWinKey = key;
-		if (key && slug) wv.run(async () => (await getWearables(slug, lang, n)).metrics, key);
+		if (key && slug) wv.run(async () => (await getWearables(slug, lang, n, todayIso())).metrics, key);
 	}
 	$effect(loadWindow);
 	const win = $derived(winKey != null && requestedWinKey === winKey ? wv : null);
@@ -142,6 +155,8 @@
 		// The average and the coverage of the days on screen; the server's 30-day average only for 30 days.
 		const st = sliceStats(ser.map((p) => p.value));
 		return {
+			sources: sliceSources(ser).map(providerName),
+			rows: ser.map((p) => ({ date: p.date, value: p.value, device: p.device ? providerName(p.device) : null })),
 			avg: mDays === 30 && m.avg_30d != null ? m.avg_30d : st.avg,
 			coverage: st.coverage,
 			series: [{ vals, color: look.color, dots: !look.bars, sw: look.sw }],
@@ -209,7 +224,7 @@
 				<div style="width:76px;text-align:right">
 					<div class="num" style="font-weight:650">{fmtNum(d.coverage_pct, 0)}%</div>
 					<div class="bar"><i style="width:{d.coverage_pct}%;background:{d.coverage_pct > 90 ? C.ok : C.watch}"></i></div>
-					<div class="dim" style="font-size:10px">{t('h1_coverage')}</div>
+					<div class="dim" style="font-size:10px">{tf('h1_coverage_w', { w: windowWord(span) })}</div>
 				</div>
 			</div>
 		{/each}
@@ -247,10 +262,11 @@
 				{/if}
 				{#if m}
 					<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-top:2px">
-						{#if m.source}
-							<span class="src" style="cursor:default"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4" /></svg>{m.source}</span>
-						{:else}
-							<span class="dim" style="font-size:11px">{t('h1_several_src')}</span>
+						<!-- The sources of the days on screen, never of the whole read: a switch of device shows both. -->
+						{#if c && c.sources.length === 1}
+							<span class="src" style="cursor:default"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4" /></svg>{c.sources[0]}</span>
+						{:else if c && c.sources.length > 1}
+							<span class="dim" style="font-size:11px" title={c.sources.join(' · ')}>{t('h1_several_src')}: {c.sources.join(' · ')}</span>
 						{/if}
 						<span class="dim" style="font-size:11px;text-align:right">
 							{#if m.metric === 'vo2max'}{t('h1_estimate')}{:else if c?.missing}{tp('h1_missing', c.missing)}{:else if c}{tf('h1_cov_pct', { n: fmtNum(c.coverage, 0) })}{/if}
@@ -258,6 +274,20 @@
 					</div>
 					<!-- The server's own line, in the page's language: an HRV series shows one vendor and names the rest. -->
 					{#each m.limitations ?? [] as l (l)}<div class="note" style="margin-top:6px">{l}</div>{/each}
+					<!-- The chart's own days as text, for a keyboard or a screen reader: date, value, source. -->
+					{#if c}
+						<details class="days">
+							<summary class="dim">{t('h1_w_table')}</summary>
+							<table>
+								<thead><tr><th scope="col">{t('h1_w_t_day')}</th><th scope="col">{m.label}</th><th scope="col">{t('h1_w_t_src')}</th></tr></thead>
+								<tbody>
+									{#each c.rows as r (r.date)}
+										<tr><th scope="row">{dayText(r.date)}</th><td class="num">{r.value == null ? t('h1_w_t_none') : fmtVal(m, r.value, c.k, c.unit)}</td><td>{r.device ?? ''}</td></tr>
+									{/each}
+								</tbody>
+							</table>
+						</details>
+					{/if}
 				{/if}
 			</div>
 		{/each}
@@ -267,13 +297,13 @@
 <!-- Outside the wearables branches: a failed or empty wearables summary never hides the CGM card. -->
 <div class="wg" style="margin-top:12px">
 	<div class="card cgm-card">
-		<h3>{t('h1_cgm')}<span class="r">{t('h1_cgm_window')}</span></h3>
+		<h3>{t('h1_cgm')}<span class="r">{cgmShown !== cgm.data && cgmOldEnd ? tf('h1_cgm_window_to', { d: dayText(cgmOldEnd) }) : t('h1_cgm_window')}</span></h3>
 		{#if cgm.loading && !cgm.data}
 			<div class="empty">{t('loading')}</div>
 		{:else if cgm.error}
 			<NotReady error={cgm.error} onretry={load} />
-		{:else if cgm.data && cgm.data.readings > 0}
-			{@const g = cgm.data}
+		{:else if cgmShown && cgmShown.readings > 0}
+			{@const g = cgmShown}
 			{@const bands = cgmBands(g, CGM_BANDS.map(([k]) => k))}
 			<div class="cgm">
 				<div><div class="dim">{t('h1_cgm_tir')}</div><b class="num">{g.in_range_pct == null ? '—' : fmtNum(g.in_range_pct, 1) + ' %'}</b></div>
@@ -332,6 +362,27 @@
 		overflow: hidden;
 		background: var(--raised);
 		margin-bottom: 6px;
+	}
+	.days {
+		margin-top: 6px;
+		font-size: 11px;
+	}
+	.days summary {
+		cursor: pointer;
+	}
+	.days table {
+		width: 100%;
+		border-collapse: collapse;
+		margin-top: 4px;
+	}
+	.days th,
+	.days td {
+		text-align: left;
+		padding: 2px 4px;
+		font-weight: 400;
+	}
+	.days thead th {
+		font-weight: 600;
 	}
 	.dim i {
 		display: inline-block;

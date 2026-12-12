@@ -615,7 +615,16 @@ pub async fn recompute_rollups_between(
         HOUR,
         "least(1.0, count(distinct floor(extract(minute from s.t at time zone 'UTC') / 5)) / 12.0)".into(),
     );
-    let day_sql = insert("day", LOCAL_DAY, format!("least(1.0, count(distinct {HOUR}) / 24.0)"));
+    // a day total (a sample that spans the day, as a vendor's daily steps) covers its whole day; other
+    // samples cover the hours they fall in
+    let day_sql = insert(
+        "day",
+        LOCAL_DAY,
+        format!(
+            "case when bool_or(s.t_end is not null and s.t_end - s.t >= interval '23 hours') then 1.0 \
+             else least(1.0, count(distinct {HOUR}) / 24.0) end"
+        ),
+    );
     let mut written = 0i64;
     for sql in [hour_sql, day_sql] {
         let done = sqlx::query(AssertSqlSafe(sql.as_str()))
@@ -1033,7 +1042,9 @@ pub async fn metrics_present(conn: &mut PgConnection, profile_id: Uuid) -> Resul
     .await?)
 }
 
-/// Every source of the profile with its newest sample and its mean daily coverage in the window.
+/// Every source of the profile with its newest sample up to the window's last day and its mean daily
+/// coverage in the window. A source whose first sample comes after the window is not listed: a summary
+/// as of an earlier day shows the devices of that day, never a later one.
 pub async fn devices(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1044,7 +1055,8 @@ pub async fn devices(
     type DeviceRow = (i16, String, Option<String>, Option<String>, Option<DateTime<Utc>>, f32);
     let rows: Vec<DeviceRow> = sqlx::query_as(
         "select ws.id, ws.provider, ws.device, ws.external_id, \
-         (select max(coalesce(t_end, t)) from wearable_sample where source_id = ws.id) as last_sample, \
+         (select max(coalesce(t_end, t)) from wearable_sample where source_id = ws.id \
+           and t < $3 + interval '1 day') as last_sample, \
          (select coalesce(sum(c), 0) from (select max(coverage) as c from wearable_rollup where source_id = ws.id \
            and bucket = 'day' and t >= $2 and t <= $3 group by t) d) as cov \
          from wearable_source ws where ws.profile_id = $1 order by ws.id",

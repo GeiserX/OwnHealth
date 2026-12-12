@@ -26,9 +26,10 @@ import type {
 	WearablesSummary
 } from './types';
 
-/** `days`: the window the summary reads (7 to 366, the server's 90 when absent). */
-export const getWearables = (profile: string, lang?: string, days?: number) =>
-	get<WearablesSummary>(`${p(profile)}/wearables/summary`, { lang, days });
+/** `days`: the window the summary reads (7 to 366, the server's 90 when absent). `asOf`: its last day,
+ * the reader's own calendar date (YYYY-MM-DD), so a day starts and ends where the person lives. */
+export const getWearables = (profile: string, lang?: string, days?: number, asOf?: string) =>
+	get<WearablesSummary>(`${p(profile)}/wearables/summary`, { lang, days, as_of: asOf });
 
 /** `latest: 'fhir'`: only the documents a FHIR import read (a file or a connector pull), the newest stored first. */
 export const listDocuments = (profile: string, q: { q?: string; type?: string; latest?: 'fhir'; limit?: number } = {}) =>
