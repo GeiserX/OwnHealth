@@ -24,7 +24,7 @@
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { ApiError, del, p as profilePath, post, put } from '#lib/api/core';
-	import { abbreviations, addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, pickParentLink, reconcileParentLinks, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
+	import { abbreviations, onsetLimit, onsetTooOld, serverToday, ONSET_MAX, addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, pickParentLink, reconcileParentLinks, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -50,7 +50,6 @@
 		if (pattern && patterns && !patterns.items.some((p) => p.rule === pattern)) pattern = null;
 	});
 	const lang = $derived(i18n.lang);
-	const abbrs = $derived(abbreviations(ped.data?.nodes ?? [], lang));
 	const words = $derived({
 		proband: t('fam_proband'),
 		masked: t('fam_masked'),
@@ -211,6 +210,13 @@
 			(e.currentTarget as HTMLFormElement).querySelectorAll<HTMLInputElement>('.cond input.detail')[bad]?.focus();
 			return;
 		}
+		// no condition starts later in life than the relative has lived (the server says the same)
+		const old = onsetTooOld(d.conditions, ageLimit);
+		if (old) {
+			error = { text: tf('fam_onset_too_old', { onset: old.onset, age: old.age }), raw: '' };
+			(e.currentTarget as HTMLFormElement).querySelectorAll<HTMLInputElement>('.cond input.onset')[old.index]?.focus();
+			return;
+		}
 		const body: MemberIn = {
 			relationship: d.relationship,
 			display_name: d.display_name.trim() || null,
@@ -285,6 +291,10 @@
 		const k = catalog?.conditions.find((x) => x.kind === kind);
 		return k ? k[lang] : kind;
 	};
+	// Hidden dates belong to the latest saved member, even when its parent link still needs a retry.
+	const ageLimit = $derived(draft ? onsetLimit(draft, serverToday(), editing) : null);
+	// the drawing's short names with their full names, for the legend
+	const abbrs = $derived(ped.data && ped.data.profile.slug === profile.slug ? abbreviations(ped.data.nodes, lang) : []);
 	const condNames = (kind: string) => kindNames(catalog?.conditions.find((x) => x.kind === kind));
 	// a condition with its detail, unless the detail only repeats the kind's name (an imported "Breast cancer")
 	const condLabel = (c: { kind: string; text?: string | null }) => conditionLabel(condName(c.kind), c.kind, c.text, condNames(c.kind));
@@ -342,7 +352,7 @@
 		<path d="M{b.x} {b.y - 21} L{b.x + 21} {b.y} L{b.x} {b.y + 21} L{b.x - 21} {b.y} Z" class="sym" />
 	{/if}
 	{#if b.deceased}<line x1={b.x - 24} y1={b.y + 24} x2={b.x + 24} y2={b.y - 24} class="dead" />{/if}
-	{#if b.proband}<path d="M{b.x - 46} {b.y + 34} L{b.x - 25} {b.y + 15} M{b.x - 25} {b.y + 15} l-9 1 M{b.x - 25} {b.y + 15} l-1 9" class="arrow" />{/if}
+	{#if b.proband && (drawing?.nodes.length ?? 0) > 1}<path d="M{b.x - 46} {b.y + 34} L{b.x - 25} {b.y + 15} M{b.x - 25} {b.y + 15} l-9 1 M{b.x - 25} {b.y + 15} l-1 9" class="arrow" />{/if}
 	{#each b.lines as line, i (i)}<text x={b.x} y={b.y + 36 + i * 14} class={i === 0 ? 'l1' : 'l2'}>{line}</text>{/each}
 {/snippet}
 
@@ -467,7 +477,7 @@
 						<input autocomplete="off" class="p2in detail" aria-label={t(detailHint(c.kind))} placeholder={t(detailHint(c.kind))} bind:value={c.text} maxlength="200" required={needsDetail(c.kind)} />
 						<!-- onset, approximate and remove wrap as one, so the ✕ never sits alone under the next row -->
 						<span class="tail">
-							<label class="inline">{t('fam_onset')}<input autocomplete="off" class="p2in num" type="number" min="0" max="130" bind:value={c.onset_age} /></label>
+							<label class="inline">{t('fam_onset')}<input autocomplete="off" class="p2in num onset" type="number" min="0" max={ageLimit ?? ONSET_MAX} bind:value={c.onset_age} /></label>
 							<label class="check"><input type="checkbox" bind:checked={c.onset_approx} disabled={c.onset_age == null} /> {t('fam_approx')}</label>
 							<button class="btn" type="button" aria-label={t('fam_cond_remove')} title={t('fam_cond_remove')} onclick={() => draft?.conditions.splice(i, 1)}>✕</button>
 						</span>

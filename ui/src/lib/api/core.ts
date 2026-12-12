@@ -12,9 +12,8 @@ export class ApiError extends Error {
 		public allowed: string[] = [],
 		// What the server says to do instead ('Ask by position instead: …'), when it says one.
 		public fix: string | null = null,
-		// The values a coded refusal names (the dates of the period it overlaps, a line), so a page
-		// can say it in the person's language.
-		public details: Record<string, unknown> = {}
+		// The rest of the answer's detail: the field a date_range names, the names drug_unknown offers.
+		public detail: Record<string, unknown> = {}
 	) {
 		super(message);
 	}
@@ -43,7 +42,7 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 		let message = res.statusText;
 		let allowed: string[] = [];
 		let fix: string | null = null;
-		let details: Record<string, unknown> = {};
+		let detail: Record<string, unknown> = {};
 		try {
 			const body = await res.json();
 			const d = body?.detail;
@@ -53,14 +52,14 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 				message = d.message ?? message;
 				allowed = d.allowed ?? [];
 				fix = typeof d.fix === 'string' ? d.fix : null;
-				details = Object.fromEntries(Object.entries(d).filter(([k]) => !['code', 'message', 'allowed', 'fix'].includes(k)));
+				detail = d;
 			} else if (typeof d === 'string') message = d;
 		} catch {
 			/* not JSON */
 		}
 		// A session that ended mid-use: the layout shows the sign-in screen instead of a broken page.
 		if (res.status === 401 && !path.startsWith('/auth/')) app.unauthenticated = true;
-		throw new ApiError(res.status, code, message, allowed, fix, details);
+		throw new ApiError(res.status, code, message, allowed, fix, detail);
 	}
 	return res;
 }

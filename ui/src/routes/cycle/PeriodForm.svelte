@@ -82,7 +82,7 @@
 			onsaved();
 		} catch (err) {
 			// the stored period it overlaps, in the person's language (never the server's English)
-			const coded = err instanceof ApiError ? codedText(err.code, err.details, { t, tf, locale: intlLocale(i18n.lang) }) : null;
+			const coded = err instanceof ApiError ? codedText(err.code, err.detail, { t, tf, locale: intlLocale(i18n.lang) }) : null;
 			error = coded ?? (err instanceof ApiError && err.code === 'period_overlap' ? t('cy_period_overlap') : errText(err));
 		} finally {
 			busy = false;

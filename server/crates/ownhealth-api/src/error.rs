@@ -75,6 +75,12 @@ impl From<Error> for ApiError {
                 *e.extra = c.details;
                 e
             }
+            // an end before the start: its own code and both fields, so a form can mark the end date
+            Error::DateRange { start, end } => {
+                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "date_range", e.to_string())
+                    .with("field", json!(end))
+                    .with("start_field", json!(start))
+            }
             Error::WearableIngestDenied { .. } => {
                 ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e.to_string())
             }

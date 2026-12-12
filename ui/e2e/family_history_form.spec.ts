@@ -359,6 +359,48 @@ test('a relative with multiple parent links can add a second link and clear a ch
 	await expect(form).toHaveCount(0);
 });
 
+test('a failed parent link retries with the birth precision from the saved member', async ({ page }) => {
+	const url = '/api/profiles/alex/family';
+	const created = await page.request.post(url, { data: {
+		relationship: 'PRN', sex_at_birth: 'male', display_name: 'RetryParent',
+		born_date: '1958-12-20', conditions: [{ kind: 'mi' }]
+	} });
+	expect(created.ok()).toBe(true);
+	try {
+		await page.clock.setFixedTime(new Date('2026-12-11T12:00:00Z'));
+		await page.goto('/family?lang=en');
+		await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+		await page.getByLabel('Hide names').uncheck();
+		await page.getByRole('list', { name: CASES[0].list }).getByRole('button', { name: /RetryParent/ }).first().click();
+		const form = page.locator('form.drawer');
+		const year = form.getByLabel('Year of birth');
+		const onset = form.getByLabel('Age at onset');
+		const parent = form.getByLabel('Parent of');
+		const save = form.getByRole('button', { name: 'Save', exact: true });
+		await expect(onset).toHaveAttribute('max', '67');
+		await year.fill('1960');
+		await parent.selectOption('__self__');
+		await page.route('**/api/profiles/alex/family/edges', (route) =>
+			route.fulfill({ status: 500, json: { error: 'boom', message: 'synthetic link failure' } }), { times: 1 });
+		await save.click();
+		await expect(form.getByRole('alert')).toBeVisible();
+		await expect(parent).toHaveValue('__self__');
+		await year.fill('1958');
+		// The first save replaced the full date with a year. Returning to 1958 cannot revive December.
+		await expect(onset).toHaveAttribute('max', '68');
+		await onset.fill('68');
+		const linked = page.waitForResponse((r) => r.url().endsWith(url + '/edges') && r.request().method() === 'POST');
+		await save.click();
+		expect((await linked).ok()).toBe(true);
+		await expect(form).toHaveCount(0);
+	} finally {
+		const listed = await (await page.request.get(url)).json();
+		for (const row of listed.items) {
+			if (row.display_name === 'RetryParent') await page.request.delete(`${url}/${row.id}?reason=test`);
+		}
+	}
+});
+
 test('after two saves whose link change failed, picking another parent link still saves', async ({ page }) => {
 	const c = CASES[0];
 	const url = '/api/profiles/alex/family';

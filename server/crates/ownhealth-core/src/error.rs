@@ -32,6 +32,10 @@ pub enum Error {
     /// needs. HTTP 409 when it conflicts with what is stored, 422 when the input is wrong.
     #[error("{}", .0.message)]
     Coded(Box<Coded>),
+    /// A record whose end is before its start (`date_range`): names the end field, then the start.
+    /// HTTP 422 `date_range`.
+    #[error("{end}: the end date is before the start date ({start})")]
+    DateRange { start: &'static str, end: &'static str },
     /// The provider policy rejects samples from this provider. HTTP 422.
     #[error("Wearable samples from provider {provider:?} are not allowed.")]
     WearableIngestDenied { provider: String },

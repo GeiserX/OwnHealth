@@ -25,7 +25,7 @@
 	const ready = $derived(writing > 0 && !clashes.length && (!replacing || reason.trim() !== ''));
 
 	function failText(err: unknown): string {
-		return (err instanceof ApiError && codedText(err.code, err.details, words)) || errText(err);
+		return (err instanceof ApiError && codedText(err.code, err.detail, words)) || errText(err);
 	}
 
 	function problemText(p: { code: string; message: string }) {

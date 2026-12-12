@@ -13,6 +13,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::access::Permission;
+use crate::date_range;
 use crate::error::{Error, Result};
 use crate::lifecycle;
 use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
@@ -289,6 +290,14 @@ impl RecordIn {
 
     /// `MODELS[kind].model_validate(data)`.
     pub fn from_json(kind: &str, v: Value) -> Result<RecordIn> {
+        let r = RecordIn::parse_json(kind, v)?;
+        r.validate()?;
+        Ok(r)
+    }
+
+    /// The record of a kind read from JSON, not yet validated (a caller that mends it first, such as
+    /// [`Self::drop_reversed_end`], validates it after).
+    pub fn parse_json(kind: &str, v: Value) -> Result<RecordIn> {
         let invalid = |e: serde_json::Error| Error::Invalid(e.to_string());
         let r = match kind {
             "condition" => RecordIn::Condition(serde_json::from_value(v).map_err(invalid)?),
@@ -299,8 +308,48 @@ impl RecordIn {
             "visit" => RecordIn::Visit(serde_json::from_value(v).map_err(invalid)?),
             other => return Err(Error::Invalid(format!("unknown record kind {other}"))),
         };
-        r.validate()?;
         Ok(r)
+    }
+
+    /// Drops an end before the start (a diagnosis, a medicine or a visit) from the columns and from
+    /// the stored resource, so the record passes [`date_range::check`] and an export never says a date
+    /// the columns do not. Returns the end field it dropped. An import uses it and holds the record
+    /// for review; the approval of an item held before imports did so uses it too, so the two never
+    /// differ.
+    pub fn drop_reversed_end(&mut self) -> Option<&'static str> {
+        let (end, resource) = match self {
+            RecordIn::Condition(c) if date_range::reversed(c.onset, c.abatement) => {
+                c.abatement = None;
+                ("abatement", &mut c.common.fhir)
+            }
+            RecordIn::Medication(m) if date_range::reversed(m.started, m.stopped) => {
+                m.stopped = None;
+                ("stopped", &mut m.common.fhir)
+            }
+            RecordIn::Visit(v) if date_range::reversed(v.period_start, v.period_end) => {
+                v.period_end = None;
+                ("period_end", &mut v.common.fhir)
+            }
+            _ => return None,
+        };
+        if let Some(Value::Object(r)) = resource {
+            let period = match end {
+                "abatement" => {
+                    r.shift_remove("abatementDateTime");
+                    r.shift_remove("abatementPeriod");
+                    None
+                }
+                "stopped" if r.get("resourceType").and_then(Value::as_str) == Some("MedicationStatement") => {
+                    r.get_mut("effectivePeriod")
+                }
+                "stopped" => r.get_mut("dispenseRequest").and_then(|d| d.get_mut("validityPeriod")),
+                _ => r.get_mut("period"),
+            };
+            if let Some(Value::Object(period)) = period {
+                period.shift_remove("end");
+            }
+        }
+        Some(end)
     }
 
     /// The Literal checks of the pydantic models.
@@ -314,18 +363,21 @@ impl RecordIn {
             return Err(Error::Invalid(format!("sensitivity: unknown value {s:?}")));
         }
         match self {
-            RecordIn::Condition(c) => check(
-                "verification_status",
-                &c.verification_status,
-                &[
-                    "provisional",
-                    "confirmed",
-                    "refuted",
-                    "unconfirmed",
-                    "differential",
-                    "entered-in-error",
-                ],
-            ),
+            RecordIn::Condition(c) => {
+                check(
+                    "verification_status",
+                    &c.verification_status,
+                    &[
+                        "provisional",
+                        "confirmed",
+                        "refuted",
+                        "unconfirmed",
+                        "differential",
+                        "entered-in-error",
+                    ],
+                )?;
+                date_range::check("condition", c.onset, c.abatement)
+            }
             RecordIn::Medication(m) => {
                 check("kind", &m.kind, &["medication", "supplement"])?;
                 if m.codes.iter().flatten().any(|c| c.code.trim().is_empty()) {
@@ -338,16 +390,16 @@ impl RecordIn {
                     // the export carries a reason and a day only with their decision
                     return Err(Error::Invalid("decision: a reason or a day needs a decision".into()));
                 }
-                check("med_status", &m.med_status, &["active", "stopped", "on_hold"])
+                check("med_status", &m.med_status, &["active", "stopped", "on_hold"])?;
+                date_range::check("medication", m.started, m.stopped)
             }
             RecordIn::Allergy(a) => match &a.criticality {
                 Some(c) => check("criticality", c, &["low", "high", "unable-to-assess"]),
                 None => Ok(()),
             },
-            RecordIn::Visit(v) => match (v.period_start, v.period_end) {
-                (None, _) => Err(Error::Invalid("period_start: a visit needs the day it happened".into())),
-                (Some(s), Some(e)) if e < s => Err(Error::Invalid("period_end: before period_start".into())),
-                _ => Ok(()),
+            RecordIn::Visit(v) => match v.period_start {
+                None => Err(Error::Invalid("period_start: a visit needs the day it happened".into())),
+                start => date_range::check("visit", start, v.period_end),
             },
             _ => Ok(()),
         }
@@ -499,7 +551,11 @@ pub fn prepare_record_patch(
         merged.insert(field.clone(), value.clone());
     }
     merged.insert("profile_id".into(), serde_json::json!(profile_id));
-    RecordIn::from_json(kind, Value::Object(merged)).map_err(|_| invalid())
+    // an end before the start says which dates, so the caller can name them
+    RecordIn::from_json(kind, Value::Object(merged)).map_err(|e| match e {
+        e @ Error::DateRange { .. } => e,
+        _ => invalid(),
+    })
 }
 
 fn valid_med_code(value: &Value) -> bool {

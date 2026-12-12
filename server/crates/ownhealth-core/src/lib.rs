@@ -16,6 +16,7 @@ pub mod connector_profiles;
 pub mod cycle_csv;
 pub mod cycle_history;
 pub mod cycle_reach;
+pub mod date_range;
 pub mod dedup;
 pub mod demo;
 pub mod demo_pdf;
