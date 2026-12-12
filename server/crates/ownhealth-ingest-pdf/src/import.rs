@@ -1328,9 +1328,12 @@ pub async fn assign_document(
     // corroborate them there. The person retracts it and imports the file on the right profile.
     if doc.doc_type.as_deref() == Some(ownhealth_core::documents::CYCLE_DOC_TYPE) && doc.profile_id != Some(profile_id)
     {
-        return Err(Error::Lifecycle(
-            "A cycle file stays on the profile it was imported to; retract it there and import it on the right profile."
-                .into(),
+        return Err(Error::coded(
+            "cycle_wrong_profile",
+            "A cycle file cannot move. In Cycle, correct any records it replaced, then retract the file \
+             and import it on the right profile.",
+            json!({}),
+            true,
         ));
     }
     sqlx::query(

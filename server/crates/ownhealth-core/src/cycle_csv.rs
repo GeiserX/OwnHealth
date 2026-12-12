@@ -352,7 +352,11 @@ fn parse_day(cells: &Cells<'_>, problems: &mut Vec<Problem>) -> Option<DayValues
             format!("A day holds at most {CYCLE_MAX_SYMPTOMS} symptoms."),
         ));
     }
-    let note = cells.get("note").map(|n| unguard(n).to_string());
+    let note = cells
+        .get("note")
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| unguard(n).to_string());
     if let Some(n) = &note
         && (n.contains('\0') || n.chars().count() > CYCLE_NOTE_MAX_CHARS)
     {
@@ -479,9 +483,12 @@ pub fn parse_csv(bytes: &[u8]) -> Result<ParsedCsv> {
     if text.contains('\0') {
         return Err(file_error("csv_not_text", "The file is not a text CSV.", json!({})));
     }
-    let first_line = text.lines().next().unwrap_or_default();
+    // Inspect physical lines with one convention, but let the CSV reader see the original
+    // bytes so quoted notes (and the hash of the file) retain their exact line endings.
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let first_line = normalized.lines().next().unwrap_or_default();
     let delimiter = guess_delimiter(first_line);
-    let bad_quotes = quoting_problems(text, delimiter).map_err(|line| {
+    let bad_quotes = quoting_problems(&normalized, delimiter).map_err(|line| {
         file_error(
             "csv_unclosed_quote",
             format!("The quote opened on line {line} never closes."),
@@ -529,6 +536,9 @@ pub fn parse_csv(bytes: &[u8]) -> Result<ParsedCsv> {
         .cloned()
         .collect();
     let mut rows = Vec::new();
+    // csv counts only LF. Count lone CRs too, and skip empty physical lines before a record.
+    let mut line = 1;
+    let mut offset = 0;
     for record in reader.records() {
         let record = record.map_err(|e| {
             file_error(
@@ -547,7 +557,15 @@ pub fn parse_csv(bytes: &[u8]) -> Result<ParsedCsv> {
                 json!({ "max_rows": CSV_MAX_ROWS }),
             ));
         }
-        let line = record.position().map_or(0, |p| p.line() as usize);
+        let start = record.position().map_or(offset, |p| p.byte() as usize);
+        let start = text.len() - text[start..].trim_start_matches(['\r', '\n']).len();
+        for i in offset..start {
+            let b = text.as_bytes()[i];
+            if b == b'\n' || (b == b'\r' && text.as_bytes().get(i + 1) != Some(&b'\n')) {
+                line += 1;
+            }
+        }
+        offset = start;
         let by_name: HashMap<&str, String> = header
             .iter()
             .zip(record.iter())
@@ -735,11 +753,20 @@ fn interval_json(row: &CycleIntervalRow) -> Value {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemRecord {
+    Current(Uuid),
+    Retracted,
+    Unknown,
+}
+
 /// Where the current records came from: the file hashes and item references of the sources of
 /// every version in their chain (a correction keeps the item it corrects) and of their live links.
 /// A retracted or moved file no longer counts.
 #[derive(Debug, Default)]
 struct Origins {
+    /// Native export IDs identify any version, even after its file was withdrawn.
+    versions: HashMap<(&'static str, Uuid), ItemRecord>,
     files: HashMap<Uuid, HashSet<String>>,
     items: HashMap<Uuid, HashSet<String>>,
     /// `(record kind, item)` to the current records that item brought.
@@ -747,24 +774,22 @@ struct Origins {
 }
 
 impl Origins {
-    fn already_from(&self, id: Uuid, sha256: &str, item: Option<&str>) -> bool {
-        self.files.get(&id).is_some_and(|f| f.contains(sha256))
-            || item.is_some_and(|item| {
-                item == id.to_string() || self.items.get(&id).is_some_and(|i| i.contains(&item_ref(item)))
-            })
+    fn already_from(&self, id: Uuid, sha256: &str, item: Option<&str>, record: ItemRecord) -> bool {
+        record == ItemRecord::Current(id)
+            || self.files.get(&id).is_some_and(|f| f.contains(sha256))
+            || item.is_some_and(|item| self.items.get(&id).is_some_and(|i| i.contains(&item_ref(item))))
     }
 
-    /// The one current record of this kind that an item names: its own ID (an export read back) or
-    /// the item an earlier import or version of it brought. None when no record or several do.
-    fn record_of(&self, kind: &'static str, item: &str, current: &HashSet<Uuid>) -> Option<Uuid> {
+    /// A native version takes precedence over a tracker item with the same text.
+    fn record_of(&self, kind: &'static str, item: &str) -> ItemRecord {
         if let Ok(id) = item.parse::<Uuid>()
-            && current.contains(&id)
+            && let Some(record) = self.versions.get(&(kind, id))
         {
-            return Some(id);
+            return *record;
         }
         match self.by_item.get(&(kind, item.to_string())).map(Vec::as_slice) {
-            Some([one]) => Some(*one),
-            _ => None,
+            Some([one]) => ItemRecord::Current(*one),
+            _ => ItemRecord::Unknown,
         }
     }
 }
@@ -781,23 +806,35 @@ async fn origins(conn: &mut PgConnection, profile_id: Uuid) -> Result<Origins> {
     ] {
         let sql = format!(
             "with recursive chain(id, root) as ( \
-               select id, id from {table} where profile_id = $1 and status = 'current' \
+               select id, case when status = 'current' then id end from {table} \
+                where profile_id = $1 and status in ('current', 'retracted') \
                union all \
-               select t.supersedes, c.root from {table} t join chain c on t.id = c.id where t.supersedes is not null \
+               select t.supersedes, c.root from {table} t join chain c on t.id = c.id \
+                where t.profile_id = $1 and t.supersedes is not null \
              ), srcs(root, src_id) as ( \
-               select c.root, t.src_id from chain c join {table} t on t.id = c.id \
-               union select c.root, l.src_id from chain c join cycle_source_link l on l.{column} = c.id and {live} \
+               select c.root, t.src_id from chain c join {table} t on t.id = c.id where c.root is not null \
+               union select c.root, l.src_id from chain c join cycle_source_link l on l.{column} = c.id \
+                where c.root is not null and {live} \
              ) \
-             select s.root, encode(d.blob_sha256, 'hex'), src.import_ref from srcs s join src on src.id = s.src_id \
+             select root, id, null::text, null::text from chain \
+             union all \
+             select s.root, null, encode(d.blob_sha256, 'hex'), src.import_ref from srcs s join src on src.id = s.src_id \
              left join document d on d.id = src.document_id \
              where d.id is null or (d.status = 'active' and d.profile_id = $1)",
             live = crate::cycle_history::live_link_sql("l"),
         );
-        let rows: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(AssertSqlSafe(sql))
+        type OriginRow = (Option<Uuid>, Option<Uuid>, Option<String>, Option<String>);
+        let rows: Vec<OriginRow> = sqlx::query_as(AssertSqlSafe(sql))
             .bind(profile_id)
             .fetch_all(&mut *conn)
             .await?;
-        for (root, sha, import_ref) in rows {
+        for (root, version, sha, import_ref) in rows {
+            if let Some(version) = version {
+                out.versions
+                    .insert((kind, version), root.map_or(ItemRecord::Retracted, ItemRecord::Current));
+                continue;
+            }
+            let Some(root) = root else { continue };
             if let Some(sha) = sha {
                 out.files.entry(root).or_default().insert(sha);
             }
@@ -854,8 +891,6 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
     let by_date: HashMap<NaiveDate, &CycleEntryRow> = entries.iter().map(|e| (e.entry_date, e)).collect();
     let entry_by_id: HashMap<Uuid, &CycleEntryRow> = entries.iter().map(|e| (e.id, e)).collect();
     let interval_by_id: HashMap<Uuid, &CycleIntervalRow> = intervals.iter().map(|i| (i.id, i)).collect();
-    let entry_ids: HashSet<Uuid> = entry_by_id.keys().copied().collect();
-    let interval_ids: HashSet<Uuid> = interval_by_id.keys().copied().collect();
 
     // Rows of this file that cannot both land: the same date twice, or two periods that share a day.
     let mut clashes: BTreeMap<usize, Lines> = BTreeMap::new();
@@ -899,10 +934,21 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
             };
             problems.push(problem(code, field, format!("This row has {what} {}.", others.text())));
         }
+        let item = row
+            .item_id
+            .as_deref()
+            .map_or(ItemRecord::Unknown, |i| origins.record_of(row.record, i));
+        if item == ItemRecord::Retracted {
+            problems.push(problem(
+                "item_retracted",
+                Some("item_id"),
+                "This record was retracted. An older export cannot add it back.",
+            ));
+        }
         let compare = |stored_id: Uuid, same: bool, json: Value| {
             let action = if !same {
                 Action::Conflict
-            } else if origins.already_from(stored_id, &parsed.sha256, row.item_id.as_deref()) {
+            } else if origins.already_from(stored_id, &parsed.sha256, row.item_id.as_deref(), item) {
                 Action::Unchanged
             } else {
                 Action::Corroborate
@@ -913,11 +959,10 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
             (Some(RowValues::Day(day)), true) => {
                 // The item names the record first: a tracker that moved an item to another date
                 // corrects that record, it does not add a second one.
-                let by_item = row
-                    .item_id
-                    .as_deref()
-                    .and_then(|i| origins.record_of("day", i, &entry_ids))
-                    .and_then(|id| entry_by_id.get(&id).copied());
+                let by_item = match item {
+                    ItemRecord::Current(id) => Some(*entry_by_id.get(&id).ok_or_else(stale_preview)?),
+                    _ => None,
+                };
                 match (by_item, by_date.get(&day.date).copied()) {
                     (Some(item), Some(other)) if other.id != item.id => {
                         problems.push(problem(
@@ -937,11 +982,10 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                 }
             }
             (Some(RowValues::Period(p)), true) => {
-                let by_item = row
-                    .item_id
-                    .as_deref()
-                    .and_then(|i| origins.record_of("period", i, &interval_ids))
-                    .and_then(|id| interval_by_id.get(&id).copied());
+                let by_item = match item {
+                    ItemRecord::Current(id) => Some(*interval_by_id.get(&id).ok_or_else(stale_preview)?),
+                    _ => None,
+                };
                 let overlapping: Vec<&CycleIntervalRow> = intervals
                     .iter()
                     .filter(|i| i.start_on <= p.last_known_day() && i.last_known_day() >= p.start_on)
@@ -1189,15 +1233,15 @@ pub async fn commit_import(
             return Err(stale_preview());
         }
     }
-    let values: HashMap<usize, &RowValues> = parsed
-        .rows
-        .iter()
-        .filter_map(|r| r.values.as_ref().map(|v| (r.line, v)))
-        .collect();
+    if plan.rows.len() != parsed.rows.len() {
+        return Err(stale_preview());
+    }
     let mut out = ImportOutcome::default();
-    for row in &plan.rows {
-        let value = values.get(&row.line).copied();
-        match (row.action, value) {
+    for (row, parsed_row) in plan.rows.iter().zip(&parsed.rows) {
+        if row.line != parsed_row.line {
+            return Err(stale_preview());
+        }
+        match (row.action, parsed_row.values.as_ref()) {
             (Action::New, Some(RowValues::Day(day))) => {
                 add_cycle_entry(
                     &mut *conn,
@@ -1423,6 +1467,34 @@ fn write_parts(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_line_endings_keep_quoted_breaks_and_count_blank_lines() {
+        let bytes = b"date;note\r\n\r2024-03-02;\"first\rsecond\r\nthird\"\r2024-03-03;last\n";
+        let parsed = parse_csv(bytes).unwrap();
+        assert_eq!(parsed.rows[0].line, 3);
+        assert_eq!(parsed.rows[1].line, 6);
+        let Some(RowValues::Day(day)) = &parsed.rows[0].values else {
+            panic!("expected day")
+        };
+        assert_eq!(day.note.as_deref(), Some("first\rsecond\r\nthird"));
+        assert_eq!(parsed.sha256, hex::encode(Sha256::digest(bytes)));
+    }
+
+    #[test]
+    fn csv_review_day_parser_normalizes_unicode_spacing_before_comparison() {
+        for (raw, expected) in [("\u{2003}tired\u{a0}", Some("tired")), ("\u{a0}", None)] {
+            let cells = Cells {
+                by_name: HashMap::from([
+                    ("date", "2024-03-02".into()),
+                    ("flow", "light".into()),
+                    ("note", raw.into()),
+                ]),
+            };
+            let day = parse_day(&cells, &mut Vec::new()).unwrap();
+            assert_eq!(day.note.as_deref(), expected);
+        }
+    }
 
     fn d(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()

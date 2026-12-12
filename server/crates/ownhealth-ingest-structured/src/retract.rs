@@ -24,6 +24,82 @@ use uuid::Uuid;
 
 use crate::wearables::{self, STAGED_SAMPLES, StagingAccess};
 
+/// A cycle version keeps its original source forever. When that file leaves, a live link can
+/// still support the version. Check linked versions too, in case this was their last live file.
+async fn retract_cycle_rows(
+    conn: &mut PgConnection,
+    doc: Uuid,
+    reason: &str,
+    records: &mut Map<String, Value>,
+) -> Result<()> {
+    for (table, column, date, kind, code) in [
+        (
+            "cycle_entry",
+            "entry_id",
+            "f.entry_date::text",
+            "day",
+            "cycle_replaced_day",
+        ),
+        (
+            "cycle_interval",
+            "interval_id",
+            "case f.start_precision when 'year' then to_char(f.start_on, 'YYYY') \
+          when 'month' then to_char(f.start_on, 'YYYY-MM') else f.start_on::text end",
+            "period",
+            "cycle_replaced_period",
+        ),
+    ] {
+        // Lock in the importer's order. Read the other sources in a fresh statement after
+        // waiting, so two files withdrawn together cannot each count the other as live.
+        let locked: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "select f.id from {table} f where f.status in ('current', 'provisional') \
+             and (f.src_id in (select id from src where document_id = $1) \
+               or f.id in (select l.{column} from cycle_source_link l join src s on s.id = l.src_id \
+                           where s.document_id = $1)) order by f.id for update"
+        )))
+        .bind(doc)
+        .fetch_all(&mut *conn)
+        .await?;
+        if locked.is_empty() {
+            continue;
+        }
+        let rows: Vec<(Uuid, bool, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "select f.id, f.supersedes is not null, {date} from {table} f \
+             join src s on s.id = f.src_id join document d on d.id = s.document_id \
+             where f.id = any($1) and (d.id = $2 or d.status = 'retracted') \
+             and not exists (select 1 from cycle_source_link l join src other on other.id = l.src_id \
+                 where l.{column} = f.id and l.profile_id = f.profile_id \
+                   and other.document_id is distinct from $2 and {}) order by f.id",
+            ownhealth_core::cycle_history::live_link_sql("l")
+        )))
+        .bind(&locked)
+        .bind(doc)
+        .fetch_all(&mut *conn)
+        .await?;
+        // Superseded versions are immutable and already have a successor. Only a new
+        // correction can restore the old values without forking the version chain.
+        if let Some((_, _, date)) = rows.iter().find(|(_, replaces, _)| *replaces) {
+            return Err(ownhealth_core::Error::coded(
+                code,
+                format!(
+                    "This file supports a replacement. In Cycle, correct the {kind} dated {date} before retracting the file."
+                ),
+                json!({"date": date}),
+                true,
+            ));
+        }
+        let mut ids = Vec::new();
+        for (id, _, _) in rows {
+            lifecycle::retract(&mut *conn, table, id, reason).await?;
+            ids.push(json!(id));
+        }
+        if !ids.is_empty() {
+            records.insert(table.into(), Value::Array(ids));
+        }
+    }
+    Ok(())
+}
+
 /// Returns `{"observations": [ids], "records": {table: [ids]}, "wearable_samples": n, "documents": [ids]}`.
 /// `documents` are the child documents the import created (an Apple Health export's ECGs), retracted
 /// with it.
@@ -48,9 +124,13 @@ pub fn retract_document_facts<'c>(
         for child in &children {
             retract_document_facts(&mut *conn, *child, reason).await?;
         }
+        retract_cycle_rows(&mut *conn, document_id, reason, &mut records).await?;
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
         tables.sort_unstable();
         for table in tables {
+            if matches!(table, "cycle_entry" | "cycle_interval") {
+                continue;
+            }
             let direct = if table == "observation" {
                 " or f.document_id = $1"
             } else {

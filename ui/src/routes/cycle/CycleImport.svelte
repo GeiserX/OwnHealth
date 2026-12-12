@@ -52,9 +52,23 @@
 		const f = event.currentTarget.files?.[0];
 		event.currentTarget.value = '';
 		if (!f) return;
-		const text = await f.text();
-		file = { name: f.name, text };
-		await preview(f.name, text);
+		busy = true;
+		file = null;
+		plan = null;
+		outcome = null;
+		error = null;
+		reason = '';
+		try {
+			const bytes = await f.arrayBuffer();
+			// Keep a UTF-8 BOM in the original document. The server strips it for parsing.
+			const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+			file = { name: f.name, text };
+			await preview(f.name, text);
+		} catch (err) {
+			error = err instanceof TypeError ? t('cy_err_csv_not_utf8') : errText(err);
+		} finally {
+			busy = false;
+		}
 	}
 
 	async function confirm() {

@@ -330,7 +330,7 @@ pub async fn list_intervals(
     let sql = format!(
         "select {INTERVAL_COLS} from cycle_interval \
          where profile_id = $1 and status = any($2) \
-           and ($3::date is null or coalesce(end_on, start_on) >= $3) \
+           and ($3::date is null or upper(cycle_interval_span(start_on, start_precision, end_on)) > $3) \
            and ($4::date is null or start_on <= $4) \
          order by start_on desc, id desc"
     );

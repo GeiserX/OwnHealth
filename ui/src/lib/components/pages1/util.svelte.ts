@@ -54,6 +54,9 @@ export function errText(e: unknown): string {
 	const code = e instanceof ApiError ? e.code : e instanceof Error ? browserErrorCode(e.name) : null;
 	const raw = errRaw(e);
 	const key = errKey(code, raw, (k) => k in dict.en);
+	if (e instanceof ApiError && (key === 'err_cycle_replaced_day' || key === 'err_cycle_replaced_period')) {
+		return typeof e.details.date === 'string' ? tf(key, { date: e.details.date }) : raw;
+	}
 	if (key) return t(key);
 	return e instanceof ApiError && !raw ? `HTTP ${e.status}` : stripErrorName(raw);
 }

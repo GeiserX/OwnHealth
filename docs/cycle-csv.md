@@ -74,8 +74,13 @@ a record it touches changes before you confirm, the import stops and shows a new
 ## What is stored
 
 The file itself is kept as the source of every row it brought, so each day and period shows where it
-came from. Removing the file from Documents removes what it added, and it no longer confirms records
-that other sources wrote. The file stays out of the timeline, the record gaps and every summary.
+came from. Retracting a file in Documents removes its confirmation. A day or period added by the file
+stays current while another active file confirms it. When the last file supports a replacement,
+OwnHealth asks you to correct that day or period in Cycle first. Check the earlier versions there
+and save the values you want to keep. You can then retract the file. If the file was imported on
+the wrong profile, import it again on the right one.
+
+The file stays out of the timeline, the record gaps and every summary.
 
 The file is a cycle document. Only people and tokens that read cycle records see it in Documents, in
 search, in the full export and in the activity log, and it stays on the profile it was imported to.
@@ -87,7 +92,9 @@ emergency card or the patient summary export.
 ## Export
 
 The Cycle page can download the current records in this format. Each row's `item_id` is its OwnHealth
-ID, so importing the downloaded file again changes nothing. Text that starts with `=`, `+`, `-` or `@`,
+ID, so importing the downloaded file again changes nothing. If you have since moved a record,
+the preview compares the old row with its current version. A retracted record cannot be added back
+from an older export. Text that starts with `=`, `+`, `-` or `@`,
 or with apostrophes before one of them, gets one more leading `'` so spreadsheets do not run it, and
 the import removes exactly that one again. A history larger than one importable file (5,000 rows or
 1 MB) downloads as `cycle.zip`, with parts `cycle-1.csv`, `cycle-2.csv` and so on that each import on

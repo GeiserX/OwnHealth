@@ -167,3 +167,26 @@ test('the download keeps the name the server gives it: cycle.csv, or cycle.zip o
 	}
 	expect(await download()).toBe('cycle.zip');
 });
+
+test('a non-UTF-8 file clears the previous preview and never submits damaged text', async ({ page, profile }) => {
+	await page.goto('/?lang=en');
+	await page.getByRole('link', { name: 'Cycle', exact: true }).click();
+	const card = page.getByRole('region', { name: 'Import and download' });
+	const input = card.locator('input[type=file]');
+	const csv = '\uFEFFdate,flow,note\n2024-03-02,light,náuseas\n';
+	const file = { name: 'cycle.csv', mimeType: 'text/csv' };
+	const previews: string[] = [];
+	page.on('request', (req) => {
+		if (req.url().endsWith(profile + '/cycle/import/preview')) previews.push(req.postDataJSON().csv);
+	});
+	await input.setInputFiles({ ...file, buffer: Buffer.from(csv) });
+	const confirm = card.getByRole('button', { name: 'Import', exact: true });
+	await expect(confirm).toBeEnabled();
+	await input.setInputFiles({ ...file, buffer: Buffer.from(csv.slice(1), 'latin1') });
+	await expect(card.getByRole('alert')).toHaveText('The file is not UTF-8 text.');
+	await expect(confirm).toHaveCount(0);
+	expect(previews).toEqual([csv]);
+	await input.setInputFiles({ ...file, buffer: Buffer.from(csv) });
+	await expect(confirm).toBeEnabled();
+	await expect(card.getByRole('alert')).toHaveCount(0);
+});

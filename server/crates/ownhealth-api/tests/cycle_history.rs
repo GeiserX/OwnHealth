@@ -734,7 +734,8 @@ async fn a_cycle_file_never_moves_to_another_profile() -> R {
     let doc = done["document_id"].as_str().context("document")?;
     // Alex reads cycle data on both profiles and still may not move the file away from its records.
     let (s, body) = post(&a, &format!("/documents/{doc}/assign"), json!({"profile": "lucia"})).await?;
-    assert!(s.is_client_error(), "{s} {body}");
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["code"], "cycle_wrong_profile");
     let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1::uuid")
         .bind(doc)
         .fetch_one(&a.rt.pool)
@@ -1449,6 +1450,166 @@ async fn a_records_only_guardian_reads_no_cycle_event_in_the_mcp_access_log() ->
             .await?
             .to_string();
         assert!(!docs.contains("synthetic-lucia-cycle"), "{docs}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn csv_review_retracting_replacements_requires_a_correction_first() -> R {
+    for (original, changed, date) in [
+        (
+            "date,flow\n2024-03-02,light",
+            "date,flow\n2024-03-02,heavy",
+            "2024-03-02",
+        ),
+        (
+            "start,end\n2024-03-01,2024-03-05",
+            "start,end\n2024-03-01,2024-03-06",
+            "2024-03-01",
+        ),
+    ] {
+        let a = app().await?;
+        assert_eq!(import(&a, original, json!({}), None).await?.0, StatusCode::CREATED);
+        let (s, done) = import(&a, changed, json!({"2": "replace"}), Some("New export")).await?;
+        assert_eq!(s, StatusCode::CREATED, "{done}");
+        let doc = done["document_id"].as_str().context("document")?;
+        let (s, body) = post(
+            &a,
+            &format!("/documents/{doc}/retract"),
+            json!({"reason": "Wrong file"}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.to_string().contains(date) && body.to_string().contains("Cycle"),
+            "{body}"
+        );
+        assert_eq!(actions(&preview(&a, changed).await?), ["unchanged"]);
+        let previous = preview(&a, original).await?;
+        assert_eq!(actions(&previous), ["conflict"]);
+        // Correcting the replacement creates a third version. The file can then leave.
+        let id = previous["rows"][0]["existing"]["id"].as_str().context("replacement")?;
+        let (path, change) = if original.starts_with("date") {
+            ("cycle", json!({"date": date, "flow":"light", "reason":"Restore day"}))
+        } else {
+            (
+                "cycle/intervals",
+                json!({"start_on": date, "end_on":"2024-03-05", "reason":"Restore period"}),
+            )
+        };
+        let (s, body) = post(&a, &format!("/profiles/alex/{path}/{id}/correct"), change).await?;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        let (s, body) = post(
+            &a,
+            &format!("/documents/{doc}/retract"),
+            json!({"reason": "Wrong file"}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(actions(&preview(&a, original).await?), ["unchanged"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn csv_review_records_survive_until_the_last_confirming_file_is_retracted() -> R {
+    let a = app().await?;
+    let csv = "date,flow,start,end\n2024-03-02,light,,\n,,2024-03-01,2024-03-05\n";
+    let (_, first) = import(&a, csv, json!({}), None).await?;
+    let (_, second) = import(&a, &csv.replace(',', ";"), json!({}), None).await?;
+    assert_eq!(second["outcome"]["linked"], 2);
+    for (done, expected) in [(first, "corroborate"), (second, "new")] {
+        let doc = done["document_id"].as_str().context("document")?;
+        let (s, body) = post(
+            &a,
+            &format!("/documents/{doc}/retract"),
+            json!({"reason": "Wrong file"}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(actions(&preview(&a, csv).await?), [expected; 2]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn csv_review_cr_lines_keep_their_values_and_choices() -> R {
+    let a = app().await?;
+    let csv = "date,flow,note\r2024-03-01,light,\"first\"\r2024-03-02,heavy,second\r";
+    let plan = preview(&a, csv).await?;
+    assert_eq!(plan["rows"][0]["line"], 2);
+    assert_eq!(plan["rows"][1]["line"], 3);
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    assert_eq!(actions(&preview(&a, csv).await?), ["unchanged"; 2]);
+    let changed = csv.replace("light", "medium").replace("heavy", "light");
+    let (s, done) = import(&a, &changed, json!({"2":"keep", "3":"replace"}), Some("Updated")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    assert_eq!(actions(&preview(&a, &changed).await?), ["conflict", "unchanged"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn csv_review_unicode_spaces_do_not_change_notes_on_reimport() -> R {
+    let a = app().await?;
+    let csv = "date,flow,note\n2024-03-02,light,\"tired\u{a0}\"\n2024-03-03,light,\"\u{2003}\"\n";
+    assert_eq!(import(&a, csv, json!({}), None).await?.0, StatusCode::CREATED);
+    assert_eq!(actions(&preview(&a, csv).await?), ["unchanged"; 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn csv_review_old_exports_follow_moved_and_retracted_versions() -> R {
+    let a = app().await?;
+    let base = "/profiles/alex/cycle";
+    let (_, day) = post(&a, base, json!({"date":"2024-03-02", "flow":"light"})).await?;
+    let (_, period) = post(&a, &format!("{base}/intervals"), json!({"start_on":"2024-03-01"})).await?;
+    let (_, bytes, _) = raw(&a, "alex", Method::GET, &format!("{base}/export"), None).await?;
+    let csv = String::from_utf8(bytes)?;
+    let mut moved = Vec::new();
+    for (path, record, change) in [
+        (
+            base,
+            day,
+            json!({"date":"2024-04-02", "flow":"light", "reason":"Moved"}),
+        ),
+        (
+            "/profiles/alex/cycle/intervals",
+            period,
+            json!({"start_on":"2024-04-01", "reason":"Moved"}),
+        ),
+    ] {
+        let id = record["id"].as_str().context("record")?;
+        let (s, corrected) = post(&a, &format!("{path}/{id}/correct"), change).await?;
+        assert_eq!(s, StatusCode::CREATED, "{corrected}");
+        let next = corrected["id"].as_str().context("new id")?;
+        moved.push(format!("{path}/{next}/retract"));
+    }
+    assert_eq!(actions(&preview(&a, &csv).await?), ["conflict"; 2]);
+    for uri in moved {
+        assert_eq!(post(&a, &uri, json!({"reason":"Duplicate"})).await?.0, StatusCode::OK);
+    }
+    let plan = preview(&a, &csv).await?;
+    assert_eq!(actions(&plan), ["invalid"; 2]);
+    assert_eq!(plan["rows"][0]["problems"][0]["code"], "item_retracted");
+    assert_eq!(import(&a, &csv, json!({}), None).await?.0, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn csv_review_open_periods_cover_the_whole_start_month_or_year() -> R {
+    let a = app().await?;
+    let base = "/profiles/alex/cycle/intervals";
+    for (start, precision, last, after) in [
+        ("2026-09-01", "month", "2026-09-30", "2026-10-01"),
+        ("2025-01-01", "year", "2025-12-31", "2026-01-01"),
+    ] {
+        let (s, item) = post(&a, base, json!({"start_on": start, "start_precision": precision})).await?;
+        assert_eq!(s, StatusCode::CREATED, "{item}");
+        let (_, list) = get(&a, &format!("{base}?from={last}&to={last}")).await?;
+        assert_eq!(list["items"][0]["id"], item["id"], "{list}");
+        let (_, list) = get(&a, &format!("{base}?from={after}&to={after}")).await?;
+        assert_eq!(list["items"], json!([]));
     }
     Ok(())
 }
