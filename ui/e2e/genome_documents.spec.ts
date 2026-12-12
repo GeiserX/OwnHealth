@@ -36,7 +36,7 @@ async function confirm(page: Page) {
 }
 
 async function documentList(page: Page) {
-	await page.route('**/api/profiles/alex/documents', (route) => route.fulfill({ json: { items: [{
+	await page.route(url => url.pathname === '/api/profiles/alex/documents', (route) => route.fulfill({ json: { next_offset: null, items: [{
 		id, filename: { text: filename }, doc_type: 'genomics', status: 'active', flags: {},
 		collected_at: '2026-04-21T00:00:00Z', pages: null, open_review: 0
 	}] } }));
