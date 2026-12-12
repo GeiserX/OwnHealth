@@ -84,13 +84,46 @@ pub fn stored_mime(kind: &str) -> Option<&'static str> {
     }
 }
 
+/// The upload kinds whose import reads its stored document again (a move to another profile), in the
+/// order a stored mime is matched. A genome-facts file never moves, and a FIT file is stored unpacked
+/// whatever it came in as, so `fit_gz` is not here.
+const REPLAYED_KINDS: [&str; 10] = [
+    "fit",
+    "gadgetbridge_db",
+    "libreview_csv",
+    "apple_health_zip",
+    "garmin_zip",
+    "strava_zip",
+    "fitbit_takeout",
+    "fhir_json",
+    "fhir_ndjson",
+    "ccda",
+];
+
+/// The job that imports a stored document again, by the mime the document stores: the same tables an
+/// upload is filed and queued by ([`stored_mime`], [`job_kind`]). A PDF or a photo is read by the PDF
+/// import. None for a file no import reads again from its document: a move refuses it before it
+/// withdraws anything.
+pub fn replay_job(mime: &str) -> Option<&'static str> {
+    if mime == "application/pdf" || mime.starts_with("image/") {
+        return Some("import.pdf");
+    }
+    REPLAYED_KINDS
+        .iter()
+        .find(|kind| stored_mime(kind) == Some(mime))
+        .and_then(|kind| job_kind(kind))
+}
+
 /// The upload kinds whose other exports are imported again when one is retracted, with the flag their
 /// import writes: Gadgetbridge (samples adopted with `Conflict::Adopt`), the LibreView and Clarity
 /// CSV exports (one job for both; readings kept by the first file with `Conflict::Keep`) and Garmin,
 /// Strava and Fitbit Takeout account exports (readings kept by the first export, from the readings
 /// document each one stores). The other active exports of one of these kinds on the same profile are
-/// its peers: a retraction locks them with the export (`review_locks::DocumentState::peers`).
-pub const REIMPORTED_EXPORTS: [(&str, &str); 5] = [
+/// its peers: a retraction locks them with the export (`review_locks::DocumentState::peers`). Two FIT
+/// files of one activity (a corrected one, or the watch's and an app's copy) are two documents whose
+/// samples the first one keeps (`Conflict::Keep`): retracting it imports the other again.
+pub const REIMPORTED_EXPORTS: [(&str, &str); 6] = [
+    ("fit", "fit"),
     ("gadgetbridge_db", "gadgetbridge"),
     ("libreview_csv", "cgm_csv"),
     ("garmin_zip", "garmin"),

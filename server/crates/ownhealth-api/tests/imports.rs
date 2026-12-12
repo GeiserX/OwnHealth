@@ -1962,6 +1962,141 @@ async fn assert_export_moves(kind: &str, bytes: &[u8]) -> R {
     Ok(())
 }
 
+/// A small Gadgetbridge database of a synthetic band: a day of resting heart rate and steps.
+fn gadgetbridge_db() -> anyhow::Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Gadgetbridge.db");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(
+        "create table DEVICE (_id integer primary key, NAME text not null, MANUFACTURER text not null,
+           IDENTIFIER text not null unique, TYPE integer not null, TYPE_NAME text not null, MODEL text, ALIAS text);
+         insert into DEVICE values (1, 'Amazfit Band 7', 'Huami', 'C8:0F:10:00:00:09', 0, 'AMAZFITBAND7', null, null);
+         create table HUAMI_EXTENDED_ACTIVITY_SAMPLE (TIMESTAMP integer not null, DEVICE_ID integer not null,
+           USER_ID integer not null, RAW_INTENSITY integer not null, STEPS integer not null, RAW_KIND integer not null,
+           HEART_RATE integer not null, UNKNOWN1 integer, SLEEP integer, DEEP_SLEEP integer, REM_SLEEP integer,
+           primary key (TIMESTAMP, DEVICE_ID));",
+    )?;
+    for m in 0..60i64 {
+        db.execute(
+            "insert into HUAMI_EXTENDED_ACTIVITY_SAMPLE values (?1, 1, 1, 30, ?2, 1, ?3, 0, 0, 0, 0)",
+            (1_793_000_000 + m * 60, 20 + m, 60 + m % 30),
+        )?;
+    }
+    drop(db);
+    Ok(std::fs::read(&path)?)
+}
+
+/// A FIT file and a Gadgetbridge database run their own import on the new profile, so their readings
+/// move with them, twice in a row too; a file no import reads again is refused before anything goes.
+#[tokio::test]
+async fn a_moved_device_file_takes_its_readings_to_the_new_profile() -> R {
+    let db = gadgetbridge_db()?;
+    for (kind, name, bytes) in [
+        (
+            "import.fit",
+            "lucia-run-gps.fit",
+            include_bytes!("../../../../fixtures/fit/lucia-run-gps.fit").as_slice(),
+        ),
+        ("import.gadgetbridge", "Gadgetbridge.db", db.as_slice()),
+    ] {
+        let a = app().await?;
+        ownhealth_devices::register();
+        ownhealth_ingest_pdf::register();
+        let kinds = [kind.to_string(), "import.pdf".to_string()];
+        let (s, v) = a.upload("alex", &[("profile", "alex")], &[(name, bytes)]).await?;
+        assert_eq!(s, StatusCode::OK, "{kind}: {v}");
+        let ctx = a.rt.job_context();
+        ownhealth_core::jobs::drain(&ctx, "core", 10, Some(&kinds)).await?;
+        let job = v["items"][0]["job_id"].as_i64().expect("job");
+        let result: Option<serde_json::Value> = sqlx::query_scalar("select result from job where id = $1")
+            .bind(job)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        let doc = result.expect("result")["document_id"]
+            .as_str()
+            .expect("document")
+            .to_string();
+        let count = |p: uuid::Uuid| {
+            let pool = a.rt.pool.clone();
+            async move {
+                anyhow::Ok(
+                    sqlx::query_scalar::<_, i64>(
+                        "select (select count(*) from wearable_sample where profile_id = $1) \
+                         + (select count(*) from wearable_rollup where profile_id = $1)",
+                    )
+                    .bind(p)
+                    .fetch_one(&pool)
+                    .await?,
+                )
+            }
+        };
+        let (alex, lucia, sam) = (a.family.profile("alex"), a.family.profile("lucia"), a.family.profile("sam"));
+        let held = count(alex).await?;
+        assert!(held > 0, "{kind}");
+        // one move, its import, then two moves before either import runs
+        for to in [vec!["lucia"], vec!["sam", "lucia"]] {
+            for who in to {
+                let (s, moved) = a
+                    .post("alex", &format!("/documents/{doc}/assign"), Some(json!({"profile": who})))
+                    .await?;
+                assert_eq!(s, StatusCode::OK, "{kind}: {moved}");
+            }
+            ownhealth_core::jobs::drain(&ctx, "core", 10, Some(&kinds)).await?;
+            assert_eq!(
+                (count(alex).await?, count(sam).await?, count(lucia).await?),
+                (0, 0, held),
+                "{kind}"
+            );
+        }
+        let jobs: Vec<String> =
+            sqlx::query_scalar("select distinct kind from job where payload->>'document_id' = $1 order by kind")
+                .bind(&doc)
+                .fetch_all(&a.rt.pool)
+                .await?;
+        assert_eq!(jobs, [kind], "{kind}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_no_import_reads_again_is_refused_before_its_readings_go() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let sha = a.rt.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), b"a device dump")?;
+    let doc: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type) \
+         select household_id, id, decode($2, 'hex'), 'dump.bin', 'application/octet-stream', 13, 'wearables' \
+         from profile where id = $1 returning id",
+    )
+    .bind(alex)
+    .bind(&sha)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    sqlx::query(
+        "with s as (insert into wearable_source (profile_id, provider, device) values ($1, 'fit', 'Dump') returning id) \
+         insert into wearable_sample (profile_id, metric, source_id, t, v, document_id) \
+         select $1, 'hr', s.id, '2026-11-02T08:00:00Z', 61, $2 from s",
+    )
+    .bind(alex)
+    .bind(doc)
+    .execute(&a.rt.pool)
+    .await?;
+    let (s, v) = a
+        .post("alex", &format!("/documents/{doc}/assign"), Some(json!({"profile": "lucia"})))
+        .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (owner, kept): (Option<uuid::Uuid>, i64) = sqlx::query_as(
+        "select (select profile_id from document where id = $1), \
+         (select count(*) from wearable_sample where document_id = $1 and profile_id = $2)",
+    )
+    .bind(doc)
+    .bind(alex)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!((owner, kept), (Some(alex), 1));
+    Ok(())
+}
+
 #[tokio::test]
 async fn export_retract_replay_and_move_wait_for_the_profile_export_lock() -> R {
     for (kind, flag, bytes) in [

@@ -9,8 +9,8 @@
 //! cleared, so importing it again runs the import instead of returning the old summary.
 //!
 //! Samples another still-active export also holds belong to whichever export brought them first
-//! (Apple Health, CGM and Garmin exports) or last (Gadgetbridge, whose exports are cumulative); they
-//! leave with that one. A retracted Gadgetbridge, CGM or Garmin export queues the profile's other
+//! (Apple Health, CGM, Garmin and FIT files) or last (Gadgetbridge, whose exports are cumulative); they
+//! leave with that one. A retracted Gadgetbridge, CGM, Garmin or FIT export queues the profile's other
 //! active exports of its kind for import again, so what they hold comes back.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,7 +183,8 @@ async fn reimport_cumulative(conn: &mut PgConnection, document_id: Uuid, peers: 
 /// Queue the profile's other active exports of `kind` (those whose flags hold `flag`) for import again,
 /// with their import summary cleared. A CGM export also calls it when its own readings are replaced.
 /// A CGM export keeps `cgm_csv` from its first import on, so one whose last run again died (its
-/// summary still cleared) is queued too; a Gadgetbridge export needs its summary. Only exports among
+/// summary still cleared) is queued too, and so is a FIT file, which keeps no summary (its import
+/// adds only what is missing); a Gadgetbridge export needs its summary. Only exports among
 /// `peers` change: the caller locked those with the document, before its row
 /// (`review_locks::DocumentState::peers`, `review_locks::lock_export_import`).
 pub async fn reimport_kind(
@@ -201,7 +202,7 @@ pub async fn reimport_kind(
     let others: Vec<Uuid> = sqlx::query_scalar(
         "update document o set flags = o.flags - 'import' from document d where d.id = $1 and d.mime = $2 \
          and o.mime = $2 and o.profile_id = d.profile_id and o.id <> d.id and o.status = 'active' \
-         and o.flags ? $3 and (o.flags ? 'import' or $3 = 'cgm_csv') and o.id = any($4) returning o.id",
+         and o.flags ? $3 and (o.flags ? 'import' or $3 in ('cgm_csv', 'fit')) and o.id = any($4) returning o.id",
     )
     .bind(document_id)
     .bind(mime)
@@ -253,4 +254,23 @@ pub use ownhealth_core::review_locks::imports_family_members;
 pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
     ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await?;
     Ok(())
+}
+
+/// Lock a stored document before its import reads it again (a retraction's peer, a moved file), as a
+/// move or a retraction of it locks it, so neither runs while the import writes. False when a later
+/// move queued its own run: this run was queued for the profile `payload.profile_id` names and the
+/// document has left it, so it brings nothing.
+pub async fn lock_replay(conn: &mut PgConnection, document_id: Uuid, payload: &Value) -> Result<bool> {
+    use ownhealth_core::lock_set::{LockSet, RowMode};
+    lock_export_of(&mut *conn, document_id).await?;
+    LockSet::new().document(document_id, RowMode::Update).acquire(&mut *conn).await?;
+    let Some(queued_for) = payload.get("profile_id").and_then(Value::as_str).and_then(|p| Uuid::parse_str(p).ok())
+    else {
+        return Ok(true);
+    };
+    let owner: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(owner.flatten() == Some(queued_for))
 }

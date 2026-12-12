@@ -515,3 +515,58 @@ async fn a_push_drops_points_more_than_a_day_ahead() -> R {
     assert_eq!(out.problems[0].message, "3 points dated more than a day ahead");
     Ok(())
 }
+
+/// An automation switched off after a day sends no next push: its bodies still go after their days,
+/// all of them, while a document of the same bytes and the samples they brought stay.
+#[tokio::test]
+async fn push_bodies_past_their_days_go_with_no_next_push() -> R {
+    let env = Env::new().await?;
+    let alex = env.fam.profile("alex");
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(alex);
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    import(&env, &source, &push(start() + Duration::hours(3))).await?;
+    // 500 more bodies, as many days of pushes would leave
+    let mut shas = Vec::new();
+    for i in 0..500 {
+        let sha = env.blobs.put_bytes(owner, format!("{{\"data\": {{\"metrics\": []}}, \"n\": {i}}}").as_bytes())?;
+        sqlx::query(
+            "insert into source_item (source_id, external_id, blob_sha256, profile_id) \
+             values ($1, 'push:' || $2, decode($2, 'hex'), $3)",
+        )
+        .bind(source.id)
+        .bind(&sha)
+        .bind(alex)
+        .execute(&env.db.pool)
+        .await?;
+        shas.push(sha);
+    }
+    // the same bytes as one body, kept as a document
+    sqlx::query(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes) \
+         values ($1, $2, decode($3, 'hex'), 'kept.json', 'application/json', 10)",
+    )
+    .bind(env.fam.household_id)
+    .bind(alex)
+    .bind(&shas[0])
+    .execute(&env.db.pool)
+    .await?;
+    let samples = env.count("select count(*) from wearable_sample where profile_id = $1", alex).await?;
+    assert!(samples > 0);
+    sqlx::query("update source_item set seen_at = now() - make_interval(days => $2) where source_id = $1")
+        .bind(source.id)
+        .bind(i32::try_from(hae::PUSH_KEEP_DAYS)? + 1)
+        .execute(&env.db.pool)
+        .await?;
+    let mut c = env.db.pool.acquire().await?;
+    assert_eq!(hae::expire_pushes(&mut c).await?, 501);
+    assert_eq!(hae::expire_pushes(&mut c).await?, 0);
+    drop(c);
+    removals(&env).await?;
+    let left = env.count("select count(*) from source_item where source_id = $1", source.id).await?;
+    assert_eq!(left, 0);
+    assert!(env.blobs.exists(owner, &shas[0]), "a document still names these bytes");
+    assert!(shas[1..].iter().all(|s| !env.blobs.exists(owner, s)), "a body past its days stayed");
+    let after = env.count("select count(*) from wearable_sample where profile_id = $1", alex).await?;
+    assert_eq!(after, samples);
+    Ok(())
+}

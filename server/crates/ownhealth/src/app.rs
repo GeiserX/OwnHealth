@@ -104,7 +104,21 @@ pub async fn sweep_unkeyed(rt: &Runtime) {
     }
 }
 
-/// Clean abandoned spools, unkeyed files and expired assistant staging every 10 minutes.
+/// Forget the Health Auto Export push bodies past their days, in every inbox (`hae::expire_pushes`).
+pub async fn expire_pushes(rt: &Runtime) {
+    let expired = async {
+        let mut conn = rt.pool.acquire().await?;
+        ownhealth_devices::hae::expire_pushes(&mut conn).await
+    };
+    match expired.await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(forgotten = n, "forgot push bodies past their days"),
+        Err(e) => tracing::warn!(error = %e, "could not expire push bodies"),
+    }
+}
+
+/// Clean abandoned spools, unkeyed files, push bodies past their days and expired assistant staging
+/// every 10 minutes.
 pub fn spool_sweeper(rt: &Runtime, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
     let rt = rt.clone();
     tokio::spawn(async move {
@@ -115,6 +129,7 @@ pub fn spool_sweeper(rt: &Runtime, mut stop: watch::Receiver<bool>) -> JoinHandl
                 _ = every.tick() => {
                     sweep_spools(&rt);
                     sweep_unkeyed(&rt).await;
+                    expire_pushes(&rt).await;
                     let cleared = async {
                         let mut conn = rt.pool.acquire().await?;
                         ownhealth_core::documents::import_transfer::clear_expired(&mut conn, None).await

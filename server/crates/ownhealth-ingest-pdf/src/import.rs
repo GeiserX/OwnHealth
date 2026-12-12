@@ -1306,22 +1306,16 @@ pub(crate) async fn accept_identity(
     Ok(Vec::new())
 }
 
-/// Structured files run their own import again; everything else (PDF, image) the PDF one. A CGM export
+/// The import that reads a moved document again on its new profile: the job its stored format is
+/// uploaded with (`documents::replay_job`), so a FIT file, a Gadgetbridge database and every export
+/// that stores its readings run their own import, and a PDF or a photo the PDF one. A CGM export
 /// (`cgm`: its flags hold `cgm_csv`) runs the CGM import of the stored document, which reads the file in
-/// the zone it keeps. Garmin, Strava and Fitbit Takeout exports store readings for replay.
-fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
+/// the zone it keeps. None for a format no import reads again.
+fn reimport_kind(mime: &str, cgm: bool) -> Option<&'static str> {
     if cgm {
-        return "import.cgm_csv";
+        return Some("import.cgm_csv");
     }
-    match mime {
-        "application/fhir+json" | "application/fhir+ndjson" => "import.fhir_bundle",
-        "application/zip" => "import.apple_health",
-        ownhealth_ingest_structured::ccda::MIME => ownhealth_ingest_structured::ccda::JOB,
-        ownhealth_core::documents::GARMIN_READINGS_MIME => "import.garmin_zip",
-        ownhealth_core::documents::STRAVA_READINGS_MIME => "import.strava_zip",
-        ownhealth_core::documents::FITBIT_READINGS_MIME => "import.fitbit_takeout",
-        _ => "import.pdf",
-    }
+    ownhealth_core::documents::replay_job(mime)
 }
 
 /// Confirm or change a document's profile. Open items of the old reading are dismissed, values
@@ -1411,7 +1405,15 @@ pub async fn assign_locked_document(
         .bind(document_id)
         .fetch_one(&mut *conn)
         .await?;
-    let kind = reimport_kind(&doc.mime, cgm);
+    if doc.doc_type.as_deref() == Some("genomics") {
+        return Err(Error::Review(
+            "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
+        ));
+    }
+    // A file no import reads again would lose what it brought in: refused before anything is withdrawn.
+    let kind = reimport_kind(&doc.mime, cgm).ok_or_else(|| {
+        Error::Review("this file cannot be imported again on another profile; retract it and upload it there".into())
+    })?;
     // No job replays a card's bundle on the new profile (it re-runs as a PDF). Whatever the card
     // gave the family history would be retracted or dismissed with nothing to bring it back: the
     // relatives it added and a family candidate still open for review.
@@ -1441,11 +1443,6 @@ pub async fn assign_locked_document(
     .await?;
     for item_id in open {
         dismiss(&mut *conn, item_id, user_id, Some("document moved to another profile")).await?;
-    }
-    if doc.doc_type.as_deref() == Some("genomics") {
-        return Err(Error::Review(
-            "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
-        ));
     }
     retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", locked).await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")

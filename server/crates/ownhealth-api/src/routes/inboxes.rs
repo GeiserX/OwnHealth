@@ -541,6 +541,10 @@ async fn remove(State(rt): State<Runtime>, Caller(p): Caller, Path(id): Path<Str
     .bind(s.id)
     .fetch_all(&mut *tx)
     .await?;
+    // its push bodies' rows go with it: their files are let go first, so nothing keeps them unnamed
+    if s.kind == ownhealth_devices::hae::PROVIDER {
+        ownhealth_devices::hae::forget_pushes(&mut tx, s.id).await?;
+    }
     sources::delete_source(&mut tx, s.id).await?;
     for secret in pdf_secrets.into_iter().chain(s.secret_id) {
         secrets::delete_secret(&mut tx, s.household_id, secret).await?;

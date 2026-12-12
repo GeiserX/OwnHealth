@@ -1112,6 +1112,13 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         WEARABLES_DOC_TYPE,
     )
     .await?;
+    // read again after a move or a retraction of another file: not while either changes it
+    if !ownhealth_ingest_structured::retract::lock_replay(&mut tx, doc, &job.payload).await? {
+        tx.commit().await?;
+        let mut moved = ImportSummary::new(doc.to_string());
+        moved.reasons.insert("moved".into(), 1);
+        return Ok(Some(moved.to_value()));
+    }
     let (summary, details) = import_fit(&mut tx, &ctx.blobs, doc, source_id)
         .await
         .map_err(job_error)?;

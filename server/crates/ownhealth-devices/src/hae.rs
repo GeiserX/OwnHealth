@@ -419,6 +419,65 @@ async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::U
     Ok(())
 }
 
+/// Forget every inbox's push bodies older than `PUSH_KEEP_DAYS` and queue the removal of their files, as
+/// [`prune_pushes`] does for one inbox, whether or not the inbox still pushes: an automation switched
+/// off, or an inbox switched off, keeps no body past its days. [`PRUNE_BATCH`] bodies per transaction,
+/// until none is left. Returns how many were forgotten. The server runs it with its other sweeps.
+pub async fn expire_pushes(conn: &mut PgConnection) -> Result<u64> {
+    use sqlx::Connection as _;
+    let mut total = 0u64;
+    loop {
+        let mut tx = conn.begin().await?;
+        let gone: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<String>)> = sqlx::query_as(
+            "delete from source_item i using source s where s.id = i.source_id \
+             and (i.source_id, i.external_id) in (select x.source_id, x.external_id from source_item x \
+             join source y on y.id = x.source_id where y.kind = $1 and x.external_id like 'push:%' \
+             and x.seen_at < now() - make_interval(days => $2) limit $3 for update of x skip locked) \
+             returning s.household_id, i.profile_id, encode(i.blob_sha256, 'hex')",
+        )
+        .bind(PROVIDER)
+        .bind(i32::try_from(PUSH_KEEP_DAYS).unwrap_or(i32::MAX))
+        .bind(PRUNE_BATCH)
+        .fetch_all(&mut *tx)
+        .await?;
+        let n = gone.len();
+        forget(&mut tx, gone).await?;
+        tx.commit().await?;
+        total += n as u64;
+        if i64::try_from(n).unwrap_or(i64::MAX) < PRUNE_BATCH {
+            return Ok(total);
+        }
+    }
+}
+
+/// Forget all of an inbox's push bodies, whatever their age, and queue the removal of their files:
+/// before the inbox is deleted, whose rows would otherwise go with it and leave the files with nothing
+/// that names them. In the caller's transaction.
+pub async fn forget_pushes(conn: &mut PgConnection, source_id: uuid::Uuid) -> Result<()> {
+    let gone: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<String>)> = sqlx::query_as(
+        "delete from source_item i using source s where s.id = i.source_id and i.source_id = $1 \
+         and i.external_id like 'push:%' returning s.household_id, i.profile_id, encode(i.blob_sha256, 'hex')",
+    )
+    .bind(source_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    forget(conn, gone).await
+}
+
+/// Queue the removal of each forgotten body's file of its profile (`blobs::queue_removal`): the removal
+/// keeps it while another row still names the same bytes.
+async fn forget(
+    conn: &mut PgConnection,
+    gone: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<String>)>,
+) -> Result<()> {
+    for (household, profile, sha) in gone {
+        if let (Some(profile), Some(sha)) = (profile, sha) {
+            ownhealth_core::blobs::queue_removal(&mut *conn, household, profile, &sha).await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

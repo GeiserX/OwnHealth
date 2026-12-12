@@ -1346,3 +1346,77 @@ async fn an_upload_stays_while_a_backup_copies_the_files_and_goes_after() -> R {
     assert!(!exists(&env, &upload_sha), "the upload stayed after the copy");
     Ok(())
 }
+
+/// A 30-minute run: heart rate each minute, then its session of 5 km and `kcal`.
+fn run_of(kcal: u16) -> Vec<u8> {
+    let mut w = fw::Writer::default();
+    fw::file_id(&mut w, 4, fw::SERIAL, fw::WATCH, fw::RUN_START);
+    w.define(1, fw::RECORD, &[(253, 4, fw::UINT32), (3, 1, fw::UINT8)]);
+    for m in 0..30 {
+        w.data(1, &[fw::V::U32(fw::fit_time(fw::RUN_START + 60 * m)), fw::V::U8(140)]);
+    }
+    w.define(
+        2,
+        fw::SESSION,
+        &[
+            (2, 4, fw::UINT32),
+            (5, 1, fw::ENUM),
+            (7, 4, fw::UINT32),
+            (9, 4, fw::UINT32),
+            (11, 2, fw::UINT16),
+        ],
+    );
+    w.data(
+        2,
+        &[
+            fw::V::U32(fw::fit_time(fw::RUN_START)),
+            fw::V::U8(fw::RUNNING),
+            fw::V::U32(1_800_000),
+            fw::V::U32(500_000),
+            fw::V::U16(kcal),
+        ],
+    );
+    w.finish()
+}
+
+#[tokio::test]
+async fn retracting_one_of_two_files_of_a_run_keeps_what_the_other_holds() -> R {
+    let env = Env::new().await?;
+    let mut docs = Vec::new();
+    for kcal in [312, 313] {
+        let (state, result, err) = import(&env, &run_of(kcal), &format!("run-{kcal}.fit")).await?;
+        assert_eq!(state, "done", "{err:?}");
+        docs.push(Uuid::parse_str(result["document_id"].as_str().unwrap_or_default())?);
+    }
+    assert_ne!(docs[0], docs[1]);
+    let end = Some(at(fw::RUN_START + 1800));
+    assert_eq!(rows(&env, "active_energy").await?, [(at(fw::RUN_START), end, 312.0)]);
+    // the first file goes, as a retraction takes it
+    let mut c = env.db.pool.acquire().await?;
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(docs[0])
+        .execute(&mut *c)
+        .await?;
+    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, docs[0], "wrong file").await?;
+    drop(c);
+    jobs::drain(&env.ctx, "core", 5, None).await?;
+    assert_eq!(rows(&env, "hr").await?.len(), 30);
+    assert_eq!(rows(&env, "distance").await?, [(at(fw::RUN_START), end, 5.0)]);
+    assert_eq!(rows(&env, "active_energy").await?, [(at(fw::RUN_START), end, 313.0)]);
+    let owners: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "select distinct document_id from wearable_sample where profile_id = $1",
+    )
+    .bind(env.fam.profile("lucia"))
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(owners, [Some(docs[1])]);
+    // the day's energy is the file that stays
+    let day: Option<f64> = sqlx::query_scalar(
+        "select sum(v_sum)::float8 from wearable_rollup where profile_id = $1 and metric = 'active_energy' and bucket = 'day'",
+    )
+    .bind(env.fam.profile("lucia"))
+    .fetch_one(&env.db.pool)
+    .await?;
+    assert_eq!(day, Some(313.0));
+    Ok(())
+}

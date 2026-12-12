@@ -97,3 +97,48 @@ async fn session_routes_answer_only_after_the_login() -> R {
     );
     Ok(())
 }
+
+/// Deleting a phone inbox lets its push bodies go: their rows would leave with it and nothing would
+/// name the files any more, so their removal is queued before it goes.
+#[tokio::test]
+async fn deleting_a_push_inbox_removes_its_push_bodies() -> R {
+    let env = Env::new(true).await?;
+    let mut conn = env.pool().acquire().await?;
+    let id = sources::create_source(
+        &mut conn,
+        &NewSource {
+            profile_id: Some(env.profile("alex")),
+            ..NewSource::new(env.fam().household_id, "health_auto_export", "iPhone de Alex")
+        },
+    )
+    .await?;
+    let token = sources::issue_token(&mut conn, id).await?;
+    drop(conn);
+    let bearer = format!("Bearer {token}");
+    let body = json!({"data": {"metrics": [{"name": "step_count", "units": "count",
+        "data": [{"date": "2026-11-02 08:00:00 +0100", "qty": 120}]}]}});
+    let r = env
+        .anon()
+        .send(Method::POST, "/api/ingest/health-auto-export", Some(&body), &[("authorization", &bearer)])
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from source_item where source_id = $1")
+        .bind(id)
+        .fetch_one(env.pool())
+        .await?;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(env.profile("alex"));
+    assert!(env.rt.blobs.exists(owner, &sha));
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex.delete(&format!("/api/inboxes/{id}")).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let kinds = [ownhealth_core::blobs::REMOVE_UPLOAD_JOB.to_string()];
+    ownhealth_core::jobs::drain(&env.rt.job_context(), "core", 10, Some(&kinds)).await?;
+    assert!(!env.rt.blobs.exists(owner, &sha), "the deleted inbox's push body stayed");
+    // the steps it brought stay
+    let steps: i64 = sqlx::query_scalar("select count(*) from wearable_sample where profile_id = $1")
+        .bind(env.profile("alex"))
+        .fetch_one(env.pool())
+        .await?;
+    assert_eq!(steps, 1);
+    Ok(())
+}
