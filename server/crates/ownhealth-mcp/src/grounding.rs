@@ -1,5 +1,5 @@
 //! Grounding for `propose` (ingestion.md 7.2, ROADMAP v0.2): a proposed value counts only where the
-//! agent says it is. It must sit on a line that prints one of the analyte's name words before it,
+//! agent says it is. The line must show the analyte's name words before the value,
 //! and, when the agent gives a `bbox`, also inside that box (`ownhealth_ocr::grounding`). A box never
 //! replaces the name: the same number printed under another analyte grounds nothing, however large
 //! the box, and neither does the right row outside the claimed box.
@@ -139,9 +139,7 @@ fn reads_as_proposed(words: &[Word], hit: &[f64; 4], value: &str, unit: Option<&
     if shown != comparator(value) {
         return Some("comparator");
     }
-    let Some(unit) = unit.map(str::trim).filter(|u| !u.is_empty()) else {
-        return None;
-    };
+    let unit = unit.map(str::trim).filter(|u| !u.is_empty())?;
     let n = value.split_whitespace().count().max(1);
     // the unit: glued after the number, or the next word on the line
     let glued = printed.text.trim_start_matches(|c: char| "<>=≤≥+-~ ".contains(c));
