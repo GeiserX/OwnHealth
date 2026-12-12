@@ -149,7 +149,7 @@ pub enum Mapped {
 pub fn health_log(r: &Value) -> Option<Mapped> {
     use ownhealth_core::health_log as log;
     let rtype = r["resourceType"].as_str()?;
-    let spec = log::KINDS.iter().copied().find(|k| k.fhir_type == rtype)?;
+    let spec = log::kind_for_fhir(r)?;
     let fields = match (spec.from_fhir)(r) {
         Ok(fields) => fields,
         Err(why) if why == "entered in error" => return Some(skip("entered-in-error")),

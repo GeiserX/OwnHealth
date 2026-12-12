@@ -1077,6 +1077,10 @@ impl Run<'_> {
     fn map(&self, e: &Entry) -> Option<Mapped> {
         let r = &e.resource;
         let pid = self.profile.id;
+        // A health log kind marked on a type mapped below (a symptom episode as an Observation).
+        if ownhealth_core::health_log::kind_for_fhir(r).is_some_and(|k| k.fhir_marker.is_some()) {
+            return mapping::health_log(r);
+        }
         match e.rtype() {
             "Observation" => Some(mapping::observation(r)),
             "Condition" => Some(mapping::condition(r, pid)),

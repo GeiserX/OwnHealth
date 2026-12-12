@@ -110,6 +110,9 @@ pub struct KindSpec {
     pub check: fn(&Map<String, Value>) -> Result<()>,
     /// The FHIR resource type this kind exports as and imports from.
     pub fhir_type: &'static str,
+    /// For a resource type the importer already maps (Observation, Condition): only a resource whose
+    /// `category` has this code under [`RECORD_KIND_SYSTEM`] is this kind; `to_fhir` must write it.
+    pub fhir_marker: Option<&'static str>,
     /// The FHIR resource for one stored version (row columns as JSON).
     pub to_fhir: fn(&Map<String, Value>) -> Value,
     /// The fields for a received FHIR resource, or why it cannot be read.
@@ -154,6 +157,31 @@ impl KindSpec {
             .collect();
         format!("coalesce({})", cols.join(", "))
     }
+}
+
+/// The FHIR category system naming an OwnHealth record kind on an exported resource.
+pub const RECORD_KIND_SYSTEM: &str = "urn:ownhealth:fhir:record-kind";
+
+/// The health log kind a received FHIR resource is: by its marker category first, else by its type
+/// for kinds without a marker.
+pub fn kind_for_fhir(resource: &Value) -> Option<&'static KindSpec> {
+    let rtype = resource["resourceType"].as_str()?;
+    let marked = |code: &str| {
+        resource["category"].as_array().is_some_and(|cats| {
+            cats.iter().any(|c| {
+                c["coding"]
+                    .as_array()
+                    .is_some_and(|cs| cs.iter().any(|x| x["system"] == RECORD_KIND_SYSTEM && x["code"] == code))
+            })
+        })
+    };
+    KINDS.iter().copied().find(|k| {
+        k.fhir_type == rtype
+            && match k.fhir_marker {
+                Some(code) => marked(code),
+                None => true,
+            }
+    })
 }
 
 pub fn kind(name: &str) -> Option<&'static KindSpec> {

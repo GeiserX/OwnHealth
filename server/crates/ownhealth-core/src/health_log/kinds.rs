@@ -81,6 +81,7 @@ pub const DOSE_EVENT: &KindSpec = &KindSpec {
     forced_labels: &[],
     check: dose_check,
     fhir_type: "MedicationAdministration",
+    fhir_marker: None,
     to_fhir: dose_to_fhir,
     from_fhir: dose_from_fhir,
 };
