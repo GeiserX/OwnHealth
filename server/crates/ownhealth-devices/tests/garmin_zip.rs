@@ -500,7 +500,10 @@ async fn a_later_export_corrects_a_day_an_earlier_one_held_unfinished() -> R {
     );
     // an older snapshot uploaded afterwards takes nothing back, at either instant
     import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 3000)]))])?).await?;
-    assert_eq!(local_steps(&env).await?[0], ("2024-01-04".to_string(), 8500.0, Some(8500.0)));
+    assert_eq!(
+        local_steps(&env).await?[0],
+        ("2024-01-04".to_string(), 8500.0, Some(8500.0))
+    );
     // retracting the newest export brings back the full export's day, the newest left
     let mut tx = env.db.pool.begin().await?;
     ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, moved, "test").await?;

@@ -1270,7 +1270,11 @@ async fn a_day_of_hrv_is_the_summary_or_the_details_never_their_average() -> R {
         ownhealth_core::providers::Reader::WearablesPage,
     )
     .await?;
-    let values: Vec<f64> = points.iter().filter_map(|p| p.value).map(|v| (v * 10.0).round() / 10.0).collect();
+    let values: Vec<f64> = points
+        .iter()
+        .filter_map(|p| p.value)
+        .map(|v| (v * 10.0).round() / 10.0)
+        .collect();
     assert!(
         values == vec![41.2_f64] || values == vec![44.0],
         "the day blends the summary and the details: {values:?}"

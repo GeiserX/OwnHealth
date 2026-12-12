@@ -166,7 +166,10 @@ pub struct Window {
 pub fn windows(samples: &[Sample], lossy: &BTreeSet<&'static str>) -> Vec<Window> {
     let mut out: BTreeMap<&'static str, Window> = BTreeMap::new();
     for s in samples.iter().filter(|s| s.v.is_finite() && !lossy.contains(s.metric)) {
-        let end = s.t_end.filter(|e| *e > s.t).unwrap_or(s.t + chrono::Duration::microseconds(1));
+        let end = s
+            .t_end
+            .filter(|e| *e > s.t)
+            .unwrap_or(s.t + chrono::Duration::microseconds(1));
         let w = out.entry(s.metric).or_insert_with(|| Window {
             metric: s.metric,
             lo: s.t,
@@ -233,9 +236,8 @@ pub async fn settle_local_days(
     let metrics: Vec<&str> = samples.iter().map(|s| s.metric).collect();
     let ts: Vec<DateTime<Utc>> = samples.iter().map(|s| s.t).collect();
     let tzs: Vec<Option<i16>> = samples.iter().map(|s| s.tz).collect();
-    let local = |a: &str| {
-        format!("cast((({a}.t at time zone 'UTC') + make_interval(mins => coalesce({a}.tz, 0))) as date)")
-    };
+    let local =
+        |a: &str| format!("cast((({a}.t at time zone 'UTC') + make_interval(mins => coalesce({a}.tz, 0))) as date)");
     let sql = format!(
         "select cast(x.i as bigint), w.t, {older} from unnest(cast($3 as text[]), cast($4 as timestamptz[]), \
          cast($5 as smallint[])) with ordinality as x(m, t, tz, i) join (select s.*, s.tz_offset_min as tz \

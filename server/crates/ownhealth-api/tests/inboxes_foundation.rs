@@ -136,7 +136,12 @@ async fn a_push_holds_one_pool_connection_and_its_receipt_names_what_was_lost() 
     );
     // a refused push, through the same single connection, still records its run
     let r = c
-        .send(Method::POST, push, Some(&json!({"data": {"metrics": {}}})), &[("authorization", &bearer)])
+        .send(
+            Method::POST,
+            push,
+            Some(&json!({"data": {"metrics": {}}})),
+            &[("authorization", &bearer)],
+        )
         .await?;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.json);
     let runs: Vec<String> = sqlx::query_scalar("select status from source_run where source_id = $1 order by id")

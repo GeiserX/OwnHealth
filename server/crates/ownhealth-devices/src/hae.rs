@@ -209,7 +209,12 @@ fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTim
         if let (Some(bed), Some(start)) = (num(item, "inBed"), time(item, "inBedStart"))
             && bed != 0.0
         {
-            read &= push("sleep_in_bed", start, time(item, "inBedEnd").map(|e| e.0), bed * per_hour);
+            read &= push(
+                "sleep_in_bed",
+                start,
+                time(item, "inBedEnd").map(|e| e.0),
+                bed * per_hour,
+            );
         }
         return read;
     }

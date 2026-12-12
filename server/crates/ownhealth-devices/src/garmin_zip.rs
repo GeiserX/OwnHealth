@@ -818,8 +818,10 @@ async fn write(
             // keyed at the local midnight of its day, so the same day can come at another instant
             local_days.extend(group.samples);
         } else if group.detail {
-            let (day, rest): (Vec<Sample>, Vec<Sample>) =
-                group.samples.into_iter().partition(|s| daily.iter().any(|m| m == s.metric));
+            let (day, rest): (Vec<Sample>, Vec<Sample>) = group
+                .samples
+                .into_iter()
+                .partition(|s| daily.iter().any(|m| m == s.metric));
             detail_readings.extend(day);
             primary.extend(rest);
         } else {

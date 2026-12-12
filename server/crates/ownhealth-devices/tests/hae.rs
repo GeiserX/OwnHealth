@@ -474,13 +474,12 @@ async fn a_push_drops_points_more_than_a_day_ahead() -> R {
 
 /// The stored values of one metric, oldest first: (start, end, value).
 async fn stored(env: &Env, metric: &str) -> anyhow::Result<Vec<(String, Option<String>, f32)>> {
-    let rows: Vec<(DateTime<Utc>, Option<DateTime<Utc>>, f32)> = sqlx::query_as(
-        "select t, t_end, v from wearable_sample where profile_id = $1 and metric = $2 order by t",
-    )
-    .bind(env.fam.profile("alex"))
-    .bind(metric)
-    .fetch_all(&env.db.pool)
-    .await?;
+    let rows: Vec<(DateTime<Utc>, Option<DateTime<Utc>>, f32)> =
+        sqlx::query_as("select t, t_end, v from wearable_sample where profile_id = $1 and metric = $2 order by t")
+            .bind(env.fam.profile("alex"))
+            .bind(metric)
+            .fetch_all(&env.db.pool)
+            .await?;
     let hm = |t: DateTime<Utc>| t.format("%m-%d %H:%M").to_string();
     Ok(rows.into_iter().map(|(t, e, v)| (hm(t), e.map(hm), v)).collect())
 }
@@ -530,7 +529,12 @@ async fn an_hour_sent_in_halves_and_then_whole_counts_once() -> R {
     let env = Env::new().await?;
     let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
     // half-hour buckets, then the phone goes back to hourly ones: the 10:30 half is part of the hour
-    import(&env, &source, &steps(&[("09:30", 30.0), ("10:00", 40.0), ("10:30", 60.0)])).await?;
+    import(
+        &env,
+        &source,
+        &steps(&[("09:30", 30.0), ("10:00", 40.0), ("10:30", 60.0)]),
+    )
+    .await?;
     import(&env, &source, &steps(&[("10:00", 100.0), ("11:00", 70.0)])).await?;
     assert_eq!(
         stored(&env, "steps").await?,
@@ -571,7 +575,12 @@ async fn an_hour_with_its_end_sent_in_halves_and_then_whole_counts_once() -> R {
             .collect();
         json!({"data": {"metrics": [{"name": "active_energy", "units": "kcal", "data": data}]}})
     };
-    import(&env, &source, &energy(&[("10:00", "10:30", 40.0), ("10:30", "11:00", 60.0)])).await?;
+    import(
+        &env,
+        &source,
+        &energy(&[("10:00", "10:30", 40.0), ("10:30", "11:00", 60.0)]),
+    )
+    .await?;
     import(&env, &source, &energy(&[("10:00", "11:00", 100.0)])).await?;
     assert_eq!(day_total(&env, "active_energy").await?, Some(100.0));
     // the next hour, alone, leaves this one as it is
@@ -621,9 +630,7 @@ async fn a_night_the_watch_revised_counts_once_and_a_nap_stays() -> R {
 async fn a_sleep_stage_split_in_two_and_joined_again_counts_once() -> R {
     let env = Env::new().await?;
     let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
-    let stage = |from: &str, to: &str, value: &str| {
-        json!({"startDate": format!("2026-11-02 {from}:00 +0100"), "endDate": format!("2026-11-02 {to}:00 +0100"), "value": value})
-    };
+    let stage = |from: &str, to: &str, value: &str| json!({"startDate": format!("2026-11-02 {from}:00 +0100"), "endDate": format!("2026-11-02 {to}:00 +0100"), "value": value});
     import(&env, &source, &sleep_push(vec![stage("01:00", "03:00", "Core")])).await?;
     import(
         &env,
@@ -632,8 +639,8 @@ async fn a_sleep_stage_split_in_two_and_joined_again_counts_once() -> R {
     )
     .await?;
     assert_eq!(day_total(&env, "sleep_asleep").await?, Some(120.0));
-    // joined again: the 02:00 stage is inside the joined one, and goes
-    import(&env, &source, &sleep_push(vec![stage("01:00", "03:00", "Core")])).await?;
+    // A fresh summary joins the stages. Repeating the original Core body would be a stale retry.
+    import(&env, &source, &sleep_push(vec![stage("01:00", "03:00", "Asleep")])).await?;
     assert_eq!(
         stored(&env, "sleep_asleep").await?,
         vec![("11-02 00:00".into(), Some("11-02 02:00".into()), 120.0)]
@@ -654,15 +661,13 @@ async fn a_push_whose_points_all_fail_is_a_failed_sync_and_says_why() -> R {
             .extend(extra.as_object().cloned().unwrap_or_default());
         row
     };
-    let sleep_in = |units: &str, row: Value| {
-        json!({"data": {"metrics": [{"name": "sleep_analysis", "units": units, "data": [row]}]}})
-    };
+    let sleep_in = |units: &str, row: Value| json!({"data": {"metrics": [{"name": "sleep_analysis", "units": units, "data": [row]}]}});
     let run = |body: Value| {
         let env = &env;
         let source = &source;
         async move {
-            let run = ownhealth_core::sources::begin_run(&mut *env.db.pool.acquire().await?, source.id, "push", None)
-                .await?;
+            let run =
+                ownhealth_core::sources::begin_run(&mut *env.db.pool.acquire().await?, source.id, "push", None).await?;
             let o = import(env, source, &body).await?;
             ownhealth_core::sources::finish_run(&mut *env.db.pool.acquire().await?, run, Ok(&o)).await?;
             let status: String = sqlx::query_scalar("select status from source_run where id = $1")
@@ -688,7 +693,8 @@ async fn a_push_whose_points_all_fail_is_a_failed_sync_and_says_why() -> R {
     assert_eq!((o.seen, status.as_str()), (1, "error"), "{o:?}");
     assert_eq!(o.problems[0].message, "unit:sleep_analysis x1");
     // Awake and a night of no sleep read, and bring nothing: an empty sync, not a failure
-    let awake = json!({"startDate": "2026-11-02 03:00:00 +0100", "endDate": "2026-11-02 03:10:00 +0100", "value": "Awake"});
+    let awake =
+        json!({"startDate": "2026-11-02 03:00:00 +0100", "endDate": "2026-11-02 03:10:00 +0100", "value": "Awake"});
     let (o, status) = run(sleep_in("hr", awake)).await?;
     assert_eq!((o.seen, o.problems.len(), status.as_str()), (0, 0, "ok"), "{o:?}");
     let (o, status) = run(sleep_in("hr", night(json!({"totalSleep": 0})))).await?;
