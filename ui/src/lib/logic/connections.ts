@@ -60,15 +60,26 @@ export function daysLeft(iso: string | null | undefined, now = new Date()): numb
 	return Math.ceil((new Date(iso).getTime() - now.getTime()) / DAY);
 }
 
-/** What one connection needs: consent again first, then the grant, then how its runs went, then an open sync-gap alert. */
+/** The grant ends within GRANT_SOON_DAYS and has not ended yet. */
+export function grantSoon(r: Pick<ConnectionRow, 'grant_expires_at'>, now = new Date()): boolean {
+	if (!r.grant_expires_at) return false;
+	const left = new Date(r.grant_expires_at).getTime() - now.getTime();
+	return left > 0 && left <= GRANT_SOON_DAYS * DAY;
+}
+
+/** How the connection's own runs went, apart from its grant: the card shows a failed or partial run
+ * whatever the grant says. */
+export const runState = (r: ConnectionRow, now = new Date()) => sourceStatus(r, now);
+
+/** What one connection needs: consent again first, then an ended grant, then a run that failed (it
+ * stops data now, a grant ending soon does not yet), then a grant ending soon, then how its runs went,
+ * then an open sync-gap alert. */
 export function connectionState(r: ConnectionRow, now = new Date()): ConnectionState {
 	if (r.reconsent_needed_at) return 'reconsent';
-	if (r.grant_expires_at) {
-		const left = new Date(r.grant_expires_at).getTime() - now.getTime();
-		if (left <= 0) return 'expired';
-		if (left <= GRANT_SOON_DAYS * DAY) return 'grant_soon';
-	}
+	if (r.grant_expires_at && new Date(r.grant_expires_at).getTime() <= now.getTime()) return 'expired';
 	const s = sourceStatus(r, now);
+	if (s === 'out') return 'out';
+	if (grantSoon(r, now)) return 'grant_soon';
 	// OwnHealth's own pulls work, but a device behind the connection stopped syncing (Open Wearables)
 	return s === 'ok' && (r.open_gaps ?? 0) > 0 ? 'gap' : s;
 }

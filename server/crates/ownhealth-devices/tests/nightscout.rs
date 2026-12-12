@@ -529,3 +529,36 @@ async fn a_future_dated_entry_does_not_stop_later_imports() -> R {
     assert_eq!(future, 0);
     Ok(())
 }
+
+/// Readings every minute from `from`, `n` of them, with value `v` (below 39: a sensor status code).
+fn minutes(from: DateTime<Utc>, n: i64, v: f64) -> Vec<(DateTime<Utc>, f64)> {
+    (0..n).map(|i| (from + Duration::minutes(i), v)).collect()
+}
+
+#[tokio::test]
+async fn a_full_page_of_status_codes_does_not_end_the_backfill() -> R {
+    for api in ["v1", "v3"] {
+        let env = Env::new().await?;
+        let lucia = env.fam.profile("lucia");
+        let start = Utc::now().duration_trunc(Duration::minutes(1))? - Duration::days(3);
+        // older readings, then a full page of sensor status entries (a warm-up, a sensor error), then
+        // a full page of newer readings
+        let mut entries = minutes(start, 10, 120.0);
+        entries.extend(minutes(start + Duration::hours(1), nightscout::PAGE as i64, 5.0));
+        entries.extend(minutes(start + Duration::days(1), nightscout::PAGE as i64, 110.0));
+        let fake = fake_with(&entries, "xDrip-DexcomG6");
+        let base = serve(fake.clone()).await?;
+        let source = ns_source(&env, &base, api, Some(TOKEN), true).await?;
+        let run = poll(&env, source.id).await?;
+        assert_eq!(
+            (run["status"].clone(), run["items_new"].clone()),
+            (json!("ok"), json!(10 + nightscout::PAGE)),
+            "{api}: {run}"
+        );
+        let rows = env
+            .count("select count(*) from wearable_sample where profile_id = $1", lucia)
+            .await?;
+        assert_eq!(rows, 10 + nightscout::PAGE as i64, "{api}");
+    }
+    Ok(())
+}

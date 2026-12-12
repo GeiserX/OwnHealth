@@ -74,8 +74,24 @@ fn fail(msg: impl Into<String>) -> JobError {
     JobError::retry(msg)
 }
 
+/// One page of the site's answer: the readings it holds, and how many entries it held and their oldest
+/// and newest dates before any was left out (a status code, a meter reading). Paging moves on those, so
+/// a page full of entries that are no readings never ends the read early nor holds it in place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntryPage {
+    pub entries: Vec<Entry>,
+    pub raw: usize,
+    pub oldest: Option<i64>,
+    pub newest: Option<i64>,
+}
+
 /// The readings in a v1 array or a v3 `{"result": [...]}` answer.
 pub fn parse_entries(body: &[u8]) -> Result<Vec<Entry>, String> {
+    Ok(parse_page(body)?.entries)
+}
+
+/// [`parse_entries`], with the page's size and date bounds.
+pub fn parse_page(body: &[u8]) -> Result<EntryPage, String> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "nightscout: the answer is not JSON".to_string())?;
     let items = match &v {
         Value::Array(a) => a,
@@ -85,7 +101,8 @@ pub fn parse_entries(body: &[u8]) -> Result<Vec<Entry>, String> {
         },
         _ => return Err("nightscout: the answer has no entries".into()),
     };
-    Ok(items
+    let dates = || items.iter().filter_map(|e| e.get("date").and_then(Value::as_i64));
+    let entries = items
         .iter()
         .filter(|e| e.get("type").and_then(Value::as_str).is_none_or(|t| t == "sgv"))
         .filter_map(|e| {
@@ -102,7 +119,19 @@ pub fn parse_entries(body: &[u8]) -> Result<Vec<Entry>, String> {
                 utc_offset,
             })
         })
-        .collect())
+        .collect();
+    Ok(EntryPage {
+        entries,
+        raw: items.len(),
+        oldest: dates().min(),
+        newest: dates().max(),
+    })
+}
+
+/// A full page whose dates cannot move the read on: the rest of the range is unread, so the run fails
+/// and the cursor stays where it was.
+fn stuck() -> JobError {
+    fail("nightscout: a full page of entries did not move the read on; the cursor stays and the next run reads again")
 }
 
 fn endpoint(base: &str, path: &str, query: &[(&str, String)]) -> Result<String, JobError> {
@@ -148,13 +177,15 @@ async fn fetch_v1(cfg: &Config, token: Option<&SecretString>, since_ms: i64) -> 
         }
         let url = endpoint(&cfg.base_url, "/api/v1/entries/sgv.json", &q)?;
         let page = fetch(&url, &egress, &[("accept", "application/json")]).await?;
-        let raw: usize = serde_json::from_slice::<Vec<Value>>(&page.body).map_or(0, |a| a.len());
-        let entries = parse_entries(&page.body).map_err(fail)?;
-        let oldest = entries.iter().map(|e| e.date_ms).min();
-        all.extend(entries);
-        match oldest {
-            Some(o) if raw >= PAGE => upper = Some(o),
-            _ => return Ok(all),
+        let page = parse_page(&page.body).map_err(fail)?;
+        all.extend(page.entries);
+        if page.raw < PAGE {
+            return Ok(all);
+        }
+        // newest first: the next page ends before this one's oldest entry, reading or not
+        match page.oldest {
+            Some(o) if upper.is_none_or(|u| o < u) => upper = Some(o),
+            _ => return Err(stuck()),
         }
     }
     Err(JobError::permanent(format!(
@@ -193,16 +224,15 @@ async fn fetch_v3(cfg: &Config, token: Option<&SecretString>, since_ms: i64) -> 
             &[("accept", "application/json"), ("authorization", &bearer)],
         )
         .await?;
-        let raw: usize = serde_json::from_slice::<Value>(&page.body)
-            .ok()
-            .and_then(|v| v.get("result").and_then(Value::as_array).map(Vec::len))
-            .unwrap_or(0);
-        let entries = parse_entries(&page.body).map_err(fail)?;
-        let newest = entries.iter().map(|e| e.date_ms).max();
-        all.extend(entries);
-        match newest {
-            Some(n) if raw >= PAGE && n > cursor => cursor = n,
-            _ => return Ok(all),
+        let page = parse_page(&page.body).map_err(fail)?;
+        all.extend(page.entries);
+        if page.raw < PAGE {
+            return Ok(all);
+        }
+        // oldest first: the next page starts after this one's newest entry, reading or not
+        match page.newest {
+            Some(n) if n > cursor => cursor = n,
+            _ => return Err(stuck()),
         }
     }
     Err(JobError::permanent(format!(

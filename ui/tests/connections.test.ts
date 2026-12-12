@@ -15,10 +15,12 @@ import {
 	daysLeft,
 	endedVendors,
 	FIRST_PULL_EVERY,
+	grantSoon,
 	FIRST_PULL_TRIES,
 	latestReviewTotal,
 	refreshUntilFirstPull,
 	renewsItself,
+	runState,
 	runWords,
 	shownConnections,
 	statusWord,
@@ -85,6 +87,30 @@ test('a grant that ends soon shows before it ends, and one that ended asks for a
 	assert.equal(connectionState(conn({ grant_expires_at: null }), NOW), 'ok');
 	// reconsent wins over a short grant
 	assert.equal(connectionState(conn({ grant_expires_at: inDays(2), reconsent_needed_at: inDays(-0.1) }), NOW), 'reconsent');
+});
+
+test('a run that failed shows as Out while the grant only ends soon, and the grant still says so', () => {
+	const failed = { consecutive_failures: 1, last_run_status: 'error' as const, last_success_at: inDays(-1), last_error_at: inDays(-0.1), last_error: 'vendor_unreachable' };
+	const both = conn({ ...failed, grant_expires_at: inDays(6) });
+	assert.equal(connectionState(both, NOW), 'out');
+	assert.equal(statusWord(connectionState(both, NOW)), 'out');
+	assert.equal(grantSoon(both, NOW), true);
+	// a partial run under a grant ending soon: the card names both
+	const partial = conn({ last_run_status: 'partial', last_run_problems: 2, grant_expires_at: inDays(6) });
+	assert.equal(connectionState(partial, NOW), 'grant_soon');
+	assert.equal(runState(partial, NOW), 'partial');
+	// once the runs recover, only the grant is left
+	assert.equal(connectionState(conn({ grant_expires_at: inDays(6) }), NOW), 'grant_soon');
+	assert.equal(grantSoon(conn({ grant_expires_at: inDays(-1) }), NOW), false);
+});
+
+test('the ended-vendor text says when the other Open Wearables vendors failed too', () => {
+	for (const [lang, words] of Object.entries(dict)) {
+		for (const key of ['con_st_ow_ended_others_failed', 'con_st_ow_ended_any_others_failed']) {
+			assert.ok((words as Record<string, string>)[key], `${lang} ${key}`);
+		}
+		assert.ok((words as Record<string, string>).con_st_ow_ended_others_failed.includes('{vendors}'), lang);
+	}
 });
 
 test('the run states read as the five status words', () => {

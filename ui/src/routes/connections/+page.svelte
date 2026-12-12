@@ -27,6 +27,8 @@
 		connectionState,
 		connectorErrorKey,
 		daysLeft,
+		grantSoon,
+		runState,
 		refreshUntilFirstPull,
 		renewsItself,
 		endedVendors,
@@ -205,7 +207,9 @@
 				// the operator can reconnect it in the sidecar, so there is no Reconnect here.
 				if (r.kind === 'openwearables') {
 					const vendors = endedVendors(r).map(vendorName);
-					return { text: vendors.length ? tf('con_st_ow_ended', { vendors: vendors.join(', ') }) : t('con_st_ow_ended_any'), tone: 'var(--out)' };
+					// the last run failed for every other vendor too: they do not keep syncing
+					const others = r.last_run_status === 'error' ? '_others_failed' : '';
+					return { text: vendors.length ? tf('con_st_ow_ended' + others, { vendors: vendors.join(', ') }) : t('con_st_ow_ended_any' + others), tone: 'var(--out)' };
 				}
 				return { text: t('con_st_reconsent'), tone: 'var(--out)' };
 			}
@@ -218,6 +222,9 @@
 				return canReconnect(r) ? { text: t('con_st_off'), tone: 'var(--dim)' } : null;
 			case 'stale':
 				return { text: t('fu_stale_d'), tone: 'var(--stale)' };
+			case 'out':
+				// a failed run outranks the grant, but the grant still ends soon
+				return grantSoon(r, now) ? { text: tp('con_st_grant_soon', n, { date: day(r.grant_expires_at) }), tone: 'var(--watch)' } : null;
 			default:
 				return null;
 		}
@@ -265,6 +272,7 @@
 			{@const left = daysLeft(r.grant_expires_at, now)}
 			{@const lastErr = r.last_error ? (runText(r.last_error) ?? errText(new Error(r.last_error))) : ''}
 			{@const problem = r.last_run_problem ? runText(r.last_run_problem) : null}
+			{@const run = runState(r, now)}
 			<article class="card conn" class:just={connectedId === r.id} aria-labelledby="con-{r.id}" data-state={s}>
 				<div class="hd">
 					<div style="min-width:0">
@@ -298,9 +306,9 @@
 					{/if}
 				</dl>
 				{#if line}<div class="note state" role="status" style="color:{line.tone}">{line.text}</div>{/if}
-				{#if s === 'out' && r.last_error}
+				{#if (run === 'out' || r.last_run_status === 'error') && r.last_error}
 					<div class="err" role="status">⚠ {tp('fu_failed_n', r.consecutive_failures)} {afterColon(lastErr, i18n.lang)}</div>
-				{:else if s === 'partial'}
+				{:else if run === 'partial'}
 					<div class="note" role="status" style="color:var(--watch);overflow-wrap:anywhere">⚠ {tp('fu_partial_n', r.last_run_problems ?? 0)} {#if problem}{problem}{:else if r.last_run_problem}<span class="mono">{r.last_run_problem}</span>{/if}</div>
 				{/if}
 				{#if r.open_gaps}
