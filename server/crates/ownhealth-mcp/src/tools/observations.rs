@@ -472,17 +472,22 @@ fn slug_of(name: &str) -> String {
         .to_string()
 }
 
-/// One read of a profile's observations for an answer: every row the store held at the answer's
+/// One read of a profile's observations for an answer: rows in the requested window at the answer's
 /// as_of, with lifecycle and cutoff applied once. Which groups a query names, the rows the caller
 /// may see, the counts it may not, the resolution shown and the statistics all come from these
 /// rows, so no part of an answer reads a retracted, later or withheld row another part leaves out.
-async fn known_rows(call: &mut Call<'_>) -> ToolResult<Vec<Observation>> {
+async fn known_rows(call: &mut Call<'_>, window: Days) -> ToolResult<Vec<Observation>> {
     let pid = call.profile_id()?;
+    let (since, until) = window.instants();
     let q = ObservationQuery {
+        since,
+        until,
         as_of: call.as_of.at_utc(),
         ..ObservationQuery::default()
     };
-    Ok(list_observations(&mut *call.conn, pid, &q).await?)
+    let mut rows = list_observations(&mut *call.conn, pid, &q).await?;
+    rows.retain(|r| window.contains(r.local_date()));
+    Ok(rows)
 }
 
 /// The alias groups a query or a LOINC code names among `known` (the rows of [`known_rows`]), how
@@ -576,20 +581,19 @@ impl Visible {
     }
 }
 
-/// The rows of `groups` among `known` in `days` and `categories`, split by what the caller's scopes
+/// The rows of `groups` among `known` in `categories`, split by what the caller's scopes
 /// and sensitivity allow.
 fn visible_rows(
     call: &Call<'_>,
-    known: &[Observation],
+    known: Vec<Observation>,
     groups: &BTreeSet<String>,
-    days: Days,
     categories: &[&str],
 ) -> ToolResult<Visible> {
     let mut rows = Vec::new();
     let mut sensitive = 0i64;
     let mut by_scope: BTreeSet<String> = BTreeSet::new();
     for r in known {
-        if !groups.contains(&r.alias_group) || !days.contains(r.local_date()) {
+        if !groups.contains(&r.alias_group) {
             continue;
         }
         let cat = obs_category(&r.category);
@@ -605,7 +609,7 @@ fn visible_rows(
             sensitive += 1;
             continue;
         }
-        rows.push(r.clone());
+        rows.push(r);
     }
     Ok(Visible {
         rows,
@@ -861,14 +865,13 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     let query = call.arg_str("query").map(str::to_string);
     let loinc = call.arg_str("loinc").map(str::to_string);
 
-    let known = known_rows(call).await?;
+    let known = known_rows(call, window).await?;
     let resolution = resolve(call, &known, query.as_deref(), loinc.as_deref()).await?;
-    let visible = visible_rows(call, &known, &resolution.groups, window, &categories)?;
-    drop(known);
+    let visible = visible_rows(call, known, &resolution.groups, &categories)?;
     let mut resolved = resolved_of(call, &resolution, &visible.rows).await?;
     let withheld_rows = visible.any_withheld();
     let Visible {
-        rows: mut rows,
+        mut rows,
         mut withheld,
     } = visible;
     let flagged_only = call.args.get("flagged_only").and_then(Value::as_bool).unwrap_or(false);
@@ -1354,6 +1357,13 @@ fn dec_f64(d: &Decimal) -> f64 {
     d.to_f64().unwrap_or(f64::NAN)
 }
 
+async fn trend_rows(call: &mut Call<'_>, window: Days, code: &str) -> ToolResult<(Resolution, Visible)> {
+    let known = known_rows(call, window).await?;
+    let res = resolve(call, &known, Some(code), None).await?;
+    let visible = visible_rows(call, known, &res.groups, &["lab", "vital"])?;
+    Ok((res, visible))
+}
+
 pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
     let period = call.arg_str("window").unwrap_or("P3Y").to_string();
     let mut resolution = call.arg_str("resolution").unwrap_or("auto").to_string();
@@ -1373,15 +1383,13 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
     } else {
         wearable_metric(call, &code).await?
     };
+    let mut lab_series = None;
     if metric.is_some() && glucose_by_name(&code) {
-        // a lab glucose of that name comes first; the CGM answers only when there is none
-        let known = known_rows(call).await?;
-        let res = resolve(call, &known, Some(&code), None).await?;
-        if !visible_rows(call, &known, &res.groups, window, &["lab", "vital"])?
-            .rows
-            .is_empty()
-        {
+        // A lab glucose of that name takes precedence. Keep the same rows for the answer.
+        let series = trend_rows(call, window, &code).await?;
+        if !series.1.rows.is_empty() {
             metric = None;
+            lab_series = Some(series);
         }
     }
     let mut data = Map::new();
@@ -1470,14 +1478,10 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         add_vendor_terms(&mut w, vendor_terms);
         withheld = Some(w).filter(|w| w.as_object().is_some_and(|m| !m.is_empty()));
     } else {
-        let known = known_rows(call).await?;
-        let res = if is_loinc {
-            resolve(call, &known, None, Some(&code)).await?
-        } else {
-            resolve(call, &known, Some(&code), None).await?
+        let (res, visible) = match lab_series {
+            Some(series) => series,
+            None => trend_rows(call, window, &code).await?,
         };
-        let visible = visible_rows(call, &known, &res.groups, window, &["lab", "vital"])?;
-        drop(known);
         // a trend is one analyte: a name that matched two (a panel name over LDL and HDL) offers the
         // ones the caller sees instead of averaging them into one series
         let analytes: BTreeSet<&str> = visible.rows.iter().map(|r| analyte_of(&r.alias_group)).collect();
@@ -1488,7 +1492,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         let resolved = resolved_of(call, &res, &visible.rows).await?;
         let withheld_rows = visible.any_withheld();
         let Visible {
-            rows: mut rows,
+            mut rows,
             withheld: mut held,
         } = visible;
         let w = &mut held;
@@ -1701,7 +1705,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         let mut stats = stats_follow_points(stats_of(series), &measured, stat_key);
         // as on the HTTP chart: no change when the latest result cannot count in the series (a bound,
         // text or a value in another unit); the change would describe an older pair as the latest
-        if rows.iter().zip(&cans).last().is_some_and(|(r, c)| !contributes(r, c)) {
+        if rows.last().zip(cans.last()).is_some_and(|(r, c)| !contributes(r, c)) {
             stats["last_vs_previous_pct"] = Value::Null;
         }
         let with_canonical = raw_points.iter().filter(|p| p.contains_key("canonical")).count();
