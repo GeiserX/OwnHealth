@@ -4173,6 +4173,7 @@ dependencies = [
  "proc-macro2",
  "regex",
  "reqwest",
+ "rusqlite",
  "rust_decimal",
  "rxing",
  "serde",
