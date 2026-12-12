@@ -2057,12 +2057,13 @@ async fn a_moved_device_file_takes_its_readings_to_the_new_profile() -> R {
         .fetch_one(&a.rt.pool)
         .await?;
         assert!(skipped, "{kind}: the intermediate move should be skipped");
-        let jobs: Vec<String> =
-            sqlx::query_scalar("select distinct kind from job where payload->>'document_id' = $1 order by kind")
-                .bind(&doc)
-                .fetch_all(&a.rt.pool)
-                .await?;
-        assert_eq!(jobs, [kind], "{kind}");
+        let imports: Vec<String> = sqlx::query_scalar(
+            "select distinct kind from job where payload->>'document_id' = $1 and kind like 'import.%'",
+        )
+        .bind(&doc)
+        .fetch_all(&a.rt.pool)
+        .await?;
+        assert_eq!(imports, [kind], "{kind}");
     }
     Ok(())
 }

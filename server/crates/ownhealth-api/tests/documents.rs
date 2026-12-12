@@ -1660,8 +1660,7 @@ async fn smart_health_card(a: &App) -> anyhow::Result<Uuid> {
     Ok(doc)
 }
 
-/// No job reads a card's bundle again (a move re-imports it as a PDF), so a card that added a
-/// relative stays where it is instead of losing the relative on the way.
+/// No job reads a pasted card's bundle again, so the card and its relative stay together.
 #[tokio::test]
 async fn a_card_that_added_a_relative_cannot_move_and_keeps_the_relative() -> R {
     use ownhealth_core::family::{self, MemberIn};
@@ -1702,11 +1701,9 @@ async fn a_card_that_added_a_relative_cannot_move_and_keeps_the_relative() -> R 
     Ok(())
 }
 
-/// Only the card's own local relatives hold it in place. A manual correction that cites the card
-/// belongs to the shared relative, so the card moves and the shared relative keeps its link and its
-/// revisions exactly as they were.
+/// Refusing a pasted card's move leaves a shared relative's manual correction and link intact.
 #[tokio::test]
-async fn a_card_cited_by_a_shared_correction_moves_without_touching_the_shared_relative() -> R {
+async fn refusing_a_pasted_card_move_keeps_the_shared_correction() -> R {
     use ownhealth_core::family::{self, MemberIn};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     let a = app().await?;
@@ -1750,16 +1747,16 @@ async fn a_card_cited_by_a_shared_correction_moves_without_touching_the_shared_r
         json!({"profile": "lucia"}),
     )
     .await?;
-    assert_eq!(resp.status, StatusCode::OK, "{}", resp.json());
+    assert_eq!(resp.status, StatusCode::CONFLICT, "{}", resp.json());
     let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
         .bind(doc)
         .fetch_one(&a.rt.pool)
         .await?;
-    assert_eq!(owner, a.fam.profile("lucia"), "the card moved");
+    assert_eq!(owner, alex, "the card stays on Alex");
     assert_eq!(
         shared(a.rt.pool.clone()).await?,
         before,
-        "the move wrote no shared revision and withdrew no manual link"
+        "the refusal wrote no shared revision and withdrew no manual link"
     );
     let status: String = sqlx::query_scalar("select status from family_member where id = $1")
         .bind(link.id)
@@ -1769,8 +1766,7 @@ async fn a_card_cited_by_a_shared_correction_moves_without_touching_the_shared_r
     Ok(())
 }
 
-/// A card whose relative still waits for review keeps that candidate instead of moving and
-/// dismissing it: the PDF import that runs after a move never queues it again.
+/// A pasted card whose relative still waits for review keeps that candidate.
 #[tokio::test]
 async fn a_card_with_an_open_family_candidate_cannot_move() -> R {
     let a = app().await?;
@@ -1809,9 +1805,9 @@ async fn a_card_with_an_open_family_candidate_cannot_move() -> R {
     Ok(())
 }
 
-/// The lock plan and the export lock agree on what a card is, so a card without relatives moves.
+/// Even without relatives, a pasted card has no replay job. It must never be queued as a PDF.
 #[tokio::test]
-async fn a_card_without_relatives_still_moves() -> R {
+async fn a_pasted_card_without_relatives_cannot_move_as_a_pdf() -> R {
     let a = app().await?;
     let doc = smart_health_card(&a).await?;
     let resp = post(
@@ -1821,12 +1817,17 @@ async fn a_card_without_relatives_still_moves() -> R {
         json!({"profile": "lucia"}),
     )
     .await?;
-    assert_eq!(resp.status, StatusCode::OK, "{}", resp.json());
+    assert_eq!(resp.status, StatusCode::CONFLICT, "{}", resp.json());
     let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
         .bind(doc)
         .fetch_one(&a.rt.pool)
         .await?;
-    assert_eq!(owner, a.fam.profile("lucia"));
+    assert_eq!(owner, a.fam.profile("alex"));
+    let queued: bool = sqlx::query_scalar("select exists (select 1 from job where payload->>'document_id' = $1)")
+        .bind(doc.to_string())
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(!queued);
     Ok(())
 }
 
