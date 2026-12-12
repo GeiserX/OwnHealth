@@ -149,6 +149,23 @@ async fn audits(a: &App, tool: &str) -> anyhow::Result<i64> {
 }
 
 #[tokio::test]
+async fn withdrawal_rechecks_the_reviewed_profile() -> R {
+    let a = app().await?;
+    let doc = imported(&a).await?;
+    let response = post(
+        &a,
+        "alex",
+        &format!("/documents/{doc}/retract"),
+        json!({"profile_id": a.fam.profile("lucia"), "reason": "Synthetic withdrawal"}),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::CONFLICT);
+    let detail = get(&a, "alex", &format!("/documents/{doc}")).await?.json();
+    assert_eq!(detail["status"], "active");
+    Ok(())
+}
+
+#[tokio::test]
 async fn list_search_and_detail() -> R {
     let a = app().await?;
     let doc = imported(&a).await?;

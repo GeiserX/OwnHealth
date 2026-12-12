@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { reviewed, belongsTo } from '#lib/logic/reviewed';
 	// Mockup screen #import-review: inbox tiles, upload, and the split view (document page with the
 	// extracted rows boxed on the left, the rows waiting for a person on the right).
 	import '#lib/components/pages2/pages2.css';
@@ -50,6 +49,7 @@
 	import GarminResult from '#lib/components/pages2/GarminResult.svelte';
 	import { exportSummary } from '#lib/logic/garmin_import';
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
+	import { reviewed, belongsTo } from '#lib/logic/reviewed';
 	import { day, fileSize, plain } from '#lib/components/pages2/fmt';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { app, currentProfile, setProfile } from '#lib/state/app.svelte';
@@ -207,7 +207,7 @@
 	// The select always holds the open document, also one with no rows left (a scan, a link from MCP).
 	const docOptions = $derived.by(() => {
 		if (!docId || docsWithRows.some((d) => d.id === docId)) return docsWithRows;
-		const d = (queue.data?.docs ?? []).find((x) => x.id === docId);
+		const d = documentSummary(docId);
 		return d ? [...docsWithRows, d] : docsWithRows;
 	});
 	// A link to a scan waiting for values opens its entry form once.
@@ -401,7 +401,7 @@
 		const id = command.target;
 		const name = docName(id) || (doc.data ? plain(doc.data.filename) : '');
 		await act(async () => {
-			await retractDocument(id, command.fields.reason);
+			await retractDocument(id, command.fields.reason, command.profile);
 			if (command.profile !== prof?.id || command.target !== docId) return;
 			rejectingDoc = false;
 			docReason = '';
@@ -603,11 +603,11 @@
 
 {#if queue.error}
 	<NotReady error={queue.error} onretry={load} />
-{:else if queue.loading && !queue.data}
-	<div class="empty">{t('loading')}</div>
 {:else if owner}
 	{@const target = owner}
 	<button class="btn" onclick={() => { followingLink = true; setProfile(target.slug); }}>{t('i2_doc')} · {target.display_name}</button>
+{:else if queue.loading && !queue.data}
+	<div class="empty">{t('loading')}</div>
 {:else if !docId}
 	<div class="card"><div class="empty">{items.length ? t('i2_no_doc_rows') : t('i2_queue_empty')} <a href="/documents">{t('i2_docs_link')}</a></div></div>
 {:else}

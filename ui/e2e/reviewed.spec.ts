@@ -21,7 +21,7 @@ test('07 changing profile clears pinned preview parameters', async ({page}) => {
 	await expect(page.locator('.dochd')).toContainText('Synthetic A.pdf');
 	await page.getByRole('button',{name:'Lucía Rivera',exact:true}).click();
 	await expect(page).not.toHaveURL(/[?&](doc|page|item)=/);
-	await expect(page.locator('.dochd')).not.toContainText('Synthetic A.pdf');
+	await expect(page.locator('.dochd').filter({hasText:'Synthetic A.pdf'})).toHaveCount(0);
 });
 
 test('06 and 44 bulk acceptance submits the displayed candidates as one transaction', async ({page}) => {

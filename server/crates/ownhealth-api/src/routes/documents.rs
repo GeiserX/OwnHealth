@@ -965,7 +965,14 @@ async fn retract(
     let reason = body_str(&mut e, &body, "reason");
     e.done()?;
     let mut tx = rt.pool.begin().await?;
-    let result = retract_document(&mut tx, &principal, document_id, reason.as_deref().unwrap_or_default()).await?;
+    let result = retract_reviewed(
+        &mut tx,
+        &principal,
+        document_id,
+        reason.as_deref().unwrap_or_default(),
+        body.get("profile_id"),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(result))
 }
@@ -977,11 +984,24 @@ pub async fn retract_document(
     document_id: Uuid,
     reason: &str,
 ) -> R<Value> {
+    retract_reviewed(conn, principal, document_id, reason, None).await
+}
+
+async fn retract_reviewed(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    document_id: Uuid,
+    reason: &str,
+    expected: Option<&Value>,
+) -> R<Value> {
     // As in assign: lock the FHIR or export profile first, then the export key and document row.
     // Read the owner under those locks so a concurrent move is authorized on its new profile.
     ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
     let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
     doc.may_change("write", "change this profile")?;
+    if expected.is_some_and(|id| *id != json!(doc.perm.profile.id)) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "review_changed", "The document changed profile.").into());
+    }
     let reason = ownhealth_core::documents::document_reason(reason)
         .map_err(|error| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad_input", error.to_string()))?;
     if doc.str("status") == Some("retracted") {

@@ -2283,6 +2283,7 @@ export const it: Table = {
 	ice_closed: "La tessera di emergenza richiede l'accesso al riepilogo e ai dati clinici di questo profilo.",
 	ice_contact: "Inserisci un nome e un numero di telefono valido per ogni contatto.",
 	ice_changed: "I dati sono cambiati. Controlla l’elenco prima di creare la tessera.",
+	err_review_changed: "La selezione è cambiata. Nessuna riga salvata. Controlla la selezione attuale.",
 	ice_picks: "L'elenco dei dati sensibili disponibili è cambiato. Controlla la tua selezione.",
 	ice_full: "Le informazioni di emergenza sono troppo lunghe per un codice QR formato tessera. Togli la spunta ad alcuni dati in Sulla tessera e riprova.",
 	ice_sharing_off: "La condivisione online è spenta su questa istanza.",

@@ -2283,6 +2283,7 @@ export const pt: Table = {
 	ice_closed: "O cartão de emergência precisa de acesso ao resumo e aos registos deste perfil.",
 	ice_contact: "Introduz um nome e um número de telefone válido para cada contacto.",
 	ice_changed: "Os dados mudaram. Revê a lista antes de criares o cartão.",
+	err_review_changed: "A seleção mudou. Nenhuma linha foi guardada. Revê a seleção atual.",
 	ice_picks: "A lista de dados sensíveis disponíveis mudou. Revê a tua seleção.",
 	ice_full: "A informação de emergência é demasiado longa para um QR do tamanho de um cartão. Desmarca alguns dados em No cartão e tenta de novo.",
 	ice_sharing_off: "A partilha online está desligada nesta instância.",

@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { reviewed } from '#lib/logic/reviewed';
 	import { appForm } from '#lib/actions/appForm';
 	import { onMount } from 'svelte';
 	import { ApiError, get, p, post } from '#lib/api/core';
@@ -9,6 +8,7 @@
 	import { tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS, type Lang } from '#lib/i18n/langs';
+	import { reviewed } from '#lib/logic/reviewed';
 	import { iceUntil, utcMidnights } from '#lib/logic/ice';
 
 	let { slug }: { slug: string } = $props();
@@ -103,28 +103,30 @@
 	async function issue() {
 		problem = '';
 		pending = true;
-		const command = reviewed({ profile: slug, target: 'ice', fields: {
+		const body = {
 			reviewed_ids: options?.items.map(i => i.id) ?? [],
 			lang, days, online, sensitive_ids: [...selected], left_out: [...leftOut],
 			contacts: contacts.filter((c) => c.name.trim() || c.phone.trim()).map((c) => ({ name: c.name.trim(), phone: c.phone.trim() }))
-		} });
+		};
+		const command = reviewed({ profile: slug, target: 'ice', fields: body });
 		try {
 			const made = await withStepUp(() => post<Files>(`${p(command.profile)}/ice`, command.fields));
 			if (!mounted) return;
 			clearFiles();
-			changed = [];
 			files = {
 				pdf: urlFor(made.pdf, 'application/pdf'),
 				png: urlFor(made.png, 'image/png'),
 				expires_at: made.expires_at
 			};
 			// the button that had focus is disabled while it works: move focus to the result
+			changed = [];
 			pending = false;
 			await tick();
 			ready?.focus();
 		} catch (e) {
 			if (!mounted || (e instanceof ApiError && e.code === 'step_up_required')) return;
-			if (e instanceof ApiError && ['ice_picks', 'ice_changed'].includes(e.code)) await readOptions(true);
+			if (e instanceof ApiError && e.code === 'ice_picks') await readOptions();
+			if (e instanceof ApiError && e.code === 'ice_changed') await readOptions(true);
 			problem = errorKey(e);
 			// too long: the list where records can be left out
 			if (problem === 'ice_full') shownOpen = true;

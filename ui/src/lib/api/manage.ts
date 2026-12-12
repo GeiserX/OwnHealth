@@ -130,7 +130,7 @@ export const lookupVariant = (profile: string, rsid: string) => get<Record<strin
 export const getDrugCheckView = (profile: string, drug: string, lang?: string) =>
 	get<DrugCheckView>(`${p(profile)}/drug-check`, { drug, lang });
 
-export const retractDocument = (id: Uuid, reason: string) => post<{ document_id: Uuid; status: 'retracted' }>(`/documents/${id}/retract`, { reason });
+export const retractDocument = (id: Uuid, reason: string, profile_id?: Uuid) => post<{ document_id: Uuid; status: 'retracted' }>(`/documents/${id}/retract`, { reason, profile_id });
 export const addAlias = (body: { profile: string; alias: string; alias_group: string; lang?: string; loinc?: string | null; unit?: string | null }) =>
 	post<{ id: Uuid; alias_group: string; rederived: number }>('/aliases', body);
 
