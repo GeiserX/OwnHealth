@@ -1079,7 +1079,7 @@ impl Run<'_> {
         let pid = self.profile.id;
         // A health log kind marked on a type mapped below (a symptom episode as an Observation).
         if ownhealth_core::health_log::kind_for_fhir(r).is_some_and(|k| k.fhir_marker.is_some()) {
-            return mapping::health_log(r);
+            return mapping::health_log(r, None);
         }
         match e.rtype() {
             "Observation" => Some(mapping::observation(r)),
@@ -1099,7 +1099,11 @@ impl Run<'_> {
                 }))
             }
             "FamilyMemberHistory" => Some(mapping::family_member_history(r, pid)),
-            _ => mapping::health_log(r),
+            "MedicationAdministration" if by_reference(r) => {
+                let med = self.resolve_medication(e, r["medicationReference"]["reference"].as_str());
+                mapping::health_log(r, med)
+            }
+            _ => mapping::health_log(r, None),
         }
     }
 
@@ -1397,7 +1401,7 @@ impl Run<'_> {
             table: spec.table,
             tail,
             resource: &e.resource,
-            medicine: None,
+            medicine: dose_identity(&e.resource, &fields),
         };
         let (skip, previous) = self.dedupe(conn, &identity, &mut checks).await?;
         if skip {
@@ -1466,6 +1470,13 @@ impl Run<'_> {
     }
 }
 
+fn dose_identity<'a>(resource: &Value, fields: &'a Map<String, Value>) -> Option<(&'a str, Option<&'a str>)> {
+    if resource["resourceType"] == "MedicationAdministration" && by_reference(resource) {
+        return fields.get("medicine")?.as_str().map(|name| (name, None));
+    }
+    None
+}
+
 /// A held health log record becomes a record: the reviewer's edits are field changes.
 async fn accept_log_item(
     conn: &mut PgConnection,
@@ -1494,7 +1505,7 @@ async fn accept_log_item(
     let original = fields.clone();
     if let Some(Value::Object(e)) = edits {
         // Local identifiers from an untrusted bundle or review edit cannot set a profile link.
-        if spec.links().any(|(key, _)| e.contains_key(key)) {
+        if spec.link_fields().iter().any(|link| e.contains_key(link.root())) {
             return Err(Error::Review("Add links from the health log after import.".into()));
         }
         fields.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -1507,7 +1518,7 @@ async fn accept_log_item(
         user_id,
         spec.table,
         received.as_ref(),
-        None,
+        received.as_ref().and_then(|r| dose_identity(r, &original)),
         original != fields,
     )
     .await?;
@@ -1522,6 +1533,15 @@ async fn accept_log_item(
                 .await?
                 .ok_or_else(|| Error::Review("The earlier version is no longer available.".into()))?;
             labels.extend(log::row_labels(&previous));
+            // A local retraction is final for that version. Only explicit approval can
+            // restore the newly received administration as a separate record.
+            if previous["status"] == "retracted" {
+                return Ok(vec![
+                    log::add(conn, spec, profile_id, &fields, &labels, &src, &opts)
+                        .await?
+                        .id,
+                ]);
+            }
             log::correct(
                 conn,
                 spec,
@@ -1624,7 +1644,7 @@ pub(crate) fn fhir_id(s: &str) -> bool {
 pub(crate) fn by_reference(r: &Value) -> bool {
     matches!(
         r.get("resourceType").and_then(Value::as_str),
-        Some("MedicationStatement" | "MedicationRequest")
+        Some("MedicationStatement" | "MedicationRequest" | "MedicationAdministration")
     ) && r.get("medicationCodeableConcept").is_none_or(Value::is_null)
         && truthy(r.get("medicationReference"))
 }

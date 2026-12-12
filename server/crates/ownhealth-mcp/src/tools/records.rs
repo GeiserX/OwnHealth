@@ -90,6 +90,7 @@ pub fn data_schema() -> Value {
                         "recorded_at": {"type": "string"},
                         "fields": {"type": "object"},
                         "src": v2::src_schema(),
+                        "based_on": {"type": "array", "items": v2::src_schema()},
                     },
                     "additionalProperties": false,
                 },

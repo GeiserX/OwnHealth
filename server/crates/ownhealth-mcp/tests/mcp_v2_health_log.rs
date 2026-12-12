@@ -190,3 +190,211 @@ async fn a_dose_of_a_private_course_is_hidden_from_a_token_without_read_sensitiv
     assert!(doses(&narrow).await?.is_empty(), "the dose inherits its course's label");
     Ok(())
 }
+
+async fn log_dose(w: &World, linked: Uuid) -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let mut conn = w.conn().await?;
+    let raw = json!({"course_id":linked,"dose_state":"taken","occurred_at":"2026-03-02T08:00:00Z"});
+    log::add(
+        &mut conn,
+        kinds::DOSE_EVENT,
+        w.pid("alex"),
+        raw.as_object().context("dose")?,
+        &[],
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withheld_course_source_hides_the_whole_dose() -> R {
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    let med = RecordIn::from_json(
+        "medication",
+        json!({"profile_id": w.pid("alex"), "name":"Synthetic withheld"}),
+    )?;
+    let src = SrcIn {
+        import_ref: Some("oura:synthetic".into()),
+        ..SrcIn::new("device")
+    };
+    let hidden = add_record(&mut conn, &med, &SrcRef::New(src), RecordOptions::new("import")).await?;
+    let mcp = w.connect(&w.tok_scopes(scopes(&["read:records"])).await?).await?;
+    let meds = mcp
+        .call("list_records", json!({"profile":"alex", "kind":"medication"}))
+        .await?
+        .ok();
+    assert_eq!(meds["data"]["records"], json!([]), "{meds}");
+    log_dose(&w, hidden.id).await?;
+    assert!(
+        doses(&mcp).await?.is_empty(),
+        "copied medicine and event must both be withheld"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn later_course_labels_protect_existing_doses_and_pending_proposals() -> R {
+    let w = world().await?;
+    let v1 = course(&w, "Synthetic course", &[]).await?;
+    log_dose(&w, v1).await?;
+    let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    let rows = doses(&narrow).await?;
+    assert_eq!(rows.len(), 1);
+    let pending = proposed(
+        &narrow,
+        json!({"profile":"alex", "request_id":Uuid::new_v4(), "record_kind":"dose_event",
+        "op":"correct", "target":{"id":rows[0]["id"],"version":rows[0]["version"]},
+        "reason":"time", "fields":{"occurred_at":"2026-03-02T08:15:00Z"}}),
+    )
+    .await?;
+    let mut conn = w.conn().await?;
+    let src = SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
+    let mut current = v1;
+    for labels in [vec![], vec!["mental_health"]] {
+        let med = RecordIn::from_json(
+            "medication",
+            json!({"profile_id":w.pid("alex"),"name":"Synthetic course",
+            "sensitivity":labels}),
+        )?;
+        current = ownhealth_core::records::supersede_record(&mut conn, current, &med, &src, "person", "updated")
+            .await?
+            .id;
+    }
+    assert!(
+        doses(&narrow).await?.is_empty(),
+        "live labels apply across multiple successors"
+    );
+    let full = w.connect(&w.token(Tok::default()).await?).await?;
+    let rows = doses(&full).await?;
+    assert_eq!(rows[0]["fields"]["sensitivity"], json!(["mental_health"]));
+    assert!(accept(&w, pending).await.is_err(), "proposer lost access");
+    Ok(())
+}
+
+#[tokio::test]
+async fn proposals_validate_course_copies_before_review() -> R {
+    let w = world().await?;
+    let linked = course(&w, &"x".repeat(501), &[]).await?;
+    let full = w.connect(&w.token(Tok::default()).await?).await?;
+    let mut draft = json!({"profile":"alex","request_id":Uuid::new_v4(),"op":"add","record_kind":"dose_event",
+        "fields":{"course_id":linked,"dose_state":"taken","occurred_at":"2026-03-02T08:00:00Z"}});
+    let err = full.call("propose_change", draft.clone()).await?.err();
+    assert!(
+        err.to_string().contains("medicine") && err.to_string().contains("500"),
+        "{err}"
+    );
+    draft["request_id"] = json!(Uuid::new_v4());
+    draft["fields"]["medicine"] = json!("Synthetic short name");
+    accept(&w, proposed(&full, draft).await?).await?;
+    assert_eq!(
+        doses(&full).await?[0]["fields"]["medicine"]["text"],
+        "Synthetic short name"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn proposal_evidence_protects_doses_citations_and_manual_corrections() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    let pid = w.pid("alex");
+    let proof = add_obs(
+        &mut conn,
+        pid,
+        obs("Synthetic value", "1", None, "synthetic", None, "2026-03-02").sensitive("mental_health"),
+        None,
+    )
+    .await?;
+    let full = w.connect(&w.token(Tok::default()).await?).await?;
+    let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    let draft = json!({"profile":"alex","request_id":Uuid::new_v4(),"op":"add","record_kind":"dose_event","based_on":[proof],
+        "fields":{"medicine":"Synthetic dose","dose_state":"taken","occurred_at":"2026-03-02T08:00:00Z","note":"Synthetic private note"}});
+    let ids = accept(&w, proposed(&full, draft).await?).await?;
+    let rows = doses(&full).await?;
+    assert_eq!(rows[0]["based_on"], json!([proof]));
+    let source = json!({"src_id":rows[0]["src"]});
+    let detail = full.call("get_source", source.clone()).await?.ok();
+    assert_eq!(detail["data"]["printed"]["name"]["text"], "Synthetic dose", "{detail}");
+    assert!(doses(&narrow).await?.is_empty());
+    assert_eq!(narrow.call("get_source", source).await?.err()["code"], "unknown");
+    let src = SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
+    let opts = WriteOptions::new("person", true);
+    log::correct(
+        &mut conn,
+        kinds::DOSE_EVENT,
+        pid,
+        ids[0],
+        json!({"route":"oral"}).as_object().context("patch")?,
+        None,
+        &src,
+        &opts,
+        "route",
+    )
+    .await?;
+    assert!(doses(&narrow).await?.is_empty());
+    let rows = doses(&full).await?;
+    assert!(
+        rows[0]["based_on"]
+            .as_array()
+            .context("sources")?
+            .contains(&json!(proof))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sensitive_counts_exclude_an_unreadable_import_even_after_a_manual_edit() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    let pid = w.pid("alex");
+    let bytes = b"Synthetic import";
+    let sha = w.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
+    let doc = NewDocument::upload(w.family.household_id, Some(pid), &sha, "text/plain", bytes.len() as i64);
+    let doc = create_document(&mut conn, &doc).await?.id;
+    sqlx::query("update document set doc_type='other',flags='{\"sensitive\":true}' where id=$1")
+        .bind(doc)
+        .execute(&mut *conn)
+        .await?;
+    let imported = SrcRef::New(SrcIn {
+        profile_id: Some(pid),
+        document_id: Some(doc),
+        import_ref: Some("bundle/MedicationAdministration/dose".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    let src = SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
+    let opts = WriteOptions::new("person", true);
+    let spec = kinds::DOSE_EVENT;
+    let raw = json!({"medicine":"Synthetic dose","dose_state":"taken","occurred_at":"2026-03-02T08:00:00Z"});
+    let fields = raw.as_object().context("dose")?;
+    let dose = log::add(&mut conn, spec, pid, fields, &[], &imported, &opts).await?;
+    log::correct(
+        &mut conn,
+        spec,
+        pid,
+        dose.id,
+        json!({"note":"edited"}).as_object().context("patch")?,
+        None,
+        &src,
+        &opts,
+        "note",
+    )
+    .await?;
+    log::add(&mut conn, spec, pid, fields, &["mental_health".into()], &src, &opts).await?;
+    let public = log::add(&mut conn, spec, pid, fields, &[], &src, &opts).await?;
+    let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    let ans = narrow
+        .call("list_records", json!({"profile":"alex","kind":"dose_event"}))
+        .await?
+        .ok();
+    assert_eq!(ans["data"]["records"].as_array().context("records")?.len(), 1, "{ans}");
+    assert_eq!(ans["data"]["records"][0]["id"], json!(public.id));
+    assert_eq!(ans["withheld"]["sensitive"], 1, "{ans}");
+    Ok(())
+}

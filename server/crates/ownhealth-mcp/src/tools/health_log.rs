@@ -274,35 +274,50 @@ pub async fn list(call: &mut Call<'_>, spec: Spec) -> ToolResult<Answer> {
         .transpose()
         .map_err(|_| v2::bad_cursor())?;
     let perm = call.perm()?.clone();
-    let include_sensitive = perm.may_read_sensitive("read:records");
     let sql = format!(
-        "select to_jsonb(t.*) as data, coalesce(t.effective_at, t.recorded_at) as when_at, \
-         case when t.superseded_at > $2 then 'current' else t.status end as lifecycle, s.kind as src_kind \
-         from {table} t join src s on s.id = t.src_id \
-         where t.profile_id = $1 and t.recorded_at <= $2 and t.status <> 'provisional' \
-         and ($3 or cardinality(t.sensitivity) = 0)",
+        "select {row} as data, coalesce(t.effective_at, t.recorded_at) as when_at,
+         case when t.superseded_at > $2 then 'current' else t.status end as lifecycle, s.kind as src_kind
+         from {table} t join src s on s.id = t.src_id
+         where t.profile_id = $1 and t.recorded_at <= $2 and t.status <> 'provisional'",
+        row = spec.row_sql("t"),
         table = spec.table
     );
-    let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(sql))
+    let mut rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(sql))
         .bind(perm.profile.id)
         .bind(call.as_of.at_utc())
-        .bind(include_sensitive)
         .fetch_all(&mut *call.conn)
         .await?;
 
     let policy = call.gate()?;
-    let mut visible = HashMap::new();
-    for (name, target) in spec.links() {
-        let ids: Vec<Uuid> = rows.iter().filter_map(|r| link_of(&r.data, name)).collect();
-        let shown = visible_links(&mut *call.conn, &perm, policy, target, &ids, call.as_of.at_utc()).await?;
-        visible.insert(name, (target, shown));
+    let secret = &call.rt.settings.secret_key;
+    let sources: Vec<_> = rows.iter().filter_map(|r| change::record_source(&r.data)).collect();
+    let mut evidence: HashMap<String, Vec<String>> = HashMap::new();
+    for (root, src) in gate::inherited_sources(call.conn, &sources).await? {
+        evidence.entry(root).or_default().push(src);
+    }
+    for link in spec.link_fields() {
+        let ids: Vec<_> = rows.iter().flat_map(|r| link.ids(&r.data)).collect();
+        let shown = visible_links(call.conn, &perm, policy, link.target, &ids, call.as_of.at_utc()).await?;
+        for row in &mut rows {
+            for item in link.containers_mut(&mut row.data) {
+                let id = link_of(item, link.name);
+                item.shift_remove(link.name);
+                if let Some(id) = id.filter(|id| shown.contains(id))
+                    && let Some(kind) = link.target.mcp_kind
+                {
+                    item.insert(
+                        link.name.into(),
+                        json!(v2::record_handle(secret, call.principal, kind, id)),
+                    );
+                }
+            }
+        }
     }
 
-    let secret = &call.rt.settings.secret_key;
     let mut records = Vec::with_capacity(rows.len());
     let mut backing = HashMap::new();
     for row in rows {
-        let data = &log::stored_fields(spec, row.data.0.clone());
+        let data = &log::stored_fields(spec, row.data.0);
         let Some(id) = link_of(data, "id") else { continue };
         let origin = source::origin_for_kind(Some(&row.src_kind));
         let mut fields = Map::new();
@@ -310,18 +325,6 @@ pub async fn list(call: &mut Call<'_>, spec: Spec) -> ToolResult<Answer> {
             let Some(value) = data.get(field.name).filter(|v| !v.is_null()) else {
                 continue;
             };
-            if let Some((target, shown)) = visible.get(field.name) {
-                let (Some(link), Some(mcp_kind)) = (link_of(data, field.name), target.mcp_kind) else {
-                    continue;
-                };
-                if shown.contains(&link) {
-                    fields.insert(
-                        field.name.into(),
-                        json!(v2::record_handle(secret, call.principal, mcp_kind, link)),
-                    );
-                }
-                continue;
-            }
             fields.insert(field.name.into(), wire_value(field, value, origin)?);
         }
         fields.insert(
@@ -347,12 +350,22 @@ pub async fn list(call: &mut Call<'_>, spec: Spec) -> ToolResult<Answer> {
         {
             view["effective_at"] = json!(at.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Micros, true));
         }
+        if let Some(src) = view["src"].as_str()
+            && let Some(based_on) = evidence.get(src)
+        {
+            // A profile citation is bound to the proposing token. Reissue it for this
+            // reader only after the source gate checks the inherited summary scope.
+            view["based_on"] = json!(
+                based_on
+                    .iter()
+                    .filter(|s| !source::is_profile_source(s))
+                    .collect::<Vec<_>>()
+            );
+        }
         backing.insert(handle, (id, row.when_at.date_naive()));
         records.push(view);
     }
 
-    // Hidden sources, like sensitive rows, must not contribute to the visible counts.
-    let (mut records, _) = visible_record_rows(call, records).await?;
     let wanted = call.arg_str("id");
     let lifecycle = call.arg_str("lifecycle").unwrap_or("current");
     records.retain(|row| {
@@ -366,7 +379,23 @@ pub async fn list(call: &mut Call<'_>, spec: Spec) -> ToolResult<Answer> {
                 when < after_when.as_str() || (when == after_when.as_str() && id > after_id.as_str())
             })
     });
-    if wanted.is_some() && records.is_empty() {
+    let lookup = wanted.is_some();
+    // The gate applies live labels and all source restrictions before pagination.
+    // Only count a sensitive match if its file and provider are otherwise readable.
+    let (mut records, withheld) = visible_record_rows(call, records).await?;
+    for row in &mut records {
+        if let Some(sources) = row["src"].as_str().and_then(|id| evidence.get(id))
+            && sources.iter().any(|s| source::is_profile_source(s))
+            && let Some(based_on) = row["based_on"].as_array_mut()
+        {
+            based_on.push(json!(v2::profile_source(
+                &call.rt.settings.secret_key,
+                call.principal,
+                perm.profile.id
+            )));
+        }
+    }
+    if lookup && records.is_empty() {
         return Err(unknown_record().into());
     }
     records.sort_unstable_by(|a, b| {
@@ -391,6 +420,7 @@ pub async fn list(call: &mut Call<'_>, spec: Spec) -> ToolResult<Answer> {
     answer.pageable = Some("records");
     answer.keyset = Some(Keyset { more, key: cursor_key });
     answer.audit_record_handles = audit;
+    answer.withheld = Some(Value::Object(withheld.as_map()));
     answer.prune = false;
     Ok(answer)
 }
@@ -515,13 +545,17 @@ async fn authorize(
         return Err(v2::scope_missing().into());
     }
     target(&mut *conn, ctx, spec, draft).await?;
-    for (name, link) in spec.links() {
-        match fields.and_then(|f| f.get(name)) {
-            None | Some(Value::Null) => {}
-            Some(Value::String(handle)) => {
-                resolve_link_handle(&mut *conn, ctx, link, handle).await?;
+    if let Some(fields) = fields {
+        for link in spec.link_fields() {
+            for item in link.containers(fields) {
+                match item.get(link.name) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(handle)) => {
+                        resolve_link_handle(conn, ctx, link.target, handle).await?;
+                    }
+                    Some(_) => return Err(v2::bad_input().into()),
+                }
             }
-            Some(_) => return Err(v2::bad_input().into()),
         }
     }
     Ok(())
@@ -560,22 +594,24 @@ async fn prepare(
             let Some(value) = row.get(field.name).filter(|v| !v.is_null()) else {
                 continue;
             };
-            if let Ty::Link(link) = field.ty {
-                let Some(linked) = link_of(row, field.name) else {
+            before.insert(field.name.into(), value.clone());
+        }
+        for link in spec.link_fields() {
+            for item in link.containers_mut(&mut before) {
+                let Some(linked) = link_of(item, link.name) else {
                     continue;
                 };
-                links.push((link, linked));
-                if let Some(mcp_kind) = link.mcp_kind
-                    && link_is_visible(&mut *conn, ctx.permission, link, linked).await?
+                item.shift_remove(link.name);
+                links.push((link.target, linked));
+                if let Some(kind) = link.target.mcp_kind
+                    && link_is_visible(conn, ctx.permission, link.target, linked).await?
                 {
-                    before.insert(
-                        field.name.into(),
-                        json!(v2::record_handle(secret, ctx.principal, mcp_kind, linked)),
+                    item.insert(
+                        link.name.into(),
+                        json!(v2::record_handle(secret, ctx.principal, kind, linked)),
                     );
                 }
-                continue;
             }
-            before.insert(field.name.into(), value.clone());
         }
         before.insert(
             "sensitivity".into(),
@@ -595,27 +631,19 @@ async fn prepare(
                 labels = Some(log::clean_labels(&names.ok_or_else(v2::bad_input)?).map_err(field_error)?);
                 continue;
             }
-            let Some(field) = spec.field(key) else {
-                // The engine's message names the field and the allowed ones.
-                log::normalize(spec, &Map::from_iter([(key.clone(), value.clone())]), None).map_err(field_error)?;
-                return Err(v2::bad_input().into());
-            };
-            if let Ty::Link(link) = field.ty {
-                match value {
-                    Value::Null => {
-                        patch.insert(key.clone(), Value::Null);
-                    }
-                    Value::String(handle) => {
-                        let resolved = resolve_link_handle(&mut *conn, ctx, link, handle).await?;
-                        links.push((link, resolved));
-                        sets_link = true;
-                        patch.insert(key.clone(), json!(resolved));
-                    }
-                    _ => return Err(v2::bad_input().into()),
-                }
-                continue;
-            }
             patch.insert(key.clone(), value.clone());
+        }
+        for link in spec.link_fields() {
+            for item in link.containers_mut(&mut patch) {
+                let Some(value) = item.get_mut(link.name).filter(|v| !v.is_null()) else {
+                    continue;
+                };
+                let handle = value.as_str().ok_or_else(v2::bad_input)?;
+                let resolved = resolve_link_handle(conn, ctx, link.target, handle).await?;
+                links.push((link.target, resolved));
+                sets_link = true;
+                *value = json!(resolved);
+            }
         }
         before.retain(|key, _| fields.contains_key(key) || key == spec.title_field);
     }
@@ -624,7 +652,18 @@ async fn prepare(
     let normalized = if draft.op == ChangeOp::Retract {
         None
     } else {
-        Some(log::normalize(spec, &patch, previous).map_err(field_error)?)
+        let mut fields = log::normalize(spec, &patch, previous).map_err(field_error)?;
+        log::resolve_links(
+            conn,
+            spec,
+            profile_id,
+            &mut fields,
+            previous,
+            ctx.permission.may_read_sensitive("read:records"),
+        )
+        .await
+        .map_err(field_error)?;
+        Some(fields)
     };
 
     let mut sources: Vec<String> = old

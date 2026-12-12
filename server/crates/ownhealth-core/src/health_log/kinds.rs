@@ -53,6 +53,8 @@ pub const DOSE_STATES: &[&str] = &["taken", "skipped", "unknown"];
 /// The time a dose was due, carried on the exported MedicationAdministration.
 pub const SCHEDULED_AT_URL: &str = "urn:ownhealth:fhir:scheduled-at";
 
+const OCCURRED_AT_URL: &str = "urn:ownhealth:fhir:occurred-at";
+
 pub const DOSE_EVENT: &KindSpec = &KindSpec {
     kind: "dose_event",
     table: "dose_event",
@@ -128,11 +130,17 @@ fn dose_to_fhir(row: &Map<String, Value>) -> Value {
         "effectiveDateTime",
         some(row, "occurred_at").or_else(|| some(row, "scheduled_at")),
     );
+    let mut extensions = Vec::new();
     if let Some(scheduled) = some(row, "scheduled_at") {
-        out.insert(
-            "extension".into(),
-            json!([{"url": SCHEDULED_AT_URL, "valueDateTime": scheduled}]),
-        );
+        extensions.push(json!({"url": SCHEDULED_AT_URL, "valueDateTime": scheduled}));
+    }
+    if state != "taken"
+        && let Some(occurred) = some(row, "occurred_at")
+    {
+        extensions.push(json!({"url": OCCURRED_AT_URL, "valueDateTime": occurred}));
+    }
+    if !extensions.is_empty() {
+        out.insert("extension".into(), Value::Array(extensions));
     }
     if let Some(reason) = some(row, "reason") {
         let key = if state == "skipped" {
@@ -180,11 +188,14 @@ fn dose_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, String> 
         .map(ToOwned::to_owned);
     // An external not-done usually has an effective time but no OwnHealth extension.
     // Never display that timestamp as a time the person took the medicine.
-    let (occurred, scheduled) = if state == "taken" {
-        (effective, scheduled)
-    } else {
-        (None, scheduled.or(effective))
-    };
+    let (occurred, scheduled) =
+        if let Some(at) = extension_value(r, OCCURRED_AT_URL, "valueDateTime").and_then(Value::as_str) {
+            (Some(at.to_owned()), scheduled)
+        } else if state == "taken" {
+            (effective, scheduled)
+        } else {
+            (None, scheduled.or(effective))
+        };
     let reason = r[if state == "skipped" {
         "statusReason"
     } else {
