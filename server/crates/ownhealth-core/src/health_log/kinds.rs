@@ -277,7 +277,7 @@ mod tests {
     fn a_taken_dose_needs_the_time_it_was_taken_and_a_dose_needs_a_unit() {
         let err = |v: Value| {
             normalize(DOSE_EVENT, v.as_object().expect("object"), None)
-                .unwrap_err()
+                .expect_err("incomplete dose")
                 .to_string()
         };
         assert!(

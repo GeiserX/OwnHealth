@@ -860,14 +860,14 @@ mod tests {
                 .expect("object"),
             None,
         )
-        .unwrap_err()
+        .expect_err("unknown dose state")
         .to_string();
         assert!(
             err.starts_with("dose_state:") && err.contains("taken, skipped, unknown"),
             "{err}"
         );
         let err = normalize(spec, json!({"colour": "red"}).as_object().expect("object"), None)
-            .unwrap_err()
+            .expect_err("unknown field")
             .to_string();
         assert!(err.starts_with("colour: unknown field"), "{err}");
     }
