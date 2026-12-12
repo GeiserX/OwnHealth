@@ -188,6 +188,11 @@ pub async fn seed_demo(pool: &PgPool, settings: &Settings, blobs: &BlobStore, fo
         return Ok(false);
     }
     let family = create_rivera_family(&mut tx, DEMO_HOUSEHOLD).await?;
+    // Everything the seed locks from here on belongs to the household this uncommitted transaction just
+    // created, so no other transaction can wait on it. The seed imports every profile's files in this one
+    // transaction (one profile's ECGs after another profile's export row), which the order check would
+    // refuse; it stops refusing for the rest of the transaction.
+    crate::lock_set::own_rows_only(&mut tx).await?;
     let mut ctx = DemoContext {
         settings: settings.clone(),
         blobs: blobs.clone(),

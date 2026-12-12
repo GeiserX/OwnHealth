@@ -392,6 +392,11 @@ pub struct Held {
 
 type AfterStore = Box<dyn FnOnce() + Send>;
 
+struct StorePause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Clone)]
 pub struct FakeOrthanc {
     pub url: String,
@@ -399,6 +404,7 @@ pub struct FakeOrthanc {
     pub held: Arc<Mutex<Held>>,
     /// How long each `POST /instances` takes.
     pub delay: Arc<Mutex<Duration>>,
+    pause_store: Arc<Mutex<Option<StorePause>>>,
     /// While set, the next `/tools/lookup` waits (up to a second) for a second one to arrive, so two
     /// writers that do not take the one UID lock would both read Orthanc before either sends.
     pub pair_lookups: Arc<AtomicBool>,
@@ -444,6 +450,7 @@ impl FakeOrthanc {
             password: ownhealth_core::ids::token_hex(16),
             held: Arc::default(),
             delay: Arc::default(),
+            pause_store: Arc::default(),
             pair_lookups: Arc::default(),
             waiting: Arc::default(),
             metadata_fails: Arc::default(),
@@ -562,6 +569,14 @@ impl FakeOrthanc {
         req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) == Some(want.as_str())
     }
 
+    /// Pause the next instance store until the test sends or drops its resume signal.
+    pub fn pause_next_store(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (entered, wait_for_store) = tokio::sync::oneshot::channel();
+        let (resume_store, resume) = tokio::sync::oneshot::channel();
+        *self.pause_store.lock().expect("store pause lock") = Some(StorePause { entered, resume });
+        (wait_for_store, resume_store)
+    }
+
     async fn answer(&self, req: Request) -> Response {
         if self.down.load(Ordering::SeqCst) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -598,6 +613,11 @@ impl FakeOrthanc {
                 json_answer(StatusCode::OK, Value::Array(found))
             }
             (Method::POST, "/instances") => {
+                let pause = self.pause_store.lock().ok().and_then(|mut pause| pause.take());
+                if let Some(StorePause { entered, resume }) = pause {
+                    let _ = entered.send(());
+                    let _ = resume.await;
+                }
                 let delay = self.delay.lock().map(|d| *d).unwrap_or_default();
                 tokio::time::sleep(delay).await;
                 let stored = self.store(body);

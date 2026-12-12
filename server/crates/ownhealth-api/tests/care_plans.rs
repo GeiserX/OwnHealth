@@ -468,7 +468,9 @@ async fn profile_deletion_cleans_up_linked_appointments_and_supplement_plans() -
 
     // Deleting Sam's profile must succeed cleanly (no immutable-row trigger error).
     let mut c = a.rt.pool.acquire().await?;
-    ownhealth_auth::household::delete_profile(&mut c, sam).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    ownhealth_auth::household::delete_profile(&mut tx, sam).await?;
+    tx.commit().await?;
 
     let remaining_appts: i64 = sqlx::query_scalar("select count(*) from appointment where profile_id = $1")
         .bind(sam)

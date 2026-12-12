@@ -18,6 +18,7 @@ use ownhealth_core::records::{
     MedicationIn, RecordIn, RecordOptions, active_medications, add_record, get_record, supersede_record,
 };
 use ownhealth_core::review::{ReviewItem, ReviewItemIn, create_item, register_accept_handler};
+use ownhealth_core::review_locks::{lock_document_for_profile, lock_open_agent_proposal};
 use ownhealth_core::text::untrusted;
 use ownhealth_core::{Error, Result};
 use regex::Regex;
@@ -31,6 +32,8 @@ use crate::envelope::{ToolError, dumps, py_float};
 use crate::gate::{self, READ_SCOPES};
 use crate::limits::MAX_PROPOSAL_ROWS;
 use crate::services::ProposedRow;
+
+pub const PROPOSAL_SOURCE_MISMATCH: &str = "the proposal row cites a different document";
 
 const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
 
@@ -589,7 +592,30 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     let perm = call.perm()?.clone();
     let g = call.gate()?;
     let pid = perm.profile.id;
-    let mut doc = find_document(call, &p.doc_id).await?;
+    // A token that cannot read document text never grounds rows in the document: it neither looks
+    // it up nor waits for its lock.
+    let mut doc = if perm.has("read:documents_text") {
+        find_document(call, &p.doc_id).await?
+    } else {
+        None
+    };
+    // Nor does a token that may not read a sensitive document wait for one: the check below would
+    // drop it after the lock anyway.
+    if let Some(found) = &doc
+        && !perm.may_read_sensitive("read:documents_text")
+        && document_is_sensitive(&mut *call.conn, found.id).await?
+    {
+        doc = None;
+    }
+    if let Some(found) = &doc {
+        // A move can finish while this call waits. Re-read the active document and its owner
+        // before resolving any rows and before the proposal acquires its review item lock.
+        doc = if lock_document_for_profile(call.conn, found.id, pid).await? {
+            find_document(call, &found.id.to_string()).await?
+        } else {
+            None
+        };
+    }
     if let Some(d) = &doc
         && (!perm.has("read:documents_text")
             || (!perm.may_read_sensitive("read:documents_text")
@@ -972,6 +998,15 @@ async fn agent_context(
     })
 }
 
+fn proposal_cap() -> super::Fail {
+    ToolError::fix(
+        "propose_cap",
+        "This token reached its proposals for today.",
+        "It resets at 00:00.",
+    )
+    .into()
+}
+
 pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     if !READ_SCOPES.iter().any(|s| call.has(s)) {
         return Err(ToolError::fix(
@@ -1007,24 +1042,36 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     let phash = hex::encode(Sha256::digest(
         dumps(&json!({"p": pid.to_string(), "k": kind, "x": dumped, "b": based_on})).as_bytes(),
     ));
-    let existing: Option<(Uuid, Option<Uuid>, Option<Value>)> = sqlx::query_as(
-        "select id, document_id, payload->'rows' from review_item \
-         where kind = 'agent_proposal' and proposed_by_token = $1 \
-         and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' limit 1 for update",
+    if !ownhealth_core::access::lock_profile_for_share(call.conn, pid).await? {
+        return Err(Error::NotFound("No such profile.".into()).into());
+    }
+    if call.usage.proposals >= call.limits.proposals_per_day {
+        let has_duplicate: bool = sqlx::query_scalar(
+            "select exists (select 1 from review_item where kind = 'agent_proposal' and proposed_by_token = $1
+             and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open')",
+        )
+        .bind(call.principal.token_id)
+        .bind(&phash)
+        .bind(pid)
+        .fetch_one(&mut *call.conn)
+        .await?;
+        if !has_duplicate {
+            return Err(proposal_cap());
+        }
+    }
+
+    // The open duplicate as this call finds it before it computes the outcome, read without a lock so
+    // the document locks below still come before the item's. If a reviewer settles that item while
+    // the outcome is computed, this call is the request the item already answered.
+    let seen_open: Option<Uuid> = sqlx::query_scalar(
+        "select id from review_item where kind = 'agent_proposal' and proposed_by_token = $1
+         and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' order by id limit 1",
     )
     .bind(call.principal.token_id)
     .bind(&phash)
     .bind(pid)
     .fetch_optional(&mut *call.conn)
     .await?;
-    if existing.is_none() && call.usage.proposals >= call.limits.proposals_per_day {
-        return Err(ToolError::fix(
-            "propose_cap",
-            "This token reached its proposals for today.",
-            "It resets at 00:00.",
-        )
-        .into());
-    }
 
     let mut limitations = vec![json!(LIMITATION)];
     let out = match &payload {
@@ -1035,12 +1082,18 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     };
     limitations.extend(out.limitations.iter().map(|l| json!(l)));
 
+    let existing = lock_open_agent_proposal(call.conn, call.principal.token_id, &phash, pid).await?;
+    // Settled while this call ran: answer with that item and queue nothing new.
+    let settled = if existing.is_none() { seen_open } else { None };
+    if existing.is_none() && settled.is_none() && call.usage.proposals >= call.limits.proposals_per_day {
+        return Err(proposal_cap());
+    }
     let mut counters = crate::limits::Usage::default();
     let unchanged = existing.as_ref().filter(|(_, document, rows)| {
         kind != "observations" || (*document == out.document_id && rows.as_ref() == out.stored.get("rows"))
     });
-    let item_id = match unchanged {
-        Some((id, _, _)) => *id,
+    let item_id = match unchanged.map(|(id, _, _)| *id).or(settled) {
+        Some(id) => id,
         None => {
             // only ids of this profile are kept: a token on two profiles never names the other one's
             // documents or src ids to this profile's reviewer
@@ -1143,7 +1196,24 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     );
     let mut data = Map::new();
     data.insert("proposal_id".into(), json!(handle));
-    data.insert("status".into(), json!("queued_for_review"));
+    // A proposal a person reviewed while this retry ran is not queued: say how it was decided.
+    let reviewed: Option<String> = match settled {
+        Some(id) => sqlx::query_scalar("select status from review_item where id = $1")
+            .bind(id)
+            .fetch_optional(&mut *call.conn)
+            .await?
+            .filter(|status: &String| status != "open"),
+        None => None,
+    };
+    match &reviewed {
+        Some(status) => {
+            data.insert("status".into(), json!("already_reviewed"));
+            data.insert("review_status".into(), json!(status));
+        }
+        None => {
+            data.insert("status".into(), json!("queued_for_review"));
+        }
+    }
     data.insert("kind".into(), json!(kind));
     data.extend(out.shown);
     let base = call.rt.settings.base_url.trim_end_matches('/');
@@ -1151,7 +1221,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
         "review_url".into(),
         json!(format!("{base}/import-review?item={item_id}")),
     );
-    if existing.is_some() {
+    if existing.is_some() || (settled.is_some() && reviewed.is_none()) {
         data.insert("duplicate_of_open_proposal".into(), Value::Bool(true));
     }
     let mut a = Answer::new(data);
@@ -1229,6 +1299,13 @@ pub async fn accept_proposal(
                 let Some(obs_v) = row.get("observation").filter(|o| crate::envelope::truthy(o)) else {
                     continue;
                 };
+                let source = obs_v
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok());
+                if source.is_some() && source != item.document_id {
+                    return Err(Error::Lifecycle(PROPOSAL_SOURCE_MISMATCH.into()));
+                }
                 if !keep.contains(&i) {
                     continue;
                 }

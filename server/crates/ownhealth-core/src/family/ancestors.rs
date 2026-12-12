@@ -387,12 +387,9 @@ pub async fn lock(conn: &mut PgConnection, ancestors: &[Uuid]) -> Result<()> {
 
 /// Lock a profile and its shared ancestors before removing its family member rows.
 pub async fn lock_profile_links_for_delete(conn: &mut PgConnection, profile: Uuid) -> Result<Vec<Uuid>> {
-    // DELETE needs FOR UPDATE. Take it before acquiring any dependent row locks.
-    sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for update")
-        .bind(profile)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(unknown)?;
+    if !crate::review_locks::lock_profile_for_delete(conn, profile).await? {
+        return Err(unknown());
+    }
     let ancestors: Vec<Uuid> = sqlx::query_scalar(
         "select distinct ancestor_id from family_member
          where profile_id = $1 and status = 'current' and ancestor_id is not null",

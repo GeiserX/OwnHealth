@@ -4156,6 +4156,7 @@ dependencies = [
  "hkdf",
  "hmac 0.13.0",
  "ipnet",
+ "libc",
  "ownhealth-core",
  "p256",
  "rand 0.10.3",

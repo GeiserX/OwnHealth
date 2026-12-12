@@ -17,6 +17,7 @@ use ownhealth_core::{
     arrive::store_bytes,
     blobs::{BlobOwner, sha256_hex_to_bytes},
     jobs::{self, EnqueueOptions, Job, JobContext, JobError},
+    lock_set::RowMode,
     net::{self, Egress, Fetched},
     providers,
     secrets::{SecretBox, SecretString, read_secret, store_secret},
@@ -290,15 +291,16 @@ async fn check_binding(
     user: Uuid,
     lock: bool,
 ) -> Result<(Uuid, Option<(Uuid, Uuid)>)> {
-    let household: Uuid = sqlx::query_scalar(if lock {
-        "select household_id from profile where id = $1 for key share"
-    } else {
-        "select household_id from profile where id = $1"
-    })
-    .bind(profile)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or_else(|| JobError::permanent("Unknown OwnHealth profile. / Perfil de OwnHealth desconocido."))?;
+    if lock && !ownhealth_core::lock_set::lock_profile(&mut *conn, profile, RowMode::KeyShare).await? {
+        return Err(JobError::permanent(
+            "Unknown OwnHealth profile. / Perfil de OwnHealth desconocido.",
+        ));
+    }
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(profile)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| JobError::permanent("Unknown OwnHealth profile. / Perfil de OwnHealth desconocido."))?;
     let binding: Option<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
         "select secret_id, source_id, delete_refused_at is not null from openwearables_user where user_id = $1",
     )
@@ -316,15 +318,23 @@ async fn check_binding(
                 .into()
         })
     })?;
-    let found: Option<Uuid> = sqlx::query_scalar(if lock {
-        "select profile_id from source where id = $1 and kind = 'openwearables' for update"
-    } else {
-        "select profile_id from source where id = $1 and kind = 'openwearables'"
-    })
-    .bind(source)
-    .fetch_optional(&mut *conn)
-    .await?
-    .flatten();
+    if lock {
+        // After the profile: a lock of a higher step.
+        ownhealth_core::review_locks::lock_connector_source(
+            &mut *conn,
+            profile,
+            RowMode::KeyShare,
+            source,
+            RowMode::Update,
+        )
+        .await?;
+    }
+    let found: Option<Uuid> =
+        sqlx::query_scalar("select profile_id from source where id = $1 and kind = 'openwearables'")
+            .bind(source)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
     if found != Some(profile) {
         return Err(JobError::permanent(
             "This Open Wearables user is linked to another profile. / Este usuario de Open Wearables está vinculado a otro perfil.",
@@ -972,10 +982,22 @@ async fn lock_live_binding(
     // Serialize with setup and with a reconcile job for this user. Check the binding
     // after grabbing the lock, so a rotation that just committed invalidates this pull.
     lock_user(conn, binding.user).await?;
+    // The profile before the source, as profile deletion takes them: the rows this pull archives hold the
+    // profile through their foreign key.
+    if !ownhealth_core::review_locks::lock_connector_source(
+        &mut *conn,
+        binding.profile,
+        RowMode::KeyShare,
+        source,
+        RowMode::Update,
+    )
+    .await?
+    {
+        return Ok(false);
+    }
     Ok(sqlx::query_scalar(
         "select true from source s join openwearables_user w on w.source_id = s.id
-         where s.id = $1 and s.enabled and s.profile_id = $2 and w.secret_id = $3 and s.cursor is not distinct from $4
-         for update of s",
+         where s.id = $1 and s.enabled and s.profile_id = $2 and w.secret_id = $3 and s.cursor is not distinct from $4",
     )
     .bind(source)
     .bind(binding.profile)

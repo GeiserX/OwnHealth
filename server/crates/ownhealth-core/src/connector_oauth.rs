@@ -1002,9 +1002,14 @@ pub async fn save_connection(
         .await?;
         return Ok(source_id);
     }
+    let source_changed = || refused("source_changed", "This connection was removed or changed. Start again.");
+    if !crate::review_locks::lock_source_for_review(conn, source_id, None, true).await? {
+        return Err(source_changed());
+    }
+    // the plan above holds the source row exclusively
     let old: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
         "select secret_id, config->>'patient' from source where id = $1 and household_id = $2 and profile_id = $3 \
-         and kind = $4 and connector_client_id = $5 for update",
+         and kind = $4 and connector_client_id = $5",
     )
     .bind(source_id)
     .bind(client.household_id)
@@ -1013,12 +1018,7 @@ pub async fn save_connection(
     .bind(client.id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((old, patient)) = old else {
-        return Err(refused(
-            "source_changed",
-            "This connection was removed or changed. Start again.",
-        ));
-    };
+    let (old, patient) = old.ok_or_else(source_changed)?;
     // another account at the vendor would bring another person's records into this profile, from
     // this one's cursor: the old grant, config and cursor stay
     if patient.is_some() && t.patient != patient {
@@ -1221,9 +1221,13 @@ async fn access_token_inner(
         &mut conn
     };
     let mut tx = conn.begin().await?;
+    // The owner profile (key share), then the source row, in the lock order profile deletion takes.
+    if !crate::review_locks::lock_source_for_review(&mut tx, source_id, None, true).await? {
+        return Err(OAuthError::Core(Error::NotFound("Unknown connection.".into())));
+    }
     let row: Option<Locked> = sqlx::query_as(
         "select household_id, profile_id, secret_id, connector_client_id, config, reconsent_needed_at, enabled, \
-         oauth_grant_id, oauth_access_token, access_expires_at from source where id = $1 and kind = any($2) for update",
+         oauth_grant_id, oauth_access_token, access_expires_at from source where id = $1 and kind = any($2)",
     )
     .bind(source_id)
     .bind(&kinds)
@@ -1315,9 +1319,12 @@ async fn access_token_inner(
         needs_reconsent(&mut tx, grant, now).await?;
         tx.commit().await?;
         tx = conn.begin().await?;
+        if !crate::review_locks::lock_source_for_review(&mut tx, source_id, None, true).await? {
+            return Err(OAuthError::GrantChanged);
+        }
         let current: Option<bool> = sqlx::query_scalar(
             "select enabled and oauth_grant_id is not distinct from $2 and secret_id is not distinct from $3 \
-             from source where id = $1 for update",
+             from source where id = $1",
         )
         .bind(source_id)
         .bind(oauth_grant_id)
@@ -1509,10 +1516,14 @@ async fn revoke_held(
 type Held = (Uuid, Option<Uuid>, Option<Uuid>, Value);
 
 async fn lock_held(conn: &mut PgConnection, source_id: Uuid) -> Result<Option<Held>, OAuthError> {
+    if !crate::review_locks::lock_source_for_review(conn, source_id, None, true).await? {
+        return Ok(None);
+    }
+    // the plan above holds the source row exclusively
     let kinds: Vec<&str> = OAUTH_KINDS.to_vec();
     Ok(sqlx::query_as(
         "select household_id, secret_id, connector_client_id, config \
-         from source where id = $1 and kind = any($2) for update",
+         from source where id = $1 and kind = any($2)",
     )
     .bind(source_id)
     .bind(&kinds)

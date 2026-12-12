@@ -13,6 +13,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{GARMIN_READINGS_MIME, GarminMember, WEARABLES_DOC_TYPE};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::lock_set::{BlobMode, LockSet, RowMode};
 use ownhealth_core::zip_directory::{self, DIRECTORY_LIMIT, GARMIN_MAX_FILES, GARMIN_MAX_NAME_BYTES};
 use ownhealth_core::{Error, Result};
 use ownhealth_ingest_structured::fhir::mark_imported;
@@ -838,8 +839,9 @@ async fn import_document(
     let doc = job.uuid("document_id")?;
     let mut tx = ctx.pool.begin().await?;
     lock_export_of(&mut tx, doc).await?;
+    LockSet::new().document(doc, RowMode::Update).acquire(&mut tx).await?;
     let row: Option<(Option<Uuid>, String, Value, String)> = sqlx::query_as(
-        "select profile_id, encode(blob_sha256, 'hex'), flags, status from document where id = $1 and mime = $2 for update",
+        "select profile_id, encode(blob_sha256, 'hex'), flags, status from document where id = $1 and mime = $2",
     )
     .bind(doc)
     .bind(export.mime)
@@ -949,7 +951,14 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
         Err(error) => return Err(error.into()),
     };
     let mut tx = ctx.pool.begin().await?;
-    lock_exports(&mut tx, profile, export.flag).await?;
+    // The profile and the readings file before the export key, in the lock order: filing the readings
+    // document (`create_document`) takes both again, and must find them held.
+    let mut locks = LockSet::new();
+    locks.profile(profile, RowMode::Share).export(profile, export.flag);
+    if let Some(kept) = &kept_sha {
+        locks.blob(profile, kept, BlobMode::Shared);
+    }
+    locks.acquire(&mut tx).await?;
     let (mut out, document) = if let Some(kept) = kept_sha {
         let mut payload = job.payload.clone();
         payload["blob_sha256"] = json!(kept);

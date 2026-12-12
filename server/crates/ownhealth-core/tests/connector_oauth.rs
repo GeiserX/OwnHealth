@@ -20,6 +20,29 @@ use ownhealth_core::testing::{TestDb, random_secrets_key};
 use serde_json::Value;
 use uuid::Uuid;
 
+/// `save_connection` in a transaction of its own, as the callback route runs it: committed when it
+/// saves, rolled back when it refuses.
+async fn save_connection(
+    c: &mut sqlx::PgConnection,
+    sb: &SecretBox,
+    p: &oauth::Pending,
+    client: &ConnectorClient,
+    t: &TokenSet,
+    now: DateTime<Utc>,
+) -> Result<Uuid, OAuthError> {
+    use sqlx::Connection;
+    let mut tx = c.begin().await?;
+    let saved = oauth::save_connection(&mut tx, sb, p, client, t, now).await;
+    // A refusal rolls back now: a dropped transaction would roll back only at the connection's next
+    // use, and keep its row locks until then.
+    if saved.is_ok() {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    saved
+}
+
 const BINDER: &str = "binder-of-alex-browser-0001";
 /// The cap a profile delete gives each revocation in these tests.
 const CAP: std::time::Duration = std::time::Duration::from_secs(5);
@@ -140,7 +163,7 @@ impl Setup {
         let mut c = self.db.pool.acquire().await?;
         let p = oauth::take_state(&mut c, &param(&url, "state").unwrap_or_default(), BINDER).await?;
         let t = oauth::exchange(&p, &self.client, &code, &egress()).await?;
-        let id = oauth::save_connection(&mut c, &self.sb, &p, &self.client, &t, now).await?;
+        let id = save_connection(&mut c, &self.sb, &p, &self.client, &t, now).await?;
         Ok((id, t))
     }
 
@@ -456,7 +479,7 @@ async fn a_launch_for_another_households_profile_is_not_saved() -> R {
     let code = s.fake.consent(&url);
     let p = oauth::take_state(&mut c, &param(&url, "state").unwrap_or_default(), BINDER).await?;
     let t = oauth::exchange(&p, &s.client, &code, &egress()).await?;
-    let r = oauth::save_connection(&mut c, &s.sb, &p, &s.client, &t, t0()).await;
+    let r = save_connection(&mut c, &s.sb, &p, &s.client, &t, t0()).await;
     assert_eq!(refused_code(r), "wrong_household");
     assert_eq!(s.count("select count(*) from source").await?, 0);
     Ok(())
@@ -1086,7 +1109,7 @@ async fn a_reconnect_that_signs_in_as_another_patient_is_refused_and_changes_not
         scope: None,
         patient: Some("fake-patient-someone-else".into()),
     };
-    let r = oauth::save_connection(&mut c, &s.sb, &p, &s.client, &other, t0() + Duration::hours(1)).await;
+    let r = save_connection(&mut c, &s.sb, &p, &s.client, &other, t0() + Duration::hours(1)).await;
     assert_eq!(refused_code(r), "another_patient");
     assert_eq!(read().await?, before, "a refused reconnect changed the source");
     assert_eq!(before.0["patient"], PATIENT);
@@ -1123,7 +1146,7 @@ async fn a_refused_reconnect_on_a_profile_with_no_key_makes_no_key() -> R {
         scope: None,
         patient: Some("fake-patient-someone-else".into()),
     };
-    let r = oauth::save_connection(&mut c, &fresh, &p, &s.client, &other, t0() + Duration::hours(1)).await;
+    let r = save_connection(&mut c, &fresh, &p, &s.client, &other, t0() + Duration::hours(1)).await;
     assert_eq!(refused_code(r), "another_patient");
     drop(c);
     let keys: i64 = sqlx::query_scalar("select count(*) from profile_key where profile_id = $1")
@@ -1158,7 +1181,7 @@ async fn a_reconnect_launched_for_another_profile_does_not_touch_the_source() ->
     let code = s.fake.consent(&url);
     let p = oauth::take_state(&mut c, &param(&url, "state").unwrap_or_default(), BINDER).await?;
     let tokens = oauth::exchange(&p, &s.client, &code, &egress()).await?;
-    let r = oauth::save_connection(&mut c, &s.sb, &p, &s.client, &tokens, t0()).await;
+    let r = save_connection(&mut c, &s.sb, &p, &s.client, &tokens, t0()).await;
     assert_eq!(refused_code(r), "source_changed");
     assert_eq!(
         s.refresh_token(id).await?.as_deref(),

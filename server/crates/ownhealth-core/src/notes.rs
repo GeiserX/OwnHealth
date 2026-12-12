@@ -458,20 +458,38 @@ async fn resolve_quote_documents(
             "read:documents_text scope is required to quote documents.",
         ));
     }
+    let unknown = || Error::NotFound("Referenced quote source is not available.".into());
+    let quoted = "select d.id, d.pages from src s join document d on d.id = s.document_id \
+         where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active'";
+    // Every quoted document first, then all their rows in one lock set, which takes them in id order: a
+    // note that quotes B then A meets an upload that locks A then B in the same order.
+    let mut documents = Vec::with_capacity(quotes.len());
+    let mut set = crate::lock_set::LockSet::new();
+    for q in quotes {
+        let (doc_id, _): (Uuid, Option<i32>) = sqlx::query_as(quoted)
+            .bind(&q.src_id)
+            .bind(own.profile.id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(unknown)?;
+        set.document(doc_id, crate::lock_set::RowMode::Share);
+        documents.push(doc_id);
+    }
+    set.acquire(&mut *conn).await?;
     let mut resolved = Vec::with_capacity(quotes.len());
     let mut total_quote_chars = 0;
-    for q in quotes {
-        let unknown = || Error::NotFound("Referenced quote source is not available.".into());
-        let (doc_id, pages): (Uuid, Option<i32>) = sqlx::query_as(
-            "select d.id, d.pages from src s join document d on d.id = s.document_id \
-             where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active' \
-             for share of d",
-        )
-        .bind(&q.src_id)
-        .bind(own.profile.id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(unknown)?;
+    for (q, doc_id) in quotes.iter().zip(documents) {
+        // The same read under the lock, in the request's order: a document that left the profile or was
+        // retracted meanwhile is no quote source.
+        let (locked_id, pages): (Uuid, Option<i32>) = sqlx::query_as(quoted)
+            .bind(&q.src_id)
+            .bind(own.profile.id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(unknown)?;
+        if locked_id != doc_id {
+            return Err(unknown());
+        }
         if !crate::documents::file_opens(&mut *conn, &own, doc_id).await? {
             return Err(unknown());
         }

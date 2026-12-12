@@ -90,7 +90,7 @@ use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 use ownhealth_ingest_structured::fhir::mark_imported;
 use ownhealth_ingest_structured::jobs::document_of_type;
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::cgm;
@@ -961,6 +961,8 @@ async fn delete_own(conn: &mut PgConnection, profile_id: Uuid, document_id: Uuid
     Ok(gone.len() as i64)
 }
 
+/// The import in a transaction of its own: a savepoint under the job's transaction, a transaction under
+/// a bare connection. Its locks hold until its writes are done either way.
 async fn import_in(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -969,37 +971,41 @@ async fn import_in(
     read: Read<'_>,
     queued_for: Option<Uuid>,
 ) -> Result<(ImportSummary, Value)> {
-    // Match assign's export-before-document order. Drop a stale key with its savepoint before
-    // trying another owner, since a replay can race moves in both directions.
-    let mut attempts = 0;
-    let (profile_id, sha, flags, status, doc_type) = loop {
-        let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
-            .bind(document_id)
-            .fetch_one(&mut *conn)
-            .await?;
-        let mut sp = conn.begin().await?;
-        if let Some(owner) = owner.filter(|owner| queued_for.is_none_or(|p| p == *owner)) {
-            ownhealth_core::access::lock_profile_for_share(&mut sp, owner).await?;
-            ownhealth_ingest_structured::retract::lock_exports(&mut sp, owner, "cgm_csv").await?;
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_locked(&mut tx, blobs, document_id, source_id, read, queued_for).await {
+        Ok(done) => {
+            tx.commit().await?;
+            Ok(done)
         }
-        let row: (Option<Uuid>, String, Value, String, Option<String>) = sqlx::query_as(
-            "select profile_id, encode(blob_sha256, 'hex'), flags, status, doc_type from document where id = $1 for no key update",
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_locked(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    source_id: Option<Uuid>,
+    read: Read<'_>,
+    queued_for: Option<Uuid>,
+) -> Result<(ImportSummary, Value)> {
+    // The owner, its export key and the row, then the peers this import may queue again, in the order
+    // a move or a retraction takes them; the plan reads the owner again under the locks and retries a
+    // move.
+    let (_, peers) = ownhealth_core::review_locks::lock_export_import(&mut *conn, document_id, "cgm_csv", queued_for)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
+    let (profile_id, sha, flags, status, doc_type): (Option<Uuid>, String, Value, String, Option<String>) =
+        sqlx::query_as(
+            "select profile_id, encode(blob_sha256, 'hex'), flags, status, doc_type from document where id = $1",
         )
         .bind(document_id)
-        .fetch_one(&mut *sp)
+        .fetch_one(&mut *conn)
         .await?;
-        if row.0 == owner {
-            sp.commit().await?;
-            break row;
-        }
-        sp.rollback().await?;
-        attempts += 1;
-        if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
-            return Err(Error::Lifecycle(format!(
-                "document {document_id} was reassigned repeatedly during CGM import"
-            )));
-        }
-    };
     if let Some(p) = queued_for
         && profile_id != Some(p)
     {
@@ -1125,8 +1131,14 @@ async fn import_in(
         // the instants this file left may hold readings another export brings, which this file kept out
         // until now: the profile's other CGM exports are read again, each in its own zone, as after a
         // retraction
-        ownhealth_ingest_structured::retract::reimport_kind(&mut *conn, document_id, "libreview_csv", "cgm_csv")
-            .await?;
+        ownhealth_ingest_structured::retract::reimport_kind(
+            &mut *conn,
+            document_id,
+            "libreview_csv",
+            "cgm_csv",
+            &peers,
+        )
+        .await?;
     }
     if w.duplicate() > 0 {
         reasons.insert("duplicate", w.duplicate());

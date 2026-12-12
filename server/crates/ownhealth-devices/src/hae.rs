@@ -32,9 +32,11 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::error::{Error, Result};
+use ownhealth_core::lock_set::BlobMode;
 use ownhealth_core::sources::{RunOutcome, RunProblem, Source};
 use ownhealth_ingest_structured::apple_health::parse::parse_time;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
 use crate::store::{self, Conflict, Sample};
@@ -297,6 +299,27 @@ pub async fn import_push(
     source: &Source,
     body: &[u8],
 ) -> Result<RunOutcome> {
+    // In a transaction of its own: a savepoint under the route's, a transaction under a bare connection.
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_push_in(&mut tx, blobs, source, body).await {
+        Ok(done) => {
+            tx.commit().await?;
+            Ok(done)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_push_in(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    source: &Source,
+    body: &[u8],
+) -> Result<RunOutcome> {
     if source.kind != "health_auto_export" {
         return Err(Error::Invalid("this source is not a Health Auto Export inbox".into()));
     }
@@ -306,11 +329,18 @@ pub async fn import_push(
     if body.len() > MAX_BODY_BYTES {
         return Err(Error::Invalid("the push is larger than 50 MB".into()));
     }
-    let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
-    let (sha, _) = ownhealth_core::arrive::store_bytes(blobs, owner, body.to_vec()).await?;
+    let data = body.to_vec();
+    let (sha, data) = tokio::task::spawn_blocking(move || (hex::encode(Sha256::digest(&data)), data))
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("push hash task failed: {e}")))?;
     let item = format!("push:{sha}");
+    prune_pushes(&mut *conn, source, profile_id, &item).await?;
+    // The body's file lock, shared, before its file lands and held until this push commits: a removal
+    // of the same bytes that an earlier prune queued waits for this push's row and then keeps the file.
+    ownhealth_core::lock_set::lock_blob(&mut *conn, profile_id, &sha, BlobMode::Shared).await?;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
+    ownhealth_core::arrive::store_bytes(blobs, owner, data).await?;
     ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
-    prune_pushes(&mut *conn, blobs, owner, source.id, &item).await?;
     let raw = body.to_vec();
     let parsed = tokio::task::spawn_blocking(move || parse(&raw))
         .await
@@ -379,13 +409,7 @@ pub async fn import_push(
 /// the shared plain copy goes once no row at all does (another person's inbox, a held mail). While a
 /// backup copies the files the prune waits for a later push: the backup's snapshot may still name the
 /// old bodies (`blobs::removal_lock`, held until the caller's transaction ends).
-async fn prune_pushes(
-    conn: &mut PgConnection,
-    blobs: &BlobStore,
-    owner: ownhealth_core::blobs::BlobOwner,
-    source_id: uuid::Uuid,
-    current: &str,
-) -> Result<()> {
+async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, current: &str) -> Result<()> {
     if !ownhealth_core::blobs::removal_lock(&mut *conn, false).await? {
         return Ok(());
     }
@@ -394,33 +418,15 @@ async fn prune_pushes(
          from source_item where source_id = $1 and external_id like 'push:%' and external_id <> $2 \
          and seen_at < now() - make_interval(days => $3) limit $4) returning encode(blob_sha256, 'hex')",
     )
-    .bind(source_id)
+    .bind(source.id)
     .bind(current)
     .bind(i32::try_from(PUSH_KEEP_DAYS).unwrap_or(i32::MAX))
     .bind(PRUNE_BATCH)
     .fetch_all(&mut *conn)
     .await?;
-    let profile = match owner {
-        ownhealth_core::blobs::BlobOwner::Profile(p) => Some(p),
-        _ => None,
-    };
+    // The files go after this run commits: a rollback restores the rows, and must find their files.
     for sha in gone.into_iter().flatten() {
-        let (mine, held): (bool, bool) = sqlx::query_as(
-            "select exists (select 1 from source_item where blob_sha256 = decode($1, 'hex') and profile_id = $2) \
-             or exists (select 1 from document where blob_sha256 = decode($1, 'hex') and profile_id = $2), \
-             exists (select 1 from source_item where blob_sha256 = decode($1, 'hex')) \
-             or exists (select 1 from document where blob_sha256 = decode($1, 'hex')) \
-             or exists (select 1 from quarantine_item where raw_blob = decode($1, 'hex'))",
-        )
-        .bind(&sha)
-        .bind(profile)
-        .fetch_one(&mut *conn)
-        .await?;
-        if !held {
-            blobs.delete(owner, &sha)?;
-        } else if !mine {
-            blobs.drop_sealed(owner, &sha)?;
-        }
+        ownhealth_core::blobs::queue_upload_removal(&mut *conn, source.household_id, profile, &sha).await?;
     }
     Ok(())
 }

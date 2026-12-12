@@ -360,6 +360,9 @@ backup. Receipt rows follow profile deletion, and state follows token deletion.
   `ownhealth_core::testing::TestDb` (dev-dependency `ownhealth-core` with feature `testing`). Each test
   gets its own database in the shared test Postgres (`bash scripts/test-db.sh`, container
   `ownhealth-testpg` on 127.0.0.1:55432, `OWNHEALTH_TEST_ADMIN_URL` to override) and drops it on exit.
+  The tests connect to their database as that role. The lock-order race tests run
+  `set local deadlock_timeout`, so the role must be a superuser (the container's `postgres` is one)
+  or hold `GRANT SET ON PARAMETER deadlock_timeout` (PostgreSQL 15 or newer).
 - Port the Python tests of your area into your crate. The core's are in `ownhealth-core/tests/`.
 - Run one crate at a time on the shared mini: `cargo test -p <crate>`. Use the shared `server/target`.
 - Contract tests: `contract-tests/run.sh rust` starts the server on a fresh database with
