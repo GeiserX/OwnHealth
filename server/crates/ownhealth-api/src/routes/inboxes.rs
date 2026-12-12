@@ -41,6 +41,7 @@ use ownhealth_auth::household::{can_manage, require_manage};
 use ownhealth_auth::sessions;
 use ownhealth_core::access::{Permission, Principal, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::features::Feature;
 use ownhealth_core::secrets::{self, SecretBox, SecretString};
 use ownhealth_core::sources::{self, ManagedHealth, NewSource, Source, SourceHealth, SourcePatch, TOKEN_PREFIX};
 use ownhealth_core::{Error, Runtime};
@@ -354,6 +355,16 @@ async fn create(State(rt): State<Runtime>, Caller(p): Caller, Body(b): Body<Sour
     if is_connector(&b.kind) {
         return Err(Error::Invalid(
             "this kind of source is a connection, not an inbox, and cannot be added here".into(),
+        )
+        .into());
+    }
+    // a folder source on an install with no inbox folder would never read a file; one that exists
+    // stays editable, so it can still be renamed or turned off
+    if b.kind == "folder" && !Feature::InboxFolder.on(&rt.settings) {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inbox_folder_off",
+            "The watched folder is off on this server: it needs OWNHEALTH_INBOX_DIR.",
         )
         .into());
     }
