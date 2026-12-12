@@ -1,9 +1,7 @@
-import type { ProfileSummary, RecordOut } from '../api/types.ts';
+import type { RecordOut } from '../api/types.ts';
 import { manageable } from './inbox.ts';
 
-export function canImport(profile?: Pick<ProfileSummary, 'role' | 'break_glass'> | null) {
-	return !!profile && !profile.break_glass && ['owner', 'guardian', 'caregiver'].includes(profile.role);
-}
+export { canImport } from './importAccess.ts';
 
 export function destinations<T extends {id: string; can_manage: boolean}>(profiles: T[], current?: string) {
 	const choices = manageable(profiles);
