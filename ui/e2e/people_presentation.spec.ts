@@ -13,9 +13,13 @@ test('31 same names remain distinct on a phone and in the Share picker', async (
 	const options=page.locator('main select option');
 	await expect(options).toHaveCount(2);
 	expect(new Set(await options.allTextContents()).size).toBe(2);
-	await page.locator('.phone-profile').focus();
-	await page.keyboard.press('ArrowDown');
+	const lucia=page.getByRole('button',{name:'Alex Example · lucia',exact:true});
+	await lucia.focus();
+	await page.keyboard.press('Enter');
+	await expect(lucia).toHaveAttribute('aria-pressed','true');
 	await expect(page.locator('.phone-profile')).toHaveValue('lucia');
+	await page.locator('.phone-profile').selectOption({label:'Alex Example · alex'});
+	await expect(page.getByRole('button',{name:'Alex Example · alex',exact:true})).toHaveAttribute('aria-pressed','true');
 });
 
 test('27 failed logout covers records and retries, callback failures are visible',async({page})=>{
