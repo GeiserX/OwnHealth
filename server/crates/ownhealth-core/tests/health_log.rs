@@ -143,8 +143,14 @@ async fn a_partial_dose_and_a_skip_survive_a_change_to_their_course() -> R {
     assert_eq!(row["route"], Value::Null, "an explicit null clears");
     assert_eq!(row["course_id"], json!(course_v1));
     assert_eq!(row["supersedes"], json!(half.id));
-    let history = log::history(&mut c, spec, fixed.id).await?;
+    let history = log::history(&mut c, spec, alex, fixed.id, false).await?;
+    assert!(
+        log::history(&mut c, spec, f.profile("sam"), fixed.id, true)
+            .await?
+            .is_empty()
+    );
     assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["superseded_at"], history[1]["recorded_at"]);
     assert_eq!(history[0]["status"], "superseded");
     assert_eq!(history[0]["dose"], json!(0.5));
     assert_eq!(history[0]["status_reason"], "whole tablet");
@@ -274,6 +280,8 @@ async fn a_dose_is_never_less_private_than_its_course() -> R {
     let row = log::get(&mut c, spec, alex, fixed.id, true).await?.expect("dose");
     assert_eq!(row["sensitivity"], json!(["mental_health"]));
     assert_eq!(row["note"], "with breakfast");
+    assert!(log::history(&mut c, spec, alex, fixed.id, false).await?.is_empty());
+    assert_eq!(log::history(&mut c, spec, alex, fixed.id, true).await?.len(), 2);
 
     // A link into another profile is refused even for a writer who sees everything.
     let sams = course(&mut c, &f, f.profile("sam"), "Synthetic sam course", &[]).await?;
@@ -330,5 +338,170 @@ async fn health_log_rows_are_immutable_except_for_their_lifecycle() -> R {
         .execute(&mut *c)
         .await;
     assert!(r.is_err(), "the lifecycle guard refuses a direct edit");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_kept_course_may_be_retracted_but_a_new_link_cannot_be() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let pid = f.profile("alex");
+    let src = manual(&f, pid);
+    let spec = kinds::DOSE_EVENT;
+    let opts = WriteOptions::new("person", true);
+    let linked = course(&mut c, &f, pid, "Synthetic course", &["mental_health"]).await?;
+    let fields = obj(json!({"course_id": linked, "dose_state":"taken", "occurred_at":"2026-03-02T08:00:00Z"}));
+    let dose = log::add(&mut c, spec, pid, &fields, &[], &src, &opts).await?;
+    ownhealth_core::lifecycle::retract(&mut c, "medication_statement", linked, "duplicate").await?;
+    assert!(log::add(&mut c, spec, pid, &fields, &[], &src, &opts).await.is_err());
+    let patch = obj(json!({"occurred_at":"2026-03-02T08:15:00Z"}));
+    let fixed = log::correct(&mut c, spec, pid, dose.id, &patch, Some(&[]), &src, &opts, "time").await?;
+    let row = log::get(&mut c, spec, pid, fixed.id, true)
+        .await?
+        .expect("corrected dose");
+    assert_eq!(row["course_id"], json!(linked));
+    assert_eq!(row["sensitivity"], json!(["mental_health"]));
+    assert_eq!(row["occurred_at"], "2026-03-02T08:15:00Z");
+    Ok(())
+}
+
+#[test]
+fn unknown_and_skipped_preserve_occurrence_separately_from_schedule() -> R {
+    let spec = kinds::DOSE_EVENT;
+    for state in ["unknown", "skipped"] {
+        for due in [None, Some("2026-03-02T08:00:00Z")] {
+            let raw = obj(
+                json!({"medicine":"Synthetic course", "dose_state":state, "scheduled_at":due,
+                "occurred_at":"2026-03-02T08:15:00Z"}),
+            );
+            let resource = log::fhir_resource(spec, &raw);
+            let back = (spec.from_fhir)(&resource).expect("valid administration");
+            let normalized = log::normalize(spec, &back, None)?;
+            assert_eq!(normalized["occurred_at"], raw["occurred_at"], "{state}");
+            assert_eq!(normalized["scheduled_at"], raw["scheduled_at"], "{state}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_item_links_check_profile_visibility_and_inherit_labels() -> R {
+    use log::{Field, KindSpec, LinkTarget, Ty};
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let pid = f.profile("alex");
+    let src = manual(&f, pid);
+    // Exercise an unregistered kind without installing a production migration.
+    sqlx::query("create temporary table item_log (like dose_event including defaults, items jsonb)")
+        .execute(&mut *c)
+        .await?;
+    const CHILD: Field = Field::req(
+        "course_id",
+        Ty::Link(LinkTarget {
+            table: "medication_statement",
+            mcp_kind: Some("medication"),
+            copy: Some(("name", "medicine")),
+        }),
+    );
+    const FIELDS: &[Field] = &[
+        Field::req("dose_state", Ty::Enum(kinds::DOSE_STATES)),
+        Field::req(
+            "items",
+            Ty::Items {
+                fields: &[Field::req(
+                    "parts",
+                    Ty::Items {
+                        fields: &[CHILD, Field::opt("medicine", Ty::Text(500))],
+                        max: 3,
+                    },
+                )],
+                max: 3,
+            },
+        ),
+    ];
+    let spec = &KindSpec {
+        table: "item_log",
+        fields: FIELDS,
+        check: |_| Ok(()),
+        ..*kinds::DOSE_EVENT
+    };
+    let fields = |id| obj(json!({"dose_state":"unknown","items":[{"parts":[{"course_id":id}]}]}));
+    let other = course(&mut c, &f, f.profile("sam"), "Synthetic other", &[]).await?;
+    let private = course(&mut c, &f, pid, "Synthetic private", &["mental_health"]).await?;
+    let full = WriteOptions::new("person", true);
+    let limited = WriteOptions::new("person", false);
+    for (id, opts) in [(other, &full), (private, &limited)] {
+        let err = log::add(&mut c, spec, pid, &fields(id), &[], &src, opts)
+            .await
+            .expect_err("unavailable link");
+        assert!(err.to_string().contains("unknown or unavailable"), "{err}");
+    }
+    let saved = log::add(&mut c, spec, pid, &fields(private), &[], &src, &full).await?;
+    let row = log::get(&mut c, spec, pid, saved.id, true).await?.expect("included");
+    assert_eq!(row["sensitivity"], json!(["mental_health"]));
+    assert_eq!(row["items"][0]["parts"][0]["medicine"], "Synthetic private");
+    assert!(log::get(&mut c, spec, pid, saved.id, false).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_course_labels_protect_snapshots_history_and_new_links() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let pid = f.profile("alex");
+    let src = manual(&f, pid);
+    let spec = kinds::DOSE_EVENT;
+    let opts = WriteOptions::new("person", false);
+    let v1 = course(&mut c, &f, pid, "Synthetic course", &[]).await?;
+    let fields = obj(json!({"course_id":v1, "dose_state":"taken", "occurred_at":"2026-03-02T08:00:00Z"}));
+    let dose = log::add(&mut c, spec, pid, &fields, &[], &src, &opts).await?;
+    let cutoff = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *c)
+        .await?;
+    let med = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid,"name":"Synthetic course","sensitivity":["mental_health"]}),
+    )?;
+    supersede_record(&mut c, v1, &med, &src, "person", "private").await?;
+    assert!(log::get(&mut c, spec, pid, dose.id, false).await?.is_none());
+    assert!(
+        log::list(&mut c, spec, pid, Some(cutoff), false, VersionView::All)
+            .await?
+            .is_empty()
+    );
+    assert!(log::history(&mut c, spec, pid, dose.id, false).await?.is_empty());
+    let row = log::get(&mut c, spec, pid, dose.id, true).await?.expect("allowed");
+    assert_eq!(row["sensitivity"], json!(["mental_health"]));
+    assert_eq!(row["course_id"], json!(v1));
+    assert!(log::add(&mut c, spec, pid, &fields, &[], &src, &opts).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn copied_course_names_use_the_medicine_length_limit() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let pid = f.profile("alex");
+    let linked = course(&mut c, &f, pid, &"x".repeat(501), &[]).await?;
+    let fields = obj(json!({"course_id": linked, "dose_state":"taken", "occurred_at":"2026-03-02T08:00:00Z"}));
+    let err = log::add(
+        &mut c,
+        kinds::DOSE_EVENT,
+        pid,
+        &fields,
+        &[],
+        &manual(&f, pid),
+        &WriteOptions::new("person", true),
+    )
+    .await
+    .expect_err("invalid copy");
+    assert!(
+        matches!(err, ownhealth_core::Error::Invalid(ref s) if s.starts_with("medicine:") && s.contains("500")),
+        "{err}"
+    );
     Ok(())
 }

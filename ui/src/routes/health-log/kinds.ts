@@ -15,7 +15,8 @@ export interface FieldUi {
 	max?: number;
 }
 
-export type LinkOption = Pick<RecordOut, 'id' | 'title'>;
+/** A link target: a record (labelled by `courseLabel` in the picker) or a browser-only cycle day. */
+export type LinkOption = Pick<RecordOut, 'id' | 'title'> & { record?: RecordOut };
 
 export interface KindUi {
 	kind: string;
@@ -95,9 +96,24 @@ export function localTime(instant: unknown): string {
 	return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
+/** Preserve all significant digits of the amount received from the API. */
+export function amount(value: number, locale: string): string {
+	return new Intl.NumberFormat(locale, { maximumSignificantDigits: 21 }).format(value);
+}
+
+export function courseLabel(target: RecordOut, status: string, locale: string): string {
+	const at = new Date(target.recorded_at).toLocaleString(locale);
+	const plan = target.kind === 'medication' ? [target.detail.dose_text, target.detail.started] : [];
+	return [target.title, ...plan, status, at].filter(Boolean).join(' · ');
+}
+
+export class InvalidLocalTime extends RangeError {}
+
 export function instant(local: string, original: unknown): string | null {
 	if (!local) return null;
-	return typeof original === 'string' && local === localTime(original) ? original : new Date(local).toISOString();
+	if (typeof original === 'string' && local === localTime(original)) return original;
+	if (localTime(local) !== local) throw new InvalidLocalTime();
+	return new Date(local).toISOString();
 }
 
 /** The form's text for a stored value. */

@@ -5,9 +5,9 @@
 	import type { ProfileSummary } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { errText, Loader } from '#lib/components/pages1/util.svelte';
-	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
+	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
-	import { elapsedMinutes, fieldKey, optionKey, split, when, type FieldUi, type KindUi, type LinkOption } from './kinds';
+	import { amount, elapsedMinutes, fieldKey, optionKey, split, when, type FieldUi, type KindUi, type LinkOption } from './kinds';
 	import LogForm from './LogForm.svelte';
 
 	let { profile, spec, canWrite }: { profile: ProfileSummary; spec: KindUi; canWrite: boolean } = $props();
@@ -54,7 +54,9 @@
 					continue;
 				}
 				const items = (await listRecords(slug, field.recordKind, true)).items;
-				out[field.name] = items.filter((item) => item.status === 'current' || item.status === 'superseded');
+				out[field.name] = items
+					.filter((item) => item.status === 'current' || item.status === 'superseded')
+					.map((record) => ({ id: record.id, title: record.title, record }));
 			}
 			return out;
 		}, slug);
@@ -95,7 +97,7 @@
 		if (field.type === 'date') return dateOnly.format(new Date(String(value)));
 		if (field.type === 'enum') return t(optionKey(spec.kind, field.name, String(value)));
 		if (field.type === 'list' && Array.isArray(value)) return value.join(' · ');
-		if (field.type === 'number' || field.type === 'int') return typeof value === 'number' ? fmtNum(value) : String(value);
+		if (field.type === 'number' || field.type === 'int') return typeof value === 'number' ? amount(value, intlLocale(i18n.lang)) : String(value);
 		if (field.type === 'link') {
 			const target = (links.data?.[field.name] ?? []).find((r) => r.id === value);
 			return target ? target.title : t('hl_link_unavailable');
