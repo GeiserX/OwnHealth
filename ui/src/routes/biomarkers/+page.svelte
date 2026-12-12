@@ -56,12 +56,16 @@
 	$effect.pre(() => {
 		void code;
 		void profile?.slug;
+		fixing = null;
 		fixed = '';
 	});
 	// A save answers the editor it came from: one cancelled while its save was on the way reloads the
 	// values but leaves a newer editor open, with what is typed in it.
 	function savedFor(session: typeof fixing) {
+		const slug = profile?.slug;
+		const marker = code;
 		return (what: string) => {
+			if (profile?.slug !== slug || code !== marker) return;
 			if (fixing === session) fixing = null;
 			fixed = what;
 			load();
@@ -471,7 +475,7 @@
 							<tr><th>{t('h1_th_date')}</th><th>{t('h1_th_value')}</th><th>{t('h1_th_printed')}</th><th>{t('h1_th_range')}</th><th>{t('h1_th_loinc')}</th><th>{t('h1_th_lab')}</th><th>{t('h1_th_status')}</th><th>{t('h1_th_source')}</th>{#if canWrite}<th>{t('bio_th_change')}</th>{/if}</tr>
 						</thead>
 						<tbody>
-							{#each pts.slice().reverse() as p, i (p.src + "|" + i)}
+							{#each pts.slice().reverse() as p (p.id)}
 								<tr>
 									<td class="num">{p.date}</td>
 									<td class="num" style="font-weight:600;color:{p.status && p.status !== 'ok' && p.status !== 'nodata' ? C[p.status] : p.flag && ABN.has(p.flag) ? C.out : 'inherit'}">{fmtPtVal(p)}{#if p.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span>{/if}</td>
@@ -495,7 +499,7 @@
 								{#if fixing?.id === p.id && profile && tr}
 									<tr>
 										<td colspan="9" style="white-space:normal">
-											{#key fixing.mode}
+											{#key fixing}
 												<ObservationFix profile={profile.slug} point={p} alias_group={tr.alias_group} mode={fixing.mode} oncancel={() => (fixing = null)} onsaved={savedFor(fixing)} />
 											{/key}
 										</td>

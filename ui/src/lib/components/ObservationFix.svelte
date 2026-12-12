@@ -2,6 +2,7 @@
 	// Correct or withdraw one lab value, the way diagnoses and medicines are corrected: a correction is a new
 	// version that replaces the value, a withdrawal takes it out; both keep the earlier one with the reason.
 	import '#lib/components/pages2/pages2.css';
+	import { onMount } from 'svelte';
 	import { addManualObservation, retractObservation, searchObservations } from '#lib/api';
 	import type { ObservationOut, TrendPoint } from '#lib/api/types';
 	import { appForm } from '#lib/actions/appForm';
@@ -34,7 +35,9 @@
 	// A correction keeps the row's printed name, day and code, so the value lands in the same chart.
 	let row = $state<ObservationOut | null>(null);
 
-	$effect(() => {
+	// The parent keys this editor by session. Seed its fields once so a trend refresh for a
+	// different correction cannot replace a draft with the value from the server.
+	onMount(() => {
 		if (mode !== 'correct') return;
 		const id = point.id;
 		searchObservations(profile, { alias_group })

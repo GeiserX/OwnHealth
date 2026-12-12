@@ -776,50 +776,85 @@ test('a lab value corrected from its table keeps its draw time, and a reason of 
 	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('retracted');
 });
 
-// A save answers only the editor it came from: an editor cancelled while its save was on the way
-// leaves the newer editor open with what is typed in it. The confirmation belongs to the profile it
-// was made on: the same marker on another profile (the picker keeps ?code) opens without it.
-test('a late lab correction leaves a newer editor open, and its confirmation stays on its profile', async ({ page }) => {
-	const add = async (slug: string, value: string, at: string) => {
-		const res = await page.request.post(`/api/profiles/${slug}/manual-observations`, {
-			data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value, effective_at: at }
-		});
-		expect(res.ok()).toBe(true);
-		return (await res.json()) as { id: string; alias_group: string };
-	};
-	const first = await add('lucia', '101', '2025-05-01T08:00:00+02:00');
-	await add('lucia', '102', '2025-05-02T08:00:00+02:00');
-	await add('alex', '99', '2025-05-03T08:00:00+02:00');
-	await page.goto(`/biomarkers?code=${encodeURIComponent(first.alias_group)}&lang=es`);
-	let release = () => {};
-	const held = new Promise<void>((r) => (release = r));
-	await page.route('**/api/profiles/lucia/manual-observations', async (route) => {
-		await held;
-		await route.continue();
-	});
-	const form = page.locator('form.p2row');
-	await page.locator('tr', { hasText: '2025-05-01' }).getByRole('button', { name: 'Corregir' }).click();
-	await expect(form.getByLabel('Valor')).toHaveValue('101');
-	await form.getByLabel('Valor').fill('100');
-	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
-	const sent = page.waitForRequest((r) => r.method() === 'POST' && r.url().includes('/manual-observations'));
-	await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
-	await sent;
-	await form.getByRole('button', { name: 'Cancelar' }).click();
-	await page.locator('tr', { hasText: '2025-05-02' }).getByRole('button', { name: 'Corregir' }).click();
-	await expect(form.getByLabel('Valor')).toHaveValue('102');
-	await form.getByLabel('Valor').fill('103');
-	release();
-	await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
-	// the first correction is in the table, and the editor of the second is still open with 103
-	await expect(page.locator('tr', { hasText: '2025-05-01' }).locator('td').nth(1)).toContainText('100');
-	await expect(form.getByLabel('Valor')).toHaveValue('103');
-	await page.unroute('**/api/profiles/lucia/manual-observations');
+test.describe('lab saves in flight', () => {
+	// The page route must see the request even when the share target worker would claim the tab.
+	test.use({ serviceWorkers: 'block' });
+	const endpoint = '**/api/profiles/lucia/manual-observations';
 
-	await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
-	await expect(page.locator('tr', { hasText: '2025-05-03' })).toBeVisible();
-	expect(new URL(page.url()).searchParams.get('code')).toBe(first.alias_group);
-	await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toHaveCount(0);
+	async function submitAndHold(page: Page, form: Locator) {
+		let release = () => {};
+		const held = new Promise<void>((r) => (release = r));
+		await page.route(endpoint, async (route) => {
+			await held;
+			await route.continue();
+		}, { times: 1 });
+		const sent = page.waitForRequest(endpoint);
+		await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+		await sent;
+		return release;
+	}
+
+	// A save answers only the editor it came from: an editor cancelled while its save was on the way
+	// leaves the newer editor open with what is typed in it. The confirmation belongs to the profile it
+	// was made on: the same marker on another profile (the picker keeps ?code) opens without it.
+	test('a late lab correction leaves a newer editor open, and its confirmation stays on its profile', async ({ page }) => {
+		const add = async (slug: string, value: string, at: string) => {
+			const res = await page.request.post(`/api/profiles/${slug}/manual-observations`, {
+				data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value, effective_at: at }
+			});
+			expect(res.ok()).toBe(true);
+			return (await res.json()) as { id: string; alias_group: string };
+		};
+		const first = await add('lucia', '101', '2025-05-01T08:00:00+02:00');
+		await add('lucia', '102', '2025-05-02T08:00:00+02:00');
+		await add('alex', '99', '2025-05-03T08:00:00+02:00');
+		await page.goto(`/biomarkers?code=${encodeURIComponent(first.alias_group)}&lang=es`);
+		const form = page.locator('form.p2row');
+		await page.locator('tr', { hasText: '2025-05-01' }).getByRole('button', { name: 'Corregir' }).click();
+		await expect(form.getByLabel('Valor')).toHaveValue('101');
+		await form.getByLabel('Valor').fill('100');
+		await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
+		const release = await submitAndHold(page, form);
+		await form.getByRole('button', { name: 'Cancelar' }).click();
+		await page.locator('tr', { hasText: '2025-05-02' }).getByRole('button', { name: 'Corregir' }).click();
+		await expect(form.getByLabel('Valor')).toHaveValue('102');
+		await form.getByLabel('Valor').fill('103');
+		release();
+		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
+		// the first correction is in the table, and the editor of the second is still open with 103
+		await expect(page.locator('tr', { hasText: '2025-05-01' }).locator('td').nth(1)).toContainText('100');
+		await expect(form.getByLabel('Valor')).toHaveValue('103');
+
+		await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
+		await expect(page.locator('tr', { hasText: '2025-05-03' })).toBeVisible();
+		expect(new URL(page.url()).searchParams.get('code')).toBe(first.alias_group);
+		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toHaveCount(0);
+	});
+
+	test('a correction answered after switching profiles keeps its confirmation on the original profile', async ({ page }) => {
+		const created = await page.request.post('/api/profiles/lucia/manual-observations', {
+			data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value: '104', effective_at: '2025-05-04T08:00:00+02:00' }
+		});
+		expect(created.ok()).toBe(true);
+		const { alias_group } = await created.json();
+		await page.goto(`/biomarkers?code=${encodeURIComponent(alias_group)}&lang=es`);
+		await page.locator('tr', { hasText: '2025-05-04' }).getByRole('button', { name: 'Corregir' }).click();
+		const form = page.locator('form.p2row');
+		await expect(form.getByLabel('Valor')).toHaveValue('104');
+		await form.getByLabel('Valor').fill('105');
+		await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
+		const release = await submitAndHold(page, form);
+		const loaded = page.waitForResponse('**/api/profiles/alex/trend?*');
+		await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
+		await (await loaded).finished();
+		const saved = page.waitForResponse(endpoint);
+		release();
+		const response = await saved;
+		expect(response.ok()).toBe(true);
+		await response.finished();
+		await page.waitForLoadState('networkidle');
+		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toHaveCount(0);
+	});
 });
 
 // The drug check on the medicines screen asks again after each change to the medicines, so a medicine
