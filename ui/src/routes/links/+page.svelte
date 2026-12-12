@@ -363,6 +363,7 @@
 
 
 <style>
+	.sl-top b, #shl-made { overflow-wrap: anywhere; }
 	.sl-wrap {
 		max-width: 760px;
 		display: grid;

@@ -2,6 +2,7 @@
 	import type { VariantLookup as Lookup } from '#lib/api/types';
 	import { app } from '#lib/state/app.svelte';
 	import { getMe } from '#lib/api/core';
+	import { latestReviewTotal } from '#lib/logic/connections';
 	import { collection } from '#lib/logic/loader';
 	import { callValue, callWord, searchRows } from '#lib/logic/genome';
 	import { page } from '$app/state';
@@ -85,8 +86,9 @@
 			const user = app.me?.user.id;
 			await dismissReview(id, 'read');
 			load();
-			const me = await getMe();
-			if (app.me && app.me.user.id === user && me.user.id === user) app.me.review_open = me.review_open;
+			await latestReviewTotal(getMe, n => {
+				if (app.me && app.me.user.id === user) app.me.review_open = n;
+			});
 		} catch (e) {
 			actionError = errText(e);
 		}
@@ -131,10 +133,10 @@
 		rsid = prefill ? query.toLowerCase() : '';
 	});
 	const catLabel = (c: string) => (t('i2_cat_' + c) === 'i2_cat_' + c ? c : t('i2_cat_' + c));
-	const findingById = (id: string) => g?.findings.find((f) => f.id === id) ?? null;
+	const findingById = (id: string) => matches.find((f) => f.id === id) ?? null;
 	// The PGx gene grid: one box per CPIC gene, with its call or why there is none.
 	const list = (xs: (string | number)[]) => new Intl.ListFormat(i18n.lang, { type: 'conjunction' }).format(xs.map(String));
-	const grid = $derived(g?.pgx_grid ?? []);
+	const grid = $derived(searchRows(g?.pgx_grid ?? [], query, () => ''));
 	const staleNote = $derived.by(() => {
 		const rows = grid.filter((r) => r.stale);
 		if (!rows.length) return '';

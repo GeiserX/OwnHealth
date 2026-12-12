@@ -4,7 +4,7 @@ test('31 same names remain distinct on a phone and in the Share picker', async (
 	await page.setViewportSize({width:360,height:740});
 	await page.route('**/api/me',async route=>{
 		const me=await (await route.fetch()).json();
-		me.profiles=me.profiles.slice(0,2).map((p:object)=>({...p,display_name:'Alex Example',initials:'AE'}));
+		me.profiles=me.profiles.filter((p:{slug:string})=>['alex','lucia'].includes(p.slug)).map((p:object)=>({...p,display_name:'Alex Example',initials:'AE'}));
 		await route.fulfill({json:me});
 	});
 	await page.goto('/share?lang=en');
@@ -15,7 +15,7 @@ test('31 same names remain distinct on a phone and in the Share picker', async (
 	expect(new Set(await options.allTextContents()).size).toBe(2);
 	await page.locator('.phone-profile').focus();
 	await page.keyboard.press('ArrowDown');
-	await expect(page.locator('.phone-profile')).toHaveValue('sam');
+	await expect(page.locator('.phone-profile')).toHaveValue('lucia');
 });
 
 test('27 failed logout covers records and retries, callback failures are visible',async({page})=>{
@@ -59,4 +59,84 @@ test('38 late and empty deliveries after a share navigation',async({page})=>{
 	await deliver(false);
 	await expect(page.getByText('example.pdf')).toBeVisible();
 	await expect(page.locator('main .note[role=status]')).toHaveCount(0);
+});
+
+test('04 masked recipients have distinct references and only an existing share can be withdrawn',async({page})=>{
+	let body:unknown;
+	const ids=['00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002'];
+	await page.route('**/api/profiles/alex/family-shares',r=>{
+		if(r.request().method()==='PUT'){
+			body=r.request().postDataJSON();
+			return r.fulfill({json:{categories:[]}});
+		}
+		const items=ids.map((profile,i)=>({profile,masked:true,display_name:null,minor:null,history:false,categories:i===1&&!body?['labs']:[]}));
+		return r.fulfill({json:{profile:'alex',minor:false,categories:['labs','cascade'],items}});
+	});
+	await page.goto('/family?lang=en');
+	const boxes=page.locator('[aria-labelledby=fam-share-h] input[type=checkbox]');
+	await expect(boxes).toHaveCount(4);
+	await expect(boxes.nth(0)).toBeDisabled();
+	await expect(boxes.nth(2)).toHaveAccessibleName(new RegExp(ids[1]));
+	await boxes.nth(2).click();
+	await page.locator('[aria-labelledby=fam-share-h]').getByRole('button',{name:'Revoke',exact:true}).click();
+	await expect.poll(()=>body).toEqual({target:ids[1],categories:[]});
+});
+
+test('34 and 35 the displayed reference and local expiry identify one of two identical links',async({page})=>{
+	const ids=['11111111-1111-4000-8000-000000000001','11111111-1111-4000-8000-000000000002'];
+	let deleted='';
+	await page.route('**/api/profiles/alex/shl',r=>r.fulfill({json:{open:['read:summary'],items:ids.map(id=>({
+		id,label:null,passcode:false,categories:['read:summary'],created_at:'2026-12-12T23:30Z',expires_at:'2099-12-12T23:30Z',
+		state:'active',opened:0,reason:null,last_access_at:null
+	}))}}));
+	await page.route('**/api/profiles/alex/shl/*',r=>{
+		deleted=r.request().url();
+		return r.fulfill({json:{id:ids[1],revoked:true}});
+	});
+	await page.goto('/links?lang=en');
+	const row=page.getByTestId('shl-row').filter({hasText:ids[1]});
+	await expect(row).toContainText(/2099.*\d\d:\d\d/);
+	await row.getByRole('button',{name:new RegExp('Revoke.*'+ids[1])}).click();
+	await expect(row.getByText(new RegExp(ids[1]))).toHaveCount(2);
+	await row.getByRole('button',{name:'Revoke',exact:true}).click();
+	await expect.poll(()=>deleted).toContain('/shl/'+ids[1]);
+});
+
+test('30 facts-only variant displays its GT, source and translated unknown state',async({page})=>{
+	await page.route('**/api/profiles/alex/genome/variant?*',r=>r.fulfill({json:{calls:[{gt:'0/1',source:'Example array',zygosity:'unknown',call_state:'no_call'}],limitations:[]}}));
+	await page.goto('/genome?lang=en');
+	await page.getByRole('button',{name:'Lookup variant'}).click();
+	await page.locator('#rsid').fill('rs42');
+	await page.locator('form').filter({has:page.locator('#rsid')}).getByRole('button',{name:'Search'}).click();
+	for(const text of ['GT 0/1','Example array','Unknown','No reliable result']) await expect(page.locator('dl.lk')).toContainText(text);
+});
+
+test('38 signed-out Share keeps the initiating document while signing in',async({page})=>{
+	let signed=false;
+	await page.route('**/api/me',r=>signed?r.continue():r.fulfill({status:401}));
+	await page.route('**/api/auth/state',r=>r.fulfill({json:{setup_needed:false,passkeys_possible:false,password_allowed:true,oidc:{enabled:false}}}));
+	await page.route('**/api/auth/password/login',r=>{signed=true;return r.fulfill({json:{user_id:'example'}});});
+	await page.goto('/share?received=1&lang=en');
+	await page.locator('input[autocomplete=username]').fill('Alex Example');
+	await page.locator('input[type=password]').fill('synthetic example');
+	await page.evaluate(()=>document.documentElement.dataset.initiator='yes');
+	await page.locator('form button[type=submit]').click();
+	await expect(page.locator('main input[type=file]')).toBeAttached();
+	await expect(page.locator('html')).toHaveAttribute('data-initiator','yes');
+});
+
+test('40 and 47 the first-run date has a full row and a visible boundary on a narrow screen',async({page})=>{
+	await page.setViewportSize({width:320,height:800});
+	await page.route('**/api/me',r=>r.fulfill({status:401}));
+	await page.route('**/api/auth/state',r=>r.fulfill({json:{setup_needed:true,passkeys_possible:true,oidc:{enabled:false}}}));
+	await page.goto('/login?lang=es');
+	const date=page.locator('.su-row input[type=date]');
+	await date.fill('2001-01-02');
+	await expect(date).toHaveCSS('border-top-color','rgb(118, 138, 160)');
+	expect(await date.evaluate(el=>el.clientWidth)).toBeGreaterThan(180);
+	await date.focus();
+	await expect(date).toHaveCSS('outline-style','solid');
+	await page.locator('.su-row select').selectOption('unknown');
+	await page.locator('.su-row').evaluate(el=>{el.style.fontSize='200%';});
+	expect(await page.locator('.su-row').evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
 });

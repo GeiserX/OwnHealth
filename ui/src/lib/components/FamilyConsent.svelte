@@ -1,4 +1,5 @@
 <script lang="ts">
+	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import { canToggleShare, personLabel, reference } from '#lib/logic/people';
 	// Consent per relative for cross-profile hints (v0.3, GET/PUT /profiles/{p}/family-shares): for each
 	// other profile of the household, whether this profile's lab results and genetic findings may feed a
@@ -32,15 +33,27 @@
 	type Item = FamilyShares['items'][number];
 	// The box keeps focus while it saves (no `disabled`), and shows what is stored: a click during a save,
 	// a failed save and a cancelled step-up put it back, because `checked` alone never writes it back.
+	let pending = $state<{ target: string; cat: ShareCategory; save: () => void } | null>(null);
 	function toggle(item: Item, cat: ShareCategory, input: HTMLInputElement) {
 		const stored = () => (input.checked = item.categories.includes(cat));
-		if (busy || !canToggleShare(item, cat)) return stored();
-		if (item.masked && !window.confirm(nameOf(item) + ' · ' + t('fam_share_' + cat) + ' · ' + t('i2_revoke'))) return stored();
+		if (pending || busy || !canToggleShare(item, cat)) return stored();
 		const next = (shares.data?.categories ?? []).filter((c) => (c === cat ? input.checked : item.categories.includes(c)));
+		const slug = profile.slug;
+		const save = () => {
+			pending = null;
+			if (slug !== profile.slug) return;
+			apply(slug, item, next, stored);
+		};
+		if (item.masked) {
+			stored();
+			pending = { target: item.profile, cat, save };
+		} else save();
+	}
+	function apply(slug: string, item: Item, next: ShareCategory[], stored: () => void) {
 		busy = item.profile;
 		error = null;
 		withStepUp(async () => {
-			const r = await putFamilyShare(profile.slug, item.profile, next);
+			const r = await putFamilyShare(slug, item.profile, next);
 			item.categories = r.categories;
 		})
 			.catch((e) => (error = { target: item.profile, text: errText(e), raw: errRaw(e) }))
@@ -92,6 +105,9 @@
 						</label>
 						{#if item.minor}<span class="dim small" id="fam-share-minor-{item.profile}">{t('fam_share_adults')}</span>{/if}
 					</div>
+					 {#if pending?.target === item.profile}
+						<ConfirmRow text={name + ' · ' + t('fam_share_' + pending.cat)} confirmLabel={t('i2_revoke')} onconfirm={pending.save} oncancel={() => pending = null} />
+					{/if}
 					{#if busy === item.profile}<div class="dim small" role="status">{t('fam_share_saving')}</div>{/if}
 					{#if error?.target === item.profile}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
 				</li>
@@ -123,6 +139,7 @@
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
+		overflow-wrap: anywhere;
 		font-size: 12.5px;
 	}
 	.who .dim {
