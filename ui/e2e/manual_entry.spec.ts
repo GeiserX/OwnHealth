@@ -66,7 +66,7 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	// a new medicine can be entered as no longer taken, with no dates at all
 	await current.getByRole('button', { name: 'Añadir a mano' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Hierro sintético');
-	await add.getByLabel('Estado', {exact:true}).selectOption('stopped');
+	await add.getByRole('combobox', { name: 'Estado', exact: true }).selectOption('stopped');
 	await expect(add.getByText('Déjala vacía si no la sabes.')).toBeVisible();
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(history.locator('.medrow', { hasText: 'Hierro sintético' }).locator('li')).toContainText('inicio desconocido → fin desconocido');
@@ -78,7 +78,7 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	await current.getByRole('button', { name: 'Añadir a mano' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Zinc sintético');
 	await add.getByLabel('desde').fill('2024-03-01');
-	await add.getByLabel('Estado', {exact:true}).selectOption('stopped');
+	await add.getByRole('combobox', { name: 'Estado', exact: true }).selectOption('stopped');
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(history.locator('.medrow', { hasText: 'Zinc sintético' }).locator('li')).toContainText('2024-03-01 → fin desconocido');
 	await page.goto('/timeline?lang=es');
@@ -644,7 +644,7 @@ test('correcting a medication in the Spanish Timeline keeps its on-hold status o
 
 	const dialog = page.getByRole('dialog');
 	await expect(dialog.getByLabel('hasta')).toHaveValue(end);
-	await expect(dialog.getByLabel('Estado', {exact:true})).not.toHaveValue('stopped');
+	await expect(dialog.getByRole('combobox', { name: 'Estado', exact: true })).toHaveValue('on_hold');
 	await dialog.getByLabel('Medicamento o suplemento').fill(after);
 	await dialog.getByLabel('Motivo del cambio').fill('Corrección del nombre');
 	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
