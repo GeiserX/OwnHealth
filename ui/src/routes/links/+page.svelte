@@ -7,7 +7,7 @@
 	// Each link says its state, who opened it, and can be revoked.
 	// The PIN input has no name, so no form submit can ever put it in a URL; it is cleared once used.
 	// What the form offers is what the server will accept: the list answer's `open` categories.
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import '#lib/components/pages2/pages2.css';
@@ -27,9 +27,11 @@
 	import { DAYS, DEFAULT_DAYS, PICKS, accessKey, canShare, categoriesFor, expiryKey, mayShare, pinProblem, profileForLinks, revocable, shownCategories, stateOf } from './logic';
 	import { qrOf } from './qr';
 
+	let unavailable = $state(page.url.searchParams.has('profile'));
 	function selectProfile(profileId: string | null) {
 		const current = currentProfile()?.slug ?? null;
 		const next = profileForLinks(profileId, app.me?.profiles ?? [], current);
+		unavailable = profileId !== null && !next;
 		if (next && next !== current) setProfile(next);
 	}
 	// The shell mounts this page after /me arrives. Handle that first URL and later navigations
@@ -39,7 +41,7 @@
 		if (to) selectProfile(to.url.searchParams.get('profile'));
 	});
 
-	const prof = $derived(currentProfile());
+	const prof = $derived(unavailable ? null : currentProfile());
 	const slug = $derived(prof?.slug ?? '');
 	const name = $derived(prof?.display_name ?? '');
 	const sharer = $derived(mayShare(prof?.role, prof?.break_glass));
@@ -101,6 +103,9 @@
 		logOf = null;
 		error = null;
 		label = '';
+		days = DEFAULT_DAYS;
+		lang = untrack(() => i18n.lang);
+		rowError = null;
 		pin = '';
 		picked = [...PICKS];
 		if (s && ok) load();
@@ -202,7 +207,9 @@
 
 <PageHeader title={t('shl_nav')} sub={name && sharer && !refused ? tf('shl_sub', { name }) : undefined} />
 
-{#if !prof}
+{#if unavailable}
+	<div class="card"><p role="alert">{t('cp_link_unavailable')}</p><a class="btn" href="/links">{t('shl_nav')}</a></div>
+{:else if !prof}
 	<div class="card"><div class="empty" role="status">{t('fu_oa_noprofiles')}</div></div>
 {:else if prof.break_glass}
 	<div class="card"><div class="empty" role="status">{tf('shl_who_bg', { name })}</div></div>

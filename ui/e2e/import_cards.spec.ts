@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 // The summary cards of Import & review say what their number counts, in en and es: the open items each
 // channel left for a person, and the inbox mail held in quarantine. The numbers are the server's counts
 // per kind, not a count over the list's first page. Apple Health has no number of its own: an export's
@@ -40,7 +41,7 @@ async function withFailingClinvar(fn: () => Promise<void>) {
 
 async function openAs(page: Page, path: string, lang: string) {
 	await page.goto(`${path}?lang=${lang}`);
-	await page.evaluate(() => localStorage.setItem('oh.profile', 'alex'));
+	await selectForSession(page, 'alex');
 	await page.reload();
 }
 

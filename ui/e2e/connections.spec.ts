@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 // The Connections screen against the fake SMART vendor (fake-vendor.mjs): a person connects Alex's
 // record, sees the sign-in end soon, sees the vendor ask for consent again, reconnects (the reverse
 // path clears it), follows an open sync-gap alert to review, reads every callback error in es and
@@ -97,7 +98,7 @@ test('a person connects a record, sees a short grant, reconnects after the vendo
 	sql(
 		`insert into review_item (household_id, profile_id, kind, ref_table, ref_id, payload) select household_id, id, 'source_gap', 'source', '${source}', '{"message":{"en":"Sync has stopped for LabNorte. You can reconnect from Connections.","es":"Se ha interrumpido la sincronización de LabNorte. Puedes volver a conectar desde Conexiones."}}' from profile where id = '${profile}'`
 	);
-	await page.evaluate(() => localStorage.setItem('oh.profile', 'sam'));
+	await selectForSession(page, 'sam');
 	await page.reload();
 	await expect(card).toContainText('1 sync gap alert is open.');
 	await expect(card.locator('.pill')).toHaveText('Watch'); // a sync gap is never shown as OK

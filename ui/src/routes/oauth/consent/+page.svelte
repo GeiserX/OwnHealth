@@ -6,6 +6,7 @@
 	// redirect URI, PKCE and the resource. Every profile and every requested scope is a checkbox in plain
 	// words; nothing is pre-checked beyond read:summary, and no profile is. Approving needs step-up.
 	import '#lib/components/pages2/pages2.css';
+	import { onDestroy } from 'svelte';
 	import { page } from '$app/state';
 	import { approveOAuth, denyOAuth, getOAuthRequest, type IdentityMode, type OAuthRequestOut } from '#lib/api/inbox';
 	import type { Scope } from '#lib/api/types';
@@ -21,6 +22,8 @@
 
 	const RISKY: Scope[] = ['read:genome_raw', 'read:sensitive'];
 	const req = new Loader<OAuthRequestOut>();
+	let alive = true;
+	onDestroy(() => { alive = false; });
 	const id = $derived(page.url.searchParams.get('request') ?? '');
 	// The authorization server sends a person's browser here with ?error=<code>&detail=<text> when it
 	// refused the app's request. The detail is the app's own input echoed back: plain text only.
@@ -45,14 +48,16 @@
 	$effect(() => {
 		const rid = id;
 		if (!rid) return;
-		req.run(async () => {
-			const r = await getOAuthRequest(rid);
-			const d = consentDefaults(r.scopes.map(scopeOf), r.default_days ?? 90);
-			scopes = d.scopes;
-			profiles = d.profiles;
-			days = d.days;
-			return r;
-		}, rid);
+		req.run(() => getOAuthRequest(rid), rid);
+	});
+	$effect(() => {
+		const r = req.data;
+		if (!r || r.id !== id) return;
+		const d = consentDefaults(r.scopes.map(scopeOf), r.default_days ?? 90);
+		scopes = d.scopes;
+		profiles = d.profiles;
+		days = d.days;
+		identity = 'pseudonymous';
 	});
 
 	type ReqScope = OAuthRequestOut['scopes'][number];
@@ -93,7 +98,7 @@
 			const r = await withStepUp(() =>
 				approveOAuth(id, { scopes: scopes as Scope[], profile_ids: profiles, default_profile: profiles[0], identity_mode: identity, days })
 			);
-			location.href = r.redirect;
+			if (alive) location.href = r.redirect;
 		} catch (err) {
 			error = errText(err);
 			busy = false;
@@ -102,7 +107,8 @@
 	async function deny() {
 		busy = true;
 		try {
-			location.href = (await denyOAuth(id)).redirect;
+			const r = await denyOAuth(id);
+			if (alive) location.href = r.redirect;
 		} catch (err) {
 			error = errText(err);
 			busy = false;

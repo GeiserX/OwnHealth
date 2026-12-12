@@ -23,7 +23,7 @@
 	import { roleCell } from '#lib/logic/grants';
 	import { backSummary, giveBackGrant, lapsed, localDay, type FormerAccess } from '#lib/logic/transfer';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
-	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
+	import { AVATAR_COLORS, app, currentProfile, setProfile, patientKey, refreshSession } from '#lib/state/app.svelte';
 
 	const me = $derived(app.me);
 	const profiles = $derived(me?.profiles ?? []);
@@ -85,7 +85,7 @@
 				country: nr.country.trim().toUpperCase() || null
 			};
 			const made = await addRelative(body);
-			app.me = await getMe();
+			await refreshSession(getMe);
 			setProfile(made.slug);
 			load();
 			form = '';
@@ -307,8 +307,8 @@
 <div class="fam">
 	<div class="grid" style="align-content:start">
 		<!-- keyed: a drawer left open for one profile must never save under the next one -->
-		{#if onScreen}{#key onScreen.slug}<Pedigree profile={onScreen} {profiles} />{/key}{/if}
-		{#if onScreen}{#key onScreen.slug}<GedcomImport profile={onScreen} />{/key}{/if}
+		{#if onScreen}{#key patientKey()}<Pedigree profile={onScreen} {profiles} />{/key}{/if}
+		{#if onScreen}{#key patientKey()}<GedcomImport profile={onScreen} />{/key}{/if}
 	</div>
 	<div class="grid" style="align-content:start">
 		<div class="card">
@@ -349,8 +349,8 @@
 			{/if}
 			<div class="note" style="margin-top:6px">{t('h1_grants_note')}</div>
 		</div>
-		{#if onScreen && hh.data}{#key onScreen.slug}<FamilyConsent profile={onScreen} manages={manages(onScreen.slug)} />{/key}{/if}
-		{#if me && onScreen?.role === 'owner' && !onScreen.break_glass}{#key onScreen.slug}<BreakGlassOwner profile={onScreen} household={hh.data} me={me.user.id} />{/key}{/if}
+		{#if onScreen && hh.data}{#key patientKey()}<FamilyConsent profile={onScreen} manages={manages(onScreen.slug)} />{/key}{/if}
+		{#if me && onScreen?.role === 'owner' && !onScreen.break_glass}{#key patientKey()}<BreakGlassOwner profile={onScreen} household={hh.data} me={me.user.id} />{/key}{/if}
 	</div>
 </div>
 

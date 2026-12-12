@@ -12,6 +12,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, scopeText, tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { watchActive } from '#lib/logic/lifetime';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { endErrorKey, ownerStep, phase, statusLine, when } from '#lib/logic/breakglass';
 	import { app } from '#lib/state/app.svelte';
@@ -53,6 +54,13 @@
 			reread = r.id;
 			load();
 		}
+	});
+	$effect(() => {
+		if (step) return watchActive(load);
+	});
+	$effect(() => {
+		void step;
+		confirming = false;
 	});
 	let confirming = $state(false);
 	let busy = $state(false);

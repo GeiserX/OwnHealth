@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 // A diagnosis or an allergy typed by hand says whether it is over and whether a doctor confirmed it: a
 // diagnosis resolved on a day nobody knows, one only suspected and then confirmed and resolved on Correct, plus a
 // suspected allergy and a confirmed allergy with its severity and reaction. The list, the timeline and the drug check say the same words the form
@@ -14,7 +15,7 @@ async function records(page: Page, kind: string, history = false): Promise<Rec[]
 }
 
 test.beforeEach(async ({ page }) => {
-	await page.addInitScript(() => localStorage.setItem('oh.profile', 'lucia'));
+	await selectForSession(page, 'lucia');
 });
 
 test('a diagnosis can be resolved with no date and marked as suspected, and an allergy says how sure and how severe', async ({ page }) => {

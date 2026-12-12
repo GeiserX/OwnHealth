@@ -11,6 +11,7 @@
 	import { Loader, errRaw, errText, scopeText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { watchActive } from '#lib/logic/lifetime';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { canLogIn, contactChoices, endErrorKey, ownerStep, phase, statusLine, when } from '#lib/logic/breakglass';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
@@ -37,6 +38,11 @@
 			reread = due;
 			load();
 		}
+	});
+
+	const watching = $derived(view.data?.open_requests.some(r => !!ownerStep(r, now)));
+	$effect(() => {
+		if (watching) return watchActive(load);
 	});
 
 	const loc = $derived(intlLocale(i18n.lang));

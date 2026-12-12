@@ -56,8 +56,9 @@ test('a Share links URL selects only a profile this person may share', () => {
 	] as const;
 	assert.equal(profileForLinks('owner', profiles, 'alex'), 'lucia');
 	assert.equal(profileForLinks('guardian', profiles, 'alex'), 'sam');
-	for (const id of ['unknown', 'viewer', 'emergency', null]) {
-		assert.equal(profileForLinks(id, profiles, 'alex'), 'alex', String(id));
+	assert.equal(profileForLinks(null, profiles, 'alex'), 'alex');
+	for (const id of ['unknown', 'viewer', 'emergency', '']) {
+		assert.equal(profileForLinks(id, profiles, 'alex'), null, String(id));
 	}
 	assert.equal(profileForLinks('unknown', [], null), null);
 });

@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 // Who a profile is, as lab reports print it (PUT /api/profiles/{p}/identity): the first-run setup form and
 // the Add relative form say under the name that reports are matched by the name and the birth date; a
 // sister or brother is a relationship of its own; the form starts each new relative at the default
@@ -119,7 +120,7 @@ for (const c of CASES) {
 		});
 		expect(o.status(), await o.text()).toBe(201);
 		const other = (await o.json()).slug;
-		await page.addInitScript((s) => localStorage.setItem('oh.profile', s), other);
+		await selectForSession(page, other);
 
 		await page.goto(`/settings?lang=${c.lang}`);
 		const card = page.locator('section.card').filter({ has: page.getByRole('heading', { name: typo }) });
@@ -149,7 +150,7 @@ for (const c of CASES) {
 		await expect(done.getByRole('status').getByRole('link')).toHaveText(c.link);
 		await done.getByRole('status').getByRole('link').click();
 		await expect(page).toHaveURL(/\/import-review/);
-		expect(await page.evaluate(() => localStorage.getItem('oh.profile'))).toBe(slug);
+		await expect(page.locator('.profiles .on')).toContainText(fixed);
 		expect(errors).toEqual([]);
 	});
 

@@ -16,7 +16,7 @@ export function profileForLinks(
 	current: string | null
 ): string | null {
 	const target = profiles.find((p) => p.id === profileId && mayShare(p.role, p.break_glass));
-	return target?.slug ?? current;
+	return profileId === null ? current : target?.slug ?? null;
 }
 
 /** Whether the views menu shows Share links: at least one profile this person may share. */

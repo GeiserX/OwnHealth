@@ -40,7 +40,7 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { t } from '#lib/i18n/index.svelte';
 	import { around, deletedNoteKeys, identityNameProblem, lastSignIn, nameTaken, todayIso } from '#lib/logic/people';
-	import { app, setProfile } from '#lib/state/app.svelte';
+	import { app, setProfile, clearSession, refreshSession } from '#lib/state/app.svelte';
 
 	const LOCKABLE: Scope[] = ['read:labs', 'read:vitals', 'read:wearables', 'read:records', 'read:genome', 'read:genome_raw', 'read:sensitive', 'read:documents_text'];
 	const ROLES: Role[] = ['viewer', 'caregiver', 'guardian'];
@@ -61,6 +61,13 @@
 		hh.run(getHousehold);
 	};
 	$effect(loadAll);
+
+	function changeAccess(slug: string, write: () => Promise<unknown>) {
+		return act(slug, async () => {
+			await write();
+			await refreshSession(getMe, true);
+		});
+	}
 
 	async function act(where: string, fn: () => Promise<unknown>, reload = true) {
 		busy = true;
@@ -90,6 +97,7 @@
 		}, false);
 	async function signOut() {
 		await logout().catch(() => null);
+		clearSession();
 		location.href = '/';
 	}
 	const managed = $derived(((hh.data?.profiles ?? []) as HhProfile[]).filter((p) => p.can_manage));
@@ -146,9 +154,10 @@
 			confirmSlug = '';
 			await tick();
 			deletedEl?.focus();
-			app.me = await getMe();
-			if (app.profile === slug) {
-				const own = app.me.profiles.find((p) => p.is_self) ?? app.me.profiles[0];
+			const selected = app.me?.profiles.find(p => p.id === app.profileId)?.slug === slug;
+			const me = await refreshSession(getMe, true);
+			if (selected && me) {
+				const own = me.profiles.find((p) => p.is_self) ?? me.profiles[0];
 				if (own) setProfile(own.slug);
 			}
 		});
@@ -179,7 +188,7 @@
 		meStale = false;
 		try {
 			// the switcher, the page headers and the ages read /me
-			app.me = await getMe();
+			await refreshSession(getMe);
 		} catch {
 			meStale = true;
 		}
@@ -232,7 +241,7 @@
 	const today = todayIso();
 	function toggleLock(slug: string, locks: Scope[], s: Scope, on: boolean) {
 		const next = on ? [...locks, s] : locks.filter((x) => x !== s);
-		act(slug, () => putLocks(slug, next));
+		changeAccess(slug, () => putLocks(slug, next));
 	}
 </script>
 
@@ -432,11 +441,11 @@
 				{/if}
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('i2_sensitive')}</div>
 				<div class="set">
-					<Switch on={p.genome_sensitive_ui} label="{t('i2_sens_ui')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_ui)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { ui: on }))} />
+					<Switch on={p.genome_sensitive_ui} label="{t('i2_sens_ui')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_ui)} onchange={(on) => changeAccess(p.slug, () => putSensitive(p.slug, { ui: on }))} />
 					<div style="flex:1;min-width:0"><div>{t('i2_sens_ui')}</div><div class="dim" style="font-size:11px">{t('i2_sens_ui_d')}</div></div>
 				</div>
 				<div class="set">
-					<Switch on={!!p.genome_sensitive_agents} label="{t('i2_sens_ag')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_agents)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { agents: on }))} />
+					<Switch on={!!p.genome_sensitive_agents} label="{t('i2_sens_ag')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_agents)} onchange={(on) => changeAccess(p.slug, () => putSensitive(p.slug, { agents: on }))} />
 					<div style="flex:1;min-width:0"><div>{t('i2_sens_ag')}</div><div class="dim" style="font-size:11px">{t('i2_sens_ag_d')}</div></div>
 				</div>
 				{#if p.is_minor}<div class="note">{t('i2_minor_d')}</div>{/if}

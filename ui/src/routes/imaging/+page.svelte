@@ -9,6 +9,7 @@
 	import type { JobInfo, Timeline, TimelineEvent } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
+	import { draftScope } from '#lib/logic/draft_scope';
 	import { openViewer } from '#lib/imaging';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { IMPORT_POLL, imagingLines, uploadRefusal } from '#lib/logic/imaging';
@@ -32,22 +33,26 @@
 	const study = $derived(studies.find((s) => s.study_id === picked) ?? studies[0] ?? null);
 
 	// ---- open in the viewer ----
+	const viewer = draftScope();
+	const visit = $derived(viewer.open(profile?.id, study?.study_id ?? null));
 	let opening = $state(false);
 	let openError = $state<Err | null>(null);
 	async function open(s: TimelineEvent) {
 		if (!profile || !s.study_instance_uid) return;
+		const token = visit;
 		opening = true;
 		openError = null;
 		try {
-			await openViewer(profile.slug, s.study_instance_uid);
+			await openViewer(profile.slug, s.study_instance_uid, () => viewer.current(token));
 		} catch (e) {
-			openError = { text: errText(e), raw: errRaw(e) };
+			if (viewer.current(token)) openError = { text: errText(e), raw: errRaw(e) };
 		} finally {
-			opening = false;
+			if (viewer.current(token)) opening = false;
 		}
 	}
 	$effect(() => {
-		void study?.study_id;
+		void visit;
+		opening = false;
 		openError = null;
 	});
 
@@ -61,7 +66,7 @@
 	function refreshReviewTotal() {
 		getMe()
 			.then((m) => {
-				if (app.me) app.me.review_open = m.review_open;
+				if (!destroyed && app.me?.user.id === m.user.id && app.me.household.id === m.household.id) app.me.review_open = m.review_open;
 			})
 			.catch(() => undefined);
 	}
@@ -86,6 +91,7 @@
 	let destroyed = false;
 	onDestroy(() => {
 		destroyed = true;
+		viewer.close();
 		follow.stop();
 	});
 	// an upload belongs to the profile it was sent for

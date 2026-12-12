@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 // Records typed by hand, as a person enters them: a medicine with no known start, a medicine no longer
 // taken with no known end (on the timeline too), a procedure from the timeline, and a record form on the
 // timeline that is wide enough to read and keeps what was typed when the person switches kind or saves
@@ -26,7 +27,7 @@ const labelLines = (form: Locator) =>
 	);
 
 test.beforeEach(async ({ page }) => {
-	await page.addInitScript(() => localStorage.setItem('oh.profile', 'lucia'));
+	await selectForSession(page, 'lucia');
 });
 
 test('a medicine saves with no start, and stops without an end date, keeping the earlier version', async ({ page }) => {

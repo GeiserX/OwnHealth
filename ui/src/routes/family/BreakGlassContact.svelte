@@ -16,13 +16,12 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
+	import { watchActive } from '#lib/logic/lifetime';
 	import { phase, statusLine, when } from '#lib/logic/breakglass';
 	import { goto } from '$app/navigation';
 	import { tick } from 'svelte';
-	import { app, setProfile } from '#lib/state/app.svelte';
+	import { refreshSession, setProfile } from '#lib/state/app.svelte';
 
-	/** How often an open request is read again while the page stays open. */
-	const REFRESH_MS = 60_000;
 	const named = new Loader<{ items: BreakGlassNamed[] }>();
 	const load = () => named.run(myBreakGlass);
 	const refresh = () => named.run(async () => {
@@ -58,13 +57,7 @@
 	// a boolean, so the clock's ticks do not restart the timer
 	const watching = $derived(items.some(open));
 	$effect(() => {
-		if (!watching) return;
-		const id = setInterval(refresh, REFRESH_MS);
-		window.addEventListener('focus', refresh);
-		return () => {
-			clearInterval(id);
-			window.removeEventListener('focus', refresh);
-		};
+		if (watching) return watchActive(refresh);
 	});
 	function start(slug: string) {
 		asking = slug;
@@ -87,10 +80,26 @@
 			.finally(() => (busy = false));
 	}
 	// An open request adds the profile to the person's list (`/me`, break_glass: true).
-	async function openRecords(slug: string) {
-		app.me = await getMe();
-		setProfile(slug);
-		await goto('/');
+	let openError = $state('');
+	let opening = $state(false);
+	async function openRecords(id: string) {
+		opening = true;
+		openError = '';
+		try {
+			const me = await refreshSession(getMe);
+			const target = me?.profiles.find(p => p.id === id && p.break_glass);
+			if (!target || !setProfile(target.slug)) {
+				openError = t('cp_link_unavailable');
+				await load();
+				return;
+			}
+			await goto('/');
+		} catch (e) {
+			openError = errText(e);
+			await refresh();
+		} finally {
+			opening = false;
+		}
 	}
 	const statusText = (n: BreakGlassNamed) => {
 		if (!n.request) return '';
@@ -99,6 +108,7 @@
 	};
 </script>
 
+{#if openError}<div class="p2err" role="alert">{openError}</div>{/if}
 {#if named.error && !named.data}
 	<section class="card bg" aria-labelledby="bg-mine-h" data-testid="bg-contact-card">
 		<h3 id="bg-mine-h">{t('bgl_mine')}<span class="r">{t('h1_bg_r')}</span></h3>
@@ -117,7 +127,7 @@
 						<div class="status" role="status" id="bg-st-{n.profile.slug}" tabindex="-1">{statusText(n)}</div>
 					{/if}
 					{#if n.request && phase(n.request, now) === 'active'}
-						<div class="p2row"><button class="btn" onclick={() => openRecords(n.profile.slug)}>{tf('bgl_open_records', { name: n.profile.display_name })}</button></div>
+						<div class="p2row"><button class="btn" disabled={opening} onclick={() => openRecords(n.profile.id)}>{tf('bgl_open_records', { name: n.profile.display_name })}</button></div>
 					{:else if asking === n.profile.slug}
 						<form use:appForm class="p2form" onsubmit={(e) => send(e, n)} use:focusOnOpen={{ oncancel: () => (asking = '') }}>
 							<label>{t('bgl_ask_reason')}

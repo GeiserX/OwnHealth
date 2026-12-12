@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { appForm } from '#lib/actions/appForm';
+	import { app, clearSession, refreshSession } from '#lib/state/app.svelte';
+	import { getMe } from '#lib/api/core';
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	// The page an invite link opens (/enroll?code=…): who the invite is for, then a passkey (or the
 	// password fallback on a plain-HTTP LAN address, or OIDC), then the recovery codes once.
@@ -28,6 +30,16 @@
 		error = null;
 		try {
 			codes = (await fn()).recovery_codes;
+			clearSession();
+			app.unauthenticated = false;
+			app.loading = true;
+			try {
+				await refreshSession(getMe);
+			} catch (e) {
+				app.error = errText(e);
+			} finally {
+				app.loading = false;
+			}
 		} catch (e) {
 			error = e instanceof Error && e.message !== 'cancelled' ? errText(e) : t('i2_cancelled');
 		} finally {

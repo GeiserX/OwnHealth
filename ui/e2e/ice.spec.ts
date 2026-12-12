@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 // The registry languages (src/lib/i18n/langs.ts), as langs.spec.ts lists them.
 const LANGS = [
@@ -108,7 +109,7 @@ async function cardNoticeOnAlexSummary(page: Page) {
 		route.fulfill({ json: { items: [open], uses: [], ice: [{ profile, count: 1, unread: 1, last_at: at }], unread: 1 } })
 	);
 	// Start on Alex before the first load can auto-open the notice.
-	await page.addInitScript(() => localStorage.setItem('oh.profile', 'alex'));
+	await selectForSession(page, 'alex');
 	await page.goto('/summary?lang=en');
 	const alex = page.getByRole('button', { name: 'Alex Rivera', exact: true });
 	await expect(alex).toHaveAttribute('aria-pressed', 'true');

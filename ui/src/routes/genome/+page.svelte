@@ -12,14 +12,14 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import CoupleCarrierCard from '#lib/components/CoupleCarrierCard.svelte';
 	import GenomeComparisons from './GenomeComparisons.svelte';
-	import { ApiError } from '#lib/api/core';
+	import { ApiError, getMe } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
 	import { genomeEmpty, gridCall, limitLines, releaseParts, resultCell as resultCellOf, svNote } from '#lib/logic/genome';
 	import { reinterpText } from '#lib/logic/inbox';
-	import { currentProfile } from '#lib/state/app.svelte';
+	import { currentProfile, patientKey, refreshSession } from '#lib/state/app.svelte';
 
 	const OWNGENOME = 'https://github.com/GeiserX/OwnGenome';
 
@@ -76,7 +76,7 @@
 		try {
 			await withStepUp(() => setGenomeConsent(slug, { ui }));
 			revealing = false;
-			load();
+			await refreshSession(getMe, true);
 		} catch (e) {
 			actionError = errText(e);
 		}
@@ -166,10 +166,10 @@
 	</div>
 </div>
 
-{#if lookupOpen && prof}
-	<form use:appForm class="card p2row" style="margin-bottom:12px" onsubmit={(e) => { e.preventDefault(); lookup.run(() => lookupVariant(prof.slug, rsid.trim()) as Promise<Lookup>); }} use:focusOnOpen={{ oncancel: () => (lookupOpen = false) }}>
+{#if lookupOpen && prof && canRaw}
+	<form use:appForm class="card p2row" style="margin-bottom:12px" onsubmit={(e) => { e.preventDefault(); const variant = rsid.trim(); lookup.run(() => lookupVariant(prof.slug, variant) as Promise<Lookup>, patientKey(variant)); }} use:focusOnOpen={{ oncancel: () => (lookupOpen = false) }}>
 		<label for="rsid" class="dim">rsID</label>
-		<input id="rsid" class="p2in mono" bind:value={rsid} placeholder="rs4244285" required pattern="rs\d+" data-hint="fv_rsid" autocomplete="off" spellcheck="false" />
+		<input id="rsid" class="p2in mono" bind:value={rsid} oninput={() => lookup.reset()} placeholder="rs4244285" required pattern="rs\d+" data-hint="fv_rsid" autocomplete="off" spellcheck="false" />
 		<button class="btn sm pri" type="submit" disabled={lookup.loading}>{t('i2_lookup_go')}</button>
 		<span class="dim" style="font-size:11.5px">{t('i2_lookup_d')}</span>
 		{#if lookup.error}

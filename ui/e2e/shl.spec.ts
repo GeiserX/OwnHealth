@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 // Share links (slice 52): a link made on /links opens in a reference SMART Health Links viewer
 // (shc-web-reader, pinned in shl-viewer.sh, served on its own origin), with its PIN when it has one.
 // After revoke, and after its expiry, the same link gives 404 and the viewer says so. The red control:
@@ -155,7 +156,7 @@ test.beforeEach(async ({ context, page }) => {
 	await offline(context);
 	// every test starts on Alex's own profile (the dev login is Alex: owner of himself, viewer of Sam)
 	await page.goto('/?lang=en');
-	await page.evaluate(() => localStorage.setItem('oh.profile', 'alex'));
+	await selectForSession(page, 'alex');
 });
 
 test('a link with a PIN opens in the viewer, the owner sees who opened it, and after revoke it gives 404', async ({ context, page, request }) => {

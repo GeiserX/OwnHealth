@@ -1,0 +1,1 @@
+- Fixed profile switches that could leave a previous person’s genome, imaging status or sharing controls on screen. Emergency access and enrollment now check the current account before opening records.

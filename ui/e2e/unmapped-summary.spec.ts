@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 // The review page shows the one item a connector pull files per resource type the app does not show
 // yet (fhir_unmapped_summary), in en and es: the connection, the count and the type, a link to the
 // pulled bundle through the document route the profile's queue already uses, and Dismiss. No raw key
@@ -39,7 +40,7 @@ test('a pull’s grouped item reads in en and es, opens its bundle and is dismis
 	const errors = collectPageErrors(page);
 	expect(db, 'the config names the database').not.toBe('');
 	await page.goto('/import-review?lang=en');
-	await page.evaluate(() => localStorage.setItem('oh.profile', 'alex'));
+	await selectForSession(page, 'alex');
 
 	// the pulled bundle, stored as one of Alex's documents (its Patient alone queues nothing)
 	const bundle = { resourceType: 'Bundle', id: 'pull-1', type: 'searchset', entry: [{ resource: { resourceType: 'Patient', id: 'alex-rivera', name: [{ family: 'Rivera', given: ['Alex'] }], birthDate: '1979-05-14' } }] };

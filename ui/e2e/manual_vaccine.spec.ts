@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 // A vaccine entered by hand with its dose number (Cronología > Registros > Vacuna > Añadir a mano).
 // The dose is a number input, and Svelte binds a number to it, not text: the form must read it as a
 // number when it saves, and again when a correction changes it. A dose number starts at 1. The
@@ -57,7 +58,7 @@ test('a vaccine with a dose number saves by hand, and a correction changes the d
 // came): a correction that leaves that dose as it is must still save. Alex's records.
 test('a correction that keeps a stored dose outside 1 to 99 saves', async ({ page }) => {
 	const vaccine = `Gripe e2e ${Date.now()}`;
-	await page.addInitScript(() => localStorage.setItem('oh.profile', 'alex'));
+	await selectForSession(page, 'alex');
 	const made = await page.request.post('/api/profiles/alex/records/immunization', { data: { vaccine, occurred: '2023-10-01', dose_number: 0 } });
 	expect(made.ok()).toBe(true);
 	await page.goto('/timeline?lang=es');

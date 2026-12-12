@@ -28,6 +28,7 @@ export class Loader<T> {
 	error = $state<ApiError | Error | null>(null);
 	loading = $state(false);
 	#run = latestRunner<T>(this);
+	reset() { this.#run.reset(); }
 
 	run(fn: () => Promise<T>, key?: string): Promise<void> {
 		return this.#run(fn, key);

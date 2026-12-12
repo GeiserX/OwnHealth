@@ -1,24 +1,76 @@
-const browser = typeof window !== 'undefined';
 import type { Me, ProfileSummary } from '#lib/api/types';
 import { saved } from '#lib/storage';
+import { initialProfile, profileKey, selectionKey, sessionKey } from '#lib/logic/lifetime';
+import { latestRunner, type LoadState } from '#lib/logic/loader';
+import { sourcePanel } from '#lib/components/pages1/source.svelte';
 
 /** App-wide state: who is logged in, which profile is on screen. */
 export const app = $state<{
 	me: Me | null;
-	profile: string | null; // slug of the profile on screen
+	profileId: string | null;
 	loading: boolean;
 	error: string | null;
 	unauthenticated: boolean;
-}>({ me: null, profile: browser ? saved.getItem('oh.profile') : null, loading: true, error: null, unauthenticated: false });
+}>({ me: null, profileId: null, loading: true, error: null, unauthenticated: false });
 
-export function setProfile(slug: string): void {
-	app.profile = slug;
-	if (browser) saved.setItem('oh.profile', slug);
+export function setProfile(slug: string): boolean {
+	const me = app.me;
+	const next = me?.profiles.find(p => p.slug === slug);
+	if (!me || !next) return false;
+	if (next.id !== app.profileId) sourcePanel.src = null;
+	app.profileId = next.id;
+	saved.setItem(selectionKey(me), next.id);
+	return true;
 }
 
 export function currentProfile(): ProfileSummary | null {
-	const list = app.me?.profiles ?? [];
-	return list.find((p) => p.slug === app.profile) ?? list.find((p) => p.is_self) ?? list[0] ?? null;
+	return app.me?.profiles.find(p => p.id === app.profileId) ?? null;
+}
+
+export const patientKey = (item?: string) => profileKey(app.me, currentProfile(), item);
+
+const snapshot: LoadState<Me> = { data: null, error: null, loading: false };
+const run = latestRunner(snapshot);
+let generation = 0;
+export function clearSession() {
+	generation++;
+	run.reset();
+	if (app.me) saved.removeItem(selectionKey(app.me));
+	saved.removeItem('oh.profile');
+	sourcePanel.src = null;
+	app.profileId = null;
+	app.me = null;
+	app.error = null;
+}
+
+/** Only the newest /me can commit. Retain a live selection by ID, even if its slug changes. */
+export async function refreshSession(fetchMe: () => Promise<Me>, permissionsChanged = false) {
+	const turn = ++generation;
+	const previous = sessionKey(app.me);
+	await run(fetchMe, previous);
+	if (turn !== generation) return null;
+	if (!snapshot.data) {
+		if (permissionsChanged) {
+			// Never leave stale permissions or a document preview usable after a committed change.
+			app.me = null;
+			app.error = snapshot.error?.message || 'GET /me';
+			sourcePanel.src = null;
+		}
+		throw snapshot.error;
+	}
+	const me = snapshot.data;
+	const before = patientKey();
+	const next = previous === sessionKey(me)
+		? me.profiles.find(p => p.id === app.profileId)
+		: initialProfile(me, saved.getItem(selectionKey(me)));
+	app.me = me;
+	app.profileId = next?.id ?? null;
+	if (patientKey() !== before || permissionsChanged) sourcePanel.src = null;
+	if (next) saved.setItem(selectionKey(me), next.id);
+	else saved.removeItem(selectionKey(me));
+	app.unauthenticated = false;
+	app.error = null;
+	return me;
 }
 
 // Avatar colours from the mockup, in household order.

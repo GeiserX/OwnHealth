@@ -17,8 +17,9 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import NotificationOutbox from '#lib/components/NotificationOutbox.svelte';
 	import { NOTICES_SHOWN } from '#lib/logic/breakglass';
+	import { sessionKey } from '#lib/logic/lifetime';
 	import { saved } from '#lib/storage';
-	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
+	import { AVATAR_COLORS, app, currentProfile, setProfile, clearSession, refreshSession, patientKey } from '#lib/state/app.svelte';
 
 	let { children }: { children: Snippet } = $props();
 	let search = $state('');
@@ -32,13 +33,7 @@
 	async function load() {
 		app.loading = true;
 		try {
-			app.me = await getMe();
-			app.unauthenticated = false;
-			app.error = null;
-			if (!app.me.profiles.some((p) => p.slug === app.profile)) {
-				const own = app.me.profiles.find((p) => p.is_self) ?? app.me.profiles[0];
-				if (own) setProfile(own.slug);
-			}
+			await refreshSession(getMe);
 		} catch (e) {
 			app.unauthenticated = e instanceof ApiError && e.status === 401;
 			app.error = e instanceof Error ? e.message : String(e);
@@ -51,7 +46,11 @@
 	// No session, found by this load or by any call of a page (api/core.ts): the next login opens the
 	// unread notices again.
 	$effect(() => {
-		if (app.unauthenticated) saved.removeItem(NOTICES_SHOWN);
+		if (app.unauthenticated) {
+			saved.removeItem(NOTICES_SHOWN);
+			clearSession();
+			search = '';
+		}
 	});
 
 	onMount(() => {
@@ -134,6 +133,15 @@
 	const roleLine = (p: { role: string; age: number | null }) => `${t('r_' + p.role)}${p.age != null ? ' · ' + p.age : ''}`;
 	const me = $derived(app.me);
 	const profile = $derived(currentProfile());
+	// Remount the entire patient view (including dialogs and pending work). Share intentionally
+	// spans patients within a session: its queue and receipts carry individual recipients.
+	const viewKey = $derived.by(() => {
+		const path = page.url.pathname;
+		if (['/genome', '/imaging', '/documents'].includes(path)) return patientKey(path);
+		if (path.startsWith('/family/break-glass/')) return patientKey(page.params.id);
+		if (path === '/oauth/consent') return JSON.stringify([sessionKey(me), page.url.search]);
+		return sessionKey(me);
+	});
 </script>
 
 <svelte:head><title>{pageTitle ? `${pageTitle} · OwnHealth` : 'OwnHealth'}</title></svelte:head>
@@ -146,7 +154,7 @@
 			<div class="empty">{t('loading')}</div>
 		{:else}
 			<!-- An invite link works before its person has a login. -->
-			{@render children()}
+			{#key page.url.pathname === '/enroll' ? page.url.search : viewKey}{@render children()}{/key}
 		{/if}
 	</main>
 {:else}
@@ -207,9 +215,9 @@
 			{#if app.loading && !me}
 				<div class="empty">{t('loading')}</div>
 			{:else if app.error && !me}
-				<div class="card" style="max-width:520px;margin:8vh auto 0"><NotReady error={loadError} onretry={load} /></div>
+				<div class="card" style="max-width:520px;margin:8vh auto 0"><NotReady error={loadError ?? new Error(app.error)} onretry={load} /></div>
 			{:else}
-				{@render children()}
+				{#key viewKey}{@render children()}{/key}
 			{/if}
 		</main>
 	</div>

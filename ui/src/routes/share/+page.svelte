@@ -15,18 +15,17 @@
 
 	type Result = { filename: string; outcome?: string; duplicate?: boolean };
 	let files = $state<File[]>([]);
-	let profile = $state(currentProfile()?.slug ?? '');
+	const recipient = $derived(currentProfile());
+	const profile = $derived(recipient?.slug ?? '');
 	let waiting = $state(false);
 	let busy = $state(false);
 	let error = $state<{ text: string; raw: string } | null>(null);
 	// Everything sent in this visit, newest batch last: a second send adds to the list.
-	let results = $state<Result[] | null>(null);
+	let results = $state<{ id: string; name: string; items: Result[] }[]>([]);
 	// The share sheet opened this page but no file arrived in time.
 	let lost = $state(false);
 	const profiles = $derived(app.me?.profiles ?? []);
-	$effect(() => {
-		if (!profile && profiles.length) profile = currentProfile()?.slug ?? profiles[0].slug;
-	});
+
 
 	onMount(() => {
 		if (!page.url.searchParams.has('received') || !('serviceWorker' in navigator)) return;
@@ -57,23 +56,25 @@
 	// Only PDFs and images travel; anything else stays listed as not supported and is not sent.
 	const sendable = $derived(files.filter(shareAccepts));
 	async function send() {
+		if (!recipient || busy) return;
+		const batch = { id: recipient.id, slug: recipient.slug, name: recipient.display_name, files: [...files] };
 		busy = true;
 		error = null;
 		try {
-			const items = (await shareFiles(profile, sendable)).items;
-			const skipped = files.filter((f) => !shareAccepts(f)).map((f) => ({ filename: f.name, outcome: 'unsupported' }));
-			results = [...(results ?? []), ...items, ...skipped];
-			files = [];
+			const items = (await shareFiles(batch.slug, batch.files.filter(shareAccepts))).items;
+			const skipped = batch.files.filter((f) => !shareAccepts(f)).map((f) => ({ filename: f.name, outcome: 'unsupported' }));
+			results.push({ id: batch.id, name: batch.name, items: [...items, ...skipped] });
+			files = files.filter(f => !batch.files.includes(f));
 		} catch (e) {
-			error = { text: errText(e), raw: errRaw(e) };
+			error = { text: batch.name + ' · ' + errText(e), raw: errRaw(e) };
 		} finally {
 			busy = false;
 		}
 	}
 	// The review screen shows the current profile: switch to the one the files went to first.
-	function review(e: MouseEvent) {
-		e.preventDefault();
-		if (profile) setProfile(profile);
+	function review(id: string) {
+		const person = profiles.find(p => p.id === id);
+		if (!person || !setProfile(person.slug)) return;
 		goto('/import-review');
 	}
 	const size = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
@@ -100,7 +101,7 @@
 		<label class="btn pick"><input type="file" multiple accept="application/pdf,image/*" onchange={pick} />{t('fu_share_pick')}</label>
 		<label
 			>{t('fu_share_whose')}
-			<select class="p2in" bind:value={profile} required>
+			<select class="p2in" value={profile} onchange={(e) => setProfile(e.currentTarget.value)} required>
 				{#each profiles as p (p.id)}<option value={p.slug}>{p.display_name}</option>{/each}
 			</select>
 		</label>
@@ -110,18 +111,18 @@
 		<button class="btn pri big" disabled={busy || !sendable.length || !profile} aria-busy={busy} onclick={send}>{busy ? t('fu_share_sending') : whose ? tf('fu_share_send', { who: whose }) : t('fu_share_send0')}</button>
 	</section>
 
-	{#if results}
+	{#each results as batch, index (index)}
 		<section class="card" aria-live="polite">
 			<h3>{t('fu_share_done')}</h3>
 			<ul class="files">
-				{#each results as r, i (i)}
+				{#each batch.items as r, i (i)}
 					{@const pill = shareTone(r)}
 					<li><span class="mono nm">{r.filename}</span><span class="pill {pill.tone}"><i aria-hidden="true"></i>{t(pill.key)}</span></li>
 				{/each}
 			</ul>
-			<a class="btn" href="/import-review" onclick={review}>{t('nav_imp')}</a>
+			<button class="btn" disabled={!profiles.some(p => p.id === batch.id)} onclick={() => review(batch.id)}>{t('nav_imp')} · {batch.name}</button>
 		</section>
-	{/if}
+	{/each}
 </div>
 
 <style>

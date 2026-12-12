@@ -11,10 +11,10 @@ export interface LoadState<T> {
  * previous call's clears `data` at once, so the old profile's data never sits on screen under the new
  * one while the request runs. A call without a key, or with the same key, keeps `data` (a reload).
  */
-export function latestRunner<T>(s: LoadState<T>): (fn: () => Promise<T>, key?: string) => Promise<void> {
+export function latestRunner<T>(s: LoadState<T>) {
 	let seq = 0;
 	let last: string | undefined;
-	return async (fn, key) => {
+	const run = async (fn: () => Promise<T>, key?: string) => {
 		const n = ++seq;
 		if (key !== undefined) {
 			if (key !== last) s.data = null;
@@ -34,4 +34,11 @@ export function latestRunner<T>(s: LoadState<T>): (fn: () => Promise<T>, key?: s
 			if (n === seq) s.loading = false;
 		}
 	};
+	return Object.assign(run, { reset() {
+		seq++;
+		last = undefined;
+		s.data = null;
+		s.error = null;
+		s.loading = false;
+	} });
 }

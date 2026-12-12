@@ -1,0 +1,177 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const profile = { id: 'remote', slug: 'remote', display_name: 'Remote Demo' };
+const emergency = {
+	id: 'pending', status: 'active', contact: { user_id: 'contact', display_name: 'Pat Demo' },
+	reason: 'Synthetic request', categories: ['read:summary'], requested_at: '2025-01-01T00:00:00Z',
+	activates_at: '2025-01-02T00:00:00Z', expires_at: '2099-01-02T00:00:00Z'
+};
+
+function switchTo(page: Page, who: string) {
+	return page.locator('.profiles .prof').filter({ hasText: who }).first().click();
+}
+async function follow(page: Page, href: string) {
+	await page.evaluate((url) => {
+		const a = document.createElement('a');
+		a.href = url;
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+	}, href);
+}
+function deferred() {
+	let release!: () => void;
+	const wait = new Promise<void>((resolve) => (release = resolve));
+	return { wait, release };
+}
+
+for (const late of [false, true]) test('03 raw lookup belongs to one profile, late=' + late, async ({ page }) => {
+	const hold = deferred();
+	await page.route('**/genome/variant?*', async route => {
+		if (late) await hold.wait;
+		await route.fulfill({ json: { variant: { gene: 'DEMO', rsid: 'rs123' }, calls: [{ genotype: 'SYNTHETIC' }] } });
+	});
+	await page.goto('/genome?lang=en');
+	await page.getByRole('button', { name: 'Lookup variant' }).click();
+	await page.locator('#rsid').fill('rs123');
+	await Promise.all([page.waitForRequest('**/genome/variant?*'), page.locator('form:has(#rsid) button[type=submit]').click()]);
+	if (!late) await expect(page.getByText('SYNTHETIC').first()).toBeVisible();
+	await switchTo(page, 'Sam');
+	hold.release();
+	await expect(page.locator('#rsid')).toHaveCount(0);
+	await switchTo(page, 'Alex');
+	await expect(page.locator('#rsid')).toHaveCount(0);
+	await expect(page.getByText('SYNTHETIC')).toHaveCount(0);
+});
+
+test('08 revoked emergency access stays on Family', async ({ page }) => {
+	await page.route('**/api/break-glass', r => r.fulfill({ json: { items: [{ profile, delay_hours: 24, categories: emergency.categories, request: emergency }] } }));
+	await page.goto('/family?lang=en');
+	await page.getByRole('button', { name: /Open Remote Demo/ }).click();
+	await expect(page.getByRole('alert').first()).toBeVisible();
+	await expect(page).toHaveURL(/family/);
+});
+
+test('13 Share keeps later files and reviews the original batch', async ({ page }) => {
+	const hold = deferred();
+	await page.route('**/api/ingest/share', async r => {
+		await hold.wait;
+		await r.fulfill({ json: { items: [{ filename: 'first.pdf' }] } });
+	});
+	await page.goto('/share?lang=en');
+	const input = page.locator('main input[type=file]');
+	const file = (name: string) => ({ name, mimeType: 'application/pdf', buffer: Buffer.from('%PDF-synthetic') });
+	await input.setInputFiles(file('first.pdf'));
+	const [request] = await Promise.all([page.waitForRequest('**/api/ingest/share'), page.getByRole('button', { name: /Send to Alex/ }).click()]);
+	expect(request.postData()).toContain('alex');
+	await input.setInputFiles(file('second.pdf'));
+	await switchTo(page, 'Sam');
+	hold.release();
+	await expect(page.locator('main section').last()).toContainText('first.pdf');
+	await expect(page.getByText('second.pdf')).toBeVisible();
+	await expect(page.locator('main select')).toHaveValue('sam');
+	await page.locator('main section').last().getByRole('button', { name: /Alex/ }).click();
+	await expect(page).toHaveURL(/import-review/);
+	await expect(page.locator('.profiles .on')).toContainText('Alex');
+});
+
+test('16 privacy changes reload the permissions used by document links', async ({ page }) => {
+	await page.route('**/api/profiles/alex/sensitive', r => r.fulfill({ json: { ok: true, ui: true } }));
+	await page.goto('/settings?lang=en');
+	const action = page.getByRole('switch', { name: /Show in the app.*Alex/ });
+	await expect(action).toBeVisible();
+	const refreshed = page.waitForResponse('**/api/me', { timeout: 5000 });
+	await action.click();
+	await refreshed;
+});
+
+test('21 focus catches a late calendar fetch and request navigation clears confirmation', async ({ page }) => {
+	let active = false;
+	await page.route('**/api/break-glass/requests/*', r => r.fulfill({ json: { profile, request: { ...emergency,
+		id: r.request().url().split('/').pop(), status: active ? 'active' : 'requested', waiting_for_calendar: !active } } }));
+	await page.goto('/family/break-glass/pending?lang=en');
+	const step = page.getByTestId('bgc-step');
+	await expect(step).toContainText(/Cancel/);
+	active = true;
+	await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+	await expect(step).toContainText(/End access/);
+	await step.getByRole('button').click();
+	await expect(step.getByRole('button')).toHaveCount(2);
+	await follow(page, '/family/break-glass/other');
+	await expect(page).toHaveURL(/other/);
+	await expect(step.getByRole('button')).toHaveCount(1);
+});
+
+test('23 OAuth identity and defaults belong to the request', async ({ page }) => {
+	await page.route('**/api/oauth/requests/*', r => {
+		const id = r.request().url().split('/').pop();
+		return r.fulfill({ json: { id, client_name: id, client_id: 'https://demo.invalid', redirect_uri: 'https://demo.invalid/start',
+			scopes: ['read:summary'], profiles: [profile], default_days: id === 'first' ? 10 : 20 } });
+	});
+	await page.goto('/oauth/consent?request=first&lang=en');
+	const identity = page.locator('form select');
+	await identity.selectOption('full');
+	await follow(page, '/oauth/consent?request=second');
+	await expect(page.locator('form input[type=number]')).toHaveValue('20');
+	await expect(identity).toHaveValue('pseudonymous');
+});
+
+test('33 pending and refused imaging imports stay with their sender', async ({ page }) => {
+	const hold = deferred();
+	await page.route('**/api/imaging/import', async r => {
+		await hold.wait;
+		await r.fulfill({ status: 409, json: { detail: 'Old refusal' } });
+	});
+	await page.goto('/imaging?lang=en');
+	await Promise.all([page.waitForRequest('**/api/imaging/import'), page.locator('input[accept*="zip"]').setInputFiles({
+		name: 'demo.zip', mimeType: 'application/zip', buffer: Buffer.from('synthetic')
+	})]);
+	await switchTo(page, 'Sam');
+	hold.release();
+	await expect(page.locator('.banner.up')).toHaveCount(0);
+	await switchTo(page, 'Alex');
+	await expect(page.locator('.banner.up')).toHaveCount(0);
+});
+
+test('39 enrolling replaces a signed-in shell before Continue', async ({ page }) => {
+	let enrolled = false;
+	await page.route('**/api/me', async r => {
+		const me = await (await r.fetch()).json();
+		if (enrolled) {
+			me.user = { ...me.user, id: 'new', display_name: 'New Demo' };
+			me.profiles = [{ ...me.profiles[0], ...profile, is_self: true }];
+			me.review_open = 0;
+		}
+		await r.fulfill({ json: me });
+	});
+	await page.route('**/api/auth/invite/demo', r => r.fulfill({ json: { display_name: 'New Demo', household: 'Demo', password_allowed: true } }));
+	await page.route('**/api/auth/enroll/password', r => {
+		enrolled = true;
+		return r.fulfill({ json: { recovery_codes: ['synthetic'] } });
+	});
+	await page.goto('/enroll?code=demo&lang=en');
+	await page.locator('input[type=password]').fill('synthetic-password-01');
+	await page.locator('button[type=submit]').click();
+	await page.locator('a[href="/"]').click();
+	await expect(page.locator('.profiles .on')).toContainText('Remote Demo');
+	await expect(page.locator('.profiles')).not.toContainText('Alex');
+});
+
+test('41 shared browser never restores a different account’s selection', async ({ page }) => {
+	await page.goto('/share?lang=en');
+	await switchTo(page, 'Sam');
+	await page.route('**/api/me', async r => {
+		const me = await (await r.fetch()).json();
+		me.user.id = 'new-account';
+		await r.fulfill({ json: me });
+	});
+	await page.reload();
+	await expect(page.locator('.profiles .on')).toContainText('Alex');
+	await expect(page.locator('main select')).toHaveValue('alex');
+});
+
+test('43 an unavailable notification never opens another profile’s controls', async ({ page }) => {
+	await page.goto('/links?profile=former&lang=en');
+	await expect(page.getByRole('alert')).toContainText('unavailable');
+	await expect(page.locator('#shl-new')).toHaveCount(0);
+});

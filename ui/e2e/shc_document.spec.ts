@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 // A health card document (slice 22) says under its cards when rows of it wait for the reader. The note
 // follows the review list: once the reader handles the last row, it goes, with no reload. The card is
 // written into the flags of an uploaded bundle, and its waiting row is seeded with psql into the
@@ -21,7 +22,7 @@ function collectPageErrors(page: Page): string[] {
 /** A card document of Alex's with one row waiting in review: (document id, review item id). */
 async function seedCard(page: Page, id: string): Promise<{ doc: string; item: string }> {
 	await page.goto('/import-review?lang=en');
-	await page.evaluate(() => localStorage.setItem('oh.profile', 'alex'));
+	await selectForSession(page, 'alex');
 	const bundle = { resourceType: 'Bundle', id, type: 'collection', entry: [{ resource: { resourceType: 'Patient', id: 'alex-rivera', name: [{ family: 'Rivera', given: ['Alex'] }], birthDate: '1979-05-14' } }] };
 	const sha = await page.evaluate(async (text) => {
 		const form = new FormData();
@@ -136,7 +137,7 @@ test('a sensitive card photo whose rows are withheld says so and never requests 
 		if (path.endsWith('/file')) files.push(path);
 	});
 	await page.goto('/import-review?lang=en');
-	await page.evaluate(() => localStorage.setItem('oh.profile', 'carmen'));
+	await selectForSession(page, 'carmen');
 	await page.goto(`/import-review?lang=en&doc=${hidden}`);
 	await expect(page.getByText('A SMART Health Card with sensitive facts.')).toBeVisible();
 	await expect(page.locator('img.scan')).toHaveCount(0);
@@ -160,7 +161,7 @@ test('moving in the app from a card photo to a withheld card never requests the 
 		if (path.endsWith('/file')) files.push(path);
 	});
 	await page.goto('/import-review?lang=en');
-	await page.evaluate(() => localStorage.setItem('oh.profile', 'carmen'));
+	await selectForSession(page, 'carmen');
 	await page.goto(`/import-review?lang=en&doc=${plain}`);
 	await expect(page.getByText(ISSUER)).toBeVisible();
 	// a client-side navigation keeps the plain card in memory until the withheld one loads

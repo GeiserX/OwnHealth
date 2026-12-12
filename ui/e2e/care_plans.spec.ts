@@ -1,3 +1,4 @@
+import { selectForSession } from './selection';
 import { expect, test as base, type Page } from '@playwright/test';
 
 async function create(page: Page, url: string, data: Record<string, unknown>) {
@@ -18,7 +19,7 @@ const test = base.extend<{ profile: string }>({
 			slug, display_name: 'Noa Demo', role: 'guardian', relationship: 'other'
 		});
 		const profile = '/api/profiles/' + slug;
-		await page.addInitScript((slug) => localStorage.setItem('oh.profile', slug), slug);
+		await selectForSession(page, slug);
 		try {
 			await use(profile);
 		} finally {
@@ -171,7 +172,7 @@ test('a restricted caregiver corrects a plan without seeing or sending its hidde
 			headers, data: { code, password: 'synthetic-pass-phrase-54' }
 		});
 		expect(enrolled.status(), await enrolled.text()).toBe(200);
-		await context.addInitScript((slug) => localStorage.setItem('oh.profile', slug), slug);
+		await selectForSession(context, slug);
 		const page = await context.newPage();
 		await page.goto('/care-plans?lang=en');
 		const row = page.getByRole('article', { name: title });
