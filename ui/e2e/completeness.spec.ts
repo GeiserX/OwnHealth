@@ -51,7 +51,11 @@ test('49 an unavailable drug check can recover in place',async ({page})=>{
 test('23 and 24 a second drop cannot replace an unresolved batch of 51 jobs',async ({page})=>{
 	const items = Array.from({length:51},(_,i)=>({job_id:i+1,filename:'Synthetic-'+i+'.pdf',sha256:String(i),kind:'pdf'}));
 	await page.route('**/api/review?*',route=>route.fulfill({json:{items:[],open:0}}));
-	await page.route('**/api/imports',route=>route.fulfill({json:{items}}));
+	let uploads = 0;
+	await page.route('**/api/imports',route=>{
+		uploads++;
+		return route.fulfill({json:{items}});
+	});
 	let finished = false;
 	const chunks: number[] = [];
 	await page.route('**/api/jobs*',route=>{
@@ -66,9 +70,15 @@ test('23 and 24 a second drop cannot replace an unresolved batch of 51 jobs',asy
 	await page.locator('input[type=file]').first().setInputFiles({name:'Synthetic.pdf',mimeType:'application/pdf',buffer:Buffer.from('%PDF-1.4','utf8')});
 	await expect(page.locator('td.fname')).toHaveCount(51);
 	await expect(choose).toBeDisabled();
+	await page.locator('.card.up').evaluate(panel => {
+		const dataTransfer = new DataTransfer();
+		dataTransfer.items.add(new File(['%PDF-1.4'], 'Second.pdf', { type: 'application/pdf' }));
+		panel.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+	});
 	await expect.poll(()=>chunks.slice(0,2)).toEqual([50,1]);
 	finished = true;
 	await expect(choose).toBeEnabled({timeout:10000});
+	expect(uploads).toBe(1);
 });
 
 test('22 a pinned document requests its rows even after the first hundred', async ({page}) => {
