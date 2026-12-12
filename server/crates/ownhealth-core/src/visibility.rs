@@ -131,8 +131,7 @@ impl Audience {
     /// access included), where read:sensitive covers every domain held. For code that is handed
     /// only scopes; prefer [`Audience::of`], which applies [`Permission::may_read_sensitive`].
     pub fn of_scopes(scopes: &Scopes) -> Audience {
-        let both = scopes.contains("read:sensitive");
-        Audience::build(scopes, |_| both)
+        Audience::build(scopes, |d| crate::access::grants_sensitive(scopes, d.scope()))
     }
 
     fn build(scopes: &Scopes, sensitive: impl Fn(Domain) -> bool) -> Audience {
