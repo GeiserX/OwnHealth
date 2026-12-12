@@ -213,7 +213,7 @@ fn key(row: &Value) -> Value {
 }
 
 pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let (from, to) = v2::date_range(&call.args)?;
+    let (from, to) = v2::date_window(&call.args)?;
     let view = call.arg_str("view").unwrap_or("summary").to_string();
     let metric = call.arg_str("metric").map(str::to_owned);
     let metrics: Vec<Value> = w::METRICS.iter().map(|m| json!(m.0)).collect();

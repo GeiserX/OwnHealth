@@ -68,6 +68,27 @@ pub fn bad_input() -> ToolError {
     )
 }
 
+/// A record whose end is before its start: says which two fields, so the agent can fix the one
+/// that is wrong instead of guessing from the schema.
+pub fn date_range(start: &str, end: &str) -> ToolError {
+    ToolError::fix(
+        BAD_INPUT,
+        format!("{end} is before {start}: a record cannot end before it starts."),
+        format!("Give {end} on or after {start}, or leave {end} empty when it is not known."),
+    )
+    .with("field", json!(end))
+    .with("start_field", json!(start))
+}
+
+/// A model that failed validation: an end before the start says so ([`date_range`]); anything else
+/// is the generic [`bad_input`].
+pub fn invalid_model(e: Error) -> ToolError {
+    match e {
+        Error::DateRange { start, end } => date_range(start, end),
+        _ => bad_input(),
+    }
+}
+
 pub fn bad_cursor() -> ToolError {
     ToolError::fix(
         BAD_INPUT,
@@ -187,7 +208,7 @@ pub fn date_arg(args: &Map<String, Value>, field: &str) -> ToolResult<NaiveDate>
 }
 
 /// `from` and `to` in order, or an error that names `to`.
-pub fn date_range(args: &Map<String, Value>) -> ToolResult<(NaiveDate, NaiveDate)> {
+pub fn date_window(args: &Map<String, Value>) -> ToolResult<(NaiveDate, NaiveDate)> {
     let (from, to) = (date_arg(args, "from")?, date_arg(args, "to")?);
     if from > to {
         return Err(bad_input_at("to", &format!("{to} is before from ({from}); send from <= to"), None).into());

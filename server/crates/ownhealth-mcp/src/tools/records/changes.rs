@@ -511,6 +511,8 @@ fn clinical_input(
             match error {
                 // the typed model names the field serde could not read
                 ownhealth_core::Error::Json(e) => v2::bad_input_at("fields", &e.to_string(), None),
+                // an end before its start names both fields
+                error @ ownhealth_core::Error::DateRange { .. } => v2::invalid_model(error),
                 _ => v2::bad_input_at(
                     "fields",
                     "a value is not valid for this record kind (dates are YYYY-MM-DD, times RFC 3339, text not blank)",
