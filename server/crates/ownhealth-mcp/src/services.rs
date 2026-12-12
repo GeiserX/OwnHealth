@@ -274,6 +274,7 @@ impl Services for Lanes {
                 printed_range: row.printed_range.as_deref(),
                 printed_flag: None,
                 effective_at: row.effective_at,
+                effective_precision: ownhealth_core::observations::EffectivePrecision::Date,
                 lang: &row.lang,
                 specimen: None,
                 provider: None,

@@ -1386,6 +1386,7 @@ async fn corrections_keep_an_imported_exclusive_cutoff() -> R {
         &RowIn {
             profile_id,
             effective_at,
+            effective_precision: Default::default(),
             printed_name: "Synthetic marker",
             printed_value: "4",
             printed_unit: Some("mg/dL"),
@@ -1449,6 +1450,7 @@ async fn corrections_keep_the_selected_imported_text_range() -> R {
             &RowIn {
                 profile_id,
                 effective_at,
+                effective_precision: Default::default(),
                 printed_name: name,
                 printed_value: original_value,
                 printed_unit: None,
@@ -1516,6 +1518,7 @@ async fn an_age_qualified_text_range_judges_a_titre_by_its_code() -> R {
             &RowIn {
                 profile_id,
                 effective_at,
+                effective_precision: Default::default(),
                 printed_name: "Synthetic titre",
                 printed_value: value,
                 printed_unit: None,
@@ -1566,6 +1569,7 @@ async fn check_imported_titre_correction(range: &str, value: &str, want: Option<
         &RowIn {
             profile_id,
             effective_at,
+            effective_precision: Default::default(),
             printed_name: "Synthetic titre",
             printed_value: "1/40",
             printed_unit: None,
@@ -2726,5 +2730,27 @@ async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() 
                 .await?;
         assert_eq!((&*row.0, &*row.1, &*row.2), ("hdl_c", name, code));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_unknown_loinc_keeps_the_supplied_code_unmapped() -> R {
+    let a = app().await?;
+    let (status, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Glucose", "value": "97", "unit": "mg/dL", "loinc": "99999-9", "effective_at": "2026-06-01"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{out}");
+    assert_ne!(out["alias_group"], "glucose");
+    assert_eq!(out["checks"][0]["reason"], "loinc_unknown");
+    let (code, fhir): (String, Value) = sqlx::query_as("select loinc, fhir from observation where profile_id = $1")
+        .bind(a.family.profile("alex"))
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(code, "99999-9");
+    assert_eq!(fhir["code"]["coding"][0]["code"], code);
     Ok(())
 }

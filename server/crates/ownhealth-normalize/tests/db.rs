@@ -70,6 +70,8 @@ struct Opt<'a> {
     document_id: Option<Uuid>,
     profile: Option<&'a str>,
     pdf: bool,
+    at: Option<DateTime<FixedOffset>>,
+    precision: ownhealth_core::observations::EffectivePrecision,
 }
 
 async fn row_with(
@@ -88,7 +90,8 @@ async fn row_with(
         printed_unit: unit,
         printed_range: rng,
         printed_flag: o.flag,
-        effective_at: when(),
+        effective_at: o.at.unwrap_or_else(when),
+        effective_precision: o.precision,
         lang: o.lang.unwrap_or("es"),
         specimen: None,
         provider: o.provider,
@@ -545,6 +548,54 @@ async fn test_structured_code_is_kept_and_checked() -> R {
     Ok(())
 }
 
+/// core-data-18: a code outside the cut never pairs with the group a familiar name suggests. The row
+/// stays unmapped with the name's group as a candidate, and says why.
+#[tokio::test]
+async fn an_unknown_code_never_takes_the_group_of_a_known_name() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let coded = |loinc| Opt {
+        loinc: Some(loinc),
+        lang: Some("en"),
+        ..Default::default()
+    };
+    let unknown = row_with(&mut tx, &f, "LDL", "97", Some("mg/dL"), None, coded("99999-9")).await?;
+    assert!(has(&unknown, "loinc_unknown"));
+    assert_ne!(unknown.observation.alias_group, "ldl_c");
+    assert!(
+        unknown.observation.alias_group.starts_with("ldl"),
+        "{}",
+        unknown.observation.alias_group
+    );
+    assert_ne!(unknown.observation.loinc.as_deref(), Some("2089-1"));
+    assert_eq!(unknown.observation.value_canonical, None);
+    let mut collision = row_with(&mut tx, &f, "Glucose", "97", Some("mg/dL"), None, coded("99999-9")).await?;
+    assert_ne!(collision.observation.alias_group, "glucose");
+    assert_eq!(collision.observation.value_canonical, None);
+    // A manual entry retains the explicit code alongside the unmapped group.
+    collision.observation.loinc = Some("99999-9".into());
+    commit(&mut tx, &collision, None).await?;
+    assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 0);
+    // a known code that matches the name keeps both
+    let known = row_with(&mut tx, &f, "LDL", "97", Some("mg/dL"), None, coded("2089-1")).await?;
+    assert_eq!(known.observation.alias_group, "ldl_c");
+    // an unfamiliar name with a code outside the cut is unmapped as before
+    let odd = row_with(
+        &mut tx,
+        &f,
+        "Synthetic marker Q",
+        "4",
+        Some("mg/dL"),
+        None,
+        coded("99998-1"),
+    )
+    .await?;
+    assert!(has(&odd, "loinc_unknown"));
+    assert!(!odd.observation.alias_group.contains("ldl"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_duplicate_and_conflict() -> R {
     let db = TestDb::new().await?;
@@ -662,6 +713,85 @@ async fn test_duplicate_needs_the_same_method_and_comparator() -> R {
     Ok(())
 }
 
+/// core-data-14: a duplicate is one collection, not a 24-hour window, and two quantities are equal
+/// only on one scale.
+#[tokio::test]
+async fn a_duplicate_is_the_same_collection_and_the_same_quantity() -> R {
+    use ownhealth_core::observations::EffectivePrecision;
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let at = |day: u32, hour: u32| {
+        Some(
+            Utc.with_ymd_and_hms(2026, 9, day, hour, 0, 0)
+                .single()
+                .unwrap_or_else(|| panic!("date"))
+                .fixed_offset(),
+        )
+    };
+    let timed = |when| Opt {
+        at: when,
+        precision: EffectivePrecision::Exact,
+        ..Default::default()
+    };
+    let dated = |when| Opt {
+        precision: EffectivePrecision::Date,
+        ..timed(when)
+    };
+    // Monday at midnight, then the same value on Tuesday at midnight: two days
+    let monday = row_with(&mut tx, &f, "Glucosa", "92", Some("mg/dL"), None, dated(at(14, 0))).await?;
+    let mut date_options = CommitOptions::new("person");
+    date_options.effective_precision = EffectivePrecision::Date;
+    commit_observation(
+        &mut tx,
+        &monday.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        date_options,
+    )
+    .await?;
+    let tuesday = row_with(&mut tx, &f, "Glucosa", "92", Some("mg/dL"), None, dated(at(15, 0))).await?;
+    assert!(
+        !has(&tuesday, "duplicate") && !has(&tuesday, "conflict"),
+        "{:?}",
+        failed(&tuesday)
+    );
+    let monday_again = row_with(&mut tx, &f, "Glucosa", "92", Some("mg/dL"), None, dated(at(14, 0))).await?;
+    assert!(has(&monday_again, "duplicate"));
+
+    let equivalent = row_with(&mut tx, &f, "Glucosa", "0,92", Some("g/L"), None, dated(at(14, 0))).await?;
+    assert!(has(&equivalent, "duplicate"), "{:?}", failed(&equivalent));
+    // two timed draws on one day are two collections
+    let morning = row_with(&mut tx, &f, "Insulina", "9", Some("µUI/mL"), None, timed(at(16, 8))).await?;
+    let mut options = CommitOptions::new("person");
+    options.effective_precision = EffectivePrecision::Exact;
+    commit_observation(
+        &mut tx,
+        &morning.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        options,
+    )
+    .await?;
+    let evening = row_with(&mut tx, &f, "Insulina", "9", Some("µUI/mL"), None, timed(at(16, 19))).await?;
+    assert!(
+        !has(&evening, "duplicate") && !has(&evening, "conflict"),
+        "{:?}",
+        failed(&evening)
+    );
+
+    let midnight = row_with(&mut tx, &f, "Insulina", "9", Some("µUI/mL"), None, timed(at(16, 0))).await?;
+    assert!(!has(&midnight, "duplicate") && !has(&midnight, "conflict"));
+    // Lp(a) in nmol/L and in mg/dL never convert: equal digits are not one value
+    let molar = row_with(&mut tx, &f, "Lp(a)", "45", Some("nmol/L"), None, timed(at(17, 0))).await?;
+    commit(&mut tx, &molar, None).await?;
+    let mass = row_with(&mut tx, &f, "Lp(a)", "45", Some("mg/dL"), None, timed(at(17, 0))).await?;
+    assert!(!has(&mass, "duplicate"), "{:?}", failed(&mass));
+    assert!(has(&mass, "conflict"), "{:?}", failed(&mass));
+    // the same unit and digits are one value
+    let again = row_with(&mut tx, &f, "Lp(a)", "45", Some("nmol/L"), None, timed(at(17, 0))).await?;
+    assert!(has(&again, "duplicate"));
+    Ok(())
+}
+
 async fn document(c: &mut PgConnection, f: &Family, data: u8) -> anyhow::Result<Uuid> {
     let sha = format!("{data:064x}");
     let mut doc = NewDocument::upload(f.household_id, Some(f.profile("alex")), &sha, "application/pdf", 1);
@@ -750,6 +880,101 @@ async fn test_household_alias_resolves_only_in_its_household() -> R {
         resolve(&mut tx, "Coles LDL hoja", "mg/dL", Some(stranger)).await?.1,
         None
     );
+    Ok(())
+}
+
+/// core-data-10: an alias saved for a unit or a specimen applies only to rows on that unit and
+/// specimen, whatever order the aliases were saved in.
+#[tokio::test]
+async fn a_household_alias_keeps_its_unit_and_specimen() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let other = create_household(&mut tx, "Ortega (synthetic)").await?;
+    let constrained = |household_id, group, unit| AliasIn {
+        unit: Some(unit),
+        ..alias(household_id, "Synth ABX", group, None)
+    };
+    // the same abbreviation, two groups of one dimension, saved in both orders
+    for (hh, order) in [(f.household_id, ["mg/dL", "g/L"]), (other, ["g/L", "mg/dL"])] {
+        for unit in order {
+            let group = if unit == "mg/dL" { "glucose" } else { "total_protein" };
+            add_alias(&mut tx, &constrained(hh, group, unit)).await?;
+        }
+        assert_eq!(resolve(&mut tx, "Synth ABX", "mg/dL", Some(hh)).await?.0, "glucose");
+        assert_eq!(resolve(&mut tx, "Synth ABX", "g/L", Some(hh)).await?.0, "total_protein");
+        let (group, _) = resolve(&mut tx, "Synth ABX", "mmol/L", Some(hh)).await?;
+        assert!(group != "glucose" && group != "total_protein", "{group}");
+    }
+    // a specimen constraint: a row on another specimen, or one that names none, is not covered
+    add_alias(
+        &mut tx,
+        &AliasIn {
+            specimen: Some("Ser/Plas"),
+            ..alias(f.household_id, "Synth SPX", "glucose", None)
+        },
+    )
+    .await?;
+    let on = |specimen| ResolveQuery {
+        lang: "es",
+        unit: Some("mg/dL"),
+        specimen,
+        household_id: Some(f.household_id),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_analyte(Some(&mut tx), "Synth SPX", &on(Some("suero")))
+            .await?
+            .alias_group,
+        "glucose"
+    );
+    assert_ne!(
+        resolve_analyte(Some(&mut tx), "Synth SPX", &on(Some("orina")))
+            .await?
+            .alias_group,
+        "glucose"
+    );
+    assert_ne!(
+        resolve_analyte(Some(&mut tx), "Synth SPX", &on(None))
+            .await?
+            .alias_group,
+        "glucose"
+    );
+    Ok(())
+}
+
+/// core-data-23: an alias saved for one profile resolves only for that profile; a shared one
+/// resolves for every profile of the household.
+#[tokio::test]
+async fn a_profile_alias_stays_with_its_profile() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let for_profile = |who| ResolveQuery {
+        lang: "es",
+        unit: Some("mg/dL"),
+        household_id: Some(f.household_id),
+        profile_id: Some(f.profile(who)),
+        ..Default::default()
+    };
+    add_alias(
+        &mut tx,
+        &AliasIn {
+            profile_id: Some(f.profile("lucia")),
+            ..alias(f.household_id, "Synth KDX", "glucose", None)
+        },
+    )
+    .await?;
+    let lucia = resolve_analyte(Some(&mut tx), "Synth KDX", &for_profile("lucia")).await?;
+    assert_eq!(lucia.alias_group, "glucose");
+    let alex = resolve_analyte(Some(&mut tx), "Synth KDX", &for_profile("alex")).await?;
+    assert_ne!(alex.alias_group, "glucose");
+    // the profile's own alias wins over a shared one with the same constraints
+    add_alias(&mut tx, &alias(f.household_id, "Synth KDX", "total_protein", None)).await?;
+    let lucia = resolve_analyte(Some(&mut tx), "Synth KDX", &for_profile("lucia")).await?;
+    assert_eq!(lucia.alias_group, "glucose");
+    let alex = resolve_analyte(Some(&mut tx), "Synth KDX", &for_profile("alex")).await?;
+    assert_eq!(alex.alias_group, "total_protein");
     Ok(())
 }
 
@@ -1247,5 +1472,85 @@ async fn rederive_preserves_the_interpretation_of_annotated_pdf_results() -> R {
             "{value}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn alias_rederivation_keeps_the_exact_collection_instant() -> R {
+    use ownhealth_core::observations::EffectivePrecision;
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let at = DateTime::parse_from_rfc3339("2026-09-14T00:15:00+02:00")?;
+    let observed = row_with(
+        &mut tx,
+        &f,
+        "Synth ZR",
+        "92",
+        Some("mg/dL"),
+        None,
+        Opt {
+            at: Some(at),
+            precision: EffectivePrecision::Exact,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut options = CommitOptions::new("person");
+    options.effective_precision = EffectivePrecision::Exact;
+    let old = commit_observation(
+        &mut tx,
+        &observed.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        options,
+    )
+    .await?;
+    let mut mapping = alias(f.household_id, "Synth ZR", "glucose", None);
+    mapping.unit = Some("mg/dL");
+    add_alias(&mut tx, &mapping).await?;
+    assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 1);
+    let now = observation(&mut tx, "select alias_group, effective_precision, effective_offset_minutes, effective_date from observation where supersedes = $1", old.id).await?;
+    assert_eq!(now.try_get::<String, _>("alias_group")?, "glucose");
+    assert_eq!(now.try_get::<String, _>("effective_precision")?, "exact");
+    assert_eq!(now.try_get::<i16, _>("effective_offset_minutes")?, 120);
+    assert_eq!(now.try_get::<chrono::NaiveDate, _>("effective_date")?, at.date_naive());
+    Ok(())
+}
+
+#[tokio::test]
+async fn contradictory_aliases_are_unmapped_even_for_a_familiar_name() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let hh = f.household_id;
+    add_alias(&mut tx, &alias(hh, "Glucose", "total_protein", None)).await?;
+    add_alias(
+        &mut tx,
+        &AliasIn {
+            unit: Some("mg/dL"),
+            ..alias(hh, "Glucose", "glucose", None)
+        },
+    )
+    .await?;
+    assert_eq!(resolve(&mut tx, "Glucose", "mg/dL", Some(hh)).await?.0, "glucose");
+    add_alias(
+        &mut tx,
+        &AliasIn {
+            specimen: Some("Ser/Plas"),
+            ..alias(hh, "Glucose", "total_protein", None)
+        },
+    )
+    .await?;
+    let q = ResolveQuery {
+        lang: "es",
+        unit: Some("mg/dL"),
+        specimen: Some("suero"),
+        household_id: Some(hh),
+        ..Default::default()
+    };
+    let tied = resolve_analyte(Some(&mut tx), "Glucose", &q).await?;
+    assert_eq!(tied.loinc, None);
+    assert_ne!(tied.alias_group, "glucose");
+    assert_ne!(tied.alias_group, "total_protein");
     Ok(())
 }

@@ -117,6 +117,7 @@ pub struct ObsRow {
     pub unit_ucum: Option<String>,
     pub interpretation: Option<String>,
     pub effective_at: Option<DateTime<FixedOffset>>,
+    pub effective_precision: ownhealth_core::observations::EffectivePrecision,
     pub checks: Vec<Check>,
 }
 
@@ -622,6 +623,7 @@ fn obs_row(
         unit_ucum: val.unit_ucum,
         interpretation: interp(src),
         effective_at: when,
+        effective_precision: Default::default(),
         checks,
     })
 }
@@ -662,6 +664,15 @@ pub fn observation(r: &Value) -> Mapped {
             return skip("panel_grouping"); // its members arrive as their own resources
         }
         return unmapped("Observation without a value");
+    }
+    use ownhealth_core::observations::EffectivePrecision;
+    let precision = match effective.and_then(Value::as_str) {
+        Some(s) if s.len() == 10 => EffectivePrecision::Date,
+        Some(s) if s.len() > 10 => EffectivePrecision::Exact,
+        _ => EffectivePrecision::Unspecified,
+    };
+    for row in &mut rows {
+        row.effective_precision = precision;
     }
     Mapped::Observations(rows)
 }

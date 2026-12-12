@@ -929,3 +929,36 @@ fn test_tables_are_not_git_ignored() {
     }
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }
+
+/// core-data-09: a literal count multiplier is not a power of ten, a superscript exponent is, and a
+/// bare `10` followed by digits that may be either is unreadable rather than guessed.
+#[test]
+fn test_count_multipliers_and_powers_of_ten() {
+    let platelets = |printed: &str| {
+        let ucum = to_ucum(printed)?;
+        conv(d("250"), &ucum, "10*3/uL", "platelets")
+    };
+    // Each spelling means 250 thousand per µL.
+    for printed in [
+        "1000/µL",
+        "×1000/µL",
+        "x1000/ul",
+        "10³/µL",
+        "10^3/µL",
+        "10*3/uL",
+        "x10³/µL",
+    ] {
+        assert_eq!(platelets(printed), Some(d("250")), "{printed}");
+    }
+    assert_eq!(to_ucum("10³/µL").as_deref(), Some("10*3/uL"));
+    assert_ne!(to_ucum("1000/µL").as_deref(), Some("10*0/uL"));
+    // a literal 100 stays 100
+    assert_eq!(
+        conv(d("5"), &to_ucum("100/uL").expect("100/uL"), "/uL", "wbc"),
+        Some(d("500"))
+    );
+    // `103` may be 103 or a lost 10³: refuse it
+    for printed in ["103/uL", "x103/uL", "109/L", "x1012/L"] {
+        assert_eq!(to_ucum(printed), None, "{printed}");
+    }
+}

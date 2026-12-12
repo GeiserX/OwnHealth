@@ -168,6 +168,7 @@ async fn normalized_as(
         printed_range: Some(rr),
         printed_flag: None,
         effective_at: at(day),
+        effective_precision: Default::default(),
         lang: "es",
         specimen: None,
         provider: None,

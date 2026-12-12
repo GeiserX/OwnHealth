@@ -621,6 +621,7 @@ async fn observation_input(
         printed_range: old.and_then(|row| row.printed_ref_range.as_deref()),
         printed_flag: old.and_then(|row| row.printed_flag.as_deref()),
         effective_at: at,
+        effective_precision: precision,
         lang,
         specimen: old.and_then(|row| row.specimen.as_deref()),
         provider: provider.as_deref(),

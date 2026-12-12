@@ -2965,3 +2965,31 @@ async fn a_pending_observation_matches_a_numeric_id_reexported_as_text() -> R {
     assert_eq!(earlier.payload, held.payload);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_valid_loinc_outside_the_cut_needs_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut bundle = ferritin_bundle("Ferritin", "ng/mL")?;
+    bundle["entry"][1]["resource"]["code"]["coding"][0]["code"] = json!("99999-5");
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "vendor.json",
+        JSON,
+    )
+    .await?;
+    let result = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((result.accepted, result.queued), (0, 1));
+    let held = items(&mut tx, doc, Some("candidate_row")).await?;
+    assert_eq!(held[0].reasons, vec!["loinc_unknown".to_string()]);
+    let row = &held[0].payload["observation"];
+    assert_ne!(row["alias_group"], "ferritin");
+    assert_eq!(row["loinc"], "99999-5");
+    assert_eq!(row["fhir"]["code"]["coding"][0]["code"], "99999-5");
+    Ok(())
+}

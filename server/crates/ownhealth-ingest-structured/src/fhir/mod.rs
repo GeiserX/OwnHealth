@@ -1242,12 +1242,13 @@ impl Run<'_> {
                 printed_range: row.printed_ref_range.as_deref(),
                 printed_flag: row.interpretation.as_deref(),
                 effective_at: when,
+                effective_precision: row.effective_precision,
                 lang,
                 specimen: None,
                 provider: None,
                 // the received LOINC and UCUM code are truth like the printed text: they drive the
                 // derived layer (alias group, canonical value), not only the columns they land in
-                loinc: if loinc_ok { row.loinc.as_deref() } else { None },
+                loinc: received_loinc.as_deref(),
                 method: None,
                 document_id: Some(self.document_id),
             },
@@ -1277,6 +1278,10 @@ impl Run<'_> {
         if received_loinc.is_some() {
             obs.loinc = received_loinc;
         }
+        if !loinc_ok {
+            // The mapping check already reports this malformed or missing code.
+            checks.retain(|c| c.reason.as_deref() != Some("loinc_unknown"));
+        }
         if received_ucum.is_some() {
             obs.unit_ucum = received_ucum;
         }
@@ -1284,8 +1289,11 @@ impl Run<'_> {
             obs.interpretation = received_interp;
         }
         if loinc_ok {
-            // the received code answers what name resolution could not
-            checks.retain(|c| c.ok || !c.reason.as_deref().is_some_and(|r| NAME_RESOLUTION.contains(&r)));
+            // A valid received code can stand alone outside the local cut. It cannot
+            // verify a candidate group suggested by the printed name.
+            checks.retain(|c| {
+                c.ok || c.name == "loinc_identity" || !c.reason.as_deref().is_some_and(|r| NAME_RESOLUTION.contains(&r))
+            });
         }
         if coded_smoking_status(&obs, resource, &row.suffix) {
             // a smoking status coded with an answer the calculators read is a value, not printed text

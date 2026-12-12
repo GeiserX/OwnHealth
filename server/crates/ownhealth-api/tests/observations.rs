@@ -67,6 +67,7 @@ async fn row(c: &mut PgConnection, f: &Family, day: &str, name: &str, value: &st
             printed_range: Some(rng),
             printed_flag: None,
             effective_at: when.fixed_offset(),
+            effective_precision: Default::default(),
             lang: "es",
             specimen: None,
             provider: None,
@@ -326,6 +327,7 @@ async fn lab_row_in(c: &mut PgConnection, f: &Family, lab: &str, day: &str, valu
             printed_range: Some("< 130"),
             printed_flag: None,
             effective_at: when.fixed_offset(),
+            effective_precision: Default::default(),
             lang: "es",
             specimen: None,
             provider: None,
@@ -373,6 +375,7 @@ async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
                     .single()
                     .ok_or_else(|| anyhow::anyhow!("date"))?
                     .fixed_offset(),
+                effective_precision: Default::default(),
                 lang: "es",
                 specimen: None,
                 provider: None,
@@ -463,6 +466,7 @@ async fn a_vitals_reader_learns_no_lab_from_labels_groups_or_sources() -> R {
                 .single()
                 .ok_or_else(|| anyhow::anyhow!("date"))?
                 .fixed_offset(),
+            effective_precision: Default::default(),
             lang: "es",
             specimen: None,
             provider: None,
@@ -587,6 +591,7 @@ async fn cited_row(
                 .single()
                 .ok_or_else(|| anyhow::anyhow!("date"))?
                 .fixed_offset(),
+            effective_precision: Default::default(),
             lang: "es",
             specimen: None,
             provider: None,
@@ -1546,5 +1551,100 @@ async fn a_tie_between_two_units_keeps_the_oldest() -> R {
     .await?;
     assert_eq!(s, StatusCode::OK, "{trend}");
     assert_eq!(trend["unit"], json!("u-beta"), "{trend}");
+    Ok(())
+}
+
+async fn typed_row(
+    c: &mut PgConnection,
+    f: &Family,
+    who: &str,
+    name: &str,
+) -> anyhow::Result<ownhealth_normalize::Normalized> {
+    let when = Utc
+        .with_ymd_and_hms(2026, 9, 14, 8, 0, 0)
+        .single()
+        .ok_or_else(|| anyhow::anyhow!("date"))?;
+    Ok(normalize_row(
+        c,
+        &RowIn {
+            profile_id: f.profile(who),
+            printed_name: name,
+            printed_value: "92",
+            printed_unit: Some("mg/dL"),
+            printed_range: None,
+            printed_flag: None,
+            effective_at: when.fixed_offset(),
+            effective_precision: Default::default(),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?)
+}
+
+/// core-data-23: an alias reaches only the profiles its author may review. By default it is saved
+/// for the profile under review; sharing it with the household needs review access to every profile.
+#[tokio::test]
+async fn an_alias_stays_inside_the_reviewers_remit() -> R {
+    let a = app().await?;
+    let group_of = |rows: &Value| rows["items"][0]["alias_group"].as_str().unwrap_or_default().to_string();
+    {
+        let mut tx = a.rt.pool.begin().await?;
+        for who in ["lucia", "sam"] {
+            let n = typed_row(&mut tx, &a.family, who, "Synth KDX").await?;
+            commit_observation(
+                &mut tx,
+                &n.observation,
+                &SrcRef::New(SrcIn::manual(None)),
+                CommitOptions::new("person"),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+    }
+    // Alex reviews Lucía, not Sam
+    let body = json!({"profile": "lucia", "alias": "Synth KDX", "alias_group": "glucose", "lang": "es"});
+    let (s, r) = post(&a, "alex", "/aliases", body.clone()).await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["rederived"], 1, "{r}");
+    let (_, lucia) = get(&a, "alex", "/profiles/lucia/observations").await?;
+    assert_eq!(group_of(&lucia), "glucose", "{lucia}");
+    let (_, sam) = get(&a, "sam", "/profiles/sam/observations").await?;
+    assert_ne!(group_of(&sam), "glucose", "{sam}");
+    // a later result for Sam does not use Lucía's mapping
+    let mut c = a.rt.pool.acquire().await?;
+    let later = typed_row(&mut c, &a.family, "sam", "Synth KDX").await?;
+    assert_ne!(later.observation.alias_group, "glucose");
+    drop(c);
+
+    // sharing with the household needs review access to every profile in it
+    let mut shared = body.clone();
+    shared["scope"] = json!("household");
+    let (s, r) = post(&a, "alex", "/aliases", shared.clone()).await?;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
+    let (s, r) = post(
+        &a,
+        "alex",
+        "/aliases",
+        json!({"profile": "lucia", "alias": "Synth KDX", "alias_group": "glucose", "scope": "family"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    {
+        let mut c = a.rt.pool.acquire().await?;
+        sqlx::query("update profile_grant set role = 'caregiver' where user_id = $1 and profile_id = $2")
+            .bind(a.family.user("alex"))
+            .bind(a.family.profile("sam"))
+            .execute(&mut *c)
+            .await?;
+    }
+    let (s, r) = post(&a, "alex", "/aliases", shared).await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (_, sam) = get(&a, "sam", "/profiles/sam/observations").await?;
+    assert_eq!(group_of(&sam), "glucose", "{sam}");
     Ok(())
 }

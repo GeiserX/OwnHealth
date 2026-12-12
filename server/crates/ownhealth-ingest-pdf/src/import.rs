@@ -435,6 +435,11 @@ async fn import_inner(
             printed_range: Some(row.text("ref_range")).filter(|s| !s.is_empty()),
             printed_flag: Some(row.text("flag")).filter(|s| !s.is_empty()),
             effective_at,
+            effective_precision: if time_known {
+                ownhealth_core::observations::EffectivePrecision::Exact
+            } else {
+                ownhealth_core::observations::EffectivePrecision::Date
+            },
             lang: locale,
             specimen: row.specimen.as_deref(),
             provider: provider.as_deref(),
