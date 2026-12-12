@@ -151,6 +151,10 @@ One analyte (a LOINC code or a name) or a wearable metric such as `hr_resting` o
 
 Day points use `src` for the main citation and `based_on` for any other contributing sources.
 
+A trend is one analyte. A name that matches more than one analyte the token can see (a panel name over LDL and HDL) returns no points and lists `choices`, each with the `code` to ask for and its LOINC codes. One analyte read at two labs stays one series. In a weekly or monthly answer only measured values in the series unit are averaged, counted in `n` and cited; bounds, text results and values in another unit are listed apart as printed, and `last_vs_previous_pct` is null when the newest result is one of them.
+
+`data.resolved`, `codes` and `name` come from the same rows as the answer: a code only a withheld, retracted or later row holds never shows. `not_measured` is set only when nothing matched in the window: results withheld from the token, or left out by `flagged_only`, are said in `limitations` instead. `flagged_only` keeps lab and vital results the lab flagged; wearable days carry no flag and are left out.
+
 Input: `code`, `window` (`P3Y`, `P90D`, `all`), `resolution`, `cursor`, `as_of`. Scope: as for `search_observations`.
 
 ```json
