@@ -288,6 +288,107 @@ async fn a_dose_of_a_private_course_stays_private_and_tokens_cannot_write() -> R
 }
 
 #[tokio::test]
+async fn pregnancies_keep_an_uncertain_start_and_only_readers_of_sensitive_records_see_them() -> R {
+    let a = app().await?;
+    let (st, episode) = post(
+        &a,
+        "alex",
+        "/profiles/alex/pregnancy-episodes",
+        json!({"start_on": "2026-03-01", "start_precision": "month", "estimated_due_on": "2026-12-05",
+               "dating_source": "lmp"}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{episode}");
+    assert_eq!(episode["kind"], "pregnancy_episode");
+    assert_eq!(
+        episode["sensitivity"],
+        json!(["reproductive"]),
+        "always labelled, though none was sent"
+    );
+    assert_eq!(episode["start_precision"], "month");
+
+    // A month-precision start is the first of the month: the error names the field.
+    let (st, bad) = post(
+        &a,
+        "alex",
+        "/profiles/alex/pregnancy-episodes",
+        json!({"start_on": "2026-03-17", "start_precision": "month"}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    assert!(
+        bad["detail"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("start_on:"),
+        "{bad}"
+    );
+    let (st, bad) = post(
+        &a,
+        "alex",
+        "/profiles/alex/pregnancy-episodes",
+        json!({"estimated_due_on": "2026-12-05", "outcome": "sometimes"}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    assert!(
+        bad["detail"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("live_birth, miscarriage, termination, stillbirth, ectopic, other, unknown"),
+        "{bad}"
+    );
+
+    let (st, ended) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/pregnancy-episodes/{}/correct", id(&episode)),
+        json!({"ended_on": "2026-11-30", "outcome": "live_birth", "sensitivity": [],
+               "correction_reason": "born"}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{ended}");
+    assert_eq!(ended["estimated_due_on"], "2026-12-05", "kept");
+    assert_eq!(
+        ended["sensitivity"],
+        json!(["reproductive"]),
+        "a label is never dropped"
+    );
+    let (st, all) = get(&a, "alex", "/profiles/alex/pregnancy-episodes?history=1").await?;
+    assert_eq!(st, StatusCode::OK, "{all}");
+    assert_eq!(all["items"].as_array().map(Vec::len), Some(2));
+
+    // Without read:sensitive the reader is refused outright, never shown an empty list.
+    grant(&a, "sam", "viewer", &["read:records"]).await?;
+    let (st, refused) = get(&a, "sam", "/profiles/alex/pregnancy-episodes").await?;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+    assert!(refused.to_string().contains("read:sensitive"), "{refused}");
+    assert!(!refused.to_string().contains("2026-"), "{refused}");
+    let (st, _) = get(&a, "sam", &format!("/profiles/alex/pregnancy-episodes/{}", id(&ended))).await?;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    grant(&a, "sam", "caregiver", &["read:records"]).await?;
+    let (st, _) = post(
+        &a,
+        "sam",
+        "/profiles/alex/pregnancy-episodes",
+        json!({"estimated_due_on": "2027-01-01"}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::FORBIDDEN, "writing one needs read:sensitive too");
+    // The dose list for the same reader is unchanged: an ordinary kind still lists.
+    let (st, _) = get(&a, "sam", "/profiles/alex/dose-events").await?;
+    assert_eq!(st, StatusCode::OK);
+
+    grant(&a, "sam", "viewer", &["read:records", "read:sensitive"]).await?;
+    let (st, list) = get(&a, "sam", "/profiles/alex/pregnancy-episodes").await?;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["outcome"], "live_birth");
+    Ok(())
+}
+
+#[tokio::test]
 async fn labelling_a_course_protects_earlier_doses_and_their_review_queue() -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::records::{RecordIn, supersede_record};

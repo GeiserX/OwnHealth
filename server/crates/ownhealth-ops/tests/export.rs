@@ -1357,3 +1357,76 @@ async fn exported_dose_references_the_issuer_course_id_and_inherits_live_labels(
     assert_eq!(raw[0]["sensitivity"], json!(["mental_health"]));
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_export_writes_pregnancies_as_episode_of_care_for_the_patient() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (pregnancy export)").await?;
+    let pid = family.profile("sam");
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(pid),
+        ..SrcIn::manual(Some(family.user("alex")))
+    });
+    let opts = WriteOptions::new("person", true);
+    let first = log::add(
+        &mut tx,
+        kinds::PREGNANCY_EPISODE,
+        pid,
+        json!({"start_on": "2026-03-01", "start_precision": "month", "estimated_due_on": "2026-12-05"})
+            .as_object()
+            .expect("object"),
+        &[],
+        &src,
+        &opts,
+    )
+    .await?;
+    log::correct(
+        &mut tx,
+        kinds::PREGNANCY_EPISODE,
+        pid,
+        first.id,
+        json!({"ended_on": "2026-11-30", "outcome": "live_birth"})
+            .as_object()
+            .expect("object"),
+        None,
+        &src,
+        &opts,
+        "born",
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    let manifest = export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    assert_eq!(manifest["counts"]["ownhealth/pregnancy_episode"], 2, "{manifest}");
+    let raw = ndjson(&read(&mut zip, "ownhealth/pregnancy_episode.ndjson")?)?;
+    assert_eq!(raw.len(), 2);
+    let fhir = ndjson(&read(&mut zip, "fhir/EpisodeOfCare.ndjson")?)?;
+    assert_eq!(fhir.len(), 2, "every version, tagged with its lifecycle");
+    for resource in &fhir {
+        assert!(
+            resource["patient"]["reference"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("Patient/"),
+            "{resource}"
+        );
+        assert!(resource.get("subject").is_none(), "{resource}");
+        assert_eq!(resource["meta"]["security"][0]["code"], "reproductive");
+        assert_eq!(resource["period"]["start"], "2026-03");
+    }
+    let current = fhir
+        .iter()
+        .find(|r| r["meta"]["tag"][0]["code"] == "current")
+        .expect("current");
+    assert_eq!(current["status"], "finished");
+    assert_eq!(current["period"]["end"], "2026-11-30");
+    Ok(())
+}
