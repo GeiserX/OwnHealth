@@ -541,7 +541,9 @@ async fn a_value_grounds_only_under_its_own_name_and_inside_its_own_box() -> R {
     let mut got = Vec::new();
     loop {
         assert_eq!(page["data"]["proposal_id"], r.sc["data"]["proposal_id"]);
-        let checks = page["data"]["rows"].as_array().ok_or_else(|| anyhow::anyhow!("missing proposal checks"))?;
+        let checks = page["data"]["rows"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing proposal checks"))?;
         assert!(!checks.is_empty() && got.len() + checks.len() <= 5);
         got.extend(checks.iter().map(|x| x["grounded"].clone()));
         let Some(cursor) = page["next_cursor"].as_str() else {
