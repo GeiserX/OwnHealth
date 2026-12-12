@@ -232,7 +232,7 @@ async fn writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Per
 // the whole detail object back after a rename has not confirmed that identity.
 fn medicine_identity(data: &mut Map<String, Value>, old: &Map<String, Value>) -> Result<(), Failure> {
     let fields = ["ingredient", "code_system", "code", "codes"];
-    let decision = data.remove("medicine_identity");
+    let decision = data.shift_remove("medicine_identity");
     let renamed = data.get("name").and_then(Value::as_str).map(str::trim)
         != old.get("name").and_then(Value::as_str).map(str::trim);
     let coded = fields.iter().any(|key| match old.get(*key) {
