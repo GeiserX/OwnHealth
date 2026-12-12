@@ -176,6 +176,15 @@ templates:
     ca: "última analítica fa {n} dia"
     it: "ultimi esami {n} giorno fa"
     pt: "últimas análises há {n} dia"
+  # A count of 0 days reads "today", never "0 days ago" (glance.rs picks the key).
+  subtitle.lab.today:
+    en: "latest lab today"
+    es: "última analítica hoy"
+    de: "letzte Laborwerte heute"
+    fr: "dernier bilan aujourd'hui"
+    ca: "última analítica avui"
+    it: "ultimi esami oggi"
+    pt: "últimas análises hoje"
   subtitle.wearables:
     en: "wearables synced {n} days ago"
     es: "wearables sincronizados hace {n} días"
@@ -192,6 +201,14 @@ templates:
     ca: "wearables sincronitzats fa {n} dia"
     it: "dispositivi indossabili sincronizzati {n} giorno fa"
     pt: "wearables sincronizados há {n} dia"
+  subtitle.wearables.today:
+    en: "wearables synced today"
+    es: "wearables sincronizados hoy"
+    de: "Wearables heute synchronisiert"
+    fr: "objets connectés synchronisés aujourd'hui"
+    ca: "wearables sincronitzats avui"
+    it: "dispositivi indossabili sincronizzati oggi"
+    pt: "wearables sincronizados hoje"
   sex.female:           {en: Female, es: Mujer, de: "Weiblich", fr: "Femme", ca: "Dona", it: "Femmina", pt: "Mulher"}
   sex.male:             {en: Male, es: Hombre, de: "Männlich", fr: "Homme", ca: "Home", it: "Maschio", pt: "Homem"}
   # The Due words of a lab gap: what is missing and what the rule asks for, in words. The rule id stays

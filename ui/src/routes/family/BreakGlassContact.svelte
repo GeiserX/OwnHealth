@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Family > Emergency access you can ask for (GET /break-glass): the profiles that named the person
 	// as an emergency contact, what each would let them read, and their last request with where it
 	// stands. Asking needs a reason and a step-up. Nothing shows for a person nobody named; a list that
@@ -118,9 +119,9 @@
 					{#if n.request && phase(n.request, now) === 'active'}
 						<div class="p2row"><button class="btn" onclick={() => openRecords(n.profile.slug)}>{tf('bgl_open_records', { name: n.profile.display_name })}</button></div>
 					{:else if asking === n.profile.slug}
-						<form class="p2form" onsubmit={(e) => send(e, n)} use:focusOnOpen={{ oncancel: () => (asking = '') }}>
+						<form use:appForm class="p2form" onsubmit={(e) => send(e, n)} use:focusOnOpen={{ oncancel: () => (asking = '') }}>
 							<label>{t('bgl_ask_reason')}
-								<textarea class="p2in" bind:value={reason} required maxlength="500" rows="3" aria-describedby="bg-ask-d-{n.profile.slug}"></textarea>
+								<textarea autocomplete="off" class="p2in" bind:value={reason} required maxlength="500" rows="3" aria-describedby="bg-ask-d-{n.profile.slug}"></textarea>
 							</label>
 							<div class="note" id="bg-ask-d-{n.profile.slug}">{t('bgl_ask_d')}</div>
 							{#if error}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
