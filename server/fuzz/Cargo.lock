@@ -1991,6 +1991,7 @@ dependencies = [
  "reqwest",
  "rust-embed",
  "rust_decimal",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
