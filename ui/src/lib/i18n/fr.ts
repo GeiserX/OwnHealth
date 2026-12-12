@@ -57,7 +57,7 @@ export const fr: Table = {
 	notes_for_appointment: "Notes pour ce rendez-vous",
 	notes_show_all: "Voir toutes les notes",
 	notes_singleton_hint: "Il n’y en a qu’un à la fois. L’enregistrement garde l’ancien texte dans ses versions.",
-	notes_start_needs_sensitive: "Pour commencer ce texte, il faut l’accès aux notes sensibles, car une version antérieure peut contenir du texte sensible.",
+	notes_start_needs_sensitive: "Seules les personnes ayant accès aux notes sensibles peuvent commencer ce texte. Une version précédente peut contenir des informations sensibles.",
 	notes_retracted: "Notes retirées",
 	notes_retracted_reason: "Retirée : {reason}",
 	notes_restore: "La réécrire",

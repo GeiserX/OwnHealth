@@ -57,7 +57,7 @@ export const pt: Table = {
 	notes_for_appointment: "Notas para esta marcação",
 	notes_show_all: "Ver todas as notas",
 	notes_singleton_hint: "Há apenas um de cada vez. Ao guardar, o texto anterior fica nas versões.",
-	notes_start_needs_sensitive: "Para começar este texto é preciso acesso às notas sensíveis, porque uma versão anterior pode ter texto sensível.",
+	notes_start_needs_sensitive: "Só quem tem acesso às notas sensíveis pode começar este texto. Uma versão anterior pode conter informação sensível.",
 	notes_retracted: "Notas retiradas",
 	notes_retracted_reason: "Retirada: {reason}",
 	notes_restore: "Voltar a escrevê-la",
