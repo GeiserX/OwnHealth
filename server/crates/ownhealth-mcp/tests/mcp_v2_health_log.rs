@@ -233,7 +233,10 @@ async fn a_withheld_course_source_hides_the_whole_dose() -> R {
         .iter()
         .map(|r| &r["fields"]["name"]["text"])
         .collect();
-    assert!(!names.is_empty(), "the fixture's own medication stays visible: {meds}");
+    assert!(
+        names.contains(&&json!("Atorvastatin 20 mg")),
+        "the fixture's own medication stays visible: {meds}"
+    );
     assert!(!names.contains(&&json!("Synthetic withheld")), "{meds}");
     log_dose(&w, hidden.id).await?;
     assert!(
