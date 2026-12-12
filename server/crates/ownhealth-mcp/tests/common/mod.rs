@@ -1224,8 +1224,9 @@ impl Services for Fakes {
                     .collect();
                 return Ok(json!({"drug": {"name": drug, "query": drug}, "pgx": [], "relevant_labs": labs}));
             }
-            // the real lane answers a name outside the drug table this way (ownhealth-rules drugs.rs)
-            if drug.starts_with("zzz") {
+            // the real lane answers a name outside the drug table this way (ownhealth-rules drugs.rs),
+            // a misspelling ("omeprasol") included
+            if drug.starts_with("zzz") || drug == "omeprasol" {
                 return Err(Error::NotFound(format!("Unknown drug '{drug}'.")));
             }
             let g: Option<String> =

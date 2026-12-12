@@ -694,11 +694,29 @@ fn common(profile_id: Uuid, effective_at: Option<DateTime<FixedOffset>>, r: &Val
     }
 }
 
-fn record(record: RecordIn, checks: Vec<Check>) -> Mapped {
+/// Every mapped record passes here: an end before its start is dropped and flagged
+/// ([`reversed_end_check`]), so the record waits in review instead of being refused.
+fn record(mut record: RecordIn, mut checks: Vec<Check>) -> Mapped {
+    checks.extend(reversed_end_check(&mut record));
     Mapped::Record {
         record: Box::new(record),
         checks,
     }
+}
+
+/// A diagnosis, medicine or visit whose end is before its start loses the end (from the columns and
+/// the stored resource, [`RecordIn::drop_reversed_end`]) and gets the failed check that holds it in
+/// review. An import and the approval of an item held before imports did this share it.
+pub(crate) fn reversed_end_check(record: &mut RecordIn) -> Option<Check> {
+    let (field, detail) = match record.drop_reversed_end()? {
+        "abatement" => ("abatement", "the condition ends before it starts"),
+        "stopped" => ("stopped", "the medicine stops before it starts"),
+        _ => ("period", "the visit ends before it starts"),
+    };
+    Some(Check {
+        detail: Some(detail.into()),
+        ..Check::fail(field, "date_invalid")
+    })
 }
 
 /// `x.get(a) or (x.get(b) or {}).get(c)`.
@@ -722,6 +740,7 @@ pub fn condition(r: &Value, profile_id: Uuid) -> Mapped {
         return unmapped("Condition without a code or text");
     };
     let checks = code_check(&code);
+    // an end before the start is dropped and the condition waits in review (record)
     record(
         RecordIn::Condition(ConditionIn {
             common: common(profile_id, effective(r, &["recordedDate", "onsetDateTime"]), r),
@@ -1043,6 +1062,7 @@ pub fn medication<'a>(r: &'a Value, profile_id: Uuid, resolve: impl Fn(Option<&s
     let reason_text = list(Some(r), "reasonCode")
         .iter()
         .find_map(|c| concept_text(Some(c)).filter(|t| !t.is_empty()));
+    // an end before the start is dropped and the medicine waits in review (record)
     let checks = code_check(&code);
     let (decision, decision_reason, decision_on) = recorded_decision(r);
     let mut common = common(profile_id, effective_at, r);
@@ -1343,16 +1363,29 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
     m.sensitivity = tags.into_iter().collect();
     m.fhir = Some(r.clone());
     m.from_file = true;
+    // An age at onset above the relative's age is the condition's fault, not the dates': it is
+    // dropped and flagged, so the relative waits in review with every date the file holds.
+    m.drop_late_onsets = true;
     match normalized_from_file(
         m,
         completed_years(r.get("deceasedAge")),
         legacy_born_year,
         legacy_death_age,
     ) {
-        Ok(m) => Mapped::Family {
-            member: Box::new(m),
-            checks: Vec::new(),
-        },
+        Ok(m) => {
+            let checks = m
+                .late_onsets
+                .iter()
+                .map(|(onset, age)| Check {
+                    detail: Some(format!("age at onset {onset} is above the relative's age ({age})")),
+                    ..Check::fail("conditions.onset_age", "implausible")
+                })
+                .collect();
+            Mapped::Family {
+                member: Box::new(m),
+                checks,
+            }
+        }
         Err(e) => unmapped(format!("FamilyMemberHistory not readable: {e}")),
     }
 }
@@ -1542,6 +1575,44 @@ mod tests {
         assert_eq!(map_age(json!({"value": -1, "unit": "a", "code": "a"})), (true, None));
         assert_eq!(map_age(json!({"value": -6, "unit": "mo", "code": "mo"})), (true, None));
         assert_eq!(map_age(json!({"value": -10, "unit": "d", "code": "d"})), (true, None));
+    }
+
+    /// An age at onset above the age the relative reached is the condition's fault: the onset goes
+    /// and a failed check holds the relative in review, with the birth and death dates the file
+    /// holds. Dropping the death date instead would let the onset pass against today's age.
+    #[test]
+    fn an_onset_above_the_relative_s_age_is_flagged_and_keeps_the_dates() {
+        let r = json!({
+            "resourceType": "FamilyMemberHistory",
+            "status": "completed",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "FTH"}]},
+            "bornDate": "1930-06-15",
+            "deceasedDate": "2000-06-15",
+            "condition": [{"code": {"coding": [{"system": SNOMED, "code": "22298006"}]},
+                           "onsetAge": {"value": 80, "unit": "a", "code": "a"}}],
+        });
+        let Mapped::Family { member, checks } = family_member_history(&r, Uuid::nil()) else {
+            panic!("not mapped");
+        };
+        assert_eq!(member.born_date.as_deref(), Some("1930-06-15"));
+        assert_eq!(member.death_date.as_deref(), Some("2000-06-15"));
+        assert_eq!(member.death_age, Some(70));
+        assert_eq!(member.conditions.first().map(|c| c.onset_age), Some(None));
+        assert_eq!(
+            checks
+                .iter()
+                .map(|c| (c.name.as_str(), c.ok, c.reason.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![("conditions.onset_age", false, Some("implausible"))]
+        );
+        // an onset within the relative's age passes as it came, with no check
+        let mut ok = r.clone();
+        ok["condition"][0]["onsetAge"]["value"] = json!(60);
+        let Mapped::Family { member, checks } = family_member_history(&ok, Uuid::nil()) else {
+            panic!("not mapped");
+        };
+        assert_eq!(member.conditions.first().and_then(|c| c.onset_age), Some(60));
+        assert!(checks.is_empty());
     }
 
     /// FHIR R4's common age units include weeks, hours and minutes: the same age in any of them
@@ -1926,6 +1997,59 @@ mod tests {
         let other = json!({"name": [{"family": "Ortega"}]});
         assert_eq!(match_patient(Some(&other), "Lucía Rivera", None), "mismatch");
         assert_eq!(match_patient(None, "Lucía Rivera", None), "missing");
+    }
+
+    /// An imported diagnosis or medicine whose end is before its start keeps its start, drops the end
+    /// (from the columns and from the stored resource) and waits in review, as a visit does: the
+    /// record models refuse the pair, so the import never stores it.
+    #[test]
+    fn a_reversed_condition_or_medicine_end_is_dropped_for_review() {
+        let pid = Uuid::nil();
+        let cond = json!({"resourceType": "Condition", "code": {"text": "Asthma", "coding": [{"system": SNOMED, "code": "195967001"}]},
+                          "onsetDateTime": "2020-02-01", "abatementDateTime": "2019-01-01"});
+        let Mapped::Record { record, checks } = condition(&cond, pid) else {
+            panic!("a condition")
+        };
+        let RecordIn::Condition(c) = *record else {
+            panic!("a condition")
+        };
+        assert_eq!(c.onset, NaiveDate::from_ymd_opt(2020, 2, 1));
+        assert_eq!(c.abatement, None);
+        assert!(
+            c.common
+                .fhir
+                .as_ref()
+                .is_some_and(|f| f.get("abatementDateTime").is_none())
+        );
+        assert_eq!(checks.len(), 1);
+        assert!(RecordIn::Condition(c).validate().is_ok());
+        // the same day is a range, not an error
+        let same = json!({"resourceType": "Condition", "code": {"text": "Asthma", "coding": [{"system": SNOMED, "code": "195967001"}]},
+                          "onsetDateTime": "2020-02-01", "abatementDateTime": "2020-02-01"});
+        let Mapped::Record { checks, .. } = condition(&same, pid) else {
+            panic!("a condition")
+        };
+        assert!(checks.is_empty());
+
+        let med = json!({"resourceType": "MedicationStatement", "status": "completed",
+                         "medicationCodeableConcept": {"text": "Levothyroxine", "coding": [{"system": RXNORM, "code": "10582"}]},
+                         "effectivePeriod": {"start": "2020-03-01", "end": "2020-01-01"}});
+        let Mapped::Record { record, checks } = medication(&med, pid, |_| None) else {
+            panic!("a medicine")
+        };
+        let RecordIn::Medication(m) = *record else {
+            panic!("a medicine")
+        };
+        assert_eq!(m.started, NaiveDate::from_ymd_opt(2020, 3, 1));
+        assert_eq!(m.stopped, None);
+        assert!(
+            m.common
+                .fhir
+                .as_ref()
+                .is_some_and(|f| f["effectivePeriod"].get("end").is_none())
+        );
+        assert_eq!(checks.len(), 1);
+        assert!(RecordIn::Medication(m).validate().is_ok());
     }
 
     #[test]

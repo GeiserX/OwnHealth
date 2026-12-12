@@ -767,7 +767,7 @@ fn strip_accents(s: &str) -> String {
     s.nfkd().filter(|c| canonical_combining_class(*c) == 0).collect()
 }
 
-fn norm_drug(s: &str) -> String {
+pub(crate) fn norm_drug(s: &str) -> String {
     strip_accents(&casefold(s)).trim().to_string()
 }
 
