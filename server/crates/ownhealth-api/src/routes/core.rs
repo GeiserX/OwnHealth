@@ -181,11 +181,46 @@ pub(crate) async fn visible_sources(
     principal: &Principal,
     src_ids: &[&str],
 ) -> ownhealth_core::Result<HashSet<String>> {
-    Ok(authorize_http_sources(conn, principal, src_ids)
-        .await?
+    Ok(allowed(authorize_http_sources(conn, principal, src_ids, false).await?))
+}
+
+fn allowed(results: HashMap<String, SourceAccess>) -> HashSet<String> {
+    results
         .into_iter()
         .filter_map(|(id, result)| matches!(result, SourceAccess::Allowed(_)).then_some(id))
-        .collect())
+        .collect()
+}
+
+/// The sources of `src_ids` this caller can open, for an answer that names them: a source that only
+/// emergency access opens is recorded as an emergency use, as opening it directly would be. A source
+/// the caller's own grant opens records nothing.
+pub(crate) async fn visible_sources_recorded(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    src_ids: &[&str],
+) -> ownhealth_core::Result<HashSet<String>> {
+    let effective = authorize_http_sources(conn, principal, src_ids, false).await?;
+    let own = allowed(authorize_http_sources(conn, principal, src_ids, true).await?);
+    let mut out = HashSet::new();
+    for (id, access) in effective {
+        if let SourceAccess::Allowed(source) = access {
+            if !own.contains(&id) {
+                source.perm.read_scopes();
+            }
+            out.insert(id);
+        }
+    }
+    Ok(out)
+}
+
+/// The sources of `src_ids` the caller's own grant opens, without emergency access: what a change
+/// may cite, and which earlier citations it keeps because its writer cannot open them.
+pub(crate) async fn own_sources(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    src_ids: &[&str],
+) -> ownhealth_core::Result<HashSet<String>> {
+    Ok(allowed(authorize_http_sources(conn, principal, src_ids, true).await?))
 }
 
 async fn authorize_http_source(
@@ -193,7 +228,7 @@ async fn authorize_http_source(
     principal: &Principal,
     src_id: &str,
 ) -> ownhealth_core::Result<SourceAccess> {
-    Ok(authorize_http_sources(conn, principal, &[src_id])
+    Ok(authorize_http_sources(conn, principal, &[src_id], false)
         .await?
         .remove(src_id)
         .unwrap_or_else(|| SourceAccess::Denied(unknown_source())))
@@ -206,10 +241,12 @@ fn source_uuid(fields: &Map<String, Value>, key: &str) -> Option<Uuid> {
         .and_then(|s| Uuid::parse_str(s).ok())
 }
 
+/// `own_only`: decide with the caller's own grant, without emergency access.
 async fn authorize_http_sources(
     conn: &mut PgConnection,
     principal: &Principal,
     src_ids: &[&str],
+    own_only: bool,
 ) -> ownhealth_core::Result<HashMap<String, SourceAccess>> {
     let mut by_profile: HashMap<Uuid, Vec<(String, ResolvedSrc)>> = HashMap::new();
     for (id, resolved) in resolve_sources(conn, src_ids).await? {
@@ -220,6 +257,7 @@ async fn authorize_http_sources(
     let mut results = HashMap::new();
     for (profile_id, sources) in by_profile {
         let perm = match effective_permission(&mut *conn, principal, profile_id).await {
+            Ok(p) if own_only => p.own_only(),
             Ok(p) => p,
             Err(Error::AccessDenied { .. } | Error::NotFound(_)) => continue,
             Err(e) => return Err(e),
