@@ -87,6 +87,9 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
     domains.insert("family_edge", &super::family_records::EDGE_DOMAIN);
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
     domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);
+    for domain in super::health_log::DOMAINS {
+        domains.insert(domain.kind, *domain);
+    }
     RwLock::new(domains)
 });
 
@@ -136,7 +139,12 @@ fn input_schema() -> Value {
             "then": {"required": ["target", "reason"], "not": {"required": ["fields"]}}
         }),
     ]);
-    branches.extend(super::care_plans::ADD_REQUIRED.iter().map(|(kind, required)| {
+    let health_log = super::health_log::add_required();
+    let required = super::care_plans::ADD_REQUIRED
+        .iter()
+        .map(|(kind, required)| (*kind, required.to_vec()))
+        .chain(health_log);
+    branches.extend(required.map(|(kind, required)| {
         json!({
             "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
             "then": {"properties": {"fields": {"required": required}}}
@@ -501,7 +509,10 @@ pub(super) async fn sources_require_sensitive_review(
 }
 
 fn care_plan_link_recheck(change: &McpChange) -> bool {
-    matches!(change.draft.record_kind.as_str(), "appointment" | "supplement_plan") && change.sensitive && !change.manage
+    (matches!(change.draft.record_kind.as_str(), "appointment" | "supplement_plan")
+        || ownhealth_core::health_log::kind(&change.draft.record_kind).is_some())
+        && change.sensitive
+        && !change.manage
 }
 
 async fn required_document_opens(

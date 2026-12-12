@@ -29,6 +29,34 @@ pub fn obs_category_scope(category: Option<&str>) -> &'static str {
     }
 }
 
+/// Tables whose agent-proposed corrections inherit fields, and so the earlier citations.
+fn versioned_proposal_tables() -> impl Iterator<Item = &'static str> {
+    ["appointment", "supplement_plan"]
+        .into_iter()
+        .chain(ownhealth_core::health_log::tables())
+}
+
+/// For each cited source of a corrected version, the sources of the versions it inherits from
+/// through agent proposals, per versioned table. The table names are fixed constants.
+fn inherited_sources_sql() -> String {
+    let mut ctes = Vec::new();
+    let mut selects = Vec::new();
+    for (i, table) in versioned_proposal_tables().enumerate() {
+        ctes.push(format!(
+            "c{i}(root, src_id, previous) as (
+                 select src_id, src_id, supersedes from {table}
+                 where src_id = any($1) and supersedes is not null
+                 union
+                 select a.root, p.src_id, p.supersedes from c{i} a
+                 join src s on s.id = a.src_id and s.kind = 'agent_proposal'
+                 join {table} p on p.id = a.previous
+             )"
+        ));
+        selects.push(format!("select root, src_id from c{i} where root <> src_id"));
+    }
+    format!("with recursive {} {}", ctes.join(", "), selects.join(" union "))
+}
+
 const RECORD_TABLES: [&str; 9] = [
     "condition",
     "medication_statement",
@@ -242,7 +270,7 @@ pub(crate) async fn hidden_reasons_for(
         }
     }
 
-    for table in RECORD_TABLES {
+    for table in RECORD_TABLES.into_iter().chain(ownhealth_core::health_log::tables()) {
         let sens = if table == "imaging_study" {
             "'{}'::text[] as sensitivity"
         } else {
@@ -391,30 +419,10 @@ pub(crate) async fn hidden_v2_record_sources(
     }
     // A proposal correction inherits fields from the previous version. Its own citation identifies
     // the proposal, and the earlier citations still govern access to those inherited fields.
-    let inherited: Vec<(String, String)> = sqlx::query_as(
-        "with recursive
-         appointments(root, src_id, previous) as (
-             select src_id, src_id, supersedes from appointment
-             where src_id = any($1) and supersedes is not null
-             union
-             select a.root, p.src_id, p.supersedes from appointments a
-             join src s on s.id = a.src_id and s.kind = 'agent_proposal'
-             join appointment p on p.id = a.previous
-         ),
-         plans(root, src_id, previous) as (
-             select src_id, src_id, supersedes from supplement_plan
-             where src_id = any($1) and supersedes is not null
-             union
-             select a.root, p.src_id, p.supersedes from plans a
-             join src s on s.id = a.src_id and s.kind = 'agent_proposal'
-             join supplement_plan p on p.id = a.previous
-         )
-         select root, src_id from appointments where root <> src_id
-         union select root, src_id from plans where root <> src_id",
-    )
-    .bind(src_ids)
-    .fetch_all(&mut *conn)
-    .await?;
+    let inherited: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(inherited_sources_sql()))
+        .bind(src_ids)
+        .fetch_all(&mut *conn)
+        .await?;
     let sources: BTreeSet<_> = src_ids
         .iter()
         .chain(inherited.iter().map(|(_, ancestor)| ancestor))

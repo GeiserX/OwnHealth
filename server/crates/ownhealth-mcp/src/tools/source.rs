@@ -202,10 +202,9 @@ async fn authorize_source(
     let g = gate::genome_gate(&perm, access::today(), majority);
     let citations = [src_id.to_string()];
     let care_plan = resolved.facts.iter().any(|fact| {
-        matches!(
-            fact.get("table").and_then(Value::as_str),
-            Some("appointment" | "supplement_plan")
-        )
+        let table = fact.get("table").and_then(Value::as_str);
+        matches!(table, Some("appointment" | "supplement_plan"))
+            || table.is_some_and(|t| ownhealth_core::health_log::kind_for_table(t).is_some())
     });
     let hidden = if care_plan {
         gate::hidden_v2_record_sources(conn, &perm, g, &citations).await?

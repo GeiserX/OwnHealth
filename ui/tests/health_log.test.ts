@@ -1,0 +1,90 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { LogRecord } from '../src/lib/api/health-log.ts';
+import { ca } from '../src/lib/i18n/ca.ts';
+import { de } from '../src/lib/i18n/de.ts';
+import { dict } from '../src/lib/i18n/dict.ts';
+import { fr } from '../src/lib/i18n/fr.ts';
+import { it } from '../src/lib/i18n/it.ts';
+import { pt } from '../src/lib/i18n/pt.ts';
+import { KINDS, body, errorField, fieldKey, kindUi, localTime, missing, optionKey, when } from '../src/routes/health-log/kinds.ts';
+
+const dose = kindUi('dose_event')!;
+
+const stored: LogRecord = {
+	id: 'dose-1',
+	kind: 'dose_event',
+	effective_at: '2030-01-04T08:20:00Z',
+	recorded_at: '2030-01-04T08:21:00Z',
+	accepted_by: 'person',
+	status: 'current',
+	status_reason: null,
+	supersedes: null,
+	superseded_at: null,
+	sensitivity: [],
+	src: 'src-1',
+	course_id: 'course-1',
+	medicine: 'Synthetic ibuprofen',
+	dose_state: 'taken',
+	scheduled_at: '2030-01-04T08:00:00Z',
+	occurred_at: '2030-01-04T08:20:00Z',
+	dose: 0.5,
+	unit: 'tablet',
+	route: null,
+	reason: null,
+	note: null
+};
+
+function draftOf(row: LogRecord): Record<string, string> {
+	return Object.fromEntries(
+		dose.fields.map((f) => [f.name, f.type === 'datetime' ? localTime(row[f.name]) : row[f.name] == null ? '' : String(row[f.name])])
+	);
+}
+
+test('a new dose sends only the filled fields', () => {
+	const draft = { ...draftOf(stored), course_id: '', medicine: 'Synthetic ibuprofen', scheduled_at: '', dose: '0,5' };
+	const out = body(dose, draft, null, true);
+	assert.deepEqual(Object.keys(out).sort(), ['dose', 'dose_state', 'medicine', 'occurred_at', 'unit']);
+	assert.equal(out.dose, 0.5, 'a decimal comma reads as a point');
+});
+
+test('a correction sends only what changed, and keeps an untouched time exactly', () => {
+	const draft = { ...draftOf(stored), dose: '1', route: '' };
+	assert.deepEqual(body(dose, draft, stored, true), { dose: 1 });
+	const cleared = { ...draftOf(stored), unit: '' };
+	assert.deepEqual(body(dose, cleared, stored, true), { unit: null }, 'an emptied field clears');
+});
+
+test('a writer who may not change links never sends the link', () => {
+	const draft = { ...draftOf(stored), course_id: '' };
+	assert.deepEqual(body(dose, draft, stored, false), {});
+	assert.ok(!('course_id' in body(dose, draftOf(stored), null, false)));
+});
+
+test('missing required fields and the field a server error names', () => {
+	assert.deepEqual(missing(dose, { ...draftOf(stored), dose_state: '' }), ['dose_state']);
+	assert.equal(errorField(dose, 'dose_state: unknown value "maybe" (want one of taken, skipped, unknown)'), 'dose_state');
+	assert.equal(errorField(dose, 'something else went wrong'), null);
+	assert.equal(errorField(dose, 'colour: unknown field'), null);
+});
+
+test('a dose is placed at when it was taken, else when it was due', () => {
+	assert.equal(when(dose, stored), '2030-01-04T08:20:00Z');
+	assert.equal(when(dose, { ...stored, occurred_at: null }), '2030-01-04T08:00:00Z');
+});
+
+test('every health log label is translated in every language', () => {
+	const tables: Record<string, Record<string, string>> = { en: dict.en, es: dict.es, ca, de, fr, it, pt };
+	const keys: string[] = [];
+	for (const spec of KINDS) {
+		for (const suffix of ['title', 'add', 'note', 'empty', 'untitled']) keys.push(`hl_${spec.kind}_${suffix}`);
+		for (const field of spec.fields) {
+			keys.push(fieldKey(spec.kind, field.name));
+			for (const option of field.options ?? []) keys.push(optionKey(spec.kind, field.name, option));
+		}
+	}
+	for (const [lang, table] of Object.entries(tables)) {
+		const gaps = keys.filter((key) => !table[key]);
+		assert.deepEqual(gaps, [], `${lang} lacks health log labels`);
+	}
+});

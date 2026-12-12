@@ -17,6 +17,7 @@ pub mod drug;
 pub mod family_records;
 pub mod genome;
 pub mod genome_comparisons;
+pub mod health_log;
 pub mod imports;
 pub mod observations;
 pub mod page;

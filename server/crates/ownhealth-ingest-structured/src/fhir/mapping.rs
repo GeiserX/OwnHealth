@@ -132,10 +132,40 @@ pub enum Mapped {
         member: Box<MemberIn>,
         checks: Vec<Check>,
     },
+    /// A health log record (a dose taken or skipped, ...): the kind and its fields, checked.
+    Log {
+        spec: &'static ownhealth_core::health_log::KindSpec,
+        fields: Map<String, Value>,
+        labels: Vec<String>,
+    },
     /// entered-in-error, not-done ...: counted, never projected.
     Skip(String),
     /// Project nothing; queue as stored-not-projected with this note.
     Unmapped(String),
+}
+
+/// A health log resource: its kind's fields, checked against the kind, and its labels (the
+/// standard security codes and OwnHealth's own).
+pub fn health_log(r: &Value) -> Option<Mapped> {
+    use ownhealth_core::health_log as log;
+    let rtype = r["resourceType"].as_str()?;
+    let spec = log::KINDS.iter().copied().find(|k| k.fhir_type == rtype)?;
+    let fields = match (spec.from_fhir)(r) {
+        Ok(fields) => fields,
+        Err(why) if why == "entered in error" => return Some(skip("entered-in-error")),
+        Err(why) => return Some(unmapped(format!("{rtype}: {why}"))),
+    };
+    let fields = match log::normalize(spec, &fields, None) {
+        Ok(fields) => fields,
+        Err(e) => return Some(unmapped(format!("{rtype}: {e}"))),
+    };
+    let mut labels = sensitivity(r);
+    for label in log::fhir_labels(r) {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    Some(Mapped::Log { spec, fields, labels })
 }
 
 fn skip(reason: &str) -> Mapped {

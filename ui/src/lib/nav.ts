@@ -42,6 +42,13 @@ export const NAV: NavItem[] = [
 		mockup: 'care-plans',
 		icon: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-9 3v5m-2.5-2.5h5"/>'
 	},
+	// Health log: doses taken or skipped, and the other records a person logs over time (not a mockup screen; it sits beside Care plans).
+	{
+		path: '/health-log',
+		key: 'hl_nav',
+		mockup: 'care-plans',
+		icon: '<path d="M4 5h16v15H4z"/><path d="M8 3v4m8-4v4M8 12h3m-3 4h8"/><circle cx="16" cy="12" r="1.5"/>'
+	},
 	// 0.4.0: screenings, vaccines and lab gaps (not one of the ten mockup screens; mockup #due)
 	{
 		path: '/due',

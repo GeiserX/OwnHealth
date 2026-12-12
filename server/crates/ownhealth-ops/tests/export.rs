@@ -1139,3 +1139,51 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_export_writes_doses_as_medication_administration_and_raw_rows() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (dose export)").await?;
+    let pid = family.profile("alex");
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(pid),
+        ..SrcIn::manual(Some(family.user("alex")))
+    });
+    let opts = WriteOptions::new("person", true);
+    let taken = json!({"medicine": "Synthetic ibuprofen", "dose_state": "taken", "occurred_at": "2026-03-02T08:20:00Z",
+                       "dose": "0.5", "unit": "tablet"});
+    let first = log::add(&mut tx, kinds::DOSE_EVENT, pid, taken.as_object().expect("object"), &[], &src, &opts).await?;
+    let fix = json!({"dose": 1});
+    log::correct(&mut tx, kinds::DOSE_EVENT, pid, first.id, fix.as_object().expect("object"), None, &src, &opts, "whole tablet")
+        .await?;
+    let skip = json!({"medicine": "Synthetic ibuprofen", "dose_state": "skipped", "scheduled_at": "2026-03-02T20:00:00Z"});
+    let labels = ["mental_health".to_string()];
+    log::add(&mut tx, kinds::DOSE_EVENT, pid, skip.as_object().expect("object"), &labels, &src, &opts).await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    let manifest = export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    assert_eq!(manifest["counts"]["ownhealth/dose_event"], 3, "{manifest}");
+    assert_eq!(ndjson(&read(&mut zip, "ownhealth/dose_event.ndjson")?)?.len(), 3);
+    let fhir = ndjson(&read(&mut zip, "fhir/MedicationAdministration.ndjson")?)?;
+    assert_eq!(fhir.len(), 3, "every version, tagged with its lifecycle");
+    let current: Vec<&Value> = fhir
+        .iter()
+        .filter(|r| r["meta"]["tag"][0]["code"] == "current")
+        .collect();
+    assert_eq!(current.len(), 2);
+    let skipped = current.iter().find(|r| r["status"] == "not-done").expect("skip");
+    assert_eq!(skipped["meta"]["security"][0]["code"], "mental_health");
+    assert!(skipped["subject"]["reference"].as_str().unwrap_or_default().starts_with("Patient/"));
+    let done = current.iter().find(|r| r["status"] == "completed").expect("dose");
+    assert_eq!(done["dosage"]["dose"]["value"], json!(1));
+    assert_eq!(done["effectiveDateTime"], "2026-03-02T08:20:00Z");
+    Ok(())
+}

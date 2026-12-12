@@ -34,10 +34,15 @@ const KINDS: &[&str] = &[
     "supplement_plan",
 ];
 
+/// Every kind `list_records` reads: the clinical kinds, then the health log kinds.
+fn all_kinds() -> Vec<&'static str> {
+    KINDS.iter().copied().chain(super::health_log::kinds()).collect()
+}
+
 pub static SPEC: ToolSpec = ToolSpec {
     name: "list_records",
     title: "Clinical records",
-    description: "List or read clinical records, observations, appointments, and supplement plans with their revisions and source citations.",
+    description: "List or read clinical records, observations, appointments, supplement plans and health log records (doses taken or skipped) with their revisions and source citations.",
     input_schema,
     any_scope: &[CLINICAL_SCOPE, "read:labs", "read:vitals", "read:wearables"],
     all_scopes: &[],
@@ -49,7 +54,7 @@ fn input_schema() -> Value {
     let mut properties = v2::collection_properties();
     properties.extend([
         ("profile".into(), v2::id_schema()),
-        ("kind".into(), json!({"type": "string", "enum": KINDS})),
+        ("kind".into(), json!({"type": "string", "enum": all_kinds()})),
         ("id".into(), v2::id_schema()),
         ("from".into(), json!({"type": "string", "format": "date"})),
         ("to".into(), json!({"type": "string", "format": "date"})),
@@ -71,7 +76,7 @@ pub fn data_schema() -> Value {
         "type": "object",
         "required": ["kind", "records"],
         "properties": {
-            "kind": {"enum": KINDS},
+            "kind": {"enum": all_kinds()},
             "records": {
                 "type": "array",
                 "items": {
@@ -634,6 +639,12 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
         }
         Some("appointment") => return super::care_plans::list_appointments(call).await,
         Some("supplement_plan") => return super::care_plans::list_supplement_plans(call).await,
+        Some(kind) if let Some(spec) = ownhealth_core::health_log::kind(kind) => {
+            if !call.perm()?.has(CLINICAL_SCOPE) {
+                return Err(v2::scope_missing().into());
+            }
+            return super::health_log::list(call, spec).await;
+        }
         _ => {}
     }
     let date_arg = |name| {

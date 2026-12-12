@@ -1095,7 +1095,7 @@ impl Run<'_> {
                 }))
             }
             "FamilyMemberHistory" => Some(mapping::family_member_history(r, pid)),
-            _ => None,
+            _ => mapping::health_log(r),
         }
     }
 
@@ -1147,6 +1147,9 @@ impl Run<'_> {
             }
             Some(Mapped::Family { member, checks }) => {
                 held(self.family(conn, e, &member, checks, &tail, &reference).await?)
+            }
+            Some(Mapped::Log { spec, fields, labels }) => {
+                held(self.log_record(conn, e, spec, fields, labels, &tail, &reference).await?)
             }
         })
     }
@@ -1372,6 +1375,182 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
+    /// A health log record: the same resource from an earlier import (same type and id) with the
+    /// same fields is skipped, a changed one supersedes it; otherwise it is added. Auto-accepted
+    /// under the same rule as records, held in review otherwise.
+    #[allow(clippy::too_many_arguments)]
+    async fn log_record(
+        &mut self,
+        conn: &mut PgConnection,
+        e: &Entry,
+        spec: &'static ownhealth_core::health_log::KindSpec,
+        fields: Map<String, Value>,
+        labels: Vec<String>,
+        tail: &str,
+        reference: &str,
+    ) -> Result<bool> {
+        if self
+            .source
+            .pending(conn, self.profile.id, tail, &e.resource, self.reviewed_ingest)
+            .await?
+        {
+            self.skipped("duplicate");
+            return Ok(false);
+        }
+        // An assistant-supplied bundle never learns about an earlier protected version.
+        let previous = if self.reviewed_ingest {
+            None
+        } else {
+            log_previous(conn, spec, self.profile.id, tail).await?
+        };
+        if let Some((_, stored)) = &previous
+            && spec.fields.iter().all(|f| stored.get(f.name) == fields.get(f.name))
+        {
+            self.skipped("duplicate");
+            return Ok(false);
+        }
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, "structured_valid");
+        let decision = auto_accept(1.0, &[], allowance, self.identity, DEFAULT_THRESHOLD);
+        let when = spec
+            .when_fields
+            .iter()
+            .find_map(|f| fields.get(*f).and_then(Value::as_str))
+            .and_then(|w| ownhealth_core::pyjson::parse_datetime(w).ok());
+        let src = self.src(reference, when);
+        if decision.auto {
+            write_log(conn, spec, self.profile.id, &fields, &labels, previous.map(|(id, _)| id), &SrcRef::New(src), "import")
+                .await?;
+            self.summary.accepted += 1;
+            return Ok(true);
+        }
+        create_item(
+            conn,
+            &ReviewItemIn {
+                kind: "fhir_unmapped".into(),
+                household_id: Some(self.profile.household_id),
+                profile_id: Some(self.profile.id),
+                document_id: Some(self.document_id),
+                reasons: decision.reasons.clone(),
+                row_conf: Some(1.0),
+                payload: json!({
+                    "projection": "health_log",
+                    "record_kind": spec.kind,
+                    "record": fields,
+                    "sensitivity": labels,
+                    "src": serde_json::to_value(&src)?,
+                    "supersedes": previous.map(|(id, _)| id.to_string()),
+                    "identity": self.identity,
+                    "why_not": decision.why_not,
+                    "resource_type": e.rtype(),
+                    "json_pointer": e.pointer,
+                }),
+                ..ReviewItemIn::default()
+            },
+        )
+        .await?;
+        self.summary.queued += 1;
+        self.count(&decision.reasons);
+        Ok(true)
+    }
+}
+
+/// The current version an earlier FHIR import made of the same resource (type and id), if any.
+async fn log_previous(
+    conn: &mut PgConnection,
+    spec: &ownhealth_core::health_log::KindSpec,
+    profile_id: Uuid,
+    tail: &str,
+) -> Result<Option<(Uuid, Map<String, Value>)>> {
+    let pattern = format!("%/{}", tail.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let row: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select to_jsonb(t.*) from {} t join src s on s.id = t.src_id \
+         where t.profile_id = $1 and t.status = 'current' and s.kind = 'fhir_import' and s.import_ref like $2 \
+         order by t.recorded_at desc limit 1",
+        spec.table
+    )))
+    .bind(profile_id)
+    .bind(pattern)
+    .fetch_optional(conn)
+    .await?;
+    Ok(match row {
+        Some(Value::Object(row)) => {
+            let row = ownhealth_core::health_log::stored_fields(spec, row);
+            row.get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .map(|id| (id, row))
+        }
+        _ => None,
+    })
+}
+
+/// Add a health log record, or correct `previous` when it is still current.
+#[allow(clippy::too_many_arguments)]
+async fn write_log(
+    conn: &mut PgConnection,
+    spec: &ownhealth_core::health_log::KindSpec,
+    profile_id: Uuid,
+    fields: &Map<String, Value>,
+    labels: &[String],
+    previous: Option<Uuid>,
+    src: &SrcRef,
+    accepted_by: &str,
+) -> Result<Uuid> {
+    use ownhealth_core::health_log as log;
+    // An import links nothing of the profile's, so there is no link visibility to check.
+    let opts = log::WriteOptions::new(accepted_by, true);
+    let current = match previous {
+        Some(id) => sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
+            "select status = 'current' from {} where id = $1 and profile_id = $2",
+            spec.table
+        )))
+        .bind(id)
+        .bind(profile_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .unwrap_or(false)
+        .then_some(id),
+        None => None,
+    };
+    let committed = match current {
+        Some(id) => {
+            log::correct(conn, spec, profile_id, id, fields, Some(labels), src, &opts, "updated at the source").await?
+        }
+        None => log::add(conn, spec, profile_id, fields, labels, src, &opts).await?,
+    };
+    Ok(committed.id)
+}
+
+/// A held health log record becomes a record: the reviewer's edits are field changes.
+async fn accept_log_item(conn: &mut PgConnection, item: &ReviewItem, user_id: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
+    let payload = &item.payload;
+    let spec = payload
+        .get("record_kind")
+        .and_then(Value::as_str)
+        .and_then(ownhealth_core::health_log::kind)
+        .ok_or_else(|| Error::Review("the held record has no known kind".into()))?;
+    let profile_id = item
+        .profile_id
+        .ok_or_else(|| Error::Review("the held record has no profile".into()))?;
+    let mut fields = payload.get("record").and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(Value::Object(e)) = edits {
+        fields.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let labels: Vec<String> = payload
+        .get("sensitivity")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
+        .unwrap_or_default();
+    let previous = payload
+        .get("supersedes")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let src = SrcRef::New(held_src(payload, user_id)?);
+    let id = write_log(conn, spec, profile_id, &fields, &labels, previous, &src, "person").await?;
+    Ok(vec![id])
+}
+
+impl Run<'_> {
     /// A relative (v0.3): auto-accepted under the same rule as records, held in review otherwise.
     async fn family(
         &mut self,
@@ -1467,6 +1646,7 @@ fn mapped_sensitive(m: Option<&Mapped>) -> bool {
     match m {
         Some(Mapped::Record { record, .. }) => !record.common().sensitivity.is_empty(),
         Some(Mapped::Family { member, .. }) => !member.sensitivity.is_empty(),
+        Some(Mapped::Log { spec, labels, .. }) => !labels.is_empty() || !spec.forced_labels.is_empty(),
         _ => false,
     }
 }
@@ -1598,6 +1778,9 @@ async fn accept_fhir_item(
     let payload = &item.payload;
     if payload.get("projection").and_then(Value::as_str) == Some("family_member") {
         return accept_family_item(conn, item, user_id, edits).await;
+    }
+    if payload.get("projection").and_then(Value::as_str) == Some("health_log") {
+        return accept_log_item(conn, item, user_id, edits).await;
     }
     if payload.get("projection").and_then(Value::as_str) != Some("record") {
         return Err(Error::Review(

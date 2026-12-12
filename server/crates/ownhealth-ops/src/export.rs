@@ -505,6 +505,49 @@ pub async fn export_profile<W: Write + Seek>(
         }
     }
 
+    // health log records (doses, ...): their standard resource, rendered from the stored version. The
+    // version itself, every column, is also in ownhealth/<table>.ndjson below.
+    for &spec in ownhealth_core::health_log::KINDS {
+        let q = format!(
+            "select to_jsonb(t.*) from {} t where profile_id = $1 order by id",
+            quote(spec.table)
+        );
+        let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(q))
+            .bind(profile_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        for row in rows {
+            let Value::Object(row) = row else { continue };
+            let row = ownhealth_core::health_log::stored_fields(spec, row);
+            let mut res = match ownhealth_core::health_log::fhir_resource(spec, &row) {
+                Value::Object(m) => m,
+                _ => continue,
+            };
+            let rtype = spec.fhir_type.to_string();
+            let mut meta = match res.get("meta") {
+                Some(Value::Object(m)) => m.clone(),
+                _ => Map::new(),
+            };
+            if let Some(s) = row.get("status").and_then(Value::as_str) {
+                meta.insert("tag".into(), json!([{"system": LIFECYCLE_TAG, "code": s}]));
+            }
+            if let Some(s) = row.get("src_id").and_then(Value::as_str) {
+                meta.insert("source".into(), json!(format!("urn:ownhealth:src:{s}")));
+                let rid = res.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                cites.entry(s.to_string()).or_default().push(format!("{rtype}/{rid}"));
+            }
+            res.insert("meta".into(), Value::Object(meta));
+            let field = if PATIENT_FIELD.contains(&rtype.as_str()) {
+                "patient"
+            } else {
+                "subject"
+            };
+            res.insert(field.into(), patient_ref.clone());
+            w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))?;
+            bump(&mut counts, &rtype, 1);
+        }
+    }
+
     // documents and their files; a file the blob store lacks is listed in the manifest, never dropped quietly
     let mut missing = Vec::new();
     w.touch("fhir/DocumentReference.ndjson");
