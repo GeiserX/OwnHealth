@@ -1174,9 +1174,12 @@ async fn check_predecessor_quotes(
     Ok(())
 }
 
-/// A new version must not turn a measurement comment into a standalone journal.
+/// A new version must not turn a measurement comment into a standalone journal. It may move to
+/// another measurement the writer can see. Any other target gets the answer a missing source gets,
+/// so the refusal does not reveal a hidden measurement.
 async fn revision_attachment(
     conn: &mut PgConnection,
+    perm: &Permission,
     old: &NoteRow,
     requested: Option<String>,
 ) -> Result<Option<String>> {
@@ -1187,10 +1190,27 @@ async fn revision_attachment(
         )
         .bind(old.profile_id)
         .bind(src)
-        .fetch_one(conn)
+        .fetch_one(&mut *conn)
         .await?
     {
-        return Ok(Some(src.clone()));
+        let Some(target) = requested else {
+            return Ok(Some(src.clone()));
+        };
+        let visible = visible_attachment_sql(&Audience::peek(perm), "t");
+        let sql = format!(
+            "select exists(select 1 from observation o where o.profile_id = t.profile_id \
+             and o.src_id = t.attach_to) and {visible} \
+             from (select $1::uuid as profile_id, $2::text as attach_to) t"
+        );
+        let measured: bool = sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(old.profile_id)
+            .bind(&target)
+            .fetch_one(&mut *conn)
+            .await?;
+        if !measured {
+            return Err(Error::NotFound("Unknown source in attach_to.".into()));
+        }
+        return Ok(Some(target));
     }
     Ok(requested)
 }
@@ -1240,7 +1260,7 @@ pub async fn add_note(
                 if expected.is_none_or(|id| id == old.id) && readable_note(conn, &own, &old).await? =>
             {
                 check_predecessor_quotes(&mut *conn, perm, old.id, allow_genome_quotes).await?;
-                attach_to = revision_attachment(conn, &old, attach_to).await?;
+                attach_to = revision_attachment(conn, &own, &old, attach_to).await?;
                 supersedes = Some(old.id);
             }
             // Creating a first version and replacing a hidden head must answer alike.
@@ -1346,7 +1366,7 @@ pub async fn correct_note(
     };
     let allow_legacy = LEGACY_NOTE_KINDS.contains(&old.kind.as_str());
     let (title, sensitivity, relative_ids) = validate_note_input(&effective_input, allow_legacy)?;
-    effective_input.attach_to = revision_attachment(conn, &old, effective_input.attach_to).await?;
+    effective_input.attach_to = revision_attachment(conn, &perm.own_only(), &old, effective_input.attach_to).await?;
 
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
