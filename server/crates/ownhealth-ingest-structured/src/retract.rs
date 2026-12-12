@@ -263,8 +263,14 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
 pub async fn lock_replay(conn: &mut PgConnection, document_id: Uuid, payload: &Value) -> Result<bool> {
     use ownhealth_core::lock_set::{LockSet, RowMode};
     lock_export_of(&mut *conn, document_id).await?;
-    LockSet::new().document(document_id, RowMode::Update).acquire(&mut *conn).await?;
-    let Some(queued_for) = payload.get("profile_id").and_then(Value::as_str).and_then(|p| Uuid::parse_str(p).ok())
+    LockSet::new()
+        .document(document_id, RowMode::Update)
+        .acquire(&mut *conn)
+        .await?;
+    let Some(queued_for) = payload
+        .get("profile_id")
+        .and_then(Value::as_str)
+        .and_then(|p| Uuid::parse_str(p).ok())
     else {
         return Ok(true);
     };

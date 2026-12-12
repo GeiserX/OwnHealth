@@ -466,10 +466,7 @@ pub async fn forget_pushes(conn: &mut PgConnection, source_id: uuid::Uuid) -> Re
 
 /// Queue the removal of each forgotten body's file of its profile (`blobs::queue_removal`): the removal
 /// keeps it while another row still names the same bytes.
-async fn forget(
-    conn: &mut PgConnection,
-    gone: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<String>)>,
-) -> Result<()> {
+async fn forget(conn: &mut PgConnection, gone: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<String>)>) -> Result<()> {
     for (household, profile, sha) in gone {
         if let (Some(profile), Some(sha)) = (profile, sha) {
             ownhealth_core::blobs::queue_removal(&mut *conn, household, profile, &sha).await?;

@@ -102,6 +102,7 @@ async fn session_routes_answer_only_after_the_login() -> R {
 /// name the files any more, so their removal is queued before it goes.
 #[tokio::test]
 async fn deleting_a_push_inbox_removes_its_push_bodies() -> R {
+    ownhealth_auth::household::register();
     let env = Env::new(true).await?;
     let mut conn = env.pool().acquire().await?;
     let id = sources::create_source(
@@ -119,7 +120,12 @@ async fn deleting_a_push_inbox_removes_its_push_bodies() -> R {
         "data": [{"date": "2026-11-02 08:00:00 +0100", "qty": 120}]}]}});
     let r = env
         .anon()
-        .send(Method::POST, "/api/ingest/health-auto-export", Some(&body), &[("authorization", &bearer)])
+        .send(
+            Method::POST,
+            "/api/ingest/health-auto-export",
+            Some(&body),
+            &[("authorization", &bearer)],
+        )
         .await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from source_item where source_id = $1")
@@ -133,7 +139,10 @@ async fn deleting_a_push_inbox_removes_its_push_bodies() -> R {
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     let kinds = [ownhealth_core::blobs::REMOVE_UPLOAD_JOB.to_string()];
     ownhealth_core::jobs::drain(&env.rt.job_context(), "core", 10, Some(&kinds)).await?;
-    assert!(!env.rt.blobs.exists(owner, &sha), "the deleted inbox's push body stayed");
+    assert!(
+        !env.rt.blobs.exists(owner, &sha),
+        "the deleted inbox's push body stayed"
+    );
     // the steps it brought stay
     let steps: i64 = sqlx::query_scalar("select count(*) from wearable_sample where profile_id = $1")
         .bind(env.profile("alex"))

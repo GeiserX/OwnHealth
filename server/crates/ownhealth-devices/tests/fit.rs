@@ -1403,12 +1403,11 @@ async fn retracting_one_of_two_files_of_a_run_keeps_what_the_other_holds() -> R 
     assert_eq!(rows(&env, "hr").await?.len(), 30);
     assert_eq!(rows(&env, "distance").await?, [(at(fw::RUN_START), end, 5.0)]);
     assert_eq!(rows(&env, "active_energy").await?, [(at(fw::RUN_START), end, 313.0)]);
-    let owners: Vec<Option<Uuid>> = sqlx::query_scalar(
-        "select distinct document_id from wearable_sample where profile_id = $1",
-    )
-    .bind(env.fam.profile("lucia"))
-    .fetch_all(&env.db.pool)
-    .await?;
+    let owners: Vec<Option<Uuid>> =
+        sqlx::query_scalar("select distinct document_id from wearable_sample where profile_id = $1")
+            .bind(env.fam.profile("lucia"))
+            .fetch_all(&env.db.pool)
+            .await?;
     assert_eq!(owners, [Some(docs[1])]);
     // the day's energy is the file that stays
     let day: Option<f64> = sqlx::query_scalar(

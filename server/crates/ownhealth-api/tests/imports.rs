@@ -2030,24 +2030,33 @@ async fn a_moved_device_file_takes_its_readings_to_the_new_profile() -> R {
                 )
             }
         };
-        let (alex, lucia, sam) = (a.family.profile("alex"), a.family.profile("lucia"), a.family.profile("sam"));
+        let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
         let held = count(alex).await?;
         assert!(held > 0, "{kind}");
         // one move, its import, then two moves before either import runs
-        for to in [vec!["lucia"], vec!["sam", "lucia"]] {
+        for to in [vec!["lucia"], vec!["alex", "lucia"]] {
             for who in to {
                 let (s, moved) = a
-                    .post("alex", &format!("/documents/{doc}/assign"), Some(json!({"profile": who})))
+                    .post(
+                        "alex",
+                        &format!("/documents/{doc}/assign"),
+                        Some(json!({"profile": who})),
+                    )
                     .await?;
                 assert_eq!(s, StatusCode::OK, "{kind}: {moved}");
             }
             ownhealth_core::jobs::drain(&ctx, "core", 10, Some(&kinds)).await?;
-            assert_eq!(
-                (count(alex).await?, count(sam).await?, count(lucia).await?),
-                (0, 0, held),
-                "{kind}"
-            );
+            assert_eq!((count(alex).await?, count(lucia).await?), (0, held), "{kind}");
         }
+        let skipped: bool = sqlx::query_scalar(
+            "select exists (select 1 from job where payload->>'document_id' = $1 and payload->>'profile_id' = $2 \
+             and result->'reasons'->>'moved' = '1')",
+        )
+        .bind(&doc)
+        .bind(alex.to_string())
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert!(skipped, "{kind}: the intermediate move should be skipped");
         let jobs: Vec<String> =
             sqlx::query_scalar("select distinct kind from job where payload->>'document_id' = $1 order by kind")
                 .bind(&doc)
@@ -2062,7 +2071,9 @@ async fn a_moved_device_file_takes_its_readings_to_the_new_profile() -> R {
 async fn a_file_no_import_reads_again_is_refused_before_its_readings_go() -> R {
     let a = app().await?;
     let alex = a.family.profile("alex");
-    let sha = a.rt.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), b"a device dump")?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), b"a device dump")?;
     let doc: uuid::Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type) \
          select household_id, id, decode($2, 'hex'), 'dump.bin', 'application/octet-stream', 13, 'wearables' \
@@ -2082,7 +2093,11 @@ async fn a_file_no_import_reads_again_is_refused_before_its_readings_go() -> R {
     .execute(&a.rt.pool)
     .await?;
     let (s, v) = a
-        .post("alex", &format!("/documents/{doc}/assign"), Some(json!({"profile": "lucia"})))
+        .post(
+            "alex",
+            &format!("/documents/{doc}/assign"),
+            Some(json!({"profile": "lucia"})),
+        )
         .await?;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let (owner, kept): (Option<uuid::Uuid>, i64) = sqlx::query_as(

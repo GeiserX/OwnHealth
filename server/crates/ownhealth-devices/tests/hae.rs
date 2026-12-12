@@ -241,7 +241,7 @@ fn import(
 /// The removal jobs the pruned pushes queued (`blobs::queue_removal`), run to the end.
 async fn removals(env: &Env) -> anyhow::Result<usize> {
     let kinds = [ownhealth_core::blobs::REMOVE_UPLOAD_JOB.to_string()];
-    Ok(ownhealth_core::jobs::drain(&env.ctx, "core", 10, Some(&kinds)).await?)
+    Ok(ownhealth_core::jobs::drain(&env.ctx, "core", usize::MAX, Some(&kinds)).await?)
 }
 
 #[tokio::test]
@@ -528,7 +528,10 @@ async fn push_bodies_past_their_days_go_with_no_next_push() -> R {
     // 500 more bodies, as many days of pushes would leave
     let mut shas = Vec::new();
     for i in 0..500 {
-        let sha = env.blobs.put_bytes(owner, format!("{{\"data\": {{\"metrics\": []}}, \"n\": {i}}}").as_bytes())?;
+        let sha = env.blobs.put_bytes(
+            owner,
+            format!("{{\"data\": {{\"metrics\": []}}, \"n\": {i}}}").as_bytes(),
+        )?;
         sqlx::query(
             "insert into source_item (source_id, external_id, blob_sha256, profile_id) \
              values ($1, 'push:' || $2, decode($2, 'hex'), $3)",
@@ -550,7 +553,9 @@ async fn push_bodies_past_their_days_go_with_no_next_push() -> R {
     .bind(&shas[0])
     .execute(&env.db.pool)
     .await?;
-    let samples = env.count("select count(*) from wearable_sample where profile_id = $1", alex).await?;
+    let samples = env
+        .count("select count(*) from wearable_sample where profile_id = $1", alex)
+        .await?;
     assert!(samples > 0);
     sqlx::query("update source_item set seen_at = now() - make_interval(days => $2) where source_id = $1")
         .bind(source.id)
@@ -562,11 +567,18 @@ async fn push_bodies_past_their_days_go_with_no_next_push() -> R {
     assert_eq!(hae::expire_pushes(&mut c).await?, 0);
     drop(c);
     removals(&env).await?;
-    let left = env.count("select count(*) from source_item where source_id = $1", source.id).await?;
+    let left = env
+        .count("select count(*) from source_item where source_id = $1", source.id)
+        .await?;
     assert_eq!(left, 0);
     assert!(env.blobs.exists(owner, &shas[0]), "a document still names these bytes");
-    assert!(shas[1..].iter().all(|s| !env.blobs.exists(owner, s)), "a body past its days stayed");
-    let after = env.count("select count(*) from wearable_sample where profile_id = $1", alex).await?;
+    assert!(
+        shas[1..].iter().all(|s| !env.blobs.exists(owner, s)),
+        "a body past its days stayed"
+    );
+    let after = env
+        .count("select count(*) from wearable_sample where profile_id = $1", alex)
+        .await?;
     assert_eq!(after, samples);
     Ok(())
 }
