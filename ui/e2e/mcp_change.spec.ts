@@ -64,7 +64,11 @@ test('an MCP procedure proposal is visible and applies only after acceptance', a
 	await expect(row).toBeFocused();
 	expect(omittedFromQueue).toBe(true);
 	await page.screenshot({ path: testInfo.outputPath('reviewed-change.png') });
+	// Only the initial queue should omit the linked proposal. Let the real reload prove it is gone.
+	await page.unroute('**/api/review?*');
+	const accepted = page.waitForResponse(`**/api/review/${proposal_id}/accept`);
 	await row.getByRole('button', { name: 'Accept', exact: true }).click();
+	expect((await accepted).ok()).toBe(true);
 	await expect(row).toHaveCount(0);
 	expect(await records()).toContain(marker);
 });
