@@ -2774,7 +2774,7 @@ async fn measurement_comments_follow_the_result_across_relinks_and_versions() ->
         &a,
         "alex",
         &format!("/profiles/alex/notes/{repeat}/correct"),
-        json!({"kind":"journal", "body":"Confirmed 4.2", "reason":"Checked result", "attach_to":"status"}),
+        json!({"kind":"journal", "body":"Confirmed 4.2", "reason":"Checked result"}),
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{corrected}");
@@ -2875,5 +2875,89 @@ async fn measurement_comments_follow_the_result_across_relinks_and_versions() ->
     assert_eq!(s, StatusCode::OK, "{predecessor}");
     assert!(predecessor["status_reason"].is_null(), "{predecessor}");
     assert_eq!(get(&a, "alex", &old).await?.1["status_reason"], "Result was 4.2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_measurement_comment_moves_only_to_a_measurement_the_writer_can_see() -> R {
+    use ownhealth_core::access::{scope_set, set_grant};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let save = |name: &str, value: &str, note: &str| {
+        post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({"name": name, "value": value, "unit": "mg/dL",
+                   "effective_at": "2026-04-03T08:30:00+02:00", "note": note}),
+        )
+    };
+    let (s, wrong) = save("Synthetic marker", "4.2", "Fasting sample").await?;
+    assert_eq!(s, StatusCode::CREATED, "{wrong}");
+    let (s, right) = save("Synthetic other marker", "6.1", "").await?;
+    assert_eq!(s, StatusCode::CREATED, "{right}");
+    let wrong_src = wrong["src"].as_str().expect("observation source");
+    let right_src = right["src"].as_str().expect("observation source");
+    // A sensitive lab on its own source: the writer below cannot see it.
+    let hidden = ObservationIn::from_json(json!({
+        "profile_id": profile, "category": "laboratory", "source_kind": "self_reported",
+        "printed_name": "Synthetic hidden marker", "printed_value": "3", "alias_group": "synthetic_hidden",
+        "derivation_version": "test", "effective_at": "2026-04-03T08:30:00+02:00",
+        "sensitivity": ["mental_health"]
+    }))?;
+    let hidden_src = commit_observation(
+        &mut conn,
+        &hidden,
+        &SrcRef::New(SrcIn::manual(Some(a.family.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?
+    .src_id;
+    let missing = format!("{wrong_src}-missing");
+    set_grant(
+        &mut conn,
+        a.family.user("sam"),
+        profile,
+        "caregiver",
+        Some(&scope_set(["read:summary", "read:labs"])),
+        None,
+        None,
+    )
+    .await?;
+    let note: Uuid = sqlx::query_scalar("select id from note where attach_to = $1 and status = 'current'")
+        .bind(wrong_src)
+        .fetch_one(&mut *conn)
+        .await?;
+
+    // Leaving the measurement, a hidden one and a missing one all answer alike and name the field.
+    let correct = |id: Uuid, attach_to: Value| {
+        post(
+            &a,
+            "sam",
+            &format!("/profiles/alex/notes/{id}/correct"),
+            json!({"kind":"journal", "body":"Fasting sample", "reason":"Wrong result", "attach_to": attach_to}),
+        )
+    };
+    let mut answers = Vec::new();
+    for target in [json!("status"), json!(hidden_src), json!(missing)] {
+        let (s, refused) = correct(note, target.clone()).await?;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{target} {refused}");
+        assert!(refused.to_string().contains("attach_to"), "{refused}");
+        answers.push(refused);
+    }
+    assert!(answers.windows(2).all(|w| w[0] == w[1]), "{answers:?}");
+    let (s, unchanged) = get(&a, "alex", &format!("/profiles/alex/notes/{note}")).await?;
+    assert_eq!(s, StatusCode::OK, "{unchanged}");
+    assert_eq!(unchanged["status"], "current", "{unchanged}");
+    assert_eq!(unchanged["attach_to"], wrong_src);
+
+    // A measurement the writer can see is honoured.
+    let (s, moved) = correct(note, json!(right_src)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{moved}");
+    assert_eq!(moved["attach_to"], right_src);
     Ok(())
 }
