@@ -885,6 +885,9 @@ pub async fn execute(
 }
 
 fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
+    if spec.name == propose::SPEC.name {
+        propose::check_limits(args)?;
+    }
     let v2 = spec.is_v2();
     if let Some(v) = VALIDATORS.get(spec.name) {
         let instance = Value::Object(args.clone());

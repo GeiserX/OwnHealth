@@ -37,6 +37,33 @@ const LIMITATION: &str = "Nothing is saved until a person confirms it in the rev
 #[allow(clippy::unwrap_used)]
 // These validation patterns are source literals.
 static SRC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^src_[a-z0-9_]+$").unwrap());
+/// Keep actionable errors for known requests before the closed schema rejects them.
+pub(super) fn check_limits(args: &Map<String, Value>) -> ToolResult<()> {
+    match args.get("kind").and_then(Value::as_str) {
+        Some("finding_status") => Err(ToolError::fix(
+            "bad_input",
+            "OwnHealth cannot apply a genome finding status through propose.",
+            "Propose a note attached to the finding's src id instead (kind note, attach_to).",
+        )
+        .into()),
+        Some("observations")
+            if args
+                .get("payload")
+                .and_then(|p| p.get("rows"))
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows.len() > MAX_PROPOSAL_ROWS) =>
+        {
+            Err(ToolError::fix(
+                "propose_cap",
+                format!("At most {MAX_PROPOSAL_ROWS} rows per call."),
+                "Split the proposal.",
+            )
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn schema() -> Value {
     json!({
         "type": "object",
@@ -512,16 +539,6 @@ impl Payload {
                 let lang = o.literal_opt("lang", &["es", "en"])?;
                 Payload::Note(NotePayload { text, attach_to, lang })
             }
-            "finding_status" => {
-                // No writer exists for a genome finding's status: a proposal a person could never
-                // accept is refused before it reaches the queue or the daily count.
-                return Err((
-                    "kind".into(),
-                    "finding_status is not supported: OwnHealth cannot apply a genome finding status yet. \
-Propose a note attached to the finding's src id instead (kind note, attach_to)"
-                        .into(),
-                ));
-            }
             _ => {
                 let o = Obj::of(v, "", "MedicationPayload")?;
                 o.closed(&[
@@ -665,14 +682,6 @@ impl Outcome {
 }
 
 async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResult<Outcome> {
-    if p.rows.len() > MAX_PROPOSAL_ROWS {
-        return Err(ToolError::fix(
-            "propose_cap",
-            format!("At most {MAX_PROPOSAL_ROWS} rows per call."),
-            "Split the proposal.",
-        )
-        .into());
-    }
     let perm = call.perm()?.clone();
     let g = call.gate()?;
     let pid = perm.profile.id;
