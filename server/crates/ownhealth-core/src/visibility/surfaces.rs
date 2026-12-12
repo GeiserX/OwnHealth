@@ -6,8 +6,8 @@
 //!
 //! [`DECLARED`] holds the outputs whose policy is settled. [`UNCONVERTED`] is the allowlist of
 //! outputs that still decide visibility in their own code: it only shrinks. Converting an output
-//! moves its line from `UNCONVERTED` to `DECLARED` with [`Policy::Reader`], in the same change that
-//! routes its facts through [`super::Reader`].
+//! moves its line from `UNCONVERTED` to `DECLARED` with [`Policy::Audience`], in the same change that
+//! routes its facts through [`super::Audience`].
 //!
 //! An HTTP id is `METHOD path`, with the path as the router registers it (REST routes are nested
 //! under `/api`). An MCP id is `mcp tool <name>`.
@@ -22,8 +22,8 @@ pub enum Policy {
     /// Carries only the caller's own account objects (tokens, consents), never a profile fact.
     OwnAccount,
     /// Every profile fact it carries, and every value derived from one (counts, matches, hashes),
-    /// passes through [`super::Reader`] first.
-    Reader,
+    /// passes through [`super::Audience`] first.
+    Audience,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,14 +378,14 @@ mod tests {
 
     #[test]
     fn an_output_is_listed_once() {
-        let declared = [s("GET /a", Reader)];
+        let declared = [s("GET /a", Audience)];
         let err = audit_against(Transport::Http, ids(&["GET /a"]), &declared, &["GET /a"]).unwrap_err();
         assert!(err.iter().any(|e| e.contains("listed twice")), "{err:?}");
     }
 
     #[test]
     fn each_transport_checks_only_its_own_entries() {
-        let declared = [s("GET /a", NoProfileData), s("mcp tool t", Reader)];
+        let declared = [s("GET /a", NoProfileData), s("mcp tool t", Audience)];
         assert!(audit_against(Transport::Http, ids(&["GET /a"]), &declared, &[]).is_ok());
         assert!(audit_against(Transport::McpTool, ids(&["mcp tool t"]), &declared, &[]).is_ok());
     }

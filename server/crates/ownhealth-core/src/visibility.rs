@@ -1,19 +1,19 @@
 //! One visibility decision for each fact and its dependencies.
 //!
 //! Every output that carries profile facts (a REST body, an MCP answer, a review payload, a count,
-//! a hash) decides what its caller may see with one [`Reader`]. A reader is bound to one caller on
+//! a hash) decides what its caller may see with one [`Audience`]. An audience is bound to one caller on
 //! one profile and is built only from that caller's [`Permission`]. It answers one question: may
 //! this caller see this [`Fact`]? A fact is a domain (labs, vitals, records, ...) plus whether it is
 //! sensitive. A derived value (a flag, a count, a duplicate match, a calculator result, a review
-//! diff) is visible only when every fact it depends on is visible ([`Reader::sees_all`]).
+//! diff) is visible only when every fact it depends on is visible ([`Audience::sees_all`]).
 //!
-//! The same decision runs in Rust ([`Reader::sees`]) and in SQL ([`Reader::observation_sql`],
-//! [`Reader::document_sql`]). Both are generated from one definition: the observation categories
+//! The same decision runs in Rust ([`Audience::sees`]) and in SQL ([`Audience::observation_sql`],
+//! [`Audience::document_sql`]). Both are generated from one definition: the observation categories
 //! ([`crate::observations::category_scope`]) and the document classifier
 //! ([`crate::documents::scope_for`]). A query filters with the SQL form *before* it sorts, groups,
 //! matches, counts or limits, so a hidden row never shapes what the caller sees.
 //!
-//! [`Shown`] is a list a reader produced. Only a reader can make one, so a function that takes
+//! [`Shown`] is a list an audience produced. Only an audience can make one, so a function that takes
 //! `Shown<T>` cannot be handed rows nobody filtered.
 //!
 //! [`surfaces`] declares the visibility policy of every HTTP route and MCP tool. A test in each
@@ -102,9 +102,9 @@ impl Fact {
     }
 }
 
-/// One caller's visibility on one profile. Built only from a [`Permission`]; see the module docs.
+/// One caller's visibility on one profile (an audience). Built only from a [`Permission`]; see the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reader {
+pub struct Audience {
     /// The domains the caller may read.
     domains: BTreeSet<Domain>,
     /// The domains whose sensitive facts the caller may also read
@@ -112,33 +112,33 @@ pub struct Reader {
     sensitive: BTreeSet<Domain>,
 }
 
-impl Reader {
-    /// The reader of `perm`. Like [`Permission::read_scopes`], it records an emergency read when
-    /// emergency access added a scope: a reader stands for a read whose answer depends on every
+impl Audience {
+    /// The audience of `perm`. Like [`Permission::read_scopes`], it records an emergency read when
+    /// emergency access added a scope: an audience stands for a read whose answer depends on every
     /// scope the caller holds.
-    pub fn of(perm: &Permission) -> Reader {
+    pub fn of(perm: &Permission) -> Audience {
         let scopes = perm.read_scopes();
-        Reader::build(scopes, |d| perm.may_read_sensitive(d.scope()))
+        Audience::build(scopes, |d| perm.may_read_sensitive(d.scope()))
     }
 
-    /// The reader of `perm` without recording any emergency read: for a check whose answer the
+    /// The audience of `perm` without recording any emergency read: for a check whose answer the
     /// caller does not see (a refusal decided before any fact is read).
-    pub fn peek(perm: &Permission) -> Reader {
-        Reader::build(&perm.scopes, |d| perm.may_read_sensitive(d.scope()))
+    pub fn peek(perm: &Permission) -> Audience {
+        Audience::build(&perm.scopes, |d| perm.may_read_sensitive(d.scope()))
     }
 
-    /// A reader for a scope set already resolved for one caller (its effective scopes, emergency
+    /// An audience for a scope set already resolved for one caller (its effective scopes, emergency
     /// access included), where read:sensitive covers every domain held. For code that is handed
-    /// only scopes; prefer [`Reader::of`], which applies [`Permission::may_read_sensitive`].
-    pub fn of_scopes(scopes: &Scopes) -> Reader {
+    /// only scopes; prefer [`Audience::of`], which applies [`Permission::may_read_sensitive`].
+    pub fn of_scopes(scopes: &Scopes) -> Audience {
         let both = scopes.contains("read:sensitive");
-        Reader::build(scopes, |_| both)
+        Audience::build(scopes, |_| both)
     }
 
-    fn build(scopes: &Scopes, sensitive: impl Fn(Domain) -> bool) -> Reader {
+    fn build(scopes: &Scopes, sensitive: impl Fn(Domain) -> bool) -> Audience {
         let domains: BTreeSet<Domain> = Domain::ALL.into_iter().filter(|d| scopes.contains(d.scope())).collect();
         let sensitive = domains.iter().copied().filter(|d| sensitive(*d)).collect();
-        Reader { domains, sensitive }
+        Audience { domains, sensitive }
     }
 
     /// Whether the caller may read `domain` at all.
@@ -172,7 +172,7 @@ impl Reader {
         }
     }
 
-    /// [`Reader::sees`] for the observation row `alias`, as a SQL boolean. Generated from the same
+    /// [`Audience::sees`] for the observation row `alias`, as a SQL boolean. Generated from the same
     /// category table as [`Fact::observation`].
     pub fn observation_sql(&self, alias: &str) -> String {
         let mut by_domain: Vec<(Domain, Vec<&str>)> = Vec::new();
@@ -208,7 +208,7 @@ impl Reader {
         }
     }
 
-    /// [`Reader::sees`] for the document row `alias`, as a SQL boolean: its scope by
+    /// [`Audience::sees`] for the document row `alias`, as a SQL boolean: its scope by
     /// [`documents::scope_for`], and [`documents::sensitive_document_sql`] for a caller who may
     /// not read that domain's sensitive facts.
     pub fn document_sql(&self, alias: &str) -> String {
@@ -236,7 +236,7 @@ impl Reader {
     }
 }
 
-/// Items a [`Reader`] let through. Only a reader makes one.
+/// Items a [`Audience`] let through. Only an audience makes one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shown<T> {
     items: Vec<T>,
@@ -273,25 +273,25 @@ mod tests {
     use super::*;
     use crate::access::scope_set;
 
-    fn reader(scopes: &[&str]) -> Reader {
-        Reader::of_scopes(&scope_set(scopes.iter().copied()))
+    fn audience(scopes: &[&str]) -> Audience {
+        Audience::of_scopes(&scope_set(scopes.iter().copied()))
     }
 
     #[test]
     fn a_sensitive_fact_needs_its_domain_and_read_sensitive() {
-        let labs = reader(&["read:summary", "read:labs"]);
+        let labs = audience(&["read:summary", "read:labs"]);
         assert!(labs.sees(Fact::observation("laboratory", false)));
         assert!(!labs.sees(Fact::observation("laboratory", true)));
         assert!(!labs.sees(Fact::observation("exam", false)), "an exam row is vitals");
         assert!(!labs.sees(Fact::observation("survey", false)), "a survey row is vitals");
-        let sens = reader(&["read:labs", "read:sensitive"]);
+        let sens = audience(&["read:labs", "read:sensitive"]);
         assert!(sens.sees(Fact::observation("laboratory", true)));
         assert!(!sens.sees(Fact::observation("vital-signs", true)));
     }
 
     #[test]
     fn a_derived_value_needs_every_input_and_unclassified_items_stay_out() {
-        let labs = reader(&["read:labs"]);
+        let labs = audience(&["read:labs"]);
         let lab = Fact::observation("laboratory", false);
         let exam = Fact::observation("exam", false);
         assert!(labs.sees_all([lab]));
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn documents_follow_the_document_classifier() {
-        let records = reader(&["read:records"]);
+        let records = audience(&["read:records"]);
         assert!(records.sees(Fact::document(Some("discharge"), false, false)));
         assert!(!records.sees(Fact::document(Some("lab_report"), false, false)));
         assert!(
@@ -340,7 +340,7 @@ mod tests {
         let mut categories: Vec<&str> = observations::CATEGORIES.to_vec();
         categories.push("unknown-category");
         for scopes in &readers {
-            let r = reader(scopes);
+            let r = audience(scopes);
             for cat in &categories {
                 for sensitive in [false, true] {
                     let sens: Vec<&str> = if sensitive { vec!["mental_health"] } else { vec![] };
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn no_domain_means_no_row() {
-        let none = reader(&["read:sensitive"]);
+        let none = audience(&["read:sensitive"]);
         assert_eq!(none.observation_sql("o"), "false");
         assert_eq!(none.document_sql("d"), "false");
     }

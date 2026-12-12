@@ -1,4 +1,4 @@
-//! `visibility::Reader::document_sql` decides exactly what `Reader::sees` decides for a document,
+//! `visibility::Audience::document_sql` decides exactly what `Audience::sees` decides for a document,
 //! on real document rows: every type, a CGM flag and the sensitive-document rule.
 
 mod common;
@@ -8,7 +8,7 @@ use ownhealth_core::access::scope_set;
 use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::documents::{NewDocument, create_document, document_is_sensitive};
 use ownhealth_core::testing::TestDb;
-use ownhealth_core::visibility::{Fact, Reader};
+use ownhealth_core::visibility::{Audience, Fact};
 use serde_json::json;
 
 #[tokio::test]
@@ -71,7 +71,7 @@ async fn document_sql_and_rust_decide_the_same() -> R {
         vec!["read:wearables", "read:sensitive"],
         vec!["read:genome", "read:labs", "read:records"],
     ] {
-        let r = Reader::of_scopes(&scope_set(scopes.iter().copied()));
+        let r = Audience::of_scopes(&scope_set(scopes.iter().copied()));
         for (id, doc_type, cgm, sensitive) in &docs {
             let got: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "select {} from document d where d.id = $1",
