@@ -1,13 +1,13 @@
 //! Browser review for stored archive originals, PDF candidates, and JSONL sidecars.
 
+use std::collections::{BTreeMap, HashSet};
+
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, lock_own_permission};
-use std::collections::{BTreeMap, HashSet};
-
 use ownhealth_core::archive::{self, Candidate, ComparisonInput, Fact, Lab, Locator, Outcome, Page, RecordKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
@@ -165,13 +165,7 @@ fn mark_linked(entries: &mut [Entry]) {
     }
 }
 
-async fn sidecar(
-    conn: &mut PgConnection,
-    rt: &Runtime,
-    doc: &Doc,
-    perm: &Permission,
-    approving: bool,
-) -> R<Preview> {
+async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permission, approving: bool) -> R<Preview> {
     let blobs = rt.blobs.clone();
     let owner = BlobOwner::Profile(perm.profile.id);
     let sha = doc.blob_sha256.clone();

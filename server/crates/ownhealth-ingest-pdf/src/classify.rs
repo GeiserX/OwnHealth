@@ -527,7 +527,9 @@ static DATE_WORD: LazyLock<Regex> =
 static TIME: LazyLock<Regex> = LazyLock::new(|| rx(r"\b([01]?\d|2[0-3])[:h]([0-5]\d)\b"));
 /// A zone printed right after a clock: `UTC+2`, `GMT -05:00`, `+0200`, `-03:00`, or a common abbreviation.
 static ZONE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(r"^\s*(?:(?:utc|gmt)\s*[+-]\s*(\d{1,2})(?::?(\d{2}))?|[+-](\d{2}):?(\d{2})|(cet|cest|wet|west|eet|eest|bst|est|edt|cst|cdt|mst|mdt|pst|pdt)\b)")
+    rx(
+        r"^\s*(?:(?:utc|gmt)\s*[+-]\s*(\d{1,2})(?::?(\d{2}))?|[+-](\d{2}):?(\d{2})|(cet|cest|wet|west|eet|eest|bst|est|edt|cst|cdt|mst|mdt|pst|pdt)\b)",
+    )
 });
 static AZ_RUN: LazyLock<Regex> = LazyLock::new(|| rx(r"[a-z]+"));
 static TWO_LETTERS: LazyLock<Regex> = LazyLock::new(|| rx(r"[A-Za-zÀ-ÿ]{2}"));
@@ -652,7 +654,10 @@ pub fn parse_datetime(s: &str) -> Option<NaiveDateTime> {
 fn zone_not_utc(after_clock: &str) -> bool {
     ZONE.captures(after_clock).is_some_and(|m| {
         m.get(5).is_some()
-            || (1..=4).any(|i| m.get(i).is_some_and(|digits| digits.as_str().bytes().any(|b| b != b'0')))
+            || (1..=4).any(|i| {
+                m.get(i)
+                    .is_some_and(|digits| digits.as_str().bytes().any(|b| b != b'0'))
+            })
     })
 }
 
