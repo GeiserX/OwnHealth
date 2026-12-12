@@ -585,7 +585,10 @@
 		<b>{fmtPtVal(p)}{#if p.unit}&nbsp;{unitLabel(p.unit)}{/if}</b>{#if p.status}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<span class="flag">{p.flag}</span>{/if}<br />
 		<span class="mono">{p.printed}</span><br />
 		<span class="num" style="white-space:nowrap">{p.date}</span> · {p.lab ?? '—'}{p.method ? ' · ' + methodLabel(p.method) : ''}<br />
-		<span class="dim">{t('h1_printed_range')} {p.display.range}{p.loinc ? ' · LOINC ' + p.loinc : ''}</span><br />
+		{#if p.display.hasBounds || p.range}
+			<span class="dim">{t(p.display.hasBounds ? 'h1_th_range' : 'h1_printed_range')} {p.display.range}{p.display.hasBounds ? ' ' + p.display.unit : ''}</span><br />
+		{/if}
+		{#if p.loinc}<span class="dim">LOINC {p.loinc}</span><br />{/if}
 		<span style="color:#3cbadd;white-space:nowrap">{tf('h1_open_page', { p: sourceLabel(p.src_label ?? p.src, t('src_manual')) })}</span>
 	</Tip>
 {/if}

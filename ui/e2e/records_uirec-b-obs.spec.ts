@@ -12,7 +12,7 @@ async function trend(page: Page, noRange = false, failDefault = false) {
 			comparator: i === 0 ? '<' : null, range: noRange || i !== 3 ? null : '< 3,36',
 			ref_high: noRange || i !== 3 ? null : si ? 3.36 : 130, ref_low: null
 		}));
-		return route.fulfill({ json: { points, unit, codes: [], annotations: [], stats: {}, name: 'Synthetic', alias_group: 'synthetic' } });
+		return route.fulfill({ json: { points, unit, codes: [], annotations: [], limitations: [], stats: {n:3}, name: 'Synthetic', alias_group: 'synthetic' } });
 	});
 	await page.route('**/api/profiles/*/dashboard?*', route => route.fulfill({ json: { systems: [
 		{ key: 'test', markers: [{ alias_group: 'synthetic', src: 'older', date: '2024-01-01', status: 'ok' }] }
@@ -42,7 +42,10 @@ test('19 an older assessment cannot override a new flag', async ({page}) => {
 });
 test('31 signed values stay inside the plot', async ({page}) => {
 	const svg = await trend(page);
-	expect(await svg.locator('g[role=button]').first().evaluate(g => (g as SVGGraphicsElement).getBBox().y)).toBeLessThan(256);
+	expect(await svg.locator('g[role=button]').first().evaluate(g => {
+		const box = (g as SVGGraphicsElement).getBBox();
+		return box.y + box.height / 2;
+	})).toBeLessThan(256);
 });
 test('32 a bound starts no line', async ({page}) => {
 	const svg = await trend(page);
