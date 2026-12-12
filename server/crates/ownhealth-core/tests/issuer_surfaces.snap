@@ -97,6 +97,10 @@ let their_lab: Option<String> = r.try_get("provider_name")?;
 -- a visit's own provider in the owner's FHIR export
 v.provider_name
 
+== ownhealth-core/src/observations.rs
+-- a reviewer's edit of the raw group, applied to the row before it is judged; never shown
+if let Some(v) = required("alias_group", &self.alias_group, &obs.alias_group)? {
+mark("alias_group");
 == ownhealth-core/src/provenance.rs
 -- writes a region label when a value is read
 let provider: Option<Option<String>> = sqlx::query_scalar("select provider_name from document where id = $1")
@@ -291,6 +295,8 @@ provider_name: Option<String>,
 text("alias_group", &group, &Some(d.alias_group.clone()));
 let sql = "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, \
 provider: row.provider_name.as_deref(),
+-- the accept judge reads the document's lab for the derived layer, as rederive does; nothing is shown
+"select d.language, d.provider_name, p.household_id from profile p \
 
 == ownhealth-normalize/src/tables.rs
 -- the catalog's own groups
@@ -351,13 +357,13 @@ let group = item.get("lab").map(text).unwrap_or_default();
 
 == ownhealth-rules/src/engine.rs
 -- marks a change of lab on a series; never shown
-cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, d.provider_name as lab \
+cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, s.import_ref, d.provider_name as lab, \
 lab: r.try_get("lab")?,
 -- the raw group of a pending or corrected row; rendering.rs names it through GroupsShown::group_shown (groups_of)
 .map(|(g, at, src)| json!({"group": g, "date": iso(at.date_naive()), "src": src}))
 "group": g, "value": value, "unit": unit, "date": iso(at.date_naive()), "status": status,
 -- series keys: only pack markers and pack rules emit a group, so an unmapped group keys a series nothing emits
-let mut group: String = r.try_get("alias_group")?;
+let alias_group: String = r.try_get("alias_group")?;
 s.insert("group".into(), json!(key));
 found.insert("group".into(), json!(key));
 f.insert("group".into(), json!(key));

@@ -36,7 +36,7 @@ use ownhealth_core::fhir::versions::{
     ImportSource, ResourceIdentity, Version, lock_versions, resource_versions, reviewed_version,
 };
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::observations::ObservationIn;
+use ownhealth_core::observations::{EffectiveTiming, ObservationIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
 use ownhealth_core::review::{ReviewItem, ReviewItemIn, RouteFact, create_item, route_fact};
@@ -1195,11 +1195,16 @@ impl Run<'_> {
         extra.insert("json_pointer".into(), json!(e.pointer));
         extra.insert("resource_type".into(), json!("Observation"));
         extra.insert("supersedes".into(), json!(previous.map(|p| p.to_string())));
+        // committed, now or on accept, with the timing the row was judged with
+        let timing = row
+            .timing
+            .unwrap_or_else(|| EffectiveTiming::unspecified(obs.effective_at));
         let result = route_fact(
             conn,
             RouteFact {
                 provisional: resource.get("status").and_then(Value::as_str) == Some("preliminary"),
                 extra_payload: Some(extra),
+                timing: Some(timing),
                 ..RouteFact::new(&obs, &src, &checks, 1.0, allowance, self.identity)
             },
         )
@@ -1216,32 +1221,43 @@ impl Run<'_> {
         resource: &Value,
         tail: &str,
     ) -> Result<(ObservationIn, Vec<Check>)> {
-        let when = row.effective_at.unwrap_or_else(|| Utc::now().fixed_offset());
+        // judged and stored with the timing the source sent: a dateTime keeps its offset, so its
+        // local date is the date the row is judged and shown on
+        let timing = row
+            .timing
+            .unwrap_or_else(|| EffectiveTiming::unspecified(Utc::now().fixed_offset()));
+        let when = timing.at();
         let nonempty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
         let received_loinc = nonempty(&row.loinc);
         let received_ucum = nonempty(&row.unit_ucum);
-        let received_interp = nonempty(&row.interpretation);
         let loinc_ok = mapping::loinc_valid(row.loinc.as_deref());
-        let lang = if resource
-            .get("language")
-            .and_then(Value::as_str)
-            .is_some_and(|l| l.starts_with("es"))
-        {
-            "es"
-        } else {
-            "en"
-        };
+        // the resource's language, by the rule rederive reads it with
+        let lang = normalize::resource_language(resource);
         let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
-        let normalized = normalize::normalize_row(
+        // judged on the value and bounds it stores: the received ones, of the range that applies
+        let ctx = normalize::JudgingContext::new(timing, self.profile.sex_at_birth.as_deref(), self.profile.birth_date);
+        let sent = sent_range(row, &ctx);
+        let received = normalize::Received {
+            value_num: row.value_num,
+            value_cmp: row.value_cmp.clone(),
+            value_code: row.value_code.clone(),
+            ref_low: sent.low,
+            ref_high: sent.high,
+            printed_unit: row.printed_unit.clone(),
+            value_ucum: received_ucum.clone(),
+            bounds_unit: sent.unit.clone(),
+            ref_applies: sent.applies.clone().filter(|a| !a.is_empty()).map(Value::Object),
+        };
+        let normalized = normalize::normalize_received_row(
             &mut *conn,
             &normalize::RowIn {
                 profile_id: self.profile.id,
                 printed_name: &row.printed_name,
                 printed_value: &row.printed_value,
                 printed_unit,
-                printed_range: row.printed_ref_range.as_deref(),
+                printed_range: sent.text.as_deref(),
                 printed_flag: row.interpretation.as_deref(),
-                effective_at: when,
+                timing,
                 lang,
                 specimen: None,
                 provider: None,
@@ -1251,6 +1267,7 @@ impl Run<'_> {
                 method: None,
                 document_id: Some(self.document_id),
             },
+            &received,
         )
         .await;
         let normalized = normalized?;
@@ -1262,27 +1279,27 @@ impl Run<'_> {
         obs.printed_name = row.printed_name.clone();
         obs.printed_value = row.printed_value.clone();
         obs.printed_unit = row.printed_unit.clone();
-        obs.printed_ref_range = row.printed_ref_range.clone();
+        obs.printed_ref_range = sent.text.clone();
         obs.value_num = row.value_num;
         obs.value_cmp = row.value_cmp.clone();
         obs.value_text = row.value_text.clone();
         obs.value_code = row.value_code.clone();
-        obs.ref_low = row.ref_low;
-        obs.ref_high = row.ref_high;
+        obs.ref_low = sent.low;
+        obs.ref_high = sent.high;
         obs.effective_at = when;
         obs.document_id = Some(self.document_id);
         obs.report_key = self.report_keys.get(tail).cloned();
         obs.sensitivity = mapping::sensitivity(resource);
-        obs.fhir = Some(resource.clone());
+        obs.fhir = Some(ownhealth_core::fhir::Received::new(resource.clone()));
         if received_loinc.is_some() {
             obs.loinc = received_loinc;
         }
         if received_ucum.is_some() {
             obs.unit_ucum = received_ucum;
         }
-        if received_interp.is_some() {
-            obs.interpretation = received_interp;
-        }
+        // the flag is the one derived from the stored value and range, as rederive derives it; the
+        // received interpretation stays as the printed flag, which consumers fall back to and which
+        // raises flag_mismatch when it disagrees
         if loinc_ok {
             // the received code answers what name resolution could not
             checks.retain(|c| c.ok || !c.reason.as_deref().is_some_and(|r| NAME_RESOLUTION.contains(&r)));
@@ -1790,6 +1807,12 @@ pub(crate) fn accept_fhir_boxed<'c>(
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
     Box::pin(accept_fhir_item(conn, item, user_id, edits))
+}
+
+/// The reference range a FHIR row is judged and stored with: the one `normalize::pick_sent_range`
+/// picks of the ranges its part of the resource sent, for the profile on the row's date.
+fn sent_range(row: &mapping::ObsRow, ctx: &normalize::JudgingContext) -> mapping::SentRange {
+    normalize::pick_sent_range(&row.ref_ranges, ctx)
 }
 
 #[cfg(test)]

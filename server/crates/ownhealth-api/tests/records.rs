@@ -1385,7 +1385,7 @@ async fn corrections_keep_an_imported_exclusive_cutoff() -> R {
         &mut conn,
         &RowIn {
             profile_id,
-            effective_at,
+            timing: ownhealth_core::observations::EffectiveTiming::exact(effective_at),
             printed_name: "Synthetic marker",
             printed_value: "4",
             printed_unit: Some("mg/dL"),
@@ -1448,7 +1448,7 @@ async fn corrections_keep_the_selected_imported_text_range() -> R {
             &mut conn,
             &RowIn {
                 profile_id,
-                effective_at,
+                timing: ownhealth_core::observations::EffectiveTiming::exact(effective_at),
                 printed_name: name,
                 printed_value: original_value,
                 printed_unit: None,
@@ -1515,7 +1515,7 @@ async fn an_age_qualified_text_range_judges_a_titre_by_its_code() -> R {
             &mut conn,
             &RowIn {
                 profile_id,
-                effective_at,
+                timing: ownhealth_core::observations::EffectiveTiming::exact(effective_at),
                 printed_name: "Synthetic titre",
                 printed_value: value,
                 printed_unit: None,
@@ -1565,7 +1565,7 @@ async fn check_imported_titre_correction(range: &str, value: &str, want: Option<
         &mut conn,
         &RowIn {
             profile_id,
-            effective_at,
+            timing: ownhealth_core::observations::EffectiveTiming::exact(effective_at),
             printed_name: "Synthetic titre",
             printed_value: "1/40",
             printed_unit: None,
@@ -1655,15 +1655,16 @@ async fn a_hand_correction_reads_a_stored_bound_like_rederive() -> R {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = serde_json::from_value(body["id"].clone())?;
     let corrected = get_observation(&mut conn, id).await?.expect("HTTP correction");
-    // "<1,234" excludes its bound, so 1234 is high, as rederive and MCP corrections read it
-    assert_eq!(corrected.interpretation.as_deref(), Some("H"));
+    // the bound is received, and FHIR bounds are inclusive whatever the text says: 1234 is normal,
+    // as rederive and MCP corrections read it (CodeRabbit round 4)
+    assert_eq!(corrected.interpretation.as_deref(), Some("N"));
     let mut tx = a.rt.pool.begin().await?;
     assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile_id), None).await?, 0);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_hand_correction_that_clears_the_unit_reads_the_bound_like_rederive() -> R {
+async fn a_hand_correction_that_clears_the_unit_is_unassessed_like_rederive() -> R {
     use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
 
@@ -1704,7 +1705,8 @@ async fn a_hand_correction_that_clears_the_unit_reads_the_bound_like_rederive() 
         CommitOptions::new("import"),
     )
     .await?;
-    // no unit in the correction: the stored bound keeps the operator rederive gives it
+    // no unit in the correction: the received `/uL` bound stays stored but judges no value without
+    // a unit, as rederive reads it; restoring `/uL` judges it again, as an inclusive received bound
     let (status, body) = post(
         &a,
         "alex",
@@ -1719,7 +1721,26 @@ async fn a_hand_correction_that_clears_the_unit_reads_the_bound_like_rederive() 
     let id = serde_json::from_value(body["id"].clone())?;
     let corrected = get_observation(&mut conn, id).await?.expect("HTTP correction");
     assert_eq!(corrected.printed_unit, None);
-    assert_eq!(corrected.interpretation.as_deref(), Some("H"));
+    assert_eq!(corrected.ref_high, Some(rust_decimal::Decimal::from(1234)));
+    assert_eq!(corrected.interpretation, None);
+    let mut tx = a.rt.pool.begin().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile_id), None).await?, 0);
+    tx.commit().await?;
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic count", "value": "1234", "unit": "/uL", "date": "2026-03-01",
+            "corrects": corrected.id, "reason": "Synthetic correction"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = serde_json::from_value(body["id"].clone())?;
+    let restored = get_observation(&mut conn, id).await?.expect("HTTP correction");
+    // received bounds are inclusive (FHIR), so 1234 is normal
+    assert_eq!(restored.interpretation.as_deref(), Some("N"));
     let mut tx = a.rt.pool.begin().await?;
     assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile_id), None).await?, 0);
     Ok(())
@@ -2098,14 +2119,15 @@ async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
             ref_low: None,
             ref_high: None,
             ref_text: None,
-            effective_at: eff,
+            timing: ownhealth_core::observations::EffectiveTiming::exact(eff),
             category: None,
             loinc: None,
             value_code: None,
             previous: None,
         },
     )
-    .await?;
+    .await?
+    .observation;
     obs_colon.alias_group = r_titre.alias_group.clone();
     let m = ownhealth_core::dedup::match_observation(&mut conn, &obs_colon, None, true).await?;
     assert!(
@@ -2726,5 +2748,4675 @@ async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() 
                 .await?;
         assert_eq!((&*row.0, &*row.1, &*row.2), ("hdl_c", name, code));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_exact_lab_result_is_unassessed_on_both_chart_and_rules() -> R {
+    let a = app().await?;
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "99", "date": "2026-03-02"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    assert_eq!(trend["points"][0].get("status"), Some(&Value::Null), "{trend}");
+
+    let mut conn = a.rt.pool.acquire().await?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let word = ownhealth_rules::status_word(&mut conn, a.family.profile("alex"), "ldl_c", day).await?;
+    assert_eq!(
+        word, "nodata",
+        "rules engine must agree with chart on a lone exact lab result"
+    );
+
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "101", "date": "2026-03-03"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let day2 = chrono::NaiveDate::from_ymd_opt(2026, 3, 3).expect("date");
+    let word2 = ownhealth_rules::status_word(&mut conn, a.family.profile("alex"), "ldl_c", day2).await?;
+    assert_eq!(word2, "ok", "second exact measurement should be assessed");
+    let (status, trend2) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
+    assert_eq!(status, StatusCode::OK, "{trend2}");
+    assert_eq!(trend2["points"][0].get("status"), Some(&Value::Null), "{trend2}");
+    assert_eq!(trend2["points"][1].get("status"), Some(&json!("ok")), "{trend2}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_chart_point_takes_its_own_status_not_a_later_reading_of_its_day() -> R {
+    let a = app().await?;
+    // 08:00: a bounded glucose in mg/dL. 12:00: an unbounded glucose in IU/L the chart cannot draw and
+    // the engine cannot judge, so the day's final status is unassessed.
+    for entry in [
+        json!({"name": "Glucose", "loinc": "2345-7", "unit": "mg/dL", "value": "95", "ref_text": "70 - 110",
+               "effective_at": "2026-03-02T08:00:00+00:00"}),
+        json!({"name": "Glucose", "loinc": "2345-7", "unit": "IU/L", "value": "100",
+               "effective_at": "2026-03-02T12:00:00+00:00"}),
+    ] {
+        let (status, body) = post(&a, "alex", "/profiles/alex/manual-observations", entry).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let mut conn = a.rt.pool.acquire().await?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let word = ownhealth_rules::status_word(&mut conn, a.family.profile("alex"), "glucose", day).await?;
+    assert_eq!(word, "nodata", "the day ends on the unassessed reading");
+
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=glucose").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    let points = trend["points"].as_array().expect("points");
+    assert_eq!(points.len(), 1, "only the mg/dL reading is drawn: {trend}");
+    assert_eq!(points[0]["value"], json!(95.0), "{trend}");
+    assert_eq!(
+        points[0]["status"],
+        json!("ok"),
+        "the 08:00 point is judged as of itself: {trend}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lone_value_after_unconvertible_earlier_value_is_unassessed_on_both() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+
+    // Earlier glucose reading in an unconvertible unit (IU/L -> value_canonical is None).
+    commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Glucose".into(),
+            printed_value: "100".into(),
+            printed_unit: Some("IU/L".into()),
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(Decimal::from(100)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: Some("2345-7".into()),
+            alias_group: "glucose".into(),
+            unit_ucum: Some("[IU]/L".into()),
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: None,
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2025-02-01T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Later lone convertible glucose reading with no reference range or flag.
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Glucose", "loinc": "2345-7", "unit": "mg/dL", "value": "95", "date": "2026-03-02"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=glucose").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    let pts = trend["points"].as_array().expect("points");
+    assert_eq!(pts.len(), 1, "unconvertible earlier value is skipped: {trend}");
+    assert_eq!(
+        pts[0].get("status"),
+        Some(&Value::Null),
+        "chart must leave lone convertible point unassessed: {trend}"
+    );
+
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let word = ownhealth_rules::status_word(&mut conn, pid, "glucose", day).await?;
+    assert_eq!(
+        word, "nodata",
+        "rules engine must agree with chart when only an unconvertible earlier value exists"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+    use ownhealth_normalize::{RowIn, normalize_correction, rederive};
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    sqlx::query("update profile set birth_date = date '2006-03-03' where id = $1")
+        .bind(pid)
+        .execute(&a.rt.pool)
+        .await?;
+
+    let es_doc = {
+        use ownhealth_core::documents::{NewDocument, create_document};
+        let mut c = a.rt.pool.acquire().await?;
+        let sha = format!("{:064x}", 0x256u32);
+        let mut d = NewDocument::upload(a.family.household_id, Some(pid), &sha, "application/pdf", 1);
+        d.filename = Some("es.pdf");
+        let id = create_document(&mut c, &d).await?.id;
+        sqlx::query("update document set language = 'es' where id = $1")
+            .bind(id)
+            .execute(&mut *c)
+            .await?;
+        id
+    };
+
+    // Case 1 (#256): hand-entered 6 with <1,234 -> corrected to Negativo -> corrected back to 6.
+    let (s, c1) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic c1", "value": "6", "ref_text": "<1,234", "date": "2026-03-01"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{c1}");
+    let c1_id: Uuid = serde_json::from_value(c1["id"].clone())?;
+    let (s, c1_txt) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic c1", "value": "Negativo", "date": "2026-03-01", "corrects": c1_id}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{c1_txt}");
+    let c1_txt_id: Uuid = serde_json::from_value(c1_txt["id"].clone())?;
+    let (s, c1_back) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic c1", "value": "6", "date": "2026-03-01", "corrects": c1_txt_id}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{c1_back}");
+    let c1_back_id: Uuid = serde_json::from_value(c1_back["id"].clone())?;
+
+    // Case 2 (#256): hand-entered titre 1/160 with "<1/\n80".
+    let (s, c2) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic c2", "value": "1/160", "ref_text": "<1/\n80", "date": "2026-03-01"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{c2}");
+    let c2_id: Uuid = serde_json::from_value(c2["id"].clone())?;
+
+    // Case 3 (#256): adult, value 5, range "Adults: 5-5", no stored bounds.
+    let mut conn = a.rt.pool.acquire().await?;
+    let c3 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c3".into(),
+            printed_value: "5".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Adults: 5-5".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(5)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c3".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Case 4 (#256): Spanish report, value 1234, unit /uL, stored high 1234, range "<1.234; <=2.234",
+    // unit cleared: read again with no unit, no band can be picked, so the row is unassessed.
+    let c4 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c4".into(),
+            printed_value: "1234".into(),
+            printed_unit: Some("/uL".into()),
+            printed_ref_range: Some("<1.234; <=2.234".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(1234)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: Some(Decimal::from(1234)),
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c4".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            document_id: Some(es_doc),
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Case 5 & 6 (#256): Spanish report row, value 5, unit /uL, range "<1.234", no stored bounds.
+    let c5 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c5".into(),
+            printed_value: "5".into(),
+            printed_unit: Some("/uL".into()),
+            printed_ref_range: Some("<1.234".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(5)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c5".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            document_id: Some(es_doc),
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Case 7 (#261): PDF age-banded row (Children: <40; Adults: <80), value 60 at age 17 -> moved to age 18.
+    let c7 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c7".into(),
+            printed_value: "60".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Children: <40; Adults: <80".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(60)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: Some(Decimal::from(40)),
+            ref_applies: Some(json!({"age_max": 17})),
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c7".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2023-03-03T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Case 8 (Finding 1): Spanish sex-banded row with /uL cleared: read again with no unit.
+    let c8 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Leucocitos".into(),
+            printed_value: "1000".into(),
+            printed_unit: Some("/uL".into()),
+            printed_ref_range: Some("Hombres: <1.234 Mujeres: <2.234".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(1000)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: Some(Decimal::from(1234)),
+            ref_applies: Some(json!({"sex": "male"})),
+            ref_basis: None,
+            specimen: None,
+            loinc: Some("6690-2".into()),
+            alias_group: "wbc".into(),
+            unit_ucum: Some("/uL".into()),
+            value_canonical: Some(Decimal::from(1)),
+            unit_canonical: Some("10*3/uL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            document_id: Some(es_doc),
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Case 9 (Finding 1): FHIR row whose stored bounds are received truth must never be re-picked.
+    let c9 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c9".into(),
+            printed_value: "60".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Children: 20 - 50; Adults: 30 - 80".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(60)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::from(20)),
+            ref_high: Some(Decimal::from(50)),
+            ref_applies: Some(json!({"age_max": 17})),
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c9".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-03T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some("fhir:Observation/c9".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+
+    // Verify Case 5 & 6 via add_manual_observation twice (6 then 7) + rederive.
+    let step1 = add_manual_observation(
+        &mut conn,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: uid,
+            name: "Synthetic c5",
+            value: "6",
+            unit: Some("/uL"),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            category: None,
+            loinc: None,
+            value_code: None,
+            note: None,
+            corrects: Some(c5.id),
+            reason: Some("typo"),
+        },
+    )
+    .await?;
+    let r_step1 = get_observation(&mut conn, step1.id).await?.expect("step1");
+    assert_eq!(
+        r_step1.document_id,
+        Some(es_doc),
+        "structured writer must keep document link"
+    );
+    assert_eq!(
+        r_step1.source_kind, "clinical",
+        "structured writer must keep source_kind"
+    );
+    assert_eq!(r_step1.interpretation.as_deref(), Some("N"));
+    let step2 = add_manual_observation(
+        &mut conn,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: uid,
+            name: "Synthetic c5",
+            value: "7",
+            unit: Some("/uL"),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            category: None,
+            loinc: None,
+            value_code: None,
+            note: None,
+            corrects: Some(step1.id),
+            reason: Some("typo2"),
+        },
+    )
+    .await?;
+    let r_step2 = get_observation(&mut conn, step2.id).await?.expect("step2");
+    assert_eq!(
+        r_step2.interpretation.as_deref(),
+        Some("N"),
+        "second structured correction must still use report parser"
+    );
+
+    struct Case<'a> {
+        label: &'a str,
+        id: Uuid,
+        name: &'a str,
+        value: &'a str,
+        unit: Option<&'a str>,
+        date: &'a str,
+        want_flag: Option<&'a str>,
+        want_high: Option<&'a str>,
+        want_applies: Option<Value>,
+    }
+    let cases = [
+        Case {
+            label: "c1_manual_decimal_after_text",
+            id: c1_back_id,
+            name: "Synthetic c1",
+            value: "6",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: Some("H"),
+            want_high: None,
+            want_applies: None,
+        },
+        Case {
+            label: "c2_manual_multiline_titre",
+            id: c2_id,
+            name: "Synthetic c2",
+            value: "1/160",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: Some("A"),
+            want_high: None,
+            want_applies: None,
+        },
+        Case {
+            label: "c3_low_ge_high_dropped",
+            id: c3.id,
+            name: "Synthetic c3",
+            value: "5",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: None,
+            want_high: None,
+            want_applies: None,
+        },
+        Case {
+            // a Spanish report: with no unit `<1.234; <=2.234` reads as two unlabelled bands, 1.234
+            // and 2.234, and neither can be picked; the stored `/uL` cutoff 1234 is no band of that
+            // reading, so it goes, and the row is unassessed
+            label: "c4_es_clear_unit_is_unassessed",
+            id: c4.id,
+            name: "Synthetic c4",
+            value: "1234",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: None,
+            want_high: None,
+            want_applies: None,
+        },
+        Case {
+            label: "c7_age_band_date_move",
+            id: c7.id,
+            name: "Synthetic c7",
+            value: "60",
+            unit: None,
+            date: "2024-03-03",
+            want_flag: Some("N"),
+            want_high: Some("80"),
+            want_applies: Some(json!({"age_min": 18})),
+        },
+        Case {
+            // a banded `/uL` range read again with no unit: the `/uL` cutoff never stays
+            label: "c8_es_banded_clear_unit_reads_again",
+            id: c8.id,
+            name: "Leucocitos",
+            value: "1000",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: Some("H"),
+            want_high: Some("1.234"),
+            want_applies: Some(json!({"sex": "male"})),
+        },
+        Case {
+            label: "c9_fhir_received_bounds_not_repicked",
+            id: c9.id,
+            name: "Synthetic c9",
+            value: "60",
+            unit: None,
+            date: "2024-03-03",
+            want_flag: Some("H"),
+            want_high: Some("50"),
+            want_applies: Some(json!({"age_max": 17})),
+        },
+    ];
+
+    for tc in cases {
+        let old = get_observation(&mut conn, tc.id).await?.expect("old row");
+        let at = chrono::DateTime::parse_from_rfc3339(&format!("{}T12:00:00Z", tc.date))?;
+        let want_high = tc.want_high.map(|s| Decimal::from_str(s).expect("dec"));
+
+        let mcp_out = normalize_correction(
+            &mut conn,
+            &RowIn {
+                profile_id: pid,
+                printed_name: tc.name,
+                printed_value: tc.value,
+                printed_unit: tc.unit,
+                printed_range: old.printed_ref_range.as_deref(),
+                printed_flag: old.printed_flag.as_deref(),
+                timing: ownhealth_core::observations::EffectiveTiming::exact(at),
+                lang: "en",
+                specimen: old.specimen.as_deref(),
+                provider: None,
+                loinc: old.loinc.as_deref(),
+                method: old.method.as_deref(),
+                document_id: old.document_id,
+            },
+            &old,
+            None,
+        )
+        .await?
+        .observation;
+        assert_eq!(mcp_out.interpretation.as_deref(), tc.want_flag, "{} mcp flag", tc.label);
+        assert_eq!(mcp_out.ref_high, want_high, "{} mcp ref_high", tc.label);
+        assert_eq!(mcp_out.ref_applies, tc.want_applies, "{} mcp ref_applies", tc.label);
+
+        let (s, http_out) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": tc.name, "value": tc.value, "unit": tc.unit,
+                "date": tc.date, "corrects": tc.id
+            }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{} http: {http_out}", tc.label);
+        if tc.label == "c3_low_ge_high_dropped" {
+            // the profile is 19 on 2026-03-01, so the adult band applies and is rejected as 5 >= 5
+            assert!(
+                http_out["warnings"]
+                    .as_array()
+                    .is_some_and(|w| w.iter().any(|w| w["reason"] == "range_parse")),
+                "equal bounds must be reported: {http_out}"
+            );
+        }
+        let http_id: Uuid = serde_json::from_value(http_out["id"].clone())?;
+        let http_row = get_observation(&mut conn, http_id).await?.expect("http row");
+        assert_eq!(
+            http_row.interpretation.as_deref(),
+            tc.want_flag,
+            "{} http flag",
+            tc.label
+        );
+        assert_eq!(http_row.ref_high, want_high, "{} http ref_high", tc.label);
+        assert_eq!(http_row.ref_applies, tc.want_applies, "{} http ref_applies", tc.label);
+    }
+
+    // Also commit an uncorrected raw FHIR row (effective_at >=18, stored <18 received bounds)
+    // so rederive checks both raw fhir_import and superseded-from-fhir_import rows.
+    let c9_raw = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c9 raw".into(),
+            printed_value: "60".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Children: 20 - 50; Adults: 30 - 80".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(60)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::from(20)),
+            ref_high: Some(Decimal::from(50)),
+            ref_applies: Some(json!({"age_max": 17})),
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c9_raw".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-03T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some("fhir:Observation/c9-raw".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+
+    let changed = rederive(&mut conn, Some(pid), None).await?;
+    assert_eq!(changed, 0, "rederive must agree with hand-entry and MCP on every case");
+    let c9_raw_after = get_observation(&mut conn, c9_raw.id).await?.expect("c9_raw");
+    assert_eq!(c9_raw_after.ref_high, Some(Decimal::from(50)));
+    assert_eq!(c9_raw_after.ref_applies, Some(json!({"age_max": 17})));
+    assert_eq!(c9_raw_after.interpretation.as_deref(), Some("H"));
+    Ok(())
+}
+
+/// One stored row as each writer judges it: the bounds, applicability and flag saved, and whether a
+/// `range_parse` warning was shown.
+#[derive(Debug, PartialEq)]
+struct Judged {
+    ref_low: Option<rust_decimal::Decimal>,
+    ref_high: Option<rust_decimal::Decimal>,
+    ref_applies: Option<Value>,
+    interpretation: Option<String>,
+    range_warning: bool,
+}
+
+impl Judged {
+    fn of(row: &ownhealth_core::observations::Observation, range_warning: bool) -> Self {
+        Judged {
+            ref_low: row.ref_low,
+            ref_high: row.ref_high,
+            ref_applies: row.ref_applies.clone(),
+            interpretation: row.interpretation.clone(),
+            range_warning,
+        }
+    }
+}
+
+/// One `tools/call` on the MCP router as it ships, with a PAT; the structured content of a
+/// successful call. A call the token's rate limit refuses is sent again after the wait it names.
+async fn mcp_tool(a: &App, token: &str, name: &str, args: Value) -> anyhow::Result<Value> {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": args,
+                   "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                             "io.modelcontextprotocol/clientCapabilities": {}}}});
+    for _ in 0..50 {
+        let req = Request::post("/mcp")
+            .header("host", "127.0.0.1:8080")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", name)
+            .body(Body::from(call.to_string()))?;
+        let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+        let body: Value = serde_json::from_slice(&bytes)?;
+        let content = &body["result"]["structuredContent"];
+        if content["code"] == "rate_limited" {
+            let wait = content["retry_after_s"].as_f64().unwrap_or(0.2);
+            tokio::time::sleep(std::time::Duration::from_secs_f64(wait.clamp(0.05, 2.0))).await;
+            continue;
+        }
+        anyhow::ensure!(
+            status == StatusCode::OK && body["result"]["isError"] == json!(false),
+            "{name}: {status} {body}"
+        );
+        return Ok(content.clone());
+    }
+    anyhow::bail!("{name}: still rate limited")
+}
+
+#[tokio::test]
+async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
+    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime};
+    use ownhealth_auth::tokens::{TokenIn, create_token};
+    use ownhealth_core::acceptance::Check;
+    use ownhealth_core::access::all_scopes;
+    use ownhealth_core::observations::{
+        CommitOptions, EffectivePrecision, Observation, ObservationIn, commit_observation,
+    };
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation_with_warnings};
+    use ownhealth_normalize::rederive;
+    use rust_decimal::Decimal;
+
+    // The judging path reads these inputs, each through one rule: the date, offset and precision
+    // (`EffectiveTiming`), the sex and the age on the stored date (`JudgingContext`), and the unit,
+    // the value kind and the source of the bounds (`RangeInput`). The cases below cross them with
+    // every writer: FHIR ingest (with its review accept), hand entry over HTTP, the structured
+    // writer, the MCP tools, and rederive.
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    // 18 on 2026-12-07 local time; the stored sex value `unknown` is a missing sex
+    sqlx::query("update profile set birth_date = date '2008-12-07', sex_at_birth = 'unknown' where id = $1")
+        .bind(pid)
+        .execute(&a.rt.pool)
+        .await?;
+    let warned = |checks: &[Check]| {
+        checks
+            .iter()
+            .any(|c| !c.ok && c.reason.as_deref() == Some("range_parse"))
+    };
+    let token = {
+        let mut c = a.rt.pool.acquire().await?;
+        create_token(
+            &mut c,
+            &TokenIn {
+                user_id: uid,
+                label: "Claude Code · test",
+                profile_ids: vec![pid],
+                scopes: all_scopes().into_iter().collect(),
+                default_profile: None,
+                days: 90,
+                identity_mode: "full",
+                lang: "en",
+                units: "si",
+            },
+        )
+        .await?
+        .plaintext
+    };
+    let mut conn = a.rt.pool.acquire().await?;
+    let document = |mime: &'static str, language: Option<&'static str>, fill: u8| {
+        let pool = a.rt.pool.clone();
+        let household = a.family.household_id;
+        async move {
+            let id: Uuid = sqlx::query_scalar(
+                "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, language) \
+                 values ($1, $2, $3, 'synthetic', $4, 10, $5) returning id",
+            )
+            .bind(household)
+            .bind(pid)
+            .bind(vec![fill; 32])
+            .bind(mime)
+            .bind(language)
+            .fetch_one(&pool)
+            .await?;
+            anyhow::Ok(id)
+        }
+    };
+    // a Spanish report, where `2.234` printed with a count unit is 2234
+    let spanish_report = document("application/pdf", Some("es"), 0x51).await?;
+
+    /// The same case with bounds received from a FHIR source: the source's `referenceRange.high`
+    /// (none for a text-only range), the imported row, and the corrected row.
+    struct ReceivedCase {
+        high: Option<i64>,
+        kept: Judged,
+        want: Judged,
+    }
+    struct Case {
+        label: &'static str,
+        range: &'static str,
+        /// the value every copy is stored with first, with this unit, bound and applicability
+        seeded: &'static str,
+        unit: Option<&'static str>,
+        ref_high: Option<i64>,
+        applies: Option<Value>,
+        /// stored instant, and the local date stored with it for a date-only row
+        at: &'static str,
+        date: Option<&'static str>,
+        /// stored on the Spanish report rather than on no report
+        spanish: bool,
+        corrected: &'static str,
+        corrected_unit: Option<&'static str>,
+        /// the date the correction moves the row to, else it resubmits the row's own date
+        moved_to: Option<&'static str>,
+        /// the seeded value as rederive judges it
+        kept: Judged,
+        /// the corrected value as every writer judges it
+        want: Judged,
+        received: Option<ReceivedCase>,
+    }
+    let judged = |ref_high: Option<i64>, applies: Value, interpretation: Option<&str>, range_warning: bool| Judged {
+        ref_low: None,
+        ref_high: ref_high.map(Decimal::from),
+        ref_applies: (!applies.is_null()).then_some(applies),
+        interpretation: interpretation.map(String::from),
+        range_warning,
+    };
+    let none = Value::Null;
+    let cases = [
+        Case {
+            // date-only row of the 18th birthday whose instant is still the 17th year in UTC; the
+            // structured writer resubmits that instant at another offset. From FHIR the instant
+            // arrives at +01:00: its local date is the birthday.
+            label: "birthday_local_date",
+            range: "Children: <40; Adults: <80",
+            seeded: "50",
+            unit: None,
+            ref_high: Some(80),
+            applies: Some(json!({"age_min": 18})),
+            at: "2026-12-07T00:30:00+01:00",
+            date: Some("2026-12-07"),
+            spanish: false,
+            corrected: "61",
+            corrected_unit: None,
+            moved_to: None,
+            kept: judged(Some(80), json!({"age_min": 18}), Some("N"), false),
+            want: judged(Some(80), json!({"age_min": 18}), Some("N"), false),
+            received: Some(ReceivedCase {
+                high: None,
+                kept: judged(None, json!({"age_min": 18}), Some("N"), false),
+                want: judged(None, json!({"age_min": 18}), Some("N"), false),
+            }),
+        },
+        Case {
+            // a male cutoff with the profile's sex now `unknown`: the stored cutoff stays and judges
+            label: "unknown_sex_keeps_cutoff",
+            range: "<200; Men: <170",
+            seeded: "50",
+            unit: None,
+            ref_high: Some(170),
+            applies: Some(json!({"sex": "male"})),
+            at: "2026-03-01T12:00:00+00:00",
+            date: None,
+            spanish: false,
+            corrected: "186",
+            corrected_unit: None,
+            moved_to: None,
+            kept: judged(Some(170), json!({"sex": "male"}), Some("N"), false),
+            want: judged(Some(170), json!({"sex": "male"}), Some("H"), false),
+            received: Some(ReceivedCase {
+                high: Some(170),
+                kept: judged(Some(170), none.clone(), Some("N"), false),
+                want: judged(Some(170), none.clone(), Some("H"), false),
+            }),
+        },
+        Case {
+            // the only band applying is inverted: it is rejected and never judges
+            label: "rejected_band_never_judges",
+            range: "Adults: 80 - 30",
+            seeded: "50",
+            unit: None,
+            ref_high: None,
+            applies: Some(json!({"age_min": 18})),
+            at: "2026-12-07T12:00:00+00:00",
+            date: Some("2026-12-07"),
+            spanish: false,
+            corrected: "51",
+            corrected_unit: None,
+            moved_to: None,
+            kept: judged(None, json!({"age_min": 18}), None, false),
+            want: judged(None, json!({"age_min": 18}), None, true),
+            received: Some(ReceivedCase {
+                high: None,
+                kept: judged(None, none.clone(), None, false),
+                want: judged(None, none.clone(), None, true),
+            }),
+        },
+        Case {
+            // the adult band is text only: the stored numeric bound keeps judging the number
+            label: "text_band_keeps_numeric_judgement",
+            range: "Children: <40; Adults: Negative",
+            seeded: "50",
+            unit: None,
+            ref_high: Some(40),
+            applies: Some(json!({"age_max": 17})),
+            at: "2026-12-07T12:00:00+00:00",
+            date: Some("2026-12-07"),
+            spanish: false,
+            corrected: "51",
+            corrected_unit: None,
+            moved_to: None,
+            kept: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
+            want: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
+            received: Some(ReceivedCase {
+                high: Some(40),
+                kept: judged(Some(40), none.clone(), Some("H"), false),
+                want: judged(Some(40), none.clone(), Some("H"), false),
+            }),
+        },
+        Case {
+            // a number corrected to text: a printed bound goes and the adult text band judges; a
+            // received bound stays as received and never judges the text
+            label: "numeric_to_text",
+            range: "Children: <40; Adults: Negative",
+            seeded: "50",
+            unit: None,
+            ref_high: Some(40),
+            applies: Some(json!({"age_max": 17})),
+            at: "2026-12-07T12:00:00+00:00",
+            date: Some("2026-12-07"),
+            spanish: false,
+            corrected: "Negative",
+            corrected_unit: None,
+            moved_to: None,
+            kept: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
+            want: judged(None, json!({"age_min": 18}), Some("N"), false),
+            received: Some(ReceivedCase {
+                high: Some(40),
+                kept: judged(Some(40), none.clone(), Some("H"), false),
+                want: judged(Some(40), none.clone(), Some("N"), false),
+            }),
+        },
+        Case {
+            // text stored with a printed bound (a legacy row): rederive drops the bound a text value
+            // never carries and the adult text band judges; the number it is corrected to has no
+            // numeric band at 18. A received bound stays as received and judges the number
+            label: "text_to_numeric",
+            range: "Children: <40; Adults: Negative",
+            seeded: "Negative",
+            unit: None,
+            ref_high: Some(40),
+            applies: Some(json!({"age_max": 17})),
+            at: "2026-12-07T12:00:00+00:00",
+            date: Some("2026-12-07"),
+            spanish: false,
+            corrected: "51",
+            corrected_unit: None,
+            moved_to: None,
+            kept: judged(None, json!({"age_min": 18}), Some("N"), false),
+            want: judged(None, json!({"age_min": 18}), None, false),
+            received: Some(ReceivedCase {
+                high: Some(40),
+                kept: judged(Some(40), none.clone(), Some("N"), false),
+                want: judged(Some(40), none.clone(), Some("H"), false),
+            }),
+        },
+        Case {
+            // moved to the 18th birthday with the unit cleared: the range text reads differently with
+            // no unit (`<2.234` is 2.234), so it is read again without one and the `/uL` cutoff goes
+            label: "cleared_unit_reads_again",
+            range: "Niños: <1234; Adultos: <2.234",
+            seeded: "1000",
+            unit: Some("/uL"),
+            ref_high: Some(1234),
+            applies: Some(json!({"age_max": 17})),
+            at: "2026-12-06T12:00:00+00:00",
+            date: Some("2026-12-06"),
+            spanish: true,
+            corrected: "1001",
+            corrected_unit: None,
+            moved_to: Some("2026-12-07"),
+            kept: judged(Some(1234), json!({"age_max": 17}), Some("N"), false),
+            want: Judged {
+                ref_high: Some(Decimal::new(2234, 3)),
+                ..judged(None, json!({"age_min": 18}), Some("H"), false)
+            },
+            received: None,
+        },
+        Case {
+            // the same move with `/uL` kept: the adult cutoff reads 2234 on the same scale and replaces it
+            label: "kept_unit_repicks",
+            range: "Niños: <1234; Adultos: <2.234",
+            seeded: "1000",
+            unit: Some("/uL"),
+            ref_high: Some(1234),
+            applies: Some(json!({"age_max": 17})),
+            at: "2026-12-06T12:00:00+00:00",
+            date: Some("2026-12-06"),
+            spanish: true,
+            corrected: "1001",
+            corrected_unit: Some("/uL"),
+            moved_to: Some("2026-12-07"),
+            kept: judged(Some(1234), json!({"age_max": 17}), Some("N"), false),
+            want: judged(Some(2234), json!({"age_min": 18}), Some("N"), false),
+            received: None,
+        },
+    ];
+
+    let current = |name: String| {
+        let pool = a.rt.pool.clone();
+        async move {
+            let row: Observation = sqlx::query_as(
+                "select * from observation where profile_id = $1 and printed_name = $2 \
+                 and superseded_at is null and status = 'current'",
+            )
+            .bind(pid)
+            .bind(name)
+            .fetch_one(&pool)
+            .await?;
+            anyhow::Ok(row)
+        }
+    };
+    let writers = ["http", "structured", "mcp", "rederive"];
+    for (n, tc) in cases.iter().enumerate() {
+        let at = DateTime::parse_from_rfc3339(tc.at)?;
+        let precision = if tc.date.is_some() {
+            EffectivePrecision::Date
+        } else {
+            EffectivePrecision::Exact
+        };
+        let seeded_num: Option<Decimal> = tc.seeded.parse().ok();
+        let name = |writer: &str, received: bool| {
+            format!(
+                "Synthetic {} {writer}{}",
+                tc.label,
+                if received { " received" } else { "" }
+            )
+        };
+        // one copy of the row per writer, each under its own name
+        for writer in writers {
+            commit_observation(
+                &mut conn,
+                &ObservationIn {
+                    profile_id: pid,
+                    category: "laboratory".into(),
+                    source_kind: "clinical".into(),
+                    printed_name: name(writer, false),
+                    printed_value: tc.seeded.into(),
+                    printed_unit: tc.unit.map(String::from),
+                    printed_ref_range: Some(tc.range.into()),
+                    printed_flag: None,
+                    value_num: seeded_num,
+                    value_cmp: None,
+                    value_text: seeded_num.is_none().then(|| tc.seeded.into()),
+                    value_code: seeded_num.is_none().then(|| "negative".into()),
+                    method: None,
+                    ref_low: None,
+                    ref_high: tc.ref_high.map(Decimal::from),
+                    ref_applies: tc.applies.clone(),
+                    ref_basis: None,
+                    specimen: None,
+                    loinc: None,
+                    alias_group: "synthetic".into(),
+                    unit_ucum: None,
+                    value_canonical: None,
+                    unit_canonical: None,
+                    interpretation: Some("H".into()),
+                    derivation_version: "test".into(),
+                    effective_at: at,
+                    document_id: tc.spanish.then_some(spanish_report),
+                    candidate_row_id: None,
+                    report_key: None,
+                    sensitivity: Vec::new(),
+                    fhir: None,
+                },
+                &SrcRef::New(SrcIn::manual(Some(uid))),
+                CommitOptions {
+                    effective_precision: precision,
+                    effective_date: tc.date.map(|d| d.parse()).transpose()?,
+                    ..CommitOptions::new("person")
+                },
+            )
+            .await?;
+        }
+
+        // FHIR ingest: the same row from a FHIR bundle, dated with the instant and offset it was
+        // sent with, its bounds as received; each row is accepted from review where it waits there
+        let mut ingested: Vec<(&str, Observation)> = Vec::new();
+        if let Some(rc) = &tc.received {
+            let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("profile"))?;
+            let mut entries = vec![json!({"resource": {
+                "resourceType": "Patient", "id": "alex-rivera", "name": [{"text": profile.display_name}],
+                "birthDate": "2008-12-07"
+            }})];
+            for writer in writers {
+                let value = match seeded_num {
+                    Some(v) => json!({"valueQuantity": {"value": v}}),
+                    None => json!({"valueString": tc.seeded}),
+                };
+                let mut range = json!({"text": tc.range});
+                if let Some(h) = rc.high {
+                    range["high"] = json!({"value": h});
+                }
+                let mut resource = json!({
+                    "resourceType": "Observation", "id": format!("synthetic-{n}-{writer}"), "status": "final",
+                    "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                               "code": "laboratory"}]}],
+                    "code": {"text": name(writer, true)},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": tc.at,
+                    "referenceRange": [range],
+                });
+                if let (Value::Object(r), Value::Object(v)) = (&mut resource, value) {
+                    r.extend(v);
+                }
+                entries.push(json!({"resource": resource}));
+            }
+            let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": entries});
+            let doc = document("application/fhir+json", None, 0x60 + n as u8).await?;
+            let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+            ownhealth_ingest_structured::fhir::import_read(
+                &mut conn,
+                &file,
+                &profile,
+                doc,
+                &format!("synthetic-bundle-{n}"),
+                "FHIR",
+            )
+            .await?;
+            for writer in writers {
+                let item: Option<Uuid> = sqlx::query_scalar(
+                    "select id from review_item where profile_id = $1 and status = 'open' \
+                     and kind = 'candidate_row' and payload->'observation'->>'printed_name' = $2",
+                )
+                .bind(pid)
+                .bind(name(writer, true))
+                .fetch_optional(&a.rt.pool)
+                .await?;
+                if let Some(item) = item {
+                    let (s, out) = post(&a, "alex", &format!("/review/{item}/accept"), json!({})).await?;
+                    assert_eq!(s, StatusCode::OK, "{} fhir accept: {out}", tc.label);
+                }
+                let row = current(name(writer, true)).await?;
+                // the instant and the offset as sent, each on its own (two offsets can give one
+                // local date), and the local date the band is picked on
+                assert_eq!(row.effective_at, at, "{} fhir: the instant sent", tc.label);
+                assert_eq!(
+                    row.effective_offset_minutes,
+                    i16::try_from(at.offset().local_minus_utc() / 60).ok(),
+                    "{} fhir: the offset sent",
+                    tc.label
+                );
+                assert_eq!(
+                    (row.precision(), row.local_date()),
+                    (EffectivePrecision::Exact, at.date_naive()),
+                    "{} fhir: stored with the offset it was sent with",
+                    tc.label
+                );
+                assert_eq!(Judged::of(&row, false), rc.kept, "{} fhir ingest", tc.label);
+                ingested.push((writer, row));
+            }
+        }
+
+        // rederive judges the seeded copies first, so each writer corrects a row rederive agrees with
+        rederive(&mut conn, Some(pid), None).await?;
+        assert_eq!(
+            Judged::of(&current(name("rederive", false)).await?, false),
+            tc.kept,
+            "{} rederive",
+            tc.label
+        );
+        for (writer, row) in &ingested {
+            let after = current(name(writer, true)).await?;
+            assert_eq!(
+                after.id, row.id,
+                "{} fhir {writer}: rederive superseded the imported row",
+                tc.label
+            );
+        }
+
+        // Each writer's row is read right after that writer stores it: nothing else has touched it.
+        let mut written: Vec<(String, &str, Observation, Observation, bool, &Judged)> = Vec::new();
+        let mut sources: Vec<(bool, &Judged)> = vec![(false, &tc.want)];
+        if let Some(rc) = &tc.received {
+            sources.push((true, &rc.want));
+        }
+        for (received, want) in sources {
+            // hand entry over HTTP, resubmitting the row's own date or instant
+            let old = current(name("http", received)).await?;
+            let when = match (tc.moved_to, old.precision()) {
+                (Some(d), _) => json!({"date": d}),
+                (None, EffectivePrecision::Date) => json!({"date": old.local_date()}),
+                (None, _) => json!({"effective_at": old.preserved_effective_at().to_rfc3339()}),
+            };
+            let mut body = json!({"name": name("http", received), "value": tc.corrected, "corrects": old.id});
+            if let Some(u) = tc.corrected_unit {
+                body["unit"] = json!(u);
+            }
+            if let (Value::Object(b), Value::Object(w)) = (&mut body, when) {
+                b.extend(w);
+            }
+            let (s, out) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+            assert_eq!(s, StatusCode::CREATED, "{} http: {out}", tc.label);
+            let http_warned = out["warnings"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|w| w["reason"] == "range_parse"));
+            let row = current(name("http", received)).await?;
+            written.push((name("http", received), "http", old, row, http_warned, want));
+
+            // the structured writer: a moved row at noon UTC of its new date; else the row's own
+            // instant, which a date-only row may resubmit at any offset
+            let old = current(name("structured", received)).await?;
+            let own = old.preserved_effective_at();
+            let effective_at = match tc.moved_to {
+                Some(d) => d
+                    .parse::<NaiveDate>()?
+                    .and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap_or(NaiveTime::MIN))
+                    .and_utc()
+                    .fixed_offset(),
+                None if old.precision() == EffectivePrecision::Exact => own,
+                None => own.with_timezone(&FixedOffset::west_opt(5 * 3_600).ok_or_else(|| anyhow::anyhow!("offset"))?),
+            };
+            let structured = add_manual_observation_with_warnings(
+                &mut conn,
+                &ManualObservation {
+                    profile_id: pid,
+                    user_id: uid,
+                    name: &name("structured", received),
+                    value: tc.corrected,
+                    unit: tc.corrected_unit,
+                    effective_at,
+                    category: None,
+                    loinc: None,
+                    value_code: None,
+                    note: None,
+                    corrects: Some(old.id),
+                    reason: Some("typo"),
+                },
+            )
+            .await?;
+            let structured_warned = warned(&structured.warnings);
+            let row = current(name("structured", received)).await?;
+            written.push((
+                name("structured", received),
+                "structured",
+                old,
+                row,
+                structured_warned,
+                want,
+            ));
+
+            // the MCP tools as they ship: `propose_change`, accepted from the review queue
+            let old = current(name("mcp", received)).await?;
+            let listed = mcp_tool(
+                &a,
+                &token,
+                "list_records",
+                json!({"profile": "alex", "kind": "observation", "id": old.id}),
+            )
+            .await?;
+            let mut fields = json!({"value": tc.corrected, "unit": tc.corrected_unit});
+            if let Some(d) = tc.moved_to {
+                fields["timing"] = json!({"date": d});
+            }
+            let queued = mcp_tool(
+                &a,
+                &token,
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+                    "target": {"id": old.id, "version": listed["data"]["records"][0]["version"]},
+                    "reason": "Synthetic correction", "fields": fields,
+                }),
+            )
+            .await?;
+            let mcp_warned = queued["data"]["checks"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["code"] == "range_parse"));
+            let proposal = queued["data"]["proposal_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("{} proposal: {queued}", tc.label))?;
+            let (s, out) = post(&a, "alex", &format!("/review/{proposal}/accept"), json!({})).await?;
+            assert_eq!(s, StatusCode::OK, "{} mcp: {out}", tc.label);
+            let row = current(name("mcp", received)).await?;
+            written.push((name("mcp", received), "mcp", old, row, mcp_warned, want));
+        }
+
+        for (label, writer, old, row, range_warning, want) in &written {
+            assert_ne!(row.id, old.id, "{label} {writer}: the correction stored a new row");
+            let date = match tc.moved_to {
+                Some(d) => d.parse::<NaiveDate>()?,
+                None => old.local_date(),
+            };
+            assert_eq!(
+                row.local_date(),
+                date,
+                "{label} {writer}: stored on the date it was given"
+            );
+            // the timing each request asked for: a moved row is date-only (every moved case is a
+            // date-only row, and the structured writer keeps the corrected row's precision); an unmoved
+            // row keeps its precision, instant and offset (a date-only row resubmitted at another
+            // offset keeps its date)
+            match tc.moved_to {
+                Some(_) => {
+                    assert_eq!(row.precision(), EffectivePrecision::Date, "{label} {writer}: precision");
+                }
+                None => {
+                    // a date-only row has no instant of its own to keep: its date is checked above
+                    assert_eq!(row.precision(), old.precision(), "{label} {writer}: precision");
+                    if old.precision() == EffectivePrecision::Exact {
+                        assert_eq!(row.effective_at, old.effective_at, "{label} {writer}: instant");
+                        assert_eq!(
+                            row.effective_offset_minutes, old.effective_offset_minutes,
+                            "{label} {writer}: offset"
+                        );
+                    }
+                }
+            }
+            assert_eq!(Judged::of(row, *range_warning), **want, "{label} {writer}");
+        }
+
+        // Every corrected row is already what rederive stores: it changes nothing, and each row stays
+        // the one its writer stored.
+        let changed = rederive(&mut conn, Some(pid), None).await?;
+        assert_eq!(changed, 0, "{}: rederive changed a corrected row", tc.label);
+        for (label, writer, _, row, _, _) in &written {
+            let after = current(label.clone()).await?;
+            assert_eq!(after.id, row.id, "{label} {writer}: rederive superseded the row");
+            assert_eq!(Judged::of(&after, false), Judged::of(row, false), "{label} {writer}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_correction_to_text_keeps_the_bounds_a_fhir_source_sent() -> R {
+    use ownhealth_auth::tokens::{TokenIn, create_token};
+    use ownhealth_core::access::all_scopes;
+    use ownhealth_core::observations::{CommitOptions, Observation, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+    use ownhealth_normalize::rederive;
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let token = create_token(
+        &mut conn,
+        &TokenIn {
+            user_id: uid,
+            label: "Claude Code · test",
+            profile_ids: vec![pid],
+            scopes: all_scopes().into_iter().collect(),
+            default_profile: None,
+            days: 90,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?
+    .plaintext;
+    let name = |writer: &str| format!("Synthetic received bounds {writer}");
+    for writer in ["http", "structured", "mcp"] {
+        commit_observation(
+            &mut conn,
+            &ObservationIn::from_json(json!({
+                "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+                "printed_name": name(writer), "printed_value": "15", "value_num": "15",
+                "printed_ref_range": "10 - 20", "ref_low": "10", "ref_high": "20", "interpretation": "N",
+                "alias_group": "synthetic_received_bounds", "derivation_version": "test",
+                "effective_at": "2026-03-01T12:00:00Z",
+            }))?,
+            &SrcRef::New(SrcIn {
+                profile_id: Some(pid),
+                import_ref: Some(format!("fhir:Observation/received-bounds-{writer}")),
+                ..SrcIn::new("fhir_import")
+            }),
+            CommitOptions::new("import"),
+        )
+        .await?;
+    }
+    let current = |writer: &'static str| {
+        let pool = a.rt.pool.clone();
+        let printed = name(writer);
+        async move {
+            let row: Observation = sqlx::query_as(
+                "select * from observation where profile_id = $1 and printed_name = $2 \
+                 and superseded_at is null and status = 'current'",
+            )
+            .bind(pid)
+            .bind(printed)
+            .fetch_one(&pool)
+            .await?;
+            anyhow::Ok(row)
+        }
+    };
+
+    let old = current("http").await?;
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": name("http"), "value": "Negative", "effective_at": "2026-03-01T12:00:00Z", "corrects": old.id}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "http: {out}");
+
+    let old = current("structured").await?;
+    add_manual_observation(
+        &mut conn,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: uid,
+            name: &name("structured"),
+            value: "Negative",
+            unit: None,
+            effective_at: old.preserved_effective_at(),
+            category: None,
+            loinc: None,
+            value_code: None,
+            note: None,
+            corrects: Some(old.id),
+            reason: Some("typo"),
+        },
+    )
+    .await?;
+
+    let old = current("mcp").await?;
+    let listed = mcp_tool(
+        &a,
+        &token,
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": old.id}),
+    )
+    .await?;
+    let queued = mcp_tool(
+        &a,
+        &token,
+        "propose_change",
+        json!({
+            "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+            "target": {"id": old.id, "version": listed["data"]["records"][0]["version"]},
+            "reason": "Synthetic correction", "fields": {"value": "Negative"},
+        }),
+    )
+    .await?;
+    let proposal = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+    let (s, out) = post(&a, "alex", &format!("/review/{proposal}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "mcp: {out}");
+
+    // the request changed the value only: the bounds the source sent stay, and they never judge text
+    for writer in ["http", "structured", "mcp"] {
+        let row = current(writer).await?;
+        assert_eq!(row.value_code.as_deref(), Some("negative"), "{writer}");
+        assert_eq!(
+            (row.ref_low, row.ref_high),
+            (Some(Decimal::from(10)), Some(Decimal::from(20))),
+            "{writer}: the received bounds stay"
+        );
+        assert_eq!(row.interpretation, None, "{writer}: numeric bounds never judge text");
+    }
+    assert_eq!(rederive(&mut conn, Some(pid), None).await?, 0, "rederive agrees");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_explicit_corrected_date_is_stored_even_when_its_instant_matches_the_old_row() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectivePrecision, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    // 2025-06-16T01:00+13:00 is 2025-06-15T12:00Z, the very instant a date-only 2025-06-15 is kept at
+    let old = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": pid, "category": "laboratory", "source_kind": "self_reported",
+            "printed_name": "Synthetic dated", "printed_value": "5", "value_num": "5",
+            "alias_group": "synthetic_dated", "derivation_version": "test",
+            "effective_at": "2025-06-16T01:00:00+13:00",
+        }))?,
+        &SrcRef::New(SrcIn::manual(Some(a.family.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Exact,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    drop(conn);
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic dated", "value": "5", "date": "2025-06-15", "corrects": old.id}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id: Uuid = serde_json::from_value(body["id"].clone())?;
+    let saved = get_observation(&mut *a.rt.pool.acquire().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved"))?;
+    assert_eq!(saved.effective_precision, "date");
+    assert_eq!(saved.local_date().to_string(), "2025-06-15", "the submitted date wins");
+    assert_eq!(saved.fhir["effectiveDateTime"], json!("2025-06-15"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_structured_correction_judges_the_utc_date_an_unspecified_row_stores() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+    use ownhealth_normalize::rederive;
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    sqlx::query("update profile set birth_date = date '2006-03-03' where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    // a legacy row of unspecified precision: readers and rederive see its UTC date
+    let old = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic unspecified band", "printed_value": "60", "value_num": "60",
+            "printed_ref_range": "Children: <40; Adults: <80", "ref_high": "40", "ref_applies": {"age_max": 17},
+            "interpretation": "H", "alias_group": "synthetic_unspecified_band", "derivation_version": "test",
+            "effective_at": "2024-03-01T12:00:00Z",
+        }))?,
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    // moved to 00:30 on the 18th birthday at +01:00, which is still 2 March in UTC: the row keeps its
+    // unspecified precision, so it is stored, and judged, on 2 March (age 17)
+    let saved = add_manual_observation(
+        &mut conn,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: uid,
+            name: "Synthetic unspecified band",
+            value: "61",
+            unit: None,
+            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-03T00:30:00+01:00")?,
+            category: None,
+            loinc: None,
+            value_code: None,
+            note: None,
+            corrects: Some(old.id),
+            reason: Some("moved"),
+        },
+    )
+    .await?;
+    let row = get_observation(&mut conn, saved.id).await?.expect("saved");
+    assert_eq!(row.effective_precision, "unspecified");
+    assert_eq!(row.local_date().to_string(), "2024-03-02");
+    assert_eq!(row.ref_high, Some(Decimal::from(40)), "the children's band of 2 March");
+    assert_eq!(row.ref_applies, Some(json!({"age_max": 17})));
+    assert_eq!(row.interpretation.as_deref(), Some("H"));
+    assert_eq!(
+        rederive(&mut conn, Some(pid), None).await?,
+        0,
+        "rederive agrees with the correction"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn received_bounds_kept_on_a_text_result_assess_nothing() -> R {
+    // CodeRabbit round 5: a received creatinine of 0.9 against unitless bounds 0.6 - 1.2 corrected
+    // to the text `Negative` keeps its received bounds (on the same scale, so the scale check keeps
+    // them), but numeric bounds never assess a text result: the marker stays unassessed, as the
+    // trend leaves the point unassessed
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("profile"))?;
+    let name = "Synthetic received creatinine";
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"resource": {"resourceType": "Patient", "id": "p", "name": [{"text": profile.display_name}]}},
+        {"resource": {
+            "resourceType": "Observation", "id": "text-creatinine", "status": "final",
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                       "code": "laboratory"}]}],
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2160-0"}], "text": name},
+            "subject": {"reference": "Patient/p"},
+            "effectiveDateTime": "2026-03-02T12:00:00+00:00",
+            "valueQuantity": {"value": 0.9},
+            "referenceRange": [{"low": {"value": 0.6}, "high": {"value": 1.2}}],
+        }},
+    ]});
+    let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+    ownhealth_ingest_structured::fhir::import_read(&mut conn, &file, &profile, doc, "synthetic-text", "FHIR").await?;
+    let queued: Option<Uuid> = sqlx::query_scalar(
+        "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
+    )
+    .bind(pid)
+    .fetch_optional(&a.rt.pool)
+    .await?;
+    if let Some(item) = queued {
+        let (s, out) = post(&a, "alex", &format!("/review/{item}/accept"), json!({"edits": {}})).await?;
+        assert_eq!(s, StatusCode::OK, "{out}");
+    }
+    let old = current_by_name(&a, name).await?;
+    let pack = ownhealth_rules::load_pack()?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let marker = |ev: &ownhealth_rules::engine::Evaluation| {
+        ev.markers
+            .iter()
+            .find(|m| m.key == "creatinine")
+            .map(|m| m.status)
+            .unwrap_or("missing")
+    };
+    // the positive control: the number is assessed by the received bounds
+    let ev = ownhealth_rules::engine::evaluate(&mut conn, pid, day, &pack, None, None).await?;
+    assert_eq!(marker(&ev), "ok", "0.9 against 0.6 - 1.2");
+    let saved = add_manual_observation(
+        &mut conn,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: uid,
+            name,
+            value: "Negative",
+            unit: None,
+            effective_at: old.preserved_effective_at(),
+            category: None,
+            loinc: Some("2160-0"),
+            value_code: None,
+            note: None,
+            corrects: Some(old.id),
+            reason: Some("typo"),
+        },
+    )
+    .await?;
+    let row = get_observation(&mut conn, saved.id).await?.expect("saved");
+    assert_eq!(row.value_num, None);
+    assert!(row.ref_low.is_some(), "the received bounds stay stored: {row:?}");
+    assert_eq!(row.alias_group, "creatinine");
+    let ev = ownhealth_rules::engine::evaluate(&mut conn, pid, day, &pack, None, None).await?;
+    assert_eq!(marker(&ev), "nodata", "a text result is not assessed by numeric bounds");
+    Ok(())
+}
+
+#[tokio::test]
+async fn lone_unassessed_result_stays_visible_in_system_glance_and_summary() -> R {
+    use ownhealth_core::access::all_scopes;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Creatinine", "loinc": "2160-0", "unit": "mg/dL", "value": "0.9", "date": "2026-03-02"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let mut conn = a.rt.pool.acquire().await?;
+    let pack = ownhealth_rules::load_pack()?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let ev = ownhealth_rules::engine::evaluate(&mut conn, pid, day, &pack, None, None).await?;
+    let state_body = ownhealth_rules::build_state(&mut conn, pid, day, None).await?;
+
+    // 1. System card: kidney must have newest date set and stay unassessed (not ok, not stale).
+    let kidney_sys = ev.systems.iter().find(|s| s.key == "kidney").expect("kidney system");
+    assert_eq!(
+        kidney_sys.newest,
+        Some(day),
+        "system card must keep newest date for lone unassessed result"
+    );
+    assert_eq!(
+        kidney_sys.status, "nodata",
+        "system card must stay unassessed, not ok or stale"
+    );
+
+    // 2. Glance card: kidney card must include the creatinine marker row and newest date.
+    let glance =
+        ownhealth_rules::glance::build_dashboard(&mut conn, &ev, &state_body, &pack, "en", &all_scopes()).await?;
+    let kidney_card = glance["systems"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["key"] == "kidney"))
+        .expect("kidney glance card");
+    assert_eq!(kidney_card["newest"], json!("2026-03-02"), "{kidney_card}");
+    assert_eq!(kidney_card["status"], json!("nodata"), "{kidney_card}");
+    let markers = kidney_card["markers"].as_array().expect("markers array");
+    let cr_card = markers
+        .iter()
+        .find(|m| m["alias_group"] == "creatinine")
+        .expect("creatinine must remain visible on glance card");
+    assert_eq!(cr_card["status"], json!("nodata"), "{cr_card}");
+
+    // 3. Doctor summary: creatinine must show as Unassessed, never "No data" or "In range".
+    let summary_en = ownhealth_rules::summary::build(
+        &mut conn,
+        pid,
+        &all_scopes(),
+        &ownhealth_rules::summary::Options {
+            lang: "en".into(),
+            specialty: "gp".into(),
+            sensitive_open: false,
+            as_of: day,
+        },
+    )
+    .await?;
+    let cr_sum = summary_en["markers"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|m| m["group"] == "creatinine"))
+        .expect("creatinine in gp summary");
+    assert!(
+        cr_sum.get("not_measured").is_none(),
+        "measured row must not be not_measured: {cr_sum}"
+    );
+    assert_eq!(cr_sum["status"], json!("nodata"), "{cr_sum}");
+    assert_eq!(cr_sum["status_text"], json!("Unassessed"), "{cr_sum}");
+
+    let summary_es = ownhealth_rules::summary::build(
+        &mut conn,
+        pid,
+        &all_scopes(),
+        &ownhealth_rules::summary::Options {
+            lang: "es".into(),
+            specialty: "gp".into(),
+            sensitive_open: false,
+            as_of: day,
+        },
+    )
+    .await?;
+    let cr_sum_es = summary_es["markers"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|m| m["group"] == "creatinine"))
+        .expect("creatinine in es gp summary");
+    assert_eq!(cr_sum_es["status_text"], json!("Sin evaluar"), "{cr_sum_es}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unassessed_markers_never_take_an_assessed_markers_glance_slot() -> R {
+    use ownhealth_core::access::all_scopes;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    // The cardiometabolic card lists ldl_c, lpa, apob, hba1c, glucose and shows three rows. The first
+    // three get a censored reading with no flag (unassessed); HbA1c is out of its printed range.
+    for entry in [
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "<100", "date": "2026-03-02"}),
+        json!({"name": "Lipoprotein (a)", "loinc": "43583-4", "unit": "nmol/L", "value": "<10", "date": "2026-03-02"}),
+        json!({"name": "Apolipoprotein B", "loinc": "1884-6", "unit": "mg/dL", "value": "<50", "date": "2026-03-02"}),
+        json!({"name": "HbA1c", "loinc": "4548-4", "unit": "%", "value": "9.0", "ref_text": "4.0 - 5.6", "date": "2026-03-02"}),
+    ] {
+        let (status, body) = post(&a, "alex", "/profiles/alex/manual-observations", entry).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let mut conn = a.rt.pool.acquire().await?;
+    let pack = ownhealth_rules::load_pack()?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let ev = ownhealth_rules::engine::evaluate(&mut conn, pid, day, &pack, None, None).await?;
+    let state_body = ownhealth_rules::build_state(&mut conn, pid, day, None).await?;
+    let glance =
+        ownhealth_rules::glance::build_dashboard(&mut conn, &ev, &state_body, &pack, "en", &all_scopes()).await?;
+    let card = glance["systems"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["key"] == "cardiometabolic"))
+        .expect("cardiometabolic glance card");
+    assert_eq!(card["status"], json!("out"), "{card}");
+    let groups: Vec<&str> = card["markers"]
+        .as_array()
+        .expect("markers")
+        .iter()
+        .filter_map(|m| m["alias_group"].as_str())
+        .collect();
+    // the out HbA1c the card's status counts is shown; two unassessed rows fill the other slots, in
+    // the pack's order
+    assert_eq!(groups, ["ldl_c", "lpa", "hba1c"], "{card}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn chart_and_engine_agree_on_whitespace_printed_flag_and_group_rule() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+
+    // Earlier row belongs to pack analyte `glucose` (even though its LOINC is an ldl_c code):
+    // must NOT count as a prior comparable exact reading for `ldl_c`.
+    commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Glucose".into(),
+            printed_value: "95".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(Decimal::from(95)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: Some("13457-7".into()),
+            alias_group: "glucose".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::from(95)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: None,
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2025-02-01T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Lone ldl_c row with whitespace-only printed_flag and no bounds/interpretation.
+    commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "LDL cholesterol".into(),
+            printed_value: "110".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: None,
+            printed_flag: Some("   ".into()),
+            value_num: Some(Decimal::from(110)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: Some("13457-7".into()),
+            alias_group: "ldl_c".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::from(110)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: None,
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-02T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let word = ownhealth_rules::status_word(&mut conn, pid, "ldl_c", day).await?;
+    assert_eq!(
+        word, "nodata",
+        "engine must treat whitespace flag and cross-group LOINC as unassessed"
+    );
+
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    let points = trend["points"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("points array"))?;
+    assert_eq!(
+        points.len(),
+        1,
+        "chart must include only the March 2 LDL point: {trend}"
+    );
+    assert_eq!(points[0]["date"], "2026-03-02", "expected March 2 LDL point: {trend}");
+    assert_eq!(
+        points[0]["value"].as_f64(),
+        Some(110.0),
+        "expected LDL value 110: {trend}"
+    );
+    assert_eq!(
+        points[0].get("status"),
+        Some(&Value::Null),
+        "chart must agree with engine on whitespace printed_flag and group rule: {trend}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let sam_uid = a.family.user("sam");
+    let mut conn = a.rt.pool.acquire().await?;
+
+    // Earlier vital-signs glucose (exact, mg/dL, no bounds/flag) + later laboratory glucose.
+    let make = |category: &str, at: &str, val: i64| -> anyhow::Result<ObservationIn> {
+        Ok(ObservationIn {
+            profile_id: pid,
+            category: category.into(),
+            source_kind: "self_reported".into(),
+            printed_name: "Glucose".into(),
+            printed_value: val.to_string(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(Decimal::from(val)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: Some("2345-7".into()),
+            alias_group: "glucose".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::from(val)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: None,
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339(at)?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        })
+    };
+    commit_observation(
+        &mut conn,
+        &make("vital-signs", "2026-03-01T12:00:00Z", 92)?,
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    commit_observation(
+        &mut conn,
+        &make("laboratory", "2026-03-02T12:00:00Z", 95)?,
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    sqlx::query("update profile_grant set role = 'viewer', categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(sam_uid)
+        .bind(pid)
+        .bind(&["read:labs"][..])
+        .execute(&mut *conn)
+        .await?;
+    drop(conn);
+
+    // read:labs-only caller must not infer the hidden vital-signs prior through status.
+    let (status, labs_trend) = get(&a, "sam", "/profiles/alex/trend?code=glucose").await?;
+    assert_eq!(status, StatusCode::OK, "{labs_trend}");
+    let pts = labs_trend["points"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("points array"))?;
+    assert_eq!(pts.len(), 1, "only lab point should appear: {labs_trend}");
+    // the one point is the laboratory reading, not the hidden vital sign
+    assert_eq!(pts[0]["date"], json!("2026-03-02"), "{labs_trend}");
+    assert_eq!(pts[0]["value"], json!(95.0), "{labs_trend}");
+    assert_eq!(
+        pts[0].get("status"),
+        Some(&Value::Null),
+        "vital-signs prior must not turn lab point from unassessed to ok: {labs_trend}"
+    );
+
+    // Full-access caller sees both readings and gets ok on the second point.
+    let (status_full, full_trend) = get(&a, "alex", "/profiles/alex/trend?code=glucose").await?;
+    assert_eq!(status_full, StatusCode::OK, "{full_trend}");
+    let full_pts = full_trend["points"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("full points array"))?;
+    assert_eq!(full_pts.len(), 2, "full caller sees both points: {full_trend}");
+    assert_eq!(
+        full_pts[1]["status"], "ok",
+        "authorized prior should qualify: {full_trend}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_correction_surfaces_failed_range_check_as_warning() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectivePrecision, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    sqlx::query("update profile set sex_at_birth = null where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let orig = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic sexed marker".into(),
+            printed_value: "18".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: Some("Men: 10 - 20; Women: 15 - 25".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(18)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::from(10)),
+            ref_high: Some(Decimal::from(20)),
+            ref_applies: Some(json!({"sex": "male"})),
+            ref_basis: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_sexed_marker".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::from(18)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2025-06-15T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    drop(conn);
+
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic sexed marker",
+            "value": "19",
+            "unit": "mg/dL",
+            "effective_at": "2025-06-15",
+            "corrects": orig.id,
+            "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let warnings = body["warnings"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected warnings array in {body}"))?;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["reason"] == "range_parse" && w["ok"] == false),
+        "expected range_parse warning: {body}"
+    );
+    let new_id: Uuid = body["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("id string"))?
+        .parse()?;
+    let saved = get_observation(&mut *a.rt.pool.acquire().await?, new_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved observation"))?;
+    assert_eq!(saved.ref_low, Some(Decimal::from(10)));
+    assert_eq!(saved.ref_high, Some(Decimal::from(20)));
+    Ok(())
+}
+
+// ------------------------------------------------------------- the fixpoint ----
+
+/// A writer that corrects a stored lab row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fixer {
+    Http,
+    Structured,
+    Mcp,
+}
+
+/// How the first row of a case is written.
+enum Seed {
+    /// read from a printed report through the PDF normalizer, on a document in `lang`
+    Printed {
+        lang: &'static str,
+        range: &'static str,
+        value: &'static str,
+        unit: Option<&'static str>,
+    },
+    /// a FHIR Observation with the resource language, range text and bounds it sends
+    Received {
+        language: Option<&'static str>,
+        range: Option<&'static str>,
+        low: Option<i64>,
+        high: Option<i64>,
+        value: &'static str,
+        unit: Option<&'static str>,
+    },
+    /// a FHIR Observation with these `referenceRange` entries as sent (endpoint units, ages, sexes)
+    /// and, when given, this `effectiveDateTime` instead of the case's instant (a date-only one)
+    Fhir {
+        references: Value,
+        effective: Option<&'static str>,
+        value: &'static str,
+        unit: Option<&'static str>,
+        /// the UCUM code the value is sent with (its `unit` is then only the display)
+        code: Option<&'static str>,
+        /// the `interpretation` code the source sends with the value
+        interpretation: Option<&'static str>,
+    },
+    /// rows an agent proposed from a report (`propose` kind `observations`), accepted from the queue
+    McpProposal {
+        range: &'static str,
+        value: &'static str,
+        unit: Option<&'static str>,
+    },
+    /// a result an agent proposed with `propose_change` op `add`, accepted from the queue
+    McpAdd {
+        value: &'static str,
+        unit: Option<&'static str>,
+    },
+    /// typed by hand over HTTP with a range
+    Typed {
+        range: &'static str,
+        value: &'static str,
+        unit: Option<&'static str>,
+    },
+}
+
+/// How a printed seed reaches the store: committed as an import commits it, accepted from the review
+/// queue with these edits, or accepted as an amended report (with these edits) of a committed row.
+enum Via {
+    Commit,
+    Queue(Value),
+    Amended(Value),
+    /// these edits are refused (400) on the queue, then the row is accepted as it came
+    QueueRefused(Value),
+    /// these edits are refused (400) on the amended report, then it is accepted as it came
+    AmendedRefused(Value),
+    /// committed, then stored as before migration 1394: its basis is cleared
+    Legacy,
+}
+
+/// One correction. `fixer` overrides the writer under test (a typed range is HTTP only).
+struct Fix {
+    fixer: Option<Fixer>,
+    sex: Option<&'static str>,
+    value: &'static str,
+    unit: Option<&'static str>,
+    at: Option<&'static str>,
+    ref_high: Option<i64>,
+    /// the stored flag and high bound after this step, when the case pins them
+    want_flag: Option<Option<&'static str>>,
+    want_high: Option<Option<i64>>,
+}
+
+const FIX: Fix = Fix {
+    fixer: None,
+    sex: None,
+    value: "",
+    unit: None,
+    at: None,
+    ref_high: None,
+    want_flag: None,
+    want_high: None,
+};
+
+struct FixpointCase {
+    label: &'static str,
+    sex: &'static str,
+    seed: Seed,
+    via: Via,
+    at: &'static str,
+    seed_flag: Option<Option<&'static str>>,
+    /// the birth date when not 2008-12-07
+    born: Option<&'static str>,
+    /// what else the seeded row must hold
+    check: Option<fn(&ownhealth_core::observations::Observation) -> Option<String>>,
+    fixes: [Fix; 2],
+}
+
+/// 17 on 2026-12-06, 18 on 2026-12-07 (born 2008-12-07)
+const AT17: &str = "2026-12-06T12:00:00+00:00";
+const AT18: &str = "2026-12-07T12:00:00+00:00";
+
+fn fixpoint_cases() -> Vec<FixpointCase> {
+    let es_ul = || Seed::Printed {
+        lang: "es",
+        range: "Niños: <1234; Adultos: <2.234",
+        value: "1000",
+        unit: Some("/uL"),
+    };
+    let adult_band = || Seed::Printed {
+        lang: "en",
+        range: "Children: <40; Adults: <80",
+        value: "50",
+        unit: None,
+    };
+    let spanish_fhir = |language: Option<&'static str>| Seed::Received {
+        language,
+        range: Some("Niños: <1.234; Adultos: <2.234"),
+        low: None,
+        high: None,
+        value: "1000",
+        unit: Some("/uL"),
+    };
+    vec![
+        FixpointCase {
+            // the unit is cleared on the 18th birthday, then `/uL` is restored (Gemini recheck 2)
+            label: "es_unit_cleared_then_restored",
+            sex: "female",
+            seed: es_ul(),
+            via: Via::Commit,
+            at: AT17,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "1000",
+                    unit: None,
+                    at: Some(AT18),
+                    ..FIX
+                },
+                Fix {
+                    value: "1000",
+                    unit: Some("/uL"),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a value on the 10^3 scale reads the range as /uL does, so no /uL cutoff judges it; with
+            // the unit cleared the range reads again with no unit (`<2.234` is 2.234)
+            label: "es_value_on_another_scale",
+            sex: "female",
+            seed: es_ul(),
+            via: Via::Commit,
+            at: AT17,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "3.0",
+                    unit: Some("10^3/uL"),
+                    at: Some(AT18),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "3.0",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a mg/dL range with the unit cleared and a value of another scale, then mg/dL again
+            label: "en_mgdl_cleared_other_scale",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "70 - 100",
+                value: "180",
+                unit: Some("mg/dL"),
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "10.0",
+                    unit: None,
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "180",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a Spanish report with no unit, corrected to `/uL` on the 18th birthday (CodeRabbit round 3)
+            label: "es_unitless_report_gets_ul",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "es",
+                range: "Niños: <1234; Adultos: <2.234",
+                value: "1000",
+                unit: None,
+            },
+            via: Via::Commit,
+            at: AT17,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "1500",
+                    unit: Some("/uL"),
+                    at: Some(AT18),
+                    ..FIX
+                },
+                Fix {
+                    value: "1500",
+                    unit: Some("/uL"),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a Spanish FHIR resource with a text-only range: `<2.234` is 2234 per µL
+            label: "fhir_spanish_range_text",
+            sex: "female",
+            seed: spanish_fhir(Some("es")),
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "1001",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "3000",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // the same resource without a language reads as English: `<2.234` is 2.234
+            label: "fhir_no_language",
+            sex: "female",
+            seed: spanish_fhir(None),
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "1001",
+                    unit: Some("/uL"),
+                    ..FIX
+                },
+                Fix {
+                    value: "1",
+                    unit: Some("/uL"),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // inverted received bounds never judge; the printed range does (CodeRabbit round 3)
+            label: "fhir_inverted_bounds",
+            sex: "female",
+            seed: Seed::Received {
+                language: None,
+                range: Some("10 - 20"),
+                low: Some(80),
+                high: Some(30),
+                value: "15",
+                unit: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "25",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "Negative",
+                    unit: None,
+                    want_flag: Some(None),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a hand-typed bound over received ones is typed: text drops it (CodeRabbit round 3)
+            label: "typed_over_received_then_text",
+            sex: "female",
+            seed: Seed::Received {
+                language: None,
+                range: Some("10 - 20"),
+                low: Some(10),
+                high: Some(20),
+                value: "15",
+                unit: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    fixer: Some(Fixer::Http),
+                    value: "15",
+                    ref_high: Some(25),
+                    want_high: Some(Some(25)),
+                    ..FIX
+                },
+                Fix {
+                    value: "Negative",
+                    unit: None,
+                    want_high: Some(None),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a number to text across the 18th birthday, then a number again
+            label: "text_band_across_age",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "Children: <40; Adults: Negative",
+                value: "50",
+                unit: None,
+            },
+            via: Via::Commit,
+            at: AT17,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "Negative",
+                    unit: None,
+                    at: Some(AT18),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "51",
+                    unit: None,
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // the sex is corrected, then the row is corrected on its own date (Gemini recheck 2)
+            label: "sex_change_same_date",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "Women: <150; Men: <170",
+                value: "160",
+                unit: None,
+            },
+            via: Via::Commit,
+            at: "2026-03-01T10:00:00+00:00",
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    sex: Some("male"),
+                    value: "160",
+                    unit: None,
+                    at: Some("2026-03-01T11:00:00+00:00"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "175",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a reviewer moves a queued row past the 18th birthday (pre-existing: never judged again)
+            label: "queued_edit_crosses_age",
+            sex: "female",
+            seed: adult_band(),
+            via: Via::Queue(json!({"effective_at": AT18})),
+            at: AT17,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "60",
+                    unit: None,
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // an amended report accepted with a new value on the 18th birthday
+            label: "amended_edit_crosses_age",
+            sex: "female",
+            seed: adult_band(),
+            via: Via::Amended(json!({"effective_at": AT18, "printed_value": "55", "value_num": "55"})),
+            at: AT17,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "60",
+                    unit: None,
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a range typed for mg/dL never judges mmol/L; mg/dL again reads it again
+            label: "typed_range_unit_changed",
+            sex: "female",
+            seed: Seed::Typed {
+                range: "70 - 100",
+                value: "120",
+                unit: Some("mg/dL"),
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "6.5",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            label: "same_date_english",
+            sex: "female",
+            seed: adult_band(),
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "70",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // an amended report accepted with a unit and a bound the reviewer typed: the bound is a
+            // typed range for that unit, never dropped (CodeRabbit round 4)
+            label: "amended_edit_types_unit_and_bound",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "< 2000",
+                value: "1000",
+                unit: None,
+            },
+            via: Via::Amended(json!({"printed_unit": "/uL", "ref_high": "1234"})),
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "1500",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("H")),
+                    want_high: Some(Some(1234)),
+                    ..FIX
+                },
+                Fix {
+                    value: "1500",
+                    unit: None,
+                    want_flag: Some(None),
+                    want_high: Some(None),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // the unit cleared at 17: only the adults' cutoff reads differently with no unit, so the
+            // children's band, which applies, gives no reading and the row is unassessed; at 18 the
+            // adults' band applies and is read again (CodeRabbit round 4)
+            label: "es_unit_cleared_while_its_band_reads_the_same",
+            sex: "female",
+            seed: es_ul(),
+            via: Via::Commit,
+            at: AT17,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "1000",
+                    unit: None,
+                    want_flag: Some(None),
+                    want_high: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "1000",
+                    unit: None,
+                    at: Some(AT18),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // the children's `/uL` cutoff 2234 is also the adults' cutoff with no unit: clearing the
+            // unit at 17 picks the children's 2.234, never keeps 2234 (CodeRabbit round 4)
+            label: "es_child_cutoff_equals_another_band_on_the_new_scale",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "es",
+                range: "Niños: <2.234; Adultos: <2234",
+                value: "1000",
+                unit: Some("/uL"),
+            },
+            via: Via::Commit,
+            at: AT17,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "1000",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "1000",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("N")),
+                    want_high: Some(Some(2234)),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // FHIR endpoints are inclusive: a received upper bound of 5 with no text never becomes
+            // a strict `< 5` (CodeRabbit round 4)
+            label: "fhir_received_bounds_are_inclusive",
+            sex: "female",
+            seed: Seed::Received {
+                language: None,
+                range: None,
+                low: None,
+                high: Some(5),
+                value: "5",
+                unit: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "5",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "6",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // bounds sent in mmol/L for a value in mg/dL never judge it; a value in mmol/L is
+            // judged by them (CodeRabbit round 4)
+            label: "fhir_bounds_in_another_unit",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{
+                    "low": {"value": 3.9, "unit": "mmol/L"},
+                    "high": {"value": 5.6, "unit": "mmol/L"},
+                    "text": "70 - 100",
+                }]),
+                effective: None,
+                value: "90",
+                unit: Some("mg/dL"),
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(None),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "120",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "6",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // several FHIR ranges with structured ages: the adults' range is picked at 18 and stored
+            // with its applicability; received bounds are never picked again (CodeRabbit round 4)
+            label: "fhir_structured_age_ranges",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([
+                    {"high": {"value": 40}, "age": {"high": {"value": 17, "unit": "a"}}},
+                    {"high": {"value": 80}, "age": {"low": {"value": 18, "unit": "a"}}},
+                ]),
+                effective: None,
+                value: "60",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "85",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    want_high: Some(Some(80)),
+                    ..FIX
+                },
+                Fix {
+                    value: "60",
+                    unit: None,
+                    at: Some(AT17),
+                    want_flag: Some(Some("N")),
+                    want_high: Some(Some(80)),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a date-only FHIR result accepted with the same instant at another offset keeps its
+            // date, the 18th birthday (CodeRabbit round 4)
+            label: "fhir_date_only_same_instant_edit",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{"text": "Children: <40; Adults: <80"}]),
+                effective: Some("2026-12-07"),
+                value: "50",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Queue(json!({"effective_at": "2026-12-06T19:00:00-05:00"})),
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: Some(|row| {
+                (row.precision() != ownhealth_core::observations::EffectivePrecision::Date
+                    || row.fhir["effectiveDateTime"] != "2026-12-07")
+                    .then(|| {
+                        format!(
+                            "date-only edit: precision {}, effectiveDateTime {}",
+                            row.effective_precision, row.fhir["effectiveDateTime"]
+                        )
+                    })
+            }),
+            fixes: [
+                Fix {
+                    value: "50",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // `<2.234; <2234` in a Spanish `/uL` report is one cutoff, 2234; with the unit cleared it
+            // reads as two unlabelled bands that disagree, so no band applies and no cutoff is kept
+            // from the reading before (CodeRabbit round 5)
+            label: "es_ambiguous_reread_keeps_no_cutoff",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "es",
+                range: "<2.234; <2234",
+                value: "1000",
+                unit: Some("/uL"),
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "1000",
+                    unit: None,
+                    want_flag: Some(None),
+                    want_high: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "3000",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        // ---- round 5: the unit identity of a value and of each bound (CodeRabbit round 5)
+        FixpointCase {
+            // the value is sent with a display the parser cannot read and a UCUM code it can: the
+            // code is the unit, so bounds in mg/dL judge it
+            label: "fhir_display_unit_with_ucum_code",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{
+                    "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                    "high": {"value": 100, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                }]),
+                effective: None,
+                value: "120",
+                unit: Some("milligram per decilitre"),
+                code: Some("mg/dL"),
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: Some(|row| {
+                (row.ref_high != Some(rust_decimal::Decimal::from(100)))
+                    .then(|| format!("ucum-coded bounds: ref_high {:?}", row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "6",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // the two endpoints are on two scales: no numeric bound is read, the range text judges
+            label: "fhir_endpoints_on_two_scales",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{
+                    "low": {"value": 3.9, "unit": "mmol/L"},
+                    "high": {"value": 100, "unit": "mg/dL"},
+                    "text": "70 - 100",
+                }]),
+                effective: None,
+                value: "120",
+                unit: Some("mg/dL"),
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: Some(|row| {
+                (row.ref_low == Some(rust_decimal::Decimal::new(39, 1)))
+                    .then(|| "a mmol/L endpoint was stored for a mg/dL value".to_string())
+            }),
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "50",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("L")),
+                    ..FIX
+                },
+            ],
+        },
+        // ---- round 5: typed review edits (Gemini recheck 3, CodeRabbit round 5)
+        FixpointCase {
+            // a reviewer names only the UCUM code: it is the row's unit, never overwritten
+            label: "queue_ucum_only_edit",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "70 - 100",
+                value: "120",
+                unit: None,
+            },
+            via: Via::Queue(json!({"unit_ucum": "mg/dL"})),
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: Some(|row| {
+                (row.unit_ucum.as_deref() != Some("mg/dL") || row.printed_unit.as_deref() != Some("mg/dL")).then(|| {
+                    format!(
+                        "ucum-only edit: unit_ucum {:?}, printed_unit {:?}",
+                        row.unit_ucum, row.printed_unit
+                    )
+                })
+            }),
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "6",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a reviewer corrects the printed range on the queue: 55 against 70 - 100 is L, never
+            // the H of the range it replaced (Gemini recheck 3)
+            label: "queue_printed_range_edit",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "< 50",
+                value: "55",
+                unit: None,
+            },
+            via: Via::Queue(json!({"printed_ref_range": "70 - 100"})),
+            at: AT18,
+            seed_flag: Some(Some("L")),
+            born: None,
+            check: Some(|row| {
+                (row.ref_low != Some(rust_decimal::Decimal::from(70))
+                    || row.ref_high != Some(rust_decimal::Decimal::from(100)))
+                .then(|| format!("edited range: bounds {:?} - {:?}", row.ref_low, row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "120",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    want_high: Some(Some(100)),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            label: "amended_printed_range_edit",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "< 50",
+                value: "55",
+                unit: None,
+            },
+            via: Via::Amended(json!({"printed_ref_range": "70 - 100"})),
+            at: AT18,
+            seed_flag: Some(Some("L")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "120",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    want_high: Some(Some(100)),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a reviewer reads the unit off the report: the range printed beside it is in that unit
+            label: "amended_unit_only_edit",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "70 - 100",
+                value: "120",
+                unit: None,
+            },
+            via: Via::Amended(json!({"printed_unit": "mg/dL"})),
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: Some(|row| {
+                (row.basis().and_then(|b| b.unit.as_deref()) != Some("mg/dL"))
+                    .then(|| format!("unit-only edit: basis {:?}", row.basis()))
+            }),
+            fixes: [
+                Fix {
+                    value: "6",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // an exact result moved to another offset at the same instant keeps the reviewer's offset
+            // (CodeRabbit round 5)
+            label: "queue_offset_only_edit",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{"text": "Children: <40; Adults: <80"}]),
+                effective: Some("2026-12-07T12:00:00+00:00"),
+                value: "50",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Queue(json!({"effective_at": "2026-12-07T13:00:00+01:00"})),
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: Some(|row| {
+                (row.precision() != ownhealth_core::observations::EffectivePrecision::Exact
+                    || row.effective_offset_minutes != Some(60))
+                .then(|| {
+                    format!(
+                        "offset-only edit: precision {}, offset {:?}",
+                        row.effective_precision, row.effective_offset_minutes
+                    )
+                })
+            }),
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "50",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // the range basis is not an edit a reviewer can make: 400, then the row as it came
+            label: "queue_ref_basis_refused",
+            sex: "female",
+            seed: adult_band(),
+            via: Via::QueueRefused(json!({"ref_basis": {"source": "typed", "unit": "mg/dL", "lang": "es"}})),
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "70",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            label: "amended_internal_columns_refused",
+            sex: "female",
+            seed: adult_band(),
+            via: Via::AmendedRefused(json!({"ref_basis": null, "interpretation": "H", "ref_applies": {}})),
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "70",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        // ---- round 5: ages in months (CodeRabbit round 5)
+        FixpointCase {
+            // nine months old: the 6 - 12 month range applies, never the 0 - 6 month one
+            label: "fhir_age_bands_in_months",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([
+                    {"high": {"value": 40}, "age": {"high": {"value": 6, "unit": "mo", "system": "http://unitsofmeasure.org", "code": "mo"}}},
+                    {"high": {"value": 80}, "age": {
+                        "low": {"value": 6, "unit": "mo", "system": "http://unitsofmeasure.org", "code": "mo"},
+                        "high": {"value": 12, "unit": "mo", "system": "http://unitsofmeasure.org", "code": "mo"},
+                    }},
+                ]),
+                effective: None,
+                value: "60",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: "2026-10-01T12:00:00+00:00",
+            seed_flag: Some(Some("N")),
+            born: Some("2026-01-01"),
+            check: Some(|row| {
+                (row.ref_high != Some(rust_decimal::Decimal::from(80)))
+                    .then(|| format!("months band: ref_high {:?}", row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "85",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    want_high: Some(Some(80)),
+                    ..FIX
+                },
+                Fix {
+                    value: "60",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    want_high: Some(Some(80)),
+                    ..FIX
+                },
+            ],
+        },
+        // ---- round 5: more writers, regional language tags, titres and comparators (Gemini recheck 3)
+        FixpointCase {
+            label: "fhir_regional_language_tag",
+            sex: "female",
+            seed: spanish_fhir(Some("es-419")),
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "1001",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "3000",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            label: "printed_regional_language_tag",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "es-ES",
+                range: "Niños: <1234; Adultos: <2.234",
+                value: "1000",
+                unit: Some("/uL"),
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "3000",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "1000",
+                    unit: None,
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            label: "printed_titre",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "< 1:40",
+                value: "1:80",
+                unit: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: None,
+            born: None,
+            check: None,
+            // the MCP tools take no titre (`bad_input`), so the titre corrections are typed by hand
+            fixes: [
+                Fix {
+                    fixer: Some(Fixer::Structured),
+                    value: "1:20",
+                    unit: None,
+                    ..FIX
+                },
+                Fix {
+                    fixer: Some(Fixer::Http),
+                    value: "1:160",
+                    unit: None,
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            label: "printed_comparator_value",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "< 10",
+                value: "<5",
+                unit: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: ">20",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "<5",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            label: "mcp_proposal_accept",
+            sex: "female",
+            seed: Seed::McpProposal {
+                range: "70 - 100",
+                value: "120",
+                unit: Some("mg/dL"),
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "6",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            label: "mcp_fresh_add",
+            sex: "female",
+            seed: Seed::McpAdd {
+                value: "120",
+                unit: Some("mg/dL"),
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: None,
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    ..FIX
+                },
+                Fix {
+                    value: "6",
+                    unit: Some("mmol/L"),
+                    ..FIX
+                },
+            ],
+        },
+        // ---- round 6: exact ages, results dated before birth, legacy rows, derived FHIR (Gemini recheck 4)
+        FixpointCase {
+            // day 28 of life: `0–28 d` and `>= 29 d` meet exactly at day 28
+            label: "fhir_neonatal_day_28",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([
+                    {"high": {"value": 10}, "age": {"high": {"value": 28, "unit": "d", "system": "http://unitsofmeasure.org", "code": "d"}}},
+                    {"high": {"value": 20}, "age": {"low": {"value": 29, "unit": "d", "system": "http://unitsofmeasure.org", "code": "d"}}},
+                ]),
+                effective: None,
+                value: "15",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: "2026-02-28T12:00:00+00:00",
+            seed_flag: Some(Some("H")),
+            born: Some("2026-01-31"),
+            check: Some(|row| {
+                (row.ref_high != Some(rust_decimal::Decimal::from(10)))
+                    .then(|| format!("day 28: ref_high {:?}", row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "8",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    want_high: Some(Some(10)),
+                    ..FIX
+                },
+                Fix {
+                    value: "15",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    want_high: Some(Some(10)),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // day 14 of life against a band given in weeks: `<= 2 wk` holds on day 14
+            label: "fhir_neonatal_weeks",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([
+                    {"high": {"value": 10}, "age": {"high": {"value": 2, "unit": "wk", "system": "http://unitsofmeasure.org", "code": "wk"}}},
+                    {"high": {"value": 20}, "age": {"low": {"value": 15, "unit": "d", "system": "http://unitsofmeasure.org", "code": "d"}}},
+                ]),
+                effective: None,
+                value: "15",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: "2026-01-15T12:00:00+00:00",
+            seed_flag: Some(Some("H")),
+            born: Some("2026-01-01"),
+            check: Some(|row| {
+                (row.ref_high != Some(rust_decimal::Decimal::from(10)))
+                    .then(|| format!("day 14: ref_high {:?}", row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "8",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    want_high: Some(Some(10)),
+                    ..FIX
+                },
+                Fix {
+                    value: "15",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    want_high: Some(Some(10)),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // the birth date is after the result's date: the age is unknown, so no age band applies
+            label: "printed_result_before_birth",
+            sex: "female",
+            seed: adult_band(),
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(None),
+            born: Some("2027-01-01"),
+            check: Some(|row| {
+                (row.ref_high.is_some() || row.ref_low.is_some())
+                    .then(|| format!("before birth: bounds {:?} - {:?}", row.ref_low, row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "55",
+                    unit: None,
+                    want_flag: Some(None),
+                    want_high: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "30",
+                    unit: None,
+                    want_flag: Some(None),
+                    want_high: Some(None),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // stored before migration 1394 (no basis), sent with a display unit that is not its UCUM
+            // code: rederive reads its unit as every writer does and keeps its flag
+            label: "fhir_legacy_display_unit_with_ucum_code",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{
+                    "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                    "high": {"value": 100, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                }]),
+                effective: None,
+                value: "120",
+                unit: Some("milligram per decilitre"),
+                code: Some("mg/dL"),
+                interpretation: None,
+            },
+            via: Via::Legacy,
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "120",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a FHIR candidate sent with its own flag, accepted with an edited range: the stored
+            // resource carries the flag the row is judged with, not the one received
+            label: "fhir_queue_range_edit_with_received_flag",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{"text": "Children: <40; Adults: <80"}]),
+                effective: None,
+                value: "50",
+                unit: None,
+                code: None,
+                interpretation: Some("H"),
+            },
+            via: Via::Queue(json!({"printed_ref_range": "70 - 100"})),
+            at: AT18,
+            seed_flag: Some(Some("L")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "120",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // received bounds sent with no unit stay unitless when the value is corrected to a unit
+            label: "fhir_unitless_bounds_unit_correction",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{"low": {"value": 0.6}, "high": {"value": 1.2}}]),
+                effective: None,
+                value: "0.9",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "0.9",
+                    unit: Some("mg/dL"),
+                    ..FIX
+                },
+                Fix {
+                    value: "1.5",
+                    unit: Some("mg/dL"),
+                    ..FIX
+                },
+            ],
+        },
+    ]
+}
+
+/// The stored row is the row rederive stores: rederive changes nothing. On a change, what it changed.
+async fn fixpoint_failure(a: &App, pid: Uuid, what: &str) -> anyhow::Result<Option<String>> {
+    let mut conn = a.rt.pool.acquire().await?;
+    let changed = ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let diff: Option<Value> = sqlx::query_scalar(
+        "select payload->'rows' from review_item where profile_id = $1 and kind = 'rederive_diff' \
+         order by created_at desc limit 1",
+    )
+    .bind(pid)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let changes: Vec<Value> = diff
+        .and_then(|d| d.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r["changed"].clone())
+        .collect();
+    Ok(Some(format!(
+        "{what}: rederive changed {changed} row(s): {}",
+        Value::Array(changes)
+    )))
+}
+
+const FIXPOINT_NAME: &str = "Synthetic fixpoint";
+
+async fn fixpoint_row(a: &App, pid: Uuid) -> anyhow::Result<ownhealth_core::observations::Observation> {
+    Ok(sqlx::query_as(
+        "select * from observation where profile_id = $1 and printed_name = $2 \
+         and superseded_at is null and status = 'current'",
+    )
+    .bind(pid)
+    .bind(FIXPOINT_NAME)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+/// Accept review item `item` the way `via` says: with its edits, or after its refused edits are
+/// answered 400 (an internal column, or a key a reviewer cannot set), with none.
+async fn fixpoint_accept(a: &App, item: Uuid, via: &Via, what: &str) -> R {
+    let path = format!("/review/{item}/accept");
+    let edits = match via {
+        Via::Commit | Via::Legacy => json!({}),
+        Via::Queue(e) | Via::Amended(e) => e.clone(),
+        Via::QueueRefused(refused) | Via::AmendedRefused(refused) => {
+            let (s, out) = post(a, "alex", &path, json!({"edits": refused})).await?;
+            anyhow::ensure!(
+                s == StatusCode::BAD_REQUEST && out["detail"]["code"] == "bad_request",
+                "{what}: refused edits answered {s}: {out}"
+            );
+            json!({})
+        }
+    };
+    let (s, out) = post(a, "alex", &path, json!({"edits": edits})).await?;
+    anyhow::ensure!(s == StatusCode::OK, "{what}: {out}");
+    Ok(())
+}
+
+async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> anyhow::Result<()> {
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::review::{ReviewItemIn, RouteFact, create_item, route_fact};
+
+    let at = chrono::DateTime::parse_from_rfc3339(tc.at)?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let document = |language: Option<&'static str>, mime: &'static str| {
+        let pool = a.rt.pool.clone();
+        let household = a.family.household_id;
+        async move {
+            let id: Uuid = sqlx::query_scalar(
+                "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, language) \
+                 values ($1, $2, $3, 'synthetic', $4, 10, $5) returning id",
+            )
+            .bind(household)
+            .bind(pid)
+            .bind(Uuid::new_v4().as_bytes().repeat(2))
+            .bind(mime)
+            .bind(language)
+            .fetch_one(&pool)
+            .await?;
+            anyhow::Ok(id)
+        }
+    };
+    match &tc.seed {
+        Seed::Printed {
+            lang,
+            range,
+            value,
+            unit,
+        } => {
+            let doc = document(Some(lang), "application/pdf").await?;
+            let normalized = ownhealth_normalize::normalize_pdf_row(
+                &mut conn,
+                &ownhealth_normalize::RowIn {
+                    profile_id: pid,
+                    printed_name: FIXPOINT_NAME,
+                    printed_value: value,
+                    printed_unit: *unit,
+                    printed_range: Some(range),
+                    printed_flag: None,
+                    timing: EffectiveTiming::unspecified(at),
+                    lang,
+                    specimen: None,
+                    provider: None,
+                    loinc: None,
+                    method: None,
+                    document_id: Some(doc),
+                },
+            )
+            .await?;
+            let mut obs = normalized.observation;
+            obs.document_id = Some(doc);
+            obs.report_key = Some(format!("synthetic-{doc}"));
+            let src = SrcIn {
+                profile_id: Some(pid),
+                document_id: Some(doc),
+                page_no: Some(1),
+                bbox: Some([0.0, 0.0, 1.0, 1.0]),
+                ..SrcIn::new("document_region")
+            };
+            match &tc.via {
+                Via::Commit | Via::Legacy => {
+                    commit_observation(&mut conn, &obs, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+                }
+                Via::Queue(_) | Via::QueueRefused(_) => {
+                    let routed = route_fact(
+                        &mut conn,
+                        RouteFact {
+                            threshold: 2.0,
+                            ..RouteFact::new(&obs, &src, &normalized.checks, 1.0, "template_text", "matched")
+                        },
+                    )
+                    .await?;
+                    let item = routed.review_item_id.ok_or_else(|| anyhow::anyhow!("not queued"))?;
+                    fixpoint_accept(a, item, &tc.via, "queued accept").await?;
+                }
+                Via::Amended(_) | Via::AmendedRefused(_) => {
+                    let old =
+                        commit_observation(&mut conn, &obs, &SrcRef::New(src.clone()), CommitOptions::new("auto"))
+                            .await?;
+                    let item = create_item(
+                        &mut conn,
+                        &ReviewItemIn {
+                            kind: "amended_report".into(),
+                            household_id: Some(a.family.household_id),
+                            profile_id: Some(pid),
+                            payload: json!({
+                                "observation": serde_json::to_value(&obs)?,
+                                "src": serde_json::to_value(&src)?,
+                                "checks": [],
+                                "old_observation_id": old.id.to_string(),
+                                "provisional": false,
+                            }),
+                            reasons: vec!["amended_value".into()],
+                            document_id: obs.document_id,
+                            observation_id: Some(old.id),
+                            ..ReviewItemIn::default()
+                        },
+                    )
+                    .await?;
+                    fixpoint_accept(a, item, &tc.via, "amended accept").await?;
+                }
+            }
+        }
+        Seed::Received { .. } | Seed::Fhir { .. } => {
+            let (language, references, effective, value, unit, code, interpretation) = match &tc.seed {
+                Seed::Received {
+                    language,
+                    range,
+                    low,
+                    high,
+                    value,
+                    unit,
+                } => {
+                    let mut reference = json!({});
+                    if let Some(t) = range {
+                        reference["text"] = json!(t);
+                    }
+                    if let Some(l) = low {
+                        reference["low"] = json!({"value": l});
+                    }
+                    if let Some(h) = high {
+                        reference["high"] = json!({"value": h});
+                    }
+                    (*language, json!([reference]), tc.at, value, unit, &None, &None)
+                }
+                Seed::Fhir {
+                    references,
+                    effective,
+                    value,
+                    unit,
+                    code,
+                    interpretation,
+                } => (
+                    None,
+                    references.clone(),
+                    effective.unwrap_or(tc.at),
+                    value,
+                    unit,
+                    code,
+                    interpretation,
+                ),
+                _ => unreachable!("a FHIR seed"),
+            };
+            let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("profile"))?;
+            let mut resource = json!({
+                "resourceType": "Observation", "id": "synthetic-fixpoint", "status": "final",
+                "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                           "code": "laboratory"}]}],
+                "code": {"text": FIXPOINT_NAME},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": effective,
+                "referenceRange": references,
+            });
+            match value.parse::<f64>() {
+                Ok(v) => {
+                    let mut q = json!({"value": v});
+                    if let Some(u) = unit {
+                        q["unit"] = json!(u);
+                    }
+                    if let Some(c) = code {
+                        q["system"] = json!("http://unitsofmeasure.org");
+                        q["code"] = json!(c);
+                    }
+                    resource["valueQuantity"] = q;
+                }
+                Err(_) => resource["valueString"] = json!(value),
+            }
+            if let Some(l) = language {
+                resource["language"] = json!(l);
+            }
+            if let Some(i) = interpretation {
+                resource["interpretation"] = json!([{"coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": i,
+                }]}]);
+            }
+            let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+                {"resource": {"resourceType": "Patient", "id": "alex-rivera", "name": [{"text": profile.display_name}],
+                              "birthDate": tc.born.unwrap_or("2008-12-07")}},
+                {"resource": resource},
+            ]});
+            let doc = document(None, "application/fhir+json").await?;
+            let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+            ownhealth_ingest_structured::fhir::import_read(
+                &mut conn,
+                &file,
+                &profile,
+                doc,
+                "synthetic-fixpoint",
+                "FHIR",
+            )
+            .await?;
+            let queued: Option<Uuid> = sqlx::query_scalar(
+                "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
+            )
+            .bind(pid)
+            .fetch_optional(&a.rt.pool)
+            .await?;
+            match (queued, &tc.via) {
+                (Some(item), via) => fixpoint_accept(a, item, via, "fhir accept").await?,
+                (None, Via::Commit | Via::Legacy) => {}
+                (None, _) => anyhow::bail!("the FHIR seed was not queued, so its edits never applied"),
+            }
+        }
+        Seed::McpProposal { range, value, unit } => {
+            use ownhealth_core::review::{ReviewItemIn, create_item};
+            let item = create_item(
+                &mut conn,
+                &ReviewItemIn {
+                    household_id: Some(a.family.household_id),
+                    profile_id: Some(pid),
+                    kind: "agent_proposal".into(),
+                    payload: json!({
+                        "kind": "observations",
+                        "payload": {},
+                        "rows": [{"input": {"page": 1}, "observation": {
+                            "profile_id": pid, "printed_name": FIXPOINT_NAME, "printed_value": value,
+                            "value_num": value, "printed_unit": unit, "printed_ref_range": range,
+                            "alias_group": "synthetic", "derivation_version": "synthetic", "effective_at": tc.at,
+                        }}],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            fixpoint_accept(a, item, &tc.via, "mcp proposal accept").await?;
+        }
+        Seed::McpAdd { value, unit } => {
+            let queued = mcp_tool(
+                a,
+                token,
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "add",
+                    "fields": {"name": FIXPOINT_NAME, "value": value, "unit": unit, "category": "lab",
+                               "timing": {"effective_at": tc.at}},
+                }),
+            )
+            .await?;
+            let proposal = queued["data"]["proposal_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+            fixpoint_accept(a, proposal.parse()?, &tc.via, "mcp add accept").await?;
+        }
+        Seed::Typed { range, value, unit } => {
+            let mut body = json!({"name": FIXPOINT_NAME, "value": value, "effective_at": tc.at, "ref_text": range});
+            if let Some(u) = unit {
+                body["unit"] = json!(u);
+            }
+            let (s, out) = post(a, "alex", "/profiles/alex/manual-observations", body).await?;
+            anyhow::ensure!(s == StatusCode::CREATED, "typed seed: {out}");
+        }
+    }
+    if matches!(tc.via, Via::Legacy) {
+        // the row as a writer before migration 1394 stored it: no basis, and the resource it was
+        // sent with stored as its `fhir` (from 1395 that copy is `source_fhir`). Rows are immutable,
+        // so the test bypasses the trigger to plant it.
+        let mut tx = a.rt.pool.begin().await?;
+        sqlx::query("set local session_replication_role = replica")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "update observation set ref_basis = null where profile_id = $1 and printed_name = $2 \
+             and superseded_at is null and status = 'current'",
+        )
+        .bind(pid)
+        .bind(FIXPOINT_NAME)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "do $$ begin \
+               if exists (select 1 from information_schema.columns \
+                          where table_name = 'observation' and column_name = 'source_fhir') then \
+                 execute 'update observation set fhir = source_fhir, source_fhir = null \
+                          where printed_name = ''Synthetic fixpoint'' and superseded_at is null \
+                          and status = ''current'' and source_fhir is not null'; \
+               end if; \
+             end $$",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// The stored resource is the one its row derives (`fhir::rederived_observation`), so the parts a
+/// reader takes the row's judgment from say what the row says: its interpretation, and no unit on
+/// the endpoints of a range whose basis has none.
+async fn fixpoint_fhir_failure(
+    a: &App,
+    row: &ownhealth_core::observations::Observation,
+) -> anyhow::Result<Option<String>> {
+    // the stored resource is the one its row derives: every judged part built from the columns, on
+    // the part of the resource its import reference names; a resource the check cannot read fails
+    let import_ref: Option<String> = sqlx::query_scalar("select import_ref from src where id = $1")
+        .bind(&row.src_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    Ok(fhir_fixpoint_failure(row, import_ref.as_deref()))
+}
+
+fn fhir_fixpoint_failure(row: &ownhealth_core::observations::Observation, import_ref: Option<&str>) -> Option<String> {
+    let derived = match ownhealth_core::fhir::rederived_observation(row, import_ref) {
+        Ok(derived) => derived,
+        Err(why) => return Some(format!("stored fhir {} cannot be rederived: {why}", row.fhir)),
+    };
+    if derived != row.fhir {
+        return Some(format!("stored fhir {} is not the row's {derived}", row.fhir));
+    }
+    let flag = row.fhir["interpretation"][0]["coding"][0]["code"].as_str();
+    if flag != row.interpretation.as_deref() {
+        return Some(format!("fhir interpretation {flag:?}, row {:?}", row.interpretation));
+    }
+    if row.basis().is_some_and(|b| b.unit.is_none()) {
+        let range = &row.fhir["referenceRange"][0];
+        if range["low"].get("unit").is_some() || range["high"].get("unit").is_some() {
+            return Some(format!("unitless bounds exported with a unit: {range}"));
+        }
+    }
+    None
+}
+
+async fn fixpoint_fix(a: &App, token: &str, pid: Uuid, uid: Uuid, fixer: Fixer, fix: &Fix) -> R {
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation_with_warnings};
+    let old = fixpoint_row(a, pid).await?;
+    let at = match fix.at {
+        Some(at) => chrono::DateTime::parse_from_rfc3339(at)?,
+        None => old.preserved_effective_at(),
+    };
+    match fixer {
+        Fixer::Http => {
+            let mut body =
+                json!({"name": FIXPOINT_NAME, "value": fix.value, "effective_at": at.to_rfc3339(), "corrects": old.id});
+            if let Some(u) = fix.unit {
+                body["unit"] = json!(u);
+            }
+            if let Some(h) = fix.ref_high {
+                body["ref_high"] = json!(h.to_string());
+            }
+            let (s, out) = post(a, "alex", "/profiles/alex/manual-observations", body).await?;
+            anyhow::ensure!(s == StatusCode::CREATED, "http: {out}");
+        }
+        Fixer::Structured => {
+            let mut conn = a.rt.pool.acquire().await?;
+            add_manual_observation_with_warnings(
+                &mut conn,
+                &ManualObservation {
+                    profile_id: pid,
+                    user_id: uid,
+                    name: FIXPOINT_NAME,
+                    value: fix.value,
+                    unit: fix.unit,
+                    effective_at: at,
+                    category: None,
+                    loinc: None,
+                    value_code: None,
+                    note: None,
+                    corrects: Some(old.id),
+                    reason: Some("typo"),
+                },
+            )
+            .await?;
+        }
+        Fixer::Mcp => {
+            let listed = mcp_tool(
+                a,
+                token,
+                "list_records",
+                json!({"profile": "alex", "kind": "observation", "id": old.id}),
+            )
+            .await?;
+            let mut fields = json!({"value": fix.value, "unit": fix.unit});
+            if fix.at.is_some() {
+                fields["timing"] = json!({"effective_at": at.to_rfc3339()});
+            }
+            let queued = mcp_tool(
+                a,
+                token,
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+                    "target": {"id": old.id, "version": listed["data"]["records"][0]["version"]},
+                    "reason": "Synthetic correction", "fields": fields,
+                }),
+            )
+            .await?;
+            let proposal = queued["data"]["proposal_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+            let (s, out) = post(a, "alex", &format!("/review/{proposal}/accept"), json!({})).await?;
+            anyhow::ensure!(s == StatusCode::OK, "mcp accept: {out}");
+        }
+    }
+    Ok(())
+}
+
+/// Every writer stores a lab row exactly as rederive would store it: after each step of every case
+/// (seed, correct, correct), rederive changes nothing. The cases cross received, typed and printed
+/// bounds, inverted bounds, number and text, a unit kept, cleared, changed and restored (also with a
+/// value on another scale), an age boundary, a sex change, the same date, Spanish and English range
+/// text, and FHIR with and without a resource language. Seeds go through the PDF normalizer, FHIR
+/// import, hand entry, the review queue with edits and an amended report; corrections through hand
+/// entry over HTTP, the structured writer and the MCP tools.
+#[tokio::test]
+async fn every_writer_stores_the_row_rederive_would_store() -> R {
+    use ownhealth_auth::tokens::{TokenIn, create_token};
+    use ownhealth_core::access::all_scopes;
+
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_ingest_pdf::register();
+    // the accept handler of agent proposals
+    ownhealth_mcp::register();
+    let mut failures: Vec<String> = Vec::new();
+    for tc in fixpoint_cases() {
+        for fixer in [Fixer::Http, Fixer::Structured, Fixer::Mcp] {
+            let what = format!("{} {fixer:?}", tc.label);
+            let a = app().await?;
+            let pid = a.family.profile("alex");
+            let uid = a.family.user("alex");
+            sqlx::query("update profile set birth_date = $3::date, sex_at_birth = $2 where id = $1")
+                .bind(pid)
+                .bind(tc.sex)
+                .bind(tc.born.unwrap_or("2008-12-07"))
+                .execute(&a.rt.pool)
+                .await?;
+            let token = {
+                let mut c = a.rt.pool.acquire().await?;
+                create_token(
+                    &mut c,
+                    &TokenIn {
+                        user_id: uid,
+                        label: "Claude Code · test",
+                        profile_ids: vec![pid],
+                        scopes: all_scopes().into_iter().collect(),
+                        default_profile: None,
+                        days: 90,
+                        identity_mode: "full",
+                        lang: "en",
+                        units: "si",
+                    },
+                )
+                .await?
+                .plaintext
+            };
+            if let Err(e) = fixpoint_seed(&a, &token, pid, &tc).await {
+                failures.push(format!("{what} seed: {e:#}"));
+                continue;
+            }
+            let row = fixpoint_row(&a, pid).await?;
+            if let Some(check) = tc.check {
+                failures.extend(check(&row).map(|f| format!("{what} seed: {f}")));
+            }
+            if let Some(flag) = tc.seed_flag
+                && row.interpretation.as_deref() != flag
+            {
+                failures.push(format!("{what} seed: flag {:?}, want {flag:?}", row.interpretation));
+            }
+            if row.basis().is_none() && !matches!(tc.via, Via::Legacy) {
+                failures.push(format!("{what} seed: no stored basis"));
+            }
+            // a row stored before migration 1395 keeps the resource it was stored with until a
+            // writer stores it again
+            if !matches!(tc.via, Via::Legacy) {
+                failures.extend(
+                    fixpoint_fhir_failure(&a, &row)
+                        .await?
+                        .map(|f| format!("{what} seed: {f}")),
+                );
+            }
+            failures.extend(fixpoint_failure(&a, pid, &format!("{what} seed")).await?);
+            for (n, fix) in tc.fixes.iter().enumerate() {
+                if let Some(sex) = fix.sex {
+                    sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+                        .bind(pid)
+                        .bind(sex)
+                        .execute(&a.rt.pool)
+                        .await?;
+                }
+                if let Err(e) = fixpoint_fix(&a, &token, pid, uid, fix.fixer.unwrap_or(fixer), fix).await {
+                    failures.push(format!("{what} fix {n}: {e:#}"));
+                    break;
+                }
+                let row = fixpoint_row(&a, pid).await?;
+                if let Some(flag) = fix.want_flag
+                    && row.interpretation.as_deref() != flag
+                {
+                    failures.push(format!("{what} fix {n}: flag {:?}, want {flag:?}", row.interpretation));
+                }
+                if let Some(high) = fix.want_high
+                    && row.ref_high != high.map(rust_decimal::Decimal::from)
+                {
+                    failures.push(format!("{what} fix {n}: ref_high {:?}, want {high:?}", row.ref_high));
+                }
+                if row.basis().is_none() {
+                    failures.push(format!("{what} fix {n}: no stored basis"));
+                }
+                failures.extend(
+                    fixpoint_fhir_failure(&a, &row)
+                        .await?
+                        .map(|f| format!("{what} fix {n}: {f}")),
+                );
+                failures.extend(fixpoint_failure(&a, pid, &format!("{what} fix {n}")).await?);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}
+
+/// A synthetic document of the `alex` profile, in `language`.
+async fn synthetic_doc(a: &App, language: &str, mime: &str) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, language) \
+         values ($1, $2, $3, 'synthetic', $4, 10, $5) returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(a.family.profile("alex"))
+    .bind(Uuid::new_v4().as_bytes().repeat(2))
+    .bind(mime)
+    .bind(language)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+/// The current row the review item `item` committed, and the open candidate it came from.
+async fn current_by_name(a: &App, name: &str) -> anyhow::Result<ownhealth_core::observations::Observation> {
+    Ok(sqlx::query_as(
+        "select * from observation where profile_id = $1 and printed_name = $2 \
+         and superseded_at is null and status = 'current'",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(name)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn an_edited_fhir_flag_is_exported_as_the_flag_the_row_stores() -> R {
+    // CodeRabbit round 4: a FHIR candidate whose flag a reviewer tried to edit to H; the judge
+    // stores N (15 against 10-20), and the resource the export reads says N too (round 6: the
+    // stored resource is built from the row)
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("profile"))?;
+    let name = "Synthetic export flag";
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"resource": {"resourceType": "Patient", "id": "p", "name": [{"text": profile.display_name}]}},
+        {"resource": {
+            "resourceType": "Observation", "id": "export-flag", "status": "final",
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                       "code": "laboratory"}]}],
+            "code": {"text": name}, "subject": {"reference": "Patient/p"},
+            "effectiveDateTime": "2026-03-01T12:00:00+00:00",
+            "valueQuantity": {"value": 15},
+            "referenceRange": [{"low": {"value": 10}, "high": {"value": 20}}],
+        }},
+    ]});
+    let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+    ownhealth_ingest_structured::fhir::import_read(&mut conn, &file, &profile, doc, "synthetic-export", "FHIR").await?;
+    let item: Uuid = sqlx::query_scalar(
+        "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
+    )
+    .bind(pid)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    // the flag is the judge's: an edit of it is refused (round 5, typed edits), and the row is
+    // accepted as it came
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item}/accept"),
+        json!({"edits": {"interpretation": "H"}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{out}");
+    assert_eq!(out["detail"]["code"], "bad_request", "{out}");
+    let (s, out) = post(&a, "alex", &format!("/review/{item}/accept"), json!({"edits": {}})).await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let row = current_by_name(&a, name).await?;
+    assert_eq!(row.interpretation.as_deref(), Some("N"), "the judged flag");
+    let codes: Vec<&str> = row.fhir["interpretation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|cc| cc["coding"].as_array().into_iter().flatten())
+        .filter_map(|c| c["code"].as_str())
+        .collect();
+    // the stored resource says the row's flag, never the refused H; the resource as sent keeps no flag
+    assert_eq!(codes, ["N"], "the exported resource says the row's flag: {}", row.fhir);
+    assert!(
+        row.source_resource().get("interpretation").is_none(),
+        "the resource as sent: {}",
+        row.source_resource()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fhir_value_sent_with_a_ucum_code_draws_its_bounds() -> R {
+    // CodeRabbit round 5: a value sent as "nanogram per millilitre" with the UCUM code ng/mL is in
+    // ng/mL, so its ng/mL bounds are drawn on the trend, never dropped as another scale
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("profile"))?;
+    let name = "Synthetic coded ferritin";
+    let ucum = "http://unitsofmeasure.org";
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"resource": {"resourceType": "Patient", "id": "p", "name": [{"text": profile.display_name}]}},
+        {"resource": {
+            "resourceType": "Observation", "id": "coded-unit", "status": "final",
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                       "code": "laboratory"}]}],
+            "code": {"text": name}, "subject": {"reference": "Patient/p"},
+            "effectiveDateTime": "2026-03-01T12:00:00+00:00",
+            "valueQuantity": {"value": 300, "unit": "nanogram per millilitre", "system": ucum, "code": "ng/mL"},
+            "referenceRange": [{"low": {"value": 15, "unit": "ng/mL", "system": ucum, "code": "ng/mL"},
+                                "high": {"value": 150, "unit": "ng/mL", "system": ucum, "code": "ng/mL"}}],
+        }},
+    ]});
+    let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+    ownhealth_ingest_structured::fhir::import_read(&mut conn, &file, &profile, doc, "synthetic-coded", "FHIR").await?;
+    let queued: Option<Uuid> = sqlx::query_scalar(
+        "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
+    )
+    .bind(pid)
+    .fetch_optional(&a.rt.pool)
+    .await?;
+    if let Some(item) = queued {
+        let (s, out) = post(&a, "alex", &format!("/review/{item}/accept"), json!({"edits": {}})).await?;
+        assert_eq!(s, StatusCode::OK, "{out}");
+    }
+    let row = current_by_name(&a, name).await?;
+    assert_eq!(row.interpretation.as_deref(), Some("H"), "300 against 15 - 150 ng/mL");
+    let (s, t) = get(
+        &a,
+        "alex",
+        &format!("/profiles/alex/trend?code={}&window=all", row.alias_group),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    let point = &t["points"][0];
+    assert_eq!(
+        (point["ref_low"].as_f64(), point["ref_high"].as_f64()),
+        (Some(15.0), Some(150.0)),
+        "{t}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_amended_value_edit_stores_the_derived_layer_rederive_stores() -> R {
+    // CodeRabbit round 4: an amended glucose accepted with 125 instead of 95 stores the canonical
+    // value of 125, so rederive finds nothing to change
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?;
+    let doc = synthetic_doc(&a, "en", "application/pdf").await?;
+    let at = chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00+00:00")?;
+    let normalized = ownhealth_normalize::normalize_pdf_row(
+        &mut conn,
+        &ownhealth_normalize::RowIn {
+            profile_id: pid,
+            printed_name: "Glucose",
+            printed_value: "95",
+            printed_unit: Some("mg/dL"),
+            printed_range: Some("70 - 110"),
+            printed_flag: None,
+            timing: EffectiveTiming::unspecified(at),
+            lang: "en",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: Some(doc),
+        },
+    )
+    .await?;
+    let mut obs = normalized.observation;
+    obs.document_id = Some(doc);
+    obs.report_key = Some(format!("synthetic-{doc}"));
+    let src = SrcIn {
+        profile_id: Some(pid),
+        document_id: Some(doc),
+        page_no: Some(1),
+        bbox: Some([0.0, 0.0, 1.0, 1.0]),
+        ..SrcIn::new("document_region")
+    };
+    let old = commit_observation(&mut conn, &obs, &SrcRef::New(src.clone()), CommitOptions::new("auto")).await?;
+    let before: Option<rust_decimal::Decimal> =
+        sqlx::query_scalar("select value_canonical from observation where id = $1")
+            .bind(old.id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert!(before.is_some(), "glucose in mg/dL has a canonical value");
+    let item = create_item(
+        &mut conn,
+        &ReviewItemIn {
+            kind: "amended_report".into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(pid),
+            payload: json!({
+                "observation": serde_json::to_value(&obs)?,
+                "src": serde_json::to_value(&src)?,
+                "checks": [],
+                "old_observation_id": old.id.to_string(),
+                "provisional": false,
+            }),
+            reasons: vec!["amended_value".into()],
+            document_id: Some(doc),
+            observation_id: Some(old.id),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item}/accept"),
+        json!({"edits": {"value_num": "125", "printed_value": "125"}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let (value, canonical, flag): (
+        Option<rust_decimal::Decimal>,
+        Option<rust_decimal::Decimal>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select value_num, value_canonical, interpretation from observation \
+             where supersedes = $1 and superseded_at is null",
+    )
+    .bind(old.id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(value, Some(rust_decimal::Decimal::from(125)));
+    assert_eq!(flag.as_deref(), Some("H"));
+    assert_ne!(canonical, before, "the canonical value follows the accepted value");
+    assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_correction_warns_on_a_range_derive_cannot_judge() -> R {
+    // CodeRabbit round 4: correcting a titre whose printed range is a positive titre cutoff saves,
+    // and warns that the cutoff needs review
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation_with_warnings};
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let doc = synthetic_doc(&a, "es", "application/pdf").await?;
+    let at = chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00+00:00")?;
+    let name = "Synthetic titre cutoff";
+    let normalized = ownhealth_normalize::normalize_pdf_row(
+        &mut conn,
+        &ownhealth_normalize::RowIn {
+            profile_id: pid,
+            printed_name: name,
+            printed_value: "1/80",
+            printed_unit: None,
+            printed_range: Some("Positivo 1/320"),
+            printed_flag: None,
+            timing: EffectiveTiming::unspecified(at),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: Some(doc),
+        },
+    )
+    .await?;
+    let mut obs = normalized.observation;
+    obs.document_id = Some(doc);
+    let src = SrcIn {
+        profile_id: Some(pid),
+        document_id: Some(doc),
+        page_no: Some(1),
+        bbox: Some([0.0, 0.0, 1.0, 1.0]),
+        ..SrcIn::new("document_region")
+    };
+    let old = commit_observation(&mut conn, &obs, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+    let previous = current_by_name(&a, name).await?;
+    assert_eq!(previous.id, old.id);
+    let out = add_manual_observation_with_warnings(
+        &mut conn,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: a.family.user("alex"),
+            name,
+            value: "1/160",
+            unit: None,
+            effective_at: at,
+            category: None,
+            loinc: None,
+            value_code: None,
+            note: None,
+            corrects: Some(old.id),
+            reason: Some("typo"),
+        },
+    )
+    .await?;
+    assert!(
+        out.warnings.iter().any(|w| w.reason.as_deref() == Some("range_parse")),
+        "{:?}",
+        out.warnings
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_stored_basis_must_name_its_source_and_language() -> R {
+    // CodeRabbit round 4: a basis missing `lang` or `source` is refused by the column check. Rows
+    // are immutable, so the check is copied onto a scratch table and tried there.
+    let a = app().await?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let def: String = sqlx::query_scalar(
+        "select pg_get_constraintdef(oid) from pg_constraint \
+         where conrelid = 'observation'::regclass and contype = 'c' and pg_get_constraintdef(oid) like '%ref_basis%'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create temp table basis_check (ref_basis jsonb, constraint basis {def})"
+    )))
+    .execute(&mut *conn)
+    .await?;
+    let insert = |v: Option<Value>| sqlx::query("insert into basis_check (ref_basis) values ($1)").bind(v);
+    for bad in [
+        json!({"source": "printed"}),
+        json!({"lang": "en"}),
+        json!({"source": "printed", "lang": 1}),
+    ] {
+        let r = insert(Some(bad.clone())).execute(&mut *conn).await;
+        assert!(r.is_err(), "{bad} was accepted");
+    }
+    // the positive controls: a complete basis and a legacy null are stored
+    insert(Some(json!({"source": "printed", "lang": "en"})))
+        .execute(&mut *conn)
+        .await?;
+    insert(Some(json!({"source": "received", "unit": "/uL", "lang": "es"})))
+        .execute(&mut *conn)
+        .await?;
+    insert(None).execute(&mut *conn).await?;
     Ok(())
 }

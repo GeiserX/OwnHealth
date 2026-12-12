@@ -42,6 +42,19 @@ If the restore stops with an error, the app stays down. Fix what the error names
 
 If the `wearables` profile is on, or was on before, `down -v` also deletes the Open Wearables database: it lives in the same `ownhealth-pg` volume, and no backup holds it. After the restore, connect each vendor again as the restore steps under [Wearables](deploy/README.md#wearables) say.
 
+## Re-deriving age and sex reference bands
+
+`normalize.rederive` may now re-pick age- or sex-banded reference limits from `printed_ref_range` when a profile's demographic details or an observation's date match a different band, saving the new `ref_low`, `ref_high`, and `ref_applies` as a new version that supersedes the row and recording those fields in the `rederive_diff` review item. Band selection never rewrites received FHIR bounds (`fhir_import`) or hand-typed bounds; the scale and text rules below can still drop typed bounds. If no band matches (for example when sex or birth date is unknown, or when a numeric result meets a band with no numbers), the stored numeric bounds are kept and the value is judged against them. Rederive still derives `interpretation` again from the bounds it keeps, so it can differ from the flag the source sent: a received FHIR result of `18` with bounds `10–20` and flag `H` becomes `N`. The flag as received stays unchanged in `printed_flag`. FHIR results imported from now on store the precision and UTC offset the source sent, so they are judged and shown on their local date. Results imported before keep the unspecified precision and their UTC date.
+
+Migration 1394 adds `observation.ref_basis`: where a lab result's bounds come from, the unit its range was printed for, and the language of the range text. Results stored before it keep `null`, and rederive reads their basis as their writers did (received for a FHIR result or a correction of one, typed for a range typed on a form, else printed; the result's unit, which is the UCUM code its FHIR source sent, else its display unit; the FHIR resource's language, else the report's). The first `normalize.rederive` after the upgrade can supersede some results once, and each change is listed in `rederive_diff`:
+
+- A value in another unit than its range loses printed or typed bounds of another scale: the range is read again in the value's unit when its text reads differently there, else the result is unassessed.
+- A text result loses printed or typed numeric bounds.
+- A Spanish FHIR result with a text-only range is read in Spanish (`<2.234` is 2234 per µL).
+- A FHIR result equal to one of its received bounds is inside the range, since FHIR bounds are inclusive (a result of `5` with a received upper bound of `5` is `N`, not `H`).
+
+Migration 1395 adds `observation.source_fhir`: the FHIR resource a source sent for a lab result, exactly as sent (a reviewer's edit changes only `fhir`). From this version on, `observation.fhir` is built from the row as judged (the flag, the reference range, the value's unit and code, and the effective time), so an export never states a flag or a range the row does not store. Results stored before the upgrade keep `null` in `source_fhir`, and their `fhir` stays as it arrived until a writer or `normalize.rederive` stores them again. Readers fall back to `fhir` when `source_fhir` is `null`.
+
 ## Private records migrations
 
 When you upgrade to a version that includes migrations `1320_private_records` and `1390_detached_source_metadata`, the admin service extends notes and adds care directives, cycle records and document quotes. It clears labels, page coordinates and extraction metadata from document-region sources whose documents are already gone. It also deletes quotes whose documents are gone.

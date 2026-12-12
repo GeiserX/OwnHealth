@@ -355,3 +355,28 @@ async fn the_status_page_spends_nothing_on_document_requests() -> R {
     assert_eq!(status_due(&d).await?, None);
     Ok(())
 }
+
+#[tokio::test]
+async fn the_demo_lab_results_are_stored_as_rederive_stores_them() -> R {
+    // Gemini recheck 3: the demo seed stores its lab results through the shared judge, so each has
+    // its range basis and rederive finds nothing to change
+    let d = demo().await?;
+    let missing: i64 = sqlx::query_scalar(
+        "select count(*) from observation where profile_id = $1 and category = 'laboratory' \
+         and status = 'current' and ref_basis is null",
+    )
+    .bind(d.alex)
+    .fetch_one(&d.db.pool)
+    .await?;
+    let labs: i64 = sqlx::query_scalar(
+        "select count(*) from observation where profile_id = $1 and category = 'laboratory' and status = 'current'",
+    )
+    .bind(d.alex)
+    .fetch_one(&d.db.pool)
+    .await?;
+    assert!(labs > 0, "the demo has lab results");
+    assert_eq!(missing, 0, "every demo lab result stores its range basis");
+    let mut conn = d.db.pool.acquire().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(d.alex), None).await?, 0);
+    Ok(())
+}

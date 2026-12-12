@@ -38,6 +38,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
+pub use engine::{comparable_unit, effective_group, has_prior_comparable_exact, is_point_unassessed, normalized_flag};
 pub use ownhealth_core::canonical::{canonical_json, state_hash};
 pub use pack::{Pack, PackError, cpic_snapshot, load_pack};
 pub use rendering::groups_of;
@@ -277,6 +278,20 @@ pub async fn status_word(
 ) -> Result<&'static str> {
     let pack = load_pack()?;
     let ev = engine::evaluate(conn, profile_id, as_of, &pack, None, Some(alias_group)).await?;
+    Ok(ev.marker(alias_group).map_or("nodata", |m| m.status))
+}
+
+/// [`status_word`] of one reading: the group's status with the readings up to and including that
+/// reading only, so an earlier reading of a day never shows the status a later one of the day sets.
+pub async fn status_word_through(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    alias_group: &str,
+    as_of: NaiveDate,
+    through: engine::Cutoff,
+) -> Result<&'static str> {
+    let pack = load_pack()?;
+    let ev = engine::evaluate_through(conn, profile_id, as_of, &pack, None, Some(alias_group), Some(through)).await?;
     Ok(ev.marker(alias_group).map_or("nodata", |m| m.status))
 }
 

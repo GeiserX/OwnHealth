@@ -198,7 +198,7 @@ impl From<crate::Error> for JobError {
             E::Lifecycle(_) => "LifecycleError",
             E::Provenance(_) => "ProvenanceError",
             E::Upload(_) => "UploadError",
-            E::Invalid(_) => "ValueError",
+            E::Invalid(_) | E::BadRequest(_) => "ValueError",
             E::WearableIngestDenied { .. } => "WearableIngestDenied",
             E::NotFound(_) => "LookupError",
             E::Db(_) => "DBAPIError",

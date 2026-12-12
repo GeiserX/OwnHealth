@@ -273,7 +273,7 @@ impl Services for Lanes {
                 printed_unit: row.printed_unit.as_deref(),
                 printed_range: row.printed_range.as_deref(),
                 printed_flag: None,
-                effective_at: row.effective_at,
+                timing: ownhealth_core::observations::EffectiveTiming::unspecified(row.effective_at),
                 lang: &row.lang,
                 specimen: None,
                 provider: None,

@@ -66,7 +66,7 @@ async fn row(c: &mut PgConnection, f: &Family, day: &str, name: &str, value: &st
             printed_unit: Some(unit),
             printed_range: Some(rng),
             printed_flag: None,
-            effective_at: when.fixed_offset(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(when.fixed_offset()),
             lang: "es",
             specimen: None,
             provider: None,
@@ -325,7 +325,7 @@ async fn lab_row_in(c: &mut PgConnection, f: &Family, lab: &str, day: &str, valu
             printed_unit: unit,
             printed_range: Some("< 130"),
             printed_flag: None,
-            effective_at: when.fixed_offset(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(when.fixed_offset()),
             lang: "es",
             specimen: None,
             provider: None,
@@ -368,11 +368,12 @@ async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
                 printed_unit: Some("/min"),
                 printed_range: None,
                 printed_flag: None,
-                effective_at: Utc
-                    .with_ymd_and_hms(2026, 3, day, 8, 0, 0)
-                    .single()
-                    .ok_or_else(|| anyhow::anyhow!("date"))?
-                    .fixed_offset(),
+                timing: ownhealth_core::observations::EffectiveTiming::exact(
+                    Utc.with_ymd_and_hms(2026, 3, day, 8, 0, 0)
+                        .single()
+                        .ok_or_else(|| anyhow::anyhow!("date"))?
+                        .fixed_offset(),
+                ),
                 lang: "es",
                 specimen: None,
                 provider: None,
@@ -458,11 +459,12 @@ async fn a_vitals_reader_learns_no_lab_from_labels_groups_or_sources() -> R {
             printed_unit: Some("/min"),
             printed_range: None,
             printed_flag: None,
-            effective_at: Utc
-                .with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
-                .single()
-                .ok_or_else(|| anyhow::anyhow!("date"))?
-                .fixed_offset(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(
+                Utc.with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
+                    .single()
+                    .ok_or_else(|| anyhow::anyhow!("date"))?
+                    .fixed_offset(),
+            ),
             lang: "es",
             specimen: None,
             provider: None,
@@ -582,11 +584,12 @@ async fn cited_row(
             printed_unit: Some("/min"),
             printed_range: None,
             printed_flag: None,
-            effective_at: Utc
-                .with_ymd_and_hms(2026, 3, day, 8, 0, 0)
-                .single()
-                .ok_or_else(|| anyhow::anyhow!("date"))?
-                .fixed_offset(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(
+                Utc.with_ymd_and_hms(2026, 3, day, 8, 0, 0)
+                    .single()
+                    .ok_or_else(|| anyhow::anyhow!("date"))?
+                    .fixed_offset(),
+            ),
             lang: "es",
             specimen: None,
             provider: None,
@@ -1546,5 +1549,78 @@ async fn a_tie_between_two_units_keeps_the_oldest() -> R {
     .await?;
     assert_eq!(s, StatusCode::OK, "{trend}");
     assert_eq!(trend["unit"], json!("u-beta"), "{trend}");
+    Ok(())
+}
+
+/// The trend reads a received value's unit as rederive and the rules do: the unit a reviewer
+/// corrected it to, not the code its source sent. Bounds sent for the old unit are not drawn on the
+/// corrected value; bounds typed for the corrected unit are.
+#[tokio::test]
+async fn the_trend_reads_a_reviewed_unit_over_the_code_sent() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let sent = json!({
+        "resourceType": "Observation", "id": "synthetic-glucose", "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "valueQuantity": {"value": 5.5, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+    });
+    for (day, low, high, basis) in [
+        (
+            10,
+            "70",
+            "100",
+            ownhealth_normalize::read_basis(ownhealth_normalize::BoundsSource::Received, Some("mg/dL"), "en"),
+        ),
+        (
+            11,
+            "3.9",
+            "5.5",
+            ownhealth_normalize::read_basis(ownhealth_normalize::BoundsSource::Typed, Some("mmol/L"), "en"),
+        ),
+    ] {
+        let sent = sent.clone();
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            "LabA",
+            "fhir_import",
+            &format!("LabA · 2026-03-{day}"),
+            "indice_q@laba",
+            day,
+            |o| {
+                o.category = "laboratory".into();
+                o.printed_value = "5.5".into();
+                o.value_num = "5.5".parse().ok();
+                o.printed_unit = Some("mmol/L".into());
+                o.unit_ucum = Some("mmol/L".into());
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+                o.ref_low = low.parse().ok();
+                o.ref_high = high.parse().ok();
+                o.ref_basis = Some(basis);
+                o.interpretation = None;
+                o.fhir = Some(ownhealth_core::fhir::Received::new(sent));
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    let (s, trend) = get(&a, "alex", "/profiles/alex/trend?window=all&lang=en&code=indice_q@laba").await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    let points = trend["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{trend}");
+    let bounds = |p: &Value| (p["ref_low"].clone(), p["ref_high"].clone());
+    assert_eq!(
+        bounds(&points[0]),
+        (Value::Null, Value::Null),
+        "bounds sent in mg/dL drawn on a value corrected to mmol/L: {trend}"
+    );
+    assert_ne!(
+        bounds(&points[1]).0,
+        Value::Null,
+        "bounds typed in the corrected unit hidden: {trend}"
+    );
     Ok(())
 }

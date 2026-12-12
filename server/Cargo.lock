@@ -4470,6 +4470,7 @@ dependencies = [
  "ownhealth-core",
  "ownhealth-ingest-pdf",
  "ownhealth-ingest-structured",
+ "ownhealth-normalize",
  "ownhealth-rules",
  "pdfium-render",
  "qrcode",

@@ -23,16 +23,6 @@
       }
     }
   },
-  "referenceRange": {
-    "[]": {
-      "high": {
-        "unit": "string"
-      },
-      "low": {
-        "unit": "string"
-      }
-    }
-  },
   "resourceType": "string",
   "status": "=final",
   "subject": {

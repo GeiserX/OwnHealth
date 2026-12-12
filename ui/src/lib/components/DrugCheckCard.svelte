@@ -170,7 +170,7 @@
 						<span style="flex:1">{l.name} <span class="dim" style="font-size:11px">· {l.reason}</span></span>
 						{#if l.src}<SourceChip label={labSrc(l)} src={l.src} onopen={openSource} />{/if}
 						<span class="num" style="font-weight:600;min-width:90px;text-align:right;white-space:nowrap">{#if l.value != null}{labValue(l.value)} <span class="muted" style="font-weight:400">{unitLabel(l.unit)}</span>{:else}<span class="dim">—</span>{/if}</span>
-						<StatusChip status={l.status} />
+						<StatusChip status={l.status} hasData={l.value != null} />
 					</div>
 				{:else}
 					<div class="muted">{#if withheld('labs')}<span aria-hidden="true">{'🔒 '}</span>{t('i2_withheld_labs')}{:else}{t('i2_no_labs')}{/if}</div>

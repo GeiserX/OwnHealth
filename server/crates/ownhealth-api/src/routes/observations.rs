@@ -5,7 +5,7 @@
 //! with the normalizer and fall back to the printed value when a unit does not convert. No status
 //! words are computed here: those come from lane E.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -211,8 +211,16 @@ fn shown(r: &Observation, units: &str) -> ApiResult<(Option<f64>, Option<String>
 
 /// Lane E's status word for this marker as of the point's day: the UI colours points with it and
 /// never computes one itself.
-async fn status(conn: &mut PgConnection, profile_id: Uuid, group: &str, day: NaiveDate) -> ApiResult<Value> {
-    Ok(json!(ownhealth_rules::status_word(conn, profile_id, group, day).await?))
+/// The status of chart point `r` as of itself: the engine sees the readings up to and including it.
+async fn status(conn: &mut PgConnection, profile_id: Uuid, r: &Observation, day: NaiveDate) -> ApiResult<Value> {
+    let through = ownhealth_rules::engine::Cutoff {
+        effective_at: r.effective_at,
+        recorded_at: r.recorded_at,
+        id: r.id,
+    };
+    Ok(json!(
+        ownhealth_rules::status_word_through(conn, profile_id, &r.alias_group, day, through).await?
+    ))
 }
 
 /// What an answer shows of the issuers of the rows it returns ([`issuer`]): each row's source label
@@ -257,6 +265,30 @@ impl Shown {
 }
 
 /// The documents rows were read from, once each.
+/// The ids of the sources of `rows` that are FHIR imports.
+/// The sources of `rows` a FHIR import wrote, each with the `import_ref` naming the part of the
+/// resource its row's value came from.
+async fn fhir_import_srcs(
+    conn: &mut PgConnection,
+    rows: &[Observation],
+) -> ApiResult<BTreeMap<String, Option<String>>> {
+    let ids: Vec<String> = rows
+        .iter()
+        .map(|r| r.src_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let found: Vec<(String, Option<String>)> =
+        sqlx::query_as("select id, import_ref from src where kind = 'fhir_import' and id = any($1)")
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(found.into_iter().collect())
+}
+
 fn docs_of<'a>(rows: impl IntoIterator<Item = &'a Observation>) -> Vec<Uuid> {
     rows.into_iter()
         .filter_map(|r| r.document_id)
@@ -889,25 +921,41 @@ async fn trend(
     // issuer is resolved once the points are chosen ([`Shown`])
     let labs = document_issuers(&mut tx, &docs_of(&rows)).await?;
     let labs_before = document_issuers(&mut tx, &docs_of(&before_window)).await?;
+    // a FHIR source's value is in the code it sent; the bounds are checked against that unit
+    let fhir_srcs = fhir_import_srcs(&mut tx, &rows).await?;
     let mut points: Vec<Map<String, Value>> = Vec::new();
     // the row each point was drawn from, in step with `points`
     let mut drawn: Vec<&Observation> = Vec::new();
     let mut skipped = 0usize;
     let mut converted: BTreeSet<String> = BTreeSet::new();
-    // a merged series (`name@provider`) draws several groups: each point takes its own group's status
-    let mut statuses: HashMap<(NaiveDate, &str), Value> = HashMap::new();
     // each drawn point's method and lab: a change is judged only between equal keys
     let mut previous_key: Option<MethodKey> = None;
     let mut point_keys = Vec::new();
     // every result in the chart's unit with its key, the ones before the window first
     let mut series = Vec::new();
-    // Only exact measurements make a later point judgeable, and only in their own group: a merged
-    // series judges each point as that group's own trend does. Measurements before the window count.
-    let mut measured: HashSet<&str> = HashSet::new();
-    for r in before_window.iter().filter(|r| in_unit(r)) {
+    // Prior non-sensitive exact measurements by group and comparable unit, matching engine::evaluate.
+    // Only a point's own group counts: a merged series judges each point as that group's own trend
+    // does. Measurements before the window count, in any unit the engine would compare.
+    let mut prior_exact: HashSet<(&str, Option<String>)> = HashSet::new();
+    for r in &before_window {
         let Some(num) = r.value_num.filter(|_| r.value_cmp.is_none()) else {
             continue;
         };
+        if r.sensitivity.is_empty() {
+            prior_exact.insert((
+                r.alias_group.as_str(),
+                ownhealth_rules::comparable_unit(
+                    r.value_canonical.is_some(),
+                    r.unit_canonical.as_deref(),
+                    r.printed_unit.as_deref(),
+                )
+                .map(str::to_string),
+            ));
+        }
+        // the series draws only the chart's unit
+        if !in_unit(r) {
+            continue;
+        }
         let ucum = r.unit_ucum.as_deref();
         let value = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => normalize::convert(num, u, t, &group).ok().flatten(),
@@ -917,7 +965,6 @@ async fn trend(
         let lab = r.document_id.and_then(|d| labs_before.get(&d)).and_then(DocIssuer::raw);
         if let Some(v) = value {
             series.push((method_key(r.method.as_deref(), r.loinc.as_deref(), lab), v));
-            measured.insert(r.alias_group.as_str());
         }
     }
     for r in &rows {
@@ -952,11 +999,43 @@ async fn trend(
             }
             continue;
         };
+        let p_unit = ownhealth_rules::comparable_unit(
+            r.value_canonical.is_some(),
+            r.unit_canonical.as_deref(),
+            r.printed_unit.as_deref(),
+        );
+        let p_unit_owned = p_unit.map(str::to_string);
         if !in_unit(r) {
+            // a result in another unit is not drawn, yet still makes a later point judgeable
+            if r.sensitivity.is_empty() && r.value_cmp.is_none() {
+                prior_exact.insert((r.alias_group.as_str(), p_unit_owned));
+            }
             skipped += 1;
             continue;
         }
         let ucum = r.unit_ucum.as_deref();
+        // stored bounds that cannot judge the value (another scale, out of order) are not drawn
+        // the value's unit as rederive and the rules read it: the unit its reviewer corrected it
+        // to, else the code its own part of the received resource sent
+        let fhir_src = fhir_srcs.get(&r.src_id);
+        let source = normalize::value_ucum(
+            normalize::ValueSource::stored(fhir_src.is_some(), r, fhir_src.and_then(Option::as_deref)),
+            normalize::ReviewedUnit::Stored {
+                unit_ucum: r.unit_ucum.as_deref(),
+                display: r.printed_unit.as_deref(),
+            },
+        );
+        let (ref_low, ref_high) = if normalize::bounds_judge(
+            r.ref_low,
+            r.ref_high,
+            r.basis(),
+            source.as_deref(),
+            r.printed_unit.as_deref(),
+        ) {
+            (r.ref_low, r.ref_high)
+        } else {
+            (None, None)
+        };
         let (value, lo, hi) = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => {
                 converted.insert(u.to_string());
@@ -966,33 +1045,53 @@ async fn trend(
                         None => Ok(None),
                     }
                 };
-                (conv(Some(num))?, conv(r.ref_low)?, conv(r.ref_high)?)
+                (conv(Some(num))?, conv(ref_low)?, conv(ref_high)?)
             }
-            _ if target.is_none() || ucum == target.as_deref() => (Some(num), r.ref_low, r.ref_high),
+            _ if target.is_none() || ucum == target.as_deref() => (Some(num), ref_low, ref_high),
             _ => (None, None, None),
         };
         let Some(value) = value else {
+            if r.sensitivity.is_empty() && r.value_cmp.is_none() {
+                prior_exact.insert((r.alias_group.as_str(), p_unit_owned));
+            }
             skipped += 1;
             continue;
         };
         let day = day_of(r);
-        // a first value with no printed range and no lab flag, or an undecidable comparator with no flag,
-        // has nothing to be judged as in-range
-        let unassessed = (!measured.contains(r.alias_group.as_str())
-            && r.ref_low.is_none()
-            && r.ref_high.is_none()
-            && r.interpretation.is_none())
-            || (r.value_cmp.is_some() && r.interpretation.is_none());
-        let status_key = (day, r.alias_group.as_str());
-        if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(status_key) {
-            slot.insert(status(&mut tx, profile_id, &r.alias_group, day).await?);
+        // Share the exact same unassessed policy and prior-exact definition with ownhealth-rules.
+        let has_ref_bounds = ref_low.is_some() || ref_high.is_some();
+        let has_flag =
+            ownhealth_rules::normalized_flag(r.interpretation.as_deref(), r.printed_flag.as_deref()).is_some();
+        let mut has_prior_exact = prior_exact.contains(&(r.alias_group.as_str(), p_unit_owned.clone()));
+        if !has_prior_exact && !has_ref_bounds && !has_flag && r.value_cmp.is_none() {
+            has_prior_exact = ownhealth_rules::has_prior_comparable_exact(
+                &mut tx,
+                profile_id,
+                &r.alias_group,
+                r.effective_at,
+                r.recorded_at,
+                r.id,
+                p_unit,
+                &cats,
+            )
+            .await?;
         }
+        let unassessed =
+            ownhealth_rules::is_point_unassessed(has_prior_exact, has_ref_bounds, has_flag, r.value_cmp.is_some());
+        // each point's status is judged as of the point itself, never with a later reading of its day
+        let point_status = if unassessed {
+            Value::Null
+        } else {
+            status(&mut tx, profile_id, r, day).await?
+        };
         let lab = r.document_id.and_then(|d| labs.get(&d)).and_then(DocIssuer::raw);
         let key = method_key(r.method.as_deref(), r.loinc.as_deref(), lab);
         let method_change = previous_key.as_ref().is_some_and(|k| *k != key);
         if r.value_cmp.is_none() {
             series.push((key.clone(), value));
-            measured.insert(r.alias_group.as_str());
+            if r.sensitivity.is_empty() {
+                prior_exact.insert((r.alias_group.as_str(), p_unit_owned));
+            }
         }
         previous_key = Some(key.clone());
         let printed: Vec<&str> = [Some(r.printed_value.as_str()), r.printed_unit.as_deref()]
@@ -1015,7 +1114,7 @@ async fn trend(
             "method_change": method_change,
             "src": r.src_id,
             "src_label": Value::Null,
-            "status": if unassessed { Value::Null } else { statuses.get(&status_key).cloned().unwrap_or(Value::Null) },
+            "status": point_status,
         });
         let mut point = point;
         if let Some(cmp) = &r.value_cmp {

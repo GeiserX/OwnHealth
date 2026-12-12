@@ -16,6 +16,7 @@
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
+	import { statusLabelKey } from '#lib/logic/health';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { buildBars, changeMarkLabel, labsOf, layoutEventLabels, layoutMarks, measKey, niceStep } from '#lib/logic/axis';
 	import { calcUnit, forGroup, rowsForCard } from '#lib/logic/calc';
@@ -68,6 +69,12 @@
 	}
 	$effect(load);
 
+	// the list's status words come from the dashboard; a failed load is retried on its own
+	function loadDashboard() {
+		const slug = profile?.slug;
+		if (slug) dash.run(() => getDashboard(slug, i18n.lang), slug);
+	}
+
 	// List rows: latest value per alias group, newest first.
 	const groups = $derived.by(() => {
 		const by = new Map<string, { latest: ObservationOut; n: number }>();
@@ -82,7 +89,8 @@
 		return [...by.values()].sort((a, b) => a.latest.name.localeCompare(b.latest.name));
 	});
 
-	// Each marker's status word from the dashboard (lane E). A marker the dashboard does not show has none.
+	// Each marker's status word from the dashboard (lane E). A marker the dashboard does not show has none:
+	// its row reads the lab's flag, else Unassessed, as the detail page does (every list row is a stored result).
 	const statusOf = $derived(new Map((dash.data?.systems ?? []).flatMap((s) => (s.withheld ? [] : s.markers.map((m) => [m.alias_group, m.status] as const)))));
 	// An unknown code is not an outage: there is nothing to retry.
 	const unknown = $derived(trends.error instanceof ApiError && trends.error.status === 404 && trends.error.code === 'unknown');
@@ -261,6 +269,10 @@
 		{:else if !groups.length}
 			<div class="empty">{t('h1_bio_none')}</div>
 		{:else}
+			{#if !dash.data && dash.error}
+				<!-- the statuses did not arrive: say so and offer the retry, never show the rows as Unassessed -->
+				<NotReady error={dash.error} onretry={loadDashboard} />
+			{/if}
 			<div class="tscroll">
 			<table class="t nw bml">
 				<thead><tr><th>{t('h1_th_name')}</th><th>{t('h1_th_latest')}</th><th>{t('h1_th_status')}</th><th class="ph-hide">{t('h1_th_printed')}</th><th>{t('h1_th_date')}</th><th>{t('h1_th_lab')}</th><th style="text-align:right">{t('h1_th_n')}</th><th>{t('h1_th_source')}</th></tr></thead>
@@ -272,9 +284,11 @@
 								{fmtObsVal(g.latest)}{#if g.latest.value != null && (g.latest.unit ?? g.latest.printed.unit)}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.unit ?? g.latest.printed.unit)}</span>{:else if g.latest.value == null && g.latest.printed.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.printed.unit)}</span>{/if}
 							</td>
 							<td>
-								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} />
+								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} hasData={true} />
 								{:else if g.latest.interpretation}<span class="flag" style={ABN.has(g.latest.interpretation) ? `color:${C.out};border-color:${C.out}` : g.latest.interpretation === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{g.latest.interpretation}</span>
-								{:else}<span class="dim">—</span>{/if}
+								{:else if !dash.data && dash.loading}<span class="dim" role="status">{t('loading')}</span>
+								{:else if !dash.data && dash.error}<span class="dim" title={t('h1_na')}>?</span>
+								{:else}<StatusChip status="nodata" hasData={true} />{/if}
 							</td>
 							<td class="mono muted ph-hide">{g.latest.printed.name}</td>
 							<td class="num">{g.latest.date}</td>
@@ -320,7 +334,7 @@
 				<div class="card" style="padding:12px 14px 6px">
 					<div style="display:flex;align-items:center;gap:6px 16px;margin-bottom:4px;flex-wrap:wrap">
 						<div class="kv"><span class="big num">{fmtPtVal(last)}</span>{#if last.unit}<span class="muted">{unitLabel(last.unit)}</span>{/if}</div>
-						{#if marker}<StatusChip status={marker.status} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{/if}
+						{#if marker}<StatusChip status={marker.status} hasData={true} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{:else}<StatusChip status="nodata" hasData={true} />{/if}
 						<span class="muted" style="font-size:12px"><span class="num" style="white-space:nowrap">{last.date}</span> · <SourceChip label={last.src_label ?? last.src} src={last.src} onopen={openSource} /></span>
 						{#if (trends.data?.length ?? 0) > 1}
 							<div class="seg" role="group" aria-label={t('h1_th_value')} style="margin-left:auto">
@@ -565,7 +579,7 @@
 						{#each related as m (m.alias_group)}
 							<div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-top:1px solid #1c2632">
 								<a style="flex:1;color:inherit" href="/biomarkers?code={encodeURIComponent(m.alias_group)}">{m.name}</a>
-								<span class="num" style="color:{m.status === 'ok' ? 'inherit' : C[m.status]};font-weight:600">{numText(m.value)} {unitLabel(m.unit)}<span class="sr-only"> · {t(m.status)}</span></span>
+								<span class="num" style="color:{m.status === 'ok' ? 'inherit' : C[m.status]};font-weight:600">{numText(m.value)} {unitLabel(m.unit)}<span class="sr-only"> · {t(statusLabelKey(m.status, true))}</span></span>
 								{#if m.spark.length}<Sparkline values={m.spark} status={m.status} w={60} h={20} />{/if}
 							</div>
 						{/each}

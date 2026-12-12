@@ -23,6 +23,97 @@ use crate::pack::{Pack, PackError, System, int, text, truthy};
 
 pub const FLAGGED: [&str; 5] = ["H", "HH", "L", "LL", "A"];
 
+/// The unit in which an exact numeric measurement compares to others in its series: its canonical
+/// unit when converted, else its printed unit. Shared by `engine::evaluate` and the REST trend
+/// chart so both agree on whether an earlier exact reading is comparable to a later one.
+pub fn comparable_unit<'a>(
+    has_canonical: bool,
+    canonical_unit: Option<&'a str>,
+    printed_unit: Option<&'a str>,
+) -> Option<&'a str> {
+    if has_canonical { canonical_unit } else { printed_unit }
+}
+
+/// Whether a lab reading lacks enough context to be assessed as in-range: either it is a first
+/// reading with no earlier comparable exact numeric measurement, no reference bounds, and no flag,
+/// or it is a censored reading (`<`, `<=`, `>`, `>=`) with no flag. Shared by `engine::evaluate`
+/// and the REST trend chart so both agree on every point.
+pub fn is_point_unassessed(has_prior_exact: bool, has_ref_bounds: bool, has_flag: bool, has_comparator: bool) -> bool {
+    (!has_prior_exact && !has_ref_bounds && !has_flag) || (has_comparator && !has_flag)
+}
+
+/// The analyte group a row belongs to in the rules engine and trend chart: its own `alias_group`
+/// when that group is in the pack, otherwise the pack group mapped from its LOINC code.
+pub fn effective_group<'a>(pack: &'a Pack, alias_group: &'a str, loinc: Option<&str>) -> &'a str {
+    if !pack.analytes.contains_key(alias_group)
+        && let Some(g) = loinc.and_then(|l| pack.loinc_to_group.get(l))
+    {
+        return g.as_str();
+    }
+    alias_group
+}
+
+/// Normalized abnormal/normal flag from `interpretation` or `printed_flag`, ignoring whitespace-only
+/// values so the rules engine and trend chart always agree on whether a reading carries a flag.
+pub fn normalized_flag(interpretation: Option<&str>, printed_flag: Option<&str>) -> Option<String> {
+    interpretation
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| printed_flag.map(|p| p.trim().to_uppercase()).filter(|p| !p.is_empty()))
+}
+
+/// Whether the profile has a non-sensitive exact numeric reading in `group` (using the same
+/// `effective_group` rule as `load_points`) strictly before `(effective_at, recorded_at, id)` with
+/// the same `comparable_unit`. Matches `evaluate`'s `has_prior_exact` rule.
+#[allow(clippy::too_many_arguments)]
+pub async fn has_prior_comparable_exact(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    group: &str,
+    effective_at: DateTime<Utc>,
+    recorded_at: DateTime<Utc>,
+    id: Uuid,
+    target_unit: Option<&str>,
+    allowed_categories: &[&str],
+) -> Result<bool> {
+    let pack = crate::load_pack()?;
+    let codes: Vec<String> = pack
+        .analytes
+        .get(group)
+        .and_then(|a| a.get("loinc"))
+        .and_then(Value::as_array)
+        .map(|c| c.iter().map(text).collect())
+        .unwrap_or_default();
+    let sql = format!(
+        "select o.alias_group, o.loinc from observation o \
+         where o.profile_id = $1 and {} \
+           and o.category = any($9) \
+           and cardinality(o.sensitivity) = 0 \
+           and (o.alias_group = $3 or o.loinc = any($4)) \
+           and o.value_num is not null and o.value_cmp is null \
+           and (o.effective_at, o.recorded_at, o.id) < ($5, $6, $7) \
+           and (case when o.value_canonical is not null then o.unit_canonical else o.printed_unit end) \
+               is not distinct from $8",
+        visible_sql("o", "$2")
+    );
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(None::<DateTime<Utc>>)
+        .bind(group)
+        .bind(&codes)
+        .bind(effective_at)
+        .bind(recorded_at)
+        .bind(id)
+        .bind(target_unit)
+        .bind(allowed_categories)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(rows
+        .iter()
+        .any(|(ag, loinc)| effective_group(&pack, ag, loinc.as_deref()) == group))
+}
+
 pub fn status_rank(s: &str) -> u8 {
     match s {
         "out" => 4,
@@ -104,11 +195,11 @@ impl Point {
 
     /// The unit `comparable()` is in: two points compare only when these match.
     pub fn comparable_unit(&self) -> Option<&str> {
-        if self.canonical.is_some() {
-            self.canonical_unit.as_deref()
-        } else {
-            self.unit.as_deref()
-        }
+        comparable_unit(
+            self.canonical.is_some(),
+            self.canonical_unit.as_deref(),
+            self.unit.as_deref(),
+        )
     }
 
     pub fn method_key(&self) -> MethodKey {
@@ -169,6 +260,10 @@ pub struct Marker {
 }
 
 impl Marker {
+    pub fn has_data(&self) -> bool {
+        !self.points.is_empty() || self.wearable.is_some()
+    }
+
     pub fn latest(&self) -> Option<&Point> {
         self.points.last()
     }
@@ -280,6 +375,15 @@ impl Evaluation {
 
 // ------------------------------------------------------------------ loading ----
 
+/// The last reading an evaluation may see, in the order points are loaded: a chart point judged as
+/// of itself, so a later reading of the same day never lends it its status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cutoff {
+    pub effective_at: DateTime<Utc>,
+    pub recorded_at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
 async fn load_points(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -287,12 +391,21 @@ async fn load_points(
     known_at: Option<DateTime<Utc>>,
     group: Option<&str>,
     pack: &Pack,
+    through: Option<Cutoff>,
 ) -> Result<(HashMap<String, Vec<Point>>, i64)> {
     let mut where_ = vec![
         "o.profile_id = $1".to_string(),
         visible_sql("o", "$2"),
         "o.effective_at < $3".to_string(),
     ];
+    let cut = if group.is_some() { 6 } else { 4 };
+    if through.is_some() {
+        where_.push(format!(
+            "(o.effective_at, o.recorded_at, o.id) <= (${cut}, ${}, ${})",
+            cut + 1,
+            cut + 2
+        ));
+    }
     let mut codes: Vec<String> = Vec::new();
     if let Some(g) = group {
         codes = pack
@@ -304,11 +417,34 @@ async fn load_points(
             .unwrap_or_default();
         where_.push("(o.alias_group = any($4) or o.loinc = any($5))".into());
     }
+    // a dump restored from before migration 1394 (the basis) or 1395 (the resource as sent) is read
+    // as no basis and as the resource stored; the columns are named only where they exist, since
+    // reading them through the whole row costs more than the status's budget allows
+    let (has_basis, has_sent): (bool, bool) = sqlx::query_as(
+        "select exists(select 1 from pg_attribute where attrelid = 'observation'::regclass \
+                and attname = 'ref_basis' and not attisdropped), \
+                exists(select 1 from pg_attribute where attrelid = 'observation'::regclass \
+                and attname = 'source_fhir' and not attisdropped)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let basis = if has_basis {
+        "nullif(o.ref_basis, 'null')"
+    } else {
+        "null::jsonb"
+    };
+    let sent = if has_sent {
+        "coalesce(nullif(o.source_fhir, 'null'), o.fhir)"
+    } else {
+        "o.fhir"
+    };
     let sql = format!(
         "select o.id, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_cmp, o.value_canonical, o.unit_canonical, \
          o.printed_value, o.printed_unit, o.unit_ucum, o.printed_ref_range, o.ref_low, o.ref_high, \
+         {basis} as ref_basis, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
-         cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, d.provider_name as lab \
+         cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, s.import_ref, d.provider_name as lab, \
+         case when s.kind = 'fhir_import' then {sent} end as source_fhir \
          from observation o join src s on s.id = o.src_id left join document d on d.id = o.document_id \
          where {} order by o.effective_at, o.recorded_at, o.id",
         where_.join(" and ")
@@ -320,39 +456,69 @@ async fn load_points(
     if let Some(g) = group {
         q = q.bind(vec![g.to_string()]).bind(codes);
     }
+    if let Some(c) = through {
+        q = q.bind(c.effective_at).bind(c.recorded_at).bind(c.id);
+    }
     let rows = q.fetch_all(&mut *conn).await?;
     let mut series: HashMap<String, Vec<Point>> = HashMap::new();
     let mut sensitive = 0;
+    let mut judge = ownhealth_normalize::BoundsJudge::default();
     for r in rows {
         if r.try_get::<bool, _>("sensitive")? {
             sensitive += 1;
             continue;
         }
-        let mut group: String = r.try_get("alias_group")?;
+        let alias_group: String = r.try_get("alias_group")?;
         let loinc: Option<String> = r.try_get("loinc")?;
-        if !pack.analytes.contains_key(&group)
-            && let Some(g) = loinc.as_ref().and_then(|l| pack.loinc_to_group.get(l))
-        {
-            group = g.clone();
-        }
+        let group = effective_group(pack, &alias_group, loinc.as_deref()).to_string();
         let printed: Option<String> = r.try_get("printed_flag")?;
-        let printed = printed.map(|p| p.trim().to_uppercase()).filter(|p| !p.is_empty());
         let interpretation: Option<String> = r.try_get("interpretation")?;
         let effective: DateTime<Utc> = r.try_get("effective_at")?;
+        // stored bounds that cannot judge the value (another scale, out of order) assess nothing
+        let basis: Option<sqlx::types::Json<ownhealth_normalize::RefBasis>> = r.try_get("ref_basis")?;
+        // the value's unit is read as its writer read it: the code a FHIR source (or its reviewer)
+        // gave, else the display
+        let unit: Option<String> = r.try_get("printed_unit")?;
+        let source_fhir: Option<Value> = r.try_get("source_fhir")?;
+        let unit_ucum: Option<String> = r.try_get("unit_ucum")?;
+        let import_ref: Option<String> = r.try_get("import_ref")?;
+        let source = ownhealth_normalize::value_ucum(
+            ownhealth_normalize::ValueSource::new(
+                source_fhir.is_some(),
+                source_fhir.as_ref(),
+                import_ref.as_deref(),
+                loinc.as_deref(),
+            ),
+            ownhealth_normalize::ReviewedUnit::Stored {
+                unit_ucum: unit_ucum.as_deref(),
+                display: unit.as_deref(),
+            },
+        );
+        let value_num: Option<Decimal> = r.try_get("value_num")?;
+        let (ref_low, ref_high): (Option<Decimal>, Option<Decimal>) = (r.try_get("ref_low")?, r.try_get("ref_high")?);
+        // numeric bounds assess a number only: a text result keeps received bounds as stored, and
+        // only an independent lab flag assesses it
+        let (ref_low, ref_high) = if value_num.is_some()
+            && judge.judge(ref_low, ref_high, basis.as_deref(), source.as_deref(), unit.as_deref())
+        {
+            (ref_low, ref_high)
+        } else {
+            (None, None)
+        };
         series.entry(group).or_default().push(Point {
             id: r.try_get("id")?,
             date: effective.date_naive(),
-            value: r.try_get("value_num")?,
+            value: value_num,
             comparator: r.try_get("value_cmp")?,
             canonical: r.try_get("value_canonical")?,
             canonical_unit: r.try_get("unit_canonical")?,
             printed_value: r.try_get("printed_value")?,
-            unit: r.try_get("printed_unit")?,
+            unit,
             unit_ucum: r.try_get("unit_ucum")?,
             ref_text: r.try_get("printed_ref_range")?,
-            ref_low: r.try_get("ref_low")?,
-            ref_high: r.try_get("ref_high")?,
-            flag: interpretation.filter(|s| !s.is_empty()).or(printed),
+            ref_low,
+            ref_high,
+            flag: normalized_flag(interpretation.as_deref(), printed.as_deref()),
             loinc,
             method: r.try_get("method")?,
             lab: r.try_get("lab")?,
@@ -831,12 +997,25 @@ pub async fn evaluate(
     known_at: Option<DateTime<Utc>>,
     only_group: Option<&str>,
 ) -> Result<Evaluation> {
+    evaluate_through(conn, profile_id, as_of, pack, known_at, only_group, None).await
+}
+
+/// [`evaluate`] seeing only the readings up to and including `through`, when given.
+pub async fn evaluate_through(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    pack: &Pack,
+    known_at: Option<DateTime<Utc>>,
+    only_group: Option<&str>,
+    through: Option<Cutoff>,
+) -> Result<Evaluation> {
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("profile {profile_id} not found")))?;
     let minor = profile.is_minor(as_of, majority(&mut *conn, profile.household_id).await?);
     let age = profile.age_on(as_of);
-    let (series, sensitive) = load_points(&mut *conn, profile_id, as_of, known_at, only_group, pack).await?;
+    let (series, sensitive) = load_points(&mut *conn, profile_id, as_of, known_at, only_group, pack, through).await?;
 
     let mut flags: Vec<Map<String, Value>> = Vec::new();
     let mut stale: Vec<Map<String, Value>> = Vec::new();
@@ -917,7 +1096,15 @@ pub async fn evaluate(
                 put(&mut markers, m);
                 continue;
             };
-            m.status = if p.comparator.is_some() && p.flag.is_none() {
+            let has_prior_exact = m.points[..m.points.len() - 1]
+                .iter()
+                .any(|q| q.comparable().is_some() && q.comparable_unit() == p.comparable_unit());
+            m.status = if is_point_unassessed(
+                has_prior_exact,
+                p.ref_low.is_some() || p.ref_high.is_some(),
+                p.flag.is_some(),
+                p.comparator.is_some(),
+            ) {
                 "nodata"
             } else {
                 "ok"
@@ -1353,7 +1540,7 @@ fn system_state(system: &System, markers: &[Marker]) -> SystemState {
     let with_data: Vec<(usize, &Marker)> = ms
         .iter()
         .enumerate()
-        .filter(|(_, m)| m.status != "nodata")
+        .filter(|(_, m)| m.has_data())
         .map(|(i, m)| (i, *m))
         .collect();
     let newest = with_data.iter().filter_map(|(_, m)| m.newest()).max();
@@ -1381,13 +1568,15 @@ fn system_state(system: &System, markers: &[Marker]) -> SystemState {
     if with_data.iter().any(|(_, m)| m.status == "ok") {
         return state("ok", system.file.clone());
     }
-    let rule = with_data[0]
-        .1
-        .rule
-        .clone()
-        .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| system.file.clone());
-    state("stale", rule)
+    if let Some((_, m)) = with_data.iter().find(|(_, m)| m.status == "stale") {
+        let rule = m
+            .rule
+            .clone()
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| system.file.clone());
+        return state("stale", rule);
+    }
+    state("nodata", system.file.clone())
 }
 
 #[cfg(test)]
