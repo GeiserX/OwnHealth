@@ -870,10 +870,7 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     let visible = visible_rows(call, known, &resolution.groups, &categories)?;
     let mut resolved = resolved_of(call, &resolution, &visible.rows).await?;
     let withheld_rows = visible.any_withheld();
-    let Visible {
-        mut rows,
-        mut withheld,
-    } = visible;
+    let Visible { mut rows, mut withheld } = visible;
     let flagged_only = call.args.get("flagged_only").and_then(Value::as_bool).unwrap_or(false);
     // results of the window that flagged_only leaves out: measured, so the answer never says not measured
     let mut unflagged = 0usize;

@@ -989,7 +989,8 @@ async fn trend_stats_never_mix_a_point_without_a_canonical_value() -> R {
     assert_eq!(d["resolution"], "raw");
     assert_eq!(arr(&d["points"]).len(), 9);
     assert_eq!(d["stats"]["n"], 8, "{}", d["stats"]);
-    assert_eq!(d["stats"]["last_vs_previous_pct"], json!(py_round_pct(97.0, 118.0)));
+    // The latest reading cannot enter the series. The preceding pair is no longer the latest change.
+    assert_eq!(d["stats"].get("last_vs_previous_pct"), Some(&Value::Null));
     Ok(())
 }
 

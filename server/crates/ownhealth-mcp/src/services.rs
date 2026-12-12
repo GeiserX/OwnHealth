@@ -255,7 +255,9 @@ impl Services for Lanes {
                 ..Default::default()
             };
             match ownhealth_normalize::resolve_analyte(Some(conn), name, &q).await {
-                Ok(r) if r.refused || r.alias_group.is_empty() => Ok(None),
+                // An unmapped name still gets a storage slug. It is not a vocabulary match:
+                // search the printed names so a panel can offer each matching analyte.
+                Ok(r) if r.refused || r.candidates.is_empty() || r.alias_group.is_empty() => Ok(None),
                 Ok(r) => Ok(Some(r.alias_group)),
                 Err(Error::NotFound(_)) => Ok(None),
                 Err(e) => Err(e),
