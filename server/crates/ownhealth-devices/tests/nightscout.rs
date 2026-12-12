@@ -29,6 +29,7 @@ struct Fake {
     /// (date ms, sgv, device)
     entries: Vec<(i64, f64, &'static str)>,
     requests: Vec<String>,
+    repeat_page: bool,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -50,7 +51,12 @@ async fn v1(State(s): State<Shared>, Query(q): Query<Vec<(String, String)>>) -> 
     let gt = param(&q, "find[date][$gt]").unwrap_or(i64::MIN);
     let lt = param(&q, "find[date][$lt]").unwrap_or(i64::MAX);
     let count = param(&q, "count").unwrap_or(10) as usize;
-    let mut out: Vec<_> = f.entries.iter().filter(|e| e.0 > gt && e.0 < lt).cloned().collect();
+    let mut out: Vec<_> = f
+        .entries
+        .iter()
+        .filter(|e| f.repeat_page || (e.0 > gt && e.0 < lt))
+        .cloned()
+        .collect();
     out.sort_by_key(|e| std::cmp::Reverse(e.0));
     out.truncate(count);
     // a calibration and a status code among the readings, as real sites have
@@ -81,7 +87,12 @@ async fn v3(State(s): State<Shared>, headers: HeaderMap, Query(q): Query<Vec<(St
     }
     let gt = param(&q, "date$gt").unwrap_or(i64::MIN);
     let limit = param(&q, "limit").unwrap_or(10) as usize;
-    let mut out: Vec<_> = f.entries.iter().filter(|e| e.0 > gt).cloned().collect();
+    let mut out: Vec<_> = f
+        .entries
+        .iter()
+        .filter(|e| f.repeat_page || e.0 > gt)
+        .cloned()
+        .collect();
     out.sort_by_key(|e| e.0);
     out.truncate(limit);
     Json(json!({"status": 200, "result": out.iter().map(entry).collect::<Vec<_>>()})).into_response()
@@ -108,6 +119,7 @@ fn fake_with(readings: &[(DateTime<Utc>, f64)], device: &'static str) -> Shared 
             .map(|(t, v)| (t.timestamp_millis(), *v, device))
             .collect(),
         requests: Vec::new(),
+        repeat_page: false,
     }))
 }
 
@@ -537,28 +549,58 @@ fn minutes(from: DateTime<Utc>, n: i64, v: f64) -> Vec<(DateTime<Utc>, f64)> {
 
 #[tokio::test]
 async fn a_full_page_of_status_codes_does_not_end_the_backfill() -> R {
+    backfill_across_status_codes("v1").await
+}
+
+#[tokio::test]
+async fn a_full_page_of_status_codes_does_not_end_the_backfill_v3() -> R {
+    backfill_across_status_codes("v3").await
+}
+
+async fn backfill_across_status_codes(api: &str) -> R {
+    let env = Env::new().await?;
+    let lucia = env.fam.profile("lucia");
+    let start = Utc::now().duration_trunc(Duration::minutes(1))? - Duration::days(3);
+    // The first page in each direction is full. The second contains only status codes.
+    let page = nightscout::PAGE as i64;
+    let (older, newer) = if api == "v1" { (10, page) } else { (page, 10) };
+    let mut entries = minutes(start, older, 120.0);
+    entries.extend(minutes(start + Duration::days(1), page, 5.0));
+    entries.extend(minutes(start + Duration::days(2), newer, 110.0));
+    let base = serve(fake_with(&entries, "xDrip-DexcomG6")).await?;
+    let source = ns_source(&env, &base, api, Some(TOKEN), true).await?;
+    let run = poll(&env, source.id).await?;
+    assert_eq!(run["status"], "ok", "{api}: {run}");
+    assert_eq!(run["items_new"], json!(older + newer), "{api}: {run}");
+    let rows = env
+        .count("select count(*) from wearable_sample where profile_id = $1", lucia)
+        .await?;
+    assert_eq!(rows, older + newer, "{api}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_full_page_fails_the_run_and_keeps_the_cursor() -> R {
     for api in ["v1", "v3"] {
         let env = Env::new().await?;
-        let lucia = env.fam.profile("lucia");
-        let start = Utc::now().duration_trunc(Duration::minutes(1))? - Duration::days(3);
-        // older readings, then a full page of sensor status entries (a warm-up, a sensor error), then
-        // a full page of newer readings
-        let mut entries = minutes(start, 10, 120.0);
-        entries.extend(minutes(start + Duration::hours(1), nightscout::PAGE as i64, 5.0));
-        entries.extend(minutes(start + Duration::days(1), nightscout::PAGE as i64, 110.0));
-        let fake = fake_with(&entries, "xDrip-DexcomG6");
-        let base = serve(fake.clone()).await?;
+        let start = Utc::now() - Duration::days(2);
+        let fake = fake_with(&minutes(start, nightscout::PAGE as i64, 5.0), "xDrip");
+        fake.lock().unwrap_or_else(|e| e.into_inner()).repeat_page = true;
+        let base = serve(fake).await?;
         let source = ns_source(&env, &base, api, Some(TOKEN), true).await?;
-        let run = poll(&env, source.id).await?;
-        assert_eq!(
-            (run["status"].clone(), run["items_new"].clone()),
-            (json!("ok"), json!(10 + nightscout::PAGE)),
-            "{api}: {run}"
-        );
-        let rows = env
-            .count("select count(*) from wearable_sample where profile_id = $1", lucia)
+        let before = json!({"date_ms": start.timestamp_millis()});
+        sqlx::query("update source set cursor = $2 where id = $1")
+            .bind(source.id)
+            .bind(&before)
+            .execute(&env.db.pool)
             .await?;
-        assert_eq!(rows, 10 + nightscout::PAGE as i64, "{api}");
+        let run = poll(&env, source.id).await?;
+        assert_eq!(run["status"], "error", "{api}: {run}");
+        let after: Value = sqlx::query_scalar("select cursor from source where id = $1")
+            .bind(source.id)
+            .fetch_one(&env.db.pool)
+            .await?;
+        assert_eq!(after, before, "{api}");
     }
     Ok(())
 }

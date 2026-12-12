@@ -1149,17 +1149,24 @@ async fn a_re_read_day_that_failed_is_read_again_after_the_cursor_moves_past_it(
     poll(&env.ctx, &env.base, id).await?;
     // Polar's last stored day ended two days ago, so this poll's window reaches nine days back.
     let stored = env.mark(id, "polar").await?.expect("Polar's cursor") - Duration::days(2);
-    sqlx::query("update source set cursor = jsonb_set(cursor, '{providers,polar}', to_jsonb($2::timestamptz)) where id = $1")
-        .bind(id)
-        .bind(stored)
-        .execute(&env.ctx.pool)
-        .await?;
+    sqlx::query(
+        "update source set cursor = jsonb_set(cursor, '{providers,polar}', to_jsonb($2::timestamptz)) where id = $1",
+    )
+    .bind(id)
+    .bind(stored)
+    .execute(&env.ctx.pool)
+    .await?;
     // The oldest day of the window fails once; the other days and the newer ones read.
-    let oldest = stored - Duration::days(OVERLAP_DAYS);
+    let oldest = env.mark(id, "polar").await?.expect("stored cursor") - Duration::days(OVERLAP_DAYS);
     env.fake().fail_once_at = Some(oldest);
-    env.fake()
-        .rows
-        .push(sample("raw", "polar", "heart_rate", 63., "bpm", Utc::now() - Duration::minutes(5)));
+    env.fake().rows.push(sample(
+        "raw",
+        "polar",
+        "heart_rate",
+        63.,
+        "bpm",
+        Utc::now() - Duration::minutes(5),
+    ));
     let out = poll(&env.ctx, &env.base, id).await?;
     assert_eq!(
         out.problems,
@@ -1171,11 +1178,19 @@ async fn a_re_read_day_that_failed_is_read_again_after_the_cursor_moves_past_it(
     let hr = "select count(*) from wearable_sample where profile_id = $1 and metric = 'hr'";
     assert_eq!(env.count(hr).await?, 2, "the newer day is stored");
     let moved = env.mark(id, "polar").await?.expect("Polar's cursor");
-    assert!(moved - Duration::days(OVERLAP_DAYS) > oldest + Duration::days(1), "the failed day left the window");
+    assert!(
+        moved - Duration::days(OVERLAP_DAYS) > oldest + Duration::days(1),
+        "the failed day left the window"
+    );
     // A reading the vendor sent late for the failed day arrives at the next poll, once.
-    env.fake()
-        .rows
-        .push(sample("raw", "polar", "heart_rate", 64., "bpm", oldest + Duration::hours(18)));
+    env.fake().rows.push(sample(
+        "raw",
+        "polar",
+        "heart_rate",
+        64.,
+        "bpm",
+        oldest + Duration::hours(18),
+    ));
     let out = poll(&env.ctx, &env.base, id).await?;
     assert!(out.problems.is_empty(), "{:?}", out.problems);
     assert_eq!(env.count(hr).await?, 3, "the late reading of the failed day is stored");
@@ -1186,7 +1201,7 @@ async fn a_re_read_day_that_failed_is_read_again_after_the_cursor_moves_past_it(
         .bind(id)
         .fetch_one(&env.ctx.pool)
         .await?;
-    assert!(super::holes(Some(&cursor), "polar").is_empty(), "{cursor}");
+    assert!(cursor["holes"].get("polar").is_none(), "{cursor}");
     Ok(())
 }
 
@@ -3142,9 +3157,14 @@ async fn a_known_series_in_a_unit_we_do_not_take_alerts_while_the_others_sync() 
         .await?;
     assert!(message.contains("Polar") && !message.contains("Oura"), "{message}");
     // the vendor goes back to a unit OwnHealth takes: the clock ends and the alert closes
-    env.fake()
-        .rows
-        .push(sample("raw", "polar", "heart_rate", 66., "bpm", Utc::now() - Duration::minutes(1)));
+    env.fake().rows.push(sample(
+        "raw",
+        "polar",
+        "heart_rate",
+        66.,
+        "bpm",
+        Utc::now() - Duration::minutes(1),
+    ));
     poll(&env.ctx, &env.base, id).await?;
     assert_eq!(unreadable_since(&env, id, "polar").await?, None);
     sources::scheduler_tick(&env.ctx).await?;
