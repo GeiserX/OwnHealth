@@ -11,12 +11,14 @@
 		rows,
 		busy = false,
 		documentId = null,
+		itemId, selected = null, onlocate,
 		onaccept,
 		onreject
 	}: {
 		rows: ProposalRow[];
 		busy?: boolean;
 		documentId?: string | null;
+		itemId:string; selected?:string|null; onlocate?:(id:string)=>void;
 		onaccept: (edits: { rows: number[] }) => void;
 		onreject: () => void;
 	} = $props();
@@ -44,7 +46,16 @@
 					<span class="num">{r.value} {r.unit}</span>
 					<span class="dim">p{r.page}</span>
 				</label>
-				{#if documentId && r.grounding === 'grounded'}<a class="dim" href="?doc={documentId}&page={r.page}">{t('fu_pr_on_page')}</a>{/if}
+				{#if documentId && r.grounding === 'grounded'}
+					{@const id=itemId+':'+r.index}
+					{#if onlocate}
+						<button type="button" class="btn sm" id="evidence-{id}" aria-pressed={selected===id}
+							aria-label={[t('i2_show_on_page'),r.name,t('i2_page'),r.page].join(' · ')}
+							onclick={()=>onlocate?.(id)}>{t('i2_show_on_page')} · {r.page}</button>
+					{:else}
+						<a class="dim" href="?doc={documentId}&page={r.page}&item={itemId}#evidence-{id}">{t('fu_pr_on_page')}</a>
+					{/if}
+				{/if}
 				{#if !r.usable}
 					<div class="why" style="color:var(--out)">✕ {t('fu_pr_unusable')}</div>
 				{:else if r.grounding === 'ungrounded'}

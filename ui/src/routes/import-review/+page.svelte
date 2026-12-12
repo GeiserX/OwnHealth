@@ -42,7 +42,11 @@
 	import { shcCards, shcWaiting, shcWithheld } from '#lib/logic/shc';
 	import { cgmDoc, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocLines } from '#lib/logic/fit_import';
-	import { changeRows, storedValuesUnknown } from '#lib/logic/mcp_change';
+	import { reviewModel, recoverable, kindLabels } from '#lib/logic/reviewModel';
+	import ReviewDetails from '#lib/components/inbox/ReviewDetails.svelte';
+	import RejectedItems from '#lib/components/inbox/RejectedItems.svelte';
+	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
+	import { reopenReview } from '#lib/api';
 	import { proposalTitle, type FamilyProposal } from '#lib/logic/gedcom';
 	import { focusOrder } from '#lib/logic/imaging';
 	import FitResult from '#lib/components/pages2/FitResult.svelte';
@@ -64,6 +68,31 @@
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
 	const transfer = new Loader<Awaited<ReturnType<typeof getImportReview>>>();
+	let verified = $state<Record<string,boolean>>({});
+	let discard = $state<string | null>(null);
+	let undo = $state<ReviewItem | null>(null);
+	let revision = $state(0);
+	$effect(() => {
+		void prof?.id;
+		verified = {};
+		discard = null;
+		undo = null;
+	});
+	async function reject(item:ReviewItem, reason:string) {
+		const owner=prof?.id;
+		await rejectReview(item.id,reason);
+		if (owner === prof?.id && recoverable(item)) {
+			undo=item;
+			revision++;
+		}
+	}
+	function reopen(item:ReviewItem) {
+		return act(async()=>{
+			await reopenReview(item.id);
+			if (undo?.id===item.id) undo=null;
+			revision++;
+		});
+	}
 	let inspectingTransfer = $state<string | null>(null);
 	function inspectTransfer(id: string) {
 		if (inspectingTransfer === id && transfer.data?.proposal_id === id && !transfer.error) {
@@ -281,8 +310,15 @@
 		selected = id;
 		const it = rows.find((i) => i.id === id);
 		if (it) pageNo = pg(it);
+		const region = docProposals.flatMap(p=>p.rows.map(r=>({id:p.item.id+':'+r.index,page:r.page}))).find(r=>r.id===id);
+		if (region) {
+			pageNo = region.page;
+			const control=document.getElementById('evidence-'+id);
+			control?.scrollIntoView({block:'nearest'});
+			control?.focus({preventScroll:true});
+		}
 		requestAnimationFrame(() => document.querySelector('.box.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
-		document.getElementById(`rr-${id.slice(0, 8)}-n`)?.scrollIntoView({ block: 'nearest' });
+		if (it) document.getElementById(`rr-${id.slice(0, 8)}-n`)?.scrollIntoView({ block: 'nearest' });
 	}
 
 	// `inRow`: the caller shows the error next to its own control, so the failure is thrown back to it.
@@ -416,20 +452,15 @@
 	const docLabel = (d: DocumentSummary) => `${plain(d.filename) || d.provider_name || d.id.slice(0, 8)}`;
 	const kindWord = (prefix: string, v: string) => (t(prefix + v) !== prefix + v ? t(prefix + v) : v);
 	function mcpChange(i: ReviewItem): McpChangeReview | null {
-		return i.kind === 'mcp_change' ? i.payload as McpChangeReview : null;
-	}
-
-	function changeValue(value: unknown): string {
-		if (value === null || (Array.isArray(value) && value.length === 0)) return t('i2_mc_empty');
-		if (Array.isArray(value)) return value.map(changeValue).join(', ');
-		return typeof value === 'object' ? (JSON.stringify(value) ?? '') : String(value);
+		return i.kind === 'mcp_change' && i.payload?.draft ? i.payload as McpChangeReview : null;
 	}
 
 	function otherTitle(i: ReviewItem): string {
 		const p = i.payload as Record<string, unknown>;
 		const change = mcpChange(i);
 		if (change?.draft.record_kind === 'inbox_import') return t('i2_transfer_title');
-		if (change) return tf('i2_mc_' + change.draft.op, { kind: kindWord('tl_ty_', change.draft.record_kind) });
+		if (change && Object.hasOwn(kindLabels, change.draft.record_kind) && ['add','correct','retract'].includes(change.draft.op))
+			return tf('i2_mc_' + change.draft.op, { kind: t(kindLabels[change.draft.record_kind as keyof typeof kindLabels]) });
 		if (i.kind === 'agent_proposal') return tf('i2_ag_t', { kind: kindWord('i2_pk_', String(p.kind ?? '')), token: String(p.token_label ?? '—') });
 		// A failed job's payload may carry no file name; its document has one. Never show the job kind as a name.
 		if (i.kind === 'job_failed') {
@@ -561,6 +592,16 @@
 {#if actionError}<div class="p2err" role="alert" style="margin-bottom:8px" title={actionError.raw}>{actionError.text}</div>{/if}
 {#if notice}<div class="p2ok" role="status" style="margin-bottom:8px;font-size:12px">{notice}</div>{/if}
 
+<SourcePanel />
+{#if prof && prof.role !== 'viewer'}
+	{#key prof.slug}
+		<RejectedItems profile={prof.slug} {busy} {revision} title={otherTitle} {reopen} />
+		{#if undo}
+			{@const previous=undo}
+			<button class="btn sm" disabled={busy} onclick={()=>reopen(previous)}>{t('due_undo')} · {otherTitle(previous)}</button>
+		{/if}
+	{/key}
+{/if}
 {#if queue.error}
 	<NotReady error={queue.error} onretry={load} />
 {:else if queue.loading && !queue.data}
@@ -688,7 +729,7 @@
 							// the row leaves the list: say where its value went
 							notice = tf('i2_row_saved', { name: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? '') });
 						})}
-					onreject={(reason) => rowAct(() => rejectReview(it.id, reason))}
+					onreject={(reason) => rowAct(() => reject(it, reason))}
 					ondiscard={() => rowAct(() => dismissReview(it.id, 'untrusted text'))}
 					onalias={(b) => rowAct(async () => prof && addAlias({ profile: prof.slug, alias: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? ''), alias_group: b.alias_group, loinc: b.loinc, lang: i18n.lang }))}
 				/>
@@ -698,7 +739,7 @@
 			{#each docProposals as p (p.item.id)}
 				<div class="prop" data-row={p.item.id}>
 					<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
-					<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
+					<ProposalRows rows={p.rows} {busy} documentId={p.item.document_id} itemId={p.item.id} {selected} onlocate={pick} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => reject(p.item, 'rejected in review'))} />
 					<AgentContext item={p.item} docName={docNameOf} />
 				</div>
 			{/each}
@@ -727,7 +768,8 @@
 					{@const it = line.item}
 					{@const prows = proposalRows(it)}
 					{@const change = mcpChange(it)}
-					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
+					{@const view = reviewModel(it,app.me?.profiles ?? [],i18n.lang,t,docNameOf)}
+					{@const isTransfer = view.type === 'transfer'}
 					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
 					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change ? -1 : undefined}>
@@ -744,7 +786,7 @@
 								{#if it.kind === 'family_proposal'}<div class="dim" style="font-size:11.5px">{t('i2_fp_d')}</div>{/if}
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
-									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
+									<ProposalRows rows={prows} {busy} documentId={it.document_id} itemId={it.id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => reject(it, 'rejected in review'))} />
 								{:else if isTransfer}
 									{#if transferFile}
 										<p style="overflow-wrap:anywhere">{plain(transferFile.filename)}{transferFormat ? ` · ${transferFormat}` : ''} · {fileSize(transferFile.bytes)}</p>
@@ -756,35 +798,15 @@
 									{:else if inspectingTransfer === it.id && transfer.error}
 										<p role="status">{t('i2_transfer_failed')}</p>
 									{/if}
-								{:else if change}
-									{@const procedureTarget = change.draft.record_kind === 'procedure' && change.draft.target}
-									{#if procedureTarget}
-										<div class="dim">
-											{t('i2_mc_target')} · {changeValue(change.previous_fields.text ?? procedureTarget.id)}
-											{#if change.previous_fields.performed} · {changeValue(change.previous_fields.performed)}{/if}
-										</div>
+									{#if discard===it.id && inspectingTransfer===it.id && !transfer.loading}
+										{@const file=transferFile ? [plain(transferFile.filename),plain(transferFile.token_label)||t('i2_agent_chip')].join(' · ') : t('i2_transfer_failed')+' · '+it.created_at+' · '+it.id.slice(0,8)}
+										<ConfirmRow text={[prof?.display_name,file,t('rv_discard')].join(' · ')} confirmLabel={t('fu_delete_yes')} {busy}
+											oncancel={()=>discard=null} onconfirm={()=>act(()=>rejectReview(it.id,'discarded upload'))} />
 									{/if}
-									{#if storedValuesUnknown(change)}<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_mc_stored_unknown')}</div>{/if}
-									<dl class="mcp-change-fields">
-										<!-- the fields the proposal names and the ones approval changes with them -->
-										{#each changeRows(change) as row (row.field)}
-											{#if !procedureTarget || change.draft.fields || (row.field !== 'text' && row.field !== 'performed')}
-												<dt>{kindWord('i2_mc_', row.field)}</dt>
-												<dd>
-													{#if row.hasBefore}
-														<span class="dim">{t('i2_mc_before')} · {changeValue(row.before)}</span>
-													{/if}
-													<span>{changeValue(row.after)}</span>
-												</dd>
-											{/if}
-										{/each}
-									</dl>
-									{#if change.draft.reason}<div class="dim">{t('i2_mc_reason')} · {change.draft.reason}</div>{/if}
-									{#each change.checks as check (check.code)}
-										<div class="dim">{kindWord('i2_mc_check_', check.code)}</div>
-									{/each}
+								{:else if view.type!=='other' && prof}
+									<ReviewDetails item={it} {view} profile={prof} docName={docNameOf} onverified={ok => verified[it.id]=ok} />
 								{:else if otherText(it)}<pre class="p2untrusted" style="margin-top:4px">{otherText(it)}</pre>{/if}
-								{#if it.kind === 'agent_proposal'}<AgentContext item={it} docName={docNameOf} />{:else if it.context_src_ids?.length}<div class="dim mono" style="font-size:10.5px">{t('i2_based_on')} {it.context_src_ids.join(', ')}</div>{/if}
+								{#if it.kind === 'agent_proposal'}<AgentContext item={it} docName={docNameOf} />{:else if view.type==='other' && it.context_src_ids?.length}<div class="dim mono" style="font-size:10.5px">{t('i2_based_on')} {it.context_src_ids.join(', ')}</div>{/if}
 							{/if}
 						</td>
 						<td class="dim"><span class="num" style="white-space:nowrap">{day(it.created_at)}</span></td>
@@ -805,14 +827,27 @@
 								{#if it.document_id}<DocumentFileLink id={it.document_id} label={t(unmappedKeys(unmappedSummary(it) ?? {}).open)} docType={documentSummary(it.document_id)?.doc_type} filename={plain(documentSummary(it.document_id)?.filename) || undefined} profile={prof} class="btn sm" />{/if}
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
 							{:else if isTransfer}
-								<button class="btn sm" onclick={() => inspectTransfer(it.id)} aria-expanded={!!transferFile} disabled={busy || (inspectingTransfer === it.id && transfer.loading)}>{t('i2_transfer_details')}</button>
+								<button class="btn sm" onclick={() => {discard=null;inspectTransfer(it.id);}} aria-expanded={!!transferFile} disabled={busy || (inspectingTransfer === it.id && transfer.loading)}>{t('i2_transfer_details')}</button>
 								{#if transferFile}
 									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
 								{/if}
-								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
-							{:else if (it.kind === 'agent_proposal' && !prows) || it.kind === 'fhir_unmapped' || !!change}
-								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
-								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
+								<button class="btn sm no" onclick={() => {discard=it.id; if (!transferFile) inspectTransfer(it.id);}} disabled={busy || discard===it.id}>{t('i2_reject')}</button>
+							{:else if view.type==='assignment'}
+								{#if view.destination && it.document_id && docName(it.document_id)}
+									{@const target=view.destination}
+									<button class="btn sm ok" disabled={busy} onclick={()=>act(()=>acceptReview(it.id,{profile_id:target.id}))}>{tf('rv_assign',{name:target.display_name})}</button>
+								{/if}
+								<button class="btn sm wrap" disabled={busy} onclick={()=>act(()=>dismissReview(it.id))}>{t('rv_stay')}</button>
+							{:else if view.type==='amendment'}
+								<button class="btn sm ok" disabled={busy || !verified[it.id]} onclick={()=>act(()=>acceptReview(it.id))}>{t('i2_accept')}</button>
+								<button class="btn sm" disabled={busy} onclick={()=>act(()=>dismissReview(it.id))}>{t('rv_keep')}</button>
+							{:else if view.type==='genome'}
+								<button class="btn sm" disabled={busy} onclick={()=>act(()=>dismissReview(it.id))}>{t('i2_mark_read')}</button>
+							{:else if view.type==='unsupported' || view.type==='unverified'}
+								<button class="btn sm" disabled={busy} onclick={()=>act(()=>dismissReview(it.id))}>{t('i2_dismiss')}</button>
+							{:else if (it.kind === 'agent_proposal' && !prows) || view.type==='proposal' || view.type==='projection'}
+								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy || (view.type==='projection' && view.replacing && !verified[it.id])}>{t('i2_accept')}</button>
+								<button class="btn sm no" onclick={() => act(() => reject(it, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if it.kind === 'source_gap'}
 								<a class="btn sm" href="/connections">{t('con_nav')}</a>
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
@@ -862,10 +897,7 @@
 {/if}
 
 <style>
-	.mcp-change-fields { display: grid; grid-template-columns: fit-content(9rem) minmax(0, 1fr); gap: 3px 10px; margin: 6px 0; font-size: 0.9em; }
-	.mcp-change-fields dt { color: var(--dim); }
-	.mcp-change-fields dd { margin: 0; overflow-wrap: anywhere; }
-	.mcp-change-fields dd span { display: block; white-space: pre-wrap; }
+	.wrap { white-space:normal; max-width:18rem; height:auto; }
 	.seg button {
 		white-space: nowrap;
 	}

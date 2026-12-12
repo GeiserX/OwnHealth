@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Withheld rows from the API carry only the generic text and release metadata.
 	import type { ClinvarClass, GenomeEvent, GenomeEvents } from '#lib/api/types';
+	import { onMount } from 'svelte';
 	import { tf } from '#lib/components/pages1/util.svelte';
 	import { day } from '#lib/components/pages2/fmt';
 	import { i18n, t } from '#lib/i18n/index.svelte';
@@ -19,6 +20,13 @@
 		if (o?.class) return t('gen_cv_c_' + o.class);
 		return o?.in_previous_release === false ? t('gen_cv_not_in_prev') : t('gen_cv_not_reported');
 	}
+	onMount(() => {
+		const event=v.events.find(e=>'#event-'+e.id === location.hash);
+		if (event) {
+			open=event.id;
+			document.getElementById('event-'+event.id)?.scrollIntoView({block:'center'});
+		}
+	});
 	const toggle = (id: string) => (open = open === id ? null : id);
 </script>
 
@@ -34,7 +42,7 @@
 	{:else}
 		<ul class="rows">
 			{#each v.events as e (e.id)}
-				<li>
+				<li id="event-{e.id}">
 					<div class="head">
 						<span class="num dim when">{day(e.release_to)}</span>
 						{#if e.gene}<b>{e.gene}</b>{/if}

@@ -86,7 +86,7 @@ export const getProfiles = () => get<ProfileSummary[]>('/profiles');
 export const getSource = (srcId: string, includeText = false) =>
 	get<SourceDetail>(`/sources/${encodeURIComponent(srcId)}`, { include_text: includeText || undefined });
 
-export const listReview = (q: { status?: string; profile?: string; kind?: string; document_id?: Uuid } = {}) =>
+export const listReview = (q: { status?: string; profile?: string; kind?: string; document_id?: Uuid; limit?: number; offset?: number } = {}) =>
 	get<{ items: ReviewItem[]; open: number; open_by_kind?: Record<string, number> }>('/review', q);
 export const getReviewItem = (id: Uuid) => get<ReviewItem>(`/review/${id}`);
 export const acceptReview = (id: Uuid, edits?: Record<string, unknown>) =>
