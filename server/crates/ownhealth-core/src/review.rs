@@ -87,7 +87,11 @@ pub struct ReviewItem {
     #[serde(serialize_with = "row::opt_f32")]
     pub row_conf: Option<f32>,
     pub proposed_by_token: Option<Uuid>,
+    /// The documents and src ids the proposing agent read ([`crate::cycle_reach`]): never serialized
+    /// with the item, since a reader sees only the ones [`crate::cycle_reach::review_item`] keeps.
+    #[serde(skip_serializing)]
     pub context_documents: Option<Vec<Uuid>>,
+    #[serde(skip_serializing)]
     pub context_src_ids: Option<Vec<String>>,
     pub status: String,
     pub decided_by: Option<Uuid>,

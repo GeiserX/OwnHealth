@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::accessible_profiles;
+use ownhealth_core::cycle_reach::{audit_rows_sql, readers};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -64,12 +65,13 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     let before = validate::param(&q, "before").map(|_| e.int("query", &q, "before", 0, Some(1), None));
     e.done()?;
     let mut tx = rt.pool.begin().await?;
-    let managed: Vec<Uuid> = accessible_profiles(&mut tx, &p)
-        .await?
+    let perms = accessible_profiles(&mut tx, &p).await?;
+    let managed: Vec<Uuid> = perms
         .iter()
         .filter(|perm| can_manage(perm))
         .map(|perm| perm.profile.id)
         .collect();
+    let cycle_readers = readers(&perms);
     let profile = validate::param(&q, "profile").filter(|s| !s.is_empty());
     // One channel only ('mcp', 'ui', 'api'): what agents did is not buried under page views.
     let via = validate::param(&q, "via").filter(|s| !s.is_empty()).map(str::to_owned);
@@ -86,23 +88,28 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
         Some(r) => Some(Caller(p.clone()).require(&mut tx, r, None, None).await?.profile.id),
         None => None,
     };
-    let rows: Vec<Row> = sqlx::query_as(
+    // A trace of the cycle history shows only where the person reads it now, their own rows too.
+    let sql = format!(
         "select e.id, e.ts, e.actor_kind, e.via, e.action, e.tool, e.resource_type, e.resource_ids, e.src_ids, \
          e.args_summary, e.rows_out, e.bytes_out, e.result_kind, e.withheld, u.display_name as user_name, \
          t.label as token_label, e.client, p.slug as profile_slug \
-         from audit_event e left join app_user u on u.id = e.actor_id \
+         from {} left join app_user u on u.id = e.actor_id \
          left join api_token t on t.id = e.token_id left join profile p on p.id = e.profile_id \
          where (e.profile_id = any($1) or e.actor_id = $2) and ($3::uuid is null or e.profile_id = $3) \
-         and ($4::bigint is null or e.id < $4) and ($6::text is null or e.via = $6) order by e.id desc limit $5",
-    )
-    .bind(&managed)
-    .bind(p.user_id)
-    .bind(pid)
-    .bind(before)
-    .bind(limit)
-    .bind(via)
-    .fetch_all(&mut *tx)
-    .await?;
+         and ($4::bigint is null or e.id < $4) and ($6::text is null or e.via = $6) \
+         order by e.id desc limit $5",
+        audit_rows_sql("e", "$7")
+    );
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&managed)
+        .bind(p.user_id)
+        .bind(pid)
+        .bind(before)
+        .bind(limit)
+        .bind(via)
+        .bind(&cycle_readers)
+        .fetch_all(&mut *tx)
+        .await?;
     tx.commit().await?;
     let items: Vec<Value> = rows
         .into_iter()
@@ -181,18 +188,22 @@ async fn audit_who(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     let perm = Caller(p.clone()).require(&mut tx, slug, None, None).await?;
     let pid = perm.profile.id;
     let everyone = can_manage(&perm);
-    let rows: Vec<WhoRow> = sqlx::query_as(
+    // the counts and times leave out the traces of the cycle history unless the person reads it here
+    let sql = format!(
         "select e.actor_kind, e.via, count(*) as events, min(e.ts) as first_ts, max(e.ts) as last_ts, \
          min(u.display_name) as user_name, min(t.label) as token_label, min(e.client) as client \
-         from audit_event e left join app_user u on u.id = e.actor_id left join api_token t on t.id = e.token_id \
+         from {} left join app_user u on u.id = e.actor_id left join api_token t on t.id = e.token_id \
          where e.profile_id = $1 and ($2 or e.actor_id = $3) \
          group by e.actor_kind, e.actor_id, e.token_id, e.client, e.via order by max(e.id) desc",
-    )
-    .bind(pid)
-    .bind(everyone)
-    .bind(p.user_id)
-    .fetch_all(&mut *tx)
-    .await?;
+        audit_rows_sql("e", "$4")
+    );
+    let rows: Vec<WhoRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(pid)
+        .bind(everyone)
+        .bind(p.user_id)
+        .bind(readers(std::slice::from_ref(&perm)))
+        .fetch_all(&mut *tx)
+        .await?;
     tx.commit().await?;
     let items: Vec<Value> = rows
         .into_iter()

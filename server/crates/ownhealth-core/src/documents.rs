@@ -580,7 +580,7 @@ pub struct DocumentRef {
 }
 
 /// The `document.doc_type` check constraint (migration 1221; `check_mirror.rs` keeps them equal).
-pub const DOC_TYPES: [&str; 8] = [
+pub const DOC_TYPES: [&str; 9] = [
     "lab_report",
     "imaging_report",
     "discharge",
@@ -589,6 +589,7 @@ pub const DOC_TYPES: [&str; 8] = [
     "ecg",
     "other",
     WEARABLES_DOC_TYPE,
+    CYCLE_DOC_TYPE,
 ];
 
 /// The `doc_type` of a raw wearables export: a FIT activity file (`import.fit`) and a Gadgetbridge
@@ -602,10 +603,17 @@ pub const WEARABLES_DOC_TYPE: &str = "wearables";
 /// activity, but a run is no medical record, and its readings are on the Wearables screen under
 /// read:wearables. So every reader that takes documents by date or cites them (the timeline, the
 /// record gaps and their visits, the evidence of a Due decision) leaves wearables exports out through
-/// this one rule.
+/// this one rule. The original of a cycle CSV import ([`CYCLE_DOC_TYPE`]) is left out the same way:
+/// its rows are on the Cycle page, and the file is no visit.
 pub fn record_document_sql(doc: &str) -> String {
-    format!("{doc}.doc_type is distinct from '{WEARABLES_DOC_TYPE}'")
+    format!("({doc}.doc_type is null or {doc}.doc_type not in ('{WEARABLES_DOC_TYPE}', '{CYCLE_DOC_TYPE}'))")
 }
+
+/// The `doc_type` of the original of a cycle CSV import (`ownhealth_core::cycle_csv`). [`scope_for`]
+/// gives it the read key [`crate::access::CYCLE_DATA`]: read:records and read:sensitive from one
+/// grant before the file shows at all, in a list, a search, a count or an export. Set when the import
+/// stores the file, so every generic reader classifies it without knowing about the cycle history.
+pub const CYCLE_DOC_TYPE: &str = "cycle";
 
 /// The `document_source.channel` check constraint: how one arrival came in.
 pub const CHANNELS: [&str; 22] = [
@@ -1122,7 +1130,7 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
     if reviewed { "agent" } else { allowance }
 }
 
-const SENSITIVE_FACT_TABLES: [&str; 7] = [
+const SENSITIVE_FACT_TABLES: [&str; 9] = [
     "condition",
     "medication_statement",
     "allergy",
@@ -1130,6 +1138,8 @@ const SENSITIVE_FACT_TABLES: [&str; 7] = [
     "procedure",
     "encounter",
     "note",
+    "cycle_entry",
+    "cycle_interval",
 ];
 
 /// The payload keys of a held review row whose value carries `sensitivity`: `candidate_row`
@@ -1188,14 +1198,18 @@ pub async fn document_is_sensitive(conn: &mut PgConnection, document_id: Uuid) -
     Ok(v.unwrap_or(false))
 }
 
-const DOCUMENT_TYPE_SCOPES: [(&str, &[&str]); 3] = [
+const DOCUMENT_TYPE_SCOPES: [(&str, &[&str]); 4] = [
     ("read:wearables", &[WEARABLES_DOC_TYPE, "cgm", "apple_health"]),
     ("read:labs", &["lab_report", "lab"]),
     ("read:genome", &["genomics", "genome", "vcf"]),
+    (crate::access::CYCLE_DATA, &[CYCLE_DOC_TYPE]),
 ];
 
 /// The scope a document needs, by its type; a document whose flags hold a CGM import (`cgm`) holds every
-/// reading of the export, so it needs read:wearables whatever its type.
+/// reading of the export, so it needs read:wearables whatever its type. A cycle CSV original
+/// ([`CYCLE_DOC_TYPE`]) needs the read key [`crate::access::CYCLE_DATA`], which
+/// `Permission::has` understands, so a reader that checks the scope of a document leaves it out
+/// without read:records and read:sensitive from one grant.
 pub fn scope_for(doc_type: Option<&str>, cgm: bool) -> &'static str {
     if cgm {
         return "read:wearables";
@@ -1204,6 +1218,14 @@ pub fn scope_for(doc_type: Option<&str>, cgm: bool) -> &'static str {
         .iter()
         .find(|(_, types)| types.contains(&doc_type.unwrap_or_default()))
         .map_or("read:records", |(scope, _)| *scope)
+}
+
+/// A document of `scope` does not show that it exists to `perm`: a cycle CSV original without the
+/// cycle read key. Every documents route and tool asks this before anything else it could answer
+/// differently (a role, a scope, a page rule, a destination), so a hidden document answers as a
+/// missing one does.
+pub fn hides_existence(scope: &str, perm: &crate::access::Permission) -> bool {
+    scope == crate::access::CYCLE_DATA && !perm.has(crate::access::CYCLE_DATA)
 }
 
 /// The same scope classification as [`scope_for`], over the document alias `d`.

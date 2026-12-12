@@ -1,0 +1,595 @@
+//! Cycle history REST routes: the history view, stored periods, the version chain of a daily entry,
+//! and the CSV import with its preview (`docs/cycle-csv.md`).
+//!
+//! Every route needs `read:records` and `read:sensitive` on the same grant, like the daily entries
+//! in `private_records`. Writes need a browser session (`Caller` rejects PATs), the `write` action,
+//! and `read:sensitive` on the caller's own grant (the core checks).
+
+use std::collections::BTreeMap;
+
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{NaiveDate, Utc};
+use ownhealth_core::Runtime;
+use ownhealth_core::access::{Permission, Principal, PrincipalKind};
+use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::cycle_csv::{self as csvi, ImportSource, Resolution};
+use ownhealth_core::cycle_history::{self as ch, CycleIntervalIn, CycleIntervalRow};
+use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document};
+use ownhealth_core::notes::LifecycleFilter;
+use ownhealth_core::private_records::{self as pr, CYCLE_SYMPTOMS, CycleEntryRow, CycleListFilter};
+use ownhealth_core::provenance::{SrcIn, SrcRef};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::error::ApiError;
+use crate::extract::Caller;
+
+/// A CSV of [`csvi::CSV_MAX_BYTES`] sent as a JSON string, with room for escapes.
+const IMPORT_BODY_MAX: usize = 3 * csvi::CSV_MAX_BYTES;
+
+pub fn router() -> Router<Runtime> {
+    Router::new()
+        .route("/profiles/{p}/cycle/history", get(history))
+        .route("/profiles/{p}/cycle/export", get(export_csv))
+        .route("/profiles/{p}/cycle/{entry_id}/versions", get(entry_versions))
+        .route("/profiles/{p}/cycle/intervals", get(list_intervals).post(add_interval))
+        .route("/profiles/{p}/cycle/intervals/{interval_id}", get(get_interval))
+        .route(
+            "/profiles/{p}/cycle/intervals/{interval_id}/correct",
+            post(correct_interval),
+        )
+        .route(
+            "/profiles/{p}/cycle/intervals/{interval_id}/retract",
+            post(retract_interval),
+        )
+        .route(
+            "/profiles/{p}/cycle/import/preview",
+            post(import_preview).layer(DefaultBodyLimit::max(IMPORT_BODY_MAX)),
+        )
+        .route(
+            "/profiles/{p}/cycle/import",
+            post(import_commit).layer(DefaultBodyLimit::max(IMPORT_BODY_MAX)),
+        )
+}
+
+type ApiResult = Result<(StatusCode, Json<Value>), ApiError>;
+
+fn bad_input(msg: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad_input", msg)
+}
+
+fn parse_uuid(v: &str, label: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(v).map_err(|_| bad_input(format!("Invalid {label} UUID.")))
+}
+
+fn parse_opt_date(v: Option<&str>, label: &str) -> Result<Option<NaiveDate>, ApiError> {
+    match v.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => {
+            let date = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| bad_input(format!("Invalid {label} date; expected YYYY-MM-DD.")))?;
+            pr::validate_postgres_date(label, date)?;
+            Ok(Some(date))
+        }
+    }
+}
+
+fn audit_event(principal: &Principal, perm: &Permission, action: &str, rtype: &str, ids: &[String]) -> AuditEvent {
+    let via = if principal.kind == PrincipalKind::Token {
+        "api"
+    } else {
+        "ui"
+    };
+    let mut ev = AuditEvent::new(principal.actor_kind(), via, action);
+    ev.actor_id = principal.user_id;
+    ev.token_id = principal.token_id;
+    ev.tool = Some("cycle".into());
+    ev.profile_id = Some(perm.profile.id);
+    ev.resource_type = Some(rtype.into());
+    ev.resource_ids = Some(ids.to_vec());
+    ev.rows_out = Some(i32::try_from(ids.len()).unwrap_or(i32::MAX));
+    ev
+}
+
+async fn audit(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &Permission,
+    action: &str,
+    rtype: &str,
+    ids: &[String],
+) -> Result<(), ApiError> {
+    write_audit(conn, &audit_event(principal, perm, action, rtype, ids)).await?;
+    Ok(())
+}
+
+async fn require_reader(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Permission, ApiError> {
+    caller.require(conn, p, Some("read:records"), None).await
+}
+
+async fn require_writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Permission, ApiError> {
+    caller.require(conn, p, Some("read:records"), Some("write")).await
+}
+
+fn ids<T>(rows: &[T], id: impl Fn(&T) -> Uuid) -> Vec<String> {
+    rows.iter().map(|r| id(r).to_string()).collect()
+}
+
+pub(crate) fn entry_json(row: &CycleEntryRow) -> Value {
+    json!({
+        "id": row.id,
+        "date": row.entry_date,
+        "flow": row.flow,
+        "pain": row.pain,
+        "symptoms": row.symptoms,
+        "note": row.note,
+        "lifecycle": row.status,
+        "status_reason": row.status_reason,
+        "supersedes": row.supersedes,
+        "src": row.src_id,
+        "recorded_at": row.recorded_at.to_rfc3339(),
+    })
+}
+
+pub(crate) fn interval_json(row: &CycleIntervalRow) -> Value {
+    json!({
+        "id": row.id,
+        "start_on": row.start_on,
+        "end_on": row.end_on,
+        "start_precision": row.start_precision,
+        "end_precision": row.end_precision,
+        "classification": row.classification,
+        "lifecycle": row.status,
+        "status_reason": row.status_reason,
+        "supersedes": row.supersedes,
+        "src": row.src_id,
+        "recorded_at": row.recorded_at.to_rfc3339(),
+    })
+}
+
+// ------------------------------------------------------------------- History ----
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    from: Option<String>,
+    to: Option<String>,
+    as_of: Option<String>,
+}
+
+async fn history(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(p): Path<String>,
+    Query(q): Query<HistoryQuery>,
+) -> ApiResult {
+    let from = parse_opt_date(q.from.as_deref(), "from")?;
+    let to = parse_opt_date(q.to.as_deref(), "to")?;
+    let as_of = parse_opt_date(q.as_of.as_deref(), "as_of")?.unwrap_or_else(|| Utc::now().date_naive());
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_reader(&mut tx, &caller, &p).await?;
+    let h = ch::cycle_history(&mut tx, &perm, from, to, as_of).await?;
+    let mut read = ids(&h.entries, |e| e.id);
+    read.extend(ids(&h.intervals, |i| i.id));
+    audit(&mut tx, &caller.0, &perm, "read", "cycle_history", &read).await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "from": h.from,
+            "to": h.to,
+            "as_of": h.as_of,
+            "entries": h.entries.iter().map(entry_json).collect::<Vec<_>>(),
+            "intervals": h.intervals.iter().map(interval_json).collect::<Vec<_>>(),
+            "logged_cycles": h.logged_cycles,
+            "period_cycles": h.period_cycles,
+            "coverage": h.coverage,
+            "corroboration": h.corroboration,
+            "symptoms_catalog": CYCLE_SYMPTOMS,
+        })),
+    ))
+}
+
+async fn entry_versions(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, entry_id)): Path<(String, String)>,
+) -> ApiResult {
+    let entry_id = parse_uuid(&entry_id, "entry_id")?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_reader(&mut tx, &caller, &p).await?;
+    let chain = pr::cycle_entry_history(&mut tx, &perm, entry_id).await?;
+    if chain.is_empty() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "No such cycle entry."));
+    }
+    audit(&mut tx, &caller.0, &perm, "read", "cycle_entry", &ids(&chain, |e| e.id)).await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "versions": chain.iter().map(entry_json).collect::<Vec<_>>() })),
+    ))
+}
+
+// ------------------------------------------------------------------- Periods ----
+
+#[derive(Debug, Deserialize)]
+struct IntervalListQuery {
+    from: Option<String>,
+    to: Option<String>,
+    lifecycle: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntervalBody {
+    start_on: NaiveDate,
+    end_on: Option<NaiveDate>,
+    start_precision: Option<String>,
+    end_precision: Option<String>,
+    classification: Option<String>,
+    reason: Option<String>,
+}
+
+impl IntervalBody {
+    fn input(&self, profile_id: Uuid) -> CycleIntervalIn {
+        CycleIntervalIn {
+            profile_id,
+            start_on: self.start_on,
+            end_on: self.end_on,
+            start_precision: self.start_precision.clone(),
+            end_precision: self.end_precision.clone(),
+            classification: self.classification.clone(),
+            sensitivity: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetractBody {
+    reason: String,
+}
+
+fn manual_src(principal: &Principal, profile_id: Uuid) -> SrcRef {
+    SrcRef::New(SrcIn {
+        profile_id: Some(profile_id),
+        label: Some("manual".into()),
+        ..SrcIn::manual(principal.user_id)
+    })
+}
+
+async fn list_intervals(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(p): Path<String>,
+    Query(q): Query<IntervalListQuery>,
+) -> ApiResult {
+    let filter = CycleListFilter {
+        from: parse_opt_date(q.from.as_deref(), "from")?,
+        to: parse_opt_date(q.to.as_deref(), "to")?,
+        lifecycle: match q.lifecycle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => LifecycleFilter::Current,
+            Some(s) => LifecycleFilter::parse(s)?,
+        },
+    };
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_reader(&mut tx, &caller, &p).await?;
+    let rows = ch::list_intervals(&mut tx, &perm, &filter).await?;
+    audit(
+        &mut tx,
+        &caller.0,
+        &perm,
+        "read",
+        "cycle_interval",
+        &ids(&rows, |r| r.id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "items": rows.iter().map(interval_json).collect::<Vec<_>>() })),
+    ))
+}
+
+async fn get_interval(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, interval_id)): Path<(String, String)>,
+) -> ApiResult {
+    let interval_id = parse_uuid(&interval_id, "interval_id")?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_reader(&mut tx, &caller, &p).await?;
+    let chain = ch::interval_history(&mut tx, &perm, interval_id).await?;
+    let Some(row) = chain.first() else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "No such period."));
+    };
+    let mut body = interval_json(row);
+    body["versions"] = json!(chain.iter().map(interval_json).collect::<Vec<_>>());
+    audit(
+        &mut tx,
+        &caller.0,
+        &perm,
+        "read",
+        "cycle_interval",
+        &ids(&chain, |r| r.id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::OK, Json(body)))
+}
+
+async fn add_interval(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(p): Path<String>,
+    Json(body): Json<IntervalBody>,
+) -> ApiResult {
+    if body.reason.is_some() {
+        return Err(bad_input("reason is only for a correction."));
+    }
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_writer(&mut tx, &caller, &p).await?;
+    let src = manual_src(&caller.0, perm.profile.id);
+    let row = ch::add_interval(&mut tx, &perm, &body.input(perm.profile.id), &src, "person").await?;
+    audit(
+        &mut tx,
+        &caller.0,
+        &perm,
+        "write",
+        "cycle_interval",
+        &[row.id.to_string()],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(interval_json(&row))))
+}
+
+async fn correct_interval(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, interval_id)): Path<(String, String)>,
+    Json(body): Json<IntervalBody>,
+) -> ApiResult {
+    let interval_id = parse_uuid(&interval_id, "interval_id")?;
+    let reason = body.reason.clone().unwrap_or_default();
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_writer(&mut tx, &caller, &p).await?;
+    let src = manual_src(&caller.0, perm.profile.id);
+    let row = ch::correct_interval(
+        &mut tx,
+        &perm,
+        interval_id,
+        &body.input(perm.profile.id),
+        None,
+        &src,
+        "person",
+        &reason,
+    )
+    .await?;
+    audit(
+        &mut tx,
+        &caller.0,
+        &perm,
+        "correct",
+        "cycle_interval",
+        &[interval_id.to_string(), row.id.to_string()],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(interval_json(&row))))
+}
+
+async fn retract_interval(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, interval_id)): Path<(String, String)>,
+    Json(body): Json<RetractBody>,
+) -> ApiResult {
+    let interval_id = parse_uuid(&interval_id, "interval_id")?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_writer(&mut tx, &caller, &p).await?;
+    ch::retract_interval(&mut tx, &perm, interval_id, &body.reason).await?;
+    audit(
+        &mut tx,
+        &caller.0,
+        &perm,
+        "retract",
+        "cycle_interval",
+        &[interval_id.to_string()],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "id": interval_id, "status": "retracted" })),
+    ))
+}
+
+// -------------------------------------------------------------------- Import ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewBody {
+    csv: String,
+    filename: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportBody {
+    csv: String,
+    filename: Option<String>,
+    fingerprint: String,
+    #[serde(default)]
+    resolutions: BTreeMap<usize, Resolution>,
+    /// The reason a replaced record's version history shows; needed when a row replaces one.
+    reason: Option<String>,
+}
+
+async fn import_preview(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(p): Path<String>,
+    Json(body): Json<PreviewBody>,
+) -> ApiResult {
+    let _ = body.filename;
+    let parsed = csvi::parse_csv(body.csv.as_bytes())?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_writer(&mut tx, &caller, &p).await?;
+    let plan = csvi::plan_import(&mut tx, &perm, &parsed).await?;
+    let shown: Vec<String> = plan
+        .rows
+        .iter()
+        .filter_map(|r| r.existing_id.map(|i| i.to_string()))
+        .collect();
+    audit(&mut tx, &caller.0, &perm, "read", "cycle_import", &shown).await?;
+    tx.commit().await?;
+    Ok((StatusCode::OK, Json(json!(plan))))
+}
+
+async fn import_commit(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(p): Path<String>,
+    Json(body): Json<ImportBody>,
+) -> ApiResult {
+    let parsed = csvi::parse_csv(body.csv.as_bytes())?;
+    let replaces = body.resolutions.values().any(|r| *r == Resolution::Replace);
+    let reason = body.reason.as_deref().map(str::trim).unwrap_or_default();
+    if replaces && reason.is_empty() {
+        return Err(bad_input("reason is required when a row replaces a stored record."));
+    }
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_writer(&mut tx, &caller, &p).await?;
+    // One importer at a time per profile, so the plan cannot change between the check and the writes.
+    ch::lock_profile_periods(&mut tx, perm.profile.id).await?;
+    let plan = csvi::plan_import(&mut tx, &perm, &parsed).await?;
+    if plan.fingerprint != body.fingerprint {
+        return Err(csvi::stale_preview().into());
+    }
+    plan.check_resolutions(&body.resolutions)?;
+    if plan.writes(&body.resolutions) == 0 {
+        tx.commit().await?;
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "document_id": null, "outcome": csvi::ImportOutcome {
+                unchanged: plan.counts.unchanged,
+                kept: body.resolutions.values().filter(|r| **r == Resolution::Keep).count(),
+                unresolved: plan.counts.conflict.saturating_sub(body.resolutions.len()),
+                invalid: plan.counts.invalid,
+                ..Default::default()
+            } })),
+        ));
+    }
+    let bytes = body.csv.into_bytes();
+    let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    let blobs = rt.blobs.clone();
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(perm.profile.id);
+    let sha = tokio::task::spawn_blocking(move || blobs.put_bytes(owner, &bytes))
+        .await
+        .map_err(|e| ownhealth_core::Error::Other(e.into()))?
+        .map_err(ownhealth_core::Error::from)?;
+    let filename = body
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .unwrap_or("cycle.csv")
+        .to_string();
+    let doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some(&filename),
+            doc_type: Some(CYCLE_DOC_TYPE),
+            ..NewDocument::upload(perm.profile.household_id, Some(perm.profile.id), &sha, "text/csv", size)
+        },
+    )
+    .await?;
+    // The same bytes may already be a document of this profile (an upload in Documents): it holds
+    // cycle data all the same, so it takes the cycle type, which only a cycle reader sees.
+    sqlx::query(
+        "update document set doc_type = $2, flags = flags || jsonb_build_object('sensitive', true) where id = $1",
+    )
+    .bind(doc.id)
+    .bind(CYCLE_DOC_TYPE)
+    .execute(&mut *tx)
+    .await?;
+    let source = ImportSource {
+        user_id: caller.0.user_id,
+        document_id: doc.id,
+        reason: if reason.is_empty() { "import" } else { reason },
+    };
+    let outcome = csvi::commit_import(&mut tx, &perm, &parsed, &plan, &body.resolutions, &source).await?;
+    audit(
+        &mut tx,
+        &caller.0,
+        &perm,
+        "import",
+        "cycle_import",
+        &[doc.id.to_string()],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "document_id": doc.id, "outcome": outcome })),
+    ))
+}
+
+// -------------------------------------------------------------------- Export ----
+
+async fn export_csv(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) -> Result<Response, ApiError> {
+    let mut tx = rt.pool.begin().await?;
+    let perm = require_reader(&mut tx, &caller, &p).await?;
+    let entries = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
+    let intervals = ch::list_intervals(&mut tx, &perm, &CycleListFilter::default()).await?;
+    let mut parts = csvi::write_csv_parts(&entries, &intervals)?;
+    let mut read = ids(&entries, |e| e.id);
+    read.extend(ids(&intervals, |i| i.id));
+    audit(&mut tx, &caller.0, &perm, "export", "cycle_export", &read).await?;
+    tx.commit().await?;
+    if parts.len() == 1 {
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (header::CONTENT_DISPOSITION, "attachment; filename=\"cycle.csv\""),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            parts.remove(0),
+        )
+            .into_response());
+    }
+    // More than the importer reads in one file: each part is a file it reads, in order.
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/zip"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"cycle.zip\""),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        zip_parts(&parts)?,
+    )
+        .into_response())
+}
+
+/// The parts of a split export as `cycle-1.csv`, `cycle-2.csv`, ... in one zip.
+fn zip_parts(parts: &[String]) -> Result<Vec<u8>, ApiError> {
+    use std::io::Write;
+    let fail = |e: &dyn std::fmt::Display| {
+        ownhealth_core::Error::Other(std::io::Error::other(format!("cycle export zip: {e}")).into())
+    };
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (i, part) in parts.iter().enumerate() {
+        zip.start_file(format!("cycle-{}.csv", i + 1), options)
+            .map_err(|e| fail(&e))?;
+        zip.write_all(part.as_bytes()).map_err(|e| fail(&e))?;
+    }
+    Ok(zip.finish().map_err(|e| fail(&e))?.into_inner())
+}

@@ -1128,6 +1128,8 @@
             "allergy",
             "appointment",
             "condition",
+            "cycle_entry",
+            "cycle_interval",
             "family_edge",
             "family_member",
             "immunization",
@@ -1442,6 +1444,143 @@
                   }
                 },
                 "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "cycle_entry"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "date": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "flow": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "none",
+                      "spotting",
+                      "light",
+                      "medium",
+                      "heavy",
+                      null
+                    ]
+                  },
+                  "pain": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "maximum": 10
+                  },
+                  "symptoms": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "maxItems": 20,
+                    "items": {
+                      "enum": [
+                        "cramps",
+                        "headache",
+                        "migraine",
+                        "bloating",
+                        "fatigue",
+                        "back_pain",
+                        "pelvic_pain",
+                        "breast_tenderness",
+                        "nausea",
+                        "acne",
+                        "mood_changes",
+                        "anxiety",
+                        "irritability",
+                        "insomnia",
+                        "hot_flashes",
+                        "dizziness",
+                        "cravings",
+                        "constipation",
+                        "diarrhea",
+                        "discharge_changes"
+                      ]
+                    }
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 4000
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "cycle_interval"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "start_on": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "end_on": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date"
+                  },
+                  "start_precision": {
+                    "enum": [
+                      "day",
+                      "month",
+                      "year"
+                    ]
+                  },
+                  "end_precision": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "day",
+                      "month",
+                      "year",
+                      null
+                    ]
+                  },
+                  "classification": {
+                    "enum": [
+                      "recorded",
+                      "reported",
+                      "inferred"
+                    ]
+                  }
+                }
               }
             }
           }
@@ -2394,6 +2533,48 @@
                 "required": [
                   "name",
                   "decision"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "cycle_entry"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "date"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "cycle_interval"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "start_on"
                 ]
               }
             }

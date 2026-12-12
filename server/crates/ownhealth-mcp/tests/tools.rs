@@ -1388,6 +1388,34 @@ async fn private_record_source(kind: &str) -> R {
                 .await?;
             "cycle_entry"
         }
+        "cycle_interval" => {
+            sqlx::query(
+                "insert into cycle_interval (profile_id, start_on, end_on, end_precision, src_id) \
+                 values ($1, '2026-09-01', '2026-09-05', 'day', $2)",
+            )
+            .bind(alex)
+            .bind(&src)
+            .execute(&mut *conn)
+            .await?;
+            "cycle_interval"
+        }
+        "cycle_link" => {
+            let own = create_src(&mut conn, &input).await?;
+            let entry: uuid::Uuid = sqlx::query_scalar(
+                "insert into cycle_entry (profile_id, entry_date, src_id) values ($1, '2026-09-01', $2) returning id",
+            )
+            .bind(alex)
+            .bind(&own)
+            .fetch_one(&mut *conn)
+            .await?;
+            sqlx::query("insert into cycle_source_link (profile_id, entry_id, src_id) values ($1, $2, $3)")
+                .bind(alex)
+                .bind(entry)
+                .bind(&src)
+                .execute(&mut *conn)
+                .await?;
+            "cycle_entry"
+        }
         _ => unreachable!("test record kind"),
     };
 
@@ -1447,7 +1475,11 @@ async fn private_record_source(kind: &str) -> R {
     let ok = authorized.call("get_source", linked).await?.ok();
     assert_eq!(ok["data"]["src_id"], src);
     assert_eq!(ok["data"]["status"], "current");
-    assert_eq!(ok["data"]["fact"]["table"], expected_table);
+    if expected_table.is_empty() {
+        assert!(ok["data"]["fact"].is_null(), "{ok}");
+    } else {
+        assert_eq!(ok["data"]["fact"]["table"], expected_table);
+    }
     Ok(())
 }
 
@@ -1464,6 +1496,16 @@ async fn get_source_hides_ordinary_directive_without_read_records() -> R {
 #[tokio::test]
 async fn get_source_hides_cycle_without_both_read_scopes() -> R {
     private_record_source("cycle").await
+}
+
+#[tokio::test]
+async fn get_source_hides_cycle_interval_without_both_read_scopes() -> R {
+    private_record_source("cycle_interval").await
+}
+
+#[tokio::test]
+async fn get_source_hides_cycle_corroboration_without_both_read_scopes() -> R {
+    private_record_source("cycle_link").await
 }
 
 #[tokio::test]

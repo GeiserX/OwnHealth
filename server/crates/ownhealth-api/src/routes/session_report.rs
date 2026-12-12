@@ -87,21 +87,22 @@ async fn get_report(State(rt): State<Runtime>, SessionCaller(p): SessionCaller) 
     let sessions = if enabled {
         // The report reads the rows GET /audit shows this person: calls their own tokens made and
         // calls on profiles they manage. Another member's calls elsewhere stay out, as in the log.
-        let managed: Vec<Uuid> = accessible_profiles(&mut tx, &p)
-            .await?
+        let perms = accessible_profiles(&mut tx, &p).await?;
+        let managed: Vec<Uuid> = perms
             .iter()
             .filter(|perm| can_manage(perm))
             .map(|perm| perm.profile.id)
             .collect();
+        let cycle_readers = ownhealth_core::cycle_reach::readers(&perms);
         // An unrecorded tool call breaks the run without being part of either session. The audit
         // id gives calls with the same timestamp a stable order. Group by token internally only.
-        sqlx::query_as(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"with ordered as (
                 select e.id, e.ts, e.token_id, e.tool, e.result_kind, e.not_assessed_n, e.arg_bytes,
                        lag(e.ts) over by_token as prev_at,
                        lag(e.arg_bytes is not null and e.not_assessed_n is not null, 1, false)
                            over by_token as prev_recorded
-                from audit_event e join app_user u on u.id = e.actor_id
+                from {visible} join app_user u on u.id = e.actor_id
                 where u.household_id = $1 and e.via = 'mcp' and e.actor_kind = 'token'
                       and e.token_id is not null and e.tool is not null and e.action like 'tools/call:%'
                       and (e.actor_id = $2 or e.profile_id = any($3))
@@ -132,10 +133,12 @@ async fn get_report(State(rt): State<Runtime>, SessionCaller(p): SessionCaller) 
             from recent join stats using (token_id, session_no)
             group by started_at, ended_at, last_id
             order by ended_at desc, last_id desc"#,
-        )
+            visible = ownhealth_core::cycle_reach::audit_rows_sql("e", "$4")
+        )))
         .bind(household_id)
         .bind(uid)
         .bind(&managed)
+        .bind(&cycle_readers)
         .fetch_all(&mut *tx)
         .await?
     } else {

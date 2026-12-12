@@ -24,10 +24,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::cycle_reach::ReviewBatch;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
-    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document,
+    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document_in,
     opens_review_documents, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
@@ -71,8 +72,28 @@ const OUT_KEYS: [&str; 17] = [
     "created_at",
 ];
 
-fn item_out(item: &ReviewItem) -> R<Value> {
-    let full = serde_json::to_value(item).map_err(Error::from)?;
+/// The item as the caller sees it. The ids its agent read are the ones the cycle reach keeps
+/// ([`ownhealth_core::cycle_reach::review_item`]): `ReviewItem` never serializes them itself.
+/// None: the item names cycle data the caller does not read, and shows as if it did not exist.
+/// `batch` holds the cycle ids of the items of a list page; an item it was not read for is looked up.
+async fn item_out(
+    conn: &mut PgConnection,
+    perms: &[Permission],
+    item: &ReviewItem,
+    batch: &ReviewBatch,
+) -> R<Option<Value>> {
+    let reads = item
+        .profile_id
+        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
+        .is_some_and(ownhealth_core::cycle_reach::reads);
+    let Some(context) = batch.review_item(conn, reads, item).await? else {
+        return Ok(None);
+    };
+    let mut full = serde_json::to_value(item).map_err(Error::from)?;
+    if let Some(obj) = full.as_object_mut() {
+        obj.insert("context_src_ids".into(), json!(context.src_ids));
+        obj.insert("context_documents".into(), json!(context.documents));
+    }
     let mut out = Map::new();
     for k in OUT_KEYS {
         out.insert(k.into(), full.get(k).cloned().unwrap_or(Value::Null));
@@ -94,7 +115,7 @@ fn item_out(item: &ReviewItem) -> R<Value> {
     if let Some(docs) = full.get("context_documents").filter(|v| !v.is_null()) {
         out.insert("context_documents".into(), docs.clone());
     }
-    Ok(Value::Object(out))
+    Ok(Some(Value::Object(out)))
 }
 
 /// The caller's permission on the profile document `doc` is on now and the scope it needs, when the
@@ -302,6 +323,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         if batch.is_empty() {
             break;
         }
+        let cycle = ReviewBatch::read(&mut tx, &batch).await?;
         for i in batch {
             if (shown.len() as i64) >= limit {
                 break;
@@ -309,7 +331,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
             let show = match i.profile_id {
                 None => shows_household_items(counted.iter().copied()),
                 Some(pid) => match by_profile.get(&pid) {
-                    Some(p) => visible(&i, p) && opens_document(&mut tx, &i, p).await?,
+                    Some(p) => visible(&i, p) && opens_document_in(&mut tx, &i, p, &cycle).await?,
                     None => false,
                 },
             };
@@ -341,8 +363,11 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     write_audit(&mut tx, &audit).await?;
     // `-> dict`: pydantic's JSON mode writes the datetimes with `Z` (GET /review/{id} did not)
     let mut out = Vec::with_capacity(shown.len());
+    let cycle = ReviewBatch::read(&mut tx, &shown).await?;
     for i in &shown {
-        let mut v = item_out(i)?;
+        let Some(mut v) = item_out(&mut tx, &perms, i, &cycle).await? else {
+            continue;
+        };
         pydantic_datetimes(&mut v, &["decided_at", "created_at"]);
         hide_unread_document(&mut tx, &perms, i, &mut v).await?;
         out.push(v);
@@ -377,9 +402,11 @@ async fn get_one(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<
         result => result?,
     };
     audit(&mut tx, &caller.0, &item, "read").await?;
-    let mut out = item_out(&item)?;
+    let perms = accessible_profiles(&mut tx, &caller.0).await?;
+    let mut out = item_out(&mut tx, &perms, &item, &ReviewBatch::default())
+        .await?
+        .ok_or_else(no_item)?;
     if item.document_id.is_some() {
-        let perms = accessible_profiles(&mut tx, &caller.0).await?;
         hide_unread_document(&mut tx, &perms, &item, &mut out).await?;
     }
     tx.commit().await?;

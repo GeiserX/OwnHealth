@@ -1255,7 +1255,13 @@ async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() 
 
     let db = TestDb::empty().await?;
     let migrations = migrate::embedded()?;
-    let before: Vec<_> = migrations.iter().filter(|m| m.version <= 1380).cloned().collect();
+    // 1520 (cycle_interval) comes early: add_note's sensitivity check below names every sensitive
+    // fact table, and the migration needs nothing from 1381-1393.
+    let before: Vec<_> = migrations
+        .iter()
+        .filter(|m| m.version <= 1380 || m.version == 1520)
+        .cloned()
+        .collect();
     migrate::migrate(&db.pool, &before).await?;
     let temp = tempfile::tempdir()?;
     let blobs = BlobStore::new(temp.path())?;

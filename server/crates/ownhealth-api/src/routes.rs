@@ -11,6 +11,7 @@ pub mod calculators;
 pub mod care_plans;
 pub mod connectors;
 pub mod core;
+pub mod cycle;
 pub mod devices;
 pub mod documents;
 pub mod drug_check;
@@ -80,6 +81,7 @@ pub fn all() -> Router<Runtime> {
         .merge(oauth::router())
         .merge(observations::router())
         .merge(ow_proxy::setup_router())
+        .merge(cycle::router())
         .merge(private_records::router())
         .merge(records::router())
         .merge(review::router())

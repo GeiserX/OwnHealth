@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
+use ownhealth_core::cycle_reach::ReviewBatch;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
@@ -167,6 +168,19 @@ pub async fn opens_review_documents(
     perm: &Permission,
     allow_detach_receipt: bool,
 ) -> Result<bool> {
+    if !shows_cycle_traces(&mut *conn, item, perm).await? {
+        return Ok(false);
+    }
+    opens_documents_of(conn, item, perm, allow_detach_receipt).await
+}
+
+/// [`opens_review_documents`] once the item's cycle traces are known to show.
+async fn opens_documents_of(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    perm: &Permission,
+    allow_detach_receipt: bool,
+) -> Result<bool> {
     match (item.kind.as_str(), item.document_id) {
         (ownhealth_core::review::MCP_CHANGE_KIND, _) => {
             let perm = perm.own_only();
@@ -208,9 +222,45 @@ pub async fn opens_review_documents(
     }
 }
 
-/// [`opens_document`] decided once per document and profile within one count: many grouped items of
-/// one bundle cost one lookup.
-type Opens = HashMap<(Uuid, Uuid), bool>;
+/// An item that names the cycle history outside the ids its agent read shows only to who reads that
+/// history on its profile ([`ownhealth_core::cycle_reach::review_item`]): the list, every count and
+/// every decision ask it here, before any other rule.
+async fn shows_cycle_traces(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<bool> {
+    shows_cycle_traces_in(conn, item, perm, &ReviewBatch::default()).await
+}
+
+/// [`shows_cycle_traces`] from the cycle ids of the batch the item came in.
+async fn shows_cycle_traces_in(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    perm: &Permission,
+    batch: &ReviewBatch,
+) -> Result<bool> {
+    let reads = ownhealth_core::cycle_reach::reads(perm);
+    Ok(batch.review_item(conn, reads, item).await?.is_some())
+}
+
+/// [`opens_document`] for an item of a scan batch whose cycle ids `batch` holds, so a list page
+/// decides its items without a query each.
+pub async fn opens_document_in(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    perm: &Permission,
+    batch: &ReviewBatch,
+) -> Result<bool> {
+    if !shows_cycle_traces_in(&mut *conn, item, perm, batch).await? {
+        return Ok(false);
+    }
+    opens_documents_of(conn, item, perm, true).await
+}
+
+/// What one count has decided so far: [`opens_document`] once per document and profile (many grouped
+/// items of one bundle cost one lookup), and the cycle ids of the scan batch it walks.
+#[derive(Default)]
+struct Opens {
+    documents: HashMap<(Uuid, Uuid), bool>,
+    batch: ReviewBatch,
+}
 
 async fn opens_document_once(
     conn: &mut PgConnection,
@@ -218,17 +268,20 @@ async fn opens_document_once(
     perm: &Permission,
     decided: &mut Opens,
 ) -> Result<bool> {
+    if !shows_cycle_traces_in(&mut *conn, item, perm, &decided.batch).await? {
+        return Ok(false);
+    }
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
-        return opens_document(conn, item, perm).await;
+        return opens_documents_of(conn, item, perm, true).await;
     }
     let Some(doc) = item.document_id.filter(|_| item.kind == "fhir_unmapped_summary") else {
         return Ok(true);
     };
-    if let Some(opens) = decided.get(&(perm.profile.id, doc)) {
+    if let Some(opens) = decided.documents.get(&(perm.profile.id, doc)) {
         return Ok(*opens);
     }
-    let opens = opens_document(conn, item, perm).await?;
-    decided.insert((perm.profile.id, doc), opens);
+    let opens = opens_documents_of(conn, item, perm, true).await?;
+    decided.documents.insert((perm.profile.id, doc), opens);
     Ok(opens)
 }
 
@@ -268,7 +321,7 @@ pub async fn shown_per_document(
     documents: &[Uuid],
 ) -> Result<HashMap<Uuid, i64>> {
     let mut shown = HashMap::new();
-    let mut decided = Opens::new();
+    let mut decided = Opens::default();
     if !perm.can("review") || documents.is_empty() {
         return Ok(shown);
     }
@@ -281,6 +334,7 @@ pub async fn shown_per_document(
     .bind(perm.profile.id)
     .fetch_all(&mut *conn)
     .await?;
+    decided.batch = ReviewBatch::read(&mut *conn, &items).await?;
     for i in &items {
         let show = match i.profile_id {
             // the list takes a held study or a sync alert only on a profile it names
@@ -373,13 +427,14 @@ pub async fn count_shown_by_kind(
         },
         &kinds,
     );
-    let mut decided = Opens::new();
+    let mut decided = Opens::default();
     let mut shown = BTreeMap::new();
     loop {
         let batch = scan.next(&mut *conn).await?;
         if batch.is_empty() {
             break;
         }
+        decided.batch = ReviewBatch::read(&mut *conn, &batch).await?;
         for i in batch {
             let show = match i.profile_id.map(|pid| by_profile.get(&pid)) {
                 None => household_items,

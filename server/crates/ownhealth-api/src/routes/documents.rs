@@ -33,11 +33,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_auth::sessions::require_step_up;
-use ownhealth_core::access::{Permission, Principal, ProfileRef, effective_permission, lock_own_permission, require};
+use ownhealth_core::access::{
+    CYCLE_DATA, Permission, Principal, ProfileRef, effective_permission, lock_own_permission, require,
+};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{
-    document_is_sensitive, may_read_genome_document, scope_for, scope_sql, sensitive_document_sql,
+    document_is_sensitive, hides_existence, may_read_genome_document, scope_for, scope_sql, sensitive_document_sql,
 };
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
 use ownhealth_core::{Error, Runtime};
@@ -238,7 +240,7 @@ impl Doc {
         }
         let cgm = self.row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
         let scope = scope_for(self.str("doc_type"), cgm);
-        if !self.perm.own_scopes.contains(scope) {
+        if !self.perm.own_has(scope) {
             let msg = format!("Emergency access only reads; this needs {scope} on your own grant.");
             return Err(Error::access_denied("break_glass", msg).into());
         }
@@ -298,6 +300,9 @@ async fn check_document_row(
     let doc_type = json_row.get("doc_type").and_then(Value::as_str);
     let cgm = json_row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
     let doc_scope = scope_for(doc_type, cgm);
+    if hides_existence(doc_scope, &perm) {
+        return Err(unknown_document());
+    }
     let scopes = [Some(doc_scope), scope_extra];
     for scope in scopes.into_iter().flatten() {
         if !perm.has(scope) {
@@ -360,7 +365,7 @@ pub async fn list_for(
         Err(_) => ProfileRef::Name(p),
     };
     let perm = require(&mut *conn, principal, r, None, None).await?;
-    let scopes = ["read:labs", "read:records", "read:wearables", "read:genome"];
+    let scopes = ["read:labs", "read:records", "read:wearables", "read:genome", CYCLE_DATA];
     let readable: Vec<_> = scopes.into_iter().filter(|scope| perm.has(scope)).collect();
     if readable.is_empty() {
         return Err(Error::access_denied(
@@ -819,7 +824,11 @@ pub async fn reassign_document(
         let source_id = document_profile(&row)?;
         // Only the role is checked on this unlocked read: an import may still be classifying the
         // document, so its scope is checked on the locked row below.
+        let doc_type: Option<String> = row.try_get("doc_type")?;
+        let flags: Value = row.try_get("flags")?;
+        let doc_scope = scope_for(doc_type.as_deref(), flags.get("cgm_csv").is_some());
         let early = match effective_permission(&mut *conn, principal, source_id).await {
+            Ok(perm) if hides_existence(doc_scope, &perm) => Err(unknown_document()),
             Ok(perm) if perm.can("import") => Ok(()),
             Ok(perm) => Err(ApiError::from(Error::access_denied(
                 "forbidden",
@@ -835,7 +844,6 @@ pub async fn reassign_document(
             return Err(error.into());
         }
         let mime: String = row.try_get("mime")?;
-        let flags: Value = row.try_get("flags")?;
         let family_import = imports_family_members(&mime, flags.get("shc").is_some());
         let lock_source = async |conn: &mut PgConnection| {
             if family_import {

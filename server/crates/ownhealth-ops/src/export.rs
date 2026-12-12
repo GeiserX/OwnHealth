@@ -22,6 +22,7 @@ use std::io::{self, Read, Seek, Write};
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use futures::TryStreamExt;
 use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
+use ownhealth_core::cycle_reach::ProfileIds;
 use ownhealth_core::family::{self, FamilyCondition};
 use ownhealth_core::pyjson::{py_date, py_isoformat_utc};
 use ownhealth_core::{Error, Result};
@@ -122,25 +123,33 @@ struct Lines {
     bytes: u64,
 }
 
-/// Writes zip entries and remembers sha256, size and line count for the manifest.
+/// Writes zip entries and remembers sha256, size and line count for the manifest. Every line passes
+/// the reader's cycle reach: a line that names an id of the cycle history the reader may not see is
+/// never written ([`ownhealth_core::cycle_reach::ProfileIds`]), whichever table or file it is for.
 struct Writer<W: Write + Seek> {
     zip: ZipWriter<W>,
     files: Vec<Value>,
     paths: HashSet<String>,
     open: BTreeMap<String, Lines>,
+    hidden: ProfileIds,
 }
 
 impl<W: Write + Seek> Writer<W> {
-    fn new(out: W) -> Self {
+    fn new(out: W, hidden: ProfileIds) -> Self {
         Writer {
             zip: ZipWriter::new(out),
             files: Vec::new(),
             paths: HashSet::new(),
             open: BTreeMap::new(),
+            hidden,
         }
     }
 
-    fn line(&mut self, path: &str, obj: &Value) -> Result<()> {
+    /// Write one line; false when the line names a hidden id and was left out (count only written lines).
+    fn line(&mut self, path: &str, obj: &Value) -> Result<bool> {
+        if self.hidden.names(obj) {
+            return Ok(false);
+        }
         let mut data = serde_json::to_vec(obj)?;
         data.push(b'\n');
         let l = self.open.entry(path.to_string()).or_insert_with(|| Lines {
@@ -153,7 +162,7 @@ impl<W: Write + Seek> Writer<W> {
         l.hash.update(&data);
         l.lines += 1;
         l.bytes += data.len() as u64;
-        Ok(())
+        Ok(true)
     }
 
     /// Make sure the file exists in the zip even when no line is written (Python opened it eagerly).
@@ -332,6 +341,25 @@ fn safe_resource_type(s: &str) -> bool {
 /// Write the full export of one profile into `out` and return the manifest. `out` is written to,
 /// never stored: the export does not land in the blob store or in backups.
 ///
+/// What an archive holds beyond the rows every manager of the profile exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportReach {
+    /// The cycle history: its rows ([`CYCLE_TABLES`]), the originals of its CSV imports, the sources
+    /// behind them, and the proposed cycle changes. Only for a caller whose own grant reads it
+    /// (`access::CYCLE_DATA`). Without it the archive looks as if the profile held none: the cycle
+    /// tables' files are left out, and no line of any other file names an id of the history
+    /// (`cycle_reach::ProfileIds`, applied by the writer to every line).
+    pub cycle: bool,
+}
+
+impl ExportReach {
+    /// Every row of the profile.
+    pub const FULL: ExportReach = ExportReach { cycle: true };
+}
+
+/// The tables of the cycle history.
+pub const CYCLE_TABLES: [&str; 3] = ["cycle_entry", "cycle_interval", "cycle_source_link"];
+
 /// The export runs several queries (FHIR tables, documents, sources). For a consistent archive
 /// the caller passes a connection inside a `repeatable read` transaction, so a concurrent import
 /// cannot add a source whose document the export already skipped.
@@ -341,6 +369,18 @@ pub async fn export_profile<W: Write + Seek>(
     profile_id: Uuid,
     out: W,
     fmt: &str,
+) -> Result<Value> {
+    export_profile_for(conn, blobs, profile_id, out, fmt, ExportReach::FULL).await
+}
+
+/// [`export_profile`], holding only what `reach` allows.
+pub async fn export_profile_for<W: Write + Seek>(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile_id: Uuid,
+    out: W,
+    fmt: &str,
+    reach: ExportReach,
 ) -> Result<Value> {
     if fmt != "zip" {
         return Err(Error::Invalid(format!("unknown export format {fmt}")));
@@ -363,7 +403,8 @@ pub async fn export_profile<W: Write + Seek>(
     let Some((pid, slug, display_name, birth, sex, deceased, country)) = prof else {
         return Err(Error::NotFound("profile not found".into()));
     };
-    let mut w = Writer::new(out);
+    let hidden = ProfileIds::hidden(&mut *conn, profile_id, reach.cycle).await?;
+    let mut w = Writer::new(out, hidden.clone());
     let mut patient = Map::new();
     patient.insert("resourceType".into(), json!("Patient"));
     patient.insert("id".into(), json!(pid.to_string()));
@@ -500,8 +541,9 @@ pub async fn export_profile<W: Write + Seek>(
                 };
                 res.insert(field.into(), patient_ref.clone());
             }
-            w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))?;
-            bump(&mut counts, &rtype, 1);
+            if w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))? {
+                bump(&mut counts, &rtype, 1);
+            }
         }
     }
 
@@ -526,6 +568,11 @@ pub async fn export_profile<W: Write + Seek>(
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
+    // the original of a cycle CSV import, without the cycle reach: neither its entry nor its file
+    let docs: Vec<DocRow> = docs
+        .into_iter()
+        .filter(|d| !hidden.contains(&d.0.to_string()))
+        .collect();
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
         let sha = hex::encode(sha);
         let path = format!("files/{sha}/{}", safe_name(filename.as_deref()));
@@ -603,6 +650,9 @@ pub async fn export_profile<W: Write + Seek>(
         .fetch(&mut *conn);
         while let Some(s) = rows.try_next().await? {
             let id: String = s.try_get("id")?;
+            if hidden.contains(&id) {
+                continue;
+            }
             let kind: String = s.try_get("kind")?;
             let actor_kind: String = s.try_get("actor_kind")?;
             let document_id: Option<Uuid> = s.try_get("document_id")?;
@@ -639,8 +689,9 @@ pub async fn export_profile<W: Write + Seek>(
             if let Some(e) = entity {
                 entry.insert("entity".into(), e);
             }
-            w.line("fhir/Provenance.ndjson", &Value::Object(entry))?;
-            bump(&mut counts, "Provenance", 1);
+            if w.line("fhir/Provenance.ndjson", &Value::Object(entry))? {
+                bump(&mut counts, "Provenance", 1);
+            }
         }
     }
 
@@ -665,16 +716,35 @@ pub async fn export_profile<W: Write + Seek>(
 
     // everything else, as stored
     for table in &raw_tables {
+        // Without the cycle reach the archive does not even name the cycle tables.
+        if !reach.cycle && CYCLE_TABLES.contains(&table.as_str()) {
+            continue;
+        }
         let path = format!("ownhealth/{table}.ndjson");
         w.touch(&path);
+        // ... nor keep an audit row that traces the cycle history: the log is read as every reader
+        // of it reads it.
+        let from = if table == "audit_event" && !reach.cycle {
+            ownhealth_core::cycle_reach::audit_rows_sql("t", "array[]::uuid[]")
+        } else {
+            format!("{} t", quote(table))
+        };
         // `t.*`, not `t`: in a table with a column named t (wearable_sample, wearable_rollup,
         // vendor_score), `to_jsonb(t)` reads that column and each line would be a bare timestamp
-        let q = format!("select to_jsonb(t.*) from {} t where profile_id = $1", quote(table));
+        let q = format!("select to_jsonb(t.*) from {from} where t.profile_id = $1");
         let mut rows = sqlx::query_scalar::<_, Value>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(mut row) = rows.try_next().await? {
+            // a review item shows without the hidden ids its agent read, or not at all when it is
+            // about hidden data itself; any other row that names a hidden id the writer leaves out
+            if table == "review_item" {
+                let Some(shown) = hidden.review_row(row) else {
+                    continue;
+                };
+                row = shown;
+            }
             if table == "review_item"
                 && let Some(obj) = row.as_object()
             {
@@ -717,8 +787,9 @@ pub async fn export_profile<W: Write + Seek>(
                     obj.shift_remove("label");
                 }
             }
-            w.line(&path, &row)?;
-            n += 1;
+            if w.line(&path, &row)? {
+                n += 1;
+            }
         }
         counts.insert(format!("ownhealth/{table}"), json!(n));
     }
@@ -752,8 +823,9 @@ pub async fn export_profile<W: Write + Seek>(
             {
                 continue;
             }
-            w.line(&path, &row)?;
-            n += 1;
+            if w.line(&path, &row)? {
+                n += 1;
+            }
         }
         counts.insert(format!("ownhealth/{table}"), json!(n));
     }
@@ -772,8 +844,9 @@ pub async fn export_profile<W: Write + Seek>(
         .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
-            w.line(path, &row)?;
-            n += 1;
+            if w.line(path, &row)? {
+                n += 1;
+            }
         }
         counts.insert("ownhealth/family_member_document".into(), json!(n));
     }

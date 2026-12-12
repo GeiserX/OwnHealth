@@ -28,6 +28,10 @@ pub enum Error {
     /// A value that fails validation (the Python ValueError / pydantic error). HTTP 422.
     #[error("{0}")]
     Invalid(String),
+    /// A refusal a page says in the person's own language: a stable code and the values its message
+    /// needs. HTTP 409 when it conflicts with what is stored, 422 when the input is wrong.
+    #[error("{}", .0.message)]
+    Coded(Box<Coded>),
     /// The provider policy rejects samples from this provider. HTTP 422.
     #[error("Wearable samples from provider {provider:?} are not allowed.")]
     WearableIngestDenied { provider: String },
@@ -68,7 +72,41 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// The body of [`Error::Coded`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Coded {
+    /// Stable, for a page to translate.
+    pub code: &'static str,
+    /// The same refusal in English, for logs and for a client that does not know the code.
+    pub message: String,
+    /// The values the message names (dates, line numbers), by name.
+    pub details: serde_json::Map<String, serde_json::Value>,
+    /// A conflict with stored data (HTTP 409); otherwise wrong input (HTTP 422).
+    pub conflict: bool,
+}
+
 impl Error {
+    /// [`Error::Coded`]. `details` is an object; any other value is dropped.
+    pub fn coded(code: &'static str, message: impl Into<String>, details: serde_json::Value, conflict: bool) -> Self {
+        Error::Coded(Box::new(Coded {
+            code,
+            message: message.into(),
+            details: match details {
+                serde_json::Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            },
+            conflict,
+        }))
+    }
+
+    /// The stable code of an [`Error::Coded`].
+    pub fn coded_code(&self) -> Option<&'static str> {
+        match self {
+            Error::Coded(c) => Some(c.code),
+            _ => None,
+        }
+    }
+
     pub fn access_denied(code: &str, message: impl Into<String>) -> Self {
         Error::AccessDenied {
             code: code.into(),
@@ -100,6 +138,15 @@ impl Error {
             _ => None,
         }
     }
+}
+
+/// A row an exclusion constraint refused (SQLSTATE 23P01), by constraint name.
+pub fn is_exclusion_violation(err: &sqlx::Error, constraint: &str) -> bool {
+    matches!(
+        err,
+        sqlx::Error::Database(db)
+            if db.code().as_deref() == Some("23P01") && db.constraint() == Some(constraint)
+    )
 }
 
 pub(crate) fn is_unique_violation(err: &sqlx::Error, constraint: &str) -> bool {

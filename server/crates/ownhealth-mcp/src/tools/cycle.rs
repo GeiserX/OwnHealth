@@ -1,0 +1,1205 @@
+//! Cycle history for agents (docs/design/mcp-v2.md): `list_cycle_entries` (the daily log),
+//! `get_cycle_history` (stored periods, the cycles derived from each, and how many days were logged),
+//! and the reviewed `cycle_entry` and `cycle_interval` changes of `propose_change`.
+//!
+//! Every path needs `read:records` and `read:sensitive` on the same grant: both tables always carry
+//! the `reproductive` label. A stored period never stands in for a day: `get_cycle_history` keeps the
+//! daily log, the periods and the cycles derived from each apart, and counts the days nobody logged.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use ownhealth_core::access::Permission;
+use ownhealth_core::cycle_history::{
+    self as ch, CycleIntervalIn, CycleIntervalRow, INTERVAL_CLASSIFICATIONS, INTERVAL_PRECISIONS,
+};
+use ownhealth_core::private_records::{
+    self as pr, CYCLE_FLOWS, CYCLE_MAX_SYMPTOMS, CYCLE_NOTE_MAX_CHARS, CYCLE_PAIN_MAX, CYCLE_PAIN_MIN, CYCLE_SYMPTOMS,
+    CycleEntryIn, CycleEntryRow,
+};
+use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
+use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange};
+use ownhealth_core::text::untrusted;
+use serde_json::{Map, Value, json};
+use sqlx::{AssertSqlSafe, PgConnection};
+use uuid::Uuid;
+
+use super::change::{AppliedChange, ChangeContext, ChangeDomain, PreparedChange, ReviewContext};
+use super::{Answer, Call, Fail, Keyset, ToolResult, ToolSpec, source, visible_record_rows};
+use crate::envelope::ToolError;
+use crate::v2_contract as v2;
+
+const SCOPE: &str = "read:records";
+const ENTRY: &str = "cycle_entry";
+const INTERVAL: &str = "cycle_interval";
+
+fn readable(perm: &Permission) -> bool {
+    perm.has(SCOPE) && perm.may_read_sensitive(SCOPE)
+}
+
+fn require_read(perm: &Permission) -> ToolResult<()> {
+    if !readable(perm) {
+        return Err(v2::scope_missing().into());
+    }
+    perm.record_read(&[SCOPE, "read:sensitive"]);
+    Ok(())
+}
+
+/// A bad argument, by name, with the values it takes.
+fn field_error(field: &str, allowed: impl Into<String>) -> Fail {
+    ToolError::fix(
+        v2::BAD_INPUT,
+        format!("{field} is invalid."),
+        format!("{field}: {}.", allowed.into()),
+    )
+    .with("field", json!(field))
+    .into()
+}
+
+fn unknown_record() -> Fail {
+    ToolError::fix(
+        "unknown",
+        "This record is unavailable.",
+        "Use a record ID from list_cycle_entries or get_cycle_history.",
+    )
+    .into()
+}
+
+fn date_arg(call: &Call<'_>, name: &str) -> ToolResult<Option<NaiveDate>> {
+    call.arg_str(name)
+        .map(|value| v2::date(value).ok_or_else(|| field_error(name, "a date as YYYY-MM-DD")))
+        .transpose()
+}
+
+fn date_range(call: &Call<'_>) -> ToolResult<(Option<NaiveDate>, Option<NaiveDate>)> {
+    let (from, to) = (date_arg(call, "from")?, date_arg(call, "to")?);
+    if from.zip(to).is_some_and(|(from, to)| from > to) {
+        return Err(field_error("from", "a date on or before to"));
+    }
+    Ok((from, to))
+}
+
+fn time(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+// ------------------------------------------------------------- Rows at as_of ----
+
+/// The rows recorded by the call's cutoff, with their lifecycle at it, and their source kinds.
+struct Rows<T> {
+    rows: Vec<T>,
+    src_kind: HashMap<String, String>,
+    links: HashMap<Uuid, Vec<String>>,
+}
+
+async fn src_kinds(conn: &mut PgConnection, srcs: Vec<String>) -> ToolResult<HashMap<String, String>> {
+    Ok(
+        sqlx::query_as::<_, (String, String)>("select id, kind from src where id = any($1)")
+            .bind(&srcs)
+            .fetch_all(conn)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+const AT_CUTOFF: &str = "profile_id = $1 and ($2::timestamptz is null or recorded_at <= $2) \
+                         and status <> 'provisional'";
+const LIFECYCLE_AT: &str =
+    "case when $2::timestamptz is not null and superseded_at > $2 then 'current' else status end";
+
+async fn entries_at(call: &mut Call<'_>) -> ToolResult<Rows<CycleEntryRow>> {
+    let profile = call.perm()?.profile.id;
+    let sql = format!(
+        "select id, profile_id, entry_date, flow, pain, symptoms, note, recorded_at, src_id, accepted_by, \
+         {LIFECYCLE_AT} as status, status_reason, supersedes, superseded_at, sensitivity \
+         from cycle_entry where {AT_CUTOFF} order by entry_date desc, id"
+    );
+    let rows: Vec<CycleEntryRow> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(profile)
+        .bind(call.as_of.at_utc())
+        .fetch_all(&mut *call.conn)
+        .await?;
+    let src_kind = src_kinds(call.conn, rows.iter().map(|r| r.src_id.clone()).collect()).await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let links = links_at(call, &ids, &[]).await?;
+    Ok(Rows {
+        rows,
+        src_kind,
+        links: links.entries,
+    })
+}
+
+async fn intervals_at(call: &mut Call<'_>) -> ToolResult<Rows<CycleIntervalRow>> {
+    let profile = call.perm()?.profile.id;
+    let sql = format!(
+        "select id, profile_id, start_on, end_on, start_precision, end_precision, classification, recorded_at, \
+         src_id, accepted_by, {LIFECYCLE_AT} as status, status_reason, supersedes, superseded_at, sensitivity \
+         from cycle_interval where {AT_CUTOFF} order by start_on desc, id"
+    );
+    let rows: Vec<CycleIntervalRow> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(profile)
+        .bind(call.as_of.at_utc())
+        .fetch_all(&mut *call.conn)
+        .await?;
+    let src_kind = src_kinds(call.conn, rows.iter().map(|r| r.src_id.clone()).collect()).await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let links = links_at(call, &[], &ids).await?;
+    Ok(Rows {
+        rows,
+        src_kind,
+        links: links.intervals,
+    })
+}
+
+async fn links_at(call: &mut Call<'_>, entries: &[Uuid], intervals: &[Uuid]) -> ToolResult<ch::Corroboration> {
+    let profile = call.perm()?.profile.id;
+    let mut out = ch::Corroboration::default();
+    // a link whose file was retracted or moved corroborates nothing ([`ch::live_link_sql`])
+    let rows: Vec<(Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select l.entry_id, l.interval_id, l.src_id from cycle_source_link l \
+         where l.profile_id = $1 and (l.entry_id = any($2) or l.interval_id = any($3)) \
+         and ($4::timestamptz is null or l.linked_at <= $4) and {} order by l.linked_at, l.id",
+        ch::live_link_sql("l")
+    )))
+    .bind(profile)
+    .bind(entries)
+    .bind(intervals)
+    .bind(call.as_of.at_utc())
+    .fetch_all(&mut *call.conn)
+    .await?;
+    for (entry, interval, src) in rows {
+        if let Some(id) = entry {
+            out.entries.entry(id).or_default().push(src);
+        } else if let Some(id) = interval {
+            out.intervals.entry(id).or_default().push(src);
+        }
+    }
+    Ok(out)
+}
+
+fn entry_view(call: &Call<'_>, rows: &Rows<CycleEntryRow>, row: &CycleEntryRow) -> ToolResult<Value> {
+    let secret = &call.rt.settings.secret_key;
+    let origin = source::origin_for_kind(rows.src_kind.get(&row.src_id).map(String::as_str));
+    let mut fields = Map::from_iter([
+        ("date".into(), json!(row.entry_date)),
+        ("symptoms".into(), json!(row.symptoms)),
+        ("sensitivity".into(), json!(row.sensitivity)),
+    ]);
+    if let Some(flow) = &row.flow {
+        fields.insert("flow".into(), json!(flow));
+    }
+    if let Some(pain) = row.pain {
+        fields.insert("pain".into(), json!(pain));
+    }
+    if let Some(note) = &row.note {
+        fields.insert("note".into(), untrusted(Some(note), origin)?);
+    }
+    let mut view = json!({
+        "id": v2::record_handle(secret, call.principal, ENTRY, row.id),
+        "version": v2::record_version(secret, call.principal, ENTRY, row.id),
+        "lifecycle": row.status,
+        "recorded_at": time(row.recorded_at),
+        "fields": fields,
+        "src": row.src_id,
+    });
+    if let Some(links) = rows.links.get(&row.id) {
+        view["based_on"] = json!(links);
+    }
+    Ok(view)
+}
+
+fn interval_view(call: &Call<'_>, rows: &Rows<CycleIntervalRow>, row: &CycleIntervalRow) -> Value {
+    let secret = &call.rt.settings.secret_key;
+    let mut view = json!({
+        "id": v2::record_handle(secret, call.principal, INTERVAL, row.id),
+        "version": v2::record_version(secret, call.principal, INTERVAL, row.id),
+        "lifecycle": row.status,
+        "recorded_at": time(row.recorded_at),
+        "fields": {
+            "start_on": row.start_on,
+            "end_on": row.end_on,
+            "start_precision": row.start_precision,
+            "end_precision": row.end_precision,
+            "classification": row.classification,
+            "sensitivity": row.sensitivity,
+        },
+        "src": row.src_id,
+    });
+    if let Some(links) = rows.links.get(&row.id) {
+        view["based_on"] = json!(links);
+    }
+    view
+}
+
+fn lifecycle_matches(call: &Call<'_>, row: &Value) -> bool {
+    match call.arg_str("lifecycle").unwrap_or("current") {
+        "all" => true,
+        "current" => row["lifecycle"] == "current",
+        _ => row["lifecycle"] != "current",
+    }
+}
+
+fn cursor(call: &Call<'_>) -> ToolResult<Option<(String, String)>> {
+    call.inner_cursor
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| v2::bad_cursor().into())
+}
+
+// -------------------------------------------------------- list_cycle_entries ----
+
+pub static LIST_SPEC: ToolSpec = ToolSpec {
+    name: "list_cycle_entries",
+    title: "Cycle log",
+    description: "The daily cycle log of a profile, newest day first: flow, pain from 0 to 10, symptom IDs \
+and a note for each logged day. A day with no entry was not logged; it says nothing about bleeding. \
+Corrected and retracted versions are listed with lifecycle history or all. Needs read:records and \
+read:sensitive.",
+    input_schema: list_input_schema,
+    any_scope: &[SCOPE],
+    all_scopes: &["read:sensitive"],
+    profile_bound: true,
+    read_only: true,
+};
+
+fn list_input_schema() -> Value {
+    let mut properties = v2::collection_properties();
+    properties.extend([
+        ("profile".into(), v2::id_schema()),
+        ("id".into(), v2::id_schema()),
+        ("from".into(), json!({"type": "string", "format": "date"})),
+        ("to".into(), json!({"type": "string", "format": "date"})),
+        (
+            "lifecycle".into(),
+            json!({"enum": ["current", "history", "all"], "default": "current"}),
+        ),
+    ]);
+    json!({
+        "type": "object",
+        "required": ["profile"],
+        "properties": properties,
+        "additionalProperties": false,
+    })
+}
+
+fn record_schema(fields: Value) -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "version", "lifecycle", "recorded_at", "fields", "src"],
+        "properties": {
+            "id": v2::id_schema(),
+            "version": v2::version_schema(),
+            "lifecycle": {"enum": ["current", "superseded", "retracted"]},
+            "recorded_at": {"type": "string"},
+            "fields": fields,
+            "src": v2::src_schema(),
+            "based_on": {"type": "array", "items": v2::src_schema()},
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn entry_fields_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["date", "symptoms", "sensitivity"],
+        "properties": {
+            "date": {"type": "string"},
+            "flow": {"enum": CYCLE_FLOWS},
+            "pain": {"type": "integer", "minimum": CYCLE_PAIN_MIN, "maximum": CYCLE_PAIN_MAX},
+            "symptoms": {"type": "array", "items": {"enum": CYCLE_SYMPTOMS}},
+            "note": {"type": "object"},
+            "sensitivity": {"type": "array", "items": {"type": "string"}},
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn interval_fields_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["start_on", "start_precision", "classification", "sensitivity"],
+        "properties": {
+            "start_on": {"type": "string"},
+            "end_on": {"type": ["string", "null"]},
+            "start_precision": {"enum": INTERVAL_PRECISIONS},
+            "end_precision": {"enum": [INTERVAL_PRECISIONS[0], INTERVAL_PRECISIONS[1], INTERVAL_PRECISIONS[2], null]},
+            "classification": {"enum": INTERVAL_CLASSIFICATIONS},
+            "sensitivity": {"type": "array", "items": {"type": "string"}},
+        },
+        "additionalProperties": false,
+    })
+}
+
+pub fn list_data_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["records", "symptom_ids"],
+        "properties": {
+            "records": {"type": "array", "items": record_schema(entry_fields_schema())},
+            "symptom_ids": {"type": "array", "items": {"type": "string"}},
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn date_cursor_key(row: &Value) -> Value {
+    json!([row["fields"]["date"], row["id"]])
+}
+
+/// Newest first, then by handle; the cursor resumes after the last row shown.
+fn page(call: &Call<'_>, records: &mut Vec<Value>, key: fn(&Value) -> Value) -> ToolResult<bool> {
+    let after = cursor(call)?;
+    let k = |row: &Value| {
+        let v = key(row);
+        (
+            v[0].as_str().unwrap_or_default().to_string(),
+            v[1].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    records.retain(|row| {
+        let (when, id) = k(row);
+        after
+            .as_ref()
+            .is_none_or(|(a_when, a_id)| when < *a_when || (when == *a_when && id > *a_id))
+    });
+    records.sort_by(|a, b| {
+        let (a_when, a_id) = k(a);
+        let (b_when, b_id) = k(b);
+        b_when.cmp(&a_when).then_with(|| a_id.cmp(&b_id))
+    });
+    let limit = v2::collection_limit(&call.args);
+    let more = records.len() > limit;
+    records.truncate(limit);
+    Ok(more)
+}
+
+fn audit_handles(records: &[Value], backing: &HashMap<String, Uuid>) -> Vec<(String, Uuid)> {
+    records
+        .iter()
+        .filter_map(|row| {
+            let handle = row["id"].as_str()?;
+            backing.get(handle).map(|id| (handle.to_owned(), *id))
+        })
+        .collect()
+}
+
+pub async fn list_cycle_entries(call: &mut Call<'_>) -> ToolResult<Answer> {
+    require_read(call.perm()?)?;
+    let (from, to) = date_range(call)?;
+    let rows = entries_at(call).await?;
+    let mut records = Vec::with_capacity(rows.rows.len());
+    let mut backing = HashMap::new();
+    for row in &rows.rows {
+        if from.is_some_and(|f| row.entry_date < f) || to.is_some_and(|t| row.entry_date > t) {
+            continue;
+        }
+        let view = entry_view(call, &rows, row)?;
+        backing.insert(view["id"].as_str().unwrap_or_default().to_string(), row.id);
+        records.push(view);
+    }
+    let (mut records, _) = visible_record_rows(call, records).await?;
+    let wanted = call.arg_str("id").map(str::to_owned);
+    records.retain(|row| wanted.as_deref().is_none_or(|w| row["id"] == w) && lifecycle_matches(call, row));
+    if wanted.is_some() && records.is_empty() {
+        return Err(unknown_record());
+    }
+    let more = page(call, &mut records, date_cursor_key)?;
+    let audit = audit_handles(&records, &backing);
+    let mut answer = Answer::new(Map::from_iter([
+        ("records".into(), json!(records)),
+        ("symptom_ids".into(), json!(CYCLE_SYMPTOMS)),
+    ]));
+    answer.pageable = Some("records");
+    answer.keyset = Some(Keyset {
+        more,
+        key: date_cursor_key,
+    });
+    answer.audit_record_handles = audit;
+    answer.prune = false;
+    Ok(answer)
+}
+
+// --------------------------------------------------------- get_cycle_history ----
+
+pub static HISTORY_SPEC: ToolSpec = ToolSpec {
+    name: "get_cycle_history",
+    title: "Cycle history",
+    description: "A profile's cycle history over a date window (a year by default, at most ten): the stored \
+periods (known only by their first and last day, each with how precisely it is known), the cycles between \
+period starts, the cycles derived from the daily log, and how many days were logged. A stored period is never \
+a daily value, and days nobody logged are counted as unknown. Needs read:records and read:sensitive.",
+    input_schema: history_input_schema,
+    any_scope: &[SCOPE],
+    all_scopes: &["read:sensitive"],
+    profile_bound: true,
+    read_only: true,
+};
+
+fn history_input_schema() -> Value {
+    let mut properties = v2::collection_properties();
+    properties.extend([
+        ("profile".into(), v2::id_schema()),
+        ("from".into(), json!({"type": "string", "format": "date"})),
+        ("to".into(), json!({"type": "string", "format": "date"})),
+    ]);
+    json!({
+        "type": "object",
+        "required": ["profile"],
+        "properties": properties,
+        "additionalProperties": false,
+    })
+}
+
+pub fn history_data_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["from", "to", "periods", "period_cycles", "logged_cycles", "coverage"],
+        "properties": {
+            "from": {"type": "string"},
+            "to": {"type": "string"},
+            "periods": {"type": "array", "items": record_schema(interval_fields_schema())},
+            "period_cycles": {"type": "array", "items": {"type": "object"}},
+            "logged_cycles": {"type": "array", "items": {"type": "object"}},
+            "coverage": {
+                "type": "object",
+                "required": ["days", "logged", "in_period_only", "unknown"],
+                "properties": {
+                    "days": {"type": "integer"},
+                    "logged": {"type": "integer"},
+                    "in_period_only": {"type": "integer"},
+                    "unknown": {"type": "integer"},
+                },
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn start_cursor_key(row: &Value) -> Value {
+    json!([row["fields"]["start_on"], row["id"]])
+}
+
+pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
+    require_read(call.perm()?)?;
+    let (from, to) = date_range(call)?;
+    let as_of = call.as_of.day;
+    let (from, to) = ch::history_range(from, to, as_of).map_err(|_| {
+        field_error(
+            "from",
+            format!(
+                "a window of at most {} days, from on or before to",
+                ch::HISTORY_MAX_DAYS
+            ),
+        )
+    })?;
+    let entries = entries_at(call).await?;
+    let intervals = intervals_at(call).await?;
+    // The source gate runs before anything is derived: a record the caller may not see (its file
+    // moved to another profile, a source it cannot open) feeds no date, count or cycle length.
+    let mut srcs: Vec<String> = entries
+        .rows
+        .iter()
+        .map(|r| r.src_id.clone())
+        .chain(intervals.rows.iter().map(|r| r.src_id.clone()))
+        .chain(entries.links.values().flatten().cloned())
+        .chain(intervals.links.values().flatten().cloned())
+        .collect();
+    srcs.sort();
+    srcs.dedup();
+    let perm = call.perm()?.clone();
+    let hidden = crate::gate::hidden_record_sources(&mut *call.conn, &perm, &srcs).await?;
+    let shown = |src: &str, links: Option<&Vec<String>>| {
+        !hidden.contains_key(src) && links.is_none_or(|l| l.iter().all(|s| !hidden.contains_key(s)))
+    };
+    let current_entries: Vec<CycleEntryRow> = entries
+        .rows
+        .iter()
+        .filter(|e| e.status == "current" && shown(&e.src_id, entries.links.get(&e.id)))
+        .cloned()
+        .collect();
+    let current_intervals: Vec<CycleIntervalRow> = intervals
+        .rows
+        .iter()
+        .filter(|i| i.status == "current" && shown(&i.src_id, intervals.links.get(&i.id)))
+        .cloned()
+        .collect();
+    let reaches = |start: NaiveDate, end: Option<NaiveDate>| start <= to && end.unwrap_or(as_of) >= from;
+    let logged_cycles: Vec<_> = pr::derive_cycles(&current_entries, as_of)
+        .into_iter()
+        .filter(|c| reaches(c.start_date, c.end_date))
+        .collect();
+    let period_cycles: Vec<_> = ch::derive_period_cycles(&current_intervals)
+        .into_iter()
+        .filter(|c| reaches(c.start_on, Some(c.next_start_on)))
+        .collect();
+    let in_range: Vec<CycleIntervalRow> = current_intervals
+        .into_iter()
+        .filter(|i| i.start_on <= to && i.last_known_day() >= from)
+        .collect();
+    let entries_in_range: Vec<CycleEntryRow> = current_entries
+        .into_iter()
+        .filter(|e| e.entry_date >= from && e.entry_date <= to)
+        .collect();
+    let coverage = ch::day_coverage(from, to.min(as_of), &entries_in_range, &in_range);
+
+    let secret = call.rt.settings.secret_key.clone();
+    let mut periods = Vec::with_capacity(in_range.len());
+    let mut backing = HashMap::new();
+    for row in &in_range {
+        let view = interval_view(call, &intervals, row);
+        backing.insert(view["id"].as_str().unwrap_or_default().to_string(), row.id);
+        periods.push(view);
+    }
+    let (mut periods, _) = visible_record_rows(call, periods).await?;
+    let more = page(call, &mut periods, start_cursor_key)?;
+    let audit = audit_handles(&periods, &backing);
+    // Derived cycles name their periods by handle, never by stored ID.
+    let period_cycles: Vec<Value> = period_cycles
+        .iter()
+        .map(|c| {
+            let mut v = json!(c);
+            v["interval_ids"] = json!(
+                c.interval_ids
+                    .iter()
+                    .map(|id| v2::record_handle(&secret, call.principal, INTERVAL, *id))
+                    .collect::<Vec<_>>()
+            );
+            v
+        })
+        .collect();
+    // ... and days by handle too: a pseudonymous token never sees a stored ID.
+    let logged_cycles: Vec<Value> = logged_cycles
+        .iter()
+        .map(|c| {
+            let mut v = json!(c);
+            v["entry_ids"] = json!(
+                c.entry_ids
+                    .iter()
+                    .map(|id| v2::record_handle(&secret, call.principal, ENTRY, *id))
+                    .collect::<Vec<_>>()
+            );
+            v
+        })
+        .collect();
+    let mut answer = Answer::new(Map::from_iter([
+        ("from".into(), json!(from)),
+        ("to".into(), json!(to)),
+        ("periods".into(), json!(periods)),
+        ("period_cycles".into(), json!(period_cycles)),
+        ("logged_cycles".into(), json!(logged_cycles)),
+        ("coverage".into(), json!(coverage)),
+    ]));
+    answer.pageable = Some("periods");
+    answer.keyset = Some(Keyset {
+        more,
+        key: start_cursor_key,
+    });
+    answer.audit_record_handles = audit;
+    answer.prune = false;
+    Ok(answer)
+}
+
+// ------------------------------------------------------------ ChangeDomains ----
+
+fn available(perm: &Permission) -> bool {
+    readable(perm) && perm.can("write")
+}
+
+fn authorize(ctx: &ChangeContext<'_>) -> ToolResult<()> {
+    if !available(ctx.permission) {
+        return Err(v2::scope_missing().into());
+    }
+    Ok(())
+}
+
+fn unknown_target() -> Fail {
+    ToolError::fix(
+        "unknown",
+        "This record is unavailable.",
+        "Use a record ID from list_cycle_entries or get_cycle_history.",
+    )
+    .into()
+}
+
+/// The stored row a draft targets, by handle, if the proposer can see it.
+async fn target_id(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+    kind: &str,
+) -> ToolResult<Option<Uuid>> {
+    let Some(target) = &draft.target else { return Ok(None) };
+    let table = if kind == ENTRY { ENTRY } else { INTERVAL };
+    let id = if ctx.principal.identity_mode == "full" {
+        Uuid::parse_str(&target.id).ok()
+    } else {
+        let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!("select id from {table} where profile_id = $1")))
+            .bind(ctx.permission.profile.id)
+            .fetch_all(&mut *conn)
+            .await?;
+        ids.into_iter()
+            .find(|id| v2::record_handle(&ctx.runtime.settings.secret_key, ctx.principal, kind, *id) == target.id)
+    };
+    let id = id.ok_or_else(unknown_target)?;
+    let (status, src): (String, String) = sqlx::query_as(AssertSqlSafe(format!(
+        "select status, src_id from {table} where id = $1 and profile_id = $2"
+    )))
+    .bind(id)
+    .bind(ctx.permission.profile.id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(unknown_target)?;
+    if !crate::gate::hidden_record_sources(conn, ctx.permission, std::slice::from_ref(&src))
+        .await?
+        .is_empty()
+    {
+        return Err(unknown_target());
+    }
+    if status != "current"
+        || target.version != v2::record_version(&ctx.runtime.settings.secret_key, ctx.principal, kind, id)
+    {
+        return Err(v2::stale_version().into());
+    }
+    Ok(Some(id))
+}
+
+fn no_fields(draft: &ChangeDraft) -> bool {
+    draft.op == ChangeOp::Retract
+}
+
+fn patch_of(draft: &ChangeDraft, allowed: &[&str]) -> ToolResult<Map<String, Value>> {
+    let patch = draft.fields.clone().unwrap_or_default();
+    if let Some(key) = patch.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(field_error(
+            key,
+            format!("not a field; the fields are {}", allowed.join(", ")),
+        ));
+    }
+    Ok(patch)
+}
+
+fn agent_source(ctx: &ReviewContext<'_>) -> SrcIn {
+    SrcIn {
+        actor_kind: "token".into(),
+        actor_id: ctx.proposer.principal.user_id,
+        profile_id: Some(ctx.proposer.permission.profile.id),
+        import_ref: Some(format!("proposal#{}", ctx.proposal_id)),
+        ..SrcIn::new("agent_proposal")
+    }
+}
+
+/// What approval stores for each field that the draft names with another value (a date or
+/// precision after normalization) or changes without naming it (a default, a precision that follows
+/// a new end, a value cleared with it). The review card shows these, so a reviewer sees every value
+/// approval will store. `before` is the stored version; `adding` when there is none.
+fn next_fields(
+    before: &Map<String, Value>,
+    patch: &Map<String, Value>,
+    stored: Map<String, Value>,
+    adding: bool,
+) -> Map<String, Value> {
+    stored
+        .into_iter()
+        .filter(|(field, value)| match patch.get(field) {
+            Some(given) => given != value,
+            None if adding => !value.is_null() && value.as_array().is_none_or(|a| !a.is_empty()),
+            None => before.get(field).unwrap_or(&Value::Null) != value,
+        })
+        .collect()
+}
+
+fn prepared(
+    draft: ChangeDraft,
+    before: Map<String, Value>,
+    next: Map<String, Value>,
+    sources: Vec<String>,
+) -> PreparedChange {
+    PreparedChange {
+        document: None,
+        payload: McpChange {
+            draft,
+            category: SCOPE.into(),
+            sensitive: true,
+            manage: false,
+            checks: Vec::new(),
+            previous_fields: before,
+            next_fields: Some(next),
+            required_documents: Vec::new(),
+        },
+        sources,
+    }
+}
+
+/// A reviewer must hold both read scopes on their own grant to accept a cycle change.
+fn require_reviewer(ctx: &ReviewContext<'_>) -> ToolResult<()> {
+    if !ctx.reviewer_permission.own_only().may_read_sensitive(SCOPE) {
+        return Err(v2::scope_missing().into());
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------- cycle_entry ----
+
+pub static ENTRY_DOMAIN: ChangeDomain = ChangeDomain {
+    kind: ENTRY,
+    available,
+    action: |_| "write",
+    fields_schema: entry_change_schema,
+    authorize: |conn, ctx, draft| {
+        Box::pin(async move {
+            authorize(ctx)?;
+            target_id(conn, ctx, draft, ENTRY).await?;
+            Ok(())
+        })
+    },
+    prepare: |conn, ctx, draft| {
+        Box::pin(async move {
+            let candidate = prepare_entry(conn, ctx, &draft).await?;
+            Ok(prepared(draft, candidate.before, candidate.next, candidate.sources))
+        })
+    },
+    apply: |conn, ctx, change| Box::pin(async move { apply_entry(conn, ctx, change).await }),
+};
+
+/// Fields a new cycle record must carry. Corrections stay partial.
+pub const ADD_REQUIRED: [(&str, &[&str]); 2] = [(ENTRY, &["date"]), (INTERVAL, &["start_on"])];
+
+const ENTRY_FIELDS: &[&str] = &["date", "flow", "pain", "symptoms", "note"];
+
+fn entry_change_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "date": {"type": "string", "format": "date"},
+            "flow": {"type": ["string", "null"], "enum": [CYCLE_FLOWS[0], CYCLE_FLOWS[1], CYCLE_FLOWS[2], CYCLE_FLOWS[3], CYCLE_FLOWS[4], null]},
+            "pain": {"type": ["integer", "null"], "minimum": CYCLE_PAIN_MIN, "maximum": CYCLE_PAIN_MAX},
+            "symptoms": {"type": "array", "uniqueItems": true, "maxItems": CYCLE_MAX_SYMPTOMS, "items": {"enum": CYCLE_SYMPTOMS}},
+            "note": {"type": ["string", "null"], "maxLength": CYCLE_NOTE_MAX_CHARS},
+        }
+    })
+}
+
+struct EntryChange {
+    target: Option<Uuid>,
+    record: Option<CycleEntryIn>,
+    before: Map<String, Value>,
+    /// [`next_fields`].
+    next: Map<String, Value>,
+    sources: Vec<String>,
+}
+
+fn entry_fields(row: &CycleEntryRow) -> Map<String, Value> {
+    Map::from_iter([
+        ("date".into(), json!(row.entry_date)),
+        ("flow".into(), json!(row.flow)),
+        ("pain".into(), json!(row.pain)),
+        ("symptoms".into(), json!(row.symptoms)),
+        ("note".into(), json!(row.note)),
+    ])
+}
+
+async fn prepare_entry(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+) -> ToolResult<EntryChange> {
+    authorize(ctx)?;
+    let target = target_id(&mut *conn, ctx, draft, ENTRY).await?;
+    let old = match target {
+        Some(id) => Some(
+            pr::get_cycle_entry(&mut *conn, ctx.permission, id)
+                .await?
+                .ok_or_else(unknown_target)?,
+        ),
+        None => None,
+    };
+    let before = old.as_ref().map(entry_fields).unwrap_or_default();
+    let sources = old.iter().map(|r| r.src_id.clone()).collect();
+    if no_fields(draft) {
+        return Ok(EntryChange {
+            target,
+            record: None,
+            before,
+            next: Map::new(),
+            sources,
+        });
+    }
+    let patch = patch_of(draft, ENTRY_FIELDS)?;
+    let mut model = before.clone();
+    model.extend(patch.clone());
+    let date = model
+        .get("date")
+        .and_then(Value::as_str)
+        .and_then(v2::date)
+        .ok_or_else(|| field_error("date", "a date as YYYY-MM-DD"))?;
+    let flow = match model.get("flow") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(f)) if CYCLE_FLOWS.contains(&f.as_str()) => Some(f.clone()),
+        _ => {
+            return Err(field_error(
+                "flow",
+                format!("one of {}, or null", CYCLE_FLOWS.join(", ")),
+            ));
+        }
+    };
+    let pain = match model.get("pain") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .and_then(|p| i16::try_from(p).ok())
+                .filter(|p| (CYCLE_PAIN_MIN..=CYCLE_PAIN_MAX).contains(p))
+                .ok_or_else(|| {
+                    field_error(
+                        "pain",
+                        format!("a whole number from {CYCLE_PAIN_MIN} to {CYCLE_PAIN_MAX}, or null"),
+                    )
+                })?,
+        ),
+    };
+    let symptoms = match model.get("symptoms") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|s| {
+                s.as_str()
+                    .filter(|s| CYCLE_SYMPTOMS.contains(s))
+                    .map(str::to_owned)
+                    .ok_or_else(|| field_error("symptoms", format!("IDs from {}", CYCLE_SYMPTOMS.join(", "))))
+            })
+            .collect::<ToolResult<Vec<_>>>()?,
+        _ => {
+            return Err(field_error(
+                "symptoms",
+                format!("an array of IDs from {}", CYCLE_SYMPTOMS.join(", ")),
+            ));
+        }
+    };
+    let note = match model.get("note") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) if n.chars().count() <= CYCLE_NOTE_MAX_CHARS && !n.contains('\0') => Some(n.clone()),
+        _ => {
+            return Err(field_error(
+                "note",
+                format!("text of at most {CYCLE_NOTE_MAX_CHARS} characters, or null"),
+            ));
+        }
+    };
+    if flow.is_none() && pain.is_none() && symptoms.is_empty() && note.as_deref().is_none_or(|n| n.trim().is_empty()) {
+        return Err(field_error("fields", "at least one of flow, pain, symptoms or note"));
+    }
+    // One current entry per day: an add or a move onto a logged day is a correction of that day.
+    let taken: Option<Uuid> = sqlx::query_scalar(
+        "select id from cycle_entry where profile_id = $1 and entry_date = $2 and status = 'current'",
+    )
+    .bind(ctx.permission.profile.id)
+    .bind(date)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if taken.is_some_and(|t| Some(t) != target) {
+        return Err(field_error(
+            "date",
+            "a day with no current entry; correct the logged day instead",
+        ));
+    }
+    let stored = Map::from_iter([
+        ("date".into(), json!(date)),
+        ("flow".into(), json!(flow)),
+        ("pain".into(), json!(pain)),
+        ("symptoms".into(), json!(symptoms)),
+        ("note".into(), json!(note)),
+    ]);
+    let next = next_fields(&before, &patch, stored, target.is_none());
+    Ok(EntryChange {
+        target,
+        record: Some(CycleEntryIn {
+            profile_id: ctx.permission.profile.id,
+            date,
+            flow,
+            pain,
+            symptoms,
+            note,
+            sensitivity: Vec::new(),
+        }),
+        before: before
+            .into_iter()
+            .filter(|(k, _)| patch.contains_key(k) || next.contains_key(k) || k == "date")
+            .collect(),
+        next,
+        sources,
+    })
+}
+
+async fn apply_entry(
+    conn: &mut PgConnection,
+    ctx: &ReviewContext<'_>,
+    change: &McpChange,
+) -> ToolResult<AppliedChange> {
+    require_reviewer(ctx)?;
+    let candidate = prepare_entry(&mut *conn, &ctx.proposer, &change.draft).await?;
+    if !crate::gate::hidden_record_sources(&mut *conn, ctx.reviewer_permission, &candidate.sources)
+        .await?
+        .is_empty()
+    {
+        return Err(v2::scope_missing().into());
+    }
+    let reviewer = ctx.reviewer_permission;
+    let reason = change.draft.reason.as_deref().unwrap_or_default();
+    let source = agent_source(ctx);
+    let (id, src) = match (candidate.target, candidate.record) {
+        (None, Some(record)) => {
+            let row = pr::add_cycle_entry(conn, reviewer, &record, &SrcRef::New(source), "person").await?;
+            (row.id, row.src_id)
+        }
+        (Some(id), Some(record)) => {
+            let row = pr::correct_cycle_entry(
+                conn,
+                reviewer,
+                id,
+                &record,
+                None,
+                &SrcRef::New(source),
+                "person",
+                reason,
+            )
+            .await?;
+            (row.id, row.src_id)
+        }
+        (Some(id), None) => {
+            pr::retract_cycle_entry(&mut *conn, reviewer, id, reason).await?;
+            (id, create_src(conn, &source).await?)
+        }
+        (None, None) => return Err(v2::bad_input().into()),
+    };
+    Ok(AppliedChange {
+        ids: vec![id],
+        src_ids: vec![src],
+    })
+}
+
+// ---------------------------------------------------------- cycle_interval ----
+
+pub static INTERVAL_DOMAIN: ChangeDomain = ChangeDomain {
+    kind: INTERVAL,
+    available,
+    action: |_| "write",
+    fields_schema: interval_change_schema,
+    authorize: |conn, ctx, draft| {
+        Box::pin(async move {
+            authorize(ctx)?;
+            target_id(conn, ctx, draft, INTERVAL).await?;
+            Ok(())
+        })
+    },
+    prepare: |conn, ctx, draft| {
+        Box::pin(async move {
+            let candidate = prepare_interval(conn, ctx, &draft).await?;
+            Ok(prepared(draft, candidate.before, candidate.next, candidate.sources))
+        })
+    },
+    apply: |conn, ctx, change| Box::pin(async move { apply_interval(conn, ctx, change).await }),
+};
+
+const INTERVAL_FIELDS: &[&str] = &[
+    "start_on",
+    "end_on",
+    "start_precision",
+    "end_precision",
+    "classification",
+];
+
+fn interval_change_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "start_on": {"type": "string", "format": "date"},
+            "end_on": {"type": ["string", "null"], "format": "date"},
+            "start_precision": {"enum": INTERVAL_PRECISIONS},
+            "end_precision": {"type": ["string", "null"], "enum": [INTERVAL_PRECISIONS[0], INTERVAL_PRECISIONS[1], INTERVAL_PRECISIONS[2], null]},
+            "classification": {"enum": INTERVAL_CLASSIFICATIONS},
+        }
+    })
+}
+
+struct IntervalChange {
+    target: Option<Uuid>,
+    record: Option<CycleIntervalIn>,
+    before: Map<String, Value>,
+    /// [`next_fields`].
+    next: Map<String, Value>,
+    sources: Vec<String>,
+}
+
+fn interval_fields(row: &CycleIntervalRow) -> Map<String, Value> {
+    Map::from_iter([
+        ("start_on".into(), json!(row.start_on)),
+        ("end_on".into(), json!(row.end_on)),
+        ("start_precision".into(), json!(row.start_precision)),
+        ("end_precision".into(), json!(row.end_precision)),
+        ("classification".into(), json!(row.classification)),
+    ])
+}
+
+fn opt_date(model: &Map<String, Value>, field: &str) -> ToolResult<Option<NaiveDate>> {
+    match model.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(v2::date)
+            .map(Some)
+            .ok_or_else(|| field_error(field, "a date as YYYY-MM-DD")),
+    }
+}
+
+fn opt_text(model: &Map<String, Value>, field: &str, allowed: &[&str]) -> ToolResult<Option<String>> {
+    match model.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if allowed.contains(&s.as_str()) => Ok(Some(s.clone())),
+        _ => Err(field_error(field, format!("one of {}", allowed.join(", ")))),
+    }
+}
+
+async fn prepare_interval(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+) -> ToolResult<IntervalChange> {
+    authorize(ctx)?;
+    let target = target_id(&mut *conn, ctx, draft, INTERVAL).await?;
+    let old = match target {
+        Some(id) => Some(
+            ch::get_interval(&mut *conn, ctx.permission, id)
+                .await?
+                .ok_or_else(unknown_target)?,
+        ),
+        None => None,
+    };
+    let before = old.as_ref().map(interval_fields).unwrap_or_default();
+    let sources = old.iter().map(|r| r.src_id.clone()).collect();
+    if no_fields(draft) {
+        return Ok(IntervalChange {
+            target,
+            record: None,
+            before,
+            next: Map::new(),
+            sources,
+        });
+    }
+    let patch = patch_of(draft, INTERVAL_FIELDS)?;
+    let mut model = before.clone();
+    model.extend(patch.clone());
+    // A new end without a precision is known to the day; clearing the end clears its precision.
+    if patch.contains_key("end_on") && !patch.contains_key("end_precision") {
+        let end_precision = if model.get("end_on").is_some_and(|v| !v.is_null()) {
+            json!("day")
+        } else {
+            Value::Null
+        };
+        model.insert("end_precision".into(), end_precision);
+    }
+    let start_on = opt_date(&model, "start_on")?.ok_or_else(|| field_error("start_on", "a date as YYYY-MM-DD"))?;
+    let input = CycleIntervalIn {
+        profile_id: ctx.permission.profile.id,
+        start_on,
+        end_on: opt_date(&model, "end_on")?,
+        start_precision: opt_text(&model, "start_precision", &INTERVAL_PRECISIONS)?,
+        end_precision: opt_text(&model, "end_precision", &INTERVAL_PRECISIONS)?,
+        classification: opt_text(&model, "classification", &INTERVAL_CLASSIFICATIONS)?,
+        sensitivity: Vec::new(),
+    };
+    let valid = ch::validate_interval(&input).map_err(|e| {
+        let message = match e {
+            ownhealth_core::Error::Invalid(m) => m,
+            other => other.to_string(),
+        };
+        let field = INTERVAL_FIELDS
+            .iter()
+            .find(|f| message.starts_with(**f))
+            .copied()
+            .unwrap_or("end_on");
+        Fail::from(ToolError::fix(v2::BAD_INPUT, format!("{field} is invalid."), message).with("field", json!(field)))
+    })?;
+    let overlap = ch::overlapping_periods(&mut *conn, ctx.permission.profile.id, &valid, target).await?;
+    if let Some(other) = overlap.first() {
+        let end = other
+            .end_on
+            .map_or_else(|| "an unknown end".to_string(), |d| d.to_string());
+        return Err(field_error(
+            "start_on",
+            format!(
+                "dates that do not overlap the stored period from {} to {end}; correct that period instead",
+                other.start_on
+            ),
+        ));
+    }
+    let stored = Map::from_iter([
+        ("start_on".into(), json!(valid.start_on)),
+        ("end_on".into(), json!(valid.end_on)),
+        ("start_precision".into(), json!(valid.start_precision)),
+        ("end_precision".into(), json!(valid.end_precision)),
+        ("classification".into(), json!(valid.classification)),
+    ]);
+    let next = next_fields(&before, &patch, stored, target.is_none());
+    Ok(IntervalChange {
+        target,
+        record: Some(input),
+        before: before
+            .into_iter()
+            .filter(|(k, _)| patch.contains_key(k) || next.contains_key(k) || k == "start_on")
+            .collect(),
+        next,
+        sources,
+    })
+}
+
+async fn apply_interval(
+    conn: &mut PgConnection,
+    ctx: &ReviewContext<'_>,
+    change: &McpChange,
+) -> ToolResult<AppliedChange> {
+    require_reviewer(ctx)?;
+    ch::lock_profile_periods(&mut *conn, ctx.proposer.permission.profile.id).await?;
+    let candidate = prepare_interval(&mut *conn, &ctx.proposer, &change.draft).await?;
+    if !crate::gate::hidden_record_sources(&mut *conn, ctx.reviewer_permission, &candidate.sources)
+        .await?
+        .is_empty()
+    {
+        return Err(v2::scope_missing().into());
+    }
+    let reviewer = ctx.reviewer_permission;
+    let reason = change.draft.reason.as_deref().unwrap_or_default();
+    let source = agent_source(ctx);
+    let (id, src) = match (candidate.target, candidate.record) {
+        (None, Some(record)) => {
+            let row = ch::add_interval(conn, reviewer, &record, &SrcRef::New(source), "person").await?;
+            (row.id, row.src_id)
+        }
+        (Some(id), Some(record)) => {
+            let row = ch::correct_interval(
+                conn,
+                reviewer,
+                id,
+                &record,
+                None,
+                &SrcRef::New(source),
+                "person",
+                reason,
+            )
+            .await?;
+            (row.id, row.src_id)
+        }
+        (Some(id), None) => {
+            ch::retract_interval(&mut *conn, reviewer, id, reason).await?;
+            (id, create_src(conn, &source).await?)
+        }
+        (None, None) => return Err(v2::bad_input().into()),
+    };
+    Ok(AppliedChange {
+        ids: vec![id],
+        src_ids: vec![src],
+    })
+}

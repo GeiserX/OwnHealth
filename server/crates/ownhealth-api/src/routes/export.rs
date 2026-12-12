@@ -7,7 +7,8 @@
 //! ```
 //!
 //! Both need step-up and write one audit row. The zip needs the right to manage the profile (owner,
-//! or guardian of an unclaimed profile); it is built in a temporary file under the data directory and
+//! or guardian of an unclaimed profile), and holds the cycle history only when the caller's own grant
+//! reads it (`ExportReach`); it is built in a temporary file under the data directory and
 //! streamed, and the file is unlinked once it is open for sending, so no copy stays on the server.
 //! The IPS (`ownhealth_ops::ips`, a FHIR document Bundle as JSON) is the printed doctor summary's
 //! twin, so it needs what printing does: `read:summary`, each part following the caller's scopes.
@@ -23,9 +24,9 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use ownhealth_auth::household::require_manage;
 use ownhealth_core::Runtime;
-use ownhealth_core::access::today_utc;
+use ownhealth_core::access::{CYCLE_DATA, today_utc};
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
-use ownhealth_ops::export::{blocking, export_profile};
+use ownhealth_ops::export::{ExportReach, blocking, export_profile_for};
 use ownhealth_rules::summary::LANGS;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,7 +94,11 @@ async fn export(
         OpenOptions::new().create_new(true).read(true).write(true).open(&path)
     })
     .map_err(internal)?;
-    let manifest = export_profile(&mut tx, &rt.blobs, perm.profile.id, &out, &body.fmt).await?;
+    // The cycle history goes into the archive only for a caller whose own grant reads it.
+    let reach = ExportReach {
+        cycle: perm.own_has(CYCLE_DATA),
+    };
+    let manifest = export_profile_for(&mut tx, &rt.blobs, perm.profile.id, &out, &body.fmt, reach).await?;
     drop(out);
     let size = blocking(|| std::fs::metadata(&path)).map_err(internal)?.len();
     let rows: u64 = manifest

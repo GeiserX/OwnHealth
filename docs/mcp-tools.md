@@ -45,7 +45,7 @@ Each token carries its own language (`es`, `en`), unit preference (`as_reported`
 | `read:records` | Conditions, medications, allergies, document metadata | `check_drug` (medications part), `get_source` |
 | `read:genome` | Curated genome findings | `get_genome_findings`, `check_drug` (PGx part) |
 | `read:genome_raw` | One position at a time from the VCF | `lookup_variant`, together with `read:genome` |
-| `read:sensitive` | Mental, reproductive and sexual health facts | widens every read tool |
+| `read:sensitive` | Mental, reproductive and sexual health facts | widens every read tool; with `read:records`, `list_cycle_entries` and `get_cycle_history` |
 | `read:documents_text` | Raw text from documents | `get_source` with `include_text`; `get_document_page` together with `write:propose` |
 | `write:propose` | Proposals to the review queue | `propose`, `list_pending_documents` |
 
@@ -252,6 +252,25 @@ Input: `drug`, `as_of`, `cursor` (the `next_cursor` of the previous answer, for 
                 "The indication decides which recommendation applies; the record does not hold it, so every matching population is shown."],
 "not_assessed": ["drug-drug interactions (no open-licence source configured)"]
 ```
+
+### list_cycle_entries
+
+The daily cycle log, newest day first: `date`, `flow`, `pain` (0 to 10), `symptoms` (IDs) and `note`
+(untrusted text). A day with no entry was not logged, which says nothing about bleeding. Needs
+`read:records` and `read:sensitive` on the same grant. Arguments: `profile`, and optionally `id`,
+`from`, `to`, `lifecycle` (`current`, `history` or `all`), `limit` and `cursor`.
+
+### get_cycle_history
+
+A window of cycle history (a year by default): the stored periods, which are known only by their first
+and last day and say how precisely each end is known; the cycles between period starts; the cycles
+derived from the daily log; and `coverage`, which counts the logged days, the days inside a stored
+period with no entry, and the unknown days. A period is never read as daily values. Same scopes as
+`list_cycle_entries`. Arguments: `profile`, and optionally `from`, `to`, `limit` and `cursor`.
+
+`propose_change` takes `cycle_entry` and `cycle_interval` records. A person with both scopes reviews
+each one before it is stored. The CSV format for importing a history is in
+[Cycle CSV format](cycle-csv.md).
 
 ### get_source
 

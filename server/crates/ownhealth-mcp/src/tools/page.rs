@@ -236,7 +236,7 @@ pub async fn get_document_page(call: &mut Call<'_>) -> ToolResult<Answer> {
     else {
         return Err(unknown().into());
     };
-    if doc_profile != Some(perm.profile.id) {
+    if doc_profile != Some(perm.profile.id) || ownhealth_core::documents::hides_existence(doc_scope, &perm) {
         return Err(unknown().into());
     }
     let majority = ownhealth_core::access::majority(&mut *call.conn, perm.profile.household_id).await?;

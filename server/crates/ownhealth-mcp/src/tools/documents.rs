@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::{live_mcp_principal, lock_own_permission};
-use ownhealth_core::documents::{DOC_TYPES, scope_sql, sensitive_document_sql};
+use ownhealth_core::documents::{CYCLE_DOC_TYPE, DOC_TYPES, scope_sql, sensitive_document_sql};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -15,7 +15,9 @@ const SCOPES: &[&str] = &["read:records", "read:labs", "read:wearables"];
 
 fn schema() -> Value {
     let mut properties = v2::collection_properties();
-    let mut types = DOC_TYPES.to_vec();
+    // A cycle file is never listed to a token (it needs both read scopes from one grant, which no
+    // tool scope list names), so the filter does not offer it either.
+    let mut types: Vec<&str> = DOC_TYPES.iter().copied().filter(|t| *t != CYCLE_DOC_TYPE).collect();
     types.push("unclassified");
     properties.extend([
         ("profile".into(), v2::id_schema()),
