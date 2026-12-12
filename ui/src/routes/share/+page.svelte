@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { importable } from '#lib/logic/grants';
 	import { fileSize } from '#lib/components/pages2/fmt';
 	import { personLabel, handoffLost } from '#lib/logic/people';
 	// The share screen (PWA share target, Android): files shared from another app arrive here through
@@ -25,9 +26,9 @@
 	let results = $state<Result[] | null>(null);
 	// The share sheet opened this page but no file arrived in time.
 	let lost = $state(false);
-	const profiles = $derived(app.me?.profiles ?? []);
+	const profiles = $derived(importable(app.me?.profiles ?? []));
 	$effect(() => {
-		if (!profile && profiles.length) profile = currentProfile()?.slug ?? profiles[0].slug;
+		if (!profiles.some(p => p.slug === profile)) profile = '';
 	});
 
 	onMount(() => {
@@ -61,6 +62,7 @@
 	// Only PDFs and images travel; anything else stays listed as not supported and is not sent.
 	const sendable = $derived(files.filter(shareAccepts));
 	async function send() {
+		if (!recipient) return;
 		busy = true;
 		error = null;
 		try {
@@ -104,14 +106,16 @@
 		<label class="btn pick"><input type="file" multiple accept="application/pdf,image/*" onchange={pick} />{t('fu_share_pick')}</label>
 		<label
 			>{t('fu_share_whose')}
-			<select class="p2in" bind:value={profile} required>
+			<select class="p2in" bind:value={profile} required disabled={!profiles.length}>
+				{#if !profile}<option value="">{t('profile')}…</option>{/if}
 				{#each profiles as p (p.id)}<option value={p.slug}>{personLabel(p, profiles)}</option>{/each}
 			</select>
 		</label>
+		{#if !profiles.length}<div role="status">{t('grant_empty')}</div>{:else if !profile}<div role="status">{t('grant_no_import')}</div>{/if}
 		<div class="note">{t('fu_share_note')}</div>
 		{#if lost}<div class="note" role="status" style="color:var(--watch)">{t('fu_share_lost')}</div>{/if}
 		{#if error}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
-		<button class="btn pri big" disabled={busy || !sendable.length || !profile} aria-busy={busy} onclick={send}>{busy ? t('fu_share_sending') : whose ? tf('fu_share_send', { who: whose }) : t('fu_share_send0')}</button>
+		<button class="btn pri big" disabled={busy || !sendable.length || !recipient} aria-busy={busy} onclick={send}>{busy ? t('fu_share_sending') : whose ? tf('fu_share_send', { who: whose }) : t('fu_share_send0')}</button>
 	</section>
 
 	{#if results}

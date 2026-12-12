@@ -54,6 +54,10 @@ impl FromRequestParts<Runtime> for Caller {
             return Err(Error::access_denied("forbidden", "Access tokens work only on /mcp. Use the web app.").into());
         }
         csrf::check(&parts.method, &parts.headers, &p, &rt.settings.base_url)?;
+        // Commit independently of a read that may now be denied to the former guardian.
+        if let Some(household) = p.household_id {
+            ownhealth_core::handover::settle(&mut conn, household, ownhealth_core::access::today()).await?;
+        }
         if let (PrincipalKind::Session | PrincipalKind::Dev, Some(user)) = (p.kind, p.user_id) {
             // break-glass: a request whose time has come opens (or ends) at the next request of a
             // person, and an open one of this caller counts from here on, its uses recorded. A settle

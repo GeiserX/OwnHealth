@@ -231,3 +231,13 @@ components; a page that needs a new shared look adds it to a component, not a on
 - Imports use `#lib/...` (SvelteKit 3 subpath imports, `package.json` `imports`).
 - `pnpm run check` (svelte-check, warnings fail) and `pnpm build` (into `server/static`)
   must pass.
+
+### Profile and household capabilities
+
+Profile summaries include `can_import`, `can_manage_feeds` (ordinary records access),
+`can_enable_sensitive` and `locks_exempt`. A household also supplies `can_set_majority`,
+`majority_min`, `majority_max`, `founder`, `allowed_locks` and `role_defaults`.
+Each household profile includes `handover_at_majority`. Each grant has `active` and
+`effective_categories` as of the read. The original categories and expiry remain available for review.
+Relative creation accepts only guardian. Identity changes can include a non-founder
+`relationship`. Correcting the label preserves the existing handover decision.

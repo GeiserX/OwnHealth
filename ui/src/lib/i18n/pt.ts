@@ -2,6 +2,19 @@
 import type { Table } from './langs.ts';
 
 export const pt: Table = {
+	grant_renew: "Renovar acesso",
+	grant_future: "Escolhe uma hora futura inequívoca ou deixa o campo vazio para não expirar.",
+	agent_default: "Perfil se o agente não indicar a pessoa",
+	grant_owner: "Os bloqueios afetam outras pessoas e os seus tokens. Os tokens do titular mantêm as permissões.",
+	grant_relative: "Começas como tutor. Depois podes dar acesso a um cuidador.",
+	grant_age: "Idade da maioridade",
+	grant_age_note: "Altera a proteção de menores. Nesta idade, com conta própria, terminam o acesso dos tutores, as partilhas e o consentimento genómico.",
+	grant_relation: "Parentesco com {name}",
+	grant_pending: "O acesso do tutor termina na maioridade com conta própria. Alterar o parentesco não muda esta regra.",
+	grant_retained: "Alterar o parentesco não modifica os acessos atuais.",
+	grant_no_import: "Não podes importar ficheiros para este perfil.",
+	grant_empty: "Nenhum perfil disponível permite importar ficheiros.",
+	grant_concealed: "Resultados sensíveis ocultos neste ecrã. As definições do perfil não mudam.",
 	i2_zyg_unknown: "Desconhecido",
 	call_ref: "Alelo de referência",
 	call_alt: "Alelo alternativo",

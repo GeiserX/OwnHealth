@@ -2,6 +2,19 @@
 import type { Table } from './langs.ts';
 
 export const fr: Table = {
+	grant_renew: "Renouveler l’accès",
+	grant_future: "Choisissez une heure future sans ambiguïté ou laissez le champ vide pour un accès illimité.",
+	agent_default: "Profil si l’agent ne précise pas la personne",
+	grant_owner: "Les blocages concernent les autres et leurs jetons. Les jetons du titulaire gardent leurs droits.",
+	grant_relative: "Vous êtes d’abord responsable. Vous pourrez ensuite autoriser un aidant.",
+	grant_age: "Âge de la majorité",
+	grant_age_note: "Modifie la protection des mineurs. Pour les enfants inscrits de cet âge, l’accès des tuteurs et les partages et consentements génomiques cessent immédiatement.",
+	grant_relation: "Lien avec {name}",
+	grant_pending: "L’accès du tuteur prend fin à la majorité avec un compte. Modifier le lien ne change pas cette règle.",
+	grant_retained: "Modifier le lien conserve les accès actuels.",
+	grant_no_import: "Vous ne pouvez pas importer de fichiers pour ce profil.",
+	grant_empty: "Aucun profil disponible n’autorise l’importation de fichiers.",
+	grant_concealed: "Résultats sensibles masqués sur cet écran. Les réglages du profil restent inchangés.",
 	i2_zyg_unknown: "Inconnu",
 	call_ref: "Allèle de référence",
 	call_alt: "Allèle alternatif",

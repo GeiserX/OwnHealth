@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { canImport } from '#lib/logic/importAccess';
 	// Imaging (mockup screen #imaging), v1.0 (slice 42). The studies are the timeline's imaging events
 	// (GET /profiles/{p}/timeline?types=imaging, read:records): each names its study, the report the import
 	// linked to it, and whether the viewer can open it. Import sends a CD folder or a zip to
@@ -101,7 +102,7 @@
 		const files = [...(input?.files ?? [])];
 		const slug = profile?.slug;
 		if (input) input.value = '';
-		if (!slug || !files.length) return;
+		if (!slug || !files.length || !canImport(profile)) return;
 		follow.stop();
 		upload = null;
 		upError = null;
@@ -136,11 +137,12 @@
 	<div class="right">
 		<input type="file" bind:this={folderInput} webkitdirectory multiple hidden onchange={() => send(folderInput)} />
 		<input type="file" bind:this={zipInput} accept=".zip,application/zip" hidden onchange={() => send(zipInput)} />
-		<button class="btn" disabled={sending != null || !profile} onclick={() => folderInput?.click()}>{t('h1_img_import')}</button>
-		<button class="btn" disabled={sending != null || !profile} onclick={() => zipInput?.click()}>{t('img_import_zip')}</button>
+		<button class="btn" disabled={sending != null || !canImport(profile)} onclick={() => folderInput?.click()}>{t('h1_img_import')}</button>
+		<button class="btn" disabled={sending != null || !canImport(profile)} onclick={() => zipInput?.click()}>{t('img_import_zip')}</button>
 	</div>
 </div>
 
+ {#if profile && !canImport(profile)}<p class="note">{t('grant_no_import')}</p>{/if}
 {#if sending != null || upload || upError}
 	<div class="banner up" role="status">
 		<div>

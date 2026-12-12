@@ -1,7 +1,7 @@
 // Who a profile is, as lab reports print it (PUT /api/profiles/{p}/identity): the first-run setup form and
 // the Add relative form say under the name that reports are matched by the name and the birth date; a
-// sister or brother is a relationship of its own; the form starts each new relative at the default
-// relationship again; and Settings corrects a managed profile's name and birth date, keeps its slug and
+// sister or brother is a relationship of its own; the form starts each new relative with an empty
+// relationship; and Settings corrects a managed profile's name and birth date, keeps its slug and
 // says that documents already imported are not checked again. The edit form shows its own problems next to
 // Save (no name, a name another profile has, a minor's birth date that would lift the minor rule), and a
 // save that changes nothing shows no note. A child of age who has not taken over her profile keeps an
@@ -83,10 +83,10 @@ for (const c of CASES) {
 		await expect(form.getByRole('combobox', { name: c.rel }).getByRole('option', { name: c.sibling, exact: true })).toHaveCount(1);
 		await form.getByRole('button', { name: /Cancelar|Cancel/ }).click();
 
-		// a parent first: the next relative starts at the default relationship again
+		// a parent first: the next relative needs its own relationship
 		await addRelative(page, c, `Rosa${stamp} Ortega`, 'parent');
 		await page.getByRole('button', { name: c.add, exact: true }).click();
-		await expect(relativeForm(page, c).getByRole('combobox', { name: c.rel })).toHaveValue('child');
+		await expect(relativeForm(page, c).getByRole('combobox', { name: c.rel })).toHaveValue('');
 		await expect(relativeForm(page, c).getByRole('textbox', { name: c.name, exact: true })).toHaveValue('');
 		await relativeForm(page, c).getByRole('button', { name: /Cancelar|Cancel/ }).click();
 

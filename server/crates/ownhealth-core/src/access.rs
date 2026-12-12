@@ -101,10 +101,14 @@ pub fn can(role: &str, action: &str) -> bool {
     allowed.contains(&action)
 }
 
+pub fn locks_exempt(role: &str) -> bool {
+    role == "owner"
+}
+
 /// token scopes ∩ grant categories − profile locks (locks do not bind the owner).
 pub fn effective_scopes(token_scopes: &Scopes, categories: &Scopes, locks: &Scopes, role: &str) -> Scopes {
     let both: Scopes = token_scopes.intersection(categories).cloned().collect();
-    if role == "owner" {
+    if locks_exempt(role) {
         both
     } else {
         both.difference(locks).cloned().collect()
@@ -341,6 +345,9 @@ pub async fn effective_permission(
     principal: &Principal,
     profile_id: Uuid,
 ) -> Result<Permission> {
+    if let Some(household) = principal.household_id {
+        crate::handover::settle(conn, household, today()).await?;
+    }
     let profile = get_profile(&mut *conn, profile_id).await?;
     let (Some(profile), Some(user_id)) = (profile, principal.user_id) else {
         return Err(not_granted());
@@ -439,6 +446,9 @@ pub async fn accessible_profiles(conn: &mut PgConnection, principal: &Principal)
     let Some(user_id) = principal.user_id else {
         return Ok(Vec::new());
     };
+    if let Some(household) = principal.household_id {
+        crate::handover::settle(conn, household, today()).await?;
+    }
     let cols: Vec<String> = PROFILE_COLS.split(',').map(|c| format!("p.{}", c.trim())).collect();
     let sql = format!(
         "select {}, g.role, g.categories, g.break_glass from profile_grant g join profile p on p.id = g.profile_id \

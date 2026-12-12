@@ -11,15 +11,16 @@ use axum::{Extension, Router};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use ownhealth_auth::household::{self, Deleted};
 use ownhealth_auth::{AuthError, sessions};
-use ownhealth_core::Runtime;
 use ownhealth_core::access::Scopes;
 use ownhealth_core::access::{
     Permission, Principal, accessible_profiles, all_scopes, effective_permission, majority, revoke_grant, scope_set,
     set_genome_switches, set_grant, set_locks,
 };
+use ownhealth_core::access::{PrincipalKind, default_categories, effective_scopes};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::net::Egress;
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime_utc};
+use ownhealth_core::{Runtime, handover};
 use ownhealth_inbox::folder;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -125,6 +126,7 @@ struct GrantRow {
     categories: Vec<String>,
     expires_at: Option<DateTime<Utc>>,
     granted_at: DateTime<Utc>,
+    active: bool,
 }
 
 async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCaller) -> R {
@@ -148,7 +150,7 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
     .fetch_all(&mut *tx)
     .await?;
     let grants: Vec<GrantRow> = sqlx::query_as(
-        "select g.user_id, p.slug, g.role, g.categories, g.expires_at, g.granted_at from profile_grant g \
+        "select g.user_id, p.slug, g.role, g.categories, g.expires_at, g.granted_at, (g.expires_at is null or g.expires_at > clock_timestamp()) as active from profile_grant g \
          join profile p on p.id = g.profile_id where p.household_id = $1 \
          and (g.profile_id = any($2) or g.user_id = $3) order by p.slug, g.user_id",
     )
@@ -158,6 +160,18 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
     .fetch_all(&mut *tx)
     .await?;
     let aom = household_majority(&mut tx, &perms).await?;
+    let founder: Option<String> = sqlx::query_scalar("select u.display_name from app_user u join profile p on p.user_id=u.id where p.household_id=$1 and p.relationship='self'")
+        .bind(p.household_id).fetch_optional(&mut *tx).await?;
+    let can_set_majority = match (p.household_id, p.user_id) {
+        (Some(hid), Some(uid)) => household::is_household_owner(&mut tx, hid, uid).await?,
+        _ => false,
+    };
+    let mut handovers = Vec::new();
+    for perm in &perms {
+        if handover::pending(&mut tx, &perm.profile).await? {
+            handovers.push(perm.profile.id);
+        }
+    }
     let transfer_pending = household::transfer_pending(&mut tx, &perms, ownhealth_core::access::today()).await?;
     let former_access = match p.user_id {
         Some(uid) => household::former_access(&mut tx, &perms, uid).await?,
@@ -169,6 +183,10 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
         .map(|mut row| {
             let id = row["id"].as_str().and_then(|i| Uuid::parse_str(i).ok());
             if let (Some(perm), Some(obj)) = (perms.iter().find(|x| Some(x.profile.id) == id), row.as_object_mut()) {
+                obj.insert(
+                    "handover_at_majority".into(),
+                    json!(handovers.contains(&perm.profile.id)),
+                );
                 obj.insert("claimed".into(), json!(perm.profile.user_id.is_some()));
                 let locks: Vec<String> = perm.profile.locks().into_iter().collect();
                 obj.insert("locks".into(), json!(locks));
@@ -202,6 +220,12 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
     let grants: Vec<Value> = grants
         .into_iter()
         .map(|g| {
+            let effective = perms
+                .iter()
+                .find(|perm| perm.profile.slug == g.slug)
+                .filter(|_| g.active)
+                .map(|perm| effective_scopes(&all_scopes(), &scope_set(&g.categories), &perm.profile.locks(), &g.role))
+                .unwrap_or_default();
             let mut cats = g.categories;
             cats.sort();
             json!({
@@ -209,6 +233,8 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
                 "profile": g.slug,
                 "role": g.role,
                 "categories": cats,
+                "active": g.active,
+                "effective_categories": effective,
                 "expires_at": g.expires_at.as_ref().map(pydantic_datetime_utc),
                 "granted_at": pydantic_datetime_utc(&g.granted_at),
             })
@@ -219,6 +245,12 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
         "profiles": profiles,
         "grants": grants,
         "age_of_majority": aom,
+        "can_set_majority": can_set_majority,
+        "majority_min": household::MAJORITY_RANGE.start(),
+        "majority_max": household::MAJORITY_RANGE.end(),
+        "founder": founder,
+        "allowed_locks": all_scopes(),
+        "role_defaults": {"guardian":default_categories("guardian"),"caregiver":default_categories("caregiver"),"viewer":default_categories("viewer")},
         "transfer_pending": transfer_pending,
         "former_access": former_access,
     }))
@@ -292,7 +324,7 @@ struct RelativeIn {
 async fn add_relative(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Body(body): Body<RelativeIn>) -> R {
     let mut c = Check::body();
     c.len("display_name", Some(&body.display_name), 1, 80)
-        .literal("role", Some(&body.role), &["guardian", "caregiver"])
+        .literal("role", Some(&body.role), &["guardian"])
         .literal("relationship", body.relationship.as_deref(), &household::RELATIONSHIPS);
     let birth = date_field(&mut c, "birth_date", body.birth_date.as_deref());
     c.literal(
@@ -595,6 +627,8 @@ async fn delete_grant(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
 
 #[derive(Debug, Deserialize)]
 struct IdentityIn {
+    #[serde(default)]
+    relationship: Option<String>,
     display_name: String,
     #[serde(default)]
     birth_date: Option<String>,
@@ -640,7 +674,11 @@ async fn put_identity(
     Body(body): Body<IdentityIn>,
 ) -> R {
     let mut c = Check::body();
-    c.len("display_name", Some(&body.display_name), 1, 80);
+    c.len("display_name", Some(&body.display_name), 1, 80).literal(
+        "relationship",
+        body.relationship.as_deref(),
+        &household::RELATIONSHIPS,
+    );
     let birth = date_field(&mut c, "birth_date", body.birth_date.as_deref());
     c.literal(
         "sex_at_birth",
@@ -668,7 +706,9 @@ async fn put_identity(
         who
     };
     // Her claim ends the guardians' access only while she is of age (household::claim_profile).
-    if perm.profile.user_id.is_none()
+    let pending = handover::pending(&mut tx, &perm.profile).await?;
+    if pending
+        && perm.profile.user_id.is_none()
         && household::at_majority(&with(born), aom, today)
         && !household::at_majority(&with(birth), aom, today)
     {
@@ -704,6 +744,24 @@ async fn put_identity(
     .await
     .map_err(fail)?;
     let mut changes = after.changes(&before);
+    if let Some(rel) = body.relationship
+        && Some(rel.as_str()) != perm.profile.relationship.as_deref()
+    {
+        if perm.profile.relationship.as_deref() == Some("self") {
+            return Err(detail(
+                StatusCode::CONFLICT,
+                "bad_input",
+                "The household founder cannot be changed here.",
+            ));
+        }
+        handover::remember(&mut tx, &perm.profile, pending).await?;
+        sqlx::query("update profile set relationship=$2 where id=$1")
+            .bind(perm.profile.id)
+            .bind(&rel)
+            .execute(&mut *tx)
+            .await?;
+        changes.push(("relationship", "relationship=changed".into()));
+    }
     if let Some(deceased) = body.deceased
         && deceased != was_deceased
     {
@@ -805,6 +863,43 @@ fn py_opt_bool(b: Option<bool>) -> &'static str {
     }
 }
 
+pub(super) fn can_enable_sensitive(perm: &Permission, p: &Principal, minor: bool) -> bool {
+    p.kind != PrincipalKind::Token && household::can_manage(perm) && !minor
+}
+
+pub(super) async fn authorize_sensitive(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    p: &Principal,
+    ui: Option<bool>,
+    agents: Option<bool>,
+) -> R<()> {
+    if p.kind == PrincipalKind::Token || !household::can_manage(perm) {
+        return Err(detail(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only a profile manager can change consent.",
+        ));
+    }
+    if (ui == Some(true) && !perm.profile.genome_sensitive_ui)
+        || (agents == Some(true) && !perm.profile.genome_sensitive_agents)
+    {
+        let minor = perm.profile.is_minor(
+            ownhealth_core::access::today(),
+            majority(conn, perm.profile.household_id).await?,
+        );
+        if !can_enable_sensitive(perm, p, minor) {
+            return Err(detail(
+                StatusCode::CONFLICT,
+                "minor",
+                "Sensitive findings stay withheld until the age of majority.",
+            ));
+        }
+        step_up(conn, p).await?;
+    }
+    Ok(())
+}
+
 /// The two consents for sensitive genome findings: show them in the app, share them with agents.
 async fn put_sensitive(
     State(rt): State<Runtime>,
@@ -814,21 +909,7 @@ async fn put_sensitive(
 ) -> R {
     let mut tx = rt.pool.begin().await?;
     let perm = manage(&mut tx, &p, &profile).await?;
-    let turning_on = (body.ui == Some(true) && !perm.profile.genome_sensitive_ui)
-        || (body.agents == Some(true) && !perm.profile.genome_sensitive_agents);
-    if turning_on {
-        if perm.profile.is_minor(
-            ownhealth_core::access::today(),
-            majority(&mut tx, perm.profile.household_id).await?,
-        ) {
-            return Err(detail(
-                StatusCode::CONFLICT,
-                "minor",
-                "Sensitive findings stay withheld until the age of majority.",
-            ));
-        }
-        step_up(&mut tx, &p).await?;
-    }
+    authorize_sensitive(&mut tx, &perm, &p, body.ui, body.agents).await?;
     set_genome_switches(&mut tx, perm.profile.id, body.ui, body.agents).await?;
     audit(
         &mut tx,

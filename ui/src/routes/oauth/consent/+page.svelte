@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { defaultPerson } from '#lib/logic/grants';
+	import DefaultProfile from '#lib/components/pages2/DefaultProfile.svelte';
 	import { personLabel } from '#lib/logic/people';
 	import { appForm } from '#lib/actions/appForm';
 	import BrandMark from '#lib/components/BrandMark.svelte';
@@ -33,6 +35,10 @@
 	const refusedDetail = $derived(page.url.searchParams.get('detail') ?? '');
 	let scopes = $state<string[]>([]);
 	let profiles = $state<string[]>([]);
+	let preferred = $state('');
+	$effect(() => {
+		if (profiles.length < 2 || !profiles.includes(preferred)) preferred = '';
+	});
 	let days = $state(90);
 	let identity = $state<IdentityMode>('pseudonymous');
 	let error = $state<string | null>(null);
@@ -51,6 +57,7 @@
 			const d = consentDefaults(r.scopes.map(scopeOf), r.default_days ?? 90);
 			scopes = d.scopes;
 			profiles = d.profiles;
+			preferred = '';
 			days = d.days;
 			return r;
 		}, rid);
@@ -84,6 +91,11 @@
 	async function approve(e: SubmitEvent) {
 		e.preventDefault();
 		const problem = consentProblem(scopes, profiles, days);
+		const target = defaultPerson(profiles, preferred);
+		if (!problem && !target) {
+			error = t('agent_default');
+			return;
+		}
 		if (problem) {
 			error = t(problem);
 			return;
@@ -92,7 +104,7 @@
 		error = null;
 		try {
 			const r = await withStepUp(() =>
-				approveOAuth(id, { scopes: scopes as Scope[], profile_ids: profiles, default_profile: profiles[0], identity_mode: identity, days })
+				approveOAuth(id, { scopes: scopes as Scope[], profile_ids: profiles, default_profile: target, identity_mode: identity, days })
 			);
 			location.href = r.redirect;
 		} catch (err) {
@@ -160,6 +172,7 @@
 				{/each}
 			</fieldset>
 
+			<DefaultProfile people={shownProfiles} selection={profiles} by="id" bind:value={preferred} />
 			<fieldset class="fs col">
 				<legend>{t('fu_oa_scopes')}</legend>
 				{#each shownScopes as s (scopeOf(s))}

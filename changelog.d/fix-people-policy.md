@@ -1,0 +1,1 @@
+End a guardian’s access when an enrolled child reaches the household age of majority. Review grant categories and expiry together, choose the default person for an agent and see which profiles allow imports, calendar feeds and sensitive settings.

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { grantClock } from '#lib/logic/grantClock.svelte';
 	import { personLabel, inviteLanguage } from '#lib/logic/people';
 	import { appForm } from '#lib/actions/appForm';
 	// Family (mockup screen #family): the household's profiles, the profile switcher and the grant matrix.
@@ -30,6 +31,7 @@
 	const profiles = $derived(me?.profiles ?? []);
 	const onScreen = $derived(currentProfile());
 	const hh = new Loader<Household>();
+	const now = grantClock(() => hh.data?.grants ?? []);
 
 	function load() {
 		if (me) hh.run(getHousehold);
@@ -53,8 +55,8 @@
 	// The error shows in the form that failed: 'relative' or 'invite'.
 	let error = $state<{ where: string; text: string; raw: string } | null>(null);
 	// The person fields start empty for each new relative; the relationship starts at its default again too.
-	const blankRelative = { display_name: '', relationship: 'child', birth_date: '', sex_at_birth: '' };
-	let nr = $state({ ...blankRelative, role: 'guardian', country: 'ES' });
+	const blankRelative = { display_name: '', relationship: '', birth_date: '', sex_at_birth: '' };
+	let nr = $state({ ...blankRelative, country: 'ES' });
 	let inv = $state({ display_name: '', locale: i18n.lang, claim_profile: '' });
 	let invited = $state<{ name: string; url: string; code: string; days: number } | null>(null);
 	// null: not tried yet; false: the browser refused the clipboard and the link is selected instead.
@@ -79,7 +81,7 @@
 		act('relative', async () => {
 			const body: RelativeIn = {
 				display_name: nr.display_name.trim(),
-				role: nr.role as RelativeIn['role'],
+				role: 'guardian',
 				relationship: nr.relationship as RelativeIn['relationship'],
 				birth_date: nr.birth_date || null,
 				sex_at_birth: (nr.sex_at_birth || null) as RelativeIn['sex_at_birth'],
@@ -129,7 +131,7 @@
 			.map((x) => ({ p: hh.data?.profiles.find((p) => p.slug === x.profile), invited: x.invited }))
 			.filter((x): x is { p: HhProfile; invited: boolean } => !!x.p)
 	);
-	const mine = $derived(profiles.find((p) => p.is_self && p.role === 'owner' && p.relationship === 'child'));
+	const mine = $derived(profiles.find((p) => p.is_self && p.role === 'owner'));
 	const former = $derived(mine ? (hh.data?.former_access ?? []).filter((f) => f.profile === mine.slug) : []);
 	// The person whose "give access back" waits for the second click.
 	let backing = $state('');
@@ -180,17 +182,12 @@
 				<div class="note" id="fm-name-d">{t('pid_hint_rel')}</div>
 				{#if sameName}<div class="note" id="fm-same" style="color:var(--watch)">{t('fm_same_name')}</div>{/if}
 			</div>
-			<label>{t('fm_rel')}
-				<select class="p2in" bind:value={nr.relationship}>
+			<label>{tf('grant_relation', {name: hh.data?.founder ?? '—'})}
+				<select class="p2in" bind:value={nr.relationship} required><option value="">—</option>
 					{#each RELATIONSHIPS as r (r)}<option value={r}>{cap(t('h1_rel_' + r))}</option>{/each}
 				</select>
 			</label>
-			<label>{t('fm_your_role')}
-				<select class="p2in" bind:value={nr.role}>
-					<option value="guardian">{t('r_guardian')}</option>
-					<option value="caregiver">{t('r_caregiver')}</option>
-				</select>
-			</label>
+			<div class="note">{t('grant_relative')}</div>
 		</div>
 		<div class="p2row">
 			<label>{t('i2_birth')}<input class="p2in" type="date" min="1900-01-01" max={today} bind:value={nr.birth_date} /></label>
@@ -201,7 +198,6 @@
 			</label>
 			<label>{t('i2_country')}<input autocomplete="off" class="p2in" bind:value={nr.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
 		</div>
-		<div class="note">{t('fm_role_d')}</div>
 		{#if error?.where === 'relative'}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
 		<div class="p2row"><button class="btn pri" type="submit" disabled={busy}>{t('fm_add_save')}</button><button class="btn" type="button" onclick={closeForm}>{t('i2_cancel')}</button></div>
 	</form>
@@ -298,7 +294,8 @@
 			<div class="av" style="background:{color(p.slug)};width:34px;height:34px">{p.initials}</div>
 			<div style="min-width:0">
 				<div style="font-weight:600">{personLabel(p, profiles)}{#if on}<span class="sr-only"> · {t('h1_on_screen')}</span>{/if}</div>
-				<div class="muted" style="font-size:11.5px">{rel(p)}{p.age != null ? ', ' + p.age : ''} · {tf('h1_your_role', { r: t('r_' + p.role).toLowerCase() })}</div>
+				<div class="muted" style="font-size:11.5px">{rel(p)}{#if !p.is_self && p.relationship !== 'self'} · {tf('grant_relation', {name: hh.data?.founder ?? '—'})}{/if}{p.age != null ? ', ' + p.age : ''} · {tf('h1_your_role', { r: t('r_' + p.role).toLowerCase() })}</div>
+				{#if hh.data?.profiles.find(x => x.id === p.id)?.handover_at_majority}<div class="note">{t('grant_pending')}</div>{/if}
 				{#if p.is_minor}<div class="dim" style="font-size:11px">{t('h1_minor')}</div>{/if}
 			</div>
 		</button>
@@ -329,8 +326,8 @@
 								<tr class:pending={m.invite_pending}>
 									<td>{matrixRowLabel(m, hh.data.members, cols, t('h1_you'))}{#if m.invite_pending}<span class="dim">{' · ' + t('h1_invite_pending')}</span>{/if}</td>
 									{#each cols as c (c.slug)}
-										{@const r = roleCell(hh.data.grants, m, c.slug, manages(c.slug))}
-										<td>{#if r === '?'}<span class="dim" title={t('h1_grant_unknown')}>?</span>{:else if r}{t('r_' + r).toLowerCase()}{:else}<span class="dim">—</span>{/if}</td>
+										{@const r = roleCell(hh.data.grants, m, c.slug, manages(c.slug), now())}
+										<td>{#if r === '?'}<span class="dim" title={t('h1_grant_unknown')}>?</span>{:else if r === 'expired'}{t('shl_st_expired')}{:else if r}{t('r_' + r).toLowerCase()}{:else}<span class="dim">—</span>{/if}</td>
 									{/each}
 								</tr>
 							{/each}
@@ -349,7 +346,7 @@
 					<NotReady error={hh.error} onretry={load} />
 				{/if}
 			{/if}
-			<div class="note" style="margin-top:6px">{t('h1_grants_note')}</div>
+			<div class="note" style="margin-top:6px">{t('grant_owner')} <a href="/mcp-access">{t('nav_mcp')}</a></div>
 		</div>
 		{#if onScreen && hh.data}{#key onScreen.slug}<FamilyConsent profile={onScreen} manages={manages(onScreen.slug)} />{/key}{/if}
 		{#if me && onScreen?.role === 'owner' && !onScreen.break_glass}{#key onScreen.slug}<BreakGlassOwner profile={onScreen} household={hh.data} me={me.user.id} />{/key}{/if}

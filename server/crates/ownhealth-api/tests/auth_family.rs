@@ -518,7 +518,8 @@ async fn a_relatives_profile_always_has_a_manager() -> R {
             &json!({"display_name": "Pilar Ortega", "role": "caregiver"}),
         )
         .await?;
-    assert_eq!((r.status, r.code()), (StatusCode::BAD_REQUEST, "bad_input"));
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json["detail"][0]["loc"], json!(["body", "role"]));
     Ok(())
 }
 

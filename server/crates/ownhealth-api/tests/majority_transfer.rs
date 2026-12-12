@@ -403,3 +403,118 @@ async fn only_the_household_owner_sets_the_age_of_majority() -> R {
     assert_eq!(lucia.map(|p| p["is_minor"].clone()), Some(json!(false)));
     Ok(())
 }
+
+#[tokio::test]
+async fn people_early_enrollment_reaches_majority_once_before_reads() -> R {
+    let (env, owner) = claim_on("2026-06-20").await?;
+    let id = env.profile("lucia");
+    let today = ownhealth_core::access::today();
+    let birth = today.checked_sub_months(Months::new(18 * 12)).unwrap_or(today);
+    exec(
+        &env,
+        &format!("update profile set birth_date = '{birth}' where id = $1"),
+        id,
+    )
+    .await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let me = alex.get("/api/me").await?.json;
+    assert!(
+        !me["profiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|p| p["slug"] == "lucia")
+    );
+    assert_eq!(switches(&env, id).await?, (false, false));
+    let mut her = env.as_user(owner).await?;
+    let ended = former(&her.get("/api/household").await?.json);
+    assert_eq!(ended.len(), 1);
+    let body = json!({"user_id": env.user("alex"), "profile":"lucia","role":"guardian"});
+    assert_eq!(her.put("/api/grants", &body).await?.status, StatusCode::OK);
+    assert!(former(&her.get("/api/household").await?.json).is_empty());
+    assert!(grants(&env, id).await?.contains_key(&env.user("alex")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn people_threshold_change_settles_an_early_claim() -> R {
+    let (env, _) = claim_on("2026-06-20").await?;
+    let id = env.profile("lucia");
+    let today = ownhealth_core::access::today();
+    let birth = today.checked_sub_months(Months::new(17 * 12)).unwrap_or(today);
+    exec(
+        &env,
+        &format!("update profile set birth_date = '{birth}' where id = $1"),
+        id,
+    )
+    .await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    assert_eq!(
+        alex.put("/api/household/settings", &json!({"age_of_majority":17}))
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(switches(&env, id).await?, (false, false));
+    assert!(!grants(&env, id).await?.contains_key(&env.user("alex")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn people_household_policy_matches_effective_access() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let data = alex.get("/api/household").await?.json;
+    assert_eq!(data["can_set_majority"], true);
+    assert_eq!(data["founder"], "Alex Rivera");
+    assert_eq!(
+        env.as_user(env.user("sam")).await?.get("/api/household").await?.json["can_set_majority"],
+        false
+    );
+    assert_eq!(
+        data["allowed_locks"].as_array().map(Vec::len),
+        Some(ownhealth_core::access::SCOPES.len())
+    );
+    let profiles = data["profiles"].as_array().cloned().unwrap_or_default();
+    let by_slug = |slug: &str| profiles.iter().find(|p| p["slug"] == slug).cloned().unwrap_or_default();
+    assert_eq!(by_slug("carmen")["can_manage_feeds"], true);
+    assert_eq!(by_slug("alex")["locks_exempt"], true);
+    assert_eq!(by_slug("carmen")["locks_exempt"], false);
+    assert_eq!(by_slug("sam")["can_import"], false);
+    assert_eq!(by_slug("alex")["can_import"], true);
+    assert_eq!(by_slug("lucia")["can_enable_sensitive"], false);
+    assert_eq!(by_slug("alex")["can_enable_sensitive"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn people_relationship_correction_does_not_cancel_handover() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let profile = env.profile("lucia");
+    let body = json!({"relationship":"sibling","display_name":"Lucía Rivera","birth_date":"2008-06-21"});
+    exec(&env, "update profile set birth_date='2008-06-21' where id=$1", profile).await?;
+    assert_eq!(
+        alex.put("/api/profiles/lucia/identity", &body).await?.status,
+        StatusCode::OK
+    );
+    let rel: String = sqlx::query_scalar("select relationship from profile where id=$1")
+        .bind(profile)
+        .fetch_one(env.pool())
+        .await?;
+    assert_eq!(rel, "sibling");
+    let mut tx = env.pool().begin().await?;
+    let (user, _) = household::invite_member(
+        &mut tx,
+        env.fam().household_id,
+        env.user("alex"),
+        "Lucía Rivera",
+        "es",
+        Some(profile),
+    )
+    .await?;
+    household::claim_profile(&mut tx, profile, user, Some(env.user("alex")), day("2026-06-21")).await?;
+    tx.commit().await?;
+    assert!(!grants(&env, profile).await?.contains_key(&env.user("alex")));
+    Ok(())
+}

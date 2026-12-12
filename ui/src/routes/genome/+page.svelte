@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { sourcePanel } from '#lib/components/pages1/source.svelte';
 	import type { VariantLookup as Lookup } from '#lib/api/types';
 	import { app } from '#lib/state/app.svelte';
 	import { getMe } from '#lib/api/core';
@@ -40,7 +41,17 @@
 	let actionError = $state<string | null>(null);
 	let lookupOpen = $state(false);
 	let rsid = $state('');
-	const lookup = new Loader<Lookup>();
+	let lookup = $state.raw(new Loader<Lookup>());
+	let concealed = $state(false);
+	function conceal() {
+		concealed = true;
+		lookupOpen = false;
+		rsid = '';
+		lookup = new Loader<Lookup>();
+		sourcePanel.src = null;
+		revealing = false;
+	}
+	$effect(() => { void prof?.id; concealed = false; });
 	// A lookup's limitation in the reader's language by its code; the server's sentence when it has none.
 	const limText = (L: Lookup, i: number, text: string) => {
 		const k = 'g_lim_' + (L.limitation_codes?.[i] || '-');
@@ -92,7 +103,7 @@
 		}
 	}
 
-	const g = $derived(gen.data);
+	const g = $derived(concealed ? null : gen.data);
 	const ds = $derived(g?.dataset ?? null);
 	const v = (f: GenomeFindingFull, k: string) => f.value?.[k] as string | number | boolean | string[] | undefined;
 	function variantCell(f: GenomeFindingFull): string {
@@ -122,7 +133,7 @@
 	// A call the grid shows below the table's evidence level still counts as data.
 	const empty = $derived(!!g && genomeEmpty(g, !!ds));
 	const denied = $derived(gen.error instanceof ApiError && gen.error.status === 403);
-	const canRaw = $derived(prof?.scopes.includes('read:genome_raw') ?? false);
+	const canRaw = $derived(!concealed && !!prof?.scopes.includes('read:genome_raw'));
 	const query = $derived(page.url.searchParams.get('q')?.trim() ?? '');
 	const matches = $derived(searchRows(g?.findings ?? [], query, variantCell));
 	$effect(() => {
@@ -173,7 +184,7 @@
 	</div>
 </div>
 
-{#if lookupOpen && prof}
+{#if lookupOpen && prof && canRaw}
 	<form use:appForm class="card p2row" style="margin-bottom:12px" onsubmit={(e) => { e.preventDefault(); lookup.run(() => lookupVariant(prof.slug, rsid.trim())); }} use:focusOnOpen={{ oncancel: () => (lookupOpen = false) }}>
 		<label for="rsid" class="dim">rsID</label>
 		<input id="rsid" class="p2in mono" bind:value={rsid} placeholder="rs4244285" required pattern="rs\d+" data-hint="fv_rsid" autocomplete="off" spellcheck="false" />
@@ -225,7 +236,9 @@
 
 {#if actionError}<div class="p2err" role="alert" style="margin-bottom:8px">{actionError}</div>{/if}
 
-{#if gen.error}
+{#if concealed}
+	<div role="status" class="card">{t('grant_concealed')} <a href="/settings">{t('i2_settings')}</a></div>
+{:else if gen.error}
 	<div class="card"><NotReady error={gen.error} onretry={load} /></div>
 {:else if gen.loading && !g}
 	<div class="card"><div class="empty">{t('loading')}</div></div>
@@ -301,7 +314,7 @@
 								<div class="p2row" style="margin-top:4px">
 									<span class="pill p-watch"><i aria-hidden="true"></i>{t('i2_sens_chip')}</span>
 									<span class="dim" style="font-size:11px">{t('i2_sens_by_owner')}</span>
-									<button class="btn sm" onclick={() => consent(false)}>{t('i2_hide_btn')}</button>
+									<button class="btn sm" onclick={conceal}>{t('i2_hide_btn')}</button>
 								</div>
 							{/if}
 						</td>
@@ -317,6 +330,7 @@
 					<div class="lockline"><span class="chip" title={l.category}>{catLabel(l.category)}</span><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tf('i2_locked', { gene: l.gene ?? '—' })}</span></div>
 				{/each}
 				{#if g.locked.length}
+					<div class="note">{t('i2_sens_ui_d')} <a href="/settings">{t('i2_settings')}</a></div>
 					<div class="p2row">
 						{#if g.consent.can_change}<button class="btn sm" onclick={() => (revealing = true)} aria-expanded={revealing}>{t('i2_reveal')}</button>{:else}<span class="dim" style="font-size:11px">{t('i2_owner_only')}</span>{/if}
 					</div>
@@ -339,7 +353,7 @@
 	{/key}
 {/if}
 
-{#if !denied}
+{#if !denied && !concealed}
 	<div class="note" style="margin-top:10px">
 		<span>{t('i2_gen_from1')} <a href={OWNGENOME} target="_blank" rel="noopener">OwnGenome</a> {t('i2_gen_from2')}</span>
 	</div>

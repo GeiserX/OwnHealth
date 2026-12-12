@@ -2,6 +2,19 @@
 import type { Table } from './langs.ts';
 
 export const it: Table = {
+	grant_renew: "Rinnova accesso",
+	grant_future: "Scegli un orario futuro univoco o lascia il campo vuoto per non impostare una scadenza.",
+	agent_default: "Profilo se l’agente non indica la persona",
+	grant_owner: "I blocchi valgono per gli altri e i loro token. I token del titolare mantengono i permessi.",
+	grant_relative: "Inizi come tutore. Poi puoi dare accesso a un assistente.",
+	grant_age: "Età della maggiore età",
+	grant_age_note: "Cambia la tutela dei minori. Al raggiungimento di questa età con un account terminano accesso dei tutori, condivisioni e consensi genomici.",
+	grant_relation: "Rapporto con {name}",
+	grant_pending: "L’accesso del tutore termina alla maggiore età con un account. Modificare il rapporto non cambia la regola.",
+	grant_retained: "Modificare il rapporto lascia invariati gli accessi.",
+	grant_no_import: "Non puoi importare file per questo profilo.",
+	grant_empty: "Nessun profilo disponibile consente di importare file.",
+	grant_concealed: "Risultati sensibili nascosti qui. Le impostazioni del profilo non cambiano.",
 	i2_zyg_unknown: "Sconosciuto",
 	call_ref: "Allele di riferimento",
 	call_alt: "Allele alternativo",

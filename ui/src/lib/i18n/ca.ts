@@ -2,6 +2,19 @@
 import type { Table } from './langs.ts';
 
 export const ca: Table = {
+	grant_renew: "Renova l’accés",
+	grant_future: "Tria una hora futura inequívoca o deixa el camp buit per no caducar.",
+	agent_default: "Perfil si l’agent no indica la persona",
+	grant_owner: "Els bloquejos afecten altres persones i els seus tokens. Els del titular mantenen els permisos.",
+	grant_relative: "Comences com a tutor. Pots donar accés de cuidador després.",
+	grant_age: "Majoria d’edat",
+	grant_age_note: "Canvia la protecció dels menors. A aquesta edat amb compte propi, acaben l’accés dels tutors, les comparticions i els permisos de genoma.",
+	grant_relation: "Parentiu amb {name}",
+	grant_pending: "L’accés del tutor acaba amb la majoria d’edat i un compte propi. Canviar el parentiu no ho modifica.",
+	grant_retained: "Canviar el parentiu no modifica els accessos actuals.",
+	grant_no_import: "No pots importar fitxers en aquest perfil.",
+	grant_empty: "Cap perfil disponible permet importar fitxers.",
+	grant_concealed: "Resultats sensibles ocults en aquesta pantalla. Els ajustos del perfil no canvien.",
 	i2_zyg_unknown: "Desconegut",
 	call_ref: "Al·lel de referència",
 	call_alt: "Al·lel alternatiu",

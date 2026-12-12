@@ -264,7 +264,7 @@ async fn consent_needs_step_up_then_reveals_in_the_ui_only() -> R {
 }
 
 #[tokio::test]
-async fn only_owner_or_guardian_of_a_minor_changes_consent() -> R {
+async fn only_a_manager_of_an_adult_enables_consent() -> R {
     let env = genome_family().await?;
     let sam = env.login("sam", true).await?;
     let (viewer, _) = env
@@ -274,7 +274,7 @@ async fn only_owner_or_guardian_of_a_minor_changes_consent() -> R {
     let (guardian, body) = env
         .post(&sam, "/api/profiles/lucia/genome/consent", json!({"ui": true}))
         .await?;
-    assert_eq!(guardian, StatusCode::OK, "{body}");
+    assert_eq!(guardian, StatusCode::CONFLICT, "{body}");
     Ok(())
 }
 
@@ -306,7 +306,7 @@ async fn minor_page_withholds_by_the_minor_rule() -> R {
             json!({"ui": true, "agents": true}),
         )
         .await?;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::CONFLICT);
     let (_, body) = env.get(&alex, "/api/profiles/lucia/genome?min_evidence=E4").await?;
     assert_eq!(genes(&body), vec!["TPMT".to_string()]);
     assert_eq!(body["withheld"], json!({"sensitive": 0, "minor_rule": 3}));

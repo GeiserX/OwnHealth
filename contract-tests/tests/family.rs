@@ -66,7 +66,8 @@ async fn relatives_get_slugs_and_a_guardian_grant() -> anyhow::Result<()> {
             &json!({"display_name": "Someone", "role": "caregiver"}),
         )
         .await?;
-    assert_eq!((r.status, r.code()), (400, Some("bad_input")));
+    assert_eq!(r.status, 422);
+    assert_eq!(r.json["detail"][0]["loc"], json!(["body", "role"]));
     let r = c
         .post(
             "/api/household/profiles",

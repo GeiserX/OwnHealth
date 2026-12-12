@@ -1,10 +1,16 @@
 {
   "age_of_majority": "int",
+  "allowed_locks": {
+    "[]": "string"
+  },
+  "can_set_majority": "bool",
   "former_access": {
     "[]": "empty"
   },
+  "founder": "string",
   "grants": {
     "[]": {
+      "active": "bool",
       "categories": {
         "[]": {
           "|": [
@@ -21,6 +27,9 @@
           ]
         }
       },
+      "effective_categories": {
+        "[]": "string"
+      },
       "expires_at": "null",
       "granted_at": "datetime_Z",
       "profile": "string",
@@ -35,6 +44,8 @@
       "user_id": "uuid"
     }
   },
+  "majority_max": "int",
+  "majority_min": "int",
   "members": {
     "[]": {
       "display_name": "string",
@@ -66,13 +77,17 @@
         ]
       },
       "break_glass": "bool",
+      "can_enable_sensitive": "bool",
+      "can_import": "bool",
       "can_manage": "bool",
+      "can_manage_feeds": "bool",
       "claimed": "bool",
       "country": "string",
       "deceased": "bool",
       "display_name": "string",
       "genome_sensitive_agents": "bool",
       "genome_sensitive_ui": "bool",
+      "handover_at_majority": "bool",
       "id": "uuid",
       "initials": "string",
       "is_minor": "bool",
@@ -80,6 +95,7 @@
       "locks": {
         "[]": "empty"
       },
+      "locks_exempt": "bool",
       "relationship": {
         "|": [
           "=child",
@@ -120,6 +136,17 @@
       },
       "slug": "string",
       "unit_pref": "=si"
+    }
+  },
+  "role_defaults": {
+    "caregiver": {
+      "[]": "string"
+    },
+    "guardian": {
+      "[]": "string"
+    },
+    "viewer": {
+      "[]": "string"
     }
   },
   "transfer_pending": {

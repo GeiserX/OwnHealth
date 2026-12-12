@@ -2,6 +2,19 @@
 import type { Table } from './langs.ts';
 
 export const de: Table = {
+	grant_renew: "Zugriff erneuern",
+	grant_future: "Wähle eine eindeutige zukünftige Uhrzeit oder lasse das Feld für unbegrenzten Zugriff leer.",
+	agent_default: "Profil bei fehlender Personenangabe des Agenten",
+	grant_owner: "Sperren gelten für andere und deren Token. Eigene Token des Inhabers behalten ihre Rechte.",
+	grant_relative: "Du beginnst als Vormund. Später kannst du Pflegezugriff gewähren.",
+	grant_age: "Volljährigkeitsalter",
+	grant_age_note: "Ändert den Minderjährigenschutz. Bei angemeldeten Kindern ab diesem Alter enden Vormundzugriff, Freigaben und Genomzustimmungen sofort.",
+	grant_relation: "Beziehung zu {name}",
+	grant_pending: "Der Vormundzugriff endet bei Volljährigkeit mit eigenem Konto. Das Ändern der Beziehung ändert dies nicht.",
+	grant_retained: "Eine Änderung der Beziehung ändert bestehende Rechte nicht.",
+	grant_no_import: "Du kannst keine Dateien für dieses Profil importieren.",
+	grant_empty: "Kein verfügbares Profil erlaubt Dateiimporte.",
+	grant_concealed: "Sensible Ergebnisse hier ausgeblendet. Die Profileinstellungen sind unverändert.",
 	i2_zyg_unknown: "Unbekannt",
 	call_ref: "Referenzallel",
 	call_alt: "Alternatives Allel",

@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { defaultPerson } from '#lib/logic/grants';
+	import DefaultProfile from '#lib/components/pages2/DefaultProfile.svelte';
 	import { personLabel } from '#lib/logic/people';
 	import { appForm } from '#lib/actions/appForm';
 	// New personal access token for an MCP client: label, profiles, scopes, lifetime. The plaintext comes
@@ -7,7 +9,7 @@
 	import type { ProfileSummary, Scope, TokenOut } from '#lib/api/types';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText, scopeText } from '#lib/components/pages1/util.svelte';
-	import { t } from '#lib/i18n/index.svelte';
+	import { t, i18n } from '#lib/i18n/index.svelte';
 	import { tokenProblem } from '#lib/logic/people';
 	import { withStepUp } from './stepup.svelte';
 
@@ -26,8 +28,13 @@
 		{ s: 'read:sensitive', tone: 'r' },
 		{ s: 'write:propose', tone: 'w' }
 	];
+	let lang = $state<'es' | 'en'>(i18n.lang === 'es' ? 'es' : 'en');
 	let label = $state('Claude Code');
 	let chosen = $state<string[]>([]);
+	let preferred = $state('');
+	$effect(() => {
+		if (chosen.length < 2 || !chosen.includes(preferred)) preferred = '';
+	});
 	let scopes = $state<Scope[]>(['read:summary', 'read:labs', 'read:vitals', 'read:records']);
 	let days = $state(90);
 	let identity = $state<'full' | 'pseudonymous' | 'minimal'>('pseudonymous');
@@ -54,13 +61,19 @@
 		e.preventDefault();
 		error = null;
 		const problem = tokenProblem(label, chosen, scopes, days);
+		const target = defaultPerson(chosen, preferred);
+		if (!problem && !target) {
+			error = t('agent_default');
+			return;
+		}
 		if (problem) {
 			error = t(problem);
 			return;
 		}
 		busy = true;
 		try {
-			const res = await withStepUp(() => createToken({ label: label.trim(), profiles: chosen, scopes, days, identity_mode: identity, default_profile: chosen[0] }));
+			const body = {label:label.trim(), profiles:[...chosen], scopes:[...scopes], days, identity_mode:identity, default_profile:target, lang};
+			const res = await withStepUp(() => createToken(body));
 			oncreated(res.token, res.plaintext);
 		} catch (err) {
 			error = errText(err);
@@ -79,6 +92,12 @@
 			<label class="ck"><input type="checkbox" value={p.slug} bind:group={chosen} /> {personLabel(p, profiles)}</label>
 		{/each}
 	</fieldset>
+	<DefaultProfile people={profiles} selection={chosen} bind:value={preferred} />
+	<label>{t('fm_lang')} · MCP
+		<select class="p2in" bind:value={lang}>
+			<option value="es">Español</option><option value="en">English</option>
+		</select>
+	</label>
 	<fieldset class="fs col">
 		<legend>{t('i2_tok_scopes')}</legend>
 		{#each SCOPES as x (x.s)}

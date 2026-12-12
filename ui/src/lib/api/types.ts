@@ -41,6 +41,10 @@ export interface ProfileSummary {
 	initials: string;
 	role: Role;
 	can_manage: boolean;
+	can_manage_feeds?: boolean;
+	can_import?: boolean;
+	can_enable_sensitive?: boolean;
+	locks_exempt?: boolean;
 	relationship: string | null;
 	age: number | null;
 	sex_at_birth: 'female' | 'male' | 'unknown' | null;
@@ -593,6 +597,12 @@ export interface TokenUsage {
 }
 
 export interface Household {
+	founder: string | null;
+	can_set_majority: boolean;
+	majority_min: number;
+	majority_max: number;
+	allowed_locks: Scope[];
+	role_defaults: Record<Exclude<Role, 'owner'>, Scope[]>;
 	members: {
 		user_id: Uuid;
 		display_name: string;
@@ -605,8 +615,8 @@ export interface Household {
 	}[];
 	// profiles carry, beyond ProfileSummary: claimed, locks, genome_sensitive_agents, and the birth date of
 	// the profiles the caller manages (null on the others)
-	profiles: (ProfileSummary & { claimed?: boolean; locks?: Scope[]; genome_sensitive_agents?: boolean; birth_date?: IsoDate | null })[];
-	grants: { user_id: Uuid; profile: string; role: Role; categories: Scope[]; expires_at: IsoDateTime | null; granted_at?: IsoDateTime }[];
+	profiles: (ProfileSummary & { handover_at_majority: boolean; claimed?: boolean; locks?: Scope[]; genome_sensitive_agents?: boolean; birth_date?: IsoDate | null })[];
+	grants: { active: boolean; effective_categories: Scope[]; user_id: Uuid; profile: string; role: Role; categories: Scope[]; expires_at: IsoDateTime | null; granted_at?: IsoDateTime }[];
 	// the household's age of majority in force (its own setting, else the server's)
 	age_of_majority?: number;
 	// profiles past the age of majority that wait for their person to take them over (caller is guardian);

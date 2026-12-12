@@ -10,12 +10,12 @@ use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
 use ownhealth_core::access::{
-    Permission, Profile, ProfileIn, create_household, create_profile, get_profile, majority, set_genome_switches,
-    set_grant,
+    Permission, Profile, ProfileIn, create_household, create_profile, get_profile, majority, set_grant,
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, removal_lock, sha256_hex_to_bytes};
 use ownhealth_core::documents::{DROP_MOVED_JOB, Moved, lock_blob};
+use ownhealth_core::handover;
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
 use ownhealth_core::keys;
 use ownhealth_core::{Error, Result};
@@ -314,11 +314,9 @@ pub async fn claim_invite_allowed(conn: &mut PgConnection, profile_id: Uuid, inv
     Ok(ok.unwrap_or(false))
 }
 
-/// A child's profile whose person has reached the household's age of majority on `on`: she takes it
-/// over when she claims it. A relative with no birth date, or who is not the household's child (an
-/// elderly parent), is not.
+/// A birthday is independent of the relationship as shown in the family tree.
 pub fn at_majority(profile: &Profile, majority: i32, on: NaiveDate) -> bool {
-    profile.relationship.as_deref() == Some("child") && profile.birth_date.is_some() && !profile.is_minor(on, majority)
+    profile.birth_date.is_some() && !profile.is_minor(on, majority)
 }
 
 /// The profiles among `perms` that wait for their person to take them over: managed by the caller as
@@ -334,6 +332,9 @@ pub async fn transfer_pending(conn: &mut PgConnection, perms: &[Permission], on:
         .iter()
         .filter(|p| p.role == "guardian" && p.profile.user_id.is_none() && at_majority(&p.profile, aom, on))
     {
+        if !handover::pending(conn, &p.profile).await? {
+            continue;
+        }
         let invited: bool = sqlx::query_scalar(
             "select exists (select 1 from auth_challenge where purpose = 'invite' and used_at is null \
              and expires_at > now() and data->>'claim_profile_id' = $1)",
@@ -428,59 +429,11 @@ pub async fn claim_profile(
     let Some(profile) = get_profile(&mut *conn, profile_id).await? else {
         return Ok(());
     };
-    if !at_majority(&profile, majority(&mut *conn, profile.household_id).await?, on) {
-        return Ok(());
-    }
-    // A grant that had already expired gave no access: it goes without a word, and only live ones are
-    // listed as hers to give back, each with the end date it had.
-    type Ended = (Uuid, Vec<String>, Option<chrono::DateTime<chrono::Utc>>, bool);
-    let ended: Vec<Ended> = sqlx::query_as(
-        "delete from profile_grant where profile_id = $1 and role = 'guardian' and user_id <> $2 \
-         returning user_id, categories, expires_at, (expires_at is null or expires_at > now())",
-    )
-    .bind(profile_id)
-    .bind(user_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    set_genome_switches(&mut *conn, profile_id, Some(false), Some(false)).await?;
-    // her results feed no relative's hints until she shares them herself (migration 1111)
-    sqlx::query("delete from family_share where source_profile_id = $1")
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
-    let event = |action: &str, args: String| AuditEvent {
-        actor_id: Some(user_id),
-        tool: Some("claim_profile".into()),
-        profile_id: Some(profile_id),
-        args_summary: Some(args),
-        ..AuditEvent::new("user", "ui", action)
-    };
-    write_audit(
-        &mut *conn,
-        &event("consent_change", "ui=False;agents=False;majority".into()),
-    )
-    .await?;
-    for (guardian, mut categories, expires_at, live) in ended {
-        if !live {
-            continue;
-        }
-        categories.sort();
-        let mut args = format!("majority;role=guardian;categories={}", categories.join(","));
-        if let Some(at) = expires_at {
-            args.push_str(&format!(
-                ";expires={}",
-                ownhealth_core::pyjson::pydantic_datetime_utc(&at)
-            ));
-        }
-        write_audit(
-            &mut *conn,
-            &AuditEvent {
-                resource_type: Some("user".into()),
-                resource_ids: Some(vec![guardian.to_string()]),
-                ..event("grant_change", args)
-            },
-        )
-        .await?;
+    let years = majority(&mut *conn, profile.household_id).await?;
+    let pending = handover::pending(conn, &profile).await? || profile.is_minor(on, years);
+    handover::remember(conn, &profile, pending).await?;
+    if pending && at_majority(&profile, years, on) {
+        handover::finish(conn, &profile, user_id).await?;
     }
     Ok(())
 }
@@ -508,8 +461,9 @@ pub async fn set_majority(conn: &mut PgConnection, household_id: Uuid, years: i3
     )
     .bind(household_id)
     .bind(json!(years))
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    handover::settle(conn, household_id, ownhealth_core::access::today()).await?;
     Ok(())
 }
 
@@ -562,6 +516,11 @@ pub async fn add_relative(conn: &mut PgConnection, r: &RelativeIn<'_>) -> AuthRe
         },
     )
     .await?;
+    if let Some(profile) = get_profile(conn, pid).await? {
+        let years = majority(conn, r.household_id).await?;
+        let pending = profile.is_minor(ownhealth_core::access::today(), years) || r.relationship == Some("child");
+        handover::remember(conn, &profile, pending).await?;
+    }
     set_grant(conn, r.created_by, pid, r.role, None, Some(r.created_by), None).await?;
     Ok((pid, s))
 }
@@ -1103,6 +1062,11 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     let shredded = keys::shred(&mut *conn, profile_id).await.map_err(Error::from)?;
     counts.push(("profile_key".into(), shredded));
     keys::shred_orphans(&mut *conn).await.map_err(Error::from)?;
+    sqlx::query("delete from household_setting where household_id=$1 and key=$2")
+        .bind(household_id)
+        .bind(handover::key(profile_id))
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("delete from profile where id = $1")
         .bind(profile_id)
         .execute(&mut *conn)

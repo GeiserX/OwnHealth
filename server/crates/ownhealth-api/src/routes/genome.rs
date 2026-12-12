@@ -3,7 +3,7 @@
 //! ```text
 //! GET  /api/profiles/{p}/genome?min_evidence=E3      read:genome
 //! GET  /api/profiles/{p}/genome/variant?rsid=|hgvs=|region=&cursor=   read:genome_raw
-//! POST /api/profiles/{p}/genome/consent {ui?, agents?}   owner (or guardian of a minor), step-up
+//! POST /api/profiles/{p}/genome/consent {ui?, agents?}   profile manager, step-up to enable
 //! ```
 //!
 //! A browser session is gated by the profile's UI switch, a token by the agents switch (mcp.md 9.7).
@@ -21,7 +21,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::NaiveDate;
-use ownhealth_auth::sessions;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, majority, set_genome_switches};
 use ownhealth_core::audit::{AuditEvent, write_audit};
@@ -36,7 +35,6 @@ use super::auth::{Body, Check, Fail, R, detail, ok};
 use crate::extract::Caller;
 
 const TILE_CATEGORIES: [&str; 6] = ["pgx", "carrier", "hla", "risk_marker", "trait", "prs"];
-const STEP_UP_SECONDS: i64 = 300;
 
 fn surface(p: &Principal) -> &'static str {
     if p.kind == PrincipalKind::Token { "agents" } else { "ui" }
@@ -177,8 +175,7 @@ pub async fn overview(rt: &Runtime, principal: &Principal, p: &str, min_evidence
         *locked_by_cat.entry(py_str(&r["category"])).or_insert(0) += 1;
     }
     let pr = &perm.profile;
-    let can_consent =
-        principal.kind != PrincipalKind::Token && (perm.role == "owner" || (perm.role == "guardian" && gate.minor));
+    let can_consent = super::family::can_enable_sensitive(&perm, principal, gate.minor);
     let withheld = json!({"sensitive": found.withheld_sensitive, "minor_rule": found.withheld_minor});
     let mut e = event(principal, &perm, "read", "GET /api/profiles/{p}/genome");
     e.resource_type = Some("genome_finding".into());
@@ -348,21 +345,14 @@ fn py_opt_bool(b: Option<bool>) -> &'static str {
     }
 }
 
-/// `POST /profiles/{p}/genome/consent` for one principal. Only the owner, or a guardian of a minor
-/// (whose sensitive findings stay withheld by the minor rule anyway); never a token; needs a fresh
-/// step-up.
+/// The same manager, age and step-up decision as Settings.
 pub async fn consent(rt: &Runtime, principal: &Principal, p: &str, ui: Option<bool>, agents: Option<bool>) -> R<Value> {
     if principal.kind == PrincipalKind::Token {
         return Err(Error::access_denied("forbidden", "Consent changes only in the app, never with a token.").into());
     }
     let mut tx = rt.pool.begin().await?;
     let perm = Caller(principal.clone()).require(&mut tx, p, None, None).await?;
-    let aom = majority(&mut tx, perm.profile.household_id).await?;
-    let minor = perm.profile.is_minor(today(), aom);
-    if !(perm.role == "owner" || (perm.role == "guardian" && minor)) {
-        return Err(Error::access_denied("forbidden", "Only the profile's owner changes its genome consent.").into());
-    }
-    sessions::require_step_up(&mut tx, principal, STEP_UP_SECONDS).await?;
+    super::family::authorize_sensitive(&mut tx, &perm, principal, ui, agents).await?;
     set_genome_switches(&mut tx, perm.profile.id, ui, agents).await?;
     let mut e = event(
         principal,

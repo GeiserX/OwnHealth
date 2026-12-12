@@ -2,7 +2,10 @@
   "[]": {
     "age": "int",
     "break_glass": "bool",
+    "can_enable_sensitive": "bool",
+    "can_import": "bool",
     "can_manage": "bool",
+    "can_manage_feeds": "bool",
     "country": "string",
     "display_name": "string",
     "genome_sensitive_ui": "bool",
@@ -10,6 +13,7 @@
     "initials": "string",
     "is_minor": "bool",
     "is_self": "bool",
+    "locks_exempt": "bool",
     "relationship": {
       "|": [
         "=child",

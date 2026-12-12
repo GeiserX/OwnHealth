@@ -1,4 +1,8 @@
 <script lang="ts">
+	import { personLabel, RELATIONSHIPS } from '#lib/logic/people';
+	import { grantClock } from '#lib/logic/grantClock.svelte';
+	import { activeGrant, lockChoices } from '#lib/logic/grants';
+	import GrantEditor from './GrantEditor.svelte';
 	import { appForm } from '#lib/actions/appForm';
 	// Settings: your passkeys and recovery codes, and for each profile you manage its personal details
 	// (name, birth date, sex at birth, country), its locks, the two sensitive-genome switches, and who has
@@ -23,7 +27,7 @@
 		ApiError
 	} from '#lib/api';
 	import { p as profilePath, put } from '#lib/api/core';
-	import type { AuthState, Household, PasskeyOut, Role, Scope } from '#lib/api/types';
+	import type { AuthState, Household, PasskeyOut, Scope } from '#lib/api/types';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, scopeText, tf, tp } from '#lib/components/pages1/util.svelte';
@@ -41,12 +45,20 @@
 	import { around, deletedNoteKeys, identityNameProblem, lastSignIn, nameTaken, todayIso } from '#lib/logic/people';
 	import { app, setProfile } from '#lib/state/app.svelte';
 
-	const LOCKABLE: Scope[] = ['read:labs', 'read:vitals', 'read:wearables', 'read:records', 'read:genome', 'read:genome_raw', 'read:sensitive', 'read:documents_text'];
-	const ROLES: Role[] = ['viewer', 'caregiver', 'guardian'];
-
 	const auth = new Loader<AuthState>();
 	const keys = new Loader<PasskeyOut[]>();
 	const hh = new Loader<Household>();
+	const now = grantClock(() => hh.data?.grants ?? []);
+	let majority = $state<number | undefined>();
+	function changeAge() {
+		const age = majority;
+		if (!age || !window.confirm(t('grant_age_note') + ' · ' + age)) return;
+		act('age', async () => {
+			await put('/household/settings', {age_of_majority:age});
+			majority = undefined;
+			await refreshMe();
+		});
+	}
 	let codes = $state<string[] | null>(null);
 	// The error sits next to what failed: 'pk' passkeys, 'rc' recovery codes, 'grants', or a profile slug.
 	let error = $state<{ where: string; text: string; raw: string } | null>(null);
@@ -70,7 +82,7 @@
 			if (reload) loadAll();
 		} catch (e) {
 			error = { where, text: errText(e), raw: errRaw(e) };
-			// The grant select shows what was picked, not g.role; reload so it matches the server again.
+			// Reconcile the displayed permissions after a rejected change.
 			if (reload) loadAll();
 		} finally {
 			busy = false;
@@ -91,7 +103,10 @@
 		app.logout = 'pending';
 	}
 	const managed = $derived(((hh.data?.profiles ?? []) as HhProfile[]).filter((p) => p.can_manage));
-	const profileName = (slug: string) => hh.data?.profiles.find((p) => p.slug === slug)?.display_name ?? slug;
+	const profileName = (slug: string) => {
+		const p = hh.data?.profiles.find(p => p.slug === slug);
+		return p && hh.data ? personLabel(p, hh.data.profiles) : slug;
+	};
 	const mine = $derived(hh.data?.members.find((m) => m.is_me));
 	// Removing this passkey leaves only the recovery codes when there is no password and no single sign-on.
 	const lastKey = $derived(lastSignIn(keys.data?.length ?? 0, !!mine?.logins?.password, !!auth.data?.user?.oidc_linked));
@@ -99,16 +114,14 @@
 	const me = $derived(hh.data?.members.find((m) => m.is_me)?.user_id);
 	const editableGrants = $derived((hh.data?.grants ?? []).filter((g) => g.role !== 'owner' && g.user_id !== me && managed.some((p) => p.slug === g.profile)));
 	// A new grant for a member who has none on that profile yet.
-	let ng = $state({ user_id: '', profile: '', role: 'viewer' as Role });
+	let ng = $state({ user_id: '', profile: '' });
 	const others = $derived((hh.data?.members ?? []).filter((m) => !m.is_me));
 	const hasGrant = (u: string, slug: string) => (hh.data?.grants ?? []).some((g) => g.user_id === u && g.profile === slug);
 	const freeProfiles = $derived(managed.filter((p) => ng.user_id && !hasGrant(ng.user_id, p.slug)));
-	function addGrant(e: SubmitEvent) {
-		e.preventDefault();
-		const body = { ...ng };
+	function saveGrant(body: Parameters<typeof putGrant>[0]) {
 		act('grants', async () => {
 			await putGrant(body);
-			ng = { user_id: '', profile: '', role: 'viewer' };
+			ng = { user_id: '', profile: '' };
 		});
 	}
 	// Full export, saved through a temporary link so the browser downloads the zip.
@@ -155,7 +168,7 @@
 	// against. One form open at a time; the slug stays. Its errors show inside the form, next to Save.
 	type HhProfile = Household['profiles'][number] & { deceased?: boolean };
 	let editing = $state<string | null>(null);
-	let idf = $state({ display_name: '', birth_date: '', sex_at_birth: '', country: '', deceased: false });
+	let idf = $state({ relationship: '', display_name: '', birth_date: '', sex_at_birth: '', country: '', deceased: false });
 	let idError = $state<{ slug: string; text: string; raw: string } | null>(null);
 	// The profile whose details were just saved: the note under its details says what that does not redo,
 	// and takes the focus, since the form that had it is gone. A save that changed nothing shows no note.
@@ -168,7 +181,7 @@
 		editing !== null && nameTaken(idf.display_name, (hh.data?.profiles ?? []).filter((x) => x.slug !== editing))
 	);
 	function editIdentity(p: HhProfile) {
-		idf = { display_name: p.display_name, birth_date: p.birth_date ?? '', sex_at_birth: p.sex_at_birth ?? '', country: p.country ?? '', deceased: !!p.deceased };
+		idf = { relationship: p.relationship ?? '', display_name: p.display_name, birth_date: p.birth_date ?? '', sex_at_birth: p.sex_at_birth ?? '', country: p.country ?? '', deceased: !!p.deceased };
 		savedFor = null;
 		idError = null;
 		editing = p.slug;
@@ -190,6 +203,9 @@
 			idError = { slug, text: t(problem), raw: '' };
 			return;
 		}
+		const person = managed.find(p => p.slug === slug);
+		if (idf.relationship && person && idf.relationship !== person.relationship &&
+			!window.confirm(t('h1_rel_' + idf.relationship) + ' · ' + t(person.handover_at_majority ? 'grant_pending' : 'grant_retained'))) return;
 		idError = null;
 		busy = true;
 		try {
@@ -199,7 +215,8 @@
 					birth_date: idf.birth_date || null,
 					sex_at_birth: (idf.sex_at_birth || null) as 'female' | 'male' | 'unknown' | null,
 					country: idf.country.trim().toUpperCase() || null,
-					deceased: idf.deceased
+					deceased: idf.deceased,
+					...(idf.relationship && idf.relationship !== 'self' && idf.relationship !== managed.find(p => p.slug === slug)?.relationship ? {relationship:idf.relationship} : {})
 				})
 			);
 			editing = null;
@@ -325,9 +342,13 @@
 								<td data-label={t('i2_person')}>{member(g.user_id)}</td>
 								<td data-label={t('profile')}>{profileName(g.profile)} <span class="dim mono" style="font-size:10.5px">{g.profile}</span></td>
 								<td data-label={t('i2_role')}>
-									<select class="p2in" value={g.role} aria-label="{t('i2_role')} {member(g.user_id)} · {profileName(g.profile)}" disabled={busy} onchange={(e) => act('grants', () => putGrant({ user_id: g.user_id, profile: g.profile, role: (e.currentTarget as HTMLSelectElement).value as Role }))}>
-										{#each ROLES as r (r)}<option value={r}>{t('r_' + r)}</option>{/each}
-									</select>
+									<b>{t(activeGrant(g, now()) ? 'r_' + g.role : 'shl_st_expired')}</b>
+									<div class="note">{activeGrant(g, now()) ? g.effective_categories?.map(scopeText).join(', ') : '—'}</div>
+									{#if hh.data}
+										{#key g.granted_at}
+											<GrantEditor household={hh.data} grant={g} user={g.user_id} profile={g.profile} label={member(g.user_id) + ' · ' + profileName(g.profile)} {busy} now={now()} save={saveGrant} />
+										{/key}
+									{/if}
 								</td>
 								<td class="muted" data-label={t('i2_t_exp')}><span class="num" style="white-space:nowrap">{g.expires_at ? stamp(g.expires_at) : t('i2_never')}</span></td>
 								<td class="acts-cell" style="text-align:right">
@@ -354,7 +375,7 @@
 				</table>
 				</div>
 				{#if managed.length && others.length}
-					<form use:appForm class="p2row" style="padding:8px" onsubmit={addGrant} aria-label={t('st_grant_new')}>
+					<div class="p2row" style="padding:8px" role="group" aria-label={t('st_grant_new')}>
 						<b style="font-size:12px">{t('st_grant_new')}</b>
 						<select class="p2in" bind:value={ng.user_id} required aria-label={t('i2_person')} onchange={() => (ng.profile = '')}>
 							<option value="">{t('i2_person')}…</option>
@@ -362,13 +383,14 @@
 						</select>
 						<select class="p2in" bind:value={ng.profile} required aria-label={t('profile')} disabled={!ng.user_id}>
 							<option value="">{t('profile')}…</option>
-							{#each freeProfiles as p (p.slug)}<option value={p.slug}>{p.display_name}</option>{/each}
+							{#each freeProfiles as p (p.slug)}<option value={p.slug}>{profileName(p.slug)}</option>{/each}
 						</select>
-						<select class="p2in" bind:value={ng.role} aria-label={t('i2_role')}>
-							{#each ROLES as r (r)}<option value={r}>{t('r_' + r)}</option>{/each}
-						</select>
-						<button class="btn sm pri" type="submit" disabled={busy || !ng.user_id || !ng.profile}>{t('st_grant_add')}</button>
-					</form>
+						 {#if hh.data && ng.user_id && ng.profile}
+							{#key ng.user_id + ng.profile}
+								<GrantEditor household={hh.data} user={ng.user_id} profile={ng.profile} label={member(ng.user_id) + ' · ' + profileName(ng.profile)} {busy} now={now()} save={saveGrant} />
+							{/key}
+						{/if}
+					</div>
 				{/if}
 				<div style="padding:0 8px">{@render fail('grants')}</div>
 				<div class="note" style="padding:6px 8px">{t('i2_grants_note')} <a href="/family">{t('nav_fam')}</a></div>
@@ -377,6 +399,26 @@
 	</div>
 
 	<div class="grid" style="align-content:start">
+		 {#if hh.data}
+			<section class="card">
+				<h3>{t('grant_age')} · {hh.data.age_of_majority}</h3>
+				{#if hh.data.can_set_majority}
+					<div class="note">{t('grant_age_note')}</div>
+					<form use:appForm class="p2row" onsubmit={e => {e.preventDefault(); changeAge();}}>
+						<label>{t('grant_age')} ({hh.data.majority_min}–{hh.data.majority_max})
+							<input type="number" class="p2in" required min={hh.data.majority_min} max={hh.data.majority_max} placeholder={String(hh.data.age_of_majority)} bind:value={majority} />
+						</label>
+						<button class="btn sm" disabled={busy || majority === hh.data.age_of_majority}>{t('pid_save')}</button>
+					</form>
+					{@render fail('age')}
+				{/if}
+			</section>
+			{#each hh.data.profiles.filter(p => p.can_manage_feeds) as p (p.id)}
+				<section class="card"><div class="muted">{profileName(p.slug)}</div>
+					<CalendarFeed profile={p.slug} name={profileName(p.slug)} locks={p.locks ?? []} />
+				</section>
+			{/each}
+		{/if}
 		<div role="status" class="deleted" tabindex="-1" bind:this={deletedEl}>
 			{#if deletedName}
 				{#each deletedNotes as note (note)}
@@ -403,6 +445,15 @@
 							</label>
 							<label>{t('i2_country')}<input autocomplete="off" class="p2in" bind:value={idf.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
 						</div>
+						{#if p.relationship !== 'self'}
+							<label>{tf('grant_relation', { name: hh.data?.founder ?? '—' })}
+								<select class="p2in" bind:value={idf.relationship}>
+									{#if !p.relationship}<option value="">—</option>{/if}
+									{#each RELATIONSHIPS as r (r)}<option value={r}>{t('h1_rel_' + r)}</option>{/each}
+								</select>
+							</label>
+							<div class="note">{t(p.handover_at_majority ? 'grant_pending' : 'grant_retained')}</div>
+						{/if}
 						<label class="check"><input type="checkbox" bind:checked={idf.deceased} /> {t('fam_deceased')}</label>
 						<div class="note">{tf('pid_slug', { slug: p.slug })} {t('pid_not_rechecked')}</div>
 						{#if idError?.slug === p.slug}<div class="p2err" role="alert" title={idError.raw}>{idError.text}</div>{/if}
@@ -430,17 +481,18 @@
 				{/if}
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('i2_sensitive')}</div>
 				<div class="set">
-					<Switch on={p.genome_sensitive_ui} label="{t('i2_sens_ui')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_ui)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { ui: on }))} />
+					<Switch on={p.genome_sensitive_ui} label="{t('i2_sens_ui')} · {p.display_name}" disabled={busy || (!p.can_enable_sensitive && !p.genome_sensitive_ui)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { ui: on }))} />
 					<div style="flex:1;min-width:0"><div>{t('i2_sens_ui')}</div><div class="dim" style="font-size:11px">{t('i2_sens_ui_d')}</div></div>
 				</div>
 				<div class="set">
-					<Switch on={!!p.genome_sensitive_agents} label="{t('i2_sens_ag')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_agents)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { agents: on }))} />
+					<Switch on={!!p.genome_sensitive_agents} label="{t('i2_sens_ag')} · {p.display_name}" disabled={busy || (!p.can_enable_sensitive && !p.genome_sensitive_agents)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { agents: on }))} />
 					<div style="flex:1;min-width:0"><div>{t('i2_sens_ag')}</div><div class="dim" style="font-size:11px">{t('i2_sens_ag_d')}</div></div>
 				</div>
 				{#if p.is_minor}<div class="note">{t('i2_minor_d')}</div>{/if}
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('i2_locks')}</div>
-				<div class="note" style="margin-bottom:4px">{t('i2_locks_d')}</div>
-				{#each LOCKABLE as s (s)}
+				<div class="note" style="margin-bottom:4px">{t('grant_owner')} <a href="/mcp-access">{t('nav_mcp')}</a>
+					{#if p.locks_exempt}<div>{t('r_owner')} · {p.scopes.map(scopeText).join(', ')}</div>{/if}</div>
+				{#each lockChoices(hh.data?.allowed_locks ?? [], p.locks ?? []) as s (s)}
 					{@const locked = (p.locks ?? []).includes(s)}
 					<div class="set">
 						<Switch on={locked} label="{t('i2_lock')} {scopeText(s)} · {p.display_name}" words={[t('i2_lock_on'), t('i2_lock_off')]} disabled={busy} onchange={(on) => toggleLock(p.slug, p.locks ?? [], s, on)} />
@@ -448,7 +500,7 @@
 					</div>
 				{/each}
 				<DueAnswers profile={p.slug} canWrite bare />
-				<CalendarFeed profile={p.slug} name={p.display_name} locks={p.locks ?? []} />
+
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('st_data')}</div>
 				<div class="set">
 					<div style="flex:1;min-width:0"><div>{t('st_export')}</div><div class="dim" style="font-size:11px">{t('st_export_d')}</div></div>

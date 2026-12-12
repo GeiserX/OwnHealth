@@ -47,8 +47,8 @@ async fn sensitive_findings_follow_the_two_switches() -> anyhow::Result<()> {
         .json;
     assert_eq!(
         g["consent"],
-        json!({"ui": false, "agents": false, "can_change": false}),
-        "a guardian of an adult cannot consent"
+        json!({"ui": false, "agents": false, "can_change": true}),
+        "a manager of an unclaimed adult can change consent"
     );
     assert_eq!(g["is_minor"], false);
     let locked = g["locked"].as_array().cloned().unwrap_or_default();
@@ -66,14 +66,14 @@ async fn sensitive_findings_follow_the_two_switches() -> anyhow::Result<()> {
     }
     assert!(g["withheld"]["sensitive"].as_i64().unwrap_or(0) >= locked.len() as i64);
 
-    // the consent route is for the owner (or a minor's guardian); the household switch works for a guardian
+    // the two controls agree for a manager of an unclaimed adult
     let r = c
         .post(
             &format!("/api/profiles/{p}/genome/consent"),
             &json!({"ui": true}),
         )
         .await?;
-    assert_eq!((r.status, r.code()), (403, Some("forbidden")));
+    assert_eq!(r.status, 200);
     c.put(
         &format!("/api/profiles/{p}/sensitive"),
         &json!({"ui": true}),
@@ -163,8 +163,8 @@ async fn a_minors_genome_and_consent() -> anyhow::Result<()> {
         "a minor's locked list stays empty: the minor rule decides"
     );
     assert_eq!(
-        g["consent"]["can_change"], true,
-        "a guardian of a minor may set consent"
+        g["consent"]["can_change"], false,
+        "a minor cannot have sensitive display enabled"
     );
     let r = c
         .post("/api/profiles/lucia/genome/consent", &json!({"ui": false}))
