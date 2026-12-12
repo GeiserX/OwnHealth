@@ -81,7 +81,7 @@ pub fn data_schema() -> Value {
                         "coverage_pct": {
                             "type": "number", "minimum": 0, "maximum": 100,
                             "description": "Summary view: the mean of the daily coverage over every day of the window, \
-missing days counted as 0, in percent (0 to 100).",
+    missing days counted as 0, in percent (0 to 100).",
                         },
                         "src": v2::src_schema(),
                         "based_on": {"type": "array", "items": v2::src_schema()},
@@ -292,7 +292,10 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                     ("date".into(), json!(py_date(&newest.t.date_naive()))),
                     ("value".into(), rounded(newest.value, m)),
                     // a percent, named so, as the app's summary names it: the series' `coverage` is a fraction
-                    ("coverage_pct".into(), json!(py_round(100.0 * coverage / days as f64, 1))),
+                    (
+                        "coverage_pct".into(),
+                        json!(py_round(100.0 * coverage / days as f64, 1)),
+                    ),
                 ]);
                 if let Some(u) = unit(m) {
                     item.insert("unit".into(), json!(u));

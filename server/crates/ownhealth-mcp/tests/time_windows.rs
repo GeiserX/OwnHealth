@@ -9,21 +9,35 @@ use ownhealth_core::provenance::SrcRef;
 use serde_json::{Value, json};
 
 fn col(v: &Value, key: &str) -> Vec<Value> {
-    v.as_array().cloned().unwrap_or_default().iter().map(|x| x[key].clone()).collect()
+    v.as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|x| x[key].clone())
+        .collect()
 }
 
 /// A synthetic exact-time reading of the made-up analyte `tw_marker`, taken at `at` (with its offset).
 async fn exact(w: &World, value: &str, at: &str) -> anyhow::Result<String> {
     let pid = w.pid("alex");
     let mut c = w.conn().await?;
-    let m = obs("Synthetic window marker", value, Some("mg/dL"), "tw_marker", None, "2026-01-01")
-        .printed("effective_at", json!(at))
-        .model(pid)?;
+    let m = obs(
+        "Synthetic window marker",
+        value,
+        Some("mg/dL"),
+        "tw_marker",
+        None,
+        "2026-01-01",
+    )
+    .printed("effective_at", json!(at))
+    .model(pid)?;
     let opts = CommitOptions {
         effective_precision: EffectivePrecision::Exact,
         ..CommitOptions::new("person")
     };
-    Ok(commit_observation(&mut c, &m, &SrcRef::New(manual(pid)), opts).await?.src_id)
+    Ok(commit_observation(&mut c, &m, &SrcRef::New(manual(pid)), opts)
+        .await?
+        .src_id)
 }
 
 /// Synthetic rows are written now; an answer pinned to an earlier as_of reads only rows recorded by
@@ -72,20 +86,30 @@ async fn a_reading_after_local_midnight_is_found_and_shown_on_its_own_day() -> R
     let west = exact(&w, "103", "2026-05-03T23:30:00-05:00").await?;
     backdate(&w).await?;
     let c = w.connect(&w.tok().await?).await?;
-    let search = |from: &str, to: &str| {
-        json!({"profile": "alex", "query": "Synthetic window marker", "detail": "full", "from": from, "to": to})
-    };
+    let search = |from: &str, to: &str| json!({"profile": "alex", "query": "Synthetic window marker", "detail": "full", "from": from, "to": to});
 
-    let may2 = c.call("search_observations", search("2026-05-02", "2026-05-02")).await?.ok();
+    let may2 = c
+        .call("search_observations", search("2026-05-02", "2026-05-02"))
+        .await?
+        .ok();
     assert_eq!(col(&may2["data"]["results"], "src"), vec![json!(east)], "{may2}");
     assert_eq!(col(&may2["data"]["results"], "date"), vec![json!("2026-05-02")]);
-    let may1 = c.call("search_observations", search("2026-05-01", "2026-05-01")).await?.ok();
+    let may1 = c
+        .call("search_observations", search("2026-05-01", "2026-05-01"))
+        .await?
+        .ok();
     assert_eq!(may1["data"]["results"], json!([]), "{may1}");
 
-    let may3 = c.call("search_observations", search("2026-05-03", "2026-05-03")).await?.ok();
+    let may3 = c
+        .call("search_observations", search("2026-05-03", "2026-05-03"))
+        .await?
+        .ok();
     assert_eq!(col(&may3["data"]["results"], "src"), vec![json!(west)], "{may3}");
     assert_eq!(col(&may3["data"]["results"], "date"), vec![json!("2026-05-03")]);
-    let may4 = c.call("search_observations", search("2026-05-04", "2026-05-04")).await?.ok();
+    let may4 = c
+        .call("search_observations", search("2026-05-04", "2026-05-04"))
+        .await?
+        .ok();
     assert_eq!(may4["data"]["results"], json!([]), "{may4}");
 
     // an unrestricted search, the raw trend and the daily trend all print the local day
@@ -133,7 +157,11 @@ async fn a_trend_window_starts_on_the_calendar_day_and_reads_local_days() -> R {
         )
         .await?
         .ok();
-    assert_eq!(col(&trend["data"]["points"], "date"), vec![json!("2026-05-02")], "{trend}");
+    assert_eq!(
+        col(&trend["data"]["points"], "date"),
+        vec![json!("2026-05-02")],
+        "{trend}"
+    );
     Ok(())
 }
 
@@ -187,9 +215,7 @@ async fn wearable_coverage_names_its_scale_in_both_views() -> R {
     let w = world().await?;
     rollup_days(&w, "hr_resting", &[("2026-11-06", 55.0, 0.5)]).await?;
     let c = w.connect_real(&w.tok().await?).await?;
-    let window = |view: &str| {
-        json!({"profile": "alex", "view": view, "metric": "hr_resting", "from": "2026-11-06", "to": "2026-11-06"})
-    };
+    let window = |view: &str| json!({"profile": "alex", "view": view, "metric": "hr_resting", "from": "2026-11-06", "to": "2026-11-06"});
     let series = c.call("get_wearables", window("series")).await?.ok();
     let summary = c.call("get_wearables", window("summary")).await?.ok();
     let day = &series["data"]["items"][0];
@@ -208,7 +234,11 @@ async fn a_search_pinned_to_an_as_of_never_shows_a_later_day() -> R {
     rollup_days(
         &w,
         "hr_resting",
-        &[("2026-11-01", 55.0, 1.0), ("2026-11-04", 56.0, 1.0), ("2026-11-07", 57.0, 1.0)],
+        &[
+            ("2026-11-01", 55.0, 1.0),
+            ("2026-11-04", 56.0, 1.0),
+            ("2026-11-07", 57.0, 1.0),
+        ],
     )
     .await?;
     exact(&w, "101", "2026-11-06T10:00:00+00:00").await?;
@@ -229,11 +259,9 @@ async fn a_search_pinned_to_an_as_of_never_shows_a_later_day() -> R {
     );
     // a rollup keeps no history: the answer says what as_of cannot rebuild
     assert!(
-        rollups["limitations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|l| l.as_str().is_some_and(|l| l.starts_with("Wearable days are read as stored now"))),
+        rollups["limitations"].as_array().into_iter().flatten().any(|l| l
+            .as_str()
+            .is_some_and(|l| l.starts_with("Wearable days are read as stored now"))),
         "{rollups}"
     );
     let labs = c
@@ -273,7 +301,10 @@ async fn genome_findings_pinned_to_a_time_leave_out_a_later_import_that_day() ->
         "a dataset imported after the pinned time is not on file yet: {pinned}"
     );
     let now = client
-        .call("get_genome_findings", json!({"profile": "alex", "gene": "TWGENE1", "min_evidence": "E1"}))
+        .call(
+            "get_genome_findings",
+            json!({"profile": "alex", "gene": "TWGENE1", "min_evidence": "E1"}),
+        )
         .await?
         .ok();
     assert_eq!(col(&now["data"]["findings"], "gene"), vec![json!("TWGENE1")], "{now}");
@@ -285,15 +316,16 @@ async fn a_status_read_by_day_says_the_time_in_as_of_is_not_applied() -> R {
     let w = world().await?;
     let c = w.connect(&w.tok().await?).await?;
     let env = c
-        .call("get_health_status", json!({"profile": "alex", "as_of": "2026-11-04T09:00:00Z"}))
+        .call(
+            "get_health_status",
+            json!({"profile": "alex", "as_of": "2026-11-04T09:00:00Z"}),
+        )
         .await?
         .ok();
     assert!(
-        env["limitations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|l| l.as_str().is_some_and(|l| l.starts_with("This answer is read for the whole as_of day"))),
+        env["limitations"].as_array().into_iter().flatten().any(|l| l
+            .as_str()
+            .is_some_and(|l| l.starts_with("This answer is read for the whole as_of day"))),
         "{env}"
     );
     let day = c
@@ -301,11 +333,9 @@ async fn a_status_read_by_day_says_the_time_in_as_of_is_not_applied() -> R {
         .await?
         .ok();
     assert!(
-        !day["limitations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|l| l.as_str().is_some_and(|l| l.starts_with("This answer is read for the whole as_of day"))),
+        !day["limitations"].as_array().into_iter().flatten().any(|l| l
+            .as_str()
+            .is_some_and(|l| l.starts_with("This answer is read for the whole as_of day"))),
         "{day}"
     );
     Ok(())

@@ -1625,7 +1625,10 @@ mod tests {
         let feb29 = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
         assert_eq!(window_start("P1Y", feb29), NaiveDate::from_ymd_opt(2023, 2, 28));
         assert_eq!(window_start("P4Y", feb29), NaiveDate::from_ymd_opt(2020, 2, 29));
-        assert_eq!(window_start("P2M", NaiveDate::from_ymd_opt(2026, 7, 31).unwrap()), NaiveDate::from_ymd_opt(2026, 5, 31));
+        assert_eq!(
+            window_start("P2M", NaiveDate::from_ymd_opt(2026, 7, 31).unwrap()),
+            NaiveDate::from_ymd_opt(2026, 5, 31)
+        );
         assert_eq!(window_start("P10D", d), NaiveDate::from_ymd_opt(2026, 3, 21));
         assert_eq!(window_start("all", d), None);
     }
@@ -1712,8 +1715,22 @@ mod tests {
         };
         assert_eq!(w.len(), Some(1));
         assert!(w.contains(d(5, 2)) && !w.contains(d(5, 1)) && !w.contains(d(5, 3)));
-        assert_eq!(Days { from: Some(d(5, 1)), to: Some(d(5, 7)) }.len(), Some(7));
-        assert_eq!(Days { from: None, to: Some(d(5, 7)) }.len(), None);
+        assert_eq!(
+            Days {
+                from: Some(d(5, 1)),
+                to: Some(d(5, 7))
+            }
+            .len(),
+            Some(7)
+        );
+        assert_eq!(
+            Days {
+                from: None,
+                to: Some(d(5, 7))
+            }
+            .len(),
+            None
+        );
         // the store read holds a reading taken on 2 May anywhere on Earth (UTC-12 to UTC+14)
         let (since, until) = w.instants();
         let early = chrono::DateTime::parse_from_rfc3339("2026-05-02T00:00:00+14:00").unwrap();
