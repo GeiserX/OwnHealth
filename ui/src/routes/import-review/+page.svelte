@@ -43,6 +43,7 @@
 	import { cgmDoc, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocLines } from '#lib/logic/fit_import';
 	import { changeRows, storedValuesUnknown } from '#lib/logic/mcp_change';
+	import { fieldKey, kindUi, optionKey, reviewFields } from '../health-log/kinds';
 	import { proposalTitle, type FamilyProposal } from '#lib/logic/gedcom';
 	import { focusOrder } from '#lib/logic/imaging';
 	import FitResult from '#lib/components/pages2/FitResult.svelte';
@@ -425,11 +426,19 @@
 		return typeof value === 'object' ? (JSON.stringify(value) ?? '') : String(value);
 	}
 
+	function reviewValue(kind: string, field: string, value: unknown): string {
+		const spec = kindUi(kind)?.fields.find((f) => f.name === field);
+		return spec?.options?.includes(String(value)) ? t(optionKey(kind, field, String(value))) : changeValue(value);
+	}
+
 	function otherTitle(i: ReviewItem): string {
 		const p = i.payload as Record<string, unknown>;
 		const change = mcpChange(i);
 		if (change?.draft.record_kind === 'inbox_import') return t('i2_transfer_title');
-		if (change) return tf('i2_mc_' + change.draft.op, { kind: kindWord('tl_ty_', change.draft.record_kind) });
+		if (change) {
+			const kind = change.draft.record_kind;
+			return tf('i2_mc_' + change.draft.op, { kind: kindUi(kind) ? t(`hl_${kind}_title`) : kindWord('tl_ty_', kind) });
+		}
 		if (i.kind === 'agent_proposal') return tf('i2_ag_t', { kind: kindWord('i2_pk_', String(p.kind ?? '')), token: String(p.token_label ?? '—') });
 		// A failed job's payload may carry no file name; its document has one. Never show the job kind as a name.
 		if (i.kind === 'job_failed') {
@@ -727,6 +736,7 @@
 					{@const it = line.item}
 					{@const prows = proposalRows(it)}
 					{@const change = mcpChange(it)}
+					{@const log = it.kind === 'fhir_unmapped' ? reviewFields(it.payload) : null}
 					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
 					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
@@ -756,7 +766,15 @@
 									{:else if inspectingTransfer === it.id && transfer.error}
 										<p role="status">{t('i2_transfer_failed')}</p>
 									{/if}
+								{:else if log}
+									<dl class="mcp-change-fields">
+										{#each log.fields as field (field.name)}
+											<dt>{t(fieldKey(log.kind, field.name))}</dt>
+											<dd>{reviewValue(log.kind, field.name, field.value)}</dd>
+										{/each}
+									</dl>
 								{:else if change}
+									{@const logKind = kindUi(change.draft.record_kind)}
 									{@const procedureTarget = change.draft.record_kind === 'procedure' && change.draft.target}
 									{#if procedureTarget}
 										<div class="dim">
@@ -769,12 +787,12 @@
 										<!-- the fields the proposal names and the ones approval changes with them -->
 										{#each changeRows(change) as row (row.field)}
 											{#if !procedureTarget || change.draft.fields || (row.field !== 'text' && row.field !== 'performed')}
-												<dt>{kindWord('i2_mc_', row.field)}</dt>
+												<dt>{logKind?.fields.some((f) => f.name === row.field) ? t(fieldKey(logKind.kind, row.field)) : kindWord('i2_mc_', row.field)}</dt>
 												<dd>
 													{#if row.hasBefore}
-														<span class="dim">{t('i2_mc_before')} · {changeValue(row.before)}</span>
+														<span class="dim">{t('i2_mc_before')} · {reviewValue(change.draft.record_kind, row.field, row.before)}</span>
 													{/if}
-													<span>{changeValue(row.after)}</span>
+													<span>{reviewValue(change.draft.record_kind, row.field, row.after)}</span>
 												</dd>
 											{/if}
 										{/each}

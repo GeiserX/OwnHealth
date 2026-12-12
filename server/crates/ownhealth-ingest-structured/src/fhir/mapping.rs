@@ -17,7 +17,7 @@ use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
 
@@ -132,10 +132,41 @@ pub enum Mapped {
         member: Box<MemberIn>,
         checks: Vec<Check>,
     },
+    /// A health log record (a dose taken or skipped, ...): the kind and its fields, checked.
+    Log {
+        spec: &'static ownhealth_core::health_log::KindSpec,
+        fields: Map<String, Value>,
+        labels: Vec<String>,
+    },
     /// entered-in-error, not-done ...: counted, never projected.
     Skip(String),
     /// Project nothing; queue as stored-not-projected with this note.
     Unmapped(String),
+}
+
+/// A health log resource: its kind's fields, checked against the kind, and its labels (the
+/// standard security codes and OwnHealth's own).
+pub fn health_log(r: &Value) -> Option<Mapped> {
+    use ownhealth_core::health_log as log;
+    let rtype = r["resourceType"].as_str()?;
+    let spec = log::kind_for_fhir(r)?;
+    if not_current(r) {
+        return Some(skip("lifecycle_not_current"));
+    }
+    let fields = match (spec.from_fhir)(r) {
+        Ok(fields) => fields,
+        Err(why) if why == "entered in error" => return Some(skip("entered-in-error")),
+        Err(why) => return Some(unmapped(format!("{rtype}: {why}"))),
+    };
+    let fields = match log::normalize(spec, &fields, None) {
+        Ok(fields) => fields,
+        Err(e) => return Some(unmapped(format!("{rtype}: {e}"))),
+    };
+    Some(Mapped::Log {
+        spec,
+        fields,
+        labels: sensitivity(r),
+    })
 }
 
 fn skip(reason: &str) -> Mapped {
@@ -345,7 +376,13 @@ pub fn sensitivity(resource: &Value) -> Vec<String> {
             }
         }
     }
-    tags.into_iter().map(String::from).collect()
+    // Held or unprojectable health log entries still protect the original file.
+    let mut labels: BTreeSet<String> = tags.into_iter().map(String::from).collect();
+    if let Some(spec) = ownhealth_core::health_log::kind_for_fhir(resource) {
+        labels.extend(ownhealth_core::health_log::fhir_labels(resource));
+        labels.extend(spec.forced_labels.iter().map(|s| (*s).to_string()));
+    }
+    labels.into_iter().collect()
 }
 
 pub fn status_code(cc: Option<&Value>, default: &str) -> String {

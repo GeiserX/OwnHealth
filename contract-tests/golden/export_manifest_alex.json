@@ -13,6 +13,7 @@
     "ownhealth/care_directive": "int",
     "ownhealth/cycle_entry": "int",
     "ownhealth/document": "int",
+    "ownhealth/dose_event": "int",
     "ownhealth/family_ancestor_document": "int",
     "ownhealth/family_edge": "int",
     "ownhealth/family_member_document": "int",

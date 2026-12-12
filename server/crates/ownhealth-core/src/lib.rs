@@ -21,6 +21,7 @@ pub mod error;
 pub mod family;
 pub mod fhir;
 pub mod gedcom;
+pub mod health_log;
 pub mod ids;
 pub mod ingest;
 pub mod issuer;

@@ -23,6 +23,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use futures::TryStreamExt;
 use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
 use ownhealth_core::family::{self, FamilyCondition};
+use ownhealth_core::health_log;
 use ownhealth_core::pyjson::{py_date, py_isoformat_utc};
 use ownhealth_core::{Error, Result};
 use regex::Regex;
@@ -255,7 +256,7 @@ async fn tables(conn: &mut PgConnection) -> Result<(Vec<String>, Vec<String>)> {
     let raw = rows
         .iter()
         .filter(keep)
-        .filter(|(_, f)| !*f)
+        .filter(|(table, f)| !*f || health_log::kind_for_table(table).is_some())
         .map(|(t, _)| t.clone())
         .collect();
     Ok((fhir, raw))
@@ -395,7 +396,14 @@ pub async fn export_profile<W: Write + Seek>(
         Option<Value>,
     );
     for table in &fhir_tables {
-        let q = if table == family::TABLE {
+        let log_kind = health_log::kind_for_table(table);
+        let q = if log_kind.is_some() {
+            // Render every version from its columns. The raw file also keeps the received FHIR.
+            format!(
+                "select id::text, to_jsonb(t.*), status, src_id, null::jsonb, null::uuid, null::jsonb from {} t where profile_id = $1 order by id",
+                quote(table)
+            )
+        } else if table == family::TABLE {
             // An edited review item generates a fresh snapshot while keeping the import provenance.
             // Compare against the received FHIR to preserve untouched imports, including those accepted in review.
             "select m.id::text, m.fhir, m.status, case when r.previous_id is not null then rs.id else coalesce(rs.id, m.src_id) end,
@@ -437,7 +445,12 @@ pub async fn export_profile<W: Write + Seek>(
         while let Some((id, fhir, status, src_id, family_conditions, ancestor, shared_facts)) = rows.try_next().await? {
             let fhir = match shared_facts {
                 Some(value) => Some(family::fhir(&serde_json::from_value(value)?)?),
-                None => fhir,
+                None => match (log_kind, fhir) {
+                    (Some(spec), Some(Value::Object(row))) => {
+                        Some(health_log::fhir_resource(spec, &health_log::stored_fields(spec, row)))
+                    }
+                    (_, fhir) => fhir,
+                },
             };
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,

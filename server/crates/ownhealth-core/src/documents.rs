@@ -1140,7 +1140,8 @@ const HELD_VALUES: [&str; 3] = ["observation", "record", "member"];
 /// like `d.id`), for queries that must leave sensitive documents out.
 pub fn sensitive_document_sql(doc: &str) -> String {
     let via_src = SENSITIVE_FACT_TABLES
-        .iter()
+        .into_iter()
+        .chain(crate::health_log::tables())
         .map(|t| {
             format!(
                 "exists (select 1 from {t} f join src s on s.id = f.src_id where s.document_id = {doc} \
