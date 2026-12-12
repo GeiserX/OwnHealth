@@ -13,6 +13,7 @@ use chrono::{Days, NaiveTime};
 use ownhealth_auth::sessions;
 use ownhealth_core::access::{Permission, today_utc};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::features::Feature;
 use ownhealth_core::langs::{LANGS, lang_or_default};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_ops::{ice, shl};
@@ -92,7 +93,7 @@ async fn options(State(rt): State<Runtime>, caller: Caller, Path(slug): Path<Str
         .collect();
     Ok(no_store(
         StatusCode::OK,
-        json!({"items": items, "online": rt.settings.share_url.is_some()}),
+        json!({"items": items, "online": Feature::Sharing.on(&rt.settings)}),
     ))
 }
 

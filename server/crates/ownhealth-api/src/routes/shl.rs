@@ -49,6 +49,7 @@ use ownhealth_auth::sessions;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, Scopes, effective_permission, today_utc};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::features::Feature;
 use ownhealth_core::langs::lang_or_default;
 use ownhealth_ops::shl::{self as share, CONTENT_TYPE, LABEL_MAX, SHAREABLE, URL_MAX};
 use ownhealth_ops::{ice, ips};
@@ -426,7 +427,7 @@ async fn file(State(rt): State<Runtime>, meta: Meta, Path((id, ticket)): Path<(S
 
 async fn serve_file(rt: &Runtime, id: &str, ticket: &str, meta: &Meta) -> Result<Response, ApiError> {
     // sharing turned off stops locations already handed out too
-    if rt.settings.share_url.is_none() || !share::is_segment(ticket) {
+    if !Feature::Sharing.on(&rt.settings) || !share::is_segment(ticket) {
         return Err(gone());
     }
     let mut tx = rt.pool.begin().await?;
@@ -500,7 +501,7 @@ async fn direct_file(
 /// The U flag means the printed URL opens the file directly. Each access reads the current IPS
 /// with the card's original scope and a fresh JWE nonce. The key never changes during its lifetime.
 async fn serve_direct(rt: &Runtime, id: &str, meta: &Meta, recipient_in: Option<String>) -> Result<Response, ApiError> {
-    if rt.settings.share_url.is_none() {
+    if !Feature::Sharing.on(&rt.settings) {
         return Err(gone());
     }
     let mut tx = rt.pool.begin().await?;
@@ -693,7 +694,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) 
     )
     .await?;
     tx.commit().await?;
-    let sharing = rt.settings.share_url.is_some();
+    let sharing = Feature::Sharing.on(&rt.settings);
     ok(json!({
         "items": rows.iter().map(|r| link_out(r, sharing)).collect::<Vec<_>>(),
         "open": open_categories(&perm),
