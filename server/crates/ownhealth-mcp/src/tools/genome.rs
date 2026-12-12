@@ -170,6 +170,7 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
         gene: call.arg_str("gene").map(str::to_string),
         min_evidence: call.arg_str("min_evidence").unwrap_or("E2").to_string(),
         as_of: call.as_of.day,
+        known_at: call.as_of.at_utc(),
     };
     let found = call.svc.list_findings(&mut *call.conn, pid, &gate, &q).await?;
     let mut findings: Vec<Map<String, Value>> = found

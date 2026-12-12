@@ -414,7 +414,7 @@
   {
     "name": "get_wearables",
     "title": "Wearable rollups",
-    "description": "Daily rollups of a profile's wearable metrics over a date window: the latest value and coverage of every metric, or one metric's daily series. One source per day and one source per heart-rate variability series; days from vendors whose terms keep their data from AI agents are counted in withheld.vendor_terms, never shown.",
+    "description": "Daily rollups of a profile's wearable metrics over a date window: the latest value and coverage of every metric (coverage_pct, 0 to 100, over every day of the window), or one metric's daily series (coverage per day, a fraction 0 to 1). One source per day and one source per heart-rate variability series; days from vendors whose terms keep their data from AI agents are counted in withheld.vendor_terms, never shown.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -549,7 +549,16 @@
                     "type": "string"
                   },
                   "coverage": {
-                    "type": "number"
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "description": "Series view: the share of the day's expected samples the rollup holds, 0 to 1."
+                  },
+                  "coverage_pct": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100,
+                    "description": "Summary view: the mean of the daily coverage over every day of the window, missing days counted as 0, in percent (0 to 100)."
                   },
                   "src": {
                     "type": "string",

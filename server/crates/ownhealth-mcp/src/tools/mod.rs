@@ -177,6 +177,20 @@ pub struct Call<'c> {
 }
 
 impl Call<'_> {
+    /// For a tool that reads the store by whole days: when the caller's `as_of` names a time, the
+    /// limitation that says the time was not applied, so the answer never claims a snapshot of that
+    /// instant it did not take.
+    pub fn day_precision_limitation(&self) -> Option<Value> {
+        self.arg_str("as_of")
+            .is_some_and(|a| a.contains('T') || a.contains(' '))
+            .then(|| {
+                json!(
+                    "This answer is read for the whole as_of day: the time in as_of is not applied, so \
+                     data recorded later that day can be included."
+                )
+            })
+    }
+
     pub fn perm(&self) -> ToolResult<&Permission> {
         self.perm
             .as_ref()

@@ -143,6 +143,7 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
     a.pageable = pageable;
     a.budget = 4000;
     a.limitations = list_of(&extra, "limitations");
+    a.limitations.extend(call.day_precision_limitation());
     a.not_assessed = not_assessed;
     a.db_versions = match extra.get("db_versions") {
         Some(Value::Object(m)) => m.clone(),
