@@ -261,6 +261,11 @@ impl LockSet {
         self.studies.iter().copied()
     }
 
+    /// The review items of the set, in lock order.
+    pub fn review_items(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.review_items.iter().copied()
+    }
+
     /// The mail-move locks of the set, in lock order.
     pub fn mails(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.mails.iter().copied()

@@ -101,6 +101,7 @@ pub async fn lock_document_for_profile(conn: &mut PgConnection, id: Uuid, profil
 
 #[derive(PartialEq, sqlx::FromRow)]
 struct ExportDocument {
+    id: Uuid,
     profile_id: Option<Uuid>,
     export_kind: Option<String>,
     mime: String,
@@ -110,14 +111,19 @@ struct ExportDocument {
 }
 
 async fn export_document(conn: &mut PgConnection, id: Uuid) -> Result<Option<ExportDocument>> {
+    Ok(export_documents(conn, &[id]).await?.pop())
+}
+
+/// What a change takes for each of `ids` that exists, in one statement, in id order.
+async fn export_documents(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<ExportDocument>> {
     Ok(sqlx::query_as(
-        "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
+        "select id, profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
          when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
          mime, flags ? 'shc' as shc, coalesce(doc_type = 'genomics', false) as genomics,
-         encode(blob_sha256, 'hex') as sha from document where id = $1",
+         encode(blob_sha256, 'hex') as sha from document where id = any($1) order by id",
     )
-    .bind(id)
-    .fetch_optional(conn)
+    .bind(ids)
+    .fetch_all(conn)
     .await?)
 }
 
@@ -178,6 +184,12 @@ impl DocumentState {
         self.set.studies()
     }
 
+    /// The open review items of the document the plan locked with their decision locks, by id: what a
+    /// move or a retraction dismisses. An item filed after the locks waits for the document row.
+    pub fn dismissals(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.set.review_items()
+    }
+
     /// Whether these are the locks of a change of `document` with `destination`: the document is the
     /// root of the tree and the destination's profile is locked, or the plan found no document.
     pub fn is_move_of(&self, document: Uuid, destination: Option<Uuid>) -> bool {
@@ -212,14 +224,18 @@ impl DocumentChange {
             return Ok((set, state));
         };
         row.add_to(&mut set, self.id);
-        if let Some(destination) = self.destination
-            && row.profile_id != Some(destination)
-        {
+        let moving = self
+            .destination
+            .is_some_and(|destination| row.profile_id != Some(destination));
+        if moving {
             // The move's copies for the destination (the file, its page images and OCR layers, inbox
             // raw files) and the mail-move locks, before any document row.
-            crate::documents::add_move_locks(conn, self.id, row.profile_id, Some(destination), &mut set).await?;
-            // The move dismisses the document's open review items: their decision locks (a family
-            // candidate writes its profile) come with the plan, not after the document row.
+            crate::documents::add_move_locks(conn, self.id, row.profile_id, self.destination, &mut set).await?;
+        }
+        if moving || self.with_studies {
+            // A move and a retraction dismiss the document's open review items: their decision locks (a
+            // family candidate writes its profile; a failed job names the profile it ran for, which can
+            // be another one than the document's now) come with the plan, not after the document row.
             let open: Vec<Uuid> =
                 sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open' order by id")
                     .bind(self.id)
@@ -259,10 +275,13 @@ impl DocumentChange {
             for &parent in &parents {
                 tree.insert(parent, Vec::new());
             }
-            for (parent, child) in active_children(conn, &parents).await? {
-                if let Some(row) = export_document(conn, child).await? {
-                    row.add_to(&mut set, child);
-                }
+            let children = active_children(conn, &parents).await?;
+            let ids: Vec<Uuid> = children.iter().map(|(_, child)| *child).collect();
+            // the children's owners and export keys in one more statement for the level
+            for row in export_documents(conn, &ids).await? {
+                row.add_to(&mut set, row.id);
+            }
+            for (parent, child) in children {
                 tree.entry(parent).or_default().push(child);
                 level.push(child);
             }
