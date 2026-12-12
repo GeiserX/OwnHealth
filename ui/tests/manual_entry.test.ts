@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionValue, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
@@ -357,6 +357,16 @@ test('validateRefRange validates numeric bounds and text ranges', () => {
 	assert.equal(displayComparator('>'), '>');
 	assert.equal(displayComparator('>=' ), '≥');
 	assert.equal(displayComparator(null), '');
+});
+
+test('a correction uses the reported number and comparator, keeping nonnumeric text and exact digits', () => {
+	assert.equal(correctionValue(5000, null, '5,000'), '5000');
+	assert.equal(correctionValue(5000, '<=', '≤5,000'), '<=5000');
+	assert.equal(correctionValue(0, '>', '0'), '>0');
+	assert.equal(correctionValue(1e-7, null, '1E-7'), '0.0000001');
+	assert.equal(correctionValue(1.2345678901234567, null, '1.23456789012345678'), '1.23456789012345678');
+	assert.equal(correctionValue(null, null, 'Negative'), 'Negative');
+	assert.equal(correctionValue(null, '<', '<1/160'), '<1/160');
 });
 
 const grammarVectors: {

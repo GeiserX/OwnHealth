@@ -5,6 +5,7 @@
 	import { onMount } from 'svelte';
 	import { addManualObservation, retractObservation, searchObservations } from '#lib/api';
 	import type { ObservationOut, TrendPoint } from '#lib/api/types';
+	import { correctionValue } from '#lib/logic/manual_entry';
 	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
@@ -40,12 +41,12 @@
 	onMount(() => {
 		if (mode !== 'correct') return;
 		const id = point.id;
-		searchObservations(profile, { alias_group })
+		searchObservations(profile, { alias_group, units: 'as_reported' })
 			.then((r) => {
 				const found = r.items.find((o) => o.id === id) ?? null;
 				row = found;
 				if (found) {
-					value = found.printed.value;
+					value = correctionValue(found.value, found.comparator, found.printed.value);
 					unit = found.printed.unit ?? '';
 				} else error = t('err_not_found');
 			})

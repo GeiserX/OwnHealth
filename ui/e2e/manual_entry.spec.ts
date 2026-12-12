@@ -778,6 +778,28 @@ test('a lab value corrected from its table keeps its draw time, and a reason of 
 	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('retracted');
 });
 
+test('a unit-only lab correction keeps the numeric result and comparator from a grouped report', async ({ page }) => {
+	const db = process.env.OWNHEALTH_E2E_DB ?? '';
+	const sql = (statement: string) => execFileSync('docker', [
+		'exec', 'ownhealth-testpg', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', db, '-qAtc', statement
+	], { encoding: 'utf8' }).trim();
+	const created = await page.request.post('/api/profiles/lucia/manual-observations', {
+		data: { name: 'Leukocytes', loinc: '6690-2', unit: '/mL', value: '<5000', effective_at: '2025-03-06' }
+	});
+	expect(created.ok()).toBe(true);
+	const { id, alias_group } = await created.json();
+	// An English report keeps the grouping comma alongside the parsed number.
+	sql(`set session_replication_role = replica; update observation set printed_value = '<5,000' where id = '${id}'`);
+	await page.goto(`/biomarkers?code=${encodeURIComponent(alias_group)}&lang=es`);
+	await page.locator('tr', { hasText: '2025-03-06' }).getByRole('button', { name: 'Corregir' }).click();
+	const form = page.locator('form.p2row');
+	await form.getByLabel('Unidad').fill('/uL');
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Unidad corregida');
+	await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
+	expect(sql(`select value_cmp, value_num::int, printed_unit from observation where supersedes = '${id}'`)).toBe('<|5000|/uL');
+});
+
 test.describe('lab saves in flight', () => {
 	// The page route must see the request even when the share target worker would claim the tab.
 	test.use({ serviceWorkers: 'block' });

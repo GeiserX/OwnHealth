@@ -413,6 +413,18 @@ export type ParsedManualValue =
 	| { kind: 'qualitative'; text: string }
 	| { kind: 'titre'; text: string; comparator: Comparator | null };
 
+/** Seed a correction in the manual grammar. A report can use grouping commas ("5,000"),
+ * while a manual comma is always decimal. Preserve exact digits when they already agree with
+ * the reported number, and never send grouping separators or an exponent to the manual parser. */
+export function correctionValue(value: number | null, comparator: Comparator | null | undefined, printed: string): string {
+	if (value == null) return printed;
+	const parsed = parseManualValue(printed);
+	const digits = parsed?.kind === 'number' && Number(parsed.value) === value
+		? parsed.value
+		: value.toLocaleString('en-US', { useGrouping: false, maximumSignificantDigits: 21 });
+	return (comparator ?? '') + digits;
+}
+
 /** The value a manual observation sends: a number as typed (trimmed), so the stored printed value is what the person saw; its comparator travels apart. */
 export function manualValueToSend(raw: string, parsed: ParsedManualValue): string {
 	return parsed.kind === 'number' ? trimSpace(raw) : raw;
