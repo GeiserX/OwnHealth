@@ -99,7 +99,7 @@ chmod 600 openwearables.env   # compose reads it, not the containers
 
 Then add `wearables` to the `COMPOSE_PROFILES` line in `.env`: `COMPOSE_PROFILES=ocr,wearables` with OCR on, otherwise `COMPOSE_PROFILES=wearables`. A second `COMPOSE_PROFILES` line replaces the first, so OCR would stop. With `wearables` in this line, OwnHealth refuses to start when the callback origin has a form Open Wearables would write differently, and names the setting to correct. Start the stack with `docker compose up -d`.
 
-If you select the profile on the command line, use `OWNHEALTH_OW_ENABLED=1 docker compose --profile wearables up -d`. The flag tells OwnHealth to report wearables as on and check the callback origin at startup. Compose does not pass the CLI profile to the app. The flag alone does not start the sidecar.
+If you select the profile on the command line, use `OWNHEALTH_OW_ENABLED=1 docker compose --profile wearables up -d`. The flag tells OwnHealth to report wearables as on and check the callback origin at startup. Compose does not pass the CLI profile to the app. The flag alone does not start the sidecar. The profile lasts for that one command only, so repeat the same command, flag and `--profile wearables` included, wherever these steps say `docker compose up -d`; otherwise Compose leaves the sidecar out and it never gets new vendor credentials.
 
 Outside Compose, set `OWNHEALTH_OW_URL` to the private origin of your Open Wearables service, such as `http://ow-app:8000`.
 
