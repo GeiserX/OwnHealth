@@ -32,6 +32,10 @@ pub enum Error {
     /// reviewer may not set). HTTP 400 `bad_request`.
     #[error("{0}")]
     BadRequest(String),
+    /// A record whose end is before its start (`date_range`): names the end field, then the start.
+    /// HTTP 422 `date_range`.
+    #[error("{end}: the end date is before the start date ({start})")]
+    DateRange { start: &'static str, end: &'static str },
     /// The provider policy rejects samples from this provider. HTTP 422.
     #[error("Wearable samples from provider {provider:?} are not allowed.")]
     WearableIngestDenied { provider: String },
