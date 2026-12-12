@@ -3,6 +3,7 @@ import type { Table } from './langs.ts';
 
 export const pt: Table = {
 	arc_upload: "Carregar arquivo clínico",
+	arc_sources_pending: "Podes abrir o arquivo, mas alguns ficheiros de origem podem ainda não estar prontos.",
 	arc_review: "Rever arquivo",
 	arc_summary: "Contagem por resultado",
 	arc_batch_help: "Aceitar as correspondências exatas liga as páginas de origem e conserva os valores guardados.",

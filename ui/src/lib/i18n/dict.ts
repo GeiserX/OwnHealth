@@ -4,6 +4,7 @@
 export const dict = {
 	en: {
 		arc_upload: "Upload clinical archive",
+		arc_sources_pending: "You can open the archive, but some source files may not be ready yet.",
 		arc_review: "Review archive",
 		arc_summary: "Preview counts",
 		arc_batch_help: "Accepting exact matches links the source pages and keeps the saved values.",
@@ -2863,6 +2864,7 @@ export const dict = {
 	},
 	es: {
 		arc_upload: "Subir archivo clínico",
+		arc_sources_pending: "Puedes abrir el archivo clínico, pero puede que algunos documentos de origen aún no estén listos.",
 		arc_review: "Revisar archivo",
 		arc_summary: "Recuento de la vista previa",
 		arc_batch_help: "Al aceptar las coincidencias exactas, se enlazan las páginas de origen y se conservan los valores guardados.",

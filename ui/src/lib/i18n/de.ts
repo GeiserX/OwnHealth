@@ -3,6 +3,7 @@ import type { Table } from './langs.ts';
 
 export const de: Table = {
 	arc_upload: "Klinisches Archiv hochladen",
+	arc_sources_pending: "Das Archiv lässt sich öffnen. Einige Quelldateien sind möglicherweise noch nicht bereit.",
 	arc_review: "Archiv prüfen",
 	arc_summary: "Anzahl je Ergebnis",
 	arc_batch_help: "Beim Annehmen exakter Treffer werden die Quellseiten verknüpft. Die gespeicherten Werte bleiben erhalten.",

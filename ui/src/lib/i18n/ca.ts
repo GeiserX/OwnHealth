@@ -3,6 +3,7 @@ import type { Table } from './langs.ts';
 
 export const ca: Table = {
 	arc_upload: "Pujar arxiu clínic",
+	arc_sources_pending: "Pots obrir l’arxiu clínic, però pot ser que alguns fitxers d’origen encara no estiguin a punt.",
 	arc_review: "Revisar arxiu",
 	arc_summary: "Recompte de la previsualització",
 	arc_batch_help: "En acceptar les coincidències exactes, s’enllacen les pàgines d’origen i es conserven els valors desats.",
