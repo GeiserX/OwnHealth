@@ -18,17 +18,19 @@ test('a new audit selection clears the old rows until its own answer arrives', a
 			await route.fulfill({ json: { items: [] } });
 			return;
 		}
-		const response = await route.fetch();
-		const body = await response.json();
-		await route.fulfill({ response, json: body });
+		const items = url.searchParams.get('profile') === first ? [{
+			id: 123, ts: '2026-01-01T12:00:00Z', actor: 'Synthetic audit row', via: 'mcp',
+			action: 'tools/call', tool: 'list_records', profile: first, rows_out: 1, bytes_out: 32, result_kind: 'ok'
+		}] : [];
+		await route.fulfill({ json: { items } });
 	});
 	await page.goto('/mcp-access?lang=en');
-	await page.getByLabel('Show').selectOption('all');
-	await page.getByRole('combobox', { name: 'Profile' }).selectOption(first);
+	await page.getByLabel('Show', { exact: true }).selectOption('all');
+	await page.getByRole('combobox', { name: 'Profile', exact: true }).selectOption(first);
 	const audit = page.locator('table.t.nw.stack').first();
 	await expect(audit.locator('tbody tr td.num.muted').first()).toBeVisible();
 
-	await page.getByRole('combobox', { name: 'Profile' }).selectOption(second);
+	await page.getByRole('combobox', { name: 'Profile', exact: true }).selectOption(second);
 	// at once: no row of the first profile is left under the second one's name
 	await expect(audit.locator('tbody tr td.num.muted')).toHaveCount(0);
 	await expect(audit).toContainText('Loading');
