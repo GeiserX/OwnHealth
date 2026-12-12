@@ -5,6 +5,7 @@
 mod support;
 
 use axum::http::{Method, StatusCode};
+use ownhealth_core::lock_set;
 use ownhealth_core::sources::{self, NewSource, SourcePatch};
 use serde_json::json;
 use support::Env;
@@ -95,5 +96,86 @@ async fn session_routes_answer_only_after_the_login() -> R {
         "{}",
         r.status
     );
+    Ok(())
+}
+
+/// An inbox deleted while its push waits for a lock takes the push's run with it by cascade. The push
+/// answers not found, as the import does, and not a server fault from a run it can no longer finish.
+#[tokio::test]
+async fn a_push_whose_inbox_goes_while_it_waits_answers_not_found() -> R {
+    let env = Env::new(true).await?;
+    let alex = env.profile("alex");
+    let mut conn = env.pool().acquire().await?;
+    let id = sources::create_source(
+        &mut conn,
+        &NewSource {
+            profile_id: Some(alex),
+            ..NewSource::new(env.fam().household_id, "health_auto_export", "iPhone de Alex")
+        },
+    )
+    .await?;
+    let token = sources::issue_token(&mut conn, id).await?;
+    drop(conn);
+    let body = json!({"data": {"metrics": []}});
+    let sha: String = sqlx::query_scalar("select encode(sha256($1), 'hex')")
+        .bind(serde_json::to_vec(&body)?)
+        .fetch_one(env.pool())
+        .await?;
+    // the push's body, held as an upload of the same bytes holds it
+    let mut gate = env.pool().begin().await?;
+    let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    lock_set::lock_blob(&mut gate, alex, &sha, lock_set::BlobMode::Exclusive).await?;
+    let key = lock_set::blob_lock_key(alex, &sha);
+    let bearer = format!("Bearer {token}");
+    let mut c = env.anon();
+    let pushing = c.send(
+        Method::POST,
+        "/api/ingest/health-auto-export",
+        Some(&body),
+        &[("authorization", &bearer)],
+    );
+    let deleting = async {
+        let deleted = async {
+            let mut waited = false;
+            for _ in 0..1000 {
+                waited = sqlx::query_scalar(
+                    "select exists (select 1 from pg_locks l
+                     where l.database = (select oid from pg_database where datname = current_database())
+                     and l.locktype = 'advisory' and not l.granted and l.objsubid = 1
+                     and ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended($2, 0)
+                     and $1 = any(pg_blocking_pids(l.pid)))",
+                )
+                .bind(gate_pid)
+                .bind(&key)
+                .fetch_one(env.pool())
+                .await?;
+                if waited {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            anyhow::ensure!(waited, "no push waited for the file lock {key}");
+            let runs: i64 = sqlx::query_scalar("select count(*) from source_run where source_id = $1")
+                .bind(id)
+                .fetch_one(env.pool())
+                .await?;
+            anyhow::ensure!(runs == 1, "the push began {runs} runs, not 1");
+            sqlx::query("delete from source where id = $1")
+                .bind(id)
+                .execute(env.pool())
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        // the gate goes whatever the delete answered, so a failed step never leaves the push waiting
+        gate.rollback().await?;
+        deleted
+    };
+    let (pushed, deleted) = tokio::join!(pushing, deleting);
+    deleted?;
+    let r = pushed?;
+    assert_eq!((r.status, r.code()), (StatusCode::NOT_FOUND, "unknown"), "{}", r.json);
     Ok(())
 }
