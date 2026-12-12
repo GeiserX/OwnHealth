@@ -31,20 +31,27 @@ test('12 failed proposal keeps explicit exceptions across reload', async ({page}
 	await boxes.first().uncheck();
 	await boxes.last().check();
 	const reload = page.waitForResponse(r => r.url().includes('/api/review?'));
+	const accepted = page.waitForRequest(r => r.url().endsWith('/review/proposal/accept'));
 	await page.locator('.prop .pr .ok').click();
+	expect((await accepted).postDataJSON().edits.rows).toEqual([1]);
 	await reload;
 	await expect(boxes.first()).not.toBeChecked();
 	await expect(boxes.last()).toBeChecked();
+	const retry = page.waitForRequest(r => r.url().endsWith('/review/proposal/accept'));
+	await page.locator('.prop .pr .ok').click();
+	expect((await retry).postDataJSON().edits.rows).toEqual([1]);
 });
 
 test('15 no earlier guidance under another name', async ({page}) => {
 	await page.goto('/drug-check?lang=en&drug=codeine');
 	const input = page.locator('form.search.big input');
-	await expect(page.locator('.drug')).toBeVisible();
+	const result = page.locator('form.search.big ~ h3 + .drug');
+	await expect(result).toBeVisible();
 	await input.fill('warfarin');
-	await expect(page.locator('.drug,form.search.big .chip')).toHaveCount(0);
+	await expect(result).toHaveCount(0);
+	await expect(page.locator('form.search.big .chip')).toHaveCount(0);
 	await input.clear();
-	await expect(page.locator('.drug')).toHaveCount(0);
+	await expect(result).toHaveCount(0);
 	await input.fill('warfarin');
 	await page.locator('form.search.big button').click();
 	await expect(page.getByRole('heading',{name:/warfarin/i})).toBeVisible();
