@@ -678,14 +678,20 @@ fn a_reviewed_patch_validates_the_merge_and_preserves_legacy_fields() -> R {
         "profile_id": p, "vaccine": "Synthetic vaccine", "dose_number": 0,
         "lot": "sample-A", "sensitivity": ["reproductive"],
     }));
-    let patch = object(json!({"lot": null, "occurred": "2024-02-29"}));
+    // A corrected version cannot carry the invalid legacy number, even by omission.
+    for patch in [json!({"lot": null}), json!({"dose_number": 0})] {
+        assert!(prepare_record_patch("immunization", p, Some(&old), &object(patch)).is_err());
+    }
+    let patch = object(json!({"lot": null, "occurred": "2024-02-29", "dose_number": null}));
     let RecordIn::Immunization(corrected) = prepare_record_patch("immunization", p, Some(&old), &patch)? else {
         panic!("expected immunization");
     };
     assert_eq!(corrected.vaccine, "Synthetic vaccine");
-    assert_eq!(corrected.dose_number, Some(0));
+    assert_eq!(corrected.dose_number, None);
     assert_eq!(corrected.lot, None);
     assert_eq!(corrected.common.sensitivity, ["reproductive"]);
+    let mut old = old;
+    old.insert("dose_number".into(), json!(1));
     for patch in [
         json!({"dose_number": 100}),
         json!({"status": "current"}),

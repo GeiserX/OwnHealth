@@ -942,7 +942,9 @@ impl Run<'_> {
         let pulled = self.pull.as_ref().map(|p| (p.source_id, p.sha.to_string()));
         // the stored file, a pull's bundle or an upload, holds every entry as received, whatever this
         // run does with it below
-        let labelled = !mapping::sensitivity(r).is_empty();
+        // Unknown local labels must also restrict the source file, even without a projected row.
+        let labelled =
+            !mapping::sensitivity(r).is_empty() || !ownhealth_core::fhir::local::exported_sensitivity(r).1.is_empty();
         if is_context(rtype) {
             self.tally.context += 1;
             self.tally.sensitive += i64::from(labelled);
@@ -1077,6 +1079,9 @@ impl Run<'_> {
     fn map(&self, e: &Entry) -> Option<Mapped> {
         let r = &e.resource;
         let pid = self.profile.id;
+        if let Some(screened) = mapping::archive_screen(r) {
+            return Some(screened);
+        }
         match e.rtype() {
             "Observation" => Some(mapping::observation(r)),
             "Condition" => Some(mapping::condition(r, pid)),

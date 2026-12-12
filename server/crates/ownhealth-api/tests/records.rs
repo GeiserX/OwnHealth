@@ -2728,3 +2728,75 @@ async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() 
     }
     Ok(())
 }
+
+/// A dose number is 1 to 99 or absent, on add and on correction. A row stored before the rule with
+/// another number shows no dose and has to be fixed by its next correction.
+#[tokio::test]
+async fn a_vaccine_dose_number_is_one_to_ninety_nine_or_empty() -> R {
+    let a = app().await?;
+    let uri = "/profiles/lucia/records/immunization";
+    let shot = |dose: Value| json!({"vaccine": "Synthetic flu", "occurred": "2025-10-01", "dose_number": dose});
+    for bad in [json!(-1), json!(0), json!(100)] {
+        let (s, body) = post(&a, "alex", uri, shot(bad.clone())).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        assert!(body.to_string().contains("dose_number"), "{bad}: {body}");
+    }
+    let (s, none) = post(&a, "alex", uri, shot(Value::Null)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{none}");
+    let (s, first) = post(&a, "alex", uri, shot(json!(1))).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let id = first["id"].as_str().unwrap_or_default().to_string();
+    let (s, body) = post(
+        &a,
+        "alex",
+        &format!("{uri}/{id}/correct"),
+        json!({"vaccine": "Synthetic flu", "dose_number": -1, "reason": "typo"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // Insert a legacy row before installing the real constraint. Clinical rows are immutable.
+    sqlx::query("alter table immunization drop constraint if exists immunization_dose_number_range")
+        .execute(&a.rt.pool)
+        .await?;
+    let insert = "insert into immunization (profile_id, vaccine, occurred, src_id, fhir, dose_number) \
+                  select profile_id, vaccine, occurred, src_id, fhir, $2 from immunization where id = $1 \
+                  returning id";
+    let first_id = Uuid::parse_str(&id)?;
+    let id: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(insert))
+        .bind(first_id)
+        .bind(-1)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    sqlx::query(include_str!("../../../../migrations/1660_immunization_dose_number.sql"))
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, legacy) = get(&a, "alex", &format!("{uri}/{id}")).await?;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(legacy["detail"]["dose_number"], Value::Null);
+    assert_eq!(legacy["detail"]["dose_number_invalid"], true);
+    let (s, timeline) = get(&a, "alex", "/profiles/lucia/timeline?types=vaccine&lang=en").await?;
+    assert_eq!(s, StatusCode::OK, "{timeline}");
+    assert!(timeline.to_string().contains("#1"), "{timeline}");
+    assert!(!timeline.to_string().contains("#-1"), "{timeline}");
+    let refused = sqlx::query(sqlx::AssertSqlSafe(insert))
+        .bind(first_id)
+        .bind(0)
+        .execute(&a.rt.pool)
+        .await
+        .expect_err("invalid dose");
+    assert_eq!(
+        refused.as_database_error().and_then(|e| e.constraint()),
+        Some("immunization_dose_number_range")
+    );
+    // the next correction gives it a valid number
+    let (s, body) = post(
+        &a,
+        "alex",
+        &format!("{uri}/{id}/correct"),
+        json!({"vaccine": "Synthetic flu", "dose_number": 2, "reason": "fixed"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(body["detail"]["dose_number"], 2);
+    Ok(())
+}
