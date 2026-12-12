@@ -435,7 +435,7 @@ fn supplement_plan_out(row: &Map<String, Value>, visible_courses: &HashSet<Uuid>
 async fn appointments_out(
     conn: &mut PgConnection,
     perm: &Permission,
-    rows: &[Map<String, Value>],
+    rows: &mut [Map<String, Value>],
 ) -> Result<Vec<Value>, ApiError> {
     let visit_ids: Vec<Uuid> = rows
         .iter()
@@ -445,13 +445,14 @@ async fn appointments_out(
     let readable: &[Uuid] = if perm.has("read:records") { &visit_ids } else { &[] };
     let visible =
         cp::visible_visit_ids(conn, perm.profile.id, readable, perm.may_read_sensitive("read:records")).await?;
+    cp::redact_history_edges(conn, perm, cp::CarePlanKind::Appointment, rows).await?;
     Ok(rows.iter().map(|r| appointment_out(r, &visible)).collect())
 }
 
 async fn supplement_plans_out(
     conn: &mut PgConnection,
     perm: &Permission,
-    rows: &[Map<String, Value>],
+    rows: &mut [Map<String, Value>],
 ) -> Result<Vec<Value>, ApiError> {
     let course_ids: Vec<Uuid> = rows
         .iter()
@@ -461,6 +462,7 @@ async fn supplement_plans_out(
     let readable: &[Uuid] = if perm.has("read:records") { &course_ids } else { &[] };
     let visible =
         cp::visible_course_ids(conn, perm.profile.id, readable, perm.may_read_sensitive("read:records")).await?;
+    cp::redact_history_edges(conn, perm, cp::CarePlanKind::SupplementPlan, rows).await?;
     Ok(rows.iter().map(|r| supplement_plan_out(r, &visible)).collect())
 }
 
@@ -487,7 +489,7 @@ async fn list_appointments(
     }
     let ids: Vec<String> = rows.iter().map(id_of).collect();
     audit(&mut tx, &caller.0, &perm, "read", "appointment", &ids).await?;
-    let items = appointments_out(&mut tx, &perm, &rows).await?;
+    let items = appointments_out(&mut tx, &perm, &mut rows).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({ "items": items }))))
 }
@@ -503,7 +505,7 @@ async fn read_appointment(State(rt): State<Runtime>, caller: Caller, Path((p, id
     if row["status"] == "provisional" {
         return Err(unknown("No such appointment."));
     }
-    let mut items = appointments_out(&mut tx, &perm, &[row]).await?;
+    let mut items = appointments_out(&mut tx, &perm, &mut [row]).await?;
     audit(&mut tx, &caller.0, &perm, "read", "appointment", &[id.to_string()]).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(items.pop().unwrap_or(Value::Null))))
@@ -536,7 +538,7 @@ async fn add_appointment(
     let row = cp::get_appointment(&mut tx, committed.id)
         .await?
         .ok_or_else(|| unknown("No such appointment."))?;
-    let mut out = appointments_out(&mut tx, &perm, &[row]).await?;
+    let mut out = appointments_out(&mut tx, &perm, &mut [row]).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(out.pop().unwrap_or(Value::Null))))
 }
@@ -566,7 +568,7 @@ async fn correct_appointment(
     let row = cp::get_appointment(&mut tx, committed.id)
         .await?
         .ok_or_else(|| unknown("No such appointment."))?;
-    let mut out = appointments_out(&mut tx, &perm, &[row]).await?;
+    let mut out = appointments_out(&mut tx, &perm, &mut [row]).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(out.pop().unwrap_or(Value::Null))))
 }
@@ -590,7 +592,7 @@ async fn retract_appointment(
     let row = cp::get_appointment(&mut tx, id)
         .await?
         .ok_or_else(|| unknown("No such appointment."))?;
-    let mut out = appointments_out(&mut tx, &perm, &[row]).await?;
+    let mut out = appointments_out(&mut tx, &perm, &mut [row]).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(out.pop().unwrap_or(Value::Null))))
 }
@@ -618,7 +620,7 @@ async fn list_supplement_plans(
     }
     let ids: Vec<String> = rows.iter().map(id_of).collect();
     audit(&mut tx, &caller.0, &perm, "read", "supplement_plan", &ids).await?;
-    let items = supplement_plans_out(&mut tx, &perm, &rows).await?;
+    let items = supplement_plans_out(&mut tx, &perm, &mut rows).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({ "items": items }))))
 }
@@ -638,7 +640,7 @@ async fn read_supplement_plan(
     if row["status"] == "provisional" {
         return Err(unknown("No such supplement plan."));
     }
-    let mut items = supplement_plans_out(&mut tx, &perm, &[row]).await?;
+    let mut items = supplement_plans_out(&mut tx, &perm, &mut [row]).await?;
     audit(&mut tx, &caller.0, &perm, "read", "supplement_plan", &[id.to_string()]).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(items.pop().unwrap_or(Value::Null))))
@@ -671,7 +673,7 @@ async fn add_supplement_plan(
     let row = cp::get_supplement_plan(&mut tx, committed.id)
         .await?
         .ok_or_else(|| unknown("No such supplement plan."))?;
-    let mut out = supplement_plans_out(&mut tx, &perm, &[row]).await?;
+    let mut out = supplement_plans_out(&mut tx, &perm, &mut [row]).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(out.pop().unwrap_or(Value::Null))))
 }
@@ -701,7 +703,7 @@ async fn correct_supplement_plan(
     let row = cp::get_supplement_plan(&mut tx, committed.id)
         .await?
         .ok_or_else(|| unknown("No such supplement plan."))?;
-    let mut out = supplement_plans_out(&mut tx, &perm, &[row]).await?;
+    let mut out = supplement_plans_out(&mut tx, &perm, &mut [row]).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(out.pop().unwrap_or(Value::Null))))
 }
@@ -733,7 +735,7 @@ async fn retract_supplement_plan(
     let row = cp::get_supplement_plan(&mut tx, id)
         .await?
         .ok_or_else(|| unknown("No such supplement plan."))?;
-    let mut out = supplement_plans_out(&mut tx, &perm, &[row]).await?;
+    let mut out = supplement_plans_out(&mut tx, &perm, &mut [row]).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(out.pop().unwrap_or(Value::Null))))
 }

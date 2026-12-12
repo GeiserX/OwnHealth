@@ -15,8 +15,10 @@ use serde_json::{Map, Value};
 use sqlx::{AssertSqlSafe, PgConnection, Row};
 use uuid::Uuid;
 
+use crate::access::Permission;
 use crate::error::{Error, Result};
 use crate::lifecycle::{self, VersionView};
+use crate::notes::{redact_hidden_successor_reasons, redact_supersedes};
 use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
 use crate::provenance::{SrcRef, ensure_src};
 use crate::pyjson;
@@ -485,6 +487,47 @@ pub async fn list_appointments(
 
 pub async fn appointment_history(conn: &mut PgConnection, appointment_id: Uuid) -> Result<Vec<Map<String, Value>>> {
     lifecycle::history(conn, APPOINTMENT_TABLE, appointment_id).await
+}
+
+/// A predecessor link and a correction reason are visible only to readers of the
+/// predecessor and successor, respectively. Apply the same checks as note history.
+pub async fn redact_history_edges(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    kind: CarePlanKind,
+    rows: &mut [Map<String, Value>],
+) -> Result<()> {
+    let mut links = Vec::with_capacity(rows.len());
+    let mut reasons = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let link: Option<Uuid> = serde_json::from_value(row["supersedes"].clone())?;
+        links.push(link);
+        if row["status"] == "superseded"
+            && let Some(reason) = row["status_reason"].as_str()
+        {
+            let id: Uuid = serde_json::from_value(row["id"].clone())?;
+            reasons.push((index, id, Some(reason.to_owned())));
+        }
+    }
+    redact_supersedes(conn, perm, kind.table(), links.iter_mut()).await?;
+    redact_hidden_successor_reasons(
+        conn,
+        perm,
+        kind.table(),
+        reasons.iter_mut().map(|(_, id, reason)| (*id, "superseded", reason)),
+    )
+    .await?;
+    for (row, link) in rows.iter_mut().zip(links) {
+        if link.is_none() {
+            row["supersedes"] = Value::Null;
+        }
+    }
+    for (index, _, reason) in reasons {
+        if reason.is_none() {
+            rows[index]["status_reason"] = Value::Null;
+        }
+    }
+    Ok(())
 }
 
 // -------------------------------------------------------- supplement plans --

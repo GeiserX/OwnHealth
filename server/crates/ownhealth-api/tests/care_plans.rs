@@ -792,3 +792,67 @@ async fn writers_without_read_records_cannot_link_or_see_links() -> R {
     }
     Ok(())
 }
+
+/// core-data-03: a correction reason belongs to the successor it explains, and a predecessor link names
+/// the version it points at. Neither may reach a reader who cannot open that version.
+#[tokio::test]
+async fn correction_history_hides_both_edges_of_a_sensitive_version() -> R {
+    let a = app().await?;
+    {
+        let mut c = a.rt.pool.acquire().await?;
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories, granted_by) \
+             values ($1, $2, 'viewer', array['read:records'], $3) \
+             on conflict (user_id, profile_id) do update set role = 'viewer', categories = array['read:records']",
+        )
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(a.family.user("alex"))
+        .execute(&mut *c)
+        .await?;
+    }
+    for (route, _, _, _, add, edit) in care_plan_cases() {
+        let path = format!("/profiles/alex/{route}");
+        let (st, v1) = post(&a, "alex", &path, add.clone()).await?;
+        assert_eq!(st, StatusCode::CREATED, "{v1}");
+        let v1_id = v1["id"].as_str().expect("id").to_string();
+        let mut private = edit.clone();
+        private["sensitivity"] = json!(["mental_health"]);
+        private["reason"] = json!("Synthetic private phrase QX17");
+        let (st, v2) = post(&a, "alex", &format!("{path}/{v1_id}/correct"), private).await?;
+        assert_eq!(st, StatusCode::CREATED, "{v2}");
+        let v2_id = v2["id"].as_str().expect("id").to_string();
+        let mut public = edit.clone();
+        public["sensitivity"] = json!([]);
+        public["reason"] = json!("Synthetic ordinary reason");
+        let (st, v3) = post(&a, "alex", &format!("{path}/{v2_id}/correct"), public).await?;
+        assert_eq!(st, StatusCode::CREATED, "{v3}");
+        let v3_id = v3["id"].as_str().expect("id").to_string();
+        // The writer can read every version, so the mutation answer keeps its link.
+        assert_eq!(v3["supersedes"], json!(v2_id), "{route}");
+
+        let (st, list) = get(&a, "sam", &format!("{path}?history=true")).await?;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let items = list["items"].as_array().expect("items");
+        assert!(!list.to_string().contains("QX17"), "{route}: {list}");
+        assert!(!list.to_string().contains(&v2_id), "{route}: {list}");
+        let by_id = |id: &str| items.iter().find(|i| i["id"] == json!(id)).cloned().expect("row");
+        assert_eq!(by_id(&v1_id)["status_reason"], Value::Null, "{route}");
+        assert_eq!(by_id(&v3_id)["supersedes"], Value::Null, "{route}");
+        for id in [&v1_id, &v3_id] {
+            let (st, one) = get(&a, "sam", &format!("{path}/{id}")).await?;
+            assert_eq!(st, StatusCode::OK, "{one}");
+            assert!(!one.to_string().contains("QX17"), "{route}: {one}");
+            assert!(!one.to_string().contains(&v2_id), "{route}: {one}");
+        }
+
+        // The owner still sees the whole chain.
+        let (_, owner) = get(&a, "alex", &format!("{path}?history=true")).await?;
+        let items = owner["items"].as_array().expect("items");
+        let v1_row = items.iter().find(|i| i["id"] == json!(v1_id)).expect("v1");
+        assert_eq!(v1_row["status_reason"], json!("Synthetic private phrase QX17"));
+        let v3_row = items.iter().find(|i| i["id"] == json!(v3_id)).expect("v3");
+        assert_eq!(v3_row["supersedes"], json!(v2_id));
+    }
+    Ok(())
+}
