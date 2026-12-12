@@ -13,7 +13,9 @@ Self::Encounter => &["reason_text", "class", "provider_name", "period_start", "p
 
 -- the keys only validate submitted JSON and bind the record name in the comparison query
 .any(|key| !["source", "kind", "lab", "fields", "record_id"].contains(&key.as_str()))
-"row_index": key_index, "id": input.record_id, "alias": alias, "day": day, "date": date, "label": label,
+"label": label, "doc": doc, "page": page,
+-- the preview shows the scoped record name. The src lookup checks only whether the page already cites it
+"select k.row_index, f.id, left(f.{label}::text, {cut}) as label,
 -- the issuer is used in the server comparison. Fact omits it from serialization and Page stays internal
 "d.provider_name",
 pub provider_name: Option<String>,
@@ -117,7 +119,7 @@ label: text("label").unwrap_or_default(),
 
 == ownhealth-core/src/dedup.rs
 -- compares labs to find a duplicate; never shown
-o.method, o.effective_at, o.printed_ref_range, o.interpretation, d.provider_name \
+d.provider_name \
 let their_lab: Option<String> = r.try_get("provider_name")?;
 
 == ownhealth-core/src/documents.rs
