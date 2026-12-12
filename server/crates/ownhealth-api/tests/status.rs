@@ -385,6 +385,13 @@ async fn visibility_status_calculators_ignore_exam_creatinine() -> R {
     let after = read().await.map_err(|_| anyhow::anyhow!("calculators refused"))?;
     assert!(!after.to_string().contains(&ids[2]));
     assert_eq!(after, before);
+    let both = e.token(&["read:labs", "read:vitals"]).await?;
+    let visible =
+        ownhealth_api::routes::calculators::calculators(&e.rt, &both, "alex", Some(common::as_of()), Some("en"))
+            .await
+            .map_err(|_| anyhow::anyhow!("calculators refused"))?;
+    assert!(visible.to_string().contains(&ids[2]));
+    assert_ne!(visible["calculators_hash"], after["calculators_hash"]);
     Ok(())
 }
 
