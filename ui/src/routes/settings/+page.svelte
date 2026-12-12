@@ -417,7 +417,7 @@
 					<div class="note">{t('grant_age_note')}</div>
 					<form use:appForm class="p2row" onsubmit={e => {e.preventDefault(); ageRequest = majority;}}>
 						<label>{t('grant_age')} ({hh.data.majority_min}–{hh.data.majority_max})
-							<input type="number" class="p2in" required min={hh.data.majority_min} max={hh.data.majority_max} disabled={busy || ageRequest !== undefined} placeholder={String(hh.data.age_of_majority)} bind:value={majority} />
+							<input autocomplete="off" type="number" class="p2in" required min={hh.data.majority_min} max={hh.data.majority_max} disabled={busy || ageRequest !== undefined} placeholder={String(hh.data.age_of_majority)} bind:value={majority} />
 						</label>
 						<button class="btn sm" disabled={busy || ageRequest !== undefined || majority === hh.data.age_of_majority}>{t('pid_save')}</button>
 					</form>

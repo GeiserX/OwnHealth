@@ -9,6 +9,7 @@
 	import type { ProfileSummary, Scope, TokenOut } from '#lib/api/types';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText, scopeText } from '#lib/components/pages1/util.svelte';
+	import { mcpLanguage, mcpOptions } from '#lib/i18n/langs';
 	import { t, i18n } from '#lib/i18n/index.svelte';
 	import { tokenProblem } from '#lib/logic/people';
 	import { withStepUp } from './stepup.svelte';
@@ -28,7 +29,7 @@
 		{ s: 'read:sensitive', tone: 'r' },
 		{ s: 'write:propose', tone: 'w' }
 	];
-	let lang = $state<'es' | 'en'>(i18n.lang === 'es' ? 'es' : 'en');
+	let lang = $state(mcpLanguage(i18n.lang));
 	let label = $state('Claude Code');
 	let chosen = $state<string[]>([]);
 	let preferred = $state('');
@@ -95,7 +96,7 @@
 	<DefaultProfile people={profiles} selection={chosen} bind:value={preferred} />
 	<label>{t('fm_lang')} · MCP
 		<select class="p2in" bind:value={lang}>
-			<option value="es">Español</option><option value="en">English</option>
+			{#each mcpOptions as language (language.code)}<option value={language.code}>{language.name}</option>{/each}
 		</select>
 	</label>
 	<fieldset class="fs col">

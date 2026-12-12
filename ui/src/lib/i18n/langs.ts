@@ -49,7 +49,10 @@ export function dirOf(lang: string): 'ltr' | 'rtl' {
 }
 
 /** The languages MCP speaks (`api_token.lang`), es and en whatever LANGS holds (server `MCP_LANGS`). */
-export type McpLang = 'es' | 'en';
+export const MCP_LANGS = ['es', 'en'] as const satisfies readonly Lang[];
+export type McpLang = (typeof MCP_LANGS)[number];
+export const mcpLanguage = (lang: string): McpLang => MCP_LANGS.find(code => code === lang) ?? MCP_LANGS[0];
+export const mcpOptions = LANGS.filter(l => MCP_LANGS.some(code => code === l.code));
 
 /** A server text in every registry language: `{ es, en }`. */
 export type Localized<T = string> = Record<Lang, T>;

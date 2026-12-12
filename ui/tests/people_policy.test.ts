@@ -1,5 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import * as languages from '../src/lib/i18n/langs.ts';
 import * as policy from '../src/lib/logic/grants.ts';
 import {readFileSync} from 'node:fs';
 
@@ -33,6 +34,10 @@ test('24 a default must belong to the selection and is never inferred for a grou
 	assert.equal(policy.defaultPerson(['a','b'],'b'),'b');
 	assert.equal(policy.defaultPerson(['a'],'b'),'a');
 	assert.equal(policy.defaultPerson(['a','b'],'c'),'');
+	const registry = readFileSync(new URL('../../server/crates/ownhealth-core/src/langs.rs', import.meta.url),'utf8');
+	const codes = registry.match(/pub const MCP_LANGS.*?= \[(.*?)\]/)![1];
+	assert.deepEqual(languages.mcpOptions.map(l => l.code),[...codes.matchAll(/"([a-z]+)"/g)].map(m => m[1]));
+	assert.equal(languages.mcpLanguage('fr'),languages.MCP_LANGS[0]);
 });
 test('29 hide conceals the current result without a persisted consent write',()=>{
 	assert.doesNotMatch(read('genome'),/onclick=\{\(\) => consent\(false\)\}/);
