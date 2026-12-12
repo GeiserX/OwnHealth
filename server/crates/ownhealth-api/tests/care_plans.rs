@@ -792,3 +792,45 @@ async fn writers_without_read_records_cannot_link_or_see_links() -> R {
     }
     Ok(())
 }
+
+/// An appointment that ends before it starts, or a supplement plan that ends before it begins, is
+/// refused with `date_range`, naming the end field and the start; on a correction too. The same day,
+/// or an end at the start time, saves.
+#[tokio::test]
+async fn a_care_plan_that_ends_before_it_starts_is_refused() -> R {
+    let a = app().await?;
+    for (uri, good, bad, end, start) in [
+        (
+            "/profiles/alex/appointments",
+            json!({"title": "Synthetic review", "starts_at": "2027-02-12T10:00:00+01:00", "ends_at": "2027-02-12T10:00:00+01:00"}),
+            json!({"title": "Synthetic review", "starts_at": "2027-02-12T10:00:00+01:00", "ends_at": "2027-02-12T09:00:00+01:00"}),
+            "ends_at",
+            "starts_at",
+        ),
+        (
+            "/profiles/alex/supplement-plans",
+            json!({"name": "Synthetic omega-3", "decision": "planned", "starts_on": "2027-01-15", "ends_on": "2027-01-15"}),
+            json!({"name": "Synthetic omega-3", "decision": "planned", "starts_on": "2027-01-15", "ends_on": "2027-01-14"}),
+            "ends_on",
+            "starts_on",
+        ),
+    ] {
+        let (st, refused) = post(&a, "alex", uri, bad.clone()).await?;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {refused}");
+        assert_eq!(refused["detail"]["code"], "date_range", "{uri}: {refused}");
+        assert_eq!(refused["detail"]["field"], end, "{uri}");
+        assert_eq!(refused["detail"]["start_field"], start, "{uri}");
+        let (st, saved) = post(&a, "alex", uri, good).await?;
+        assert_eq!(st, StatusCode::CREATED, "{uri}: {saved}");
+        let id = saved["id"].as_str().expect("id string");
+        let mut fix = bad;
+        fix["reason"] = json!("Synthetic typo");
+        let (st, refused) = post(&a, "alex", &format!("{uri}/{id}/correct"), fix).await?;
+        assert_eq!(
+            (st, &refused["detail"]["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("date_range")),
+            "{uri}: {refused}"
+        );
+    }
+    Ok(())
+}
