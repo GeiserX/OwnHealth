@@ -737,6 +737,13 @@ pub async fn export_profile<W: Write + Seek>(
              where n.profile_id = $1 and d.profile_id = $1 and s.profile_id = $1 and d.status = 'active' \
              order by q.note_id, q.position",
         ),
+        (
+            "note_source",
+            "select to_jsonb(c.*) from note_source c join note n on n.id = c.note_id \
+             join src s on s.id = c.src_id \
+             where n.profile_id = $1 and s.profile_id = $1 \
+             order by c.note_id, c.position",
+        ),
     ] {
         let path = format!("ownhealth/{table}.ndjson");
         w.touch(&path);
