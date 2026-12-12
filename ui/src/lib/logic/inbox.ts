@@ -402,10 +402,13 @@ export function proposalRows(item: { kind: string; payload: Record<string, unkno
 
 /**
  * The rows ticked at first: only usable rows the server found on the page and that are not already in the
- * record (a duplicate) or against a value already there (a conflict). The rest wait for a person.
+ * record (a duplicate) or against a value already there (a conflict), and whose number reads one way only
+ * (an ambiguous separator: "6.800" is 6.8 or 6800). The rest wait for a person.
  */
+const HELD_REASONS = new Set(['duplicate', 'conflict', 'ambiguous_separator']);
+
 export function proposalDefaultKeep(rows: ProposalRow[]): number[] {
-	const held = (r: ProposalRow) => r.problems.some((p) => p.reason === 'duplicate' || p.reason === 'conflict');
+	const held = (r: ProposalRow) => r.problems.some((p) => p.reason !== null && HELD_REASONS.has(p.reason));
 	return rows.filter((r) => r.usable && r.grounding === 'grounded' && !held(r)).map((r) => r.index);
 }
 

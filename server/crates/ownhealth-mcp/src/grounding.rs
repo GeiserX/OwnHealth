@@ -1,5 +1,5 @@
 //! Grounding for `propose` (ingestion.md 7.2, ROADMAP v0.2): a proposed value counts only where the
-//! agent says it is. It must sit on a line that prints one of the analyte's name words before it,
+//! agent says it is. The line must show the analyte's name words before the value,
 //! and, when the agent gives a `bbox`, also inside that box (`ownhealth_ocr::grounding`). A box never
 //! replaces the name: the same number printed under another analyte grounds nothing, however large
 //! the box, and neither does the right row outside the claimed box.
@@ -8,8 +8,19 @@ use ownhealth_ingest_pdf::Word;
 use ownhealth_ingest_pdf::classify::fold;
 use ownhealth_ocr::grounding::{Grounding, ground};
 
+/// Where a proposed value sits on the page, and whether the row there reads as proposed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Located {
+    /// The value's words, widened to the name words on its line.
+    pub bbox: [f64; 4],
+    /// None when the row on the page reads as proposed. Otherwise what differs: `name` (the line
+    /// misses a word of the proposed name: LDL against HDL), `comparator` (`<0,5` against 0.5) or
+    /// `unit` (mg/dL against mmol/L). The location stays, for a person to compare by hand.
+    pub mismatch: Option<&'static str>,
+}
+
 /// The box of `value` on this page's words, widened to the name words on its line; None when the
-/// page does not show it under that name, or not inside `near` when a box is claimed.
+/// page does not show it under that name as proposed, or not inside `near` when a box is claimed.
 pub fn ground_row(
     words: &[Word],
     name: &str,
@@ -17,9 +28,26 @@ pub fn ground_row(
     unit: Option<&str>,
     near: Option<[f64; 4]>,
 ) -> Option<[f64; 4]> {
+    locate_row(words, name, value, unit, near)
+        .filter(|l| l.mismatch.is_none())
+        .map(|l| l.bbox)
+}
+
+/// Locating a number is not verifying a result: this finds where `value` is printed on a line that
+/// names the analyte (inside `near` when a box is claimed), then checks that the row there reads as
+/// proposed. Every word of the proposed name is on the line before the value, the comparator is the
+/// same, and a unit printed beside the value is the proposed one. The best location wins: one that
+/// reads as proposed, then the one sharing the most name words.
+pub fn locate_row(
+    words: &[Word],
+    name: &str,
+    value: &str,
+    unit: Option<&str>,
+    near: Option<[f64; 4]>,
+) -> Option<Located> {
     let want = name_tokens(name);
     let named = |w: &&Word| w.hidden.is_none() && tokens(&w.text).iter().any(|t| want.contains(t));
-    let mut best: Option<([f64; 4], usize)> = None;
+    let mut best: Option<(Located, usize)> = None;
     for anchor in words.iter().filter(named) {
         // the rest of the anchor's line, to its right
         let mut rest = [anchor.bbox[2], anchor.bbox[1], f64::INFINITY, anchor.bbox[3]];
@@ -47,19 +75,108 @@ pub fn ground_row(
             .collect();
         seen.sort();
         seen.dedup();
-        if best.is_none_or(|(_, s)| seen.len() > s) {
-            let b = names.iter().fold(hit, |b, w| {
-                [
-                    b[0].min(w.bbox[0]),
-                    b[1].min(w.bbox[1]),
-                    b[2].max(w.bbox[2]),
-                    b[3].max(w.bbox[3]),
-                ]
-            });
-            best = Some((b, seen.len()));
+        let mismatch = if seen.len() < unique(&want) {
+            Some("name")
+        } else {
+            reads_as_proposed(words, &hit, value, unit)
+        };
+        let b = names.iter().fold(hit, |b, w| {
+            [
+                b[0].min(w.bbox[0]),
+                b[1].min(w.bbox[1]),
+                b[2].max(w.bbox[2]),
+                b[3].max(w.bbox[3]),
+            ]
+        });
+        let better = best.is_none_or(|(l, s)| (mismatch.is_none(), seen.len()) > (l.mismatch.is_none(), s));
+        if better {
+            best = Some((Located { bbox: b, mismatch }, seen.len()));
         }
     }
-    best.map(|(b, _)| b)
+    best.map(|(l, _)| l)
+}
+
+fn unique(tokens: &[String]) -> usize {
+    let mut t = tokens.to_vec();
+    t.sort();
+    t.dedup();
+    t.len()
+}
+
+/// The comparator a printed or proposed value starts with, spelled one way.
+fn comparator(text: &str) -> Option<&'static str> {
+    let t = text.trim();
+    [
+        ("<=", "<="),
+        (">=", ">="),
+        ("≤", "<="),
+        ("≥", ">="),
+        ("<", "<"),
+        (">", ">"),
+    ]
+    .into_iter()
+    .find(|(p, _)| t.starts_with(p))
+    .map(|(_, c)| c)
+}
+
+/// Whether the words at `hit` read as `value` and `unit`: None when they do, else what differs.
+fn reads_as_proposed(words: &[Word], hit: &[f64; 4], value: &str, unit: Option<&str>) -> Option<&'static str> {
+    let mut line: Vec<&Word> = words
+        .iter()
+        .filter(|w| w.hidden.is_none() && same_line(&w.bbox, hit))
+        .collect();
+    line.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+    let first = line.iter().position(|w| w.bbox[0] >= hit[0] - 0.01)?;
+    let printed = line[first];
+    // a comparator printed apart (`< 0,5`) sits just left of the value
+    let before = first
+        .checked_sub(1)
+        .map(|i| line[i])
+        .filter(|w| comparator(&w.text).is_some_and(|_| w.text.trim().chars().all(|c| "<>=≤≥".contains(c))));
+    let shown = before
+        .and_then(|w| comparator(&w.text))
+        .or_else(|| comparator(&printed.text));
+    if shown != comparator(value) {
+        return Some("comparator");
+    }
+    let unit = unit.map(str::trim).filter(|u| !u.is_empty())?;
+    let n = value.split_whitespace().count().max(1);
+    // the unit: glued after the number, or the next word on the line
+    let glued = printed.text.trim_start_matches(|c: char| "<>=≤≥+-~ ".contains(c));
+    let glued = glued.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
+    let next = line.get(first + n).map(|w| w.text.as_str());
+    let candidate = [glued, next.unwrap_or_default()]
+        .into_iter()
+        .map(str::trim)
+        .find(|t| looks_like_unit(t));
+    match candidate {
+        Some(printed_unit) if !same_unit(printed_unit, unit) => Some("unit"),
+        _ => None,
+    }
+}
+
+/// A printed word that names a unit, not a flag (`H`, `*`): it has a slash, a percent sign or a
+/// digit, or it reads as a unit of two letters or more.
+fn looks_like_unit(text: &str) -> bool {
+    !text.is_empty()
+        && (text.contains(['/', '%'])
+            || text.chars().any(|c| c.is_ascii_digit())
+            || (text.chars().count() >= 2 && ownhealth_normalize::to_ucum(text).is_some()))
+}
+
+/// Two spellings of one unit: the same UCUM code, or the same letters once folded.
+fn same_unit(a: &str, b: &str) -> bool {
+    let fold_unit = |s: &str| -> String {
+        fold(s)
+            .replace(['µ', 'μ'], "u")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    match (ownhealth_normalize::to_ucum(a), ownhealth_normalize::to_ucum(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => fold_unit(a) == fold_unit(b),
+    }
 }
 
 fn bbox_of(g: Grounding) -> Option<[f64; 4]> {
@@ -152,6 +269,67 @@ mod tests {
             ground_row(&p, "Glucosa", "92", Some("mg/dL"), whole_page),
             Some([56.0, 150.0, 360.0, 160.0])
         );
+    }
+
+    fn line(text: &[(&str, f64, f64)], y: f64) -> Vec<Word> {
+        text.iter().map(|(t, x0, x1)| w(t, *x0, y, *x1)).collect()
+    }
+
+    #[test]
+    fn a_shared_word_does_not_certify_another_analyte() {
+        let p = line(
+            &[
+                ("HDL", 56.0, 80.0),
+                ("cholesterol", 84.0, 140.0),
+                ("50", 300.0, 312.0),
+                ("mg/dL", 330.0, 360.0),
+            ],
+            150.0,
+        );
+        let at = locate_row(&p, "LDL cholesterol", "50", Some("mg/dL"), None).expect("printed 50");
+        // the location is kept for a person to compare, but it is not a match
+        assert_eq!(at.mismatch, Some("name"));
+        assert_eq!(ground_row(&p, "LDL cholesterol", "50", Some("mg/dL"), None), None);
+        assert!(ground_row(&p, "HDL cholesterol", "50", Some("mg/dL"), None).is_some());
+    }
+
+    #[test]
+    fn a_bound_is_not_a_measured_value() {
+        let p = line(&[("Glucosa", 56.0, 100.0), ("<0,5H", 300.0, 330.0)], 150.0);
+        let at = locate_row(&p, "Glucosa", "0.5", None, None).expect("printed bound");
+        assert_eq!(at.mismatch, Some("comparator"));
+        assert!(ground_row(&p, "Glucosa", "<0.5", None, None).is_some());
+        // a comparator printed apart counts the same
+        let apart = line(
+            &[("Glucosa", 56.0, 100.0), ("<", 290.0, 296.0), ("0,5", 300.0, 315.0)],
+            150.0,
+        );
+        let at = locate_row(&apart, "Glucosa", "0.5", None, None).expect("separate comparator");
+        assert_eq!(at.mismatch, Some("comparator"));
+        assert!(ground_row(&apart, "Glucosa", "<0,5", None, None).is_some());
+    }
+
+    #[test]
+    fn a_unit_printed_beside_the_value_must_be_the_proposed_one() {
+        let p = page();
+        let at = locate_row(&p, "Glucosa", "92", Some("mmol/L"), None).expect("printed 92");
+        assert_eq!(at.mismatch, Some("unit"));
+        // a localized decimal with the same unit in another spelling still matches
+        let cells = line(
+            &[
+                ("Leucocitos", 56.0, 110.0),
+                ("5,8", 300.0, 315.0),
+                ("x10^3/µL", 330.0, 370.0),
+            ],
+            166.0,
+        );
+        assert!(ground_row(&cells, "Leucocitos", "5.8", Some("10*3/uL"), None).is_some());
+        // a flag beside the value is no unit
+        let flagged = line(
+            &[("Glucosa", 56.0, 100.0), ("92", 300.0, 312.0), ("H", 316.0, 322.0)],
+            150.0,
+        );
+        assert!(ground_row(&flagged, "Glucosa", "92", Some("mg/dL"), None).is_some());
     }
 
     #[test]

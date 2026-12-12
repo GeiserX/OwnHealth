@@ -2051,6 +2051,24 @@
                     "minLength": 1,
                     "maxLength": 40
                   },
+                  "range": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 80,
+                    "description": "The lab's printed reference range, as printed (e.g. '70 - 100' or '< 200'). Left out: the stored range stays. null: the range is cleared."
+                  },
+                  "flag": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 10,
+                    "description": "The lab's printed flag beside the value (e.g. 'H', 'L', '*'). Left out: the stored flag stays. null: the flag is cleared."
+                  },
                   "note": {
                     "type": [
                       "string",

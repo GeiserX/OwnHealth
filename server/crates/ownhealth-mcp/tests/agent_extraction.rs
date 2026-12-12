@@ -710,3 +710,189 @@ async fn cr287_proposal_refresh_preserves_the_original_context() -> R {
     assert_eq!(item["context_src_ids"], json!([old_src, new_src]), "{item}");
     Ok(())
 }
+
+fn column(rows: &Value, key: &str) -> Vec<Value> {
+    rows.as_array()
+        .map(|a| a.iter().map(|r| r[key].clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Locating a number is not verifying a result: a line that shares one name word (HDL for LDL), a
+/// bound printed where a measured value is proposed, or another unit beside the value grounds
+/// nothing. The place is kept so a person can compare it, and the row starts unticked.
+#[tokio::test]
+async fn a_row_the_page_prints_differently_is_located_but_not_grounded() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(
+        &w,
+        doc,
+        &[
+            ("Colesterol", [56.0, 150.0, 110.0, 160.0]),
+            ("HDL", [114.0, 150.0, 135.0, 160.0]),
+            ("50", [300.0, 150.0, 312.0, 160.0]),
+            ("mg/dL", [330.0, 150.0, 360.0, 160.0]),
+            ("Ferritina", [56.0, 166.0, 100.0, 176.0]),
+            ("<0,5", [300.0, 166.0, 318.0, 176.0]),
+            ("ng/mL", [330.0, 166.0, 360.0, 176.0]),
+            ("Potasio", [56.0, 182.0, 96.0, 192.0]),
+            ("4,1", [300.0, 182.0, 315.0, 192.0]),
+            ("mmol/L", [330.0, 182.0, 365.0, 192.0]),
+        ],
+    )
+    .await?;
+    let c = w.connect_real(&w.token(extraction_token()).await?).await?;
+    let rows = json!([
+        {"name": "Colesterol LDL", "value": 50, "unit": "mg/dL", "date": "2026-11-03", "page": 1},
+        {"name": "Ferritina", "value": "0,5", "unit": "ng/mL", "date": "2026-11-03", "page": 1},
+        {"name": "Potasio", "value": "4,1", "unit": "mg/dL", "date": "2026-11-03", "page": 1},
+        // positive controls: the rows as printed
+        {"name": "Colesterol HDL", "value": 50, "unit": "mg/dL", "date": "2026-11-03", "page": 1},
+        {"name": "Ferritina", "value": "<0,5", "unit": "ng/mL", "date": "2026-11-03", "page": 1},
+        {"name": "Potasio", "value": "4.1", "unit": "mmol/l", "date": "2026-11-03", "page": 1},
+    ]);
+    let r = c
+        .call(
+            "propose",
+            json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": doc.to_string(), "rows": rows}}),
+        )
+        .await?;
+    assert!(!r.is_error, "{}", r.raw);
+    let shown = &r.sc["data"]["rows"];
+    assert_eq!(
+        column(shown, "grounded"),
+        [
+            json!(false),
+            json!(false),
+            json!(false),
+            json!(true),
+            json!(true),
+            json!(true)
+        ],
+        "{}",
+        r.sc
+    );
+    assert!(
+        column(shown, "bbox").iter().all(Value::is_array),
+        "every row keeps its place: {}",
+        r.sc
+    );
+    let it = review_item(&w, r.sc["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    let stored = &it["payload"]["rows"];
+    assert_eq!(
+        column(stored, "grounding"),
+        [
+            "ungrounded",
+            "ungrounded",
+            "ungrounded",
+            "grounded",
+            "grounded",
+            "grounded"
+        ]
+        .map(|s| json!(s))
+    );
+    for (i, what) in ["name", "comparator", "unit"].iter().enumerate() {
+        let detail = stored[i]["checks"]
+            .as_array()
+            .and_then(|cs| cs.iter().find(|c| c["name"] == "grounding"))
+            .map(|c| c["detail"].clone())
+            .unwrap_or_default();
+        assert!(
+            detail.as_str().is_some_and(|d| d.contains(&format!("another {what}"))),
+            "row {i}: {detail}"
+        );
+        assert!(stored[i]["bbox"].is_array(), "row {i} keeps its place");
+    }
+    Ok(())
+}
+
+/// A printed number is read with the report's separators, whatever language the reading token
+/// speaks: "6.800 /µL" in a Spanish report is 6800 for an English and a Spanish token alike. When
+/// the report's language is unknown, the row is held for a person and both readings are named.
+#[tokio::test]
+async fn a_count_is_read_with_the_report_separators_not_the_token_language() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(
+        &w,
+        doc,
+        &[
+            ("Leucocitos", [56.0, 166.0, 110.0, 176.0]),
+            ("6.800", [300.0, 166.0, 325.0, 176.0]),
+            ("/µL", [330.0, 166.0, 350.0, 176.0]),
+        ],
+    )
+    .await?;
+    let payload = json!({"doc_id": doc.to_string(), "rows": [
+        {"name": "Leucocitos", "value": "6.800", "unit": "/µL", "date": "2026-11-03", "page": 1}]});
+    let propose = |lang: &'static str| {
+        let w = &w;
+        let payload = payload.clone();
+        async move {
+            let c = w
+                .connect_real(
+                    &w.token(Tok {
+                        lang,
+                        ..extraction_token()
+                    })
+                    .await?,
+                )
+                .await?;
+            let r = c
+                .call(
+                    "propose",
+                    json!({"profile": "alex", "kind": "observations", "payload": payload}),
+                )
+                .await?;
+            assert!(!r.is_error, "{}", r.raw);
+            let it = review_item(w, r.sc["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+            anyhow::Ok((r.sc, it))
+        }
+    };
+
+    sqlx::query("update document set language = null where id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    let (shown, unknown) = propose("en").await?;
+    assert!(
+        strs(&unknown["reasons"]).contains(&"ambiguous_separator".to_string()),
+        "{unknown}"
+    );
+    assert!(
+        strs(&shown["data"]["rows"][0]["failed"]).contains(&"value".to_string()),
+        "{shown}"
+    );
+
+    sqlx::query("update document set language = 'es' where id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    let mut read = Vec::new();
+    for lang in ["en", "es"] {
+        let (shown, it) = propose(lang).await?;
+        assert!(
+            !strs(&it["reasons"]).contains(&"ambiguous_separator".to_string()),
+            "{lang}: {it}"
+        );
+        assert!(
+            shown["data"]["rows"][0]["read_as"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("6800 ")),
+            "{lang}: {shown}"
+        );
+        let id = uuid::Uuid::parse_str(it["id"].as_str().unwrap_or_default())?;
+        let mut conn = w.conn().await?;
+        let created = ownhealth_core::review::accept(&mut conn, id, w.user("alex"), None).await?;
+        let value: Option<rust_decimal::Decimal> =
+            sqlx::query_scalar("select value_num from observation where id = $1")
+                .bind(created[0])
+                .fetch_one(&mut *conn)
+                .await?;
+        read.push(value);
+    }
+    assert_eq!(read, [Some(6800.into()), Some(6800.into())]);
+    Ok(())
+}
