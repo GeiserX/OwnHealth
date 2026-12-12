@@ -65,6 +65,7 @@ impl From<Error> for ApiError {
             }
             Error::Upload(m) => ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_upload", m),
             Error::Invalid(m) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m),
+            Error::BadRequest(m) => ApiError::new(StatusCode::BAD_REQUEST, "bad_request", m),
             Error::WearableIngestDenied { .. } => {
                 ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e.to_string())
             }

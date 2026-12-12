@@ -1233,6 +1233,10 @@ pub async fn accept_proposal(
                     continue;
                 }
                 let obs = ObservationIn::from_json(obs_v.clone())?;
+                // judged again as it is stored, as every other writer and rederive judge it
+                let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
+                let none = ownhealth_core::observations::Edited::default();
+                let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, None, &none).await?;
                 let bbox: Option<[f64; 4]> = row
                     .get("bbox")
                     .filter(|b| crate::envelope::truthy(b))
@@ -1366,6 +1370,8 @@ fn accept_boxed<'c>(
 
 pub fn register() {
     register_accept_handler("agent_proposal", accept_boxed);
+    // the judge an accepted observation row runs through (lane A)
+    ownhealth_ingest_structured::register_judge();
 }
 
 #[cfg(test)]

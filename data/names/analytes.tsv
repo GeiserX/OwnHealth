@@ -160,3 +160,6 @@ sodium_blood	Natrium (Vollblut)	Sodium (sang total)	Sodi (sang)	Sodio (sangue in
 potassium_blood	Kalium (Vollblut)	Potassium (sang total)	Potassi (sang)	Potassio (sangue intero)	Potássio (sangue total)
 ana_hep2	Antinukleäre Antikörper (HEp-2-IFA)	Anticorps antinucléaires (IFI sur HEp-2)	Anticossos antinuclears (IFI en HEp-2)	Anticorpi antinucleo (IFI su HEp-2)	Anticorpos antinucleares (IFI em HEp-2)
 anoes	Leber- und Magenautoantikörper (ANOES)	Panel d’autoanticorps hépatiques et gastriques (ANOES)	Panell d'autoanticossos hepàtics i gàstrics (ANOES)	Pannello degli autoanticorpi epatici e gastrici (ANOES)	Painel de autoanticorpos hepáticos e gástricos (ANOES)
+ana_titre	Antinukleäre Antikörper (Titer)	Anticorps antinucléaires (titre)	Anticossos antinuclears (títol)	Anticorpi antinucleo (titolo)	Anticorpos antinucleares (título)
+rpr_titre	RPR-Titer	Titre RPR	Títol RPR	Titolo RPR	Título RPR
+aso_titre	Antistreptolysin-O-Titer (ASL)	Titre d'antistreptolysine O (ASLO)	Títol d'antiestreptolisina O (ASLO)	Titolo antistreptolisinico O (TAS)	Título de antiestreptolisina O (ASLO)

@@ -21,8 +21,8 @@ use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::lifecycle::VersionView;
 use ownhealth_core::observations::{
-    CommitOptions, EffectivePrecision, category_scope, commit_observation, correct_observation, get_observation,
-    get_observation_for_profile,
+    CommitOptions, EffectivePrecision, EffectiveTiming, category_scope, commit_observation, correct_observation,
+    get_observation, get_observation_for_profile,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
@@ -1346,7 +1346,9 @@ async fn manual_observation(
     } else {
         None
     };
-    let obs = match prepare_manual_observation(
+    // one timing judges the range and is stored, for a new entry and a correction alike
+    let timing = EffectiveTiming::new(effective_at, body.effective_precision);
+    let prepared = match prepare_manual_observation(
         &mut tx,
         &ManualBuildIn {
             profile_id: perm.profile.id,
@@ -1358,7 +1360,7 @@ async fn manual_observation(
             ref_low: body.ref_low,
             ref_high: body.ref_high,
             ref_text: body.ref_text.as_deref(),
-            effective_at,
+            timing,
             category: body.category.as_deref(),
             loinc: body.loinc.as_deref(),
             value_code: body.value_code.as_deref(),
@@ -1367,10 +1369,12 @@ async fn manual_observation(
     )
     .await
     {
-        Ok(obs) => obs,
+        Ok(prepared) => prepared,
         Err(ownhealth_core::Error::Invalid(msg)) => return Err(bad_input(&msg).into()),
         Err(e) => return Err(e.into()),
     };
+    let obs = prepared.observation;
+    let warnings = prepared.warnings;
     let src_in = SrcIn {
         profile_id: Some(perm.profile.id),
         label: Some("manual".into()),
@@ -1386,7 +1390,7 @@ async fn manual_observation(
                 );
             }
             let reason = body.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("corrected");
-            correct_observation(&mut tx, &previous, obs, &src, reason, user_id, body.effective_precision).await?
+            correct_observation(&mut tx, &previous, obs, &src, reason, user_id, &timing).await?
         }
         None => {
             // the same entry already stored exactly as typed (a result saved twice): cite this entry as
@@ -1420,9 +1424,9 @@ async fn manual_observation(
                         &src,
                         CommitOptions {
                             reviewed_by: Some(user_id),
-                            effective_precision: body.effective_precision,
                             ..CommitOptions::new("person")
-                        },
+                        }
+                        .with_timing(&timing),
                     )
                     .await?
                 }
@@ -1484,6 +1488,9 @@ async fn manual_observation(
         "alias_group": alias_group,
         "effective_at": pydantic_datetime_utc(&row.effective_at),
     });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
     if linked {
         // the stored observation, now with this entry as one more source: nothing new was created, so
         // the id is not this request's to undo

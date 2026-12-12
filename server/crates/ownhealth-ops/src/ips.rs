@@ -337,9 +337,39 @@ fn medication_concept(row: &Map<String, Value>) -> Value {
     Value::Object(concept)
 }
 
+/// The resource a row's source sent: rows stored from one panel share it.
+fn sent_resource(row: &Map<String, Value>) -> Option<&Value> {
+    row.get("source_fhir")
+        .filter(|v| v.is_object())
+        .or_else(|| row.get("fhir"))
+}
+
+/// Put `part` (`component<n>`, or "" for the panel's own value) of `from`, the panel as that part's
+/// row stored it, into the panel `into`: each row stores the panel with only its own part judged.
+fn take_part(into: &mut Map<String, Value>, from: &Value, part: &str) {
+    let judged = |k: &str| k.starts_with("value") || k == "interpretation" || k == "referenceRange";
+    if part.is_empty() {
+        into.retain(|k, _| !judged(k));
+        if let Value::Object(from) = from {
+            for (k, v) in from.iter().filter(|(k, _)| judged(k)) {
+                into.insert(k.clone(), v.clone());
+            }
+        }
+        return;
+    }
+    let Some(n) = part.strip_prefix("component").and_then(|n| n.parse::<usize>().ok()) else {
+        return;
+    };
+    if let (Some(Value::Array(to)), Some(c)) = (into.get_mut("component"), from["component"].get(n))
+        && n < to.len()
+    {
+        to[n] = c.clone();
+    }
+}
+
 /// A panel's parts the sheet shows (`component<n>`, or "" for the panel's own value): the others
 /// leave its stored FHIR. False when no value is left, so the panel has no entry.
-fn only_shown(fhir: &mut Map<String, Value>, parts: &[String]) -> bool {
+pub(crate) fn only_shown(fhir: &mut Map<String, Value>, parts: &[String]) -> bool {
     let Some(Value::Array(components)) = fhir.get_mut("component") else {
         return true; // one value, one row
     };
@@ -624,11 +654,12 @@ async fn read_in(
             .filter_map(|i| Uuid::parse_str(i).ok())
             .collect();
         let mut found_here = rows(&mut *conn, s.table, &ids).await?;
-        // a panel sent as one Observation is stored whole on each of its component rows: the first
-        // row the list shows carries it, the others are only words in the narrative. The panel keeps
-        // only the parts whose rows the list shows: a component rejected in review, or one the sheet
-        // does not list, is not sent
-        let mut panels: Vec<(usize, Vec<String>)> = Vec::new(); // (carrier row, shown parts)
+        // a panel sent as one Observation is stored on each of its component rows, with that row's
+        // own part judged: the rows are one panel when their source sent the same resource. The first
+        // row the list shows carries it, with each shown part as its own row judged it; the others
+        // are only words in the narrative. The panel keeps only the parts whose rows the list shows:
+        // a component rejected in review, or one the sheet does not list, is not sent
+        let mut panels: Vec<(usize, Vec<(usize, String)>)> = Vec::new(); // (carrier row, shown parts)
         for r in &list {
             let Some(i) = found_here
                 .iter()
@@ -636,7 +667,7 @@ async fn read_in(
             else {
                 continue;
             };
-            let Some(fhir @ Value::Object(_)) = found_here[i].get("fhir") else {
+            let Some(sent @ Value::Object(_)) = sent_resource(&found_here[i]) else {
                 continue;
             };
             // the importer's src: `<bundle>/Observation/<id>#component<n>`, no `#` for the panel's own value
@@ -648,19 +679,30 @@ async fn read_in(
                 .to_string();
             match panels
                 .iter_mut()
-                .find(|(c, _)| found_here[*c].get("fhir") == Some(fhir))
+                .find(|(c, _)| sent_resource(&found_here[*c]) == Some(sent))
             {
                 Some((_, parts)) => {
                     again.insert(st(r, "id").to_string());
-                    parts.push(part);
+                    parts.push((i, part));
                 }
-                None => panels.push((i, vec![part])),
+                None => panels.push((i, vec![(i, part)])),
             }
         }
         for (i, parts) in &panels {
+            let judged: Vec<(Value, &str)> = parts
+                .iter()
+                .filter(|(r, _)| r != i)
+                .filter_map(|(r, p)| Some((found_here[*r].get("fhir")?.clone(), p.as_str())))
+                .collect();
+            let names: Vec<String> = parts.iter().map(|(_, p)| p.clone()).collect();
             let row = &mut found_here[*i];
+            if let Some(Value::Object(fhir)) = row.get_mut("fhir") {
+                for (from, part) in &judged {
+                    take_part(fhir, from, part);
+                }
+            }
             if let Some(Value::Object(fhir)) = row.get_mut("fhir")
-                && !only_shown(fhir, parts)
+                && !only_shown(fhir, &names)
                 && let Some(id) = row.get("id").and_then(Value::as_str)
             {
                 again.insert(id.to_string());
@@ -856,6 +898,34 @@ mod tests {
         assert!(own.contains_key("valueQuantity") && !own.contains_key("component"));
         let Value::Object(mut none) = panel else { return };
         assert!(!only_shown(&mut none, &["component9".into()]));
+    }
+
+    /// Each row stores the panel with its own part judged; the carrier takes every part as its row
+    /// judged it.
+    #[test]
+    fn a_panel_takes_each_part_as_its_own_row_judged_it() {
+        let sent = json!({
+            "resourceType": "Observation",
+            "component": [{"code": {"text": "a"}}, {"code": {"text": "b"}}],
+        });
+        let Value::Object(mut carrier) = sent.clone() else {
+            return;
+        };
+        carrier["component"][0]["interpretation"] = json!([{"text": "H"}]);
+        let mut by_b = sent.clone();
+        by_b["component"][1]["interpretation"] = json!([{"text": "L"}]);
+        take_part(&mut carrier, &by_b, "component1");
+        assert_eq!(carrier["component"][0]["interpretation"], json!([{"text": "H"}]));
+        assert_eq!(carrier["component"][1]["interpretation"], json!([{"text": "L"}]));
+        // the panel's own value, judged by its row, replaces the carrier's
+        let own = json!({"resourceType": "Observation", "valueQuantity": {"value": 7},
+                         "interpretation": [{"text": "N"}]});
+        take_part(&mut carrier, &own, "");
+        assert_eq!(carrier["interpretation"], json!([{"text": "N"}]));
+        assert_eq!(carrier["valueQuantity"], json!({"value": 7}));
+        // a part the carrier does not have is left alone
+        take_part(&mut carrier, &by_b, "component9");
+        assert_eq!(carrier["component"].as_array().map(Vec::len), Some(2));
     }
 
     #[test]

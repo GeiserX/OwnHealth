@@ -304,11 +304,34 @@ async fn load_points(
             .unwrap_or_default();
         where_.push("(o.alias_group = any($4) or o.loinc = any($5))".into());
     }
+    // a dump restored from before migration 1394 (the basis) or 1395 (the resource as sent) is read
+    // as no basis and as the resource stored; the columns are named only where they exist, since
+    // reading them through the whole row costs more than the status's budget allows
+    let (has_basis, has_sent): (bool, bool) = sqlx::query_as(
+        "select exists(select 1 from pg_attribute where attrelid = 'observation'::regclass \
+                and attname = 'ref_basis' and not attisdropped), \
+                exists(select 1 from pg_attribute where attrelid = 'observation'::regclass \
+                and attname = 'source_fhir' and not attisdropped)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let basis = if has_basis {
+        "nullif(o.ref_basis, 'null')"
+    } else {
+        "null::jsonb"
+    };
+    let sent = if has_sent {
+        "coalesce(nullif(o.source_fhir, 'null'), o.fhir)"
+    } else {
+        "o.fhir"
+    };
     let sql = format!(
         "select o.id, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_cmp, o.value_canonical, o.unit_canonical, \
          o.printed_value, o.printed_unit, o.unit_ucum, o.printed_ref_range, o.ref_low, o.ref_high, \
+         {basis} as ref_basis, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
-         cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, d.provider_name as lab \
+         cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, s.import_ref, d.provider_name as lab, \
+         case when s.kind = 'fhir_import' then {sent} end as source_fhir \
          from observation o join src s on s.id = o.src_id left join document d on d.id = o.document_id \
          where {} order by o.effective_at, o.recorded_at, o.id",
         where_.join(" and ")
@@ -323,36 +346,65 @@ async fn load_points(
     let rows = q.fetch_all(&mut *conn).await?;
     let mut series: HashMap<String, Vec<Point>> = HashMap::new();
     let mut sensitive = 0;
+    let mut judge = ownhealth_normalize::BoundsJudge::default();
     for r in rows {
         if r.try_get::<bool, _>("sensitive")? {
             sensitive += 1;
             continue;
         }
-        let mut group: String = r.try_get("alias_group")?;
+        let alias_group: String = r.try_get("alias_group")?;
         let loinc: Option<String> = r.try_get("loinc")?;
-        if !pack.analytes.contains_key(&group)
-            && let Some(g) = loinc.as_ref().and_then(|l| pack.loinc_to_group.get(l))
-        {
-            group = g.clone();
-        }
+        let group = if pack.analytes.contains_key(&alias_group) {alias_group} else {
+            loinc.as_ref().and_then(|l| pack.loinc_to_group.get(l)).cloned().unwrap_or(alias_group)
+        };
         let printed: Option<String> = r.try_get("printed_flag")?;
-        let printed = printed.map(|p| p.trim().to_uppercase()).filter(|p| !p.is_empty());
         let interpretation: Option<String> = r.try_get("interpretation")?;
         let effective: DateTime<Utc> = r.try_get("effective_at")?;
+        // stored bounds that cannot judge the value (another scale, out of order) assess nothing
+        let basis: Option<sqlx::types::Json<ownhealth_normalize::RefBasis>> = r.try_get("ref_basis")?;
+        // the value's unit is read as its writer read it: the code a FHIR source (or its reviewer)
+        // gave, else the display
+        let unit: Option<String> = r.try_get("printed_unit")?;
+        let source_fhir: Option<Value> = r.try_get("source_fhir")?;
+        let unit_ucum: Option<String> = r.try_get("unit_ucum")?;
+        let import_ref: Option<String> = r.try_get("import_ref")?;
+        let source = ownhealth_normalize::value_ucum(
+            ownhealth_normalize::ValueSource::new(
+                source_fhir.is_some(),
+                source_fhir.as_ref(),
+                import_ref.as_deref(),
+                loinc.as_deref(),
+            ),
+            ownhealth_normalize::ReviewedUnit::Stored {
+                unit_ucum: unit_ucum.as_deref(),
+                display: unit.as_deref(),
+            },
+        );
+        let value_num: Option<Decimal> = r.try_get("value_num")?;
+        let (ref_low, ref_high): (Option<Decimal>, Option<Decimal>) = (r.try_get("ref_low")?, r.try_get("ref_high")?);
+        // numeric bounds assess a number only: a text result keeps received bounds as stored, and
+        // only an independent lab flag assesses it
+        let (ref_low, ref_high) = if value_num.is_some()
+            && judge.judge(ref_low, ref_high, basis.as_deref(), source.as_deref(), unit.as_deref())
+        {
+            (ref_low, ref_high)
+        } else {
+            (None, None)
+        };
         series.entry(group).or_default().push(Point {
             id: r.try_get("id")?,
             date: effective.date_naive(),
-            value: r.try_get("value_num")?,
+            value: value_num,
             comparator: r.try_get("value_cmp")?,
             canonical: r.try_get("value_canonical")?,
             canonical_unit: r.try_get("unit_canonical")?,
             printed_value: r.try_get("printed_value")?,
-            unit: r.try_get("printed_unit")?,
+            unit,
             unit_ucum: r.try_get("unit_ucum")?,
             ref_text: r.try_get("printed_ref_range")?,
-            ref_low: r.try_get("ref_low")?,
-            ref_high: r.try_get("ref_high")?,
-            flag: interpretation.filter(|s| !s.is_empty()).or(printed),
+            ref_low,
+            ref_high,
+            flag: interpretation.filter(|s| !s.is_empty()).or_else(||printed.map(|p|p.trim().to_uppercase()).filter(|s|!s.is_empty())),
             loinc,
             method: r.try_get("method")?,
             lab: r.try_get("lab")?,

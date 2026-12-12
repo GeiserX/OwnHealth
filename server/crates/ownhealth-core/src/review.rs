@@ -23,7 +23,10 @@ use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
 use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, observation_tail, reviewed_version};
-use crate::observations::{CommitOptions, ObservationIn, commit_observation, supersede_observation_with_options};
+use crate::observations::{
+    CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation,
+    supersede_observation_with_options,
+};
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
 
@@ -255,6 +258,9 @@ pub struct RouteFact<'a> {
     pub candidate_row_id: Option<Uuid>,
     /// Merged into the review payload.
     pub extra_payload: Option<Map<String, Value>>,
+    /// How the source dated the fact; it is committed, now or on accept, with exactly this. None
+    /// stores the observation's instant with the unspecified precision (the UTC date).
+    pub timing: Option<EffectiveTiming>,
 }
 
 impl<'a> RouteFact<'a> {
@@ -277,7 +283,35 @@ impl<'a> RouteFact<'a> {
             provisional: false,
             candidate_row_id: None,
             extra_payload: None,
+            timing: None,
         }
+    }
+
+    fn timing(&self) -> EffectiveTiming {
+        self.timing
+            .unwrap_or_else(|| EffectiveTiming::unspecified(self.observation.effective_at))
+    }
+}
+
+/// The review payload keys that carry a fact's timing to its accept.
+const PRECISION_KEY: &str = "effective_precision";
+const DATE_KEY: &str = "effective_date";
+
+/// The timing an accepted candidate is committed with: the one it was routed with, unless the
+/// reviewer edited the instant, which keeps the precision and dates the row by the new instant.
+fn payload_timing(payload: &Value, obs: &ObservationIn, instant_edited: bool) -> EffectiveTiming {
+    let precision = payload
+        .get(PRECISION_KEY)
+        .and_then(Value::as_str)
+        .and_then(EffectivePrecision::parse)
+        .unwrap_or_default();
+    let date = payload
+        .get(DATE_KEY)
+        .and_then(Value::as_str)
+        .and_then(|d| d.parse::<chrono::NaiveDate>().ok());
+    match (precision, date) {
+        (EffectivePrecision::Date, Some(date)) if !instant_edited => EffectiveTiming::date_only(obs.effective_at, date),
+        (precision, _) => EffectiveTiming::new(obs.effective_at, precision),
     }
 }
 
@@ -293,7 +327,8 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
             CommitOptions {
                 status,
                 ..CommitOptions::new("auto")
-            },
+            }
+            .with_timing(&f.timing()),
         )
         .await?;
         return Ok(RouteResult {
@@ -313,6 +348,13 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     payload.insert("row_conf".into(), json!(f.row_conf));
     payload.insert("why_not".into(), json!(decision.why_not));
     payload.insert("provisional".into(), json!(f.provisional));
+    let timing = f.timing();
+    if timing.precision() != EffectivePrecision::Unspecified {
+        payload.insert(PRECISION_KEY.into(), json!(timing.precision().as_str()));
+        if timing.precision() == EffectivePrecision::Date {
+            payload.insert(DATE_KEY.into(), json!(timing.stored_date().map(|d| d.to_string())));
+        }
+    }
     if let Some(extra) = f.extra_payload {
         payload.extend(extra);
     }
@@ -441,49 +483,17 @@ async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str) -> Result
     Ok(item)
 }
 
-/// Which parts of a FHIR Observation each column feeds (`fhir::observation` builds them).
-fn fhir_parts(column: &str) -> &'static [&'static str] {
-    const VALUE_X: &[&str] = &["valueQuantity", "valueCodeableConcept", "valueString"];
-    match column {
-        "value_num" | "value_cmp" | "value_code" | "value_text" | "printed_value" => VALUE_X,
-        "printed_unit" | "unit_ucum" => &["valueQuantity", "valueCodeableConcept", "valueString", "referenceRange"],
-        "ref_low" | "ref_high" | "printed_ref_range" => &["referenceRange"],
-        "loinc" | "printed_name" => &["code"],
-        "effective_at" => &["effectiveDateTime"],
-        "interpretation" => &["interpretation"],
-        "category" => &["category"],
-        _ => &[],
-    }
-}
-
-/// Keep a received resource, but rebuild the parts an edited column feeds, so the export never
-/// disagrees with the stored columns.
+/// Record on a received resource the parts an edited column feeds that the row's judgment does not
+/// decide (its value, code, category, effective time): the commit builds them from the edited row on
+/// the part of the resource the row's value came from (`fhir::stored_observation`), and the judged
+/// parts (`interpretation`, `referenceRange`, the quantity's unit and code) from the judged row,
+/// whatever was edited. The resource as sent is never changed: it is the row's `source_fhir`.
 fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> ObservationIn {
-    let Some(Value::Object(received)) = obs.fhir.clone() else {
-        return obs;
-    };
-    let parts: BTreeSet<&str> = edited.iter().flat_map(|c| fhir_parts(c).iter().copied()).collect();
-    if parts.is_empty() {
-        return obs;
+    let mut parts = crate::fhir::Rebuilt::default();
+    for column in edited {
+        parts.of_column(column);
     }
-    let built = crate::fhir::observation(
-        &ObservationIn {
-            fhir: None,
-            ..obs.clone()
-        },
-        "",
-        crate::observations::EffectivePrecision::Unspecified,
-    );
-    let mut resource: Map<String, Value> = received
-        .into_iter()
-        .filter(|(k, _)| !parts.contains(k.as_str()))
-        .collect();
-    for part in &parts {
-        if let Some(v) = built.get(*part) {
-            resource.insert((*part).to_string(), v.clone());
-        }
-    }
-    obs.fhir = Some(Value::Object(resource));
+    obs.fhir = obs.fhir.map(|received| received.rebuilding(parts));
     obs
 }
 
@@ -508,25 +518,16 @@ async fn accept_candidate(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    // The resource is what arrived; a reviewer edits columns, never the resource itself.
-    let edits: Map<String, Value> = edits
-        .and_then(Value::as_object)
-        .map(|m| {
-            m.iter()
-                .filter(|(k, _)| k.as_str() != "fhir")
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        })
+    // a reviewer changes only the columns `ObservationEdit` lists; the resource is what arrived
+    let edit = crate::observations::ObservationEdit::from_json(edits)?;
+    let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
+    let precision = payload
+        .get(PRECISION_KEY)
+        .and_then(Value::as_str)
+        .and_then(EffectivePrecision::parse)
         .unwrap_or_default();
-    let mut data = received.clone();
-    data.extend(edits.clone());
-    let obs = ObservationIn::from_json(Value::Object(data))?;
-    let edited: BTreeSet<String> = edits
-        .iter()
-        .filter(|(k, v)| received.get(k.as_str()) != Some(*v))
-        .map(|(k, _)| k.clone())
-        .collect();
-    let obs = reconcile_fhir(obs, &edited);
+    let (obs, edited, reread) = edit.apply(obs, precision)?;
+    let timing = payload_timing(payload, &obs, edited.contains("effective_at"));
     let mut src_json = payload
         .get("src")
         .and_then(Value::as_object)
@@ -566,13 +567,23 @@ async fn accept_candidate(
         Version::New => None,
         Version::Changed(old) => Some(old),
     };
+    // judged again as it is stored, with any reviewer edits: the range, flag and basis every other
+    // writer and rederive give it, reading the unit of the part of the resource its value came from
+    let received =
+        (src.kind == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src.import_ref.as_deref()));
+    let obs = crate::observations::judged(&mut *conn, obs, timing, received, &reread).await?;
+    // the edited value and code parts of the resource are built from the edited columns; the
+    // commit builds the flag, range, unit and date from the judged row, so the export never carries
+    // one the row does not store; the parts nobody edited stay as received
+    let obs = reconcile_fhir(obs, &edited);
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
     let options = CommitOptions {
         status: if provisional { "provisional" } else { "current" },
         reviewed_by: Some(user_id),
         ..CommitOptions::new("person")
-    };
+    }
+    .with_timing(&timing);
     let mut committed = None;
     if let Some(old) = previous {
         // A changed upstream version replaces the value it corrects; if that one left the current

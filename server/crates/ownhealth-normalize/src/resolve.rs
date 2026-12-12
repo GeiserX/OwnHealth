@@ -37,7 +37,7 @@ pub fn property_dims(prop: &str) -> Option<&'static [Dims]> {
         "ACnc" => &[u::D_IU_CONC, u::D_ARB_CONC],
         "CCnc" => &[u::D_CAT_CONC],
         "NCnc" => &[u::D_NUM_CONC],
-        "MFr" | "NFr" | "VFr" | "SFr" | "MRto" | "RelTime" | "SpGrav" | "DistWidth" => &[ZERO],
+        "MFr" | "NFr" | "VFr" | "SFr" | "MRto" | "RelTime" | "SpGrav" | "DistWidth" | "Titr" => &[ZERO],
         "Ratio" => &[ZERO, u::D_MASS_PER_MOL],
         "EntMass" => &[u::D_MASS],
         "EntMeanVol" | "Vol" => &[u::D_VOL],
@@ -119,6 +119,11 @@ re!(SUBSTANCE_FRACTION, r"mol/(?:[a-z]?)mol$");
 
 /// The unit's dimension matches the LOINC property. mmol/mol is a substance fraction (SFr) only.
 pub fn unit_fits(prop: &str, ucum: Option<&str>) -> bool {
+    if prop == "Titr" {
+        // a dilution has no unit or a dimensionless one; mmol/mol cancels to no dimension too but
+        // is a substance fraction, never a titre
+        return ucum.is_none() || (u::dims_of(ucum) == Some(ZERO) && !SUBSTANCE_FRACTION.is_match(ucum.unwrap_or("")));
+    }
     let Some(allowed) = property_dims(prop) else {
         return true;
     };
@@ -574,6 +579,15 @@ mod tests {
         assert_eq!(replace_printed_u("m[IU]/L", "[IU]"), "m[IU]/L");
         assert_eq!(replace_printed_u("kU/L", "[IU]"), "k[IU]/L");
         assert_eq!(replace_printed_u("xmU/L", "[IU]"), "xmU/L");
+    }
+
+    #[test]
+    fn a_titre_takes_no_unit_or_a_dimensionless_one_but_never_a_substance_fraction() {
+        assert!(unit_fits("Titr", None));
+        assert!(unit_fits("Titr", Some("1")));
+        assert!(!unit_fits("Titr", Some("mmol/mol")));
+        assert!(!unit_fits("Titr", Some("mol/mol")));
+        assert!(!unit_fits("Titr", Some("mg/dL")));
     }
 
     #[test]

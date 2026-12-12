@@ -1,0 +1,3 @@
+- Lab imports, approvals and corrections now use the result’s local date and the reference range’s original units. Historical ranges remain available as evidence when their units cannot be confirmed. Charts and reports omit incompatible bounds.
+- Each exported panel result keeps its own measurement time, range and flag. Reimporting separate components preserves both readings.
+- Added ANA, RPR and ASO titre codes. Approving a proposed lab result keeps the analyte shown for review.

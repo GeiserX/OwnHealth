@@ -360,7 +360,9 @@ mod tests {
                 printed_unit: Some(row.text("unit")),
                 printed_range: Some(row.text("ref_range")),
                 printed_flag: None,
-                effective_at: "2026-06-18T00:00:00+00:00".parse()?,
+                timing: ownhealth_core::observations::EffectiveTiming::unspecified(
+                    "2026-06-18T00:00:00+00:00".parse()?,
+                ),
                 lang: locale,
                 specimen: None,
                 provider: ext.template.as_ref().map(|t| t.provider_name.as_str()),

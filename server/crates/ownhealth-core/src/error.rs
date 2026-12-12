@@ -28,6 +28,10 @@ pub enum Error {
     /// A value that fails validation (the Python ValueError / pydantic error). HTTP 422.
     #[error("{0}")]
     Invalid(String),
+    /// A request that names a field the operation does not take (a review edit of a column a
+    /// reviewer may not set). HTTP 400 `bad_request`.
+    #[error("{0}")]
+    BadRequest(String),
     /// The provider policy rejects samples from this provider. HTTP 422.
     #[error("Wearable samples from provider {provider:?} are not allowed.")]
     WearableIngestDenied { provider: String },

@@ -65,6 +65,107 @@ impl EffectivePrecision {
     }
 }
 
+/// When a fact happened, exactly as a writer will store it: the instant with its offset, the
+/// precision, and for a date-only row the calendar date. `commit_observation` derives the stored
+/// `effective_date` from this value, and the normalizer judges reference bands on
+/// [`EffectiveTiming::calendar_date`], so a writer that holds one timing cannot judge one date and
+/// store another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveTiming {
+    at: DateTime<FixedOffset>,
+    precision: EffectivePrecision,
+    date: Option<NaiveDate>,
+}
+
+impl EffectiveTiming {
+    /// An exact instant: the stored date is the calendar date at the instant's own offset.
+    pub fn exact(at: DateTime<FixedOffset>) -> Self {
+        EffectiveTiming {
+            at,
+            precision: EffectivePrecision::Exact,
+            date: None,
+        }
+    }
+
+    /// A calendar date only, kept at `at` (writers use noon UTC of the date).
+    pub fn date_only(at: DateTime<FixedOffset>, date: NaiveDate) -> Self {
+        EffectiveTiming {
+            at,
+            precision: EffectivePrecision::Date,
+            date: Some(date),
+        }
+    }
+
+    /// Legacy and import precision: no calendar date is stored, so readers use the UTC date.
+    pub fn unspecified(at: DateTime<FixedOffset>) -> Self {
+        EffectiveTiming {
+            at,
+            precision: EffectivePrecision::Unspecified,
+            date: None,
+        }
+    }
+
+    /// `at` with `precision`; a date-only timing keeps the calendar date of `at` at its offset.
+    pub fn new(at: DateTime<FixedOffset>, precision: EffectivePrecision) -> Self {
+        match precision {
+            EffectivePrecision::Exact => Self::exact(at),
+            EffectivePrecision::Date => Self::date_only(at, at.date_naive()),
+            EffectivePrecision::Unspecified => Self::unspecified(at),
+        }
+    }
+
+    pub fn at(&self) -> DateTime<FixedOffset> {
+        self.at
+    }
+
+    pub fn precision(&self) -> EffectivePrecision {
+        self.precision
+    }
+
+    /// The `effective_date` column a commit with this timing writes.
+    pub fn stored_date(&self) -> Option<NaiveDate> {
+        match self.precision {
+            EffectivePrecision::Date => Some(self.date.unwrap_or_else(|| self.at.date_naive())),
+            EffectivePrecision::Exact => Some(self.at.date_naive()),
+            EffectivePrecision::Unspecified => None,
+        }
+    }
+
+    /// The calendar date every reader sees once this timing is stored (`Observation::local_date`).
+    pub fn calendar_date(&self) -> NaiveDate {
+        self.stored_date()
+            .unwrap_or_else(|| self.at.with_timezone(&Utc).date_naive())
+    }
+}
+
+/// Where a lab row's numeric reference bounds come from. It decides whether a band picked from the
+/// printed range may replace them and whether a text value keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoundsSource {
+    /// Sent by the source (FHIR `referenceRange.low/high`), or none sent. They are stored exactly as
+    /// received whatever the value is, never re-picked from the printed text, and they judge only a
+    /// number in their own unit when they are in order.
+    Received,
+    /// Typed by hand as a range on a hand-entry or agent form.
+    Typed,
+    /// Picked by us from the printed range. They follow the band the row is judged on, and a text
+    /// value carries none.
+    Printed,
+}
+
+/// What a lab row's reference range is read with, stored on the row so that every writer and
+/// rederive read it the same way: where its bounds come from, the unit the range and its bounds
+/// belong to (none when the row printed no unit), and the language its text is read in. A correction
+/// that keeps the range keeps its basis; a new range brings its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefBasis {
+    pub source: BoundsSource,
+    #[serde(default)]
+    pub unit: Option<String>,
+    pub lang: String,
+}
+
 fn laboratory() -> String {
     "laboratory".into()
 }
@@ -108,6 +209,9 @@ pub struct ObservationIn {
     pub ref_high: Option<Decimal>,
     #[serde(default)]
     pub ref_applies: Option<Value>,
+    /// What the reference range is read with ([`RefBasis`]); lane A sets it on every lab row it judges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_basis: Option<RefBasis>,
     #[serde(default)]
     pub specimen: Option<String>,
     // derived
@@ -134,9 +238,12 @@ pub struct ObservationIn {
     pub report_key: Option<String>,
     #[serde(default)]
     pub sensitivity: Vec<String>,
-    /// The received resource for imports; built from the columns otherwise.
+    /// The resource a structured source sent, as sent ([`crate::fhir::Received`]: a reviewer's
+    /// edits are recorded beside it); none for a row built from its columns. The stored resource is
+    /// built from it and the row (`fhir::stored_observation`), and it is kept as the row's
+    /// `source_fhir` exactly as sent.
     #[serde(default)]
-    pub fhir: Option<Value>,
+    pub fhir: Option<crate::fhir::Received>,
 }
 
 impl ObservationIn {
@@ -205,6 +312,10 @@ pub struct Observation {
     #[serde(serialize_with = "row::decimal")]
     pub ref_high: Option<Decimal>,
     pub ref_applies: Option<Value>,
+    /// What the reference range is read with; none on rows stored before migration 1394.
+    #[serde(skip_serializing)]
+    #[sqlx(default)]
+    pub ref_basis: Option<sqlx::types::Json<RefBasis>>,
     pub specimen: Option<String>,
     pub loinc: Option<String>,
     pub alias_group: String,
@@ -234,7 +345,15 @@ pub struct Observation {
     #[serde(serialize_with = "row::opt_ts")]
     pub superseded_at: Option<DateTime<Utc>>,
     pub sensitivity: Vec<String>,
+    /// The resource as exported: built from the row, or what a source sent with the parts the
+    /// row's judgment decides built from the row (`fhir::stored_observation`).
     pub fhir: Value,
+    /// The resource exactly as its source sent it, for a row from a structured source written
+    /// since migration 1395; none for a row built from its
+    /// columns. Read it through [`Observation::source_resource`].
+    #[serde(skip_serializing)]
+    #[sqlx(default)]
+    pub source_fhir: Option<Value>,
 }
 
 impl Observation {
@@ -258,6 +377,7 @@ impl Observation {
             ref_low: self.ref_low,
             ref_high: self.ref_high,
             ref_applies: self.ref_applies.clone(),
+            ref_basis: self.basis().cloned(),
             specimen: self.specimen.clone(),
             loinc: self.loinc.clone(),
             alias_group: self.alias_group.clone(),
@@ -279,6 +399,18 @@ impl Observation {
         EffectivePrecision::parse(&self.effective_precision).unwrap_or(EffectivePrecision::Unspecified)
     }
 
+    /// The stored [`RefBasis`], or none for a row stored before migration 1394.
+    pub fn basis(&self) -> Option<&RefBasis> {
+        self.ref_basis.as_ref().map(|b| &b.0)
+    }
+
+    /// The resource as its source sent it: `source_fhir`, else (a row stored before migration
+    /// 1395, whose `fhir` was stored as received) `fhir`. The source's UCUM code, language and
+    /// version identity are read from this, never from the exported resource.
+    pub fn source_resource(&self) -> &Value {
+        self.source_fhir.as_ref().unwrap_or(&self.fhir)
+    }
+
     /// The entered local calendar date when known, falling back to the UTC date of `effective_at`
     /// for legacy rows of unspecified precision.
     pub fn local_date(&self) -> NaiveDate {
@@ -296,6 +428,46 @@ impl Observation {
         Some(self.effective_at.with_timezone(&offset))
     }
 
+    /// Reconstruct `effective_at` so re-committing this row with `self.precision()` keeps its
+    /// exact instant and UTC offset unchanged. For `EffectivePrecision::Date` rows whose local
+    /// `effective_date` differs from `effective_at.date_naive()`, callers should also pass
+    /// `self.effective_date` via `CommitOptions::effective_date` to keep both instant and date.
+    pub fn preserved_effective_at(&self) -> DateTime<FixedOffset> {
+        match self.precision() {
+            EffectivePrecision::Exact => self
+                .effective_at_with_offset()
+                .unwrap_or_else(|| self.effective_at.fixed_offset()),
+            EffectivePrecision::Date | EffectivePrecision::Unspecified => self.effective_at.fixed_offset(),
+        }
+    }
+
+    /// This row's timing exactly as stored, so re-committing it keeps instant, offset and date.
+    pub fn timing(&self) -> EffectiveTiming {
+        let at = self.preserved_effective_at();
+        match self.precision() {
+            EffectivePrecision::Date => EffectiveTiming::date_only(at, self.local_date()),
+            EffectivePrecision::Exact => EffectiveTiming::exact(at),
+            EffectivePrecision::Unspecified => EffectiveTiming::unspecified(at),
+        }
+    }
+
+    /// The timing a correction stores when it keeps this row's precision and moves it to `at`. The
+    /// row's own instant keeps its stored date; any other instant is a new date. An exact row also
+    /// needs its own offset, because the offset decides its date. A date-only row stores no offset:
+    /// the same instant written at another offset is still the row's own date.
+    pub fn timing_at(&self, at: DateTime<FixedOffset>) -> EffectiveTiming {
+        let own = self.preserved_effective_at();
+        let same = match self.precision() {
+            EffectivePrecision::Exact => at == own && at.offset() == own.offset(),
+            EffectivePrecision::Date | EffectivePrecision::Unspecified => at == own,
+        };
+        if same {
+            self.timing()
+        } else {
+            EffectiveTiming::new(at, self.precision())
+        }
+    }
+
     /// Distinct deduplication key separating date-only, exact-time, and unspecified records.
     pub fn dedup_key(&self) -> &str {
         &self.effective_dedup_key
@@ -310,6 +482,9 @@ pub struct CommitOptions<'a> {
     pub reviewed_by: Option<Uuid>,
     pub supersedes: Option<Uuid>,
     pub effective_precision: EffectivePrecision,
+    /// Optional explicit local calendar date for `EffectivePrecision::Date` rows whose stored
+    /// `effective_at` instant falls on a different UTC calendar date.
+    pub effective_date: Option<NaiveDate>,
 }
 
 impl<'a> CommitOptions<'a> {
@@ -320,7 +495,332 @@ impl<'a> CommitOptions<'a> {
             reviewed_by: None,
             supersedes: None,
             effective_precision: EffectivePrecision::Unspecified,
+            effective_date: None,
         }
+    }
+
+    /// Store `timing`'s precision and calendar date. The observation's `effective_at` must be
+    /// `timing.at()`; writers that judged a range with `timing` commit with this.
+    pub fn with_timing(self, timing: &EffectiveTiming) -> Self {
+        CommitOptions {
+            effective_precision: timing.precision,
+            effective_date: timing.date,
+            ..self
+        }
+    }
+}
+
+/// What a reviewer changed on an accept, as the judge reads it: which inputs of the range and the
+/// unit are new. A row with nothing edited is judged on the basis it carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Edited {
+    /// The value's unit changed: its display unit, its UCUM code or both.
+    pub unit: bool,
+    /// The UCUM code the reviewer gave for the value, when they gave one.
+    pub ucum: Option<String>,
+    /// The printed range text changed (re-read as printed).
+    pub range: bool,
+    /// Numeric bounds were typed (stored as a typed range).
+    pub bounds: bool,
+    /// One bound was typed and the other kept. The judge refuses the pair when the kept bound's
+    /// unit is not on the value's scale, since it would be stored and judged in the value's unit.
+    pub kept_bound: Option<KeptBound>,
+    /// The date changed: a range a structured source sent for an age is picked again for it.
+    pub date: bool,
+}
+
+/// A stored bound a reviewer left beside one they typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptBound {
+    /// The kept bound is the upper one.
+    pub high: bool,
+    pub value: Decimal,
+    /// The unit of the basis it was read in (`Some(None)` for unitless bounds); none when the row
+    /// carries no basis (an item queued before migration 1394), so the judge reads it from the
+    /// range its source sent.
+    pub unit: Option<Option<String>>,
+}
+
+/// The columns of a lab row a reviewer may change when accepting it from the review queue or as an
+/// amended report: the value, its unit and UCUM code, the date and its offset, the printed range
+/// and typed bounds, the name and the analyte identity. Nothing else can be set: an unknown key,
+/// a derived or internal column (`ref_basis`, `ref_applies`, `interpretation`, `fhir`, `src`,
+/// ...) is refused with [`Error::BadRequest`]. Every accept applies it with [`ObservationEdit::apply`]
+/// and runs the result through [`judged`], the path a correction takes.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationEdit {
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_value: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::decimal")]
+    value_num: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    value_cmp: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    value_text: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    value_code: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_unit: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    unit_ucum: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_ref_range: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::decimal")]
+    ref_low: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "edit::decimal")]
+    ref_high: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_flag: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    effective_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    loinc: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    alias_group: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    method: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    specimen: Option<Option<String>>,
+}
+
+/// Deserializers that tell a key left out (`None`) from a key set to null (`Some(None)`).
+mod edit {
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer};
+
+    pub fn text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+        Option::<String>::deserialize(d).map(Some)
+    }
+
+    pub fn decimal<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Decimal>>, D::Error> {
+        crate::pyjson::opt_decimal::deserialize(d).map(Some)
+    }
+}
+
+/// One edited column: the new value when it differs from the one the item carries.
+fn changed<T: PartialEq + Clone>(edit: &Option<Option<T>>, current: &Option<T>) -> Option<Option<T>> {
+    edit.as_ref().filter(|new| *new != current).cloned()
+}
+
+/// A text column that cannot be cleared.
+fn required(name: &str, edit: &Option<Option<String>>, current: &str) -> Result<Option<String>> {
+    match edit {
+        None => Ok(None),
+        Some(None) => Err(Error::Invalid(format!("{name} cannot be empty."))),
+        Some(Some(v)) if v.trim().is_empty() => Err(Error::Invalid(format!("{name} cannot be empty."))),
+        Some(Some(v)) => Ok((v != current).then(|| v.clone())),
+    }
+}
+
+impl ObservationEdit {
+    /// Read an accept's `edits`. A key outside the struct is refused (HTTP 400); a value a column
+    /// it names cannot hold is an invalid edit (HTTP 422).
+    pub fn from_json(edits: Option<&Value>) -> Result<ObservationEdit> {
+        match edits {
+            None | Some(Value::Null) => Ok(ObservationEdit::default()),
+            Some(Value::Object(m)) => {
+                // the keys alone first (every column takes null), so an unknown key is told apart
+                // from a bad value whatever order they come in
+                let keys: Map<String, Value> = m.keys().map(|k| (k.clone(), Value::Null)).collect();
+                serde_json::from_value::<ObservationEdit>(Value::Object(keys))
+                    .map_err(|e| Error::BadRequest(e.to_string()))?;
+                serde_json::from_value(Value::Object(m.clone())).map_err(|e| Error::Invalid(e.to_string()))
+            }
+            Some(_) => Err(Error::BadRequest("edits must be an object".into())),
+        }
+    }
+
+    /// `obs` with the edits applied, the columns that changed (by name, as the FHIR resource is
+    /// rebuilt from them), and what the judge reads again. `precision` is the precision the row is
+    /// stored with: the same instant written at another offset is no edit of a date-only row, and
+    /// is an edit of an exact one (its offset decides its date).
+    ///
+    /// A UCUM code given without a display unit is the value's unit: it is stored as the display
+    /// unit too, so the row and rederive read one unit. Bounds typed by the reviewer are a typed
+    /// range; bounds out of order, or on a text value, are refused as on the form.
+    pub fn apply(
+        &self,
+        mut obs: ObservationIn,
+        precision: EffectivePrecision,
+    ) -> Result<(ObservationIn, std::collections::BTreeSet<String>, Edited)> {
+        let mut columns = std::collections::BTreeSet::new();
+        let mut mark = |c: &str| {
+            columns.insert(c.to_string());
+        };
+        if let Some(v) = required("printed_name", &self.printed_name, &obs.printed_name)? {
+            obs.printed_name = v;
+            mark("printed_name");
+        }
+        if let Some(v) = required("printed_value", &self.printed_value, &obs.printed_value)? {
+            obs.printed_value = v;
+            mark("printed_value");
+        }
+        macro_rules! column {
+            ($field:ident) => {
+                if let Some(v) = changed(&self.$field, &obs.$field) {
+                    obs.$field = v;
+                    mark(stringify!($field));
+                }
+            };
+        }
+        column!(value_num);
+        column!(value_cmp);
+        column!(value_text);
+        column!(value_code);
+        column!(printed_flag);
+        column!(loinc);
+        column!(method);
+        column!(specimen);
+        if let Some(v) = required("alias_group", &self.alias_group, &obs.alias_group)? {
+            obs.alias_group = v;
+            mark("alias_group");
+        }
+        if let Some(c) = &obs.value_cmp
+            && !COMPARATORS.contains(&c.as_str())
+        {
+            return Err(Error::Invalid(format!("value_cmp: unknown value {c:?}")));
+        }
+        // the date: the same instant is no edit, except an exact row's new offset
+        let mut date_edited = false;
+        if let Some(edit) = &self.effective_at {
+            let text = edit
+                .as_deref()
+                .ok_or_else(|| Error::Invalid("effective_at cannot be empty.".into()))?;
+            let at = pyjson::parse_datetime(text).map_err(|e| Error::Invalid(format!("effective_at: {e}")))?;
+            let same = match precision {
+                EffectivePrecision::Exact => at == obs.effective_at && at.offset() == obs.effective_at.offset(),
+                EffectivePrecision::Date | EffectivePrecision::Unspecified => at == obs.effective_at,
+            };
+            if !same {
+                obs.effective_at = at;
+                date_edited = true;
+                mark("effective_at");
+            }
+        }
+        let mut edited = Edited {
+            date: date_edited,
+            ..Edited::default()
+        };
+        // the unit: a code alone is the value's unit, so the display follows it
+        let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
+        let display = changed(&self.printed_unit, &obs.printed_unit);
+        if ucum.is_some() || display.is_some() {
+            edited.unit = true;
+            // the code the reviewer sent with the edit, changed or not: the judge checks the pair
+            // (a code it cannot read, or one on another scale than the display, is refused); a
+            // display edited with no code sent drops the old code, which named the old display
+            edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
+            obs.printed_unit = match (display, &ucum) {
+                (Some(d), _) => d,
+                (None, Some(code)) => code.clone(),
+                (None, None) => obs.printed_unit,
+            };
+            obs.unit_ucum = edited.ucum.clone();
+            mark("printed_unit");
+            mark("unit_ucum");
+        }
+        // the range: typed bounds are a typed range, a new text is read as printed
+        let range = changed(&self.printed_ref_range, &obs.printed_ref_range);
+        let low = changed(&self.ref_low, &obs.ref_low);
+        let high = changed(&self.ref_high, &obs.ref_high);
+        if low.is_some() || high.is_some() {
+            // a bound the reviewer sent is typed, also when they sent it unchanged; a bound they
+            // left out is kept, read in its basis's unit
+            let kept = match (self.ref_low.is_some(), self.ref_high.is_some()) {
+                (true, true) => None,
+                (false, _) => obs.ref_low.map(|v| (false, v)),
+                (_, false) => obs.ref_high.map(|v| (true, v)),
+            };
+            edited.kept_bound = kept.map(|(high, value)| KeptBound {
+                high,
+                value,
+                unit: obs.ref_basis.as_ref().map(|b| b.unit.clone()),
+            });
+            obs.ref_low = low.unwrap_or(obs.ref_low);
+            obs.ref_high = high.unwrap_or(obs.ref_high);
+            if let (Some(lo), Some(hi)) = (obs.ref_low, obs.ref_high)
+                && lo >= hi
+            {
+                return Err(Error::Invalid("Reference low is not lower than reference high.".into()));
+            }
+            if obs.value_num.is_none() && (obs.ref_low.is_some() || obs.ref_high.is_some()) {
+                return Err(Error::Invalid(
+                    "Numeric reference bounds require a numeric value.".into(),
+                ));
+            }
+            let written = match (obs.ref_low, obs.ref_high) {
+                (Some(lo), Some(hi)) => Some(format!("{lo} - {hi}")),
+                (None, Some(hi)) => Some(format!("≤ {hi}")),
+                (Some(lo), None) => Some(format!("≥ {lo}")),
+                (None, None) => None,
+            };
+            obs.printed_ref_range = match range {
+                Some(text) => text,
+                None => written,
+            };
+            edited.bounds = true;
+            mark("ref_low");
+            mark("ref_high");
+            mark("printed_ref_range");
+        } else if let Some(text) = range {
+            obs.printed_ref_range = text;
+            edited.range = true;
+            mark("printed_ref_range");
+        }
+        if edited.range || edited.bounds {
+            // a range read now: the bounds and applicability of the old reading go
+            if !edited.bounds {
+                obs.ref_low = None;
+                obs.ref_high = None;
+            }
+            obs.ref_applies = None;
+            obs.ref_basis = None;
+        }
+        Ok((obs, columns, edited))
+    }
+}
+
+/// Lane A's judge (see [`register_judge`]): the lab row as it will be stored with `timing`, with the
+/// reference range, flag and [`RefBasis`] rederive would give it. `received` is, for a row a FHIR
+/// source sent, the part of its resource the row's value came from (read from the row's
+/// `import_ref`, [`crate::fhir::ValuePart::of_import_ref`]), and none for a row from any other
+/// source; `edited` says which of its inputs a reviewer changed, so they are read again.
+pub type Judge = for<'c> fn(
+    &'c mut PgConnection,
+    ObservationIn,
+    EffectiveTiming,
+    Option<crate::fhir::ValuePart>,
+    &'c Edited,
+) -> futures::future::BoxFuture<'c, Result<ObservationIn>>;
+
+static JUDGE: std::sync::RwLock<Option<Judge>> = std::sync::RwLock::new(None);
+
+/// Install lane A's judge. Core commits rows it cannot judge itself (a review-queue accept, an
+/// amended report); it runs them through this before they are stored.
+pub fn register_judge(judge: Judge) {
+    if let Ok(mut j) = JUDGE.write() {
+        *j = Some(judge);
+    }
+}
+
+/// `obs` judged as it will be committed with `timing`: a lab row goes through lane A's judge, so a
+/// row committed from the review queue, with or without a reviewer's edits, is stored as every
+/// other writer and rederive store it. Without a judge installed, or for another category, `obs`
+/// is returned as it is.
+pub async fn judged(
+    conn: &mut PgConnection,
+    obs: ObservationIn,
+    timing: EffectiveTiming,
+    received: Option<crate::fhir::ValuePart>,
+    edited: &Edited,
+) -> Result<ObservationIn> {
+    let judge = JUDGE.read().ok().and_then(|j| *j);
+    match judge {
+        Some(judge) if obs.category == "laboratory" => judge(conn, obs, timing, received, edited).await,
+        _ => Ok(obs),
     }
 }
 
@@ -341,8 +841,16 @@ pub async fn commit_observation(
     if opts.status != "current" && opts.status != "provisional" {
         return Err(Error::Invalid(format!("status: unknown value {:?}", opts.status)));
     }
-    let (effective_date, effective_offset_minutes) = match opts.effective_precision {
-        EffectivePrecision::Date => (Some(obs.effective_at.date_naive()), None),
+    let timing = EffectiveTiming {
+        at: obs.effective_at,
+        precision: opts.effective_precision,
+        date: opts
+            .effective_date
+            .filter(|_| opts.effective_precision == EffectivePrecision::Date),
+    };
+    let effective_date = timing.stored_date();
+    let effective_offset_minutes = match opts.effective_precision {
+        EffectivePrecision::Date | EffectivePrecision::Unspecified => None,
         EffectivePrecision::Exact => {
             let offset_secs = obs.effective_at.offset().local_minus_utc();
             if offset_secs % 60 != 0 {
@@ -356,9 +864,8 @@ pub async fn commit_observation(
                     "effective_at offset must be between -14:00 and +14:00".into(),
                 ));
             }
-            (Some(obs.effective_at.date_naive()), Some(mins as i16))
+            Some(mins as i16)
         }
-        EffectivePrecision::Unspecified => (None, None),
     };
     let src = match src {
         SrcRef::New(s) if s.profile_id.is_none() => SrcRef::New(crate::provenance::SrcIn {
@@ -368,19 +875,33 @@ pub async fn commit_observation(
         other => other.clone(),
     };
     let src_id = ensure_src(&mut *conn, &src, Some(obs.profile_id)).await?;
-    let resource = obs
-        .fhir
-        .clone()
-        .unwrap_or_else(|| crate::fhir::observation(obs, opts.status, opts.effective_precision));
+    // the resource is derived from the row as judged: a received one keeps what it sent apart from
+    // the parts the row's judgment decides, which are built from the row; what arrived is kept as
+    // `source_fhir`, the evidence version identity and the source's UCUM code are read from
+    // the part of a received resource the row's value came from, as its importer named it
+    let part = match (&obs.fhir, &src) {
+        (None, _) => crate::fhir::ValuePart::Unknown,
+        (Some(_), SrcRef::New(s)) => crate::fhir::ValuePart::of_import_ref(s.import_ref.as_deref()),
+        (Some(_), SrcRef::Id(_)) => {
+            let import_ref: Option<String> = sqlx::query_scalar("select import_ref from src where id = $1")
+                .bind(&src_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten();
+            crate::fhir::ValuePart::of_import_ref(import_ref.as_deref())
+        }
+    };
+    let resource = crate::fhir::stored_observation(obs, opts.status, timing, part);
     let id: Uuid = sqlx::query_scalar(
         "insert into observation (profile_id, category, source_kind, printed_name, printed_value, printed_unit, \
          printed_ref_range, printed_flag, value_num, value_cmp, value_text, value_code, method, ref_low, ref_high, \
          ref_applies, specimen, loinc, alias_group, unit_ucum, value_canonical, unit_canonical, interpretation, \
          derivation_version, effective_at, effective_precision, effective_date, effective_offset_minutes, \
          document_id, candidate_row_id, report_key, sensitivity, src_id, \
-         accepted_by, status, reviewed_by, supersedes, fhir, reviewed_at) values ($1, $2, $3, $4, $5, $6, $7, $8, \
-         $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, \
-         $30, $31, $32, $33, $34, $35, $36, $37, $38, case when $36::uuid is null then null else now() end) returning id",
+         accepted_by, status, reviewed_by, supersedes, fhir, reviewed_at, ref_basis, source_fhir) values ($1, $2, $3, \
+         $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, \
+         $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, case when $36::uuid is null then null else now() \
+         end, $39, $40) returning id",
     )
     .bind(obs.profile_id)
     .bind(&obs.category)
@@ -420,6 +941,13 @@ pub async fn commit_observation(
     .bind(opts.reviewed_by)
     .bind(opts.supersedes)
     .bind(&resource)
+    .bind(obs.ref_basis.as_ref().map(sqlx::types::Json))
+    .bind(
+        obs.fhir
+            .as_ref()
+            .and_then(crate::fhir::Received::evidence)
+            .filter(|r| r.is_object()),
+    )
     .fetch_one(conn)
     .await?;
     Ok(Committed { id, src_id })
@@ -511,6 +1039,8 @@ pub async fn supersede_observation_with_options(
 
 /// Save a human or reviewed correction of a normalized measurement. Keep the original
 /// import and sensitivity attached even when the replacement has its own author and source.
+/// `timing` is the one the replacement was judged with; it is stored as given, so an explicit
+/// corrected date always wins and a caller that keeps the old date passes `previous.timing()`.
 pub async fn correct_observation(
     conn: &mut PgConnection,
     previous: &Observation,
@@ -518,8 +1048,9 @@ pub async fn correct_observation(
     source: &SrcRef,
     reason: &str,
     reviewer: Uuid,
-    precision: EffectivePrecision,
+    timing: &EffectiveTiming,
 ) -> Result<Committed> {
+    replacement.effective_at = timing.at;
     replacement.document_id = previous.document_id;
     replacement.candidate_row_id = previous.candidate_row_id;
     replacement.report_key.clone_from(&previous.report_key);
@@ -527,15 +1058,17 @@ pub async fn correct_observation(
     replacement.sensitivity.clone_from(&previous.sensitivity);
 
     let mut tx = sqlx::Connection::begin(conn).await?;
-    let saved = supersede_observation_with_precision(
+    let saved = supersede_observation_with_options(
         &mut tx,
         previous.id,
         &replacement,
         source,
-        "person",
         reason,
-        Some(reviewer),
-        precision,
+        &CommitOptions {
+            reviewed_by: Some(reviewer),
+            ..CommitOptions::new("person")
+        }
+        .with_timing(timing),
     )
     .await?;
     if previous.document_id.is_some() || !matches!(previous.source_kind.as_str(), "self_reported" | "agent_written") {
@@ -679,4 +1212,75 @@ pub async fn latest_per_group(
         .bind(category.filter(|c| !c.is_empty()))
         .fetch_all(conn)
         .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queued() -> ObservationIn {
+        ObservationIn::from_json(serde_json::json!({
+            "profile_id": "00000000-0000-0000-0000-000000000001",
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "120",
+            "printed_unit": "milligrams per deciliter",
+            "unit_ucum": "mg/dL",
+            "value_num": "120",
+            "alias_group": "glucose",
+            "derivation_version": "test",
+            "effective_at": "2026-12-07T12:00:00+00:00",
+        }))
+        .expect("observation")
+    }
+
+    /// A reviewer who fixes the display unit and sends the unchanged UCUM code with it keeps the
+    /// code: the judge checks the pair, and nothing is cleared behind the reviewer's back.
+    #[test]
+    fn a_display_edit_keeps_the_ucum_code_sent_with_it() {
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({
+            "printed_unit": "milligram per decilitre",
+            "unit_ucum": "mg/dL",
+        })))
+        .expect("edit");
+        let (obs, columns, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        assert_eq!(obs.printed_unit.as_deref(), Some("milligram per decilitre"));
+        assert_eq!(obs.unit_ucum.as_deref(), Some("mg/dL"));
+        assert!(edited.unit);
+        assert_eq!(edited.ucum.as_deref(), Some("mg/dL"));
+        assert!(columns.contains("printed_unit"));
+        // a display edited with no code sent drops the old code, which named the old display
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({"printed_unit": "mmol/L"}))).expect("edit");
+        let (obs, _, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        assert_eq!(obs.unit_ucum, None);
+        assert_eq!(edited.ucum, None);
+        // the same code resent with the same display is no edit at all
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({
+            "printed_unit": "milligrams per deciliter",
+            "unit_ucum": "mg/dL",
+        })))
+        .expect("edit");
+        let (obs, columns, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        assert!(!edited.unit && columns.is_empty());
+        assert_eq!(obs.unit_ucum.as_deref(), Some("mg/dL"));
+    }
+
+    /// An accept's edits name only columns a reviewer may change (HTTP 400 for any other key); a
+    /// value one of those columns cannot hold is an invalid edit (HTTP 422).
+    #[test]
+    fn a_bad_value_of_an_editable_column_is_invalid() {
+        let bad = ObservationEdit::from_json(Some(&serde_json::json!({"value_num": "not a number"})));
+        assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
+        let bad = ObservationEdit::from_json(Some(&serde_json::json!({"loinc": 7})));
+        assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
+        let unknown = ObservationEdit::from_json(Some(&serde_json::json!({"interpretation": "H"})));
+        assert!(matches!(unknown, Err(Error::BadRequest(_))), "{unknown:?}");
+        let mixed = ObservationEdit::from_json(Some(&serde_json::json!({"fhir": {}, "value_num": "x"})));
+        assert!(matches!(mixed, Err(Error::BadRequest(_))), "{mixed:?}");
+        assert!(matches!(
+            ObservationEdit::from_json(Some(&serde_json::json!([]))),
+            Err(Error::BadRequest(_))
+        ));
+    }
 }

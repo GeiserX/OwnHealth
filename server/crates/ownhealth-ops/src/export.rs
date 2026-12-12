@@ -394,6 +394,22 @@ pub async fn export_profile<W: Write + Seek>(
         Option<Uuid>,
         Option<Value>,
     );
+    // a FHIR panel is stored on each of its component rows, with only that row's own part judged:
+    // each row is exported with only its own part (`component<n>`, or "" for the panel's own value),
+    // so no part is exported twice with two judgments. The resource as sent stays in `source_fhir`
+    let parts: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "select distinct s.id::text, s.import_ref from observation o join src s on s.id = o.src_id \
+         where o.profile_id = $1 and s.kind = 'fhir_import' and s.import_ref is not null",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(src, import_ref)| {
+        let part = import_ref.rsplit_once('#').map_or("", |(_, p)| p).to_string();
+        (src, part)
+    })
+    .collect();
     for table in &fhir_tables {
         let q = if table == family::TABLE {
             // An edited review item generates a fresh snapshot while keeping the import provenance.
@@ -443,6 +459,11 @@ pub async fn export_profile<W: Write + Seek>(
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),
             };
+            if table == "observation"
+                && let Some(part) = src_id.as_ref().and_then(|s| parts.get(s))
+            {
+                crate::ips::only_shown(&mut res, std::slice::from_ref(part));
+            }
             if let Some(Json(conditions)) = family_conditions
                 && ancestor.is_none()
                 && !conditions.is_empty()
