@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { draftScope } from '#lib/logic/draft_scope';
 	import { appForm } from '#lib/actions/appForm';
 	// The check-a-drug box of the Medications screen (mockup #drug-check): gene × drug from OwnGenome
 	// findings, phenoconversion by current medicines, relevant labs and allergies, with CPIC guidance
@@ -23,8 +24,11 @@
 
 	const prof = $derived(currentProfile());
 	const drug = $derived(page.url.searchParams.get('drug') ?? '');
+	const searches = draftScope();
+	let submitted = $state<symbol>();
 	let query = $state('');
 	$effect(() => {
+		submitted = searches.open(prof?.id, drug);
 		query = drug;
 	});
 	const check = new Loader<DrugCheckView>();
@@ -48,7 +52,8 @@
 		const q = query.trim();
 		if (q) goto(`?drug=${encodeURIComponent(q)}`);
 	}
-	const c = $derived(drug ? check.data : null);
+	const matches = $derived(!!submitted && searches.current(submitted) && !!drug && query.trim() === drug.trim());
+	const c = $derived(matches ? check.data : null);
 	const unknown = $derived(check.error instanceof ApiError && check.error.code === 'drug_unknown');
 	const relTone = (r: string): 'watch' | 'info' | 'stale' => (r.startsWith('inhibitor') || r.startsWith('inducer') ? 'watch' : r === 'same_drug' ? 'info' : 'stale');
 	const EXAMPLES = ['clopidogrel', 'codeine', 'warfarin', 'simvastatin'];
@@ -75,9 +80,10 @@
 		{#if c.drug.cpic_drug_id}<span class="chip mono">{c.drug.cpic_drug_id}</span>{/if}
 		{#each c.drug.genes as gname (gname)}<span class="chip">{gname}</span>{/each}
 	{/if}
+	<button type="submit" class="btn sm" disabled={!query.trim()}>{t('med_check')}</button>
 </form>
 
-{#if !drug}
+{#if !matches}
 	<div class="card">
 		<div class="empty">
 			{t('i2_drug_empty')}
@@ -94,6 +100,7 @@
 {:else if check.loading && !c}
 	<div class="card"><div class="empty">{t('loading')}</div></div>
 {:else if c}
+	<h3>{c.drug.name}</h3>
 	<div class="drug">
 		<div class="grid" style="align-content:start">
 			{#each c.pgx as x (x.gene)}

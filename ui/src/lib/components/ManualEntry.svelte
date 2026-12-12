@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+	import DraftFields from '#lib/components/DraftFields.svelte';
 	import { appForm, fieldError } from '#lib/actions/appForm';
 	// Enter a value or a record by hand (observation, current medication, condition, allergy, vaccine, visit,
 	// procedure), or correct a record: a correction is stored as a new version with a reason, the old one stays.
@@ -272,7 +273,8 @@
 	}
 </script>
 
-<form use:appForm class="p2form" onsubmit={save} use:focusOnOpen={{ oncancel }} aria-label={stopping ? t('me_no_longer') : correcting ? t('me_correct') : t('me_add')}>
+<form use:appForm class="p2form" onsubmit={save} use:focusOnOpen={{ oncancel: busy && correcting ? undefined : oncancel }} aria-label={stopping ? t('me_no_longer') : correcting ? t('me_correct') : t('me_add')}>
+	<DraftFields locked={busy && !!correcting}>
 	{#if !correcting && kinds.length > 1}
 		<div class="seg" role="group" aria-label={t('me_kind')}>
 			{#each kinds as k (k)}<button type="button" class:on={k === kind} aria-pressed={k === kind} disabled={busy} onclick={() => pick(k)}>{kindName(k)}</button>{/each}
@@ -378,6 +380,7 @@
 		{#if saved && !correcting}<span class="dim" style="font-size:11.5px" aria-live="polite">{t('me_saved')}</span>{/if}
 	</div>
 	<div class="note">{t('me_note')}</div>
+	</DraftFields>
 </form>
 
 <style>

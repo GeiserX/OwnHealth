@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { draftScope } from '#lib/logic/draft_scope';
 	// An agent's observations proposal, row by row (agent-extraction.md 4): each value with its page, its
 	// grounding flag and the server's other checks. Rows found on the page and not already in the record
 	// start ticked; a duplicate, a conflict or a row not found there waits until the person has compared it with the page and ticks it. Accept writes only the
@@ -7,13 +8,16 @@
 	import { t } from '#lib/i18n/index.svelte';
 	import { proposalAcceptEdits, proposalDefaultKeep, type ProposalRow } from '#lib/logic/inbox';
 
+	import type { ReviewItem } from '#lib/api/types';
 	let {
+		item,
 		rows,
 		busy = false,
 		documentId = null,
 		onaccept,
 		onreject
 	}: {
+		item: ReviewItem;
 		rows: ProposalRow[];
 		busy?: boolean;
 		documentId?: string | null;
@@ -21,8 +25,13 @@
 		onreject: () => void;
 	} = $props();
 
+	const choices = draftScope();
+	let previous: symbol | undefined;
 	let kept = $state<number[]>([]);
 	$effect(() => {
+		const token = choices.open(item.profile_id, item.id, item.payload);
+		if (previous === token) return;
+		previous = token;
 		kept = proposalDefaultKeep(rows);
 	});
 	const edits = $derived(proposalAcceptEdits(rows, kept));

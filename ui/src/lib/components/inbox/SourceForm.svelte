@@ -1,9 +1,11 @@
 <script lang="ts">
+	import DraftFields from '#lib/components/DraftFields.svelte';
+	import { draftScope } from '#lib/logic/draft_scope';
 	import { appForm } from '#lib/actions/appForm';
 	// Add or edit one inbox: mailbox (IMAP), watched folder, Paperless-ngx, Health Auto Export, iOS
 	// Shortcut, Nightscout. Secrets go to the server once and are sealed there; they never come back,
 	// so editing leaves the field empty and an empty field keeps the stored one.
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { createInbox, updateInbox, type InboxSource, type SourceKind } from '#lib/api/inbox';
 	import type { ProfileSummary } from '#lib/api/types';
 	import { errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
@@ -29,14 +31,21 @@
 	let busy = $state(false);
 	const editing = $derived(source != null);
 
+	const session = draftScope();
+	onDestroy(() => session.close());
+	const drafts = new Map<SourceKind, SourceForm>();
 	function pick(kind: SourceKind) {
+		if (busy || kind === f.kind) return;
+		drafts.set(f.kind, f);
 		const keep = { label: f.label, profile_id: f.profile_id };
-		f = { ...emptyForm(kind), ...keep };
+		f = drafts.get(kind) ?? { ...emptyForm(kind), ...keep };
 		error = null;
 	}
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
+		if (busy) return;
+		const form = session.open(f.profile_id, source?.id ?? f.kind);
 		// An edit starts from the stored config, so keys set through the API (tag routing, backfill) stay.
 		const r = sourceBody(f, editing, source?.config);
 		if ('error' in r) {
@@ -48,7 +57,7 @@
 		try {
 			const { kind, ...patch } = r.body;
 			const saved = source ? await withStepUp(() => updateInbox(source.id, patch)) : await withStepUp(() => createInbox({ kind, ...patch }));
-			onsaved(saved);
+			if (session.current(form)) onsaved(saved);
 		} catch (err) {
 			error = { text: errText(err), raw: errRaw(err) };
 		} finally {
@@ -59,12 +68,16 @@
 	const profileRequired = $derived(PROFILE_KINDS.includes(f.kind));
 </script>
 
-<form use:appForm class="card p2form sf" onsubmit={submit} aria-labelledby="sf-h" use:focusOnOpen={{ oncancel }}>
+<form use:appForm class="card p2form sf" onsubmit={submit} aria-labelledby="sf-h" use:focusOnOpen={{ oncancel: busy ? undefined : oncancel }}>
+	<DraftFields locked={busy}>
 	<h3 id="sf-h">{editing ? tf('fu_edit_t', { label: source?.label ?? '' }) : t('fu_add_t')}<span class="r">{t('fu_add_r')}</span></h3>
 	{#if !editing}
 		<div class="kinds" role="radiogroup" aria-label={t('fu_kind')}>
 			{#each ADDABLE as k (k)}
-				<button type="button" class="chip" class:on={f.kind === k} role="radio" aria-checked={f.kind === k} onclick={() => pick(k)}>{t('fu_k_' + k)}</button>
+				<label class="chip" class:on={f.kind === k}>
+					<input type="radio" name="source-kind" value={k} checked={f.kind === k} onchange={() => pick(k)} />
+					{t('fu_k_' + k)}
+				</label>
 			{/each}
 		</div>
 	{/if}
@@ -146,6 +159,7 @@
 		<button type="button" class="btn" onclick={oncancel}>{t('i2_cancel')}</button>
 		<button type="submit" class="btn pri" disabled={busy}>{editing ? t('fu_save') : t('fu_add')}</button>
 	</div>
+	</DraftFields>
 </form>
 
 <style>

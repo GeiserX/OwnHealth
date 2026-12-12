@@ -1,4 +1,6 @@
 <script lang="ts">
+	import DraftFields from '#lib/components/DraftFields.svelte';
+	import { draftScope } from '#lib/logic/draft_scope';
 	import { appForm } from '#lib/actions/appForm';
 	// Mockup screen #due: the screenings and vaccines the profile country's guideline lists for this
 	// person's age and sex, and the rule pack's lab gaps, from GET /profiles/{p}/due
@@ -67,20 +69,18 @@
 	let date = $state('');
 	let busy = $state(false);
 	let error = $state<string | null>(null);
-	// each form opening gets a new number: a save that ends after the form was closed or opened again
-	// leaves the newer form and its draft alone
-	let formSeq = 0;
+	const formScope = draftScope();
 	// An open form belongs to the profile it was opened for: another profile closes it, so text typed
 	// for one person is never saved to another.
 	const profSlug = $derived(prof?.slug);
 	$effect(() => {
 		void profSlug;
-		formSeq++;
+		formScope.close();
 		open = null;
 		error = null;
 	});
 	function start(i: DueItem) {
-		formSeq++;
+		formScope.close();
 		open = open === i.key && panel === 'record' ? null : i.key;
 		panel = 'record';
 		name = i.record?.text ?? i.title ?? '';
@@ -91,16 +91,16 @@
 	async function save(e: SubmitEvent, i: DueItem) {
 		e.preventDefault();
 		if (!prof || !i.record || busy) return;
-		const form = formSeq;
+		const form = formScope.open(prof.slug, i.key, panel);
 		busy = true;
 		error = null;
 		try {
 			const body = i.record.kind === 'immunization' ? { vaccine: name.trim(), occurred: date || null } : { text: name.trim(), performed: date || null };
 			await createRecord(prof.slug, i.record.kind, body);
-			if (form === formSeq) open = null;
+			if (formScope.current(form)) open = null;
 			load();
 		} catch (err) {
-			if (form === formSeq) error = errText(err);
+			if (formScope.current(form)) error = errText(err);
 		} finally {
 			busy = false;
 		}
@@ -150,7 +150,7 @@
 		];
 	}
 	function startAct(i: DueItem) {
-		formSeq++;
+		formScope.close();
 		open = open === i.key && panel === 'act' ? null : i.key;
 		panel = 'act';
 		today = todayIso();
@@ -172,16 +172,16 @@
 			const [table, id] = evidence.split(':') as ['immunization' | 'procedure' | 'document', string];
 			body = { kind: 'done', evidence: { table, id }, reason: note };
 		}
-		const form = formSeq;
+		const form = formScope.open(prof.slug, i.key, panel);
 		busy = true;
 		error = null;
 		try {
 			await decideDue(prof.slug, i.key, body);
 			// a form opened meanwhile, for this item or another, stays open with its draft
-			if (form === formSeq) open = null;
+			if (formScope.current(form)) open = null;
 			load();
 		} catch (err) {
-			if (form === formSeq) error = errText(err);
+			if (formScope.current(form)) error = errText(err);
 		} finally {
 			busy = false;
 		}
@@ -309,15 +309,16 @@
 			{#if canWrite && !isHidden}
 				<span class="acts">
 					{#if i.record}
-						<button class="btn sm" type="button" aria-expanded={open === i.key && panel === 'record'} onclick={() => start(i)}>{t('due_record')}</button>
+						<button class="btn sm" type="button" aria-expanded={open === i.key && panel === 'record'} disabled={busy} onclick={() => start(i)}>{t('due_record')}</button>
 					{/if}
-					<button class="btn sm" type="button" title={t('due_act_t')} aria-expanded={open === i.key && panel === 'act'} onclick={() => startAct(i)}>{t('due_manage')}</button>
+					<button class="btn sm" type="button" title={t('due_act_t')} aria-expanded={open === i.key && panel === 'act'} disabled={busy} onclick={() => startAct(i)}>{t('due_manage')}</button>
 				</span>
 			{/if}
 		</div>
 	</div>
 	{#if open === i.key && panel === 'record' && i.record && !isHidden}
-		<form use:appForm class="p2form recform" onsubmit={(e) => save(e, i)} use:focusOnOpen={{ oncancel: () => (open = null) }} aria-label={t('due_record')}>
+		<form use:appForm class="p2form recform" onsubmit={(e) => save(e, i)} use:focusOnOpen={{ oncancel: busy ? undefined : () => (open = null) }} aria-label={t('due_record')}>
+	<DraftFields locked={busy}>
 			<div class="p2row">
 				<label style="flex:1;min-width:160px">{t(i.record.kind === 'immunization' ? 'due_f_vaccine' : 'due_f_procedure')}<input autocomplete="off" class="p2in" bind:value={name} required maxlength="200" /></label>
 				<label>{t('me_f_date')}<input class="p2in" type="date" bind:value={date} max={today} required /></label>
@@ -328,10 +329,12 @@
 				<button class="btn sm" type="button" onclick={() => (open = null)}>{t('i2_cancel')}</button>
 			</div>
 			<div class="note">{t('due_record_note')}</div>
+	</DraftFields>
 		</form>
 	{/if}
 	{#if open === i.key && panel === 'act' && !isHidden}
-		<form use:appForm class="p2form recform" onsubmit={(e) => saveAct(e, i)} use:focusOnOpen={{ oncancel: () => (open = null) }} aria-label="{t('due_act_t')} · {i.title ?? i.key}">
+		<form use:appForm class="p2form recform" onsubmit={(e) => saveAct(e, i)} use:focusOnOpen={{ oncancel: busy ? undefined : () => (open = null) }} aria-label="{t('due_act_t')} · {i.title ?? i.key}">
+	<DraftFields locked={busy}>
 			<div class="seg" role="group" aria-label={t('due_act_t')}>
 				{#each ACTS as a (a)}<button type="button" class:on={act === a} aria-pressed={act === a} onclick={() => ((act = a), (error = null))}>{t('due_' + a)}</button>{/each}
 			</div>
@@ -368,6 +371,7 @@
 				<button class="btn pri sm" type="submit" disabled={busy || !actReady}>{t('me_save')}</button>
 				<button class="btn sm" type="button" onclick={() => (open = null)}>{t('i2_cancel')}</button>
 			</div>
+	</DraftFields>
 		</form>
 	{/if}
 {/snippet}

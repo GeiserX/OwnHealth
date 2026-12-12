@@ -1,0 +1,1 @@
+- Drafts stay with their profile and record. Review choices survive refreshes, switching senders clears private fields, and changing a drug name hides the previous result. Inbox setup remembers each source type while the form is open.

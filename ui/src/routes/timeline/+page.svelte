@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { draftScope } from '#lib/logic/draft_scope';
 	// Timeline (mockup screen #timeline): dated events from GET /profiles/{p}/timeline (lane H), newest first,
 	// grouped by year, filterable by type and country, each with its source chip. Above the list, the bars lane
 	// (slice 6): one row per condition and per medicine, a segment per course; phones get it as a list.
@@ -40,6 +41,15 @@
 	const tl = new Loader<Timeline>();
 	let types = $state(new Set<Ty>());
 	let countries = $state(new Set<string>());
+	const filters = draftScope();
+	let previous: symbol | undefined;
+	$effect.pre(() => {
+		const token = filters.open(profile?.id, 'timeline');
+		if (token === previous) return;
+		previous = token;
+		types = new Set();
+		countries = new Set();
+	});
 
 	// one day for the drawn bars and the row names: the server names each medicine row on the day sent as as_of
 	const today = todayIso();

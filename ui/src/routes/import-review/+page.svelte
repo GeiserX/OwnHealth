@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { draftScope } from '#lib/logic/draft_scope';
 	// Mockup screen #import-review: inbox tiles, upload, and the split view (document page with the
 	// extracted rows boxed on the left, the rows waiting for a person on the right).
 	import '#lib/components/pages2/pages2.css';
@@ -89,7 +90,13 @@
 	let pageNo = $state(1);
 	let zoom = $state(1);
 	let checked = $state<Record<string, boolean>>({});
-	let rejectingDoc = $state(false);
+	const withdrawals = draftScope();
+	let withdrawal = $state<{ token: symbol; id: string; profile: string } | null>(null);
+	function armWithdrawal(id: string | null) {
+		withdrawals.close();
+		docReason = '';
+		withdrawal = id && prof ? { token: withdrawals.open(prof.id, id), id, profile: prof.id } : null;
+	}
 	let docReason = $state('');
 	// A photo or scanned PDF (pending_document): its values are typed in by hand, then the item closes.
 	let entering = $state<string | null>(null);
@@ -200,6 +207,8 @@
 	// The two-click "reject as duplicate" belongs to one document: another document starts unarmed.
 	$effect(() => {
 		void docId;
+		void prof?.id;
+		armWithdrawal(null);
 		confirmDup = false;
 	});
 	$effect(() => {
@@ -358,13 +367,16 @@
 	const acceptPicked = () => act(async () => { for (const id of picked) await acceptReview(id); });
 	const rowAct = (fn: () => Promise<unknown>) => act(fn, true);
 	async function rejectDoc() {
-		const id = docId;
-		if (!id) return;
+		const draft = withdrawal;
+		if (!draft || busy || draft.id !== docId || draft.profile !== prof?.id || !withdrawals.current(draft.token)) return;
+		const { id } = draft;
+		const reason = docReason.trim();
+		if (!reason) return;
 		const name = docName(id) || (doc.data ? plain(doc.data.filename) : '');
 		await act(async () => {
-			await retractDocument(id, docReason.trim());
-			rejectingDoc = false;
-			docReason = '';
+			await retractDocument(id, reason);
+			if (!withdrawals.current(draft.token)) return;
+			armWithdrawal(null);
 			await goto('?');
 			notice = tf('i2_doc_retracted', { name });
 		});
@@ -634,19 +646,19 @@
 					<!-- A document with nothing left to decide offers neither: there is nothing to accept or withdraw here. -->
 					{#if rows.length}
 						<button class="btn sm" onclick={() => docId && act(() => bulkAccept(docId, THRESHOLD))} disabled={busy || !bulkable} title="{t('i2_bulk_d')} (≥ {fmtNum(THRESHOLD, 2)})">{tf('i2_bulk', { n: bulkable })}</button>
-						<button class="btn sm no" onclick={() => (rejectingDoc = !rejectingDoc)} aria-expanded={rejectingDoc}>{t('i2_reject_doc')}</button>
+						<button class="btn sm no" disabled={busy} onclick={() => armWithdrawal(withdrawal ? null : docId)} aria-expanded={!!withdrawal}>{t('i2_reject_doc')}</button>
 					{/if}
 				</span>
 			</div>
-			{#if rejectingDoc && rows.length}
+			{#if withdrawal && withdrawal.id === docId && withdrawal.profile === prof?.id && rows.length}
 				<div class="rejdoc">
-					<input autocomplete="off" class="p2in" bind:value={docReason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
+					<input autocomplete="off" class="p2in" disabled={busy} bind:value={docReason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
 					<ConfirmRow
 						text={tf('i2_reject_doc_confirm', { name: docName(docId) || '—' })}
 						confirmLabel={t('i2_reject_doc')}
 						busy={busy || !docReason.trim()}
 						onconfirm={rejectDoc}
-						oncancel={() => (rejectingDoc = false)}
+						oncancel={() => armWithdrawal(null)}
 					/>
 				</div>
 			{/if}
@@ -698,7 +710,7 @@
 			{#each docProposals as p (p.item.id)}
 				<div class="prop" data-row={p.item.id}>
 					<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
-					<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
+					<ProposalRows item={p.item} rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
 					<AgentContext item={p.item} docName={docNameOf} />
 				</div>
 			{/each}
@@ -744,7 +756,7 @@
 								{#if it.kind === 'family_proposal'}<div class="dim" style="font-size:11.5px">{t('i2_fp_d')}</div>{/if}
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
-									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
+									<ProposalRows item={it} rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
 								{:else if isTransfer}
 									{#if transferFile}
 										<p style="overflow-wrap:anywhere">{plain(transferFile.filename)}{transferFormat ? ` · ${transferFormat}` : ''} · {fileSize(transferFile.bytes)}</p>

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { draftScope } from '#lib/logic/draft_scope';
 	import { appForm } from '#lib/actions/appForm';
 	// The allowlist of one mailbox: who may send, into which profile, and the PDF passwords tried on
 	// that sender's locked PDFs (only that sender's, never a global list). Adding a sender widens what
@@ -29,6 +30,16 @@
 	let error = $state<{ text: string; raw: string } | null>(null);
 	let nr = $state({ pattern: '', profile_id: '', trust_unauthenticated: false });
 	let pwFor = $state<string | null>(null);
+	const passwords = draftScope();
+	function openPassword(id: string | null) {
+		passwords.close();
+		pwFor = id;
+		pw = { password: '', label: '' };
+	}
+	$effect(() => {
+		void sourceId;
+		openPassword(null);
+	});
 	let pw = $state({ password: '', label: '' });
 	// A sender or a PDF password waiting for its second click: neither can be read back once gone.
 	let removing = $state<string | null>(null);
@@ -61,11 +72,12 @@
 	}
 	function savePw(e: SubmitEvent, ruleId: string) {
 		e.preventDefault();
+		if (busy || pwFor !== ruleId) return;
+		const draft = passwords.open(sourceId, ruleId);
 		const body = { password: pw.password, label: pw.label.trim() || null };
 		act(async () => {
 			await addPdfPassword(ruleId, body);
-			pw = { password: '', label: '' };
-			pwFor = null;
+			if (passwords.current(draft)) openPassword(null);
 		});
 	}
 	const profileName = (id: string) => profiles.find((p) => p.id === id)?.display_name ?? id.slice(0, 8);
@@ -100,7 +112,7 @@
 										{/if}</span
 									>
 								{/each}
-								<button class="btn sm" onclick={() => (pwFor = pwFor === r.id ? null : r.id)} aria-expanded={pwFor === r.id}>{t('fu_pw_add')}</button>
+								<button class="btn sm" onclick={() => openPassword(pwFor === r.id ? null : r.id)} aria-expanded={pwFor === r.id}>{t('fu_pw_add')}</button>
 							</td>
 							<td style="text-align:right;white-space:nowrap">
 								{#if removing === r.id}
@@ -121,8 +133,8 @@
 							<tr>
 								<td colspan="5">
 									<form use:appForm class="p2row" onsubmit={(e) => savePw(e, r.id)}>
-										<input class="p2in mono" type="password" bind:value={pw.password} required autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" placeholder={t('fu_pw')} aria-label={t('fu_pw')} />
-										<input autocomplete="off" class="p2in" bind:value={pw.label} maxlength="60" placeholder={t('fu_pw_label')} aria-label={t('fu_pw_label')} />
+										<input class="p2in mono" type="password" disabled={busy} bind:value={pw.password} required autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" placeholder={t('fu_pw')} aria-label={t('fu_pw')} />
+										<input autocomplete="off" class="p2in" disabled={busy} bind:value={pw.label} maxlength="60" placeholder={t('fu_pw_label')} aria-label={t('fu_pw_label')} />
 										<button class="btn sm pri" type="submit" disabled={busy}>{t('fu_pw_save')}</button>
 										<span class="dim" style="font-size:11px">🔒 {t('fu_pw_d')}</span>
 									</form>
