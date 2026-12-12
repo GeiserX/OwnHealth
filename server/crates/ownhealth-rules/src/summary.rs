@@ -25,14 +25,14 @@ use std::sync::OnceLock;
 use chrono::NaiveDate;
 use ownhealth_core::access::{Principal, Scopes};
 use ownhealth_core::issuer::{DocIssuer, src_label_shown};
-use ownhealth_core::records::list_records;
+use ownhealth_core::records::{list_records, procedure_completed};
 use ownhealth_core::{Error, Result};
 use ownhealth_genome::{FindingsQuery, Gate};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::engine::{Point, date_of, iso, str_of};
+use crate::engine::{ConditionState, Point, condition_state, date_of, iso, str_of};
 use crate::glance::actionable_phenotype;
 use crate::num;
 use crate::pack::{Pack, load_pack, text, truthy};
@@ -214,6 +214,17 @@ fn label(l: &Map<String, Value>, key: &str) -> String {
     l.get(key).and_then(Value::as_str).unwrap_or(key).to_string()
 }
 
+/// Older imports defaulted to confirmed even without a verification code. Check the received
+/// AllergyIntolerance before repeating that claim. Rows without a resource keep their column.
+fn source_confirms_allergy(m: &Map<String, Value>) -> bool {
+    let Some(resource) = m.get("fhir").filter(|r| r["resourceType"] == "AllergyIntolerance") else {
+        return true;
+    };
+    resource["verificationStatus"]["coding"]
+        .as_array()
+        .is_some_and(|codes| codes.iter().any(|coding| coding["code"] == "confirmed"))
+}
+
 /// "suspected, not confirmed" for a diagnosis or an allergy whose verification is one of `codes`, so a
 /// sheet never prints a suspicion like a confirmed one; null otherwise.
 fn unconfirmed(m: &Map<String, Value>, codes: &[&str], l: &Map<String, Value>) -> Value {
@@ -223,14 +234,14 @@ fn unconfirmed(m: &Map<String, Value>, codes: &[&str], l: &Map<String, Value>) -
     }
 }
 
-fn past_condition_status(c: &Map<String, Value>, labels: &Map<String, Value>) -> Option<String> {
-    match str_of(c, "clinical_status")? {
-        "resolved" => Some(match date_of(c, "abatement") {
-            Some(day) => fill(&label(labels, "past_condition.resolved_on"), &[("date", iso(day))]),
-            None => label(labels, "past_condition.resolved"),
-        }),
-        status @ ("inactive" | "remission") => Some(label(labels, &format!("past_condition.{status}"))),
-        _ => None,
+/// The label of a condition that is past on `day` (`condition_state`): its end date when it has one.
+fn past_condition_status(c: &Map<String, Value>, day: NaiveDate, labels: &Map<String, Value>) -> String {
+    if let Some(end) = date_of(c, "abatement").filter(|end| *end <= day) {
+        return fill(&label(labels, "past_condition.resolved_on"), &[("date", iso(end))]);
+    }
+    match str_of(c, "clinical_status") {
+        Some(status @ ("inactive" | "remission")) => label(labels, &format!("past_condition.{status}")),
+        _ => label(labels, "past_condition.resolved"),
     }
 }
 
@@ -814,20 +825,15 @@ pub async fn read_for(
             })
             .collect();
         for c in list_records(&mut *conn, "condition", profile_id, None, false).await? {
-            if matches!(str_of(&c, "verification_status"), Some("refuted" | "entered-in-error"))
-                || ["onset", "effective_at", "abatement"]
-                    .iter()
-                    .any(|key| date_of(&c, key).is_some_and(|day| day > opts.as_of))
-            {
+            if condition_state(&c, opts.as_of) != Some(ConditionState::Past) {
                 continue;
             }
-            if let Some(status) = past_condition_status(&c, &l) {
-                past_conditions.push(json!({
-                    "id": c.get("id"), "name": s(&c, "text"), "since": s(&c, "onset"),
-                    "status": status, "verification": unconfirmed(&c, &["provisional", "unconfirmed", "differential"], &l),
-                    "src": s(&c, "src_id"),
-                }));
-            }
+            past_conditions.push(json!({
+                "id": c.get("id"), "name": s(&c, "text"), "since": s(&c, "onset"),
+                "status": past_condition_status(&c, opts.as_of, &l),
+                "verification": unconfirmed(&c, &["provisional", "unconfirmed", "differential"], &l),
+                "src": s(&c, "src_id"),
+            }));
         }
         for a in list_records(&mut *conn, "allergy", profile_id, None, false).await? {
             // the sheet's date: an allergy recorded as starting later is not on it yet
@@ -841,7 +847,9 @@ pub async fn read_for(
                     "id": a.get("id"),
                     "substance": s(&a, "substance"),
                     "criticality": crit,
-                    "verification": if str_of(&a, "verification_status") == Some("confirmed") {
+                    "verification": if str_of(&a, "verification_status") == Some("confirmed")
+                        && source_confirms_allergy(&a)
+                    {
                         json!(label(&l, "allergy_confirmed"))
                     } else {
                         unconfirmed(&a, &["unconfirmed", "presumed"], &l)
@@ -886,7 +894,7 @@ pub async fn read_for(
             })
             .collect();
         let mut done = list_records(&mut *conn, "procedure", profile_id, None, false).await?;
-        done.retain(|p| date_of(p, "performed").is_none_or(|d| d <= opts.as_of));
+        done.retain(|p| procedure_completed(p) && date_of(p, "performed").is_none_or(|d| d <= opts.as_of));
         done.sort_by_key(|p| std::cmp::Reverse(date_of(p, "performed")));
         procedures = done
             .iter()

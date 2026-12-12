@@ -43,8 +43,8 @@ fn active() -> String {
 fn provisional() -> String {
     "provisional".into()
 }
-fn confirmed() -> String {
-    "confirmed".into()
+fn unconfirmed() -> String {
+    "unconfirmed".into()
 }
 fn medication() -> String {
     "medication".into()
@@ -183,7 +183,8 @@ pub struct AllergyIn {
     pub reaction_text: Option<String>,
     #[serde(default = "active")]
     pub clinical_status: String,
-    #[serde(default = "confirmed")]
+    /// An omitted verification asserts nothing: unconfirmed.
+    #[serde(default = "unconfirmed")]
     pub verification_status: String,
 }
 
@@ -840,8 +841,39 @@ fn date_of(row: &Map<String, Value>, key: &str) -> Option<NaiveDate> {
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
 }
 
-/// Medications taken on a date: med_status active, or started <= on < stopped.
-/// `on` defaults to the date of `as_of`, else today (UTC). `kind`: medication | supplement.
+/// Whether a procedure was done: a received Procedure counts only when its source says completed
+/// (not in preparation, in progress, stopped, unknown or without a status). One made here is.
+pub fn procedure_completed(r: &Map<String, Value>) -> bool {
+    match r.get("fhir").and_then(Value::as_object) {
+        Some(f) if f.get("resourceType").and_then(Value::as_str) == Some("Procedure") => {
+            f.get("status").and_then(Value::as_str) == Some("completed")
+        }
+        _ => true,
+    }
+}
+
+/// [`procedure_completed`] as a condition on the `procedure` table.
+pub const PROCEDURE_COMPLETED_SQL: &str =
+    "(fhir->>'resourceType' is distinct from 'Procedure' or fhir->>'status' = 'completed')";
+
+/// A medicine its source only plans: a statement of intended use, or a request that is a plan,
+/// proposal, directive or option rather than an order. It stays on the record, never among the
+/// medicines taken, until someone records it as taken.
+fn only_intended(r: &Map<String, Value>) -> bool {
+    let Some(fhir) = r.get("fhir").and_then(Value::as_object) else {
+        return false;
+    };
+    let field = |k: &str| fhir.get(k).and_then(Value::as_str);
+    match field("resourceType") {
+        Some("MedicationStatement") => field("status") == Some("intended"),
+        Some("MedicationRequest") => matches!(field("intent"), Some("proposal" | "plan" | "directive" | "option")),
+        _ => false,
+    }
+}
+
+/// Medications taken on a date: med_status active, or started <= on < stopped, and not only
+/// intended (`only_intended`). `on` defaults to the date of `as_of`, else today (UTC).
+/// `kind`: medication | supplement.
 pub async fn active_medications(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -857,6 +889,7 @@ pub async fn active_medications(
     let mut out: Vec<Map<String, Value>> = rows
         .into_iter()
         .filter(|r| kind.is_none_or(|k| r.get("kind").and_then(Value::as_str) == Some(k)))
+        .filter(|r| !only_intended(r))
         .filter(|r| {
             let started = date_of(r, "started");
             let stopped = date_of(r, "stopped");

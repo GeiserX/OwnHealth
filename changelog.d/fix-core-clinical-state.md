@@ -1,0 +1,2 @@
+- **Clinical summaries.** Conditions follow their start and end dates. Intended medicines and treatment plans stay off the active medication list. Allergies with no verification default to unconfirmed.
+- **FHIR imports.** Undated results need a measurement date before approval. Unfinished procedures wait in review, and only completed procedures count toward screening or appear in procedure history.

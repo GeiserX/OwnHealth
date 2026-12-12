@@ -649,12 +649,13 @@ async fn facts(
             });
         }
     }
-    let procs: Vec<CodedRow> = sqlx::query_as(
+    let procs: Vec<CodedRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select text, code_system, code, coalesce(performed, effective_at::date), src_id from procedure \
-         where profile_id = $1 and status = 'current' and cardinality(sensitivity) = 0 \
+         where profile_id = $1 and status = 'current' and cardinality(sensitivity) = 0 and {} \
          and coalesce(performed, effective_at::date) <= $2 \
          order by 4, src_id",
-    )
+        ownhealth_core::records::PROCEDURE_COMPLETED_SQL
+    )))
     .bind(profile_id)
     .bind(as_of)
     .fetch_all(&mut *conn)

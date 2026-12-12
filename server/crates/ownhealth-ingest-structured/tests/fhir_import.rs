@@ -623,15 +623,19 @@ async fn ndjson_bulk_lines() -> R {
     Ok(())
 }
 
-/// One Observation with a valid LOINC (2276-4, ferritin), a vendor display no alias table knows, and
-/// a printed unit text beside its UCUM code.
-fn ferritin_bundle(display: &str, unit_text: &str) -> anyhow::Result<Value> {
+fn alex_patient_entry() -> anyhow::Result<Value> {
     let ips: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
-    let patient = ips["entry"]
+    ips["entry"]
         .as_array()
         .and_then(|e| e.iter().find(|x| x["resource"]["resourceType"] == "Patient"))
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("patient"))?;
+        .ok_or_else(|| anyhow::anyhow!("patient"))
+}
+
+/// One Observation with a valid LOINC (2276-4, ferritin), a vendor display no alias table knows, and
+/// a printed unit text beside its UCUM code.
+fn ferritin_bundle(display: &str, unit_text: &str) -> anyhow::Result<Value> {
+    let patient = alex_patient_entry()?;
     let obs = json!({
         "resourceType": "Observation",
         "id": "vendor-ferritin-1",
@@ -2963,5 +2967,137 @@ async fn a_pending_observation_matches_a_numeric_id_reexported_as_text() -> R {
     let earlier = review::get_item(&mut tx, held.id).await?.expect("the first correction");
     assert_eq!(earlier.status, "open");
     assert_eq!(earlier.payload, held.payload);
+    Ok(())
+}
+
+/// A result whose source gives no date waits in review with a stand-in time. Accepting it as is, or
+/// with only its value edited, must not turn the import time into the measurement time.
+#[tokio::test]
+async fn an_undated_result_needs_its_date_before_it_is_accepted() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let mut data = ferritin_bundle("Ferritin", "ng/mL")?;
+    if let Some(o) = data["entry"][1]["resource"].as_object_mut() {
+        o.shift_remove("effectiveDateTime");
+    }
+    let (doc, s) = import_file(&mut tx, &env, &fam, &data, "v.json").await?;
+    assert_eq!(s.accepted, 0, "an undated result never lands on its own");
+    let item = items(&mut tx, doc, None)
+        .await?
+        .into_iter()
+        .find(|i| i.payload["observation"]["loinc"] == "2276-4")
+        .ok_or_else(|| anyhow::anyhow!("queued ferritin"))?;
+    for edits in [None, Some(json!({"printed_value": "86"}))] {
+        let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+        match review::accept(&mut sp, item.id, fam.user("alex"), edits.as_ref()).await {
+            Err(Error::Invalid(m)) => assert!(m.contains("date"), "{m}"),
+            other => panic!("accepting an undated result with {edits:?} gave {other:?}"),
+        }
+        sp.rollback().await?;
+    }
+    assert!(
+        obs(&mut tx, p)
+            .await?
+            .iter()
+            .all(|o| o.loinc.as_deref() != Some("2276-4"))
+    );
+    review::accept(
+        &mut tx,
+        item.id,
+        fam.user("alex"),
+        Some(&json!({"effective_at": "2019-03-04T08:00:00+00:00"})),
+    )
+    .await?;
+    let rows: Vec<Obs> = obs(&mut tx, p)
+        .await?
+        .into_iter()
+        .filter(|o| o.loinc.as_deref() == Some("2276-4") && o.status == "current")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].effective_at.date_naive().to_string(), "2019-03-04");
+    Ok(())
+}
+
+/// A review queued before the explicit date marker still carries the failed date check.
+/// Sending the same instant with a different offset spelling supplies no new measurement time.
+#[tokio::test]
+async fn an_undated_result_already_in_review_cannot_reuse_the_import_instant() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut data = ferritin_bundle("Ferritin", "ng/mL")?;
+    data["entry"][1]["resource"]["effectiveDateTime"] = json!("invalid");
+    let (doc, _) = import_file(&mut tx, &env, &fam, &data, "old.json").await?;
+    let item = items(&mut tx, doc, Some("candidate_row"))
+        .await?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("queued ferritin"))?;
+    sqlx::query("update review_item set payload = payload - 'date_unknown' where id = $1")
+        .bind(item.id)
+        .execute(&mut *tx)
+        .await?;
+    let when = item.payload["observation"]["effective_at"].as_str().unwrap_or_default();
+    let edits = json!({"effective_at": when.replace('Z', "+00:00")});
+    assert_ne!(edits["effective_at"], when);
+    let result = review::accept(&mut tx, item.id, fam.user("alex"), Some(&edits)).await;
+    assert!(matches!(result, Err(Error::Invalid(m)) if m.contains("date")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_allergy_import_without_verification_stays_unconfirmed() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let allergy = json!({
+        "resourceType": "AllergyIntolerance", "id": "allergy-1",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "code": {"coding": [{"system": "http://snomed.info/sct", "code": "91936005", "display": "Penicillin"}]}
+    });
+    let data = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        alex_patient_entry()?, {"resource": allergy}
+    ]});
+    import_file(&mut tx, &env, &fam, &data, "allergy.json").await?;
+    let rows = records(&mut tx, "allergy", fam.profile("alex")).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["verification_status"], "unconfirmed");
+    assert_eq!(rows[0]["fhir"], allergy);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_completed_procedure_enters_history() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut entries = vec![alex_patient_entry()?];
+    let pending = ["preparation", "in-progress", "on-hold", "stopped", "unknown", "missing"];
+    for status in pending.into_iter().chain(["completed"]) {
+        let mut resource = json!({
+            "resourceType": "Procedure", "id": format!("scope-{status}"),
+            "subject": {"reference": "Patient/alex-rivera"},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "73761001", "display": "Colonoscopy"}]},
+            "performedPeriod": {"start": "2025-03-01"}
+        });
+        if status != "missing" {
+            resource["status"] = json!(status);
+        }
+        entries.push(json!({"resource": resource}));
+    }
+    let data = json!({"resourceType": "Bundle", "type": "collection", "entry": entries});
+    let (doc, _) = import_file(&mut tx, &env, &fam, &data, "scopes.json").await?;
+    let rows = records(&mut tx, "procedure", fam.profile("alex")).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["fhir"]["status"], "completed");
+    let held = items(&mut tx, doc, Some("fhir_unmapped")).await?;
+    assert_eq!(held.len(), pending.len());
+    for entry in &entries[1..=pending.len()] {
+        assert!(
+            held.iter()
+                .any(|i| i.payload["resource"] == entry["resource"] && i.payload["projection"].is_null())
+        );
+    }
     Ok(())
 }

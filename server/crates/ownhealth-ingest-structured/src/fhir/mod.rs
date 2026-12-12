@@ -1195,6 +1195,10 @@ impl Run<'_> {
         extra.insert("json_pointer".into(), json!(e.pointer));
         extra.insert("resource_type".into(), json!("Observation"));
         extra.insert("supersedes".into(), json!(previous.map(|p| p.to_string())));
+        if row.effective_at.is_none() {
+            // The time on the queued row is a stand-in: acceptance needs the day it was measured.
+            extra.insert("date_unknown".into(), json!(true));
+        }
         let result = route_fact(
             conn,
             RouteFact {

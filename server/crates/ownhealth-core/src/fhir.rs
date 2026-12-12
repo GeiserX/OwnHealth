@@ -323,7 +323,7 @@ pub const ALLERGY_VERIFICATION: [&str; 5] = ["unconfirmed", "presumed", "confirm
 
 pub fn allergy(a: &AllergyIn) -> Value {
     let ver = if a.verification_status.is_empty() {
-        "confirmed"
+        "unconfirmed"
     } else {
         a.verification_status.as_str()
     };

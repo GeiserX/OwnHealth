@@ -526,6 +526,21 @@ async fn accept_candidate(
         .filter(|(k, v)| received.get(k.as_str()) != Some(*v))
         .map(|(k, _)| k.clone())
         .collect();
+    // Older FHIR reviews carry the failed date check without a date_unknown marker.
+    let date_unknown = payload["date_unknown"] == true
+        || (payload["resource_type"] == "Observation" && item.reasons.iter().any(|r| r == "date_invalid"));
+    if date_unknown {
+        // A different spelling of the arrival time is still the same placeholder.
+        let queued = received
+            .get("effective_at")
+            .and_then(Value::as_str)
+            .and_then(|s| crate::pyjson::parse_datetime(s).ok());
+        if !edited.contains("effective_at") || queued == Some(obs.effective_at) {
+            return Err(Error::Invalid(
+                "This result has no date in its source. Give the date it was measured before accepting it.".into(),
+            ));
+        }
+    }
     let obs = reconcile_fhir(obs, &edited);
     let mut src_json = payload
         .get("src")

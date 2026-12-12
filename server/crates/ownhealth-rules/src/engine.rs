@@ -55,6 +55,39 @@ pub fn str_of<'a>(row: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     row.get(key).and_then(Value::as_str)
 }
 
+/// Where a condition stands on one day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConditionState {
+    Active,
+    Past,
+}
+
+/// Exclude refuted, erroneous and future episodes. A dated episode is active up to but
+/// excluding its end day. Without an end date, use a recognized clinical status.
+pub(crate) fn condition_state(c: &Map<String, Value>, day: NaiveDate) -> Option<ConditionState> {
+    if matches!(str_of(c, "verification_status"), Some("refuted" | "entered-in-error")) {
+        return None;
+    }
+    if date_of(c, "onset")
+        .or_else(|| date_of(c, "effective_at"))
+        .is_some_and(|start| start > day)
+    {
+        return None;
+    }
+    if let Some(end) = date_of(c, "abatement") {
+        return Some(if end <= day {
+            ConditionState::Past
+        } else {
+            ConditionState::Active
+        });
+    }
+    match str_of(c, "clinical_status")? {
+        "active" | "recurrence" | "relapse" => Some(ConditionState::Active),
+        "resolved" | "inactive" | "remission" => Some(ConditionState::Past),
+        _ => None,
+    }
+}
+
 fn opt(s: Option<&str>) -> Value {
     s.map_or(Value::Null, |s| Value::String(s.into()))
 }
@@ -1213,11 +1246,7 @@ pub async fn evaluate(
     let mut conditions: Vec<Map<String, Value>> = list_records(&mut *conn, "condition", profile_id, known_at, false)
         .await?
         .into_iter()
-        .filter(|c| {
-            ["active", "recurrence", "relapse"].contains(&str_of(c, "clinical_status").unwrap_or_default())
-                && !["refuted", "entered-in-error"].contains(&str_of(c, "verification_status").unwrap_or_default())
-                && date_of(c, "onset").is_none_or(|o| o <= as_of)
-        })
+        .filter(|c| condition_state(c, as_of) == Some(ConditionState::Active))
         .collect();
     conditions.sort_by_cached_key(|c| {
         (

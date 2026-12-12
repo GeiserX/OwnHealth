@@ -777,7 +777,8 @@ pub fn allergy(r: &Value, profile_id: Uuid) -> Mapped {
             criticality,
             reaction_text: reaction,
             clinical_status: status_code(r.get("clinicalStatus"), "active"),
-            verification_status: status_code(r.get("verificationStatus"), "confirmed"),
+            // No stated verification is no assertion: it stays unconfirmed until someone confirms it.
+            verification_status: status_code(r.get("verificationStatus"), "unconfirmed"),
         }),
         checks,
     )
@@ -825,8 +826,11 @@ pub fn procedure(r: &Value, profile_id: Uuid) -> Mapped {
     if absent(r.get("code")) {
         return skip("absent_unknown");
     }
-    if let Some(s) = status(r).filter(|s| s == "entered-in-error" || s == "not-done") {
-        return skip(&format!("status_{s}"));
+    match status(r).as_deref() {
+        Some(s @ ("entered-in-error" | "not-done")) => return skip(&format!("status_{s}")),
+        Some("completed") => {}
+        // preparation, in progress, on hold, stopped or unknown: not a procedure that was done
+        other => return unmapped(format!("Procedure with status {}", other.unwrap_or("missing"))),
     }
     let Some(text) = concept_text(r.get("code")).filter(|t| !t.is_empty()) else {
         return unmapped("Procedure without a code or text");

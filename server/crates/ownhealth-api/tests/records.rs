@@ -674,7 +674,7 @@ async fn doctor_confirmation_requires_an_explicit_attestation() -> R {
     let url = "/profiles/lucia/records/allergy";
     let (status, old) = post(&a, "alex", url, json!({"substance": "Synthetic latex"})).await?;
     assert_eq!(status, StatusCode::CREATED, "{old}");
-    assert_eq!(old["detail"]["verification_status"], "confirmed");
+    assert_eq!(old["detail"]["verification_status"], "unconfirmed");
     assert_eq!(old["detail"]["doctor_confirmed"], Value::Null);
 
     let correct_url = format!("{url}/{}/correct", old["id"].as_str().unwrap_or_default());
