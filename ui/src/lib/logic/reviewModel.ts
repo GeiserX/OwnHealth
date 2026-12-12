@@ -2,6 +2,7 @@ import type { McpChangeReview, ProfileSummary, ReviewItem } from '../api/types.t
 import type {FamilyCatalog} from '../api/family.ts';
 import type {Key} from '../i18n/dict.ts';
 import { changeRows, type ChangeRow } from './mcp_change.ts';
+import { canImport } from './importAccess.ts';
 import { reinterpText } from './inbox.ts';
 
 type Fields = Record<string, unknown>;
@@ -29,14 +30,15 @@ const labels: Record<string,Key> = {
 	period_start:'cp_start_time',period_end:'cp_end_time',title:'cp_appointment_title',starts_at:'cp_start_time',ends_at:'cp_end_time',
 	status:'me_f_cstatus',provider:'cp_provider',location:'cp_location',prep:'cp_preparation',visit_id:'cp_linked_visit',
 	starts_on:'cp_start_date',ends_on:'me_f_end',course_id:'cp_linked_course',from_id:'rv_member',to_id:'rv_member',
-	system:'i2_mc_code_system',display:'i2_mc_display_name',detail:'fam_cond_detail',condition:'fam_cond_text'
+	system:'i2_mc_code_system',display:'i2_mc_display_name',detail:'fam_cond_detail',condition:'fam_cond_text',
+	onset_age:'fam_onset',onset_approx:'fam_approx',at:'i2_mc_effective_at',day:'me_f_date'
 };
 const object = (v:unknown): Fields => v && typeof v === 'object' && !Array.isArray(v) ? v as Fields : {};
 const string = (v:unknown) => typeof v === 'string' ? v : '';
 const kindOf = (v:unknown) => typeof v==='string' && Object.hasOwn(kindLabels,v) ? v as Kind : null;
 const translated = (key:string, t:Translate, fallback:string) => t(key) === key ? fallback : t(key);
 export function fieldLabel(field:string,t:Translate) {
-	return labels[field] ? t(labels[field]) : translated('i2_mc_'+field,t,t('bgl_details'));
+	return Object.hasOwn(labels,field) ? t(labels[field]) : translated('i2_mc_'+field,t,t('bgl_details'));
 }
 
 export function readable(field:string, value:unknown, t:Translate, lang:string, documentName:(id:string)=>string,catalog?:FamilyCatalog):string {
@@ -58,8 +60,14 @@ export function readable(field:string, value:unknown, t:Translate, lang:string, 
 		const term = field === 'relationship' ? catalog?.relationships.find(r=>r.code===raw) : catalog?.conditions.find(c=>c.kind===raw);
 		return string(object(term)[lang]) || raw.replaceAll('_',' ');
 	}
+	if (field === 'verification_status') {
+		const labels: Record<string,Key> = {confirmed:'me_l_cond_confirmed',refuted:'me_l_refuted','entered-in-error':'me_l_error',unconfirmed:'me_l_suspected'};
+		if (Object.hasOwn(labels,raw)) return t(labels[raw]);
+	}
+	if (field === 'criticality') return translated('me_l_crit_'+(raw==='unable-to-assess'?'unknown':raw),t,t('me_l_crit_unknown'));
+	if (field === 'decision' && t('med_sup_dec_'+raw)!=='med_sup_dec_'+raw) return t('med_sup_dec_'+raw);
 	const prefix:Record<string,string>={med_status:'med_st_',kind:'med_k_',status:'cp_appointment_',clinical_status:'me_cs_',decision:'cp_decision_'};
-	if (prefix[field]) return translated(prefix[field]+raw,t,raw.replaceAll('_',' '));
+	if (Object.hasOwn(prefix,field)) return translated(prefix[field]+raw,t,raw.replaceAll('_',' '));
 	if (/^\d{4}-\d\d-\d\dT/.test(raw) && Number.isFinite(Date.parse(raw)))
 		return new Intl.DateTimeFormat(lang,{dateStyle:'medium',timeStyle:'medium'}).format(new Date(raw));
 	return raw;
@@ -89,13 +97,13 @@ export function reviewModel(item:ReviewItem,profiles:ProfileSummary[],lang:strin
 				after,name:string(obs.printed_name),date:string(obs.effective_at).slice(0,10)};
 		}
 		case 'document_identity': return {type:'assignment',destination:profiles.find(profile=>profile.id===p.suggested_profile_id &&
-			!profile.break_glass && ['owner','guardian','caregiver'].includes(profile.role))};
+			canImport(profile))};
 		case 'fhir_unmapped': {
 			if (p.projection===null) return {type:'unsupported'};
 			const family=p.projection==='family_member';
 			const kind=family?'family_member':p.projection==='record'?kindOf(p.record_kind):null;
 			const record=object(family?p.member:p.record);
-			if (!kind || !['condition','medication','allergy','immunization','procedure','visit','family_member'].includes(kind) || !target(kind,record)) return {type:'unverified'};
+			if (!kind || (!family && !['condition','medication','allergy','immunization','procedure','visit'].includes(kind)) || !target(kind,record)) return {type:'unverified'};
 			const fields=Object.entries(record).filter(([key,value])=>value!=null && !['fhir','profile_id','id','src_id'].includes(key))
 				.map(([field,after])=>({field,after,hasBefore:false,implied:false}));
 			return {type:'projection',kind,fields,target:target(kind,record),replacing:!!p.supersedes};
@@ -106,6 +114,8 @@ export function reviewModel(item:ReviewItem,profiles:ProfileSummary[],lang:strin
 			if (kind==='inbox_import') return {type:'transfer'};
 			if (!kind || !['add','correct','retract'].includes(string(draft.op))) return {type:'unverified'};
 			if (draft.fields != null && (typeof draft.fields!=='object' || Array.isArray(draft.fields))) return {type:'unverified'};
+			if (draft.op === 'add' && draft.target != null || draft.op === 'retract' && draft.fields != null) return {type:'unverified'};
+			if (p.next_fields != null && (typeof p.next_fields !== 'object' || Array.isArray(p.next_fields))) return {type:'unverified'};
 			const change=p as McpChangeReview;
 			const current=target(kind,object(p.previous_fields));
 			if (draft.op!=='add' && (!object(draft.target).id || !current || kind==='family_edge')) return {type:'unverified'};

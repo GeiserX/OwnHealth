@@ -15,6 +15,8 @@ test('09, 10 named amendments and only permitted destinations',()=>{
 test('11 approval requires a recognized FHIR projection',()=>{
 	assert.equal(model(item('fhir_unmapped',{projection:null})).type,'unsupported');
 	assert.equal(model(item('fhir_unmapped',{projection:'unknown'})).type,'unverified');
+	assert.equal(model(item('fhir_unmapped',{projection:'record',record_kind:'family_member',record:{display_name:'Example'}})).type,'unverified');
+	assert.equal(model(item('mcp_change',{draft:{op:'add',record_kind:'condition',fields:{text:'Example'},target:{id:'one'}}})).type,'unverified');
 	const held=model(item('fhir_unmapped',{projection:'record',record_kind:'medication',record:{name:'Sample',dose_text:'2 mg'}}));
 	assert.ok(held.type==='projection' && held.fields.some(row=>row.after==='2 mg'));
 });
@@ -37,6 +39,8 @@ test('47 safe alert summary, 51 localized readable values and withheld documents
 		const t=(key:string)=>(table as Record<string,string>)[key]??key;
 		for(const key of Object.values(kindLabels)) assert.notEqual(t(key),key);
 		assert.doesNotMatch(readable('conditions',[{text:'Example',deceased:true}],t,code,()=>''),/true|\{|deceased/);
+		assert.equal(readable('med_status','on_hold',t,code,()=>''),t('med_st_on_hold'));
+		assert.equal(readable('decision','do_not_repurchase',t,code,()=>''),t('med_sup_dec_do_not_repurchase'));
 		assert.equal(readable('attach_document_ids',['private'],t,code,()=>''),t('cp_link_unavailable'));
 		const alert=reviewModel(item('genome_reinterpretation',{['summary_'+code]:'safe',gene:'secret'}),[],code,t,()=>'');
 		assert.ok(alert.type==='genome' && alert.summary==='safe');

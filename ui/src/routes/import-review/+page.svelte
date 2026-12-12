@@ -234,7 +234,8 @@
 	$effect(() => {
 		const id = docId;
 		if (!id) return;
-		selected = itemParam;
+		const evidence = page.url.hash.slice('#evidence-'.length);
+		selected = itemParam && page.url.hash.startsWith('#evidence-' + itemParam + ':') ? evidence : itemParam;
 		checked = {};
 		pageNo = Number(page.url.searchParams.get('page')) || 1;
 		doc.run(() => getDocument(id), id);
