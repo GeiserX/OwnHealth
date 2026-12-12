@@ -355,12 +355,7 @@ fn device_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, String
                 .map(ToOwned::to_owned)
         })
         .ok_or("no device type")?;
-    let text = |v: &Value| {
-        v.as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| json!(s))
-    };
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| json!(s));
     let identifier = r["identifier"]
         .as_array()
         .and_then(|ids| ids.iter().find_map(|i| text(&i["value"])))
@@ -503,7 +498,11 @@ mod tests {
         ] {
             assert_eq!(back[key], row[key], "{key}");
         }
-        assert_eq!(back["placement_procedure_id"], Value::Null, "a foreign id is never a local link");
+        assert_eq!(
+            back["placement_procedure_id"],
+            Value::Null,
+            "a foreign id is never a local link"
+        );
     }
 
     #[test]

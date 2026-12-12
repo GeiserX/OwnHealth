@@ -252,7 +252,11 @@ async fn exported_devices_of_one_model_reimport_apart_and_a_bare_device_stays_co
     import_fhir(&mut tx, &env.blobs, doc).await?;
     let carmen = fam.profile("carmen");
     let rows = log::list(&mut tx, spec, carmen, None, false, VersionView::All).await?;
-    assert_eq!(rows.len(), 3, "the current version of each device, no analyser: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        3,
+        "the current version of each device, no analyser: {rows:?}"
+    );
     let by = |identifier: &str| -> Vec<&serde_json::Map<String, Value>> {
         rows.iter().filter(|r| r["identifier"] == identifier).collect()
     };
@@ -260,7 +264,11 @@ async fn exported_devices_of_one_model_reimport_apart_and_a_bare_device_stays_co
     assert_eq!(a.len(), 1);
     assert_eq!(a[0]["placed_on"], "2024-05-02");
     assert_eq!(a[0]["removed_on"], "2026-03-01");
-    assert_eq!(by("SN-B")[0]["removed_on"], Value::Null, "the twin device is still in place");
+    assert_eq!(
+        by("SN-B")[0]["removed_on"],
+        Value::Null,
+        "the twin device is still in place"
+    );
     assert_eq!(by("SN-C")[0]["placed_on"], "2026-03-01");
     for row in &rows {
         assert_eq!(row["model"], "SM-100");

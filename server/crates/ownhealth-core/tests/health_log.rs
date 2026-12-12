@@ -371,9 +371,11 @@ async fn two_devices_of_one_model_stay_apart_through_removal_and_replacement() -
     let placement = procedure(&mut c, &f, alex, "Synthetic lead placement", "2024-05-02", &[]).await?;
 
     let device = |identifier: &str, placed: &str| {
-        obj(json!({"device_type": "Neurostimulator", "manufacturer": "Synthetic Medical", "model": "SM-100",
+        obj(
+            json!({"device_type": "Neurostimulator", "manufacturer": "Synthetic Medical", "model": "SM-100",
                    "identifier": identifier, "site": "lower back", "placed_on": placed,
-                   "placement_procedure_id": placement}))
+                   "placement_procedure_id": placement}),
+        )
     };
     let first = log::add(&mut c, spec, alex, &device("SN-A", "2024-05-02"), &[], &src, &opts).await?;
     let second = log::add(&mut c, spec, alex, &device("SN-B", "2024-05-02"), &[], &src, &opts).await?;
@@ -427,7 +429,11 @@ async fn two_devices_of_one_model_stay_apart_through_removal_and_replacement() -
     let all = log::list(&mut c, spec, alex, None, false, VersionView::All).await?;
     let history = with_identifier(&all, "SN-A");
     assert_eq!(history.len(), 2, "both versions of the removed device");
-    assert!(history.iter().any(|r| r["status"] == "superseded" && r["removed_on"].is_null()));
+    assert!(
+        history
+            .iter()
+            .any(|r| r["status"] == "superseded" && r["removed_on"].is_null())
+    );
     assert_eq!(log::history(&mut c, spec, removed.id).await?.len(), 2);
     Ok(())
 }
@@ -440,7 +446,15 @@ async fn a_device_is_never_less_private_than_the_procedure_it_links() -> R {
     let alex = f.profile("alex");
     let src = manual(&f, alex);
     let spec = kinds::DEVICE_USE;
-    let private = procedure(&mut c, &f, alex, "Synthetic IUD placement", "2025-01-10", &["reproductive"]).await?;
+    let private = procedure(
+        &mut c,
+        &f,
+        alex,
+        "Synthetic IUD placement",
+        "2025-01-10",
+        &["reproductive"],
+    )
+    .await?;
     let fields = obj(json!({"device_type": "Intrauterine device", "placed_on": "2025-01-10",
                             "placement_procedure_id": private}));
 
@@ -461,12 +475,29 @@ async fn a_device_is_never_less_private_than_the_procedure_it_links() -> R {
             .starts_with("placement_procedure_id: unknown or unavailable"),
         "{refused}"
     );
-    let device = log::add(&mut c, spec, alex, &fields, &[], &src, &WriteOptions::new("person", true)).await?;
+    let device = log::add(
+        &mut c,
+        spec,
+        alex,
+        &fields,
+        &[],
+        &src,
+        &WriteOptions::new("person", true),
+    )
+    .await?;
     let row = log::get(&mut c, spec, alex, device.id, true).await?.expect("device");
     assert_eq!(row["sensitivity"], json!(["reproductive"]));
     assert!(log::get(&mut c, spec, alex, device.id, false).await?.is_none());
 
-    let sams = procedure(&mut c, &f, f.profile("sam"), "Synthetic sam procedure", "2025-01-10", &[]).await?;
+    let sams = procedure(
+        &mut c,
+        &f,
+        f.profile("sam"),
+        "Synthetic sam procedure",
+        "2025-01-10",
+        &[],
+    )
+    .await?;
     let foreign = log::add(
         &mut c,
         spec,

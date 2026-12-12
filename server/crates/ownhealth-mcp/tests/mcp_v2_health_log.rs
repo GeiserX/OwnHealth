@@ -263,7 +263,10 @@ async fn an_agent_proposes_a_device_linked_to_its_procedure_and_its_removal() ->
     );
     assert!(!row.to_string().contains(&ids[0].to_string()));
     assert_eq!(row["fields"]["placement_procedure_id"], json!(placement));
-    assert_eq!(row["fields"]["identifier"]["text"], "SN-1", "free text is wrapped: {row}");
+    assert_eq!(
+        row["fields"]["identifier"]["text"], "SN-1",
+        "free text is wrapped: {row}"
+    );
     assert_eq!(row["fields"]["placed_on"], "2025-02-01");
 
     let removal = proposed(
@@ -304,6 +307,9 @@ async fn a_device_of_a_private_procedure_is_hidden_from_a_token_without_read_sen
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["fields"]["sensitivity"], json!(["reproductive"]));
     let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
-    assert!(devices(&narrow).await?.is_empty(), "the device inherits its procedure's label");
+    assert!(
+        devices(&narrow).await?.is_empty(),
+        "the device inherits its procedure's label"
+    );
     Ok(())
 }
