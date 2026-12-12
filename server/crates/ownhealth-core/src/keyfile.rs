@@ -331,12 +331,10 @@ const PROBE_PREFIX: &str = ".keyring.probe";
 /// before the first upload needs a key. The error names what to change, with the folder and the
 /// user: it goes to the server log, never to an unauthenticated caller. It blocks on the disk.
 pub fn check_ready(settings: &Settings) -> Result<(), KeyError> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     drop(open_lock_file(settings)?);
     let dir = settings.keyring_path();
-    // one name per probe, so two probes (two processes on one folder) never remove each other's file
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let probe = dir.join(format!("{PROBE_PREFIX}.{}.{seq}", std::process::id()));
+    // A restarted container can reuse both the PID and the sequence of a killed probe.
+    let probe = dir.join(format!("{PROBE_PREFIX}.{}", crate::ids::token_hex(16)));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -344,19 +342,19 @@ pub fn check_ready(settings: &Settings) -> Result<(), KeyError> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    match opts.open(&probe) {
-        Ok(f) => {
-            drop(f);
-            let _ = fs::remove_file(&probe);
-        }
-        Err(e) => {
-            return Err(KeyError(format!(
-                "cannot write the keyring in {}: {e}. {}",
-                dir.display(),
-                owner_fix()
-            )));
-        }
-    }
+    let write_error = |e: io::Error| {
+        KeyError(format!(
+            "cannot write the keyring in {}: {e}. {}",
+            dir.display(),
+            owner_fix()
+        ))
+    };
+    let mut file = opts.open(&probe).map_err(write_error)?;
+    // A full disk or a quota can allow creation but reject data or fail at sync time.
+    let written = file.write_all(&[0]).and_then(|()| file.sync_all());
+    drop(file);
+    let removed = fs::remove_file(&probe);
+    written.and(removed).map_err(write_error)?;
     read_for_install(settings).map(|_| ())
 }
 
