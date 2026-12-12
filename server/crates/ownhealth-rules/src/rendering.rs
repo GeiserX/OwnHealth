@@ -138,6 +138,14 @@ impl StateView<'_> {
     fn visible(&self, item: &Map<String, Value>) -> bool {
         !sources(item).any(|id| self.hidden.contains(id))
     }
+
+    fn named_groups(&self) -> impl Iterator<Item = &str> {
+        ["pending", "corrections"]
+            .into_iter()
+            .flat_map(|key| list(self.body, key))
+            .filter(|item| self.visible(item))
+            .filter_map(|m| s(m, "group"))
+    }
 }
 
 /// Resolve the dependencies of the current evaluation before rendering or
@@ -214,12 +222,7 @@ pub async fn groups_of(conn: &mut PgConnection, reader: &impl Reader, view: &Sta
     if !view.audience.has(Domain::Labs) {
         return Ok(GroupsShown::default());
     }
-    let groups = ["pending", "corrections"]
-        .into_iter()
-        .flat_map(|key| list(view.body, key))
-        .filter(|item| view.visible(item))
-        .filter_map(|item| s(item, "group"));
-    issuer::shown_groups(conn, reader, view.profile_id, groups).await
+    issuer::shown_groups(conn, reader, view.profile_id, view.named_groups()).await
 }
 
 /// Render a reader's view with the given pack. Every group the
