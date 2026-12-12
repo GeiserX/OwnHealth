@@ -217,6 +217,10 @@ if want.contains("lab") {
 -- checks a source's profile only
 let Some(source) = ownhealth_core::provenance::resolve_src(&mut *conn, id).await? else {
 
+== ownhealth-mcp/src/tools/health_log.rs
+-- t is the log record, projected through its declared fields. The source join reads only s.kind for the origin.
+"select to_jsonb(t.*) as data, coalesce(t.effective_at, t.recorded_at) as when_at, \
+
 == ownhealth-mcp/src/tools/mod.rs
 -- the observation category names
 .filter(|category| matches!(*category, "lab" | "vital" | "wearable"))
