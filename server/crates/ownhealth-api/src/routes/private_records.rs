@@ -13,11 +13,12 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use futures::future::BoxFuture;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::notes::{
-    self, LifecycleFilter, NoteCorrection, NoteDetail, NoteIn, NoteListFilter, NoteQuoteIn, NoteRow,
+    self, LifecycleFilter, NoteCorrection, NoteDetail, NoteIn, NoteListFilter, NoteQuoteIn, NoteRow, SourceGate,
 };
 use ownhealth_core::private_records::{
     self as pr, CYCLE_SYMPTOMS, CycleEntryIn, CycleEntryRow, CycleListFilter, DirectiveIn, DirectiveListFilter,
@@ -27,6 +28,7 @@ use ownhealth_core::provenance::{SrcIn, SrcRef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -36,6 +38,7 @@ pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/profiles/{p}/notes", get(list_notes).post(add_note))
         .route("/profiles/{p}/notes/{note_id}", get(get_note))
+        .route("/profiles/{p}/notes/{note_id}/history", get(note_history))
         .route("/profiles/{p}/notes/{note_id}/correct", post(correct_note))
         .route("/profiles/{p}/notes/{note_id}/retract", post(retract_note))
         .route("/profiles/{p}/directives", get(list_directives).post(add_directive))
@@ -133,6 +136,7 @@ async fn require_writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Re
 struct NoteListQuery {
     kind: Option<String>,
     visit_id: Option<String>,
+    appointment_id: Option<String>,
     from: Option<String>,
     to: Option<String>,
     lifecycle: Option<String>,
@@ -147,6 +151,7 @@ struct NoteCreateBody {
     lang: Option<String>,
     attach_to: Option<String>,
     visit_id: Option<Uuid>,
+    appointment_id: Option<Uuid>,
     #[serde(default)]
     relative_ids: Vec<Uuid>,
     effective_at: Option<DateTime<FixedOffset>>,
@@ -154,6 +159,8 @@ struct NoteCreateBody {
     sensitivity: Vec<String>,
     #[serde(default)]
     quotes: Vec<NoteQuoteIn>,
+    #[serde(default)]
+    sources: Vec<String>,
     supersedes: Option<Uuid>,
 }
 
@@ -166,12 +173,15 @@ struct NoteCorrectBody {
     lang: Option<String>,
     attach_to: Option<String>,
     visit_id: Option<Uuid>,
+    appointment_id: Option<Uuid>,
     #[serde(default)]
     relative_ids: Vec<Uuid>,
     effective_at: Option<DateTime<FixedOffset>>,
     sensitivity: Option<Vec<String>>,
     #[serde(default)]
     quotes: Vec<NoteQuoteIn>,
+    /// Absent: keep the citations of the version being corrected.
+    sources: Option<Vec<String>>,
     reason: String,
 }
 
@@ -191,6 +201,7 @@ fn note_summary_json(row: &NoteRow, quote_count: i64) -> Value {
         "lang": row.lang,
         "attach_to": row.attach_to,
         "visit_id": row.visit_id,
+        "appointment_id": row.appointment_id,
         "relative_ids": row.relative_ids,
         "quote_count": quote_count,
         "status": row.status,
@@ -203,19 +214,26 @@ fn note_summary_json(row: &NoteRow, quote_count: i64) -> Value {
 }
 
 fn note_detail_json(detail: &NoteDetail) -> Value {
-    let row = &detail.note;
+    let mut out = note_version_json(&detail.note, &detail.sources);
+    out["quotes"] = json!(detail.quotes);
+    out
+}
+
+fn note_version_json(row: &NoteRow, sources: &[String]) -> Value {
     json!({
         "id": row.id,
         "kind": row.kind,
         "title": row.title,
         "body": row.body,
         "written_at": row.written_at().to_rfc3339(),
+        "effective_at": row.effective_at.map(|at| at.to_rfc3339()),
         "author_kind": row.author_kind,
         "lang": row.lang,
         "attach_to": row.attach_to,
         "visit_id": row.visit_id,
+        "appointment_id": row.appointment_id,
         "relative_ids": row.relative_ids,
-        "quotes": detail.quotes,
+        "sources": sources,
         "status": row.status,
         "status_reason": row.status_reason,
         "supersedes": row.supersedes,
@@ -235,9 +253,14 @@ async fn list_notes(
         None => None,
         Some(v) => Some(parse_uuid(v, "visit_id")?),
     };
+    let appointment_id = match q.appointment_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(v) => Some(parse_uuid(v, "appointment_id")?),
+    };
     let filter = NoteListFilter {
         kind: q.kind.filter(|s| !s.trim().is_empty()),
         visit_id,
+        appointment_id,
         from: parse_opt_date(q.from.as_deref(), "from")?,
         to: parse_opt_date(q.to.as_deref(), "to")?,
         lifecycle: parse_lifecycle(q.lifecycle.as_deref())?,
@@ -266,12 +289,56 @@ async fn get_note(State(rt): State<Runtime>, caller: Caller, Path((p, note_id)):
     let perm = caller.require(&mut tx, &p, None, None).await?;
     let allow_genome_quotes =
         perm.has("read:genome") && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
-    let Some(detail) = notes::get_note(&mut tx, &perm, note_id, allow_genome_quotes).await? else {
+    let Some(detail) =
+        notes::get_note(&mut tx, &perm, &BrowserSources(&caller.0), note_id, allow_genome_quotes).await?
+    else {
         return Err(unknown("No such note."));
     };
     audit(&mut tx, &caller.0, &perm, "read", "note", &[note_id.to_string()]).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(note_detail_json(&detail))))
+}
+
+/// The browser's source gate for notes: the sources this caller can open with `GET /api/sources`.
+struct BrowserSources<'a>(&'a Principal);
+
+impl SourceGate for BrowserSources<'_> {
+    fn openable<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        ids: &'a [String],
+    ) -> BoxFuture<'a, ownhealth_core::Result<HashSet<String>>> {
+        Box::pin(async move {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            super::core::visible_sources(conn, self.0, &ids).await
+        })
+    }
+}
+
+/// Every version of one note, newest first, with bodies for comparison, back to the first version
+/// the caller cannot read (`note_history`).
+async fn note_history(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, note_id)): Path<(String, String)>,
+) -> ApiResult {
+    let note_id = parse_uuid(&note_id, "note_id")?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = caller.require(&mut tx, &p, None, None).await?;
+    let rows = notes::note_history(&mut tx, &perm, note_id).await?;
+    if rows.is_empty() {
+        return Err(unknown("No such note."));
+    }
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let mut cited = notes::visible_sources(&mut tx, &BrowserSources(&caller.0), &ids).await?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| note_version_json(row, &cited.remove(&row.id).unwrap_or_default()))
+        .collect();
+    let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    audit(&mut tx, &caller.0, &perm, "read", "note", &id_strings).await?;
+    tx.commit().await?;
+    Ok((StatusCode::OK, Json(json!({ "items": items }))))
 }
 
 async fn add_note(
@@ -292,19 +359,22 @@ async fn add_note(
         lang: body.lang,
         attach_to: body.attach_to,
         visit_id: body.visit_id,
+        appointment_id: body.appointment_id,
         relative_ids: body.relative_ids,
         effective_at: body.effective_at,
         sensitivity: body.sensitivity,
         quotes: body.quotes,
+        sources: body.sources,
     };
     let src = manual_src(&caller.0, perm.profile.id, "manual");
     let allow_genome_quotes = perm.has("read:genome")
-        && (input.kind == "current_state" || !input.quotes.is_empty())
+        && (notes::SINGLETON_KINDS.contains(&input.kind.as_str()) || !input.quotes.is_empty())
         && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
     let detail = notes::add_note(
         &mut tx,
         &rt.blobs,
         &perm,
+        &BrowserSources(&caller.0),
         &input,
         &src,
         body.supersedes,
@@ -343,10 +413,12 @@ async fn correct_note(
         lang: body.lang,
         attach_to: body.attach_to,
         visit_id: body.visit_id,
+        appointment_id: body.appointment_id,
         relative_ids: body.relative_ids,
         effective_at: body.effective_at,
         sensitivity: body.sensitivity.clone().unwrap_or_default(),
         quotes: body.quotes,
+        sources: Vec::new(),
     };
     let src = manual_src(&caller.0, perm.profile.id, "manual");
     let allow_genome_quotes =
@@ -355,11 +427,14 @@ async fn correct_note(
         &mut tx,
         &rt.blobs,
         &perm,
+        &BrowserSources(&caller.0),
         note_id,
         NoteCorrection {
             input: &input,
             sensitivity_override: body.sensitivity.as_deref(),
             reason: &body.reason,
+            keep_quotes: false,
+            sources: body.sources.as_deref(),
         },
         &src,
         allow_genome_quotes,

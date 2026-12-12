@@ -1250,7 +1250,6 @@ async fn observation_timing_distinguishes_date_only_exact_and_unspecified() -> R
 async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() -> R {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};
-    use ownhealth_core::notes::{NoteIn, add_note};
     use ownhealth_core::provenance::create_src;
 
     let db = TestDb::empty().await?;
@@ -1298,20 +1297,32 @@ async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() 
     )
     .await?;
     let unlinked_id = create_src(&mut tx, &unlinked).await?;
-    let perm = effective_permission(&mut tx, &session(&f, "alex"), profile).await?;
-    let input: NoteIn = serde_json::from_value(json!({
-        "profile_id": profile, "kind": "note", "body": "Synthetic note",
-        "quotes": [{"src_id": linked_id, "page_no": 1, "quoted_text": "Synthetic excerpt"}]
-    }))?;
-    add_note(
+    // The note is written as the 1380 schema stores it: today's note code writes later columns.
+    let note_src = create_src(
         &mut tx,
-        &blobs,
-        &perm,
-        &input,
-        &SrcRef::New(SrcIn::manual(Some(user))),
-        None,
-        false,
+        &SrcIn {
+            profile_id: Some(profile),
+            ..SrcIn::manual(Some(user))
+        },
     )
+    .await?;
+    let note_id: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, author_id, body, src_id) \
+         values ($1, 'note', 'person', $2, 'Synthetic note', $3) returning id",
+    )
+    .bind(profile)
+    .bind(user)
+    .bind(&note_src)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, document_id, page_no, quoted_text) \
+         values ($1, 0, $2, $3, 1, 'Synthetic excerpt')",
+    )
+    .bind(note_id)
+    .bind(&linked_id)
+    .bind(doc.id)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("delete from document where id = $1")
         .bind(doc.id)

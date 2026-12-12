@@ -315,6 +315,8 @@ alias_group: cell(&r, "alias_group").into(),
 -- the owner's export drops a quote's label; the SQL reads note quotes
 obj.shift_remove("label");
 "select to_jsonb(q.*) from note_quote q join note n on n.id = q.note_id \
+-- the SQL reads a note's citations (note, position, source id); the src join only checks the profile
+"select to_jsonb(c.*) from note_source c join note n on n.id = c.note_id \
 
 == ownhealth-ops/src/ips.rs
 -- the IPS export reads the fact row and the source's import ref, never its label

@@ -42,6 +42,13 @@ export const NAV: NavItem[] = [
 		mockup: 'care-plans',
 		icon: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-9 3v5m-2.5-2.5h5"/>'
 	},
+	// Notes: the current state, the profile narrative and visit preparation (not a mockup screen; it sits beside Care plans).
+	{
+		path: '/notes',
+		key: 'notes_nav',
+		mockup: 'care-plans',
+		icon: '<path d="M6 3h9l3 3v15H6z"/><path d="M9 9h6M9 13h6M9 17h3"/><path d="m14 17 4-4"/>'
+	},
 	// 0.4.0: screenings, vaccines and lab gaps (not one of the ten mockup screens; mockup #due)
 	{
 		path: '/due',
