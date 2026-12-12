@@ -6,7 +6,7 @@ export const de: Table = {
 	hl_nav: "Gesundheitstagebuch",
 	hl_intro: "Was du mit der Zeit festhältst, jeweils mit Datum. Eine Korrektur behält die frühere Version im Verlauf.",
 	hl_history: "Versionsverlauf",
-	hl_missing: "Bitte ausfüllen: {fields}.",
+	hl_missing: "Fehlende Angaben: {fields}.",
 	hl_check_field: "Prüfe dieses Feld: {field}.",
 	hl_invalid: "Einige Angaben konnten nicht gespeichert werden.",
 	hl_stale: "Diese Version ist nicht mehr aktuell. Die Liste wurde neu geladen.",

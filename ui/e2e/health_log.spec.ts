@@ -74,7 +74,7 @@ test('desktop: log half a dose and a skip, correct the amount, retract the skip'
 	await dialog.getByRole('combobox', { name: /What happened/ }).selectOption('taken');
 	await dialog.getByLabel('Due at').fill('2026-09-05T12:00');
 	await dialog.getByRole('button', { name: 'Save', exact: true }).click();
-	await expect(dialog.getByRole('alert')).toHaveText('Check this field: Taken at.');
+	await expect(dialog.getByRole('alert')).toHaveText('Missing or invalid value for “Taken at”.');
 	await dialog.getByRole('button', { name: 'Cancel' }).click();
 	await expect(dialog).toBeHidden();
 
