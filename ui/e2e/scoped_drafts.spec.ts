@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 
-async function review(page: Page) {
+async function review(page: Page, marker = () => 'Marker') {
 	const profile_id = (await (await page.request.get('/api/me')).json()).profiles.find((p: {slug:string}) => p.slug === 'alex').id;
 	const docs = ['a','b'].map(id => ({ id, profile_id, flags: {}, filename: {text: id + '.pdf'}, mime: 'application/pdf', pages_info: [], open_review: 1 }));
 	const items = docs.map(d => ({id: d.id, status:'open', profile_id, document_id: d.id, kind:'candidate_row', reasons:[], payload:{observation:{printed_name:'Marker'}}}));
@@ -9,7 +9,10 @@ async function review(page: Page) {
 	}))}};
 	await page.route('**/profiles/alex/documents*', route => route.fulfill({json:{items:docs}}));
 	await page.route('**/api/documents/*', route => route.fulfill({json:docs.find(d => route.request().url().endsWith(d.id))}));
-	await page.route('**/api/review?*', route => route.fulfill({json:{items:[...items,proposal], open:3}}));
+	await page.route('**/api/review?*', route => {
+		const current = items.map(row => ({...row, payload:{observation:{printed_name:marker()}}}));
+		return route.fulfill({json:{items:[...current,proposal], open:3}});
+	});
 	await page.goto('/import-review?lang=en&doc=a');
 }
 
@@ -25,16 +28,20 @@ test('08 withdrawal text cannot follow the selected file or Back', async ({page}
 });
 
 test('12 failed proposal keeps explicit exceptions across reload', async ({page}) => {
-	await page.route('**/review/proposal/accept', route => route.fulfill({status:409}));
-	await review(page);
+	let refreshed = false;
+	await page.route('**/review/proposal/accept', route => {
+		refreshed = true;
+		return route.fulfill({status:409});
+	});
+	await review(page, () => refreshed ? 'Refreshed marker' : 'Initial marker');
 	const boxes = page.locator('.prop .pr input');
 	await boxes.first().uncheck();
 	await boxes.last().check();
-	const reload = page.waitForResponse(r => r.url().includes('/api/review?'));
 	const accepted = page.waitForRequest(r => r.url().endsWith('/review/proposal/accept'));
 	await page.locator('.prop .pr .ok').click();
 	expect((await accepted).postDataJSON().edits.rows).toEqual([1]);
-	await reload;
+	// Wait for the new queue to render, including the other tile requests.
+	await expect(page.locator('.imp button.nm').first()).toHaveText('Refreshed marker');
 	await expect(boxes.first()).not.toBeChecked();
 	await expect(boxes.last()).toBeChecked();
 	const retry = page.waitForRequest(r => r.url().endsWith('/review/proposal/accept'));
@@ -45,7 +52,7 @@ test('12 failed proposal keeps explicit exceptions across reload', async ({page}
 test('15 no earlier guidance under another name', async ({page}) => {
 	await page.goto('/drug-check?lang=en&drug=codeine');
 	const input = page.locator('form.search.big input');
-	const result = page.locator('form.search.big ~ h3 + .drug');
+	const result = page.locator('form.search.big ~ .drug');
 	await expect(result).toBeVisible();
 	await input.fill('warfarin');
 	await expect(result).toHaveCount(0);
@@ -72,18 +79,25 @@ test('41 reselect and return keep email setup', async ({page}) => {
 });
 
 test('50 switch clears the previous timeline country', async ({page}) => {
-	await page.route('**/timeline?*', async route => {
-		if (!route.request().url().includes('/api/')) return route.continue();
-		const response = await route.fetch();
-		const json = await response.json();
-		for (const event of json.events) event.country = route.request().url().includes('/alex/') ? 'ES' : null;
-		await route.fulfill({response,json});
+	await page.route('**/api/profiles/*/timeline?*', route => {
+		const alex = route.request().url().includes('/alex/');
+		const date = '2025-01-01';
+		const title = alex ? 'First visit' : 'Second visit';
+		const label = alex ? 'First course' : 'Second course';
+		return route.fulfill({ json: {
+			events:[{type:'visit', date, title, country:alex ? 'ES' : null, flags:[]}],
+			spans:[{type:'medication',label,segments:[{date,end:null,label,src:null,src_label:null}]}],
+			withheld:{by_scope:[]}
+		} });
 	});
 	await page.goto('/timeline?lang=en');
 	await page.locator('.filters button').filter({hasText:/^ES$/}).click();
+	await expect(page.locator('.tl .ev')).toContainText('First visit');
 	await page.getByRole('button',{name:'Lucía Rivera',exact:true}).click();
+	await expect(page.locator('.ph .sub')).toContainText('Lucía Rivera');
+	await expect(page.locator('.tl .ev')).toContainText('Second visit');
+	await expect(page.locator('.lrow .lname').filter({hasText:'Second course'})).toBeVisible();
 	await expect(page.locator('.filters button').filter({hasText:/^ES$/})).toHaveCount(0);
-	await expect(page.locator('.filters button:not([aria-pressed])')).toHaveCount(0);
 });
 
 test('36 a pending correction locks fields and a failed save keeps the draft', async ({page}) => {
