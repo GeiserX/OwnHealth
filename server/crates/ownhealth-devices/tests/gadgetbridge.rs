@@ -403,3 +403,54 @@ async fn an_export_deleted_before_its_queued_import_again_stays_deleted() -> R {
     assert_eq!(left, 0, "a deleted export brings nothing back");
     Ok(())
 }
+
+/// A scale the household shares: Gadgetbridge tags each weighing with its user. With two people in the
+/// file, nothing says which of them is this profile, so no row that names a person is written (no
+/// 60 + 90 kg mix in one profile's daily mean); the rows of tables with no user column stay, and the
+/// summary counts what it left out. A replay of the same file keeps it out too.
+#[tokio::test]
+async fn a_database_naming_two_people_keeps_their_readings_out_of_one_profile() -> R {
+    let env = Env::new().await?;
+    let sam = env.fam.profile("sam");
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Gadgetbridge");
+    build(&path)?;
+    {
+        let db = Connection::open(&path)?;
+        for d in 0..3i64 {
+            let ms = (T0 + d * 86_400) * 1000;
+            db.execute(
+                "insert into MI_SCALE_WEIGHT_SAMPLE values (?1, 2, 2, 90.0)",
+                (ms + 25_260_000,),
+            )?;
+        }
+        db.execute_batch("pragma wal_checkpoint(truncate);")?;
+    }
+    let bytes = std::fs::read(&path)?;
+    let (state, result, err) = job(&env, upload(&env, bytes, "sam").await?).await?;
+    assert_eq!(state, "done", "{err:?}");
+    let by_metric: Vec<(String, i64)> =
+        sqlx::query_as("select metric, count(*) from wearable_sample where profile_id = $1 group by 1 order by 1")
+            .bind(sam)
+            .fetch_all(&env.db.pool)
+            .await?;
+    assert_eq!(
+        by_metric,
+        vec![("hr_resting".into(), 3), ("resp_rate".into(), 3), ("spo2".into(), 3)],
+        "only the rows that name no person"
+    );
+    // steps and heart rate of the band (user 1), and both people's weighings
+    let left_out = (1440 - 30) + 600 + 3 + 3;
+    assert_eq!(result["reasons"]["several_people"], json!(left_out), "{result}");
+    let flags: Value =
+        sqlx::query_scalar("select flags from document where profile_id = $1 and mime = 'application/vnd.sqlite3'")
+            .bind(sam)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(flags["gadgetbridge"]["people"], json!(2), "{flags}");
+    let daily_weight = env
+        .count("select count(*) from wearable_rollup where profile_id = $1 and metric = 'weight'", sam)
+        .await?;
+    assert_eq!(daily_weight, 0);
+    Ok(())
+}

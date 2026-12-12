@@ -77,9 +77,10 @@ fn secret_purpose(kind: &str) -> Option<&'static str> {
     }
 }
 
-/// Kinds whose items always belong to one profile: they cannot work without `profile_id`.
+/// Kinds whose items always belong to one profile: they cannot work without `profile_id`, and they stay
+/// bound to it (`sources::PERSONAL_FEED_KINDS`).
 fn needs_profile(kind: &str) -> bool {
-    matches!(kind, "shortcut" | "health_auto_export" | "nightscout")
+    sources::PERSONAL_FEED_KINDS.contains(&kind)
 }
 
 /// The poll interval a new source of this kind gets when the body names none; None for push kinds.

@@ -1082,3 +1082,60 @@ async fn an_orphaned_connection_can_be_hidden_without_removing_its_history() -> 
     assert!(retained);
     Ok(())
 }
+
+/// A Replace names the client it replaces: the save goes through only while that client is the one
+/// saved for the vendor and server it targets. A form opened to replace the sandbox client and then
+/// pointed at the production server never overwrites production's client id and secret.
+#[tokio::test]
+async fn a_replacement_lands_only_on_the_client_it_names() -> R {
+    let env = env().await?;
+    let mut c = alex(&env).await?;
+    let secret = "medicare-secret-repl-1";
+    let mut ids = Vec::new();
+    for issuer in [
+        "https://sandbox.bluebutton.cms.gov/v3/fhir",
+        "https://api.bluebutton.cms.gov/v3/fhir",
+    ] {
+        let r = c
+            .post(
+                "/api/connectors/clients",
+                &json!({"vendor": "bluebutton", "client_id": format!("id-{}", ids.len()), "client_secret": secret, "issuer": issuer}),
+            )
+            .await?;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        ids.push(r.json["client"]["id"].as_str().unwrap_or_default().to_string());
+    }
+    let (sandbox, production) = (&ids[0], &ids[1]);
+    let replace = |issuer: &str, replaces: &str| {
+        json!({"vendor": "bluebutton", "client_id": "id-new", "client_secret": "medicare-secret-repl-2",
+               "issuer": issuer, "replaces": replaces})
+    };
+    let r = c
+        .post(
+            "/api/connectors/clients",
+            &replace("https://api.bluebutton.cms.gov/v3/fhir", sandbox),
+        )
+        .await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "replace_target_changed"), "{}", r.json);
+    let kept: Vec<(String, String)> =
+        sqlx::query_as("select issuer, client_id from connector_client where vendor = 'bluebutton' order by issuer")
+            .fetch_all(env.pool())
+            .await?;
+    assert_eq!(
+        kept,
+        [
+            ("https://api.bluebutton.cms.gov/v3/fhir".into(), "id-1".into()),
+            ("https://sandbox.bluebutton.cms.gov/v3/fhir".into(), "id-0".into()),
+        ]
+    );
+    // the replacement it names goes through
+    let r = c
+        .post(
+            "/api/connectors/clients",
+            &replace("https://api.bluebutton.cms.gov/v3/fhir", production),
+        )
+        .await?;
+    assert!(r.status.is_success(), "{}", r.json);
+    assert_eq!(r.json["client"]["client_id"], "id-new", "{}", r.json);
+    Ok(())
+}

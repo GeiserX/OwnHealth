@@ -1070,6 +1070,7 @@ export const de: Table = {
 	fu_f_tag: "Paperless-Tag",
 	fu_f_lan: "In meinem Netz (eine LAN-Adresse ist erlaubt)",
 	fu_f_lan_d: "Standardmäßig aus: OwnHealth lehnt private Adressen ab, außer du hakst das für diese Quelle an.",
+	fu_f_bound: "Diese Quelle bleibt bei dieser Person und dieser Adresse. Für die Messwerte einer anderen Person oder einer anderen Seite füge eine neue Quelle hinzu; diese behält ihren Verlauf.",
 	fu_f_secret_keep: "leer lassen, um das gespeicherte zu behalten",
 	fu_f_secret_d: "Verschlüsselt mit OWNHEALTH_SECRETS_KEY gespeichert. Es wird nie wieder angezeigt, protokolliert oder an einen Agenten gesendet.",
 	fu_f_poll: "Prüfen alle (Minuten)",

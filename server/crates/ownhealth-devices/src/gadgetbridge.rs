@@ -18,6 +18,10 @@
 //! | `_RESPIRATORY_RATE_SAMPLE` | ms | `RESPIRATORY_RATE` or `RATE` -> resp_rate |
 //! | `_WEIGHT_SAMPLE` (Mi Scale, generic scales) | ms | `WEIGHT_KG` -> weight |
 //!
+//! Activity and scale tables name the Gadgetbridge user of each row (`USER_ID`). A database whose rows
+//! name more than one user (a shared scale) imports none of the rows that name a user, counted as
+//! `several_people`: nothing says which user this profile is ([`keep_one_person`]).
+//!
 //! Gadgetbridge writes 0 or 255 where a device measured nothing; values outside a plausible range are
 //! dropped, and so are times before 2000 or more than a day ahead (a band whose clock was never set
 //! writes 1970), counted as `bad_time`.
@@ -98,6 +102,8 @@ pub struct Device {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Raw {
     pub device_id: i64,
+    /// The Gadgetbridge user the row names (`USER_ID`), on the tables that have the column.
+    pub user_id: Option<i64>,
     pub metric: &'static str,
     pub t_ms: i64,
     pub v: f64,
@@ -227,8 +233,9 @@ pub fn read_db(path: &Path) -> Result<Read> {
             })
             .collect();
         let select: Vec<String> = picked.iter().map(|(c, ..)| (*c).to_string()).collect();
+        let user = if has("USER_ID") { "USER_ID" } else { "NULL" };
         let sql = format!(
-            "select TIMESTAMP, DEVICE_ID, {} from {}",
+            "select TIMESTAMP, DEVICE_ID, {user}, {} from {}",
             select.join(", "),
             quote(table)
         );
@@ -238,6 +245,7 @@ pub fn read_db(path: &Path) -> Result<Read> {
         while let Some(r) = rows.next().map_err(sql_err)? {
             let ts: i64 = r.get(0).map_err(sql_err)?;
             let device_id: i64 = r.get(1).map_err(sql_err)?;
+            let user_id: Option<i64> = r.get(2).map_err(sql_err)?;
             // greenDAO activity samples hold seconds, time samples milliseconds
             let t_ms = if ts > 100_000_000_000 {
                 ts
@@ -245,10 +253,11 @@ pub fn read_db(path: &Path) -> Result<Read> {
                 ts.saturating_mul(1000)
             };
             for (i, (_, metric, lo, hi)) in picked.iter().enumerate() {
-                let v: Option<f64> = r.get(i + 2).map_err(sql_err)?;
+                let v: Option<f64> = r.get(i + 3).map_err(sql_err)?;
                 if let Some(v) = v.filter(|v| (*lo..=*hi).contains(v)) {
                     out.samples.push(Raw {
                         device_id,
+                        user_id,
                         metric,
                         t_ms,
                         v,
@@ -265,6 +274,21 @@ pub fn read_db(path: &Path) -> Result<Read> {
         out.tables.insert(table.clone(), n);
     }
     Ok(out)
+}
+
+/// Leave out the rows that name a person when the database names more than one (`USER_ID`): a scale
+/// the household shares weighs everyone, and nothing in the file says which person is this profile's,
+/// so writing them would put another person's weight in this profile and its daily mean. Rows of tables
+/// without the column (a band's resting heart rate) stay with their device. Returns how many people the
+/// rows name and how many rows were left out.
+fn keep_one_person(samples: &mut Vec<Raw>) -> (usize, i64) {
+    let people: std::collections::BTreeSet<i64> = samples.iter().filter_map(|s| s.user_id).collect();
+    if people.len() < 2 {
+        return (people.len(), 0);
+    }
+    let before = samples.len();
+    samples.retain(|s| s.user_id.is_none());
+    (people.len(), (before - samples.len()) as i64)
 }
 
 /// Import a stored Gadgetbridge database document into its profile.
@@ -315,7 +339,8 @@ pub async fn import_gadgetbridge(
     }
     let (mut unknown_device, mut bad_time) = (0i64, 0i64);
     let latest_ms = (Utc::now() + Duration::days(1)).timestamp_millis();
-    let raw = std::mem::take(&mut read.samples);
+    let mut raw = std::mem::take(&mut read.samples);
+    let (people, other_person) = keep_one_person(&mut raw);
     // converted and written one batch at a time, so the samples never exist twice in full
     let mut touched = store::Touched::default();
     let mut w = store::Written::default();
@@ -358,11 +383,12 @@ pub async fn import_gadgetbridge(
     store::rebuild(&mut *conn, profile.id, touched).await?;
     let mut summary = ImportSummary::new(document_id.to_string());
     summary.accepted = w.new;
-    summary.skipped = w.duplicate() + unknown_device + bad_time;
+    summary.skipped = w.duplicate() + unknown_device + bad_time + other_person;
     for (reason, n) in [
         ("duplicate", w.duplicate()),
         ("unknown_device", unknown_device),
         ("bad_time", bad_time),
+        ("several_people", other_person),
     ] {
         if n > 0 {
             summary.reasons.insert(reason.into(), n);
@@ -374,6 +400,7 @@ pub async fn import_gadgetbridge(
         "devices": read.devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
         "tables": read.tables,
         "not_imported": read.not_imported,
+        "people": people,
     });
     sqlx::query(
         "update document set flags = flags || jsonb_build_object('gadgetbridge', cast($1 as jsonb)) where id = $2",

@@ -1070,6 +1070,7 @@ export const ca: Table = {
 	fu_f_tag: "Etiqueta de Paperless",
 	fu_f_lan: "A la meva xarxa (es permet una adreça local)",
 	fu_f_lan_d: "Desactivat per defecte: OwnHealth rebutja adreces privades si no ho marques per a aquest origen.",
+	fu_f_bound: "Aquest origen continua amb aquesta persona i aquesta adreça. Per portar les lectures d'una altra persona, o d'un altre lloc, afegeix un origen nou; aquest conserva el seu historial.",
 	fu_f_secret_keep: "deixa-ho buit per conservar el desat",
 	fu_f_secret_d: "Es desa xifrat amb OWNHEALTH_SECRETS_KEY. No es torna a mostrar, no es registra i no s'envia a cap agent.",
 	fu_f_poll: "Comprovar cada (minuts)",

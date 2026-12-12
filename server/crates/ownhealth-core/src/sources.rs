@@ -167,9 +167,60 @@ pub async fn list_sources(conn: &mut PgConnection, household_id: Uuid) -> Result
         .await?)
 }
 
+/// Kinds that carry one person's readings from one place: a phone's Health Auto Export pushes or iOS
+/// Shortcut, and a Nightscout site. Each is bound for life to its person and, when it reads a site, to
+/// that site's address ([`feed_binding`]): its token, cursor, run history and readings belong to that
+/// binding. Pointing it elsewhere would write the next delivery (the phone keeps sending, the cursor
+/// skips the new site's history) into the wrong place, so another person or another site is a new
+/// connection, and this one keeps its history until it is switched off or deleted.
+pub const PERSONAL_FEED_KINDS: [&str; 3] = ["shortcut", "health_auto_export", "nightscout"];
+
+/// What a source of `kind` stays bound to ([`PERSONAL_FEED_KINDS`]): its profile and the address it
+/// reads (`base_url`, or the older `url`, with `allow_private`). None for any other kind, which may be
+/// moved and pointed elsewhere.
+pub fn feed_binding(kind: &str, profile_id: Option<Uuid>, config: &Value) -> Option<(Option<Uuid>, Value)> {
+    if !PERSONAL_FEED_KINDS.contains(&kind) {
+        return None;
+    }
+    let address = match kind {
+        "nightscout" => {
+            let url = config
+                .get("base_url")
+                .filter(|v| !v.is_null())
+                .or_else(|| config.get("url"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let private = config.get("allow_private").and_then(Value::as_bool).unwrap_or(false);
+            json!([url, private])
+        }
+        _ => Value::Null,
+    };
+    Some((profile_id, address))
+}
+
 pub async fn update_source(conn: &mut PgConnection, id: Uuid, p: &SourcePatch) -> Result<Source> {
     if p.poll_seconds.is_some_and(|ps| ps.is_some_and(|s| s < 60)) {
         return Err(Error::Invalid("poll_seconds must be at least 60".into()));
+    }
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    // the binding is checked against the row this update locks, so a delivery that reads the source
+    // after it sees the same person and site
+    let current: Option<(String, Option<Uuid>, Value)> =
+        sqlx::query_as("select kind, profile_id, config from source where id = $1 for update")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some((kind, profile_id, config)) = &current {
+        let next_profile = p.profile_id.unwrap_or(*profile_id);
+        let next_config = p.config.as_ref().unwrap_or(config);
+        if feed_binding(kind, *profile_id, config) != feed_binding(kind, next_profile, next_config) {
+            return Err(Error::Lifecycle(
+                "This connection stays with the person and the address it was set up for. To bring in \
+                 another person's readings, or another site's, add a new connection; this one keeps its \
+                 history, and you can switch it off or delete it."
+                    .into(),
+            ));
+        }
     }
     let sql = format!(
         "update source set label = coalesce($2, label), \
@@ -180,7 +231,6 @@ pub async fn update_source(conn: &mut PgConnection, id: Uuid, p: &SourcePatch) -
            poll_seconds = case when $9 then $10 else poll_seconds end \
          where id = $1 returning {COLS}"
     );
-    let mut tx = sqlx::Connection::begin(conn).await?;
     let row: Option<Source> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .bind(&p.label)

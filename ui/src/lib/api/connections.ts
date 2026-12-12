@@ -31,7 +31,8 @@ export const getConnectorProfiles = () => get<ConnectorProfiles>('/connectors/pr
 /** The household's own vendor clients; never a secret. */
 export const listConnectorClients = () => get<{ clients: SavedClient[] }>('/connectors/clients');
 /** Save the household's client for one vendor (and server): the secret is sealed and never comes back. */
-export const saveConnectorClient = (body: { vendor: string; client_id: string; client_secret?: string; issuer?: string | null }) =>
+/** Save the household's client; `replaces` names the saved client a Replace overwrites (the server refuses when it is not the one for this server). */
+export const saveConnectorClient = (body: { vendor: string; client_id: string; client_secret?: string; issuer?: string | null; replaces?: Uuid }) =>
 	post<{ client: SavedClient; replaced: boolean }>('/connectors/clients', body);
 /** Remove an unused client and its sealed secret. */
 export const deleteConnectorClient = (id: Uuid) => del<{ id: Uuid }>(`/connectors/clients/${encodeURIComponent(id)}`);

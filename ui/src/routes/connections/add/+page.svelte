@@ -6,7 +6,7 @@
 	// app's client id (and secret, sealed by the server and never shown again), then connect through the
 	// one launch route. Every vendor says it is not verified live. Logic in ./wizard.ts.
 	import '#lib/components/pages2/pages2.css';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { ApiError } from '#lib/api/core';
 	import { deleteConnectorClient, getConnectorProfiles, launchConnector, listConnectorClients, openBrands, saveConnectorClient, searchBrands } from '#lib/api/connections';
 	import type { BrandDirectory, BrandHit, ConnectorProfiles, SavedClient } from '#lib/api/types';
@@ -55,7 +55,25 @@
 
 	// The client: the saved one for this server, or the form that saves one.
 	const client = $derived(vendor && server ? clientFor(clients.data ?? [], vendor, server) : null);
-	let replacing = $state(false);
+	// a Replace belongs to the client it was opened on: once the vendor or server points at another
+	// client (or none), the form is no replacement of it any more, and the draft goes with it
+	let replacingId = $state<string | null>(null);
+	const replacing = $derived(replacingId != null && client?.id === replacingId);
+	// the vendor and server a draft is for: a change clears the draft and any answer about the last one
+	const draftKey = () => `${vendorKey ?? ''}\n${server ?? ''}`;
+	let draftFor = '';
+	$effect(() => {
+		const key = draftKey();
+		if (key === draftFor) return;
+		draftFor = key;
+		untrack(() => {
+			replacingId = null;
+			clientId = '';
+			secret = '';
+			saveError = null;
+			saved = null;
+		});
+	});
 	let clientId = $state('');
 	let secret = $state('');
 	let saving = $state(false);
@@ -93,7 +111,7 @@
 		other = '';
 		facility = null;
 		searchError = null;
-		replacing = false;
+		replacingId = null;
 		clientId = '';
 		secret = '';
 		saveError = null;
@@ -142,23 +160,28 @@
 		if (!vendor || !server) return;
 		saving = true;
 		saveError = null;
+		const target = replacing ? client : null;
+		const asked = draftKey();
 		try {
 			const confidential = needsSecret(vendor);
 			await saveConnectorClient({
 				vendor: vendor.key,
 				client_id: clientId.trim(),
 				client_secret: confidential ? secret : undefined,
-				issuer: saveIssuer(vendor, server, replacing ? client : null)
+				issuer: saveIssuer(vendor, server, target),
+				...(target && { replaces: target.id })
 			});
-			saved = confidential ? 'secret' : 'public';
-			replacing = false;
-			clientId = '';
 			await loadClients();
+			// the person moved to another vendor or server while this saved: its answer is not theirs
+			if (asked !== draftKey()) return;
+			saved = confidential ? 'secret' : 'public';
+			replacingId = null;
+			clientId = '';
 			// the form that held the focus is gone: the focus goes to the answer that replaced it
 			await tick();
 			savedEl?.focus();
 		} catch (err) {
-			saveError = failure(err);
+			if (asked === draftKey()) saveError = failure(err);
 		} finally {
 			// the secret leaves the page whatever the answer: a retry pastes it again
 			secret = '';
@@ -188,7 +211,7 @@
 				if (!(err instanceof ApiError && err.status === 404)) throw err;
 			});
 			if (client?.id === id) {
-				replacing = false;
+				replacingId = null;
 				clientId = '';
 				secret = '';
 				saved = null;
@@ -372,7 +395,7 @@
 				{#if client && !replacing}
 					<div class="p2row">
 						<span>{tf('cw_have_client', { client_id: client.client_id })}{#if client.confidential}&nbsp;{t('cw_have_client_secret')}{/if}</span>
-						<button class="btn sm" type="button" onclick={() => ((replacing = true), (saved = null))}>{t('cw_replace')}</button>
+						<button class="btn sm" type="button" onclick={() => ((replacingId = client.id), (saved = null))}>{t('cw_replace')}</button>
 					</div>
 				{:else if clients.data}
 					<form use:appForm class="p2form" onsubmit={save} aria-labelledby="cw-client">
@@ -384,8 +407,9 @@
 						{/if}
 						{#if saveError}<div class="p2err" role="alert" title={saveError.raw}>{saveError.text}</div>{/if}
 						<div class="p2row">
-							<button class="btn pri" type="submit" disabled={saving || removing || !clientId.trim() || (needsSecret(vendor) && !secret)}>{t('cw_save')}</button>
-							{#if client}<button class="btn" type="button" onclick={() => ((replacing = false), (secret = ''), (clientId = ''), (saveError = null))}>{t('cw_cancel')}</button>{/if}
+							<button class="btn pri" type="submit" disabled={saving || removing || !clientId.trim() || (needsSecret(vendor) && !secret)} aria-describedby="cw-save-for">{t('cw_save')}</button>
+							<span class="dim mono" id="cw-save-for">{tf('cw_server_picked', { server })}</span>
+							{#if client}<button class="btn" type="button" onclick={() => ((replacingId = null), (secret = ''), (clientId = ''), (saveError = null))}>{t('cw_cancel')}</button>{/if}
 						</div>
 					</form>
 				{:else if clients.error}

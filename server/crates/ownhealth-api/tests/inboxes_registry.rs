@@ -497,3 +497,97 @@ async fn two_folder_sources_never_read_the_same_folder() -> R {
     assert_eq!(env.scalar_i64("select count(*) from source").await?, 2);
     Ok(())
 }
+
+/// A phone's push inbox and a Nightscout site stay with the person and the site they were set up for:
+/// the phone keeps sending the first person's readings, and the cursor would skip the new site's
+/// history. Another person or another site is a new connection; the old one keeps its history and can
+/// still be renamed, slowed or switched off.
+#[tokio::test]
+async fn a_personal_feed_keeps_its_person_and_its_site() -> R {
+    let env = env().await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "health_auto_export", "label": "iPhone de Alex", "profile_id": env.profile("alex")}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let phone = r.json["id"].as_str().unwrap_or_default().to_string();
+    let r = alex
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "nightscout", "label": "Sensor de Lucía", "profile_id": env.profile("lucia"),
+                    "secret": "ns-token", "config": {"base_url": "https://ns.rivera.example"}}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let site = r.json["id"].as_str().unwrap_or_default().to_string();
+
+    // alex manages both profiles, and still cannot send his phone's readings to lucía
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{phone}"),
+            Some(&json!({"profile_id": env.profile("lucia")})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    assert!(r.json["message"].as_str().unwrap_or_default().contains("new connection"), "{}", r.json);
+    // nor read another site into lucía's sensor history, even with that site's token
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{site}"),
+            Some(&json!({"config": {"base_url": "https://ns2.rivera.example"}, "secret": "ns2-token"})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{site}"),
+            Some(&json!({"profile_id": env.profile("alex")})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    let bound: Vec<(String, Option<uuid::Uuid>, Option<String>)> =
+        sqlx::query_as("select kind, profile_id, config->>'base_url' from source order by kind")
+            .fetch_all(env.pool())
+            .await?;
+    assert_eq!(
+        bound,
+        [
+            ("health_auto_export".into(), Some(env.profile("alex")), None),
+            (
+                "nightscout".into(),
+                Some(env.profile("lucia")),
+                Some("https://ns.rivera.example".into())
+            ),
+        ]
+    );
+
+    // everything else still changes, and saving the same person and site again is no move
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{phone}"),
+            Some(&json!({"label": "iPhone viejo", "profile_id": env.profile("alex"), "enabled": false})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = alex
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{site}"),
+            Some(&json!({"config": {"base_url": "https://ns.rivera.example"}, "poll_seconds": 600})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    Ok(())
+}

@@ -707,6 +707,11 @@ struct ClientIn {
     client_secret: Option<String>,
     #[serde(default)]
     issuer: Option<String>,
+    /// The saved client this save replaces, when the person chose Replace: the save goes through only
+    /// while that client is still the one for this vendor and server, so a form left open on one
+    /// server never overwrites another server's registration.
+    #[serde(default)]
+    replaces: Option<Uuid>,
 }
 
 fn unfit(code: &str, message: &str) -> Fail {
@@ -870,6 +875,14 @@ async fn save_client(
     .bind(&issuer)
     .fetch_optional(&mut *tx)
     .await?;
+    if b.replaces.is_some() && b.replaces != existing {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "replace_target_changed",
+            "The client you chose to replace is not the one saved for this server. Choose the server again, then Replace.",
+        )
+        .into());
+    }
     if let Some(client) = existing {
         in_use_elsewhere(&mut tx, &p, household, client).await?;
     }

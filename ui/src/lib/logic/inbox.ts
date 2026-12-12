@@ -11,6 +11,8 @@ export const PUSH_KINDS: Kind[] = ['paperless', 'shortcut', 'health_auto_export'
 export const POLL_KINDS: Kind[] = ['email', 'folder', 'paperless', 'nightscout', 'clinvar'];
 /** Kinds whose data always belongs to one profile (email picks it per sender rule, a folder per subfolder). */
 export const PROFILE_KINDS: Kind[] = ['paperless', 'shortcut', 'health_auto_export', 'nightscout'];
+/** Kinds that stay with the person (and the site) they were set up for: another person or site is a new source. */
+export const BOUND_KINDS: Kind[] = ['shortcut', 'health_auto_export', 'nightscout'];
 /** The secret each kind keeps sealed, if any. */
 export const SECRET_OF: Partial<Record<Kind, 'imap_password' | 'paperless_token' | 'nightscout_token'>> = {
 	email: 'imap_password',

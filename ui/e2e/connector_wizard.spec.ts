@@ -23,7 +23,7 @@ function collectPageErrors(page: Page): string[] {
 /** A fresh client secret per run: no secret literal in the repository. */
 const freshSecret = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, '0')).join('');
 
-const CLIENT_IDS = ['e2e-healow', 'e2e-medicare', 'e2e-oracle', 'e2e-delete-en', 'e2e-delete-es'];
+const CLIENT_IDS = ['e2e-healow', 'e2e-medicare', 'e2e-oracle', 'e2e-delete-en', 'e2e-delete-es', 'e2e-bb-prod', 'e2e-bb-sandbox', 'e2e-bb-new'];
 const SCOPES_V2 =
 	'openid fhirUser launch/patient offline_access patient/Patient.rs patient/AllergyIntolerance.rs patient/Condition.rs patient/DiagnosticReport.rs patient/DocumentReference.rs patient/Encounter.rs patient/Immunization.rs patient/Medication.rs patient/MedicationRequest.rs patient/Observation.rs patient/Procedure.rs';
 
@@ -202,6 +202,61 @@ test('Medicare through the wizard, in Spanish, with the client saved once and re
 	await expect(page.getByRole('status').filter({ hasText: 'Medicare está conectada.' })).toBeVisible();
 	await expect(page).toHaveURL(`${app}/connections`);
 	await expect(page.getByRole('article', { name: 'Medicare' })).toContainText('Medicare (Blue Button)');
+	expect(errors).toEqual([]);
+});
+
+test('a Replace opened on one server never saves over another server\'s client', async ({ page }) => {
+	const errors = collectPageErrors(page);
+	const PROD = 'https://api.bluebutton.cms.gov/v3/fhir';
+	const SANDBOX = 'https://sandbox.bluebutton.cms.gov/v3/fhir';
+	const clientOf = (issuer: string) => sql(`select client_id from connector_client where vendor = 'bluebutton' and issuer = '${issuer}'`);
+	await page.goto('/connections/add?lang=en');
+	await page.locator('label[data-vendor="bluebutton"]').click();
+	for (const [server, id] of [
+		[PROD, 'e2e-bb-prod'],
+		[SANDBOX, 'e2e-bb-sandbox']
+	]) {
+		await page.getByRole('radio', { name: server }).check();
+		await page.getByLabel('Client id', { exact: true }).fill(id);
+		await page.getByLabel('Client secret', { exact: true }).fill(freshSecret());
+		await page.getByRole('button', { name: 'Save client' }).click();
+		await expect(page.getByText(`A client is saved for this server: ${id}.`)).toBeVisible();
+	}
+
+	// Replace on the sandbox, then pick production: the draft does not follow, and production's client
+	// shows as saved, with its own Replace
+	await page.getByRole('button', { name: 'Replace' }).click();
+	await page.getByLabel('Client id', { exact: true }).fill('e2e-bb-new');
+	await expect(page.getByText(`Server: ${SANDBOX}`).last()).toBeVisible();
+	await page.getByRole('radio', { name: PROD }).check();
+	await expect(page.getByText('A client is saved for this server: e2e-bb-prod.')).toBeVisible();
+	await expect(page.getByLabel('Client id', { exact: true })).toHaveCount(0);
+	await page.getByRole('button', { name: 'Replace' }).click();
+	await expect(page.getByLabel('Client id', { exact: true })).toHaveValue('');
+	await page.getByRole('button', { name: 'Cancel' }).click();
+
+	// a slow save of the sandbox's replacement lands on the sandbox, and its answer does not show on
+	// production, picked while it ran
+	await page.getByRole('radio', { name: SANDBOX }).check();
+	await page.getByRole('button', { name: 'Replace' }).click();
+	await page.getByLabel('Client id', { exact: true }).fill('e2e-bb-new');
+	await page.getByLabel('Client secret', { exact: true }).fill(freshSecret());
+	let release = () => {};
+	const held = new Promise<void>((r) => (release = r));
+	await page.route('**/api/connectors/clients', async (route) => {
+		if (route.request().method() === 'POST') await held;
+		await route.continue();
+	});
+	const answer = page.waitForResponse((r) => r.url().endsWith('/api/connectors/clients') && r.request().method() === 'POST');
+	await page.getByRole('button', { name: 'Save client' }).click();
+	await page.getByRole('radio', { name: PROD }).check();
+	release();
+	await answer;
+	await page.unroute('**/api/connectors/clients');
+	await expect(page.getByText('A client is saved for this server: e2e-bb-prod.')).toBeVisible();
+	await expect(page.getByText('Client saved. The secret is sealed and not shown again.')).toHaveCount(0);
+	expect(clientOf(PROD)).toBe('e2e-bb-prod');
+	expect(clientOf(SANDBOX)).toBe('e2e-bb-new');
 	expect(errors).toEqual([]);
 });
 

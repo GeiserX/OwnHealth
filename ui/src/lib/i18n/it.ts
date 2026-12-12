@@ -1070,6 +1070,7 @@ export const it: Table = {
 	fu_f_tag: "Etichetta Paperless",
 	fu_f_lan: "Sulla mia rete (è consentito un indirizzo locale)",
 	fu_f_lan_d: "Disattivato per impostazione predefinita: OwnHealth rifiuta gli indirizzi privati a meno che tu non lo spunti per questa fonte.",
+	fu_f_bound: "Questa fonte resta legata a questa persona e a questo indirizzo. Per portare le misurazioni di un'altra persona, o di un altro sito, aggiungi una nuova fonte; questa conserva la sua cronologia.",
 	fu_f_secret_keep: "lascia vuoto per conservare quello salvato",
 	fu_f_secret_d: "Salvato cifrato con OWNHEALTH_SECRETS_KEY. Non viene più mostrato, registrato né inviato a un agente.",
 	fu_f_poll: "Controlla ogni (minuti)",
