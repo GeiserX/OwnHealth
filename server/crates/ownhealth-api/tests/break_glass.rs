@@ -4313,3 +4313,20 @@ async fn a_timeline_records_emergency_use_only_for_the_events_it_returns() -> R 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn archive_intake_requires_records_on_the_guardians_own_grant() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary", "read:sensitive"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let profile = me_alex(&mut sam).await?;
+    assert_eq!(profile["break_glass"], true);
+    assert_eq!(profile["archive_intake"], false);
+
+    b.grant_sam("guardian", &["read:summary", "read:sensitive", "read:records"])
+        .await?;
+    assert_eq!(b.request(id).await?.0, "active");
+    assert_eq!(me_alex(&mut sam).await?["archive_intake"], true);
+    Ok(())
+}

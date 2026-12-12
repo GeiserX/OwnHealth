@@ -182,7 +182,8 @@ async fn jsonl_explains_every_row_and_preserves_originals_and_existing_versions(
         ],
         "{preview}"
     );
-    assert_eq!(preview["rows"][1]["matches"][0]["value"], "92");
+    let matched = preview["rows"][1]["matches"][0]["id"].as_str().context("match id")?;
+    assert_eq!(preview["facts"][matched]["value"], "92");
     assert_eq!(preview["rows"][3]["line"], 5);
     assert_eq!(preview["rows"][3]["reasons"], json!(["invalid_line"]));
     assert_eq!(preview["rows"][5]["reasons"], json!(["bad_source"]));
@@ -1222,5 +1223,345 @@ async fn batch_approval_counts_every_pdf_row_with_only_one_citation() -> R {
     );
     assert_eq!(app.count("select count(*) from observation_link").await?, 1);
     assert_eq!(app.count("select count(*) from audit_event where action = 'archive_approve' and rows_out = 2 and cardinality(src_ids) = 1").await?, 1);
+    Ok(())
+}
+
+async fn sidecar_path(app: &App, rows: &[Value]) -> anyhow::Result<String> {
+    let (status, sidecar) = sidecar_upload(app, rows).await?;
+    assert_eq!(status, StatusCode::OK, "{sidecar}");
+    let id = sidecar["items"][0]["document_id"].as_str().context("sidecar id")?;
+    Ok(format!("/documents/{id}/archive"))
+}
+
+async fn sidecar_preview(app: &App, rows: &[Value]) -> anyhow::Result<Value> {
+    let path = sidecar_path(app, rows).await?;
+    let (status, preview) = app.get("alex", &path).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    Ok(preview)
+}
+
+#[tokio::test]
+async fn a_printed_comparator_distinguishes_a_limit_from_a_plain_value() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (file, _) = original(&app).await?;
+    let row = |value| lab_row(&file["sha256"], value);
+    let preview = sidecar_preview(&app, &[row("<92"), row("92")]).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "conflict");
+    assert_eq!(preview["rows"][0]["matches"][0]["exact"], false);
+    assert_eq!(preview["rows"][1]["outcome"], "exact");
+    Ok(())
+}
+
+#[tokio::test]
+async fn disagreeing_printed_and_explicit_comparators_need_review() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (file, _) = original(&app).await?;
+    let mut row = lab_row(&file["sha256"], ">92");
+    row["lab"]["comparator"] = json!("<");
+    let preview = sidecar_preview(&app, &[row]).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "ambiguous");
+    assert_eq!(preview["rows"][0]["matches"][0]["exact"], false);
+    Ok(())
+}
+
+fn assert_invalid_lines_then_exact(preview: &Value) {
+    for index in [0, 1] {
+        let row = &preview["rows"][index];
+        assert_eq!(row["outcome"], "skipped", "{row}");
+        assert_eq!(row["reasons"], json!(["invalid_line"]));
+    }
+    assert_eq!(preview["rows"][2]["outcome"], "exact");
+}
+
+#[tokio::test]
+async fn unsupported_local_and_utc_dates_skip_only_the_bad_lines() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (file, _) = original(&app).await?;
+    let valid = lab_row(&file["sha256"], "92");
+    let mut local = valid.clone();
+    local["lab"]["date"] = json!("0000-01-01");
+    let mut utc = valid.clone();
+    utc["lab"]["date"] = json!("0001-01-01");
+    utc["lab"]["at"] = json!("0001-01-01T00:30:00+02:00");
+    assert_invalid_lines_then_exact(&sidecar_preview(&app, &[local, utc, valid]).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nul_in_an_alias_or_condition_skips_only_the_bad_lines() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (file, _) = original(&app).await?;
+    let valid = lab_row(&file["sha256"], "92");
+    let mut alias = valid.clone();
+    alias["lab"]["alias_group"] = json!("glucose\0");
+    let condition = json!({
+        "source":valid["source"], "kind":"condition", "fields":{"text":"Dermatitis\0"}
+    });
+    assert_invalid_lines_then_exact(&sidecar_preview(&app, &[alias, condition, valid]).await?);
+    Ok(())
+}
+
+async fn saved_record(app: &App, kind: &str, mut fields: Value) -> anyhow::Result<Uuid> {
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+    fields["profile_id"] = json!(app.family.profile("alex"));
+    let record = RecordIn::from_json(kind, fields)?;
+    let mut tx = app.rt.pool.begin().await?;
+    let id = add_record(
+        &mut tx,
+        &record,
+        &SrcRef::New(SrcIn::manual(Some(app.family.user("alex")))),
+        RecordOptions::new("person"),
+    )
+    .await?
+    .id;
+    tx.commit().await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn condition_lookup_ignores_leading_tabs_in_saved_labels() -> R {
+    let app = app().await?;
+    let fields = json!({"text":"\tDermatitis", "onset":"2026-09-14"});
+    let target = saved_record(&app, "condition", fields).await?;
+    let (file, _) = original(&app).await?;
+    let row = json!({
+        "source":{"sha256":file["sha256"], "page":1}, "kind":"condition",
+        "fields":{"text":"Dermatitis", "onset":"2026-09-14"}
+    });
+    let preview = sidecar_preview(&app, &[row]).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact");
+    assert_eq!(preview["rows"][0]["matches"][0]["id"], json!(target));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_linked_sidecar_stays_linked_as_same_day_readings_accumulate() -> R {
+    let app = app().await?;
+    // The lower ID remains among the first ten even if all nine later IDs sort before it.
+    let target = saved_lab(&app, "92").await?.min(saved_lab(&app, "92").await?);
+    let (file, _) = original(&app).await?;
+    let path = sidecar_path(&app, &[lab_row(&file["sha256"], "92")]).await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    let decision = json!({"version":preview["version"], "key":preview["rows"][0]["key"], "target":target});
+    assert_eq!(
+        app.post("alex", &path, Some(decision)).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    for _ in 0..9 {
+        saved_lab(&app, "92").await?;
+    }
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["outcome"], "linked", "{row}");
+    assert_eq!(row["matches"], json!([{"id":target,"exact":true}]));
+    assert_eq!(row["matches_truncated"], false);
+    assert_eq!(preview["facts"].as_object().context("facts")?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cited_reading_beyond_the_first_ten_ids_is_shown_first() -> R {
+    let app = app().await?;
+    let mut ids = Vec::new();
+    for _ in 0..11 {
+        ids.push(saved_lab(&app, "92").await?);
+    }
+    let target = ids.into_iter().max().context("last reading")?;
+    let (file, _) = original(&app).await?;
+    let row = lab_row(&file["sha256"], "92");
+    let mut pinned = row.clone();
+    pinned["record_id"] = json!(target);
+    let path = sidecar_path(&app, &[pinned]).await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    let preview = sidecar_preview(&app, &[row]).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "linked");
+    assert_eq!(preview["rows"][0]["matches"][0]["id"], json!(target));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_allergy_rows_share_bounded_fact_summaries() -> R {
+    let app = app().await?;
+    let reaction = "x".repeat(10 * 1024);
+    for _ in 0..10 {
+        saved_record(&app, "allergy", json!({"substance":"Pollen", "reaction_text":reaction})).await?;
+    }
+    let (file, _) = original(&app).await?;
+    let row = json!({
+        "source":{"sha256":file["sha256"], "page":1}, "kind":"allergy", "fields":{"substance":"Pollen"}
+    });
+    let path = sidecar_path(&app, &vec![row; 500]).await?;
+    let req = Request::get(path)
+        .header(header::COOKIE, app.cookie("alex").await?)
+        .body(Body::empty())?;
+    let (status, _, body) = app.send_raw(req).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.len() < 1024 * 1024, "preview bytes: {}", body.len());
+    let preview: Value = serde_json::from_slice(&body)?;
+    let facts = preview["facts"].as_object().context("facts")?;
+    assert_eq!(facts.len(), 10);
+    for fact in facts.values() {
+        assert_eq!(fact["detail"], format!("{}…", "x".repeat(200)));
+    }
+    let rows = preview["rows"].as_array().context("rows")?;
+    assert_eq!(rows.len(), 500);
+    for row in rows {
+        let matches = row["matches"].as_array().context("matches")?;
+        assert_eq!(matches.len(), 10);
+        for candidate in matches {
+            let id = candidate["id"].as_str().context("id")?;
+            assert!(facts.contains_key(id));
+            assert_eq!(candidate, &json!({"id":id,"exact":true}));
+        }
+    }
+    Ok(())
+}
+
+async fn assert_sidecar_refused_before_storage(archive: bool, bytes: &[u8]) -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    let app = app().await?;
+    let mut fields = vec![("profile", "alex")];
+    if archive {
+        fields.push(("archive", "true"));
+    }
+    let (status, response) = app.upload("alex", &fields, &[("notes.jsonl", bytes)]).await?;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{response}");
+    let owner = BlobOwner::Profile(app.family.profile("alex"));
+    assert!(!app.rt.blobs.exists(owner, &sha256_hex(bytes)?));
+    Ok(())
+}
+
+#[tokio::test]
+async fn header_only_archive_does_not_publish_a_blob() -> R {
+    assert_sidecar_refused_before_storage(true, br#"{"schema":"ownhealth.clinical-archive/v1"}"#).await
+}
+
+#[tokio::test]
+async fn ordinary_sidecar_upload_does_not_publish_a_blob() -> R {
+    let row = lab_row(&json!("0".repeat(64)), "92");
+    let bytes = format!("{{\"schema\":\"ownhealth.clinical-archive/v1\"}}\n{row}\n");
+    assert_sidecar_refused_before_storage(false, bytes.as_bytes()).await
+}
+
+fn glucose_report(collected: &str, range: &str) -> Vec<u8> {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected,
+        report_id: "LN-ARCHIVE-GLUCOSE",
+        pages: vec![vec![LabRow::new("Glucosa", "92", "mg/dL", range)]],
+    })
+    .0
+}
+
+async fn edit_conflicting_glucose(app: &App, edits: Value) -> R {
+    saved_lab(app, "103").await?;
+    let id = upload_archive_pdf(app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "conflict", "{preview}");
+    let decision = json!({"version":preview["version"], "key":preview["rows"][0]["key"], "edits":edits});
+    assert_eq!(
+        app.post("alex", &path, Some(decision)).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn editing_a_pdf_unit_converts_both_bounds_and_preserves_the_printed_range() -> R {
+    use ownhealth_normalize::convert;
+    use rust_decimal::Decimal;
+    let app = app().await?;
+    edit_conflicting_glucose(&app, json!({"unit_ucum":"mmol/L", "value_num":"5.1"})).await?;
+    let (unit, printed, low, high): (String, String, Decimal, Decimal) = sqlx::query_as(
+        "select unit_ucum, printed_ref_range, ref_low, ref_high from observation where document_id is not null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
+    assert_eq!(unit, "mmol/L");
+    assert_eq!(printed, "70 - 110");
+    assert_eq!(Some(low), convert(70.into(), "mg/dL", "mmol/L", "glucose")?);
+    assert_eq!(Some(high), convert(110.into(), "mg/dL", "mmol/L", "glucose")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn editing_a_pdf_analyte_clears_both_bounds_and_preserves_the_printed_range() -> R {
+    let app = app().await?;
+    edit_conflicting_glucose(&app, json!({"alias_group":"ldl_c"})).await?;
+    let (alias, printed, cleared): (String, String, bool) = sqlx::query_as(
+        "select alias_group, printed_ref_range, ref_low is null and ref_high is null
+         from observation where document_id is not null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
+    assert_eq!(alias, "ldl_c");
+    assert_eq!(printed, "70 - 110");
+    assert!(cleared);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pdf_clock_with_a_non_utc_offset_is_previewed_and_saved_as_a_date() -> R {
+    let app = app().await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026 00:00 +02:00", "")).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["date"], "2026-09-14", "{row}");
+    let decision = json!({"version":preview["version"], "key":row["key"]});
+    assert_eq!(
+        app.post("alex", &path, Some(decision)).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(
+        app.count(
+            "select count(*) from observation where effective_precision = 'date' and effective_date = '2026-09-14'"
+        )
+        .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_pdf_midnight_only_auto_links_a_saved_exact_midnight() -> R {
+    for precision in [EffectivePrecision::Exact, EffectivePrecision::Date] {
+        let app = app().await?;
+        store_lab(&app, &lab_observation(&app, "92")?, precision).await?;
+        let pdf = glucose_report("14/09/2026 00:00", "70 - 110");
+        let (status, upload) = app
+            .upload("alex", &[("profile", "alex")], &[("ordinary.pdf", &pdf)])
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{upload}");
+        let id = serde_json::from_value(upload["items"][0]["document_id"].clone())?;
+        let mut tx = app.rt.pool.begin().await?;
+        let summary = ownhealth_ingest_pdf::import_pdf(&mut tx, &app.rt.blobs, id, false).await?;
+        tx.commit().await?;
+        let links = app.count("select count(*) from observation_link").await?;
+        let reviews = app
+            .count("select count(*) from review_item where kind = 'candidate_row' and status = 'open'")
+            .await?;
+        if precision == EffectivePrecision::Exact {
+            assert_eq!((links, reviews), (1, 0), "{}", summary.to_value());
+        } else {
+            assert_eq!((links, reviews), (0, 1), "{}", summary.to_value());
+            assert_eq!(summary.reasons.get("collection_time_unknown"), Some(&1));
+        }
+        assert_eq!(app.count("select count(*) from observation").await?, 1);
+    }
     Ok(())
 }
