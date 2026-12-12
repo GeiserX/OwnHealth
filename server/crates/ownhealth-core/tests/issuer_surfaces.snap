@@ -411,7 +411,7 @@ let group = s.get("group").map(text).unwrap_or_default();
 "key": format!("stale:{rule}:{group}"), "rule": rule, "area": "lab", "kind": "recency",
 "status": "overdue", "group": group,
 let group = it.get("group").map(text).unwrap_or_default();
-.filter(|i| i["area"] != "lab" && i["area"] != "document" && visible(i, scopes))
+.filter(|i| i["area"] != "lab" && i["area"] != "document" && visible(i, audience))
 
 == ownhealth-rules/src/rendering.rs
 -- group_name goes through GroupsShown::group_shown, built by groups_of through issuer::shown_groups
