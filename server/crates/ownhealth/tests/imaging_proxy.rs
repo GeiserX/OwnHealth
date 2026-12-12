@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -24,6 +24,7 @@ use ownhealth_core::access::all_scopes;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::testing::TestDb;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -224,6 +225,52 @@ fn fake_answer(log: &Mutex<Vec<Seen>>, req: Request) -> Response {
     json(json!([]))
 }
 
+/// Orthanc's keep-alive as the app sees it through a port forward: Orthanc closes a connection
+/// that was idle for `idle`, and the app only finds out when it sends its next request on it, which
+/// then gets no answer.
+async fn keep_alive_gate(backend: &str, idle: Duration) -> anyhow::Result<String> {
+    let backend = backend.trim_start_matches("http://").to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(&backend).await else {
+                    return;
+                };
+                let (mut from_app, mut to_app) = client.into_split();
+                let (mut from_orthanc, mut to_orthanc) = server.into_split();
+                let last = Arc::new(Mutex::new(Instant::now()));
+                let answered = last.clone();
+                let answers = tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n @ 1..) = from_orthanc.read(&mut buf).await {
+                        if to_app.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        if let Ok(mut t) = answered.lock() {
+                            *t = Instant::now();
+                        }
+                    }
+                });
+                let mut buf = [0u8; 8192];
+                while let Ok(n @ 1..) = from_app.read(&mut buf).await {
+                    let gone = last.lock().map(|t| t.elapsed() >= idle).unwrap_or(true);
+                    if gone || to_orthanc.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    if let Ok(mut t) = last.lock() {
+                        *t = Instant::now();
+                    }
+                }
+                answers.abort();
+            });
+        }
+    });
+    Ok(url)
+}
+
 struct World {
     db: TestDb,
     _dir: tempfile::TempDir,
@@ -240,11 +287,17 @@ impl World {
 
     async fn with(ttl: Duration, imaging_on: bool) -> anyhow::Result<World> {
         // Orthanc is asked again on every proxied request (no cache), so a change shows at once.
-        World::with_times(ttl, imaging_on, Duration::ZERO).await
+        World::with_times(ttl, imaging_on, Duration::ZERO, None).await
     }
 
     /// `with`, and a check against Orthanc that stands for `recheck` (production: `ORTHANC_RECHECK`).
-    async fn with_times(ttl: Duration, imaging_on: bool, recheck: Duration) -> anyhow::Result<World> {
+    /// With `keep_alive`, the app reaches Orthanc through [`keep_alive_gate`].
+    async fn with_times(
+        ttl: Duration,
+        imaging_on: bool,
+        recheck: Duration,
+        keep_alive: Option<Duration>,
+    ) -> anyhow::Result<World> {
         let db = TestDb::new().await?;
         let dir = tempfile::tempdir()?;
         let mut settings = db.settings(dir.path())?;
@@ -256,8 +309,12 @@ impl World {
             create_rivera_family(&mut c, "Rivera").await?
         };
         let orthanc = FakeOrthanc::start().await?;
+        let url = match keep_alive {
+            Some(idle) => keep_alive_gate(&orthanc.url, idle).await?,
+            None => orthanc.url.clone(),
+        };
         let config = imaging_on.then(|| OrthancConfig {
-            url: orthanc.url.clone(),
+            url,
             user: "ownhealth".into(),
             password: PASSWORD.into(),
         });
@@ -1025,6 +1082,26 @@ async fn every_viewer_page_is_sandboxed_even_a_refusal() -> R {
 }
 
 #[tokio::test]
+async fn the_viewer_still_loads_after_orthanc_drops_an_idle_connection() -> R {
+    // Orthanc closes a connection after 1 s idle. A pause that long happens in every open (the viewer
+    // waits on a slow network, or the person looks at a frame), and a request sent on the dropped
+    // connection used to fail with 502: the viewer then missed one of its files and stayed black.
+    let w = World::with_times(Duration::from_secs(3600), true, Duration::ZERO, Some(Duration::from_secs(1))).await?;
+    let cookie = w.session("alex").await?;
+    let cap = w.open(&cookie, "alex", ALEX_CT).await?;
+    for path in [
+        format!("/ohif/t/{cap}/viewer"),
+        format!("/ohif/t/{cap}/app-config.js"),
+        dw(&cap, &format!("studies/{ALEX_CT}/series/{ALEX_SERIES}/instances/{ALEX_INSTANCE}/frames/1")),
+    ] {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (s, _, body) = w.viewer_get(&path, None).await?;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn with_imaging_off_nothing_opens() -> R {
     let w = World::with(Duration::from_secs(3600), false).await?;
     let cookie = w.session("alex").await?;
@@ -1153,7 +1230,7 @@ async fn two_orthanc_studies_under_one_uid_pass_nothing() -> R {
 async fn the_orthanc_check_is_asked_again_once_its_time_is_up() -> R {
     let recheck = Duration::from_secs(1);
     let wait = recheck + Duration::from_millis(200);
-    let w = World::with_times(Duration::from_secs(3600), true, recheck).await?;
+    let w = World::with_times(Duration::from_secs(3600), true, recheck, None).await?;
     let cookie = w.session("alex").await?;
     let cap = w.open(&cookie, "alex", ALEX_CT).await?;
     let series = dw(&cap, &format!("studies/{ALEX_CT}/series"));
