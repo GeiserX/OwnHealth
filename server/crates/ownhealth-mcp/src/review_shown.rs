@@ -8,11 +8,15 @@ use ownhealth_auth::household::can_manage;
 use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
+use ownhealth_core::visibility::{Audience, Domain, Fact};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::envelope::truthy;
+
+mod dependencies;
+pub use dependencies::{Coverage, Dependencies, project_batch};
 
 /// A sync-gap alert's kind.
 pub const SOURCE_GAP: &str = "source_gap";
@@ -56,18 +60,13 @@ pub fn job_reader(kind: &str, names_document: bool) -> JobReader {
     }
 }
 
-fn obs_scope(category: Option<&str>) -> &'static str {
-    match category {
-        Some("vital-signs" | "survey" | "exam") => "read:vitals",
-        Some("activity") => "read:wearables",
-        _ => "read:labs",
-    }
-}
-
 fn is_truthy(v: Option<&Value>) -> bool {
     v.is_some_and(truthy)
 }
 
+/// The in-memory part of review visibility. Before counting or returning the payload, also
+/// resolve its stored observation dependencies with [`project_batch`] or [`Dependencies::project`].
+///
 /// A held payload carries the values it would write: show it only to someone whose scopes would
 /// show the committed fact (its category scope, and read:sensitive for a sensitive one). A held
 /// imaging study names the patient and the study, which the timeline and the viewer show only with
@@ -79,10 +78,16 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
         return ownhealth_core::review::shows_mcp_change(item, perm);
     }
+    let audience = Audience::peek(perm);
+    if (item.kind == "rederive_diff" || (item.kind == "agent_proposal" && item.payload["kind"] == "observations"))
+        && !audience.has(Domain::Labs)
+    {
+        return false;
+    }
     if item.kind == SOURCE_GAP && !can_manage(perm) {
         return false;
     }
-    if item.kind == ownhealth_imaging::import::REVIEW_KIND && !perm.has("read:records") {
+    if item.kind == ownhealth_imaging::import::REVIEW_KIND && !audience.has(Domain::Records) {
         return false;
     }
     // a failed import's error can name the upload and count what it read, as its job details do: it
@@ -94,12 +99,12 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
     {
         match job_reader(job, item.document_id.is_some()) {
             JobReader::Profile | JobReader::Document => {}
-            JobReader::Scope(scope) if perm.has(scope) => {}
+            JobReader::Scope(scope) if Domain::of_scope(scope).is_some_and(|domain| audience.has(domain)) => {}
             JobReader::Scope(_) | JobReader::Nobody => return false,
         }
     }
     // a relative from a family tree file: the family list shows relatives only with read:records
-    if item.kind == ownhealth_core::gedcom::KIND && !perm.has("read:records") {
+    if item.kind == ownhealth_core::gedcom::KIND && !audience.has(Domain::Records) {
         return false;
     }
     let empty = Map::new();
@@ -124,34 +129,35 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
     // with read:records, and a relative with a sensitivity tag only with read:sensitive too
     for held in ["record", "member"] {
         if let Some(held) = p.get(held).and_then(Value::as_object)
-            && (!perm.has("read:records")
-                || (is_truthy(held.get("sensitivity")) && !perm.may_read_sensitive("read:records")))
+            && !audience.sees(Fact::new(Domain::Records, is_truthy(held.get("sensitivity"))))
         {
             return false;
         }
     }
     observations.iter().all(|o| {
         let category = o.get("category").and_then(Value::as_str).filter(|c| !c.is_empty());
-        let scope = obs_scope(category);
-        perm.has(scope) && (!is_truthy(o.get("sensitivity")) || perm.may_read_sensitive(scope))
+        audience.sees(Fact::observation(
+            category.unwrap_or("laboratory"),
+            is_truthy(o.get("sensitivity")),
+        ))
     })
 }
 
 /// A held FHIR resource (`fhir_unmapped` from a file: the item holds the `resource` as received) shows
-/// on the terms of the fact it would be: an Observation with the scope ([`obs_scope`]) of the one
+/// on the terms of the fact it would be: an Observation with the scope ([`Domain::of_observation`]) of the one
 /// category the importer gives it (`mapping::observation_category`: the first category whose first
 /// code it reads, `social-history` as a survey, `imaging` and `procedure` as exams, else laboratory);
 /// any other type with read:records; and with read:sensitive too when a security label or a
 /// social-history code makes it sensitive.
 fn resource_shows(resource: &Value, perm: &Permission) -> bool {
     use ownhealth_ingest_structured::fhir::mapping;
-    let scope = if resource.get("resourceType").and_then(Value::as_str) == Some("Observation") {
-        obs_scope(Some(mapping::observation_category(resource)))
+    let domain = if resource.get("resourceType").and_then(Value::as_str) == Some("Observation") {
+        Domain::of_observation(mapping::observation_category(resource))
     } else {
-        "read:records"
+        Domain::Records
     };
     let sensitive = !mapping::sensitivity(resource).is_empty();
-    perm.has(scope) && (!sensitive || perm.may_read_sensitive(scope))
+    Audience::peek(perm).sees(Fact::new(domain, sensitive))
 }
 
 /// A pull's grouped item carries no values: it points at the bundle that holds them. It shows to
@@ -272,7 +278,7 @@ pub async fn shown_per_document(
     if !perm.can("review") || documents.is_empty() {
         return Ok(shown);
     }
-    let items: Vec<ReviewItem> = sqlx::query_as(
+    let mut items: Vec<ReviewItem> = sqlx::query_as(
         "select * from review_item where status = 'open' and document_id = any($1) and household_id = $2 \
          and (profile_id = $3 or profile_id is null)",
     )
@@ -281,6 +287,7 @@ pub async fn shown_per_document(
     .bind(perm.profile.id)
     .fetch_all(&mut *conn)
     .await?;
+    project_batch(conn, &mut items, &HashMap::from([(perm.profile.id, perm)])).await?;
     for i in &items {
         let show = match i.profile_id {
             // the list takes a held study or a sync alert only on a profile it names
@@ -376,10 +383,11 @@ pub async fn count_shown_by_kind(
     let mut decided = Opens::new();
     let mut shown = BTreeMap::new();
     loop {
-        let batch = scan.next(&mut *conn).await?;
+        let mut batch = scan.next(&mut *conn).await?;
         if batch.is_empty() {
             break;
         }
+        project_batch(conn, &mut batch, &by_profile).await?;
         for i in batch {
             let show = match i.profile_id.map(|pid| by_profile.get(&pid)) {
                 None => household_items,
@@ -398,7 +406,7 @@ pub async fn count_shown_by_kind(
 pub fn imaging_review_profiles<'a>(perms: impl IntoIterator<Item = &'a Permission>) -> Vec<Uuid> {
     perms
         .into_iter()
-        .filter(|p| p.can("review") && p.has("read:records"))
+        .filter(|p| p.can("review") && Audience::peek(p).has(Domain::Records))
         .map(|p| p.profile.id)
         .collect()
 }

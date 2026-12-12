@@ -10,6 +10,7 @@ use ownhealth_core::observations::{Observation, ObservationIn, supersede_observa
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
+use ownhealth_core::visibility::{Audience, Fact};
 use ownhealth_core::{Error, Result};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -58,12 +59,17 @@ pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, false).await
+    normalize_with_previous(conn, row, None, None, false, None).await
+}
+
+/// A proposal discloses matches to its author. Imports and reconciliation still check every row.
+pub async fn normalize_proposal(conn: &mut PgConnection, row: &RowIn<'_>, audience: &Audience) -> Result<Normalized> {
+    normalize_with_previous(conn, row, None, None, false, Some(audience)).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, true).await
+    normalize_with_previous(conn, row, None, None, true, None).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -108,7 +114,7 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, Some(previous), corrected_value, false).await
+    normalize_with_previous(conn, row, Some(previous), corrected_value, false, None).await
 }
 
 async fn normalize_with_previous(
@@ -117,6 +123,7 @@ async fn normalize_with_previous(
     previous: Option<&Observation>,
     corrected_value: Option<ParsedValue>,
     pdf: bool,
+    audience: Option<&Audience>,
 ) -> Result<Normalized> {
     let prof = profile(&mut *conn, row.profile_id).await?;
     let unchanged_value = previous.filter(|old| corrected_value.is_none() && old.printed_value == row.printed_value);
@@ -273,17 +280,20 @@ async fn normalize_with_previous(
             .then(|| row.printed_value.trim().to_string())
             .filter(|s| crate::text::is_meaningful_text(s))
     };
-    checks.extend(
-        duplicates(
-            &mut *conn,
-            row.profile_id,
-            &derived,
-            &pv,
-            row.effective_at,
-            row.document_id,
-        )
-        .await?,
-    );
+    let matched = duplicates(
+        &mut *conn,
+        row.profile_id,
+        &derived,
+        &pv,
+        row.effective_at,
+        row.document_id,
+        audience,
+    )
+    .await?;
+    let matched_observation_id = matched.map(|(id, check)| {
+        checks.push(check);
+        id
+    });
     let ref_applies = range
         .as_ref()
         .map(|r| r.applies_to.clone())
@@ -336,7 +346,11 @@ async fn normalize_with_previous(
         sensitivity: Vec::new(),
         fhir: None,
     };
-    Ok(Normalized { observation, checks })
+    Ok(Normalized {
+        observation,
+        checks,
+        matched_observation_id,
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -365,12 +379,14 @@ async fn duplicates(
     pv: &ParsedValue,
     effective_at: DateTime<FixedOffset>,
     document_id: Option<Uuid>,
-) -> Result<Vec<Check>> {
-    let rows: Vec<Accepted> = sqlx::query_as(
-        "select id, value_canonical, value_num, value_code, value_cmp, method, document_id from observation \
+    audience: Option<&Audience>,
+) -> Result<Option<(Uuid, Check)>> {
+    let visible = audience.map_or_else(|| "true".into(), |a| a.observation_sql("o"));
+    let rows: Vec<Accepted> = sqlx::query_as(AssertSqlSafe(format!(
+        "select id, value_canonical, value_num, value_code, value_cmp, method, document_id from observation o \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
-         and superseded_at is null and effective_at between $3 and $4 order by effective_at, id",
-    )
+         and superseded_at is null and effective_at between $3 and $4 and {visible} order by effective_at, id",
+    )))
     .bind(profile_id)
     .bind(&derived.alias_group)
     .bind(effective_at - Duration::days(1))
@@ -382,7 +398,7 @@ async fn duplicates(
         .filter(|r| blank(&r.method) == blank(&derived.method))
         .collect();
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let mine = derived.value_canonical.or(pv.value);
     let tolerance = Decimal::new(1, 6);
@@ -404,22 +420,27 @@ async fn duplicates(
             if document_id.is_some() && r.document_id == document_id {
                 continue; // the same source twice: never merged
             }
-            return Ok(vec![fail(
-                "duplicate",
-                "duplicate",
-                format!("the same value is already accepted as observation {}", r.id),
-            )]);
+            return Ok(Some((
+                r.id,
+                fail(
+                    "duplicate",
+                    "duplicate",
+                    format!("the same value is already accepted as observation {}", r.id),
+                ),
+            )));
         }
         conflict = conflict.or(Some(r.id));
     }
-    Ok(match conflict {
-        None => Vec::new(),
-        Some(id) => vec![fail(
-            "conflict",
-            "conflict",
-            format!("another value for this analyte and day is accepted ({id})"),
-        )],
-    })
+    Ok(conflict.map(|id| {
+        (
+            id,
+            fail(
+                "conflict",
+                "conflict",
+                format!("another value for this analyte and day is accepted ({id})"),
+            ),
+        )
+    }))
 }
 
 // -------------------------------------------------------------------- aliases ----
@@ -616,6 +637,20 @@ fn reparse(
 /// (a provisional row waits for its final report). One `rederive_diff` review item lists what
 /// changed, and each touched profile gets a `state.rebuild` job. Returns the changed count.
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
+    rederive_count(conn, profile_id, since, None).await
+}
+
+/// An alias still updates the whole profile. Only the returned count is reader-specific.
+pub async fn rederive_for_alias(conn: &mut PgConnection, profile_id: Uuid, audience: &Audience) -> Result<i64> {
+    rederive_count(conn, Some(profile_id), None, Some(audience)).await
+}
+
+async fn rederive_count(
+    conn: &mut PgConnection,
+    profile_id: Option<Uuid>,
+    since: Option<NaiveDate>,
+    audience: Option<&Audience>,
+) -> Result<i64> {
     let version = derivation_version();
     let since = since.and_then(|d| {
         let midnight = d.and_hms_opt(0, 0, 0)?;
@@ -637,6 +672,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         .fetch_all(&mut *conn)
         .await?;
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
+    let mut total = 0i64;
     for row in rows {
         let r = &row.o;
         let lang = match row.doc_lang.as_deref() {
@@ -737,6 +773,14 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             r.reviewed_by,
         )
         .await?;
+        if audience.is_none_or(|a| {
+            a.sees_all([
+                Fact::observation(&r.category, !r.sensitivity.is_empty()),
+                Fact::observation(&new.category, !new.sensitivity.is_empty()),
+            ])
+        }) {
+            total += 1;
+        }
         changes
             .entry(r.profile_id)
             .or_insert_with(|| (row.household_id, Vec::new()))
@@ -748,9 +792,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 "changed": Value::Object(changed),
             }));
     }
-    let mut total = 0i64;
     for (pid, (household_id, items)) in changes {
-        total += items.len() as i64;
         create_item(
             &mut *conn,
             &ReviewItemIn {

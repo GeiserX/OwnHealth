@@ -267,7 +267,7 @@ async fn test_viewer_cannot_review_and_others_see_nothing() -> R {
 #[tokio::test]
 async fn test_reject_reopen_dismiss_and_audit() -> R {
     let a = app().await?;
-    let id = item(&a, "alex", "candidate_row", None, json!({})).await?;
+    let id = item(&a, "alex", "job_failed", Some(json!({})), json!({})).await?;
     let (s, v) = a.post("alex", &format!("/review/{id}/reject"), Some(json!({}))).await?;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
@@ -2208,8 +2208,7 @@ async fn changed_labs(a: &App, who: &str, name: &str, sensitive: &[bool]) -> any
         .post(
             who,
             "/aliases",
-            Some(json!({"profile":"alex", "alias":name,
-        "alias_group":"ldl_c", "loinc":"13457-7"})),
+            Some(json!({"profile": "alex", "alias": name, "alias_group": "ldl_c", "loinc": "13457-7"})),
         )
         .await?;
     assert_eq!(s, StatusCode::OK, "{reply}");
@@ -2235,9 +2234,9 @@ async fn visibility_review_alias_counts() -> R {
 #[tokio::test]
 async fn visibility_review_diff_queue() -> R {
     let a = app().await?;
-    let (_, mixed) = changed_labs(&a, "alex", "Sample mixed", &[false, true]).await?;
-    let (_, plain) = changed_labs(&a, "alex", "Sample plain", &[false]).await?;
     let (_, private) = changed_labs(&a, "alex", "Sample private", &[true]).await?;
+    let (_, plain) = changed_labs(&a, "alex", "Sample plain", &[false]).await?;
+    let (_, mixed) = changed_labs(&a, "alex", "Sample mixed", &[false, true]).await?;
     for (reader, labs, count, rows) in [("alex", true, 3, 2), ("sam", true, 2, 1), ("sam", false, 0, 0)] {
         sam_reviews(&a, labs).await?;
         let (s, list) = a.get(reader, "/review?profile=alex&limit=1").await?;
@@ -2315,14 +2314,30 @@ async fn visibility_review_version_dependencies_and_legacy_checks() -> R {
         .await?;
         assert_eq!(a.get("sam", &format!("/review/{diff}")).await?.0, StatusCode::NOT_FOUND);
     }
+    let cross_profile = item(&a, "sam", "rederive_diff", Some(json!({"rows":[public]})), json!({})).await?;
+    assert_eq!(
+        a.get("sam", &format!("/review/{cross_profile}")).await?.0,
+        StatusCode::NOT_FOUND
+    );
     let reference = private["new"].as_str().expect("version id");
-    let id=create_item(&mut *a.conn().await?, &ReviewItemIn{
-        kind:"agent_proposal".into(),profile_id:Some(a.family.profile("alex")),household_id:Some(a.family.household_id),
-        reasons:vec!["duplicate".into(),"not_grounded".into()],
-        payload:json!({"kind":"observations","rows":[{"observation":{"category":"laboratory"},"checks":[
-            {"name":"duplicate","reason":"duplicate","detail":format!("the same value is already accepted as observation {reference}")},
-            {"name":"grounding","reason":"not_grounded"}]}]}),..Default::default()
-    }).await?;
+    let duplicate = format!("the same value is already accepted as observation {reference}");
+    let conflict = format!("another value for this analyte and day is accepted ({reference})");
+    let id = create_item(
+        &mut *a.conn().await?,
+        &ReviewItemIn {
+            kind: "agent_proposal".into(),
+            profile_id: Some(a.family.profile("alex")),
+            household_id: Some(a.family.household_id),
+            reasons: vec!["duplicate".into(), "conflict".into(), "not_grounded".into()],
+            payload: json!({"kind":"observations","rows":[{"observation":{"category":"laboratory"},"checks":[
+                {"name":"duplicate","reason":"duplicate","detail":duplicate},
+                {"name":"conflict","reason":"conflict","observation_id": reference,"detail":conflict},
+                {"name":"grounding","reason":"not_grounded"}
+            ]}]}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
     for uri in [format!("/review/{id}"), "/review?kind=agent_proposal".into()] {
         let (_, owner) = a.get("alex", &uri).await?;
         assert!(owner.to_string().contains(reference));
@@ -2330,7 +2345,9 @@ async fn visibility_review_version_dependencies_and_legacy_checks() -> R {
         assert_eq!(s, StatusCode::OK);
         assert!(v.to_string().contains("not_grounded"));
         assert!(
-            !v.to_string().contains(reference) && !v.to_string().contains("duplicate"),
+            !v.to_string().contains(reference)
+                && !v.to_string().contains("duplicate")
+                && !v.to_string().contains("conflict"),
             "{v}"
         );
     }
@@ -2408,8 +2425,40 @@ async fn visibility_review_stranded_candidate() -> R {
         .bind(id)
         .execute(&a.rt.pool)
         .await?;
+    // A candidate that already has a result must leave both tables untouched on refusal.
+    sqlx::query(
+        "update candidate_row set state='confirmed' where id = (select candidate_row_id from review_item where id=$1)",
+    )
+    .bind(id)
+    .execute(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        a.post("alex", &format!("/review/{id}/reopen"), None).await?.0,
+        StatusCode::CONFLICT
+    );
+    candidate_state(&a, id, ("dismissed", "confirmed")).await?;
+    sqlx::query(
+        "update candidate_row set state='in_review' where id = (select candidate_row_id from review_item where id=$1)",
+    )
+    .bind(id)
+    .execute(&a.rt.pool)
+    .await?;
     let (s, v) = a.post("alex", &format!("/review/{id}/reopen"), None).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
+    candidate_state(&a, id, ("open", "in_review")).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn visibility_review_dismissal_requires_a_decision_for_amendments() -> R {
+    let a = app().await?;
+    let id = queued_candidate(&a).await?;
+    sqlx::query("update review_item set kind = 'amended_report' where id = $1")
+        .bind(id)
+        .execute(&a.rt.pool)
+        .await?;
+    let (status, response) = a.post("alex", &format!("/review/{id}/dismiss"), None).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
     candidate_state(&a, id, ("open", "in_review")).await?;
     Ok(())
 }

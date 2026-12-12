@@ -19,6 +19,7 @@ use ownhealth_core::records::{
 };
 use ownhealth_core::review::{ReviewItem, ReviewItemIn, create_item, register_accept_handler};
 use ownhealth_core::text::untrusted;
+use ownhealth_core::visibility::{Audience, Domain, Fact};
 use ownhealth_core::{Error, Result};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -28,7 +29,7 @@ use uuid::Uuid;
 
 use super::{Answer, Call, ToolResult, ToolSpec, parse_iso_date, start_of_day};
 use crate::envelope::{ToolError, dumps, py_float};
-use crate::gate::{self, READ_SCOPES};
+use crate::gate;
 use crate::limits::MAX_PROPOSAL_ROWS;
 use crate::services::ProposedRow;
 
@@ -597,6 +598,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     {
         doc = None;
     }
+    let audience = Audience::of(&perm);
     let mut page_access = HashMap::new();
     let mut document_id = None;
     let blobs = call.rt.blobs.clone();
@@ -621,6 +623,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
         };
         let mut checks: Vec<Value> = Vec::new();
         let input = ProposedRow {
+            audience: audience.clone(),
             profile_id: pid,
             printed_name: row.name.clone(),
             printed_value: row.value.text(),
@@ -638,17 +641,11 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                 let mut obs = norm.observation;
                 obs.document_id = row_doc.map(|d| d.id);
                 for c in norm.checks {
-                    checks.push(check(
-                        &c.name,
-                        c.ok,
-                        c.reason.as_deref().unwrap_or_default(),
-                        c.detail.as_deref(),
-                    ));
-                    if let Some(last) = checks.last_mut()
-                        && c.reason.is_none()
-                    {
-                        last["reason"] = Value::Null;
+                    let mut entry = serde_json::to_value(&c).map_err(Error::Json)?;
+                    if matches!(c.name.as_str(), "duplicate" | "conflict") {
+                        entry["observation_id"] = json!(norm.matched_observation_id);
                     }
+                    checks.push(entry);
                 }
                 observation = Some(obs);
             }
@@ -834,7 +831,7 @@ async fn note(call: &mut Call<'_>, p: &NotePayload) -> ToolResult<Outcome> {
 }
 
 async fn finding_status(call: &mut Call<'_>, p: &FindingStatusPayload) -> ToolResult<Outcome> {
-    if !call.has("read:genome") {
+    if !Audience::peek(call.perm()?).has(Domain::Genome) {
         return Err(ToolError::fix(
             "scope_missing",
             "Proposals about genome findings need read:genome.",
@@ -903,10 +900,11 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
     }
     let mut match_id: Option<String> = None;
     if p.action == "stop" || p.action == "change" {
-        if call.has("read:records") {
+        let audience = Audience::of(call.perm()?);
+        if audience.has(Domain::Records) {
             let pid = call.profile_id()?;
             let needle = p.name.to_lowercase();
-            let include_sensitive = call.perm()?.may_read_sensitive("read:records");
+            let include_sensitive = audience.sees(Fact::new(Domain::Records, true));
             for m in active_medications(&mut *call.conn, pid, Some(p.date), None, None, include_sensitive).await? {
                 let name = m.get("name").and_then(Value::as_str).unwrap_or_default().to_lowercase();
                 if needle.contains(&name) || name.contains(&needle) {
@@ -973,7 +971,8 @@ async fn agent_context(
 }
 
 pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
-    if !READ_SCOPES.iter().any(|s| call.has(s)) {
+    let audience = Audience::peek(call.perm()?);
+    if !Domain::ALL.into_iter().any(|domain| audience.has(domain)) {
         return Err(ToolError::fix(
             "scope_missing",
             "Proposing needs read access to the profile.",

@@ -510,7 +510,7 @@ async fn retract(conn: &mut PgConnection, fam: &Family, doc: Uuid) -> R {
         .fetch_all(&mut *conn)
         .await?;
     for id in items {
-        review::dismiss(&mut *conn, id, fam.user("alex"), Some("document retracted")).await?;
+        review::retire_document_item(&mut *conn, id, doc, fam.user("alex"), "document retracted").await?;
     }
     sqlx::query("update document set status = 'retracted' where id = $1")
         .bind(doc)
@@ -1016,7 +1016,7 @@ fn diastolic(items: &[ReviewItem]) -> Vec<Uuid> {
 }
 
 #[tokio::test]
-async fn a_dismissed_component_stays_gone_while_its_sibling_waits() -> R {
+async fn a_rejected_component_stays_gone_while_its_sibling_waits() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -1024,9 +1024,9 @@ async fn a_dismissed_component_stays_gone_while_its_sibling_waits() -> R {
     let source = smart_source(&mut tx, &fam, "alex").await?;
     let (_, first) = pull(&mut tx, &env.blobs, &fam, source, &searchset("a", vec![bp("1")])).await?;
     assert_eq!(first.summary.queued, 2, "{first:?}");
-    // the person keeps the systolic open and dismisses the diastolic
+    // the person keeps the systolic open and rejects the diastolic
     for id in diastolic(&open_items(&mut tx, p).await?) {
-        review::dismiss(&mut tx, id, fam.user("alex"), Some("seen")).await?;
+        review::reject(&mut tx, id, fam.user("alex"), "seen").await?;
     }
     // version 2 brings the diastolic once (a new version); the next pulls bring nothing
     let mut queued = vec![];
@@ -1034,13 +1034,13 @@ async fn a_dismissed_component_stays_gone_while_its_sibling_waits() -> R {
         let (_, got) = pull(&mut tx, &env.blobs, &fam, source, &searchset(page, vec![bp("2")])).await?;
         queued.push(got.summary.queued);
         for id in diastolic(&open_items(&mut tx, p).await?) {
-            review::dismiss(&mut tx, id, fam.user("alex"), Some("seen")).await?;
+            review::reject(&mut tx, id, fam.user("alex"), "seen").await?;
         }
     }
-    assert_eq!(queued, [1, 0, 0], "a dismissed component comes back every pull");
-    // the person dismisses the old systolic: its version 2, held back until now, comes in once
+    assert_eq!(queued, [1, 0, 0], "a rejected component comes back every pull");
+    // the person rejects the old systolic: its version 2, held back until now, comes in once
     for i in open_items(&mut tx, p).await? {
-        review::dismiss(&mut tx, i.id, fam.user("alex"), Some("old")).await?;
+        review::reject(&mut tx, i.id, fam.user("alex"), "old").await?;
     }
     let (_, freed) = pull(&mut tx, &env.blobs, &fam, source, &searchset("e", vec![bp("2")])).await?;
     let open = open_items(&mut tx, p).await?;

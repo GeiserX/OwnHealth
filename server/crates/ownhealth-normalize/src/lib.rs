@@ -44,8 +44,8 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, add_alias, age_at, judging_range, normalize_correction, normalize_pdf_row, normalize_row, range_language,
-    rederive, register, report_provider, stored_numeric_range,
+    AliasIn, add_alias, age_at, judging_range, normalize_correction, normalize_pdf_row, normalize_proposal,
+    normalize_row, range_language, rederive, rederive_for_alias, register, report_provider, stored_numeric_range,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
@@ -137,6 +137,8 @@ impl Resolution {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Normalized {
+    /// The observation behind the duplicate or conflict check, when present.
+    pub matched_observation_id: Option<Uuid>,
     pub observation: ObservationIn,
     pub checks: Vec<Check>,
 }

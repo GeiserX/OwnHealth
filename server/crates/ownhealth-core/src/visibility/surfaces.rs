@@ -40,6 +40,11 @@ use Policy::*;
 
 /// Outputs with a settled policy.
 pub const DECLARED: &[Surface] = &[
+    s("GET /review", Audience),
+    s("GET /review/{item_id}", Audience),
+    s("POST /review/{item_id}/dismiss", Audience),
+    s("POST /aliases", Audience),
+    s("mcp tool propose", Audience),
     s("GET /healthz", NoProfileData),
     s("GET /readyz", NoProfileData),
     s("GET /.well-known/oauth-protected-resource", NoProfileData),
@@ -54,7 +59,6 @@ pub const DECLARED: &[Surface] = &[
 /// Outputs that still decide visibility in their own code. Only shrinks.
 pub const UNCONVERTED: &[&str] = &[
     "DELETE /account",
-    "POST /aliases",
     "GET /audit",
     "GET /audit/chain",
     "GET /audit/who",
@@ -255,11 +259,8 @@ pub const UNCONVERTED: &[&str] = &[
     "GET /profiles/{p}/vendor-scores",
     "GET /profiles/{p}/wearables/summary",
     "GET /profiles/{p}/wearables/{metric}",
-    "GET /review",
     "POST /review/bulk-accept",
-    "GET /review/{item_id}",
     "POST /review/{item_id}/accept",
-    "POST /review/{item_id}/dismiss",
     "POST /review/{item_id}/reject",
     "POST /review/{item_id}/reopen",
     "DELETE /senders/{id}",
@@ -292,7 +293,6 @@ pub const UNCONVERTED: &[&str] = &[
     "mcp tool list_profiles",
     "mcp tool list_records",
     "mcp tool lookup_variant",
-    "mcp tool propose",
     "mcp tool propose_change",
     "mcp tool search_observations",
     "mcp tool submit_import",

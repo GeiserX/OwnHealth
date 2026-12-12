@@ -1381,6 +1381,7 @@ impl Services for Fakes {
                 json!({"name": "plausible", "ok": plausible, "reason": if plausible { Value::Null } else { json!("implausible") }}),
             )?;
             Ok(Normalized {
+                matched_observation_id: None,
                 observation: obs,
                 checks: vec![check],
             })

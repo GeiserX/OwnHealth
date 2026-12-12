@@ -19,8 +19,8 @@ use ownhealth_core::observations::{
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
-    CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
-    submit_candidate,
+    CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, finish_extraction_run,
+    retire_document_item, submit_candidate,
 };
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
@@ -1376,7 +1376,14 @@ pub async fn assign_document(
     .fetch_all(&mut *conn)
     .await?;
     for item_id in open {
-        dismiss(&mut *conn, item_id, user_id, Some("document moved to another profile")).await?;
+        retire_document_item(
+            &mut *conn,
+            item_id,
+            document_id,
+            user_id,
+            "document moved to another profile",
+        )
+        .await?;
     }
     if doc.doc_type.as_deref() == Some("genomics") {
         return Err(Error::Review(

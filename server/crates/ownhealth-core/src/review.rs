@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
@@ -26,6 +26,7 @@ use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, observatio
 use crate::observations::{CommitOptions, ObservationIn, commit_observation, supersede_observation_with_options};
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
+use crate::visibility::{Audience, Domain, Fact};
 
 pub const REVIEW_KINDS: [&str; 17] = [
     "candidate_row",
@@ -429,10 +430,27 @@ pub async fn get_item_for_update(conn: &mut PgConnection, item_id: Uuid) -> Resu
         .await?)
 }
 
+impl ReviewItem {
+    // A rejection also decides the extraction row. Dismissal would leave it in review.
+    fn needs_rejection(&self) -> bool {
+        matches!(self.kind.as_str(), "candidate_row" | "amended_report") || self.candidate_row_id.is_some()
+    }
+
+    fn stranded_candidate(&self) -> bool {
+        self.status == "dismissed"
+            && self.needs_rejection()
+            && self.result_ids.as_ref().is_none_or(Vec::is_empty)
+            && !matches!(
+                self.decision_reason.as_deref(),
+                Some("document retracted" | "document moved to another profile")
+            )
+    }
+}
+
 async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str) -> Result<ReviewItem> {
     let item = get_item_for_update(conn, item_id).await?;
     let item = item.ok_or_else(|| Error::Review(format!("review item {item_id} not found")))?;
-    if item.status != want {
+    if item.status != want && !(want == "rejected" && item.stranded_candidate()) {
         return Err(Error::Review(format!(
             "review item {item_id} is {}, not {want}",
             item.status
@@ -711,6 +729,8 @@ pub async fn reject(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reaso
     if reason.is_empty() {
         return Err(Error::Review("a rejection needs a reason".into()));
     }
+    let mut decision = conn.begin().await?;
+    let conn = &mut *decision;
     let item = lock_item(&mut *conn, item_id, "open").await?;
     sqlx::query(
         "update review_item set status = 'rejected', decided_by = $1, decided_at = now(), decision_reason = $2 where id = $3",
@@ -723,13 +743,16 @@ pub async fn reject(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reaso
     if let Some(row_id) = item.candidate_row_id {
         sqlx::query("update candidate_row set state = 'rejected' where id = $1")
             .bind(row_id)
-            .execute(conn)
+            .execute(&mut *conn)
             .await?;
     }
+    decision.commit().await?;
     Ok(())
 }
 
 pub async fn reopen(conn: &mut PgConnection, item_id: Uuid, _user_id: Uuid) -> Result<()> {
+    let mut decision = conn.begin().await?;
+    let conn = &mut *decision;
     let item = lock_item(&mut *conn, item_id, "rejected").await?;
     if item.kind == "source_gap" {
         return Err(Error::Review("OwnHealth manages this sync alert automatically.".into()));
@@ -740,6 +763,20 @@ pub async fn reopen(conn: &mut PgConnection, item_id: Uuid, _user_id: Uuid) -> R
             "This upload was discarded and its file deleted. Send the file again to review it.".into(),
         ));
     }
+    if item.needs_rejection()
+        && let Some(doc) = item.document_id
+    {
+        let active: bool = sqlx::query_scalar(
+            "select exists(select 1 from document where id = $1 and profile_id = $2 and status = 'active')",
+        )
+        .bind(doc)
+        .bind(item.profile_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !active {
+            return Err(Error::Review("This document has moved or been retracted.".into()));
+        }
+    }
     sqlx::query(
         "update review_item set status = 'open', decided_by = null, decided_at = null, decision_reason = null where id = $1",
     )
@@ -747,25 +784,76 @@ pub async fn reopen(conn: &mut PgConnection, item_id: Uuid, _user_id: Uuid) -> R
     .execute(&mut *conn)
     .await?;
     if let Some(row_id) = item.candidate_row_id {
-        sqlx::query("update candidate_row set state = 'in_review' where id = $1")
-            .bind(row_id)
-            .execute(conn)
-            .await?;
+        let updated = sqlx::query(
+            "update candidate_row set state = 'in_review' where id = $1 \
+            and observation_id is null and state in ('in_review', 'rejected')",
+        )
+        .bind(row_id)
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Review(
+                "This row already has a result and cannot be reopened.".into(),
+            ));
+        }
     }
+    decision.commit().await?;
     Ok(())
 }
 
 /// For informational items (job_failed, restore_check_failed, rederive_diff).
 pub async fn dismiss(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reason: Option<&str>) -> Result<()> {
-    lock_item(&mut *conn, item_id, "open").await?;
+    close_item(conn, item_id, user_id, reason, None).await
+}
+
+/// A document move or retraction retires its old reading, including every pending decision.
+/// The caller holds the document lock. This is separate from dismissing a notification.
+pub async fn retire_document_item(
+    conn: &mut PgConnection,
+    item_id: Uuid,
+    document_id: Uuid,
+    user_id: Uuid,
+    reason: &str,
+) -> Result<()> {
+    close_item(conn, item_id, user_id, Some(reason), Some(document_id)).await
+}
+
+async fn close_item(
+    conn: &mut PgConnection,
+    item_id: Uuid,
+    user_id: Uuid,
+    reason: Option<&str>,
+    retiring: Option<Uuid>,
+) -> Result<()> {
+    let mut decision = conn.begin().await?;
+    let conn = &mut *decision;
+    let item = lock_item(&mut *conn, item_id, "open").await?;
+    if let Some(doc) = retiring {
+        if item.document_id != Some(doc) {
+            return Err(Error::Review(
+                "The review item no longer belongs to this document.".into(),
+            ));
+        }
+        if let Some(row) = item.candidate_row_id {
+            sqlx::query("update candidate_row set state = 'rejected' where id = $1 and state = 'in_review'")
+                .bind(row)
+                .execute(&mut *conn)
+                .await?;
+        }
+    } else if item.needs_rejection() {
+        return Err(Error::Review(
+            "This row needs a decision. Please reject it with a reason instead of dismissing it.".into(),
+        ));
+    }
     sqlx::query(
         "update review_item set status = 'dismissed', decided_by = $1, decided_at = now(), decision_reason = $2 where id = $3",
     )
     .bind(user_id)
     .bind(reason)
     .bind(item_id)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    decision.commit().await?;
     Ok(())
 }
 
@@ -968,8 +1056,8 @@ pub fn shows_mcp_change(item: &ReviewItem, perm: &crate::access::Permission) -> 
         return false;
     };
     let own = perm.own_only();
-    own.has(&change.category)
-        && (!change.sensitive || own.may_read_sensitive(&change.category))
+    Domain::of_scope(&change.category)
+        .is_some_and(|domain| Audience::peek(&own).sees(Fact::new(domain, change.sensitive)))
         && (!change.manage || (own.role == "owner" || (own.role == "guardian" && own.profile.user_id.is_none())))
 }
 

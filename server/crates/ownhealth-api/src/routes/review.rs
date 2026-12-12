@@ -25,10 +25,11 @@ use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
+use ownhealth_core::visibility::{Audience, Domain};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
-    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document,
-    opens_review_documents, shows_household_items, visible,
+    Coverage, Dependencies, SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles,
+    opens_document, opens_review_documents, project_batch, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -109,7 +110,10 @@ async fn document_reader<'p>(
         match ownhealth_core::documents::document_profile_scope(conn, doc).await? {
             Some((Some(profile), scope)) => perms
                 .iter()
-                .find(|p| p.profile.id == profile && p.has(scope))
+                .find(|p| {
+                    p.profile.id == profile
+                        && Domain::of_scope(scope).is_some_and(|domain| Audience::peek(p).has(domain))
+                })
                 .map(|p| (p, scope)),
             _ => None,
         },
@@ -188,9 +192,10 @@ async fn check(
     item: Option<ReviewItem>,
     access: ReviewAccess,
 ) -> R<ReviewItem> {
-    let item = item.ok_or_else(no_item)?;
+    let mut item = item.ok_or_else(no_item)?;
     let Some(profile_id) = item.profile_id else {
-        if item.kind == ownhealth_imaging::import::REVIEW_KIND
+        if matches!(item.kind.as_str(), "rederive_diff" | "agent_proposal")
+            || item.kind == ownhealth_imaging::import::REVIEW_KIND
             || item.household_id != principal.household_id
             || !shows_household_items(&accessible_profiles(&mut *conn, principal).await?)
         {
@@ -214,6 +219,19 @@ async fn check(
         }
     } else if !visible(&item, &own) {
         perm.read_scopes();
+    }
+    let dependencies = Dependencies::load(conn, std::slice::from_ref(&item)).await?;
+    let read = matches!(access, ReviewAccess::Read);
+    match dependencies.project(&mut item, if read { &perm } else { &own }) {
+        Coverage::Hidden => return Err(no_item()),
+        Coverage::Partial if !read => {
+            return Err(Error::access_denied(
+                "scope_missing",
+                "Reviewing all changes requires read:labs and read:sensitive on this profile.",
+            )
+            .into());
+        }
+        _ => {}
     }
     Ok(item)
 }
@@ -298,10 +316,11 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         &kinds,
     );
     while filter_readable && (shown.len() as i64) < limit {
-        let batch = scan.next(&mut tx).await?;
+        let mut batch = scan.next(&mut tx).await?;
         if batch.is_empty() {
             break;
         }
+        project_batch(&mut tx, &mut batch, &by_profile).await?;
         for i in batch {
             if (shown.len() as i64) >= limit {
                 break;

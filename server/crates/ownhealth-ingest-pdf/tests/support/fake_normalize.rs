@@ -198,7 +198,11 @@ pub fn normalize(row: &RowIn<'_>) -> Normalized {
         sensitivity: Vec::new(),
         fhir: None,
     };
-    Normalized { observation, checks }
+    Normalized {
+        observation,
+        checks,
+        matched_observation_id: None,
+    }
 }
 
 /// The `Normalizer` hook form.

@@ -1344,7 +1344,12 @@ async fn add_alias(State(rt): State<Runtime>, caller: Caller, body: axum::body::
     let mut changed = 0i64;
     for other in accessible_profiles(&mut tx, principal).await? {
         if other.profile.household_id == household_id && other.can("review") {
-            changed += normalize::rederive(&mut tx, Some(other.profile.id), None).await?;
+            changed += normalize::rederive_for_alias(
+                &mut tx,
+                other.profile.id,
+                &ownhealth_core::visibility::Audience::of(&other),
+            )
+            .await?;
         }
     }
     let mut ev = AuditEvent::new(principal.actor_kind(), via(principal), "alias_add");

@@ -1031,11 +1031,12 @@ pub async fn retract_document(
         .fetch_all(&mut *conn)
         .await?;
     for item_id in open {
-        ownhealth_core::review::dismiss(
+        ownhealth_core::review::retire_document_item(
             &mut *conn,
             item_id,
+            document_id,
             principal.user_id.unwrap_or_default(),
-            Some("document retracted"),
+            "document retracted",
         )
         .await?;
     }

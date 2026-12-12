@@ -387,7 +387,9 @@ async fn visibility_review_observation_matches() -> R {
     let args = json!({"profile":"alex","kind":"observations","payload":{"doc_id":Uuid::nil(),"rows":[
         {"name":"Colesterol LDL","value":97,"unit":"mg/dL","date":"2026-11-14","page":1}
     ]}});
-    let restricted = w.connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    let restricted = w
+        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
+        .await?;
     let owner = w.connect_real(&w.tok().await?).await?;
     let base = restricted.call_tool("propose", args.clone()).await?.ok();
     let initial = item(&w, base["data"]["proposal_id"].as_str().expect("proposal id")).await?;

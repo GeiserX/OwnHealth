@@ -51,6 +51,7 @@ impl From<Error> for LookupError {
 /// One row of `propose` for the normalizer.
 #[derive(Debug, Clone)]
 pub struct ProposedRow {
+    pub audience: ownhealth_core::visibility::Audience,
     pub profile_id: Uuid,
     pub printed_name: String,
     pub printed_value: String,
@@ -281,7 +282,7 @@ impl Services for Lanes {
                 method: None,
                 document_id: None,
             };
-            ownhealth_normalize::normalize_row(conn, &r).await
+            ownhealth_normalize::normalize_proposal(conn, &r, &row.audience).await
         })
     }
 

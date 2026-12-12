@@ -1,0 +1,2 @@
+- **Lab review privacy.** Alias counts and review items now show only changes the reader can see. Proposal checks only report readable matches, and reviewers need access to all changes to dismiss a group.
+- **Extracted rows.** Rejecting a row keeps its review status in sync. Previously dismissed rows without a result can be reopened.

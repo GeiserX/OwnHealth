@@ -172,7 +172,7 @@ async fn reject_reopen_and_dismiss() -> anyhow::Result<()> {
         .expect(200)?
         .json;
     assert_eq!(count(&rejected), 1);
-    // reopen only a rejected item
+    // A rejected item can return to review.
     let r = c
         .post(&format!("/api/review/{item}/reopen"), &json!({}))
         .await?
@@ -195,15 +195,20 @@ async fn reject_reopen_and_dismiss() -> anyhow::Result<()> {
         .post(&format!("/api/review/{item}/reopen"), &json!({}))
         .await?;
     assert_eq!((r.status, r.code()), (409, Some("conflict")));
-    // dismiss works on any open item
+    // A held measurement requires a decision, even after reopening.
     let r = c
         .post(
             &format!("/api/review/{item}/dismiss"),
             &json!({"reason": "duplicate"}),
         )
         .await?
-        .expect(200)?;
-    assert_eq!(r.json, json!({"id": item, "status": "dismissed"}));
+        .expect(409)?;
+    assert!(
+        r.json["detail"]["message"]
+            .as_str()
+            .context("message")?
+            .contains("reject")
+    );
     let got = c
         .get(&format!("/api/review/{item}"))
         .await?
@@ -211,10 +216,10 @@ async fn reject_reopen_and_dismiss() -> anyhow::Result<()> {
         .json;
     assert_eq!(
         (got["status"].clone(), got["decision_reason"].clone()),
-        (json!("dismissed"), json!("duplicate"))
+        (json!("open"), Value::Null)
     );
     let audit = c.audit(500).await?;
-    for a in ["review_reject", "review_reopen", "review_dismiss"] {
+    for a in ["review_reject", "review_reopen"] {
         assert!(
             audit
                 .iter()
@@ -373,6 +378,9 @@ async fn retracting_a_document_withdraws_its_facts_and_items() -> anyhow::Result
         .expect(200)?
         .json;
     assert_eq!(doc["status"], "retracted");
+    c.post(&format!("/api/review/{item}/reopen"), &json!({}))
+        .await?
+        .expect(409)?;
     let r = c
         .post(
             &format!("/api/documents/{d}/retract"),

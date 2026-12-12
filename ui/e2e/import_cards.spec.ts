@@ -243,3 +243,23 @@ test('the newest-import line keeps its day when the file name is long, on a phon
 	await page.unroute(jobs);
 	expect(errors).toEqual([]);
 });
+
+test('discarding quarantined text rejects the extracted row', async ({ page }) => {
+	const id = sql(
+		`insert into review_item (household_id, profile_id, kind, document_id, payload, reasons)
+		 select r.household_id, r.profile_id, r.kind, r.document_id, r.payload, array['possible_injection']
+		 from review_item r join profile p on p.id = r.profile_id
+		 where p.slug = 'alex' and r.kind = 'candidate_row' and r.document_id is not null limit 1 returning id`
+	);
+	expect(id).toMatch(/^[0-9a-f-]{36}$/);
+	try {
+		await openAs(page, '/import-review', 'en');
+		await page.goto(`/import-review?lang=en&item=${id}`);
+		const row = page.locator(`.xr[data-row="${id}"]`);
+		await row.getByRole('button', { name: 'Discard', exact: true }).click();
+		await expect(row).toHaveCount(0);
+		expect(sql(`select status from review_item where id = '${id}'`)).toBe('rejected');
+	} finally {
+		sql(`delete from review_item where id = '${id}'`);
+	}
+});
