@@ -19,7 +19,10 @@ fn names(e: &Value, field: &str) {
     let message = e["message"].as_str().unwrap_or_default();
     assert!(message.contains(field), "{field}: {e}");
     let fix = e["fix"].as_str().unwrap_or_default();
-    assert!(!fix.contains("input schema"), "a remedy that only points back at the schema: {e}");
+    assert!(
+        !fix.contains("input schema"),
+        "a remedy that only points back at the schema: {e}"
+    );
 }
 
 fn add(kind: &str, fields: Value) -> Value {
@@ -31,11 +34,27 @@ async fn a_new_record_without_a_field_it_needs_is_refused_by_name() -> R {
     let w = world().await?;
     let c = client(&w).await?;
     let complete = [
-        ("condition", json!({"text": "Synthetic rash", "onset": "2026-05-01"}), "text"),
+        (
+            "condition",
+            json!({"text": "Synthetic rash", "onset": "2026-05-01"}),
+            "text",
+        ),
         ("medication", json!({"name": "Examplemab", "dose_text": "1 mg"}), "name"),
-        ("allergy", json!({"substance": "Sampleberry", "criticality": "low"}), "substance"),
-        ("immunization", json!({"vaccine": "Synthetic vaccine", "occurred": "2026-02-01"}), "vaccine"),
-        ("procedure", json!({"text": "Synthetic procedure", "performed": "2026-02-01"}), "text"),
+        (
+            "allergy",
+            json!({"substance": "Sampleberry", "criticality": "low"}),
+            "substance",
+        ),
+        (
+            "immunization",
+            json!({"vaccine": "Synthetic vaccine", "occurred": "2026-02-01"}),
+            "vaccine",
+        ),
+        (
+            "procedure",
+            json!({"text": "Synthetic procedure", "performed": "2026-02-01"}),
+            "text",
+        ),
     ];
     for (kind, fields, needed) in complete {
         let mut without = fields.clone();
@@ -92,7 +111,9 @@ async fn malformed_ids_dates_and_metrics_name_the_field_and_the_form() -> R {
         .err();
     names(&e, "metric");
     assert!(
-        e["allowed"].as_array().is_some_and(|a| a.contains(&json!("hr_resting"))),
+        e["allowed"]
+            .as_array()
+            .is_some_and(|a| a.contains(&json!("hr_resting"))),
         "{e}"
     );
     Ok(())
