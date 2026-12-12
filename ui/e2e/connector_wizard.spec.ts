@@ -191,6 +191,7 @@ test('Medicare through the wizard, in Spanish, with the client saved once and re
 	expect(sql("select count(*) from connector_client where client_id = 'e2e-medicare'")).toBe('0');
 
 	await page.getByLabel('La dirección base FHIR que da el centro').fill(`${fake}/v3/fhir`);
+	await page.getByLabel('Id de cliente', { exact: true }).fill('e2e-medicare');
 	await page.getByLabel('Secreto de cliente', { exact: true }).fill(secret);
 	await page.getByRole('button', { name: 'Guardar cliente' }).click();
 	await expect(page.getByRole('status').filter({ hasText: 'Cliente guardado. El secreto está sellado y no se vuelve a mostrar.' })).toBeVisible();
@@ -227,12 +228,13 @@ test('a Replace opened on one server never saves over another server\'s client',
 	// shows as saved, with its own Replace
 	await page.getByRole('button', { name: 'Replace' }).click();
 	await page.getByLabel('Client id', { exact: true }).fill('e2e-bb-new');
-	await expect(page.getByText(`Server: ${SANDBOX}`).last()).toBeVisible();
+	await expect(page.getByRole('status').filter({ hasText: `Server: ${SANDBOX}` })).toBeVisible();
 	await page.getByRole('radio', { name: PROD }).check();
 	await expect(page.getByText('A client is saved for this server: e2e-bb-prod.')).toBeVisible();
 	await expect(page.getByLabel('Client id', { exact: true })).toHaveCount(0);
 	await page.getByRole('button', { name: 'Replace' }).click();
 	await expect(page.getByLabel('Client id', { exact: true })).toHaveValue('');
+	await expect(page.locator('form #cw-save-for')).toHaveText(`Server: ${PROD}`);
 	await page.getByRole('button', { name: 'Cancel' }).click();
 
 	// a slow save of the sandbox's replacement lands on the sandbox, and its answer does not show on
@@ -250,9 +252,16 @@ test('a Replace opened on one server never saves over another server\'s client',
 	const answer = page.waitForResponse((r) => r.url().endsWith('/api/connectors/clients') && r.request().method() === 'POST');
 	await page.getByRole('button', { name: 'Save client' }).click();
 	await page.getByRole('radio', { name: PROD }).check();
+	await page.getByRole('button', { name: 'Replace' }).click();
+	const nextSecret = freshSecret();
+	await page.getByLabel('Client secret', { exact: true }).fill(nextSecret);
+	const refreshed = page.waitForResponse((r) => r.url().endsWith('/api/connectors/clients') && r.request().method() === 'GET');
 	release();
 	await answer;
+	await refreshed;
 	await page.unroute('**/api/connectors/clients');
+	await expect(page.getByLabel('Client secret', { exact: true })).toHaveValue(nextSecret);
+	await page.getByRole('button', { name: 'Cancel' }).click();
 	await expect(page.getByText('A client is saved for this server: e2e-bb-prod.')).toBeVisible();
 	await expect(page.getByText('Client saved. The secret is sealed and not shown again.')).toHaveCount(0);
 	expect(clientOf(PROD)).toBe('e2e-bb-prod');

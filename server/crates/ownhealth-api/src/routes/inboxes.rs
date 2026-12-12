@@ -143,14 +143,8 @@ fn destination(kind: &str, config: &Value) -> Vec<Value> {
     match kind {
         "email" => ["host", "port", "tls", "ca_file", "username"].map(field).to_vec(),
         "paperless" | "nightscout" => {
-            let url = config
-                .get("base_url")
-                .filter(|v| !v.is_null())
-                .or_else(|| config.get("url"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let private = config.get("allow_private").and_then(Value::as_bool).unwrap_or(false);
-            vec![url, Value::Bool(private)]
+            let (url, private) = sources::site_address(config);
+            vec![url.clone(), Value::Bool(private)]
         }
         _ => Vec::new(),
     }

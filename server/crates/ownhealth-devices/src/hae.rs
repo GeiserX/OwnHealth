@@ -306,6 +306,7 @@ pub async fn import_push(
     if body.len() > MAX_BODY_BYTES {
         return Err(Error::Invalid("the push is larger than 50 MB".into()));
     }
+    ownhealth_core::sources::lock_personal_feed(conn, source).await?;
     let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
     let (sha, _) = ownhealth_core::arrive::store_bytes(blobs, owner, body.to_vec()).await?;
     let item = format!("push:{sha}");

@@ -470,3 +470,23 @@ async fn a_push_drops_points_more_than_a_day_ahead() -> R {
     assert_eq!(out.problems[0].message, "3 points dated more than a day ahead");
     Ok(())
 }
+
+#[tokio::test]
+async fn stale_phone_delivery_cannot_write_after_the_inbox_is_switched_off() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let mut tx = env.db.pool.begin().await?;
+    sqlx::query("update source set enabled = false where id = $1")
+        .bind(source.id)
+        .execute(&mut *tx)
+        .await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(10)))?;
+    assert!(hae::import_push(&mut tx, &env.blobs, &source, &body).await.is_err());
+    tx.commit().await?;
+    let items: i64 = sqlx::query_scalar("select count(*) from source_item where source_id = $1")
+        .bind(source.id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(items, 0);
+    Ok(())
+}

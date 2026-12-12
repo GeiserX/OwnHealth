@@ -524,6 +524,14 @@ async fn a_personal_feed_keeps_its_person_and_its_site() -> R {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
     let site = r.json["id"].as_str().unwrap_or_default().to_string();
 
+    // The phone has already delivered a batch, and the site has a watermark.
+    let mut conn = env.pool().acquire().await?;
+    let phone_id = phone.parse()?;
+    let site_id = site.parse()?;
+    let run = ownhealth_core::sources::begin_run(&mut conn, phone_id, "push", None).await?;
+    let cursor = json!({"date_ms": 1_735_689_600_000i64});
+    ownhealth_core::sources::save_cursor(&mut conn, site_id, &cursor).await?;
+
     // alex manages both profiles, and still cannot send his phone's readings to lucía
     let r = alex
         .send(
@@ -534,7 +542,7 @@ async fn a_personal_feed_keeps_its_person_and_its_site() -> R {
         )
         .await?;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
-    assert!(r.json["message"].as_str().unwrap_or_default().contains("new connection"), "{}", r.json);
+    assert!(r.json["detail"]["message"].as_str().unwrap_or_default().contains("new connection"), "{}", r.json);
     // nor read another site into lucía's sensor history, even with that site's token
     let r = alex
         .send(
@@ -569,6 +577,14 @@ async fn a_personal_feed_keeps_its_person_and_its_site() -> R {
             ),
         ]
     );
+
+    assert_eq!(
+        ownhealth_core::sources::get_source(&mut conn, site_id).await?.and_then(|s| s.cursor),
+        Some(cursor)
+    );
+    let runs = ownhealth_core::sources::list_runs(&mut conn, phone_id, 10).await?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, run);
 
     // everything else still changes, and saving the same person and site again is no move
     let r = alex

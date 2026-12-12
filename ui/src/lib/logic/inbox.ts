@@ -187,7 +187,9 @@ export function sourceBody(f: SourceForm, editing = false, stored?: Record<strin
 			if (!url) return { error: 'fu_err_url' };
 			// The server only takes plain http for a service on the person's own network.
 			if (url.startsWith('http:') && !f.allow_private) return { error: 'fu_err_http' };
-			config.base_url = url;
+			// An edit must preserve even the original spelling of a bound site, including a trailing slash.
+			const address = stored?.base_url ?? stored?.url;
+			config.base_url = editing && f.kind === 'nightscout' && typeof address === 'string' ? address : url;
 			// `url` is an older name of base_url; both at once would be refused by the server.
 			delete config.url;
 			config.allow_private = f.allow_private;

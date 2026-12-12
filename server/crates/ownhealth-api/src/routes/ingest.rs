@@ -230,9 +230,10 @@ async fn shortcut_push(rt: &Runtime, source: &Source, req: Request) -> R<(RunOut
         ))
     })?;
     let form = read_form(rt, req, &["file", "files"]).await?;
+    let mut tx = rt.pool.begin().await?;
+    ownhealth_core::sources::lock_personal_feed(&mut tx, source).await?;
     let stored = store(rt, BlobOwner::Profile(profile_id), &form.files).await?;
     drop(form);
-    let mut tx = rt.pool.begin().await?;
     let arrived = share::ingest_files(
         &mut tx,
         &rt.blobs,

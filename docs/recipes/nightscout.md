@@ -34,6 +34,8 @@ In Nightscout, open **Admin Tools**, add a subject (for example `ownhealth`) wit
 
 ## 2. The source in OwnHealth
 
+Each connection keeps the profile and address it started with. To change either, switch off the old connection and add another. It will start its own history and backfill. If readings went to the wrong profile, review the affected dates there. Switching off a connection leaves its previous readings in place.
+
 In OwnHealth, open **Inbox**, add a source of kind **Nightscout** and fill in:
 
 | Field | Example | Notes |

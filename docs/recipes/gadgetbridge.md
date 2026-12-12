@@ -27,7 +27,7 @@ Each export holds everything Gadgetbridge has, so upload a new one whenever you 
 
 Gadgetbridge writes 0 or 255 where a device measured nothing; OwnHealth drops those and other values outside a plausible range, without a count. Readings dated before 2000 or more than a day ahead (a band whose clock was never set writes 1970) are skipped, and the import summary counts them as `bad_time`. Sleep stages, stress, HRV and vendor scores are not imported yet. The import summary lists them by table.
 
-Gadgetbridge tags activity and scale readings with the person they belong to. When the database names more than one person (a scale the household shares, a second user set up in the app), OwnHealth cannot tell which of them is this profile, so it leaves out every reading that names a person and imports the rest, such as a band's resting heart rate. The import summary counts them as `several_people`. Readings of one person are imported as before.
+If a database names more than one person in its activity or scale readings, OwnHealth skips all readings and counts them under `several_people`. Even a reading with no user ID could belong to someone else. Upload a separate export for each person. This also applies when people use different devices.
 
 The readings appear on the profile's **Wearables** page.
 
