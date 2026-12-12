@@ -57,23 +57,32 @@ static DETECTORS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 #[allow(clippy::unwrap_used)] // literal pattern
 static ISO_DATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$").unwrap());
-/// An ISO date inside a longer string (`doc_2026-09-14_ab12cd34`, `LN-20260914-AL9`): dashed
-/// anywhere, compact only between characters that are not letters, digits or `_`, so hashes, hex
-/// handles and src ids never match.
-#[allow(clippy::unwrap_used)] // literal pattern
-static EMBEDDED_DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:19|20)\d{2}-[01]\d-[0-3]\d|(?:^|[^0-9A-Za-z_])((?:19|20)\d{2}[01]\d[0-3]\d)(?:$|[^0-9A-Za-z_])")
-        .unwrap()
+/// An ISO date inside a longer string, a dated document handle, or a reference release.
+/// Check the patterns together at router startup, before accepting any requests.
+struct Patterns {
+    date: Regex,
+    document: Regex,
+    release: Regex,
+}
+
+static PATTERNS: LazyLock<Result<Patterns, regex::Error>> = LazyLock::new(|| {
+    Ok(Patterns {
+        date: Regex::new(r"[0-9]{4}-[0-9]{2}-[0-9]{2}|(?-u:\b[0-9]{8}\b)")?,
+        document: Regex::new(r"\bdoc_[0-9]{4}-[0-9]{2}-[0-9]{2}_([0-9a-f]{8})\b")?,
+        release: Regex::new(r"^[vVbB]?[0-9]{1,8}(?:[.-][0-9]{1,8}){0,5}$")?,
+    })
 });
-/// A dated document handle (`doc_<YYYY-MM-DD>_<8 hex>`), with any four-digit year: the form
-/// `tools::observations::doc_handle` writes and `doc_handle_digits` reads.
-#[allow(clippy::unwrap_used)] // literal pattern
-static DOC_HANDLE_DATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bdoc_\d{4}-\d{2}-\d{2}_([0-9a-f]{8})\b").unwrap());
-/// The release of a reference database as producers write it: a date or month (`2026-10-28`,
-/// `2026-09`), a version (`v3.3`, `2.13.0`) or a build (`b156`).
-#[allow(clippy::unwrap_used)] // literal pattern
-static RELEASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[vVbB]?\d{1,8}(?:[.-]\d{1,8}){0,5}$").unwrap());
+
+pub(crate) fn check_patterns() -> Result<(), &'static regex::Error> {
+    PATTERNS.as_ref().map(|_| ())
+}
+
+fn is_release(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| PATTERNS.as_ref().is_ok_and(|p| p.release.is_match(s)))
+}
+
 #[allow(clippy::unwrap_used)] // literal pattern
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d$").unwrap());
 #[allow(clippy::unwrap_used)] // literal pattern
@@ -275,6 +284,10 @@ pub fn relative(value: &str, as_of: NaiveDate) -> String {
     let Some(d) = parse_day(value) else {
         return value.to_string();
     };
+    relative_day(d, as_of)
+}
+
+fn relative_day(d: NaiveDate, as_of: NaiveDate) -> String {
     let days = (as_of - d).num_days();
     match days {
         0 => "same day as as_of".into(),
@@ -348,7 +361,7 @@ const KNOWN_DB_VERSIONS: [&str; 19] = [
 fn known_releases(versions: &Map<String, Value>) -> Map<String, Value> {
     versions
         .iter()
-        .filter(|(k, v)| KNOWN_DB_VERSIONS.contains(&k.as_str()) && v.as_str().is_some_and(|s| RELEASE.is_match(s)))
+        .filter(|(k, v)| KNOWN_DB_VERSIONS.contains(&k.as_str()) && is_release(v))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -370,31 +383,28 @@ fn names_lab(value: &str) -> bool {
 /// its shape with the date replaced by `redacted` (`doc_redacted_ab12cd34` still opens the
 /// document); any other text gets the date relative to as_of.
 fn embedded_dates(value: &str, key: Option<&str>, as_of: NaiveDate) -> String {
-    // a document handle loses its date whatever its year; the hex digits still open the document
-    let handles = DOC_HANDLE_DATE.replace_all(value, "doc_redacted_$1");
+    let Ok(patterns) = PATTERNS.as_ref() else {
+        return "redacted".into();
+    };
+    let handles = patterns.document.replace_all(value, "doc_redacted_$1");
     let value = handles.as_ref();
-    if !EMBEDDED_DATE.is_match(value) {
-        return value.to_string();
-    }
     let ident = key.is_some_and(id_key);
-    if !ident && ISO_DATE.is_match(value) {
-        return relative(value, as_of);
+    if !ident
+        && ISO_DATE.is_match(value)
+        && let Some(date) = value.get(..10)
+    {
+        return relative(date, as_of);
     }
-    EMBEDDED_DATE
+    patterns
+        .date
         .replace_all(value, |c: &regex::Captures<'_>| {
-            let whole = &c[0];
-            let date = c.get(1).map_or(whole, |m| m.as_str());
-            let shown = if ident {
-                "redacted".to_string()
-            } else {
-                let iso = if date.len() == 8 {
-                    format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..])
-                } else {
-                    date.to_string()
-                };
-                relative(&iso, as_of)
-            };
-            whole.replacen(date, &shown, 1)
+            let date = &c[0];
+            let format = if date.len() == 8 { "%Y%m%d" } else { "%Y-%m-%d" };
+            match NaiveDate::parse_from_str(date, format) {
+                Err(_) => date.to_string(),
+                Ok(_) if ident => "redacted".into(),
+                Ok(day) => relative_day(day, as_of),
+            }
         })
         .into_owned()
 }
@@ -408,6 +418,71 @@ struct Lens<'a> {
     names: &'a [String],
     v2: bool,
     profiles: &'a [(String, String)],
+}
+
+fn walk_map(map: &Map<String, Value>, lens: &Lens<'_>, envelope: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in map {
+        if envelope && matches!(k.as_str(), "as_of" | "generated_at" | "next_cursor") {
+            out.insert(k.clone(), v.clone());
+            continue;
+        }
+        if DROP_KEYS_PSEUDO.contains(&k.as_str()) || (lens.v2 && matches!(k.as_str(), "birth_date" | "country")) {
+            continue;
+        }
+        if PROVIDER_KEYS.contains(&k.as_str())
+            && !matches!(v, Value::Null | Value::Array(_) | Value::Number(_) | Value::Bool(_))
+        {
+            let role = if ["lab", "provider", "provider_name"].contains(&k.as_str()) {
+                "lab"
+            } else {
+                "clinician"
+            };
+            out.insert(k.clone(), Value::String(role.into()));
+            continue;
+        }
+        if k == "db_versions"
+            && let Value::Object(versions) = v
+        {
+            out.insert(k.clone(), Value::Object(known_releases(versions)));
+            continue;
+        }
+        if lens.mode == "minimal"
+            && matches!(k.as_str(), "facts_release" | "release_from" | "release_to")
+            && !is_release(v)
+            && !v.is_null()
+        {
+            out.insert(k.clone(), Value::String("redacted".into()));
+            continue;
+        }
+        out.insert(k.clone(), go(v, Some(k), lens));
+    }
+    out
+}
+
+/// Only the top-level clock and cursor are exempt from the ordinary field rules.
+pub(crate) fn envelope(
+    map: Map<String, Value>,
+    mode: &str,
+    as_of: NaiveDate,
+    names: &[String],
+    v2: bool,
+    profiles: &[(String, String)],
+) -> Map<String, Value> {
+    if mode == "full" {
+        return map;
+    }
+    walk_map(
+        &map,
+        &Lens {
+            mode,
+            as_of,
+            names,
+            v2,
+            profiles,
+        },
+        true,
+    )
 }
 
 fn go(node: &Value, key: Option<&str>, lens: &Lens<'_>) -> Value {
@@ -424,38 +499,7 @@ fn go(node: &Value, key: Option<&str>, lens: &Lens<'_>) -> Value {
         return Value::Object(m);
     }
     match node {
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                if DROP_KEYS_PSEUDO.contains(&k.as_str()) || (lens.v2 && matches!(k.as_str(), "birth_date" | "country"))
-                {
-                    continue;
-                }
-                if PROVIDER_KEYS.contains(&k.as_str())
-                    && !matches!(v, Value::Null | Value::Array(_) | Value::Number(_) | Value::Bool(_))
-                {
-                    let role = if ["lab", "provider", "provider_name"].contains(&k.as_str()) {
-                        "lab"
-                    } else {
-                        "clinician"
-                    };
-                    out.insert(k.clone(), Value::String(role.into()));
-                    continue;
-                }
-                if k == "db_versions"
-                    && let Value::Object(versions) = v
-                {
-                    out.insert(k.clone(), Value::Object(known_releases(versions)));
-                    continue;
-                }
-                if REFERENCE_KEYS.contains(&k.as_str()) && !matches!(v, Value::String(_)) {
-                    out.insert(k.clone(), v.clone());
-                    continue;
-                }
-                out.insert(k.clone(), go(v, Some(k), lens));
-            }
-            Value::Object(out)
-        }
+        Value::Object(map) => Value::Object(walk_map(map, lens, false)),
         Value::Array(a) => Value::Array(a.iter().map(|v| go(v, key, lens)).collect()),
         Value::String(s) => {
             if let Some(handle) = granted_handle(s, key, lens.profiles) {
@@ -465,7 +509,7 @@ fn go(node: &Value, key: Option<&str>, lens: &Lens<'_>) -> Value {
                 && key.is_some_and(|k| DATE_KEYS.contains(&k) || (lens.v2 && v2_date_key(k)))
                 && ISO_DATE.is_match(s)
             {
-                relative(s, lens.as_of)
+                relative(s.get(..10).unwrap_or(s), lens.as_of)
             } else if names_lab(s) {
                 // the lab part of a group names the lab the provider keys already hide;
                 // `name@provider` still names the analyte across every lab
@@ -504,11 +548,12 @@ pub fn apply(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Val
     redact(data, mode, as_of, names, false, &[])
 }
 
-pub(crate) fn apply_v2(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
+#[cfg(test)]
+fn apply_v2(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
     redact(data, mode, as_of, names, true, &[])
 }
 
-/// [`apply`] or [`apply_v2`] that also writes each `(slug, handle)` of `profiles` as its handle in
+/// [`apply`] with optional v2 fields that also writes each `(slug, handle)` of `profiles` as its handle in
 /// a field that names a profile, in minimal mode ([`crate::egress`]).
 pub(crate) fn redact(
     data: Value,
@@ -688,6 +733,30 @@ mod tests {
             assert_eq!(apply(data.clone(), mode, as_of, &[])["db_versions"], kept, "{mode}");
         }
         assert_eq!(apply(data.clone(), "full", as_of, &[]), data);
+    }
+
+    #[test]
+    fn envelope_exempts_only_its_own_clock_and_cursor() {
+        let day = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+        let input = serde_json::json!({
+            "generated_at": "1899-12-31T08:00:00Z",
+            "as_of": "1900-01-01",
+            "next_cursor": "page-18991231",
+            "data": {"as_of": "1899-12-31", "generated_at": "1899-12-31T08:00:00Z"},
+            "record_id": "LN-18991231-21000101",
+            "invalid_id": "LN-19000229",
+            "src": "src_18991231_x",
+            "hash": "a21000101b",
+        });
+        let out = envelope(input.as_object().unwrap().clone(), "minimal", day, &[], true, &[]);
+        assert!(out.keys().eq(input.as_object().unwrap().keys()));
+        for key in ["generated_at", "as_of", "next_cursor", "invalid_id", "src", "hash"] {
+            assert_eq!(out[key], input[key], "{key}");
+        }
+        for key in ["as_of", "generated_at"] {
+            assert_eq!(out["data"][key], "1 days before as_of");
+        }
+        assert_eq!(out["record_id"], "LN-redacted-redacted");
     }
 
     #[test]

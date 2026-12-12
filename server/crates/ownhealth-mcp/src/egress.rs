@@ -3,10 +3,8 @@
 //! resources list. The token's identity mode is applied there ([`crate::redact`]), so a tool, an
 //! error path or a resource added later cannot reach the client without it.
 //!
-//! A tool's answer is redacted once already in the pipeline, so its budget and its text block
-//! measure what the agent gets. The boundary applies the same rules again to the whole payload
-//! (every envelope field, and errors), which changes nothing on an answer the pipeline redacted,
-//! and renders the text block again when it did change something.
+//! A tool's whole envelope crosses this boundary before rendering or measuring each candidate
+//! page. A successful answer, including a resource backed by a tool, uses that same sealed value.
 //!
 //! What holds no fact about a person is sealed by name with [`Sealed::reference`]: tools/list, the
 //! resource templates, the prompts and the rule pack.
@@ -19,9 +17,10 @@ use ownhealth_core::{Error, Runtime};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::envelope::dumps;
+use crate::envelope::{ToolError, dumps};
+use crate::limits::{self, Limits};
 use crate::redact;
-use crate::resources::{ReadKind, Resource, ResourceRead};
+use crate::resources::{Resource, ResourceRead};
 use crate::tools;
 use crate::v2_contract;
 
@@ -37,6 +36,10 @@ impl Sealed {
         Sealed(v)
     }
 
+    pub(crate) fn value(&self) -> &Value {
+        &self.0
+    }
+
     pub fn into_value(self) -> Value {
         self.0
     }
@@ -47,8 +50,41 @@ impl Sealed {
     }
 }
 
-/// Envelope fields that hold the answer's own clock or an opaque cursor: never rewritten.
-const ENVELOPE_OWN: [&str; 3] = ["as_of", "generated_at", "next_cursor"];
+/// Rate admission precedes household queries. Usage and audit remain in the tool/read pipeline,
+/// so a denied call is counted, but a failure to load the identity boundary is never charged.
+pub(crate) struct Admission {
+    pub limits: Limits,
+    pub day: NaiveDate,
+    pub wait: Option<f64>,
+    pub egress: Egress,
+}
+
+impl Admission {
+    pub async fn take(rt: &Runtime, principal: &Principal, reference: bool) -> Result<Self, Error> {
+        let mut tx = rt.pool.begin().await?;
+        let limits = limits::limits_of(&mut tx, principal.token_id).await?;
+        let day = limits::today(&mut tx).await?;
+        let wait = limits::take_call(
+            &mut tx,
+            principal.token_id.unwrap_or_default(),
+            limits.rate_per_min,
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        let egress = if wait.is_some() || reference {
+            Egress::reference_only(principal)
+        } else {
+            Egress::of(rt, principal).await?
+        };
+        Ok(Self {
+            limits,
+            day,
+            wait,
+            egress,
+        })
+    }
+}
 
 /// The caller's identity mode, read once per request.
 pub struct Egress {
@@ -117,68 +153,29 @@ impl Egress {
         redact::redact(v, &self.mode, as_of, &self.names, v2, &self.profiles)
     }
 
-    /// An envelope: every field but its own clock and cursor, dates counted from its `as_of`.
-    fn envelope(&self, env: Value, v2: bool) -> Value {
-        let Value::Object(env) = env else {
-            return self.walk(env, access::today(), v2);
-        };
-        let as_of = env
-            .get("as_of")
-            .and_then(Value::as_str)
-            .and_then(|s| s.get(..10))
-            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-            .unwrap_or_else(access::today);
-        let rest: Map<String, Value> = env
-            .iter()
-            .filter(|(k, _)| !ENVELOPE_OWN.contains(&k.as_str()))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let Value::Object(mut walked) = self.walk(Value::Object(rest), as_of, v2) else {
-            unreachable!("redacting an object returns an object");
-        };
-        // the envelope's own key order
-        let mut out = Map::new();
-        for (k, v) in env {
-            if ENVELOPE_OWN.contains(&k.as_str()) {
-                out.insert(k, v);
-            } else if let Some(w) = walked.shift_remove(&k) {
-                out.insert(k, w);
-            }
-        }
-        Value::Object(out)
+    /// Preserve order and exempt only the envelope's own clock and cursor.
+    pub(crate) fn envelope(&self, env: Map<String, Value>, day: NaiveDate, v2: bool) -> Sealed {
+        Sealed(Value::Object(redact::envelope(
+            env,
+            &self.mode,
+            day,
+            &self.names,
+            v2,
+            &self.profiles,
+        )))
     }
 
-    /// A tools/call result (`tools::execute`), its error results included.
-    pub fn tool_result(&self, tool: &str, args: &Map<String, Value>, mut v: Value) -> Sealed {
-        if self.full() {
-            return Sealed(v);
-        }
-        let v2 = tools::v2_call(tools::spec(tool), args);
-        let is_error = v.get("isError").and_then(Value::as_bool) == Some(true);
-        let Some(before) = v.get("structuredContent").cloned() else {
-            // every result carries structuredContent; anything else is walked whole
-            return Sealed(self.walk(v, access::today(), v2));
-        };
-        let after = if is_error {
-            self.walk(before.clone(), access::today(), v2)
-        } else {
-            self.envelope(before.clone(), v2)
-        };
-        if after != before {
-            let text = if is_error {
-                let mut m = Map::new();
-                m.insert("isError".into(), Value::Bool(true));
-                m.extend(after.as_object().cloned().unwrap_or_default());
-                dumps(&Value::Object(m))
-            } else {
-                crate::text::render(&after, tool)
-            };
-            if let Some(block) = v.pointer_mut("/content/0").filter(|b| b["type"] == "text") {
-                block["text"] = Value::String(text);
-            }
-            v["structuredContent"] = after;
-        }
-        Sealed(v)
+    /// A refusal renders the same fields it sends in structuredContent.
+    pub(crate) fn tool_error(&self, err: &ToolError, v2: bool) -> Sealed {
+        let body = self.walk(Value::Object(err.body()), access::today(), v2);
+        let mut text = Map::new();
+        text.insert("isError".into(), Value::Bool(true));
+        text.extend(body.as_object().cloned().unwrap_or_default());
+        Sealed(json!({
+            "content": [{"type": "text", "text": dumps(&Value::Object(text))}],
+            "structuredContent": body,
+            "isError": true,
+        }))
     }
 
     /// The uri a read names, as the client sent it, with its profile segment
@@ -197,30 +194,12 @@ impl Egress {
         }
     }
 
-    /// The text a resources/read sends: `body` with the token's identity mode applied to
-    /// `content`. [`crate::resources::read`] calls it before it charges the read, so the daily
-    /// byte budget, the audit row and the client all count the same text.
-    pub fn resource_body(&self, content: &Value, body: String, kind: ReadKind) -> String {
-        if self.full() {
-            return body;
-        }
-        let after = match kind {
-            ReadKind::Reference => None,
-            ReadKind::Envelope { v2, .. } => Some(self.envelope(content.clone(), v2)),
-            ReadKind::Personal => Some(self.walk(content.clone(), access::today(), false)),
-        };
-        match after.filter(|a| a != content) {
-            Some(after) => match kind {
-                ReadKind::Envelope {
-                    markdown: Some(tool), ..
-                } => crate::text::render(&after, tool),
-                _ => dumps(&after),
-            },
-            None => body,
-        }
+    /// Other personal resources have no envelope or cursor.
+    pub(crate) fn personal(&self, content: Value) -> Sealed {
+        Sealed(self.walk(content, access::today(), false))
     }
 
-    /// A resources/read result. Its body was sealed by [`Egress::resource_body`] inside the read.
+    /// A resources/read result. Its body was sealed inside the read, before charging.
     pub fn resource(&self, uri: &str, read: ResourceRead) -> Sealed {
         let ResourceRead { body, mime, ttl, .. } = read;
         let uri = json!(self.profile_uri(uri));

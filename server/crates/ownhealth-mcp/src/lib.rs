@@ -203,20 +203,9 @@ impl ServerHandler for OwnHealthMcp {
         let principal = principal_of(&context)?;
         let meta = meta_of(&context);
         let args = request.arguments.unwrap_or_default();
-        // the identity boundary is loaded before the call runs: a write commits inside
-        // `tools::execute`, and its answer must then go out without any further database work
-        let egress = self.egress(&principal).await?;
-        let v = tools::execute(
-            &self.rt,
-            self.svc.as_ref(),
-            &request.name,
-            args.clone(),
-            &principal,
-            &meta,
-        )
-        .await
-        .map_err(internal)?;
-        let sealed = egress.tool_result(&request.name, &args, v);
+        let sealed = tools::execute(&self.rt, self.svc.as_ref(), &request.name, args, &principal, &meta)
+            .await
+            .map_err(internal)?;
         let r: CallToolResult = complete(sealed)?;
         Ok(r.into())
     }
@@ -256,16 +245,8 @@ impl ServerHandler for OwnHealthMcp {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let principal = principal_of(&context)?;
         let meta = meta_of(&context);
-        // loaded before the read is charged, so a failure here charges nothing; the rule pack
-        // holds no fact about a person and needs no household context
-        let egress = if resources::is_reference(&request.uri) {
-            Egress::reference_only(&principal)
-        } else {
-            self.egress(&principal).await?
-        };
-        match resources::read(&self.rt, self.svc.as_ref(), &request.uri, &principal, &meta, &egress).await {
-            Ok(read) => {
-                let sealed = egress.resource(&request.uri, read);
+        match resources::read(&self.rt, self.svc.as_ref(), &request.uri, &principal, &meta).await {
+            Ok(sealed) => {
                 let r: ReadResourceResult = hinted(sealed, modern(&context))?;
                 Ok(r.into())
             }
@@ -321,6 +302,10 @@ pub fn router(rt: Runtime) -> Router {
 
 /// `router` with other backing services (tests).
 pub fn router_with(rt: Runtime, svc: Arc<dyn Services>) -> Router {
+    if let Err(error) = redact::check_patterns() {
+        tracing::error!(%error, "MCP disabled because its redaction patterns could not load");
+        return Router::new();
+    }
     // Python turned DNS-rebinding protection off; the guard checks Origin against the base URL.
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)

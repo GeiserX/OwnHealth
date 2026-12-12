@@ -130,6 +130,23 @@ async fn a_boundary_that_cannot_load_commits_no_write_and_charges_no_read() -> R
     let read = cl.read_resource(&format!("ownhealth://profile/{handle}/status")).await;
     assert!(read.is_err(), "{read:?}");
     assert_eq!(charged(&w, &tok).await?, (0, 0), "nothing is charged");
+    // With an empty bucket, neither endpoint should try to read that broken view.
+    w.set_limit(&tok, "rate_per_min", 1).await?;
+    sqlx::query("insert into mcp_rate (token_id, tokens, updated_at) values ($1, 0, now()) on conflict (token_id) do update set tokens = 0, updated_at = now()")
+        .bind(w.token_id(&tok).await?).execute(&w.db.pool).await?;
+    let tool = cl
+        .call_tool("list_records", json!({"profile": handle, "kind": "condition"}))
+        .await;
+    let read = cl.read_resource("ownhealth://profiles").await;
+    assert!(
+        matches!(&tool, Ok(r) if r.err()["code"] == "rate_limited"),
+        "{tool:?}, {read:?}"
+    );
+    assert!(
+        matches!(&read, Err(e) if e.message.contains("rate_limited")),
+        "{read:?}"
+    );
+    assert_eq!(charged(&w, &tok).await?, (2, 0));
     Ok(())
 }
 
@@ -152,6 +169,11 @@ async fn a_profile_handle_opens_no_profile_through_an_emergency_grant_alone() ->
     .bind(w.pid("lucia"))
     .execute(&w.db.pool)
     .await?;
+    let uris = cl.list_resources().await?;
+    assert!(uris.contains(&status(&alex)));
+    assert!(!uris.iter().any(|uri| uri.contains(&lucia)), "{uris:?}");
+    let profiles = cl.read_text("ownhealth://profiles").await?;
+    assert!(profiles.contains(&alex) && !profiles.contains(&lucia), "{profiles}");
     // the tools refuse the handle, and so does the resource
     let e = cl.call("get_health_status", json!({"profile": lucia})).await?.err();
     assert_eq!(e["code"], "profile_not_granted", "{e}");
@@ -160,5 +182,81 @@ async fn a_profile_handle_opens_no_profile_through_an_emergency_grant_alone() ->
         cl.read_resource(&status(&alex)).await.is_ok(),
         "another grant still reads"
     );
+    sqlx::query("update profile_grant set break_glass = true, expires_at = now() + interval '14 days' where user_id = $1 and profile_id = $2")
+        .bind(w.user("alex")).bind(w.pid("alex")).execute(&w.db.pool).await?;
+    assert!(
+        !cl.list_resources()
+            .await?
+            .iter()
+            .any(|uri| uri.starts_with("ownhealth://profile"))
+    );
+    assert!(cl.read_resource("ownhealth://profiles").await.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn tool_accounting_uses_only_the_releases_sent() -> R {
+    let w = world().await?;
+    sqlx::query("update genome_dataset set db_versions = $1 where profile_id = $2")
+        .bind(json!({"clinvar": "2026-10-28", "operator": "Alex Rivera"}))
+        .bind(w.pid("alex"))
+        .execute(&w.db.pool)
+        .await?;
+    for mode in ["minimal", "pseudonymous", "full"] {
+        let tok = w
+            .token(Tok {
+                identity_mode: mode,
+                ..Tok::default()
+            })
+            .await?;
+        let cl = w.connect_real(&tok).await?;
+        let r = cl.call("get_genome_findings", json!({"profile": "me"})).await?;
+        let env = r.ok();
+        assert_eq!(env["db_versions"]["clinvar"], "2026-10-28");
+        assert_eq!(env["db_versions"].get("operator").is_some(), mode == "full");
+        let sent = (ownhealth_mcp::envelope::dumps(&env).len() + r.text.len()) as i64;
+        assert_eq!(charged(&w, &tok).await?, (1, sent), "{mode}");
+        let audited: i32 = sqlx::query_scalar(
+            "select bytes_out from audit_event where token_id = $1 and tool = 'get_genome_findings'",
+        )
+        .bind(w.token_id(&tok).await?)
+        .fetch_one(&w.db.pool)
+        .await?;
+        assert_eq!(i64::from(audited), sent);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn minimal_freshness_covers_historical_years() -> R {
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    add_obs(
+        &mut conn,
+        w.pid("lucia"),
+        obs("Synthetic lab", "10", None, "synthetic", None, "1899-12-31"),
+        None,
+    )
+    .await?;
+    drop(conn);
+    let cl = w.connect(&minimal(&w, vec!["lucia"]).await?).await?;
+    let data: serde_json::Value = serde_json::from_str(&cl.read_text("ownhealth://profiles").await?)?;
+    let labs = &data["profiles"][0]["data_freshness"]["labs"];
+    assert!(
+        labs.as_str().is_some_and(|s| s.ends_with(" days before as_of")),
+        "{labs}"
+    );
+    Ok(())
+}
+
+#[test]
+fn comparison_releases_must_have_a_release_shape_in_minimal_mode() {
+    let data = json!({"facts_release": "Rivera 2026-10-28", "release_from": "Alex", "release_to": "2026-10-28"});
+    let day = ownhealth_core::access::today();
+    let shown = ownhealth_mcp::redact::apply(data.clone(), "minimal", day, &[]);
+    assert_eq!(
+        shown,
+        json!({"facts_release": "redacted", "release_from": "redacted", "release_to": "2026-10-28"})
+    );
+    assert_eq!(ownhealth_mcp::redact::apply(data.clone(), "full", day, &[]), data);
 }

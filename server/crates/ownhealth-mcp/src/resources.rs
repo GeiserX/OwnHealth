@@ -29,12 +29,12 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sqlx::{Connection, PgConnection};
 
-use crate::egress::Egress;
+use crate::egress::{Admission, Egress, Sealed};
 use crate::envelope::{ToolError, collect_src_ids, count_facts, dumps, py_float, query_hash, z_time};
 use crate::limits::{self, Limits, Usage};
 use crate::redact;
 use crate::services::Services;
-use crate::tools::{AsOf, Call, Fail, Meta, db_now, finish, parse_as_of, token_event, union_scopes};
+use crate::tools::{AsOf, Call, Fail, Meta, db_now, finish, parse_as_of, token_event};
 use crate::v2_contract;
 
 pub const MINUTE: u64 = 60_000;
@@ -66,22 +66,11 @@ fn resource(uri: String, name: String, mime: &str, description: &str) -> Resourc
 
 /// What one resources/read returns, for the identity boundary ([`crate::egress`]) to frame.
 pub struct ResourceRead {
-    /// The text sent, as [`Egress::resource_body`] sealed it: the content as JSON, or the
+    /// The text sent, as [`Egress`] sealed it: the content as JSON, or the
     /// markdown text block.
     pub body: String,
     pub mime: &'static str,
     pub ttl: u64,
-}
-
-/// How the identity boundary treats a resource's content.
-#[derive(Debug, Clone, Copy)]
-pub enum ReadKind {
-    /// A tool envelope (status, source): `markdown` names the tool whose text block is the body.
-    Envelope { v2: bool, markdown: Option<&'static str> },
-    /// Other data about a person (profiles, access log, calculators).
-    Personal,
-    /// Shipped reference data (the rule pack).
-    Reference,
 }
 
 /// The profiles this token may reach, each with the name its uris and entries use: the slug, or in
@@ -92,6 +81,7 @@ fn named_profiles(perms: Vec<Permission>, principal: &Principal, secret: &str) -
     }
     let mut named: Vec<(String, Permission)> = perms
         .into_iter()
+        .filter(|p| p.has_ordinary_grant)
         .map(|p| (v2_contract::minimal_profile_handle(secret, principal, &p), p))
         .collect();
     named.sort_by(|(one, _), (two, _)| one.cmp(two));
@@ -106,7 +96,8 @@ pub async fn list_resources(
     secret: &str,
 ) -> Result<Vec<Resource>, Error> {
     let mut out = Vec::new();
-    if union_scopes(&mut *conn, principal).await?.contains("read:summary") {
+    let named = named_profiles(accessible_profiles(conn, principal).await?, principal, secret);
+    if named.iter().any(|(_, perm)| perm.has("read:summary")) {
         out.push(resource(
             "ownhealth://profiles".into(),
             "profiles".into(),
@@ -120,8 +111,7 @@ pub async fn list_resources(
         "mimeType": "application/json",
         "description": "The rule pack in force, to explain a flag by rule id.",
     })));
-    let perms = accessible_profiles(&mut *conn, principal).await?;
-    for (slug, perm) in named_profiles(perms, principal, secret) {
+    for (slug, perm) in named {
         if perm.has("read:summary") {
             out.push(resource(
                 format!("ownhealth://profile/{slug}/status"),
@@ -239,7 +229,7 @@ async fn make_call<'c>(
     })
 }
 
-async fn profiles(conn: &mut PgConnection, principal: &Principal, secret: &str) -> Result<Value, Error> {
+async fn profiles(conn: &mut PgConnection, principal: &Principal, secret: &str) -> Result<Value, Fail> {
     let today = limits::today(&mut *conn).await?;
     let mut items = Vec::new();
     let perms = accessible_profiles(&mut *conn, principal).await?;
@@ -291,6 +281,9 @@ async fn profiles(conn: &mut PgConnection, principal: &Principal, secret: &str) 
             item.insert("display_name".into(), json!(p.display_name));
         }
         items.push(Value::Object(item));
+    }
+    if items.is_empty() {
+        return Err(tool_err("scope_missing", "needs read:summary"));
     }
     Ok(json!({"profiles": items}))
 }
@@ -357,24 +350,21 @@ pub async fn read(
     uri: &str,
     principal: &Principal,
     meta: &Meta,
-    egress: &Egress,
-) -> Result<ResourceRead, ReadError> {
+) -> Result<Sealed, ReadError> {
     let internal = |e: Error| -> ReadError {
         tracing::error!(error = %e, "resources/read failed");
         (-32603, "Internal error".into())
     };
     let token_id = principal.token_id.unwrap_or_default();
+    let Admission {
+        limits: lim,
+        day,
+        wait,
+        egress,
+    } = Admission::take(rt, principal, is_reference(uri))
+        .await
+        .map_err(internal)?;
     let mut conn = rt.pool.acquire().await.map_err(|e| internal(Error::Db(e)))?;
-    let (lim, day, wait) = async {
-        let mut tx = conn.begin().await?;
-        let lim = limits::limits_of(&mut tx, principal.token_id).await?;
-        let day = limits::today(&mut tx).await?;
-        let wait = limits::take_call(&mut tx, token_id, lim.rate_per_min, None).await?;
-        tx.commit().await?;
-        Ok::<_, Error>((lim, day, wait))
-    }
-    .await
-    .map_err(internal)?;
     // a throttled read still counts as a call and leaves a denied audit row, as a throttled
     // tools/call does; only its answer differs
     let throttled = wait.map(|w| (INVALID_PARAMS, format!("rate_limited: retry in {} s", py_float(w))));
@@ -383,7 +373,7 @@ pub async fn read(
     } else {
         async {
             let mut tx = conn.begin().await?;
-            let r = read_in(&mut tx, rt, svc, uri, principal, meta, lim, day, egress).await;
+            let r = read_in(&mut tx, rt, svc, uri, principal, meta, lim, day, &egress).await;
             if r.is_ok() {
                 tx.commit().await?;
             }
@@ -393,7 +383,7 @@ pub async fn read(
         .map_err(internal)?
     };
     let code = match outcome {
-        Ok(v) => return Ok(v),
+        Ok(v) => return Ok(egress.resource(uri, v)),
         Err(Fail::Tool(t)) => t.code,
         Err(Fail::Core(Error::AccessDenied { code, .. })) => code,
         Err(Fail::Core(e)) => return Err(internal(e)),
@@ -454,10 +444,9 @@ async fn read_in(
     let usage = limits::usage(&mut *conn, token_id, day).await?;
     let mut mime = "application/json";
     let mut ttl = MINUTE;
-    let mut kind = ReadKind::Personal;
+    let mut markdown = None;
     let mut profile_id = None;
-    let content: Value;
-    let body: String;
+    let content: Sealed;
     let qhash = || {
         query_hash(&[
             json!(uri),
@@ -466,34 +455,23 @@ async fn read_in(
     };
     let secret = rt.settings.secret_key.clone();
     if uri == "ownhealth://profiles" {
-        if !union_scopes(&mut *conn, principal).await?.contains("read:summary") {
-            return Err(tool_err("scope_missing", "needs read:summary"));
-        }
-        content = profiles(&mut *conn, principal, &secret).await?;
-        body = dumps(&content);
+        content = egress.personal(profiles(&mut *conn, principal, &secret).await?);
     } else if let Some(m) = RULES_RE.captures(uri) {
         if m[1] != svc.rules_version()? {
             return Err(tool_err("unknown", "no such rule pack version"));
         }
         // the files in force, local overrides included
-        content = svc.rule_pack()?;
-        body = dumps(&content);
+        content = Sealed::reference(svc.rule_pack()?);
         ttl = DAY;
-        kind = ReadKind::Reference;
     } else if let Some(m) = SOURCE_RE.captures(uri) {
         let src_id = m[1].to_string();
         let mut args = Map::new();
         args.insert("src_id".into(), json!(src_id));
-        kind = ReadKind::Envelope {
-            v2: crate::tools::v2_call(crate::tools::spec("get_source"), &args),
-            markdown: None,
-        };
         let mut call = make_call(&mut *conn, rt, svc, principal, None, args, "get_source", usage, lim).await?;
         let answer = crate::tools::source::source_data(&mut call, &src_id, false).await?;
         let resolved_profile = answer.audit_profile_id;
-        let (env, _) = finish(&mut call, answer, &qhash(), &secret).await?;
+        let (env, _) = finish(&mut call, answer, &qhash(), &secret, egress).await?;
         profile_id = resolved_profile.or_else(|| call.perm.as_ref().map(|p| p.profile.id));
-        body = dumps(&env);
         content = env;
         ttl = DAY;
     } else if let Some(m) = PROFILE_RE.captures(uri) {
@@ -516,8 +494,7 @@ async fn read_in(
             if perm.role != "owner" && perm.role != "guardian" {
                 return Err(tool_err("scope_missing", "owner or guardian only"));
             }
-            content = access_log(&mut *conn, &perm).await?;
-            body = dumps(&content);
+            content = egress.personal(access_log(&mut *conn, &perm).await?);
         } else if what == "calculators" {
             if !perm.has("read:labs") {
                 return Err(tool_err("scope_missing", "needs read:labs"));
@@ -529,8 +506,10 @@ async fn read_in(
             let doc = ownhealth_rules::calc::document_for(&mut *conn, perm.profile.id, as_of, &perm.scopes).await?;
             let mode = redact::stricter(&principal.identity_mode, None);
             let lang = if principal.lang == "en" { "en" } else { "es" };
-            content = ownhealth_rules::calc::render(&redact::apply(doc, &mode, as_of, &[]), lang)?;
-            body = dumps(&content);
+            content = egress.personal(ownhealth_rules::calc::render(
+                &redact::apply(doc, &mode, as_of, &[]),
+                lang,
+            )?);
         } else {
             if !perm.has("read:summary") {
                 return Err(tool_err("scope_missing", "needs read:summary"));
@@ -550,17 +529,10 @@ async fn read_in(
             )
             .await?;
             let answer = crate::tools::status::get_health_status(&mut call).await?;
-            let (env, text_block) = finish(&mut call, answer, &qhash(), &secret).await?;
-            let markdown = what == "status.md";
-            kind = ReadKind::Envelope {
-                v2: false,
-                markdown: markdown.then_some("get_health_status"),
-            };
-            if markdown {
-                body = text_block;
+            let (env, text_block) = finish(&mut call, answer, &qhash(), &secret, egress).await?;
+            if what == "status.md" {
+                markdown = Some(text_block);
                 mime = "text/markdown";
-            } else {
-                body = dumps(&env);
             }
             content = env;
         }
@@ -569,7 +541,8 @@ async fn read_in(
     }
 
     // the budget, the usage and the audit row count the text the client gets
-    let body = egress.resource_body(&content, body, kind);
+    let content = content.into_value();
+    let body = markdown.unwrap_or_else(|| dumps(&content));
     let facts = count_facts(&content) as i64;
     let nbytes = body.len() as i64;
     if usage.facts + facts > lim.egress_facts_per_day || usage.bytes + nbytes > lim.egress_bytes_per_day {

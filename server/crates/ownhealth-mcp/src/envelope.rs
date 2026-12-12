@@ -116,7 +116,14 @@ pub fn now_z() -> String {
 }
 
 /// The common response shape, keys in `ENVELOPE_KEYS` order.
-pub fn envelope(profile: Value, as_of: &str, lang: &str, identity_mode: &str, data: Value, f: Fields) -> Value {
+pub fn envelope(
+    profile: Value,
+    as_of: &str,
+    lang: &str,
+    identity_mode: &str,
+    data: Value,
+    f: Fields,
+) -> Map<String, Value> {
     let mut withheld = match empty_withheld() {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -154,7 +161,7 @@ pub fn envelope(profile: Value, as_of: &str, lang: &str, identity_mode: &str, da
         f.budget.unwrap_or_else(|| json!({"tokens_est": 0, "truncated": false})),
     );
     env.insert("notice".into(), json!(notice));
-    Value::Object(env)
+    env
 }
 
 // ---------------------------------------------------------------- Python JSON ----

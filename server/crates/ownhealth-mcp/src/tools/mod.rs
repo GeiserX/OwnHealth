@@ -43,6 +43,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::egress::{Admission, Egress, Sealed};
 use crate::envelope::{
     self, Fields, ToolError, collect_src_ids, count_facts, decode_cursor, dumps, encode_cursor, estimate_tokens,
     query_hash, tokens_of,
@@ -622,14 +623,6 @@ pub struct Meta {
     pub user_agent: Option<String>,
 }
 
-pub fn error_result(err: &ToolError) -> Value {
-    json!({
-        "content": [{"type": "text", "text": dumps(&err.as_dict())}],
-        "structuredContent": Value::Object(err.body()),
-        "isError": true,
-    })
-}
-
 pub fn token_event(principal: &Principal, meta: &Meta, action: String) -> AuditEvent {
     let mut e = AuditEvent::new("token", "mcp", &action);
     e.actor_id = principal.user_id;
@@ -827,18 +820,16 @@ pub async fn execute(
     args: Map<String, Value>,
     principal: &Principal,
     meta: &Meta,
-) -> Result<Value, Error> {
+) -> Result<Sealed, Error> {
     let token_id = principal.token_id.unwrap_or_default();
-    let (lim, day, wait) = {
-        let mut tx = rt.pool.begin().await?;
-        let lim = limits::limits_of(&mut tx, principal.token_id).await?;
-        let day = limits::today(&mut tx).await?;
-        let wait = limits::take_call(&mut tx, token_id, lim.rate_per_min, None).await?;
-        tx.commit().await?;
-        (lim, day, wait)
-    };
+    let Admission {
+        limits: lim,
+        day,
+        wait,
+        egress,
+    } = Admission::take(rt, principal, false).await?;
     let spec = spec(name);
-    let outcome: Result<Value, ToolError> = async {
+    let outcome: Result<Sealed, ToolError> = async {
         if let Some(w) = wait {
             return Err(ToolError::fix(
                 "rate_limited",
@@ -869,7 +860,21 @@ pub async fn execute(
                 Ok(None),
             )
         };
-        match run(&mut tx, rt, svc, spec, &args, principal, meta, lim, day, verification).await {
+        match run(
+            &mut tx,
+            rt,
+            svc,
+            spec,
+            &args,
+            principal,
+            meta,
+            lim,
+            day,
+            verification,
+            &egress,
+        )
+        .await
+        {
             Ok(v) => {
                 tx.commit().await.map_err(|e| tool_error_of(Fail::from(e), name))?;
                 Ok(v)
@@ -903,7 +908,8 @@ pub async fn execute(
             );
             e.rows_out = Some(0);
             e.bytes_out = Some(0);
-            if v2_call(spec, &args)
+            if wait.is_none()
+                && v2_call(spec, &args)
                 && spec.is_some_and(|s| s.profile_bound)
                 && let Some(profile) = args.get("profile").and_then(Value::as_str)
                 && let Ok(perm) =
@@ -913,7 +919,7 @@ pub async fn execute(
             }
             write_tool_audit(&mut tx, e, principal, spec, &args, 0).await?;
             tx.commit().await?;
-            Ok(error_result(&err))
+            Ok(egress.tool_error(&err, v2_call(spec, &args)))
         }
     }
 }
@@ -1027,7 +1033,8 @@ async fn run(
     lim: Limits,
     day: NaiveDate,
     verification: imports::Verification,
-) -> ToolResult<Value> {
+    egress: &Egress,
+) -> ToolResult<Sealed> {
     let v2 = spec.is_v2();
     if v2 && !spec.profile_bound {
         let profiles = access::accessible_profiles(&mut *conn, principal).await?;
@@ -1207,7 +1214,8 @@ async fn run(
     let audit_profile_handles = answer.audit_profile_handles.clone();
     let audit_record_handles = answer.audit_record_handles.clone();
     let extra_content = answer.extra_content.clone();
-    let (env, body_text) = finish(&mut call, answer, &qhash, &secret).await?;
+    let (sealed, body_text) = finish(&mut call, answer, &qhash, &secret, egress).await?;
+    let env = sealed.value();
     let profile_id = if spec.profile_bound {
         call.perm.as_ref().map(|p| p.profile.id)
     } else {
@@ -1215,7 +1223,7 @@ async fn run(
     };
     drop(call);
     let facts = count_facts(env.get("data").unwrap_or(&Value::Null)) as i64;
-    let nbytes = (dumps(&env).len() + body_text.len()) as i64;
+    let nbytes = (dumps(env).len() + body_text.len()) as i64;
     if usage.facts + facts > lim.egress_facts_per_day || usage.bytes + nbytes > lim.egress_bytes_per_day {
         return Err(ToolError::fix(
             "egress_budget_exhausted",
@@ -1245,7 +1253,7 @@ async fn run(
     e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
     e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
     let ids = if v2_call(Some(spec), args) {
-        envelope::collect_v2_src_ids(&env)
+        envelope::collect_v2_src_ids(env)
     } else {
         collect_src_ids(&data)
     };
@@ -1336,10 +1344,12 @@ async fn run(
     write_tool_audit(conn, e, principal, Some(spec), args, not_assessed).await?;
     let mut content = vec![json!({"type": "text", "text": body_text})];
     content.extend(extra_content);
-    Ok(json!({
-        "content": content,
-        "structuredContent": env,
-        "isError": false,
+    Ok(sealed.frame(|env| {
+        json!({
+            "content": content,
+            "structuredContent": env,
+            "isError": false,
+        })
     }))
 }
 
@@ -1385,7 +1395,8 @@ async fn finish_envelope(
     mut answer: Answer,
     qhash: &str,
     secret: &str,
-) -> ToolResult<(Value, String)> {
+    egress: &Egress,
+) -> ToolResult<(Sealed, String)> {
     let mut data = Value::Object(std::mem::take(&mut answer.data));
     let v2 = v2_call(spec(&call.tool), &call.args);
     let mut evidence = Value::Array(std::mem::take(&mut answer.evidence));
@@ -1403,19 +1414,6 @@ async fn finish_envelope(
         let hidden = gate::hidden_reasons(&mut *call.conn, perm, g, &ids).await?;
         data = gate::prune(data, &hidden, &mut withheld);
     }
-    let names = if call.mode != "full" {
-        let household = if v2 {
-            call.perm
-                .as_ref()
-                .map(|p| p.profile.household_id)
-                .or(call.principal.household_id)
-        } else {
-            call.principal.household_id
-        };
-        household_names(&mut *call.conn, household).await?
-    } else {
-        Vec::new()
-    };
     let page_keys: Option<Vec<_>> = answer.keyset.as_ref().map(|page| {
         answer
             .pageable
@@ -1427,31 +1425,10 @@ async fn finish_envelope(
             .map(page.key)
             .collect()
     });
-    let day = call.as_of.day;
-    let redact_view = if v2 { redact::apply_v2 } else { redact::apply };
-    let data = redact_view(data, &call.mode, day, &names);
-    if v2 {
-        evidence = redact_view(evidence, &call.mode, day, &names);
-    }
-    let limitations = redact_view(
-        Value::Array(std::mem::take(&mut answer.limitations)),
-        &call.mode,
-        day,
-        &names,
-    );
-    let not_assessed = redact_view(
-        Value::Array(std::mem::take(&mut answer.not_assessed)),
-        &call.mode,
-        day,
-        &names,
-    );
-    let as_vec = |v: Value| match v {
+    let evidence = match evidence {
         Value::Array(a) => a,
         _ => Vec::new(),
     };
-    let evidence = as_vec(evidence);
-    let limitations = as_vec(limitations);
-    let not_assessed = as_vec(not_assessed);
     let data = match data {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -1481,7 +1458,7 @@ async fn finish_envelope(
         None => json!(answer.profile_slug),
     };
 
-    let build = |n: usize| -> ToolResult<(Value, String, bool)> {
+    let build = |n: usize| -> ToolResult<(Sealed, String, bool)> {
         let mut d = data.clone();
         let mut more = false;
         let mut cursor_key = None;
@@ -1520,7 +1497,7 @@ async fn finish_envelope(
         if let Some(f) = answer.finalize {
             d = f(d);
         }
-        let mut env = envelope::envelope(
+        let env = envelope::envelope(
             profile.clone(),
             &call.as_of.label,
             &call.lang,
@@ -1528,8 +1505,8 @@ async fn finish_envelope(
             Value::Object(d),
             Fields {
                 evidence: evidence.clone(),
-                limitations: limitations.clone(),
-                not_assessed: not_assessed.clone(),
+                limitations: answer.limitations.clone(),
+                not_assessed: answer.not_assessed.clone(),
                 withheld: Some(withheld.as_map()),
                 db_versions: answer.db_versions.clone(),
                 next_cursor,
@@ -1538,13 +1515,17 @@ async fn finish_envelope(
                 ..Fields::default()
             },
         );
-        let body_text = crate::text::render(&env, &call.tool);
-        let tokens = estimate_tokens(&env) + tokens_of(&body_text);
-        if let Some(b) = env.get_mut("budget").and_then(Value::as_object_mut) {
-            b.insert("tokens_est".into(), json!(tokens));
-        }
-        let fits = tokens <= budget && answer.max_bytes.is_none_or(|m| dumps(&env).len() < m);
-        Ok((env, body_text, fits))
+        let sealed = egress.envelope(env, call.as_of.day, v2);
+        let body_text = crate::text::render(sealed.value(), &call.tool);
+        let tokens = estimate_tokens(sealed.value()) + tokens_of(&body_text);
+        let sealed = sealed.frame(|mut env| {
+            if let Some(b) = env.get_mut("budget").and_then(Value::as_object_mut) {
+                b.insert("tokens_est".into(), json!(tokens));
+            }
+            env
+        });
+        let fits = tokens <= budget && answer.max_bytes.is_none_or(|m| dumps(sealed.value()).len() < m);
+        Ok((sealed, body_text, fits))
     };
 
     let (env, body_text, fits) = build(items.len())?;
@@ -1571,11 +1552,17 @@ async fn finish_envelope(
 }
 
 /// Finish the envelope and record any document content before the read can commit.
-pub async fn finish(call: &mut Call<'_>, answer: Answer, qhash: &str, secret: &str) -> ToolResult<(Value, String)> {
+pub async fn finish(
+    call: &mut Call<'_>,
+    answer: Answer,
+    qhash: &str,
+    secret: &str,
+    egress: &Egress,
+) -> ToolResult<(Sealed, String)> {
     let document_text = answer.document_text;
     let has_image = answer.extra_content.iter().any(|block| block["type"] == "image");
-    let (env, body_text) = finish_envelope(call, answer, qhash, secret).await?;
-    let data = &env["data"];
+    let (env, body_text) = finish_envelope(call, answer, qhash, secret, egress).await?;
+    let data = &env.value()["data"];
     let has_document_text = match call.tool.as_str() {
         "get_document_page" => envelope::is_untrusted(&data["words"]),
         "get_source" => envelope::is_untrusted(&data["text"]),
@@ -1671,6 +1658,7 @@ mod tests {
             limits,
             charged_day,
             Ok(None),
+            &Egress::reference_only(&principal),
         )
         .await;
         assert!(matches!(result, Err(Fail::Tool(error)) if error.code == "propose_cap"));
