@@ -7,7 +7,7 @@ use anyhow::Context;
 use common::*;
 use ownhealth_core::access::{Principal, effective_permission};
 use ownhealth_core::notes::{NoteIn, add_note};
-use ownhealth_core::provenance::{SrcIn, SrcRef};
+use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
 use ownhealth_core::testing::OpensEverySource;
 use ownhealth_mcp::tools::change;
@@ -525,8 +525,22 @@ async fn an_agent_retracts_a_note_and_a_directive_through_review() -> R {
 #[tokio::test]
 async fn note_lists_page_by_cursor_and_read_as_of_a_date() -> R {
     let w = world().await?;
-    let mut written = Vec::new();
-    for day in 1..=5 {
+    // Seed the original with its historical timestamp. Clinical rows are immutable after insertion.
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let src = create_src(&mut conn, &manual(alex)).await?;
+    let first: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, body, src_id, effective_at, recorded_at) \
+         values ($1, 'visit_note', 'person', 'Synthetic visit 1', $2, '2026-03-01T10:00:00Z', \
+                 '2026-03-01T10:00:00Z') returning id",
+    )
+    .bind(alex)
+    .bind(src)
+    .fetch_one(&mut *conn)
+    .await?;
+    drop(conn);
+    let mut written = vec![first.to_string()];
+    for day in 2..=5 {
         written.push(
             person_note(
                 &w,
@@ -560,11 +574,10 @@ async fn note_lists_page_by_cursor_and_read_as_of_a_date() -> R {
         .call("list_notes", json!({"profile": "alex", "cursor": "not-a-cursor"}))
         .await?
         .err();
-    assert_eq!(bad["code"], "bad_cursor");
+    assert_eq!(bad["code"], "bad_input");
+    assert_eq!(bad["message"], "This cursor is invalid for the current call.");
 
-    // The first note was recorded in January and corrected in June: read as of April, it is the
-    // current version and its correction does not exist yet.
-    let first: Uuid = written[0].parse()?;
+    // In April the March note was still current. Its later correction is not visible yet.
     let read = mcp
         .call("get_note", json!({"profile": "alex", "id": written[0]}))
         .await?
@@ -579,11 +592,6 @@ async fn note_lists_page_by_cursor_and_read_as_of_a_date() -> R {
         .await?
         .ok();
     let corrected = accept(&w, &queued).await?[0];
-    w.exec(&format!(
-        "update note set recorded_at = '2026-01-10T00:00:00Z', superseded_at = '2026-06-01T00:00:00Z' where id = '{first}'; \
-         update note set recorded_at = '2026-06-01T00:00:00Z' where id = '{corrected}'"
-    ))
-    .await?;
     let april = mcp
         .call(
             "list_notes",
@@ -616,14 +624,42 @@ async fn note_lists_page_by_cursor_and_read_as_of_a_date() -> R {
         .await?
         .ok();
     assert_eq!(before["data"]["notes"], json!([]));
-    let directives = mcp
+    Ok(())
+}
+
+#[tokio::test]
+async fn care_directives_page_by_cursor_and_read_as_of_a_date() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let mut written = Vec::new();
+    for n in 1..=2 {
+        let added = mcp
+            .call(
+                "propose_change",
+                json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "care_directive", "op": "add",
+                       "fields": {"title": format!("Synthetic preference {n}"), "body": "Synthetic text"}}),
+            )
+            .await?
+            .ok();
+        written.push(accept(&w, &added).await?[0].to_string());
+    }
+    let mut args = json!({"profile": "alex", "limit": 1});
+    for id in written.iter().rev() {
+        let page = mcp.call("list_care_directives", args.clone()).await?.ok();
+        let rows = page["data"]["directives"].as_array().context("directives")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!(id));
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(args["cursor"].is_null());
+    let before = mcp
         .call(
             "list_care_directives",
             json!({"profile": "alex", "as_of": "2025-01-01"}),
         )
         .await?
         .ok();
-    assert_eq!(directives["data"]["directives"], json!([]));
+    assert_eq!(before["data"]["directives"], json!([]));
     Ok(())
 }
 
@@ -742,8 +778,9 @@ async fn a_guardian_token_reads_and_changes_a_minors_notes() -> R {
 #[tokio::test]
 async fn a_proposal_on_a_legacy_note_names_the_kinds_it_can_change() -> R {
     let w = world().await?;
-    let note = person_note(&w, json!({"kind": "visit_prep", "body": "Synthetic"})).await?;
-    w.exec(&format!("update note set kind = 'journal' where id = '{note}'"))
+    let note: Uuid = sqlx::query_scalar("select id from note where kind = 'priorities' and src_id = $1")
+        .bind(w.s("note"))
+        .fetch_one(&w.db.pool)
         .await?;
     let mcp = w.connect(&w.token(Tok::default()).await?).await?;
     let read = mcp
@@ -762,7 +799,7 @@ async fn a_proposal_on_a_legacy_note_names_the_kinds_it_can_change() -> R {
     assert_eq!(refused["code"], "bad_input", "{refused}");
     let message = refused["message"].as_str().context("message")?;
     assert!(
-        message.contains("journal") && message.contains("visit_prep"),
+        message.contains("priorities") && message.contains("visit_prep"),
         "{message}"
     );
     Ok(())
@@ -852,7 +889,7 @@ async fn an_agent_edit_keeps_the_links_it_cannot_see_and_follows_corrected_ones(
             "propose_change",
             json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "correct",
                    "target": {"id": seen_note["id"], "version": seen_note["version"]}, "reason": "Synthetic",
-                   "fields": {"body": "Synthetic visit, edited", "relative_ids": [open_relative]}}),
+                   "fields": {"body": "Synthetic visit, edited"}}),
         )
         .await?
         .ok();

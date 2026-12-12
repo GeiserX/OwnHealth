@@ -255,6 +255,7 @@ fn list_notes_schema() -> Value {
     let mut properties = v2::collection_properties();
     properties.extend([
         ("profile".into(), v2::id_schema()),
+        ("as_of".into(), json!({"type": "string", "format": "date"})),
         ("kind".into(), json!({"type": "string", "enum": all_note_kinds()})),
         ("appointment_id".into(), v2::id_schema()),
         ("from".into(), json!({"type": "string", "format": "date"})),
@@ -615,6 +616,7 @@ fn directives_schema() -> Value {
     let mut properties = v2::collection_properties();
     properties.extend([
         ("profile".into(), v2::id_schema()),
+        ("as_of".into(), json!({"type": "string", "format": "date"})),
         ("id".into(), v2::id_schema()),
         ("status".into(), json!({"type": "string", "enum": DIRECTIVE_STATUSES})),
         (
