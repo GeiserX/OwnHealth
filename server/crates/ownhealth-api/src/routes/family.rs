@@ -457,6 +457,7 @@ async fn invite(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Body
 
 #[derive(Debug, Deserialize)]
 struct GrantIn {
+    expected_granted_at: Option<DateTime<Utc>>,
     user_id: String,
     profile: String,
     role: String,
@@ -546,6 +547,18 @@ async fn put_grant(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, B
     target_user(&mut tx, &p, user_id).await?;
     if is_owner_grant(&mut tx, user_id, perm.profile.id).await? {
         return Err(owner_grant());
+    }
+    if let Some(expected) = body.expected_granted_at {
+        let current: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "select granted_at from profile_grant where user_id = $1 and profile_id = $2 for update",
+        )
+        .bind(user_id)
+        .bind(perm.profile.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current != Some(expected) {
+            return Err(stale_edit());
+        }
     }
     let cats: Option<Scopes> = body.categories.as_ref().map(scope_set);
     if let Some(cats) = &cats {

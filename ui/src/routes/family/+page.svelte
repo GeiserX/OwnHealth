@@ -273,7 +273,7 @@
 	<section class="card p2form" style="margin-bottom:12px" aria-live="polite">
 		<h3>{tf('fm_inv_done', { name: invited.name })}<span class="r">{tf('fm_inv_exp', { n: invited.days })}</span></h3>
 		{#if invited.claim}<div class="note">{tf('people_claim', { who: invited.name, profile: invited.claim })}</div>{/if}
-		<div class="p2secret"  data-testid="invite-url" bind:this={urlEl}>{invited.url}</div>
+		<div class="p2secret" data-testid="invite-url" bind:this={urlEl}>{invited.url}</div>
 		{#if otherOrigin}<div class="note" style="color:var(--watch)">{tf('fm_inv_origin', { origin: otherOrigin })}</div>{/if}
 		<div class="muted" style="font-size:12px">{t('fm_inv_code')} <span class="mono" data-testid="invite-code">{invited.code}</span></div>
 		<div class="note" style="color:var(--watch)">{t('fm_inv_once')}</div>

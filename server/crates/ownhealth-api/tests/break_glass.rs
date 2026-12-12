@@ -4319,13 +4319,15 @@ async fn reviewed_notices_leave_later_activity_unread() -> R {
     let mut b = setup().await?;
     let mut carmen = b.carmen().await?;
     let request = b.open_for(b.carmen_id, &mut carmen, json!(["read:summary"])).await?;
+    let owner = b.env.user("alex");
+    let profile = b.alex_id();
     let add = |count: i32| {
         sqlx::query(
             "insert into notification_outbox (user_id, profile_id, kind, request_id)
              select $1, $2, 'break_glass.use', $3 from generate_series(1, $4)",
         )
-        .bind(b.env.user("alex"))
-        .bind(b.alex_id())
+        .bind(owner)
+        .bind(profile)
         .bind(request)
         .bind(count)
     };

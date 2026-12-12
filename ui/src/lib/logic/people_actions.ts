@@ -21,7 +21,7 @@ export function changeRole(g: Grant, role: Role) {
 	};
 	const allowed = limits[role];
 	const categories = g.categories.filter(c => !allowed || allowed.includes(c));
-	return { user_id: g.user_id, profile: g.profile, role, categories, expires_at: g.expires_at };
+	return { user_id: g.user_id, profile: g.profile, role, categories, expires_at: g.expires_at, expected_granted_at: g.granted_at };
 }
 
 export function identity(p: Household['profiles'][number] & { deceased?: boolean }) {

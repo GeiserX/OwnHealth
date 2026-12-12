@@ -662,3 +662,22 @@ async fn reviewed_identity_cannot_undo_another_edit() -> R {
     assert_eq!(c.put(path, &body).await?.status, StatusCode::CONFLICT);
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_grant_cannot_overwrite_a_newer_restriction() -> R {
+    let env = Env::new(true).await?;
+    let mut c = env.as_user(env.user("alex")).await?;
+    let household = c.get("/api/household").await?.json;
+    let sam = env.user("sam").to_string();
+    let grants = household["grants"].as_array().expect("grants");
+    let grant = grants
+        .iter()
+        .find(|g| g["profile"] == "alex" && g["user_id"] == sam)
+        .expect("Sam has an existing viewer grant");
+    let mut body = json!({"user_id":sam,"profile":"alex","role":"viewer","categories":[],
+        "expected_granted_at":grant["granted_at"]});
+    assert_eq!(c.put("/api/grants", &body).await?.status, StatusCode::OK);
+    body["categories"] = json!(["read:summary"]);
+    assert_eq!(c.put("/api/grants", &body).await?.status, StatusCode::CONFLICT);
+    Ok(())
+}
