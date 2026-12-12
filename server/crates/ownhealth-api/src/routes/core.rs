@@ -1,7 +1,7 @@
 //! Lane I: `api/core.py`. Who am I, which profiles can I see, where did a value come from.
 //!
 //! ```text
-//! GET /api/me                  the user, household, auth kind, profiles, open review count
+//! GET /api/me                  the user, household, auth kind, profiles, open review count, features
 //! GET /api/profiles            the profile summaries alone
 //! GET /api/sources/{src_id}    provenance of one value (?include_text=true adds the page text)
 //! ```
@@ -145,6 +145,8 @@ async fn me(State(rt): State<Runtime>, caller: crate::Caller) -> Result<Json<Val
         "profiles": summaries(&perms, principal, aom),
         "review_open": open,
         "demo": rt.settings.demo,
+        // what this install turns on, so a page says a feature is off before anyone fills its form
+        "features": ownhealth_core::features::report(&rt.settings),
     })))
 }
 
