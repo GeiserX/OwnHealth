@@ -1,6 +1,8 @@
 // Pure helpers for the v0.2 screens (Inbox, review queue additions, OAuth consent). No Svelte, no
 // fetch: tests/inbox.test.ts runs them under node.
 
+import { intlLocale, isLang } from '../i18n/langs.ts';
+
 type Kind = 'email' | 'folder' | 'paperless' | 'share' | 'shortcut' | 'health_auto_export' | 'gadgetbridge' | 'nightscout' | 'clinvar';
 
 /** Kinds a person can add from the Inbox screen, in the order the form offers them. */
@@ -529,6 +531,22 @@ export function agentContext(item: { payload: Record<string, unknown>; context_s
 export function nearDuplicateOf<T extends { kind: string; document_id: string | null; status?: string }>(items: T[], documentId: string | null): T | null {
 	if (!documentId) return null;
 	return items.find((i) => i.kind === 'near_duplicate' && i.document_id === documentId && (i.status ?? 'open') === 'open') ?? null;
+}
+
+/**
+ * An Apple Health export held because the birth date in it is one day off the profile's
+ * (`document_identity` with reason `birth_date_one_day`): both dates, long, in the reader's language.
+ * Null for any other item, or when the payload lacks either date.
+ */
+export function birthDateHold(item: { kind: string; reasons: string[]; payload: Record<string, unknown> }, lang: string): { export: string; profile: string } | null {
+	if (item.kind !== 'document_identity' || !item.reasons.includes('birth_date_one_day')) return null;
+	const long = (v: unknown): string =>
+		typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
+			? new Intl.DateTimeFormat(isLang(lang) ? intlLocale(lang) : lang, { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(`${v}T00:00:00Z`))
+			: '';
+	const exported = long(item.payload.export_birth_date);
+	const profile = long(item.payload.profile_birth_date);
+	return exported && profile ? { export: exported, profile } : null;
 }
 
 /**

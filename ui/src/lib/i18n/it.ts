@@ -2,6 +2,13 @@
 import type { Table } from './langs.ts';
 
 export const it: Table = {
+	// ---- Import review: Apple Health birth date one day off ----
+	i2_bd_t: "Questa esportazione di Apple Health è tua?",
+	i2_bd_d: "L'esportazione indica il {export} come data di nascita e questo profilo il {profile}. Un giorno di differenza dipende spesso da un cambio di fuso orario sul telefono. Nulla viene importato prima della decisione, e la data di nascita del profilo non cambia.",
+	i2_bd_yes: "Sì, è la mia esportazione",
+	i2_bd_discard: "Scartare l'esportazione",
+	i2_bd_discard_d: "L'esportazione esce da Documenti e non ne viene importato nulla.",
+	i2_act_apple_health_birth_date_confirm: "Esportazione di Apple Health mantenuta con un giorno di differenza nella data di nascita",
 	// ---- Care plans ----
 	cp_nav: "Piani di cura",
 	cp_appointments: "Appuntamenti",

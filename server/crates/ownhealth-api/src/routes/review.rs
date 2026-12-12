@@ -643,6 +643,27 @@ async fn accept(
     )
     .await?;
     audit(&mut tx, principal, &item, "review_accept").await?;
+    if ownhealth_ingest_structured::apple_health::holds_birth_date(&item)
+        && ownhealth_ingest_pdf::identity_destination(&item, edits.as_ref())? == item.profile_id
+    {
+        // the owner kept an export whose birth date is one day off the profile's: both dates on record
+        let mut e = review_audit(principal, "apple_health_birth_date_confirm");
+        e.profile_id = item.profile_id;
+        e.resource_type = Some("document".into());
+        e.resource_ids = Some(
+            item.document_id
+                .iter()
+                .map(Uuid::to_string)
+                .chain([item.id.to_string()])
+                .collect(),
+        );
+        e.args_summary = Some(format!(
+            "export birth date {}; profile birth date {}",
+            item.payload["export_birth_date"].as_str().unwrap_or("?"),
+            item.payload["profile_birth_date"].as_str().unwrap_or("?"),
+        ));
+        write_audit(&mut tx, &e).await?;
+    }
     tx.commit().await?;
     Ok(Json(
         json!({"id": item_id, "status": "accepted", "result_ids": created}),

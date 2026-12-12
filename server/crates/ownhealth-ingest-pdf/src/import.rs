@@ -1273,6 +1273,12 @@ pub(crate) async fn accept_identity(
     let document_id = item
         .document_id
         .ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
+    // an Apple Health export held for a birth date one day off: kept on its profile, the owner
+    // confirms it is theirs and its import runs again
+    if ownhealth_ingest_structured::apple_health::holds_birth_date(item) && Some(target) == item.profile_id {
+        ownhealth_ingest_structured::apple_health::confirm_birth_date(conn, item, user_id).await?;
+        return Ok(Vec::new());
+    }
     assign_document(conn, blobs, document_id, target, user_id, Some(item.id)).await?;
     Ok(Vec::new())
 }

@@ -2169,3 +2169,130 @@ async fn staged_upload_approval_waits_for_profile_deletion_before_locking_the_it
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     Ok(())
 }
+
+/// An Apple Health export whose birth date is one day before `slug`'s, uploaded by alex and imported:
+/// (its document, its open birth-date item).
+async fn held_apple_export(a: &App, slug: &str, born: chrono::NaiveDate, days: i64) -> anyhow::Result<(Uuid, Uuid)> {
+    use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
+    let spec = ExportSpec {
+        days,
+        birth_date: born - chrono::Duration::days(1),
+        ..ExportSpec::default()
+    };
+    let mut buf = std::io::Cursor::new(Vec::new());
+    write_export_to(&mut buf, &spec)?;
+    let name = format!("export-{slug}-{days}.zip");
+    let bytes = buf.into_inner();
+    let (s, v) = a
+        .upload("alex", &[("profile", slug)], &[(name.as_str(), bytes.as_slice())])
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    let (doc, item): (Uuid, Uuid) = sqlx::query_as(
+        "select d.id, r.id from document d join review_item r on r.document_id = d.id \
+         where d.filename = $1 and r.kind = 'document_identity' and r.status = 'open' \
+         and 'birth_date_one_day' = any(r.reasons)",
+    )
+    .bind(&name)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    Ok((doc, item))
+}
+
+async fn samples_of(a: &App, slug: &str) -> anyhow::Result<i64> {
+    count(a, "wearable_sample", a.family.profile(slug)).await
+}
+
+#[tokio::test]
+async fn an_apple_export_one_day_off_is_confirmed_by_who_may_import_and_audited() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex_born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", alex_born, 3).await?;
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+    let (s, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    assert_eq!(listed["payload"]["export_birth_date"], "1979-05-13");
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-14");
+
+    // sam only reads alex's profile: no confirming
+    let (s, v) = a
+        .post("sam", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(status_of(&a, item).await?, "open");
+
+    // alex owns the profile: the same stored export imports, on the same profile
+    let (s, v) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"id": item, "status": "accepted", "result_ids": []}));
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert!(samples_of(&a, "alex").await? > 0);
+    let (owner, born): (Uuid, Option<chrono::NaiveDate>) = sqlx::query_as(
+        "select d.profile_id, p.birth_date from document d join profile p on p.id = d.profile_id where d.id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!((owner, born), (a.family.profile("alex"), Some(alex_born)));
+    let audit: (Option<Uuid>, Option<Uuid>, Vec<String>, Option<String>) = sqlx::query_as(
+        "select actor_id, profile_id, resource_ids, args_summary from audit_event \
+         where action = 'apple_health_birth_date_confirm'",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        audit,
+        (
+            Some(a.family.user("alex")),
+            Some(a.family.profile("alex")),
+            vec![doc.to_string(), item.to_string()],
+            Some("export birth date 1979-05-13; profile birth date 1979-05-14".into()),
+        )
+    );
+
+    // alex is carmen's caregiver, with write rights: confirming carmen's export works the same way
+    let carmen_born = chrono::NaiveDate::from_ymd_opt(1955, 1, 30).unwrap_or_default();
+    let (_, carmen_item) = held_apple_export(&a, "carmen", carmen_born, 2).await?;
+    let (s, v) = a
+        .post("alex", &format!("/review/{carmen_item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert!(samples_of(&a, "carmen").await? > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn discarding_an_apple_export_one_day_off_retracts_it_and_closes_its_item() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex_born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", alex_born, 2).await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/documents/{doc}/retract"),
+            Some(json!({"reason": "not this person's export"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(status_of(&a, item).await?, "dismissed");
+    let status: String = sqlx::query_scalar("select status from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(status, "retracted");
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+    let confirms = a
+        .count("select count(*) from audit_event where action = 'apple_health_birth_date_confirm'")
+        .await?;
+    assert_eq!(confirms, 0);
+    Ok(())
+}

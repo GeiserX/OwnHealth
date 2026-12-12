@@ -97,6 +97,7 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async { dict_words("i2_transfer_") })
     }),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
+    ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
     ("project_support", |_| {
         Box::pin(async { dict_words("st_project_support") })

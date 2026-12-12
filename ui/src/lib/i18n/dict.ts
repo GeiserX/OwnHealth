@@ -3,6 +3,13 @@
 
 export const dict = {
 	en: {
+		// ---- Import review: Apple Health birth date one day off ----
+		i2_bd_t: "Is this Apple Health export yours?",
+		i2_bd_d: "The export gives {export} as the birth date, and this profile gives {profile}. A one-day difference often comes from a time-zone shift on the phone. Nothing is imported until a decision is made, and the profile's birth date stays as it is.",
+		i2_bd_yes: "Yes, it's my export",
+		i2_bd_discard: "Discard export",
+		i2_bd_discard_d: "The export leaves Documents and nothing from it is imported.",
+		i2_act_apple_health_birth_date_confirm: "Apple Health export kept with a birth date one day apart",
 		// ---- Care plans ----
 		cp_nav: "Care plans",
 		cp_appointments: "Appointments",
@@ -2818,6 +2825,13 @@ export const dict = {
 		fu_mon_token_d: "A token an uptime monitor (Uptime Kuma or similar) uses to read whether this inbox works. It reads nothing else.",
 	},
 	es: {
+		// ---- Import review: Apple Health birth date one day off ----
+		i2_bd_t: "¿Es tuya esta exportación de Apple Health?",
+		i2_bd_d: "La exportación indica {export} como fecha de nacimiento y este perfil indica {profile}. Un día de diferencia suele venir de un cambio de zona horaria en el teléfono. No se importa nada hasta que se decida, y la fecha de nacimiento del perfil no cambia.",
+		i2_bd_yes: "Sí, es mi exportación",
+		i2_bd_discard: "Descartar la exportación",
+		i2_bd_discard_d: "La exportación sale de Documentos y no se importa nada de ella.",
+		i2_act_apple_health_birth_date_confirm: "Exportación de Apple Health conservada con un día de diferencia en la fecha de nacimiento",
 		// ---- Care plans ----
 		cp_nav: "Planes de cuidado",
 		cp_appointments: "Citas",
