@@ -513,7 +513,9 @@ async fn a_misspelt_or_boolean_payload_field_is_refused_before_the_queue() -> R 
 #[tokio::test]
 async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
     let w = world().await?;
-    let c = w.connect(&w.tok().await?).await?;
+    let token = w.tok().await?;
+    w.set_limit(&token, "rate_per_min", 1000).await?;
+    let c = w.connect(&token).await?;
     let doc = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
     let rows: Vec<Value> = (0..100)
         .map(|i| json!({"name": format!("Synthetic {i}"), "value": i, "unit": "g", "date": "2026-09-14", "page": 1}))
@@ -523,6 +525,7 @@ async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
     let first = c.call_tool("propose", call.clone()).await?.ok();
     assert_eq!(first["data"]["summary"]["rows"], 100, "{}", first["data"]["summary"]);
     assert_eq!(first["budget"]["truncated"], true, "{}", first["budget"]);
+    assert!(first["budget"]["tokens_est"].as_u64().is_some_and(|n| n <= 1000));
     let proposal = first["data"]["proposal_id"].clone();
     let open: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")
         .fetch_one(&w.db.pool)
@@ -533,7 +536,10 @@ async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
         call["cursor"] = json!(next);
         let page = c.call_tool("propose", call.clone()).await?.ok();
         assert_eq!(page["data"]["proposal_id"], proposal);
-        names.extend(page["data"]["rows"].as_array().cloned().unwrap_or_default());
+        assert!(page["budget"]["tokens_est"].as_u64().is_some_and(|n| n <= 1000));
+        let rows = page["data"]["rows"].as_array().cloned().unwrap_or_default();
+        assert!(!rows.is_empty() && names.len() + rows.len() <= 100);
+        names.extend(rows);
         cursor = page["next_cursor"].clone();
     }
     assert_eq!(names.len(), 100);
@@ -541,5 +547,22 @@ async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
         .fetch_one(&w.db.pool)
         .await?;
     assert_eq!(after, open, "reading the checks queued another proposal");
+
+    // Without a request id, the cursor must still never create another write.
+    let mut legacy = json!({"profile": "alex", "kind": "observations", "payload": call["payload"]});
+    let pending = c.call_tool("propose", legacy.clone()).await?.ok();
+    assert_eq!(pending["data"]["proposal_id"], proposal);
+    legacy["cursor"] = pending["next_cursor"].clone();
+    let second = c.call_tool("propose", legacy.clone()).await?.ok();
+    assert_eq!(second["data"]["proposal_id"], proposal);
+    let it = item(&w, proposal.as_str().unwrap_or_default()).await?;
+    let mut conn = w.conn().await?;
+    review::dismiss(&mut conn, item_id(&it)?, w.user("alex"), None).await?;
+    let refused = c.call_tool("propose", legacy).await?.err();
+    assert_eq!(refused["code"], "bad_input");
+    let remaining: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(remaining, open - 1);
     Ok(())
 }

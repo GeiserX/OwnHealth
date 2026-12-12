@@ -1156,6 +1156,21 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     let unchanged = existing.as_ref().filter(|(_, document, rows)| {
         kind != "observations" || (*document == out.document_id && rows.as_ref() == out.stored.get("rows"))
     });
+    // A cursor is a read, even for an older client that omitted request_id. A changed
+    // grounding or a decision between pages must never refresh or requeue the proposal.
+    if call.offset > 0 {
+        let same = unchanged.is_some_and(|(id, _, _)| {
+            call.inner_cursor.as_ref().and_then(Value::as_str) == Some(proposal_handle(*id).as_str())
+        });
+        if !same || receipt.is_some() {
+            return Err(ToolError::fix(
+                "bad_input",
+                "The original proposal is no longer open or its checks changed.",
+                "Check the original review link. Use request_id to keep checks available after a decision.",
+            )
+            .into());
+        }
+    }
     let item_id = match unchanged {
         Some((id, _, _)) => *id,
         None => {
@@ -1262,10 +1277,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             }
         }
     };
-    let handle: String = format!(
-        "prop_{}",
-        item_id.simple().to_string().chars().take(8).collect::<String>()
-    );
+    let handle = proposal_handle(item_id);
     let mut data = Map::new();
     data.insert("proposal_id".into(), json!(handle));
     data.insert("status".into(), json!("queued_for_review"));
@@ -1297,6 +1309,10 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     // a batch of rows pages like a read; the cursor repeats the call, which finds this proposal
     a.pageable = (kind == "observations").then_some("rows");
     Ok(a)
+}
+
+fn proposal_handle(id: Uuid) -> String {
+    format!("prop_{}", &id.simple().to_string()[..8])
 }
 
 /// The first answer to a request id, with where its review stands now. Nothing is queued or charged.

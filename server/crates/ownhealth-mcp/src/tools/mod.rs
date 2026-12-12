@@ -1386,7 +1386,11 @@ async fn finish_envelope(
             d.insert(k.to_string(), Value::Array(items[..n.min(items.len())].to_vec()));
             more = n < items.len();
             if answer.keyset.is_none() && more {
-                cursor_key = Some(json!({"off": call.offset + n}));
+                let mut cursor = json!({"off": call.offset + n});
+                if call.tool == propose::SPEC.name {
+                    cursor["inner"] = d["proposal_id"].clone();
+                }
+                cursor_key = Some(cursor);
             }
         }
         if let Some(inner) = &answer.inner_next_cursor

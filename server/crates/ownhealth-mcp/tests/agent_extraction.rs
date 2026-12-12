@@ -534,17 +534,22 @@ async fn a_value_grounds_only_under_its_own_name_and_inside_its_own_box() -> R {
         {"name": "Leucocitos", "value": "5,8", "date": "2026-11-03", "page": 1, "bbox": leuco_row},
         {"name": "Glucosa", "value": 92, "unit": "mg/dL", "date": "2026-11-03", "page": 1, "bbox": glucosa_row},
     ]);
-    let r = c
-        .call(
-            "propose",
-            json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": doc.to_string(), "rows": rows}}),
-        )
-        .await?;
-    assert!(!r.is_error, "{}", r.raw);
-    let got: Vec<Value> = r.sc["data"]["rows"]
-        .as_array()
-        .map(|a| a.iter().map(|x| x["grounded"].clone()).collect())
-        .unwrap_or_default();
+    let mut args = json!({"profile": "alex", "kind": "observations", "request_id": Uuid::new_v4(),
+                          "payload": {"doc_id": doc.to_string(), "rows": rows}});
+    let r = c.call("propose", args.clone()).await?;
+    let mut page = r.ok();
+    let mut got = Vec::new();
+    loop {
+        assert_eq!(page["data"]["proposal_id"], r.sc["data"]["proposal_id"]);
+        let checks = page["data"]["rows"].as_array().ok_or_else(|| anyhow::anyhow!("missing proposal checks"))?;
+        assert!(!checks.is_empty() && got.len() + checks.len() <= 5);
+        got.extend(checks.iter().map(|x| x["grounded"].clone()));
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        args["cursor"] = json!(cursor);
+        page = c.call("propose", args.clone()).await?.ok();
+    }
     assert_eq!(
         got,
         [json!(false), json!(false), json!(true), json!(true), json!(true)],
