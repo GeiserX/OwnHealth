@@ -20,8 +20,7 @@ pub enum Feature {
     /// The watched folder inbox: `OWNHEALTH_INBOX_DIR`.
     InboxFolder,
     /// Oura, Whoop, Polar and Withings through the Open Wearables sidecar (the `wearables` profile).
-    /// Compose sets `OWNHEALTH_OW_URL` on every install, so on means the URL and the profile named in
-    /// `COMPOSE_PROFILES` (or the URL set outside Compose): [`Settings::ow_on`].
+    /// Compose also needs the profile or the explicit CLI override. See [`Settings::ow_on`].
     Wearables,
 }
 
@@ -67,8 +66,8 @@ impl Feature {
             ],
             Feature::Ocr => &["COMPOSE_PROFILES=ocr", "OWNHEALTH_OCR=1"],
             Feature::InboxFolder => &["OWNHEALTH_INBOX_DIR"],
-            // Compose sets OWNHEALTH_OW_URL already; the sidecar's three secrets go in their own file
-            Feature::Wearables => &["COMPOSE_PROFILES=wearables", "openwearables.env"],
+            // Compose supplies the URL. A standalone server needs it explicitly.
+            Feature::Wearables => &["COMPOSE_PROFILES=wearables", "openwearables.env", "OWNHEALTH_OW_URL"],
         }
     }
 }
@@ -111,8 +110,7 @@ mod tests {
         assert_eq!(keys.len(), Feature::ALL.len());
     }
 
-    /// Both Compose files set OWNHEALTH_OW_URL on every install, so wearables are on only when
-    /// COMPOSE_PROFILES names them, or when the URL is set outside Compose.
+    /// The default Compose URL alone must not turn wearables on.
     #[test]
     fn wearables_are_off_on_a_compose_install_without_the_profile() {
         use std::collections::HashMap;
@@ -142,9 +140,13 @@ mod tests {
         assert_eq!(on(&bare), json!(true));
         bare.remove("OWNHEALTH_OW_URL");
         assert_eq!(on(&bare), json!(false));
+    }
+
+    #[test]
+    fn wearables_guidance_covers_compose_and_standalone() {
         assert_eq!(
             report(&Settings::default())["wearables"]["settings"],
-            json!(["COMPOSE_PROFILES=wearables", "openwearables.env"])
+            json!(["COMPOSE_PROFILES=wearables", "openwearables.env", "OWNHEALTH_OW_URL"])
         );
     }
 }

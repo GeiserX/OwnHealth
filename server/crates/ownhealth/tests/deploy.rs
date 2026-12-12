@@ -1874,6 +1874,10 @@ fn both_stacks_turn_the_callback_proxy_on_with_the_wearables_profile_flag() -> R
             );
             assert!(settings.ow_origin_fix.is_none(), "{case} {public}");
         }
+        // The CLI flag alone is invisible to the app. The explicit flag also reaches both stacks.
+        let services = render_wearables_flag(&compose, &env, &format!("\n{extra}OWNHEALTH_OW_ENABLED=1\n"))?;
+        assert!(rendered_wearables_settings(&services["app"])?.ow_on, "{case}");
+
         // A callback origin Open Wearables writes differently: no redirect URI, the guide names the fix.
         let public = "OWNHEALTH_OW_PUBLIC_URL=https://Share.Example.test:443\n";
         let services = render_wearables_flag(&compose, &env, &format!("\n{extra}{public}"))?;

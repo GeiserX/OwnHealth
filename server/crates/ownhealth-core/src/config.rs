@@ -66,12 +66,12 @@ pub struct Settings {
     /// In Compose, the same fallback as Open Wearables' API_BASE_URL. Unset: the guide uses `base_url`.
     pub ow_public_url: Option<String>,
     /// A callback origin Open Wearables would write differently from the setup guide, while the start
-    /// cannot tell whether wearables are on (Compose without `wearables` in COMPOSE_PROFILES). The
+    /// cannot tell whether wearables are on (Compose with no profile or explicit flag). The
     /// guide then names the setting to correct instead of a redirect URI.
     pub ow_origin_fix: Option<OwOriginFix>,
     /// Wearables are known to be on: `ow_url` is set, and either the app runs outside Compose or
-    /// `COMPOSE_PROFILES` names `wearables`. Compose sets `ow_url` on every install, so `ow_url` alone
-    /// does not say the sidecar runs.
+    /// the operator declares the sidecar via `COMPOSE_PROFILES` or `OWNHEALTH_OW_ENABLED=1`.
+    /// Compose sets `ow_url` on every install, even when the sidecar is off.
     pub ow_on: bool,
     /// `OWNHEALTH_TRUSTED_PROXIES`: comma-separated addresses or CIDR ranges of the proxies in front
     /// of the app. Only a request whose direct peer is one of them has its `X-Forwarded-For` read for
@@ -444,9 +444,10 @@ impl Settings {
         // Both Compose files pass the private URL to every install, because `--profile wearables` on
         // the command line starts the sidecar without telling the app. So a callback origin Open
         // Wearables would write differently refuses the start only when wearables are known to be on:
-        // named in COMPOSE_PROFILES, or the URL set outside Compose. Otherwise the guide names the fix.
+        // declared by profile or explicit flag, or the URL set outside Compose.
         let ow_compose_fallback = env.var("OWNHEALTH_OW_COMPOSE_FALLBACK").filter(|v| !v.is_empty());
         let ow_known_on = ow_compose_fallback.is_none()
+            || flag(env, "OW_ENABLED", false)?
             || env.var("COMPOSE_PROFILES").is_some_and(|profiles| {
                 profiles
                     .split(',')
@@ -852,6 +853,24 @@ mod tests {
         let s = Settings::from(&compose("", "https://cb.example.test")).expect("canonical");
         assert_eq!(s.ow_public_url.as_deref(), Some("https://cb.example.test"));
         assert!(s.ow_origin_fix.is_none());
+    }
+
+    #[test]
+    fn cli_wearables_can_be_declared_without_compose_profiles_but_still_need_a_url() {
+        let mut vars = env(&[
+            ("OWNHEALTH_OW_URL", "http://ow-app:8000"),
+            ("OWNHEALTH_OW_COMPOSE_FALLBACK", "http://localhost:8080"),
+            ("COMPOSE_PROFILES", ""),
+            ("OWNHEALTH_OW_ENABLED", "1"),
+        ]);
+        let on = |vars: &HashMap<String, String>| {
+            crate::features::Feature::Wearables.on(&Settings::from(vars).expect("settings"))
+        };
+        assert!(on(&vars));
+        vars.remove("COMPOSE_PROFILES");
+        assert!(on(&vars));
+        vars.remove("OWNHEALTH_OW_URL");
+        assert!(!on(&vars));
     }
 
     #[test]
