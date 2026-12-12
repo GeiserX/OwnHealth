@@ -211,6 +211,14 @@ async fn a_stop_by_name_changes_only_the_named_medication() -> R {
         .await
     };
 
+    // A single substring hit in either direction is still a different name.
+    for name in ["ExampleMed XR Plus", "ExampleMed X", "XR"] {
+        let a = c.call_tool("propose", stop(name, None)).await?.ok();
+        assert_eq!(a["data"]["checks"][0]["ok"], false, "{a}");
+        assert!(a["data"]["matched"].is_null(), "{a}");
+        assert!(accept(&w, &a).await.is_err());
+    }
+
     // the exact name wins over the shorter name that sorts first
     let xr = c.call_tool("propose", stop("ExampleMed XR", None)).await?.ok();
     assert_eq!(xr["data"]["checks"][0]["ok"], true, "{xr}");

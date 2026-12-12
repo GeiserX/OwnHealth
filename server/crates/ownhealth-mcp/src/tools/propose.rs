@@ -164,7 +164,7 @@ List in based_on the src or doc ids you read. Never propose a value that is not 
 
 // ------------------------------------------------------- payload validation ----
 // The pydantic models of propose.py: the same fields, defaults, limits and `model_dump(mode="json")`
-// output; extra keys are ignored as pydantic does. Error wording follows pydantic's.
+// output. Unknown keys are refused before a proposal can be queued.
 
 /// (dotted location, message) of the first invalid field.
 type Invalid = (String, String);
@@ -955,7 +955,10 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
                 [] => (
                     false,
                     "unmapped",
-                    Some("no current medication with that name".to_string()),
+                    Some(
+                        "Use the exact current name or use propose_change with the record id and version from list_records."
+                            .to_string(),
+                    ),
                 ),
                 many => (
                     false,
@@ -1003,23 +1006,13 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
     Ok(out)
 }
 
-/// The current medications a stop or change by name selects. An exact name (case and spacing
-/// aside) wins; otherwise a name that contains, or is contained in, the proposed one. More than one
-/// match is ambiguous and selects nothing: the first row in name order is never a guess.
+/// A partial name can be another product, even if only one current row contains it.
 fn match_medication<'a>(current: &'a [Map<String, Value>], name: &str) -> Vec<&'a Map<String, Value>> {
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let needle = norm(name);
-    let named = |m: &&Map<String, Value>| norm(m.get("name").and_then(Value::as_str).unwrap_or_default());
-    let exact: Vec<_> = current.iter().filter(|m| named(m) == needle).collect();
-    if !exact.is_empty() {
-        return exact;
-    }
     current
         .iter()
-        .filter(|m| {
-            let have = named(m);
-            !have.is_empty() && (needle.contains(&have) || have.contains(&needle))
-        })
+        .filter(|m| !needle.is_empty() && norm(m.get("name").and_then(Value::as_str).unwrap_or_default()) == needle)
         .collect()
 }
 

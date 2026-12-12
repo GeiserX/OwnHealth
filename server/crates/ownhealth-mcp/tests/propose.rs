@@ -258,7 +258,7 @@ async fn note_medication_and_finding_status() -> R {
             "propose",
             p(
                 "medication",
-                json!({"action": "stop", "name": "Atorvastatin", "date": "2026-11-01", "reason": "muscle pain"}),
+                json!({"action": "stop", "name": "Atorvastatin 20 mg", "date": "2026-11-01", "reason": "muscle pain"}),
             ),
         )
         .await?
