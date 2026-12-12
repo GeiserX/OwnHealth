@@ -1086,13 +1086,22 @@ async fn the_viewer_still_loads_after_orthanc_drops_an_idle_connection() -> R {
     // Orthanc closes a connection after 1 s idle. A pause that long happens in every open (the viewer
     // waits on a slow network, or the person looks at a frame), and a request sent on the dropped
     // connection used to fail with 502: the viewer then missed one of its files and stayed black.
-    let w = World::with_times(Duration::from_secs(3600), true, Duration::ZERO, Some(Duration::from_secs(1))).await?;
+    let w = World::with_times(
+        Duration::from_secs(3600),
+        true,
+        Duration::ZERO,
+        Some(Duration::from_secs(1)),
+    )
+    .await?;
     let cookie = w.session("alex").await?;
     let cap = w.open(&cookie, "alex", ALEX_CT).await?;
     for path in [
         format!("/ohif/t/{cap}/viewer"),
         format!("/ohif/t/{cap}/app-config.js"),
-        dw(&cap, &format!("studies/{ALEX_CT}/series/{ALEX_SERIES}/instances/{ALEX_INSTANCE}/frames/1")),
+        dw(
+            &cap,
+            &format!("studies/{ALEX_CT}/series/{ALEX_SERIES}/instances/{ALEX_INSTANCE}/frames/1"),
+        ),
     ] {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let (s, _, body) = w.viewer_get(&path, None).await?;
