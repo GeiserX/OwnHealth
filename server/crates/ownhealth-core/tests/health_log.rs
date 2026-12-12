@@ -36,7 +36,11 @@ async fn course(c: &mut PgConnection, f: &Family, profile: Uuid, name: &str, lab
                "dose_text": "1 tablet twice a day", "med_status": "active", "started": "2026-03-01",
                "sensitivity": labels}),
     )?;
-    Ok(add_record(c, &record, &manual(f, profile), RecordOptions::new("person")).await?.id)
+    Ok(
+        add_record(c, &record, &manual(f, profile), RecordOptions::new("person"))
+            .await?
+            .id,
+    )
 }
 
 #[tokio::test]
@@ -55,8 +59,10 @@ async fn a_partial_dose_and_a_skip_survive_a_change_to_their_course() -> R {
         &mut c,
         spec,
         alex,
-        &obj(json!({"course_id": course_v1, "dose_state": "taken", "scheduled_at": "2026-03-02T08:00:00+01:00",
-                    "occurred_at": "2026-03-02T08:20:00+01:00", "dose": "0.5", "unit": "tablet", "route": "oral"})),
+        &obj(
+            json!({"course_id": course_v1, "dose_state": "taken", "scheduled_at": "2026-03-02T08:00:00+01:00",
+                    "occurred_at": "2026-03-02T08:20:00+01:00", "dose": "0.5", "unit": "tablet", "route": "oral"}),
+        ),
         &[],
         &src,
         &opts,
@@ -66,8 +72,10 @@ async fn a_partial_dose_and_a_skip_survive_a_change_to_their_course() -> R {
         &mut c,
         spec,
         alex,
-        &obj(json!({"course_id": course_v1, "dose_state": "skipped", "scheduled_at": "2026-03-02T20:00:00+01:00",
-                    "reason": "felt fine"})),
+        &obj(
+            json!({"course_id": course_v1, "dose_state": "skipped", "scheduled_at": "2026-03-02T20:00:00+01:00",
+                    "reason": "felt fine"}),
+        ),
         &[],
         &src,
         &opts,
@@ -80,12 +88,22 @@ async fn a_partial_dose_and_a_skip_survive_a_change_to_their_course() -> R {
         json!({"profile_id": alex, "kind": "medication", "name": "Synthetic ibuprofen", "strength": "600 mg",
                "dose_text": "1 tablet three times a day", "med_status": "active", "started": "2026-03-01"}),
     )?;
-    let course_v2 = supersede_record(&mut c, course_v1, &record, &src, "person", "dose raised").await?.id;
+    let course_v2 = supersede_record(&mut c, course_v1, &record, &src, "person", "dose raised")
+        .await?
+        .id;
     assert_ne!(course_v1, course_v2);
 
     let rows = log::list(&mut c, spec, alex, None, false, VersionView::Current).await?;
-    assert_eq!(rows.len(), 2, "two logged events, nothing invented for the unlogged dose: {rows:?}");
-    assert_eq!(rows[0]["id"], json!(skip.id), "newest first by when it was due or taken");
+    assert_eq!(
+        rows.len(),
+        2,
+        "two logged events, nothing invented for the unlogged dose: {rows:?}"
+    );
+    assert_eq!(
+        rows[0]["id"],
+        json!(skip.id),
+        "newest first by when it was due or taken"
+    );
     assert_eq!(rows[0]["dose_state"], "skipped");
     assert_eq!(rows[0]["occurred_at"], Value::Null, "a skip has no time taken");
     assert_eq!(rows[1]["id"], json!(half.id));
@@ -93,8 +111,15 @@ async fn a_partial_dose_and_a_skip_survive_a_change_to_their_course() -> R {
     assert_eq!(rows[1]["unit"], "tablet");
     assert_eq!(rows[1]["occurred_at"], "2026-03-02T07:20:00Z");
     for row in &rows {
-        assert_eq!(row["course_id"], json!(course_v1), "the version the dose was logged against");
-        assert_eq!(row["medicine"], "Synthetic ibuprofen", "the course name is kept on the record");
+        assert_eq!(
+            row["course_id"],
+            json!(course_v1),
+            "the version the dose was logged against"
+        );
+        assert_eq!(
+            row["medicine"], "Synthetic ibuprofen",
+            "the course name is kept on the record"
+        );
     }
 
     // A correction is a patch: the amount changes, the unit, course and times stay.
@@ -110,7 +135,9 @@ async fn a_partial_dose_and_a_skip_survive_a_change_to_their_course() -> R {
         "whole tablet",
     )
     .await?;
-    let row = log::get(&mut c, spec, alex, fixed.id, false).await?.expect("new version");
+    let row = log::get(&mut c, spec, alex, fixed.id, false)
+        .await?
+        .expect("new version");
     assert_eq!(row["dose"], json!(1));
     assert_eq!(row["unit"], "tablet");
     assert_eq!(row["route"], Value::Null, "an explicit null clears");
@@ -123,16 +150,42 @@ async fn a_partial_dose_and_a_skip_survive_a_change_to_their_course() -> R {
     assert_eq!(history[0]["status_reason"], "whole tablet");
 
     // The superseded version cannot be corrected again, and the other profile's id is refused.
-    let again = log::correct(&mut c, spec, alex, half.id, &obj(json!({"dose": 2})), None, &src, &opts, "").await;
+    let again = log::correct(
+        &mut c,
+        spec,
+        alex,
+        half.id,
+        &obj(json!({"dose": 2})),
+        None,
+        &src,
+        &opts,
+        "",
+    )
+    .await;
     assert!(again.is_err(), "only the current version changes");
-    let other = log::correct(&mut c, spec, f.profile("sam"), fixed.id, &obj(json!({"dose": 2})), None, &src, &opts, "").await;
+    let other = log::correct(
+        &mut c,
+        spec,
+        f.profile("sam"),
+        fixed.id,
+        &obj(json!({"dose": 2})),
+        None,
+        &src,
+        &opts,
+        "",
+    )
+    .await;
     assert!(other.is_err(), "another profile's record");
 
     log::retract(&mut c, spec, alex, skip.id, "logged by mistake").await?;
     let rows = log::list(&mut c, spec, alex, None, false, VersionView::Current).await?;
     assert_eq!(rows.len(), 1);
     let all = log::list(&mut c, spec, alex, None, false, VersionView::All).await?;
-    assert_eq!(all.len(), 3, "the retracted and the superseded versions stay in history");
+    assert_eq!(
+        all.len(),
+        3,
+        "the retracted and the superseded versions stay in history"
+    );
     Ok(())
 }
 
@@ -158,7 +211,10 @@ async fn a_dose_is_never_less_private_than_its_course() -> R {
     )
     .await
     .expect_err("hidden course");
-    assert!(refused.to_string().starts_with("course_id: unknown or unavailable"), "{refused}");
+    assert!(
+        refused.to_string().starts_with("course_id: unknown or unavailable"),
+        "{refused}"
+    );
 
     // A writer who can: the dose carries the course's label though the writer named none.
     let dose = log::add(
@@ -173,8 +229,15 @@ async fn a_dose_is_never_less_private_than_its_course() -> R {
     .await?;
     let row = log::get(&mut c, spec, alex, dose.id, true).await?.expect("dose");
     assert_eq!(row["sensitivity"], json!(["mental_health"]));
-    assert!(log::get(&mut c, spec, alex, dose.id, false).await?.is_none(), "hidden from a reader without read:sensitive");
-    assert!(log::list(&mut c, spec, alex, None, false, VersionView::All).await?.is_empty());
+    assert!(
+        log::get(&mut c, spec, alex, dose.id, false).await?.is_none(),
+        "hidden from a reader without read:sensitive"
+    );
+    assert!(
+        log::list(&mut c, spec, alex, None, false, VersionView::All)
+            .await?
+            .is_empty()
+    );
 
     // Clearing the labels on a correction cannot drop the course's label while the link stays.
     let fixed = log::correct(
@@ -206,6 +269,24 @@ async fn a_dose_is_never_less_private_than_its_course() -> R {
     )
     .await;
     assert!(foreign.is_err(), "same-profile references only");
+    let failed = log::correct(
+        &mut c,
+        spec,
+        alex,
+        fixed.id,
+        &obj(json!({"course_id": sams})),
+        None,
+        &src,
+        &WriteOptions::new("person", true),
+        "incorrect course",
+    )
+    .await;
+    assert!(failed.is_err(), "a correction cannot move the link to another profile");
+    let kept = log::get(&mut c, spec, alex, fixed.id, true)
+        .await?
+        .expect("old version");
+    assert_eq!(kept["status"], "current");
+    assert_eq!(kept["course_id"], json!(private));
     Ok(())
 }
 

@@ -888,6 +888,11 @@ fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
         let instance = Value::Object(args.clone());
         if let Some(e) = v.iter_errors(&instance).next() {
             if v2 {
+                if spec.name == change::SPEC.name
+                    && let Some(detail) = health_log::schema_error(args, e.instance_path().as_str())
+                {
+                    return Err(detail.into());
+                }
                 return Err(v2_contract::bad_input().into());
             }
             let (place, message) = pyschema::python_error(args, &(spec.input_schema)()).unwrap_or_else(|| {

@@ -7,7 +7,7 @@ import { dict } from '../src/lib/i18n/dict.ts';
 import { fr } from '../src/lib/i18n/fr.ts';
 import { it } from '../src/lib/i18n/it.ts';
 import { pt } from '../src/lib/i18n/pt.ts';
-import { KINDS, body, errorField, fieldKey, kindUi, localTime, missing, optionKey, when } from '../src/routes/health-log/kinds.ts';
+import { KINDS, body, errorField, fieldKey, kindUi, localTime, missing, optionKey, reviewFields, when } from '../src/routes/health-log/kinds.ts';
 
 const dose = kindUi('dose_event')!;
 
@@ -51,6 +51,8 @@ test('a new dose sends only the filled fields', () => {
 test('a correction sends only what changed, and keeps an untouched time exactly', () => {
 	const draft = { ...draftOf(stored), dose: '1', route: '' };
 	assert.deepEqual(body(dose, draft, stored, true), { dose: 1 });
+	const noAmount = { ...stored, dose: null };
+	assert.deepEqual(body(dose, { ...draftOf(noAmount), dose: '0' }, noAmount, true), { dose: 0 });
 	const cleared = { ...draftOf(stored), unit: '' };
 	assert.deepEqual(body(dose, cleared, stored, true), { unit: null }, 'an emptied field clears');
 });
@@ -87,4 +89,16 @@ test('every health log label is translated in every language', () => {
 		const gaps = keys.filter((key) => !table[key]);
 		assert.deepEqual(gaps, [], `${lang} lacks health log labels`);
 	}
+});
+
+test('the import review shows the proposed dose without raw source content or local identifiers', () => {
+	const payload = {
+		projection: 'health_log', record_kind: 'dose_event',
+		record: { medicine: 'Synthetic tablets', dose_state: 'skipped', course_id: 'private', fhir: { text: 'raw' }, dose: null }
+	};
+	assert.deepEqual(reviewFields(payload)?.fields, [
+		{ name: 'medicine', value: 'Synthetic tablets' },
+		{ name: 'dose_state', value: 'skipped' }
+	]);
+	assert.equal(reviewFields({ ...payload, projection: 'record' }), null);
 });

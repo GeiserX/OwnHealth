@@ -23,6 +23,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use futures::TryStreamExt;
 use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
 use ownhealth_core::family::{self, FamilyCondition};
+use ownhealth_core::health_log;
 use ownhealth_core::pyjson::{py_date, py_isoformat_utc};
 use ownhealth_core::{Error, Result};
 use regex::Regex;
@@ -255,7 +256,7 @@ async fn tables(conn: &mut PgConnection) -> Result<(Vec<String>, Vec<String>)> {
     let raw = rows
         .iter()
         .filter(keep)
-        .filter(|(_, f)| !*f)
+        .filter(|(table, f)| !*f || health_log::kind_for_table(table).is_some())
         .map(|(t, _)| t.clone())
         .collect();
     Ok((fhir, raw))
@@ -395,7 +396,14 @@ pub async fn export_profile<W: Write + Seek>(
         Option<Value>,
     );
     for table in &fhir_tables {
-        let q = if table == family::TABLE {
+        let log_kind = health_log::kind_for_table(table);
+        let q = if log_kind.is_some() {
+            // Render every version from its columns. The raw file also keeps the received FHIR.
+            format!(
+                "select id::text, to_jsonb(t.*), status, src_id, null::jsonb, null::uuid, null::jsonb from {} t where profile_id = $1 order by id",
+                quote(table)
+            )
+        } else if table == family::TABLE {
             // An edited review item generates a fresh snapshot while keeping the import provenance.
             // Compare against the received FHIR to preserve untouched imports, including those accepted in review.
             "select m.id::text, m.fhir, m.status, case when r.previous_id is not null then rs.id else coalesce(rs.id, m.src_id) end,
@@ -437,7 +445,12 @@ pub async fn export_profile<W: Write + Seek>(
         while let Some((id, fhir, status, src_id, family_conditions, ancestor, shared_facts)) = rows.try_next().await? {
             let fhir = match shared_facts {
                 Some(value) => Some(family::fhir(&serde_json::from_value(value)?)?),
-                None => fhir,
+                None => match (log_kind, fhir) {
+                    (Some(spec), Some(Value::Object(row))) => {
+                        Some(health_log::fhir_resource(spec, &health_log::stored_fields(spec, row)))
+                    }
+                    (_, fhir) => fhir,
+                },
             };
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,
@@ -500,49 +513,6 @@ pub async fn export_profile<W: Write + Seek>(
                 };
                 res.insert(field.into(), patient_ref.clone());
             }
-            w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))?;
-            bump(&mut counts, &rtype, 1);
-        }
-    }
-
-    // health log records (doses, ...): their standard resource, rendered from the stored version. The
-    // version itself, every column, is also in ownhealth/<table>.ndjson below.
-    for &spec in ownhealth_core::health_log::KINDS {
-        let q = format!(
-            "select to_jsonb(t.*) from {} t where profile_id = $1 order by id",
-            quote(spec.table)
-        );
-        let rows: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(q))
-            .bind(profile_id)
-            .fetch_all(&mut *conn)
-            .await?;
-        for row in rows {
-            let Value::Object(row) = row else { continue };
-            let row = ownhealth_core::health_log::stored_fields(spec, row);
-            let mut res = match ownhealth_core::health_log::fhir_resource(spec, &row) {
-                Value::Object(m) => m,
-                _ => continue,
-            };
-            let rtype = spec.fhir_type.to_string();
-            let mut meta = match res.get("meta") {
-                Some(Value::Object(m)) => m.clone(),
-                _ => Map::new(),
-            };
-            if let Some(s) = row.get("status").and_then(Value::as_str) {
-                meta.insert("tag".into(), json!([{"system": LIFECYCLE_TAG, "code": s}]));
-            }
-            if let Some(s) = row.get("src_id").and_then(Value::as_str) {
-                meta.insert("source".into(), json!(format!("urn:ownhealth:src:{s}")));
-                let rid = res.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                cites.entry(s.to_string()).or_default().push(format!("{rtype}/{rid}"));
-            }
-            res.insert("meta".into(), Value::Object(meta));
-            let field = if PATIENT_FIELD.contains(&rtype.as_str()) {
-                "patient"
-            } else {
-                "subject"
-            };
-            res.insert(field.into(), patient_ref.clone());
             w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))?;
             bump(&mut counts, &rtype, 1);
         }

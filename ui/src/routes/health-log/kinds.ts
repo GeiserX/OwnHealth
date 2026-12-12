@@ -111,7 +111,7 @@ export function body(
 			continue;
 		}
 		const before = previous[field.name] ?? null;
-		const same = field.type === 'number' ? Number(before) === value || (before === null && value === null) : before === value;
+		const same = field.type === 'number' && before !== null ? Number(before) === value : before === value;
 		if (!same) out[field.name] = value;
 	}
 	return out;
@@ -135,4 +135,16 @@ export function when(spec: KindUi, row: LogRecord): string | null {
 		if (typeof value === 'string' && value) return value;
 	}
 	return null;
+}
+
+/** Show only projected fields on an import review card. Keep the raw resource and identifiers out. */
+export function reviewFields(payload: Record<string, unknown>) {
+	if (payload.projection !== 'health_log') return null;
+	const spec = kindUi(String(payload.record_kind));
+	const record = payload.record as Record<string, unknown> | undefined;
+	if (!spec || !record) return null;
+	const fields = spec.fields
+		.filter((field) => field.type !== 'link' && record[field.name] != null)
+		.map(({ name }) => ({ name, value: record[name] }));
+	return { kind: spec.kind, fields };
 }

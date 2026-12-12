@@ -633,18 +633,18 @@ async fn add_links(
 }
 
 pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
+    if let Some(spec) = call.arg_str("kind").and_then(ownhealth_core::health_log::kind) {
+        if !call.perm()?.has(CLINICAL_SCOPE) {
+            return Err(v2::scope_missing().into());
+        }
+        return super::health_log::list(call, spec).await;
+    }
     match call.arg_str("kind") {
         Some("appointment" | "supplement_plan") if !call.perm()?.has(CLINICAL_SCOPE) => {
             return Err(v2::scope_missing().into());
         }
         Some("appointment") => return super::care_plans::list_appointments(call).await,
         Some("supplement_plan") => return super::care_plans::list_supplement_plans(call).await,
-        Some(kind) if let Some(spec) = ownhealth_core::health_log::kind(kind) => {
-            if !call.perm()?.has(CLINICAL_SCOPE) {
-                return Err(v2::scope_missing().into());
-            }
-            return super::health_log::list(call, spec).await;
-        }
         _ => {}
     }
     let date_arg = |name| {

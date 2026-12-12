@@ -943,7 +943,7 @@ impl Run<'_> {
         // the stored file, a pull's bundle or an upload, holds every entry as received, whatever this
         // run does with it below
         let labelled = !mapping::sensitivity(r).is_empty();
-        if is_context(rtype) {
+        if is_context(rtype) && ownhealth_core::health_log::kind_for_fhir(r).is_none() {
             self.tally.context += 1;
             self.tally.sensitive += i64::from(labelled);
             return Ok(()); // context for the others; kept in the stored bundle
@@ -1152,9 +1152,10 @@ impl Run<'_> {
             Some(Mapped::Family { member, checks }) => {
                 held(self.family(conn, e, &member, checks, &tail, &reference).await?)
             }
-            Some(Mapped::Log { spec, fields, labels }) => {
-                held(self.log_record(conn, e, spec, fields, labels, &tail, &reference).await?)
-            }
+            Some(Mapped::Log { spec, fields, labels }) => held(
+                self.log_record(conn, e, spec, fields, labels, &tail, &reference)
+                    .await?,
+            ),
         })
     }
 
@@ -1379,42 +1380,37 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
-    /// A health log record: the same resource from an earlier import (same type and id) with the
-    /// same fields is skipped, a changed one supersedes it; otherwise it is added. Auto-accepted
-    /// under the same rule as records, held in review otherwise.
+    /// Use the same issuer and revision checks as clinical records. A changed resource waits for review.
     #[allow(clippy::too_many_arguments)]
     async fn log_record(
         &mut self,
         conn: &mut PgConnection,
         e: &Entry,
         spec: &'static ownhealth_core::health_log::KindSpec,
-        fields: Map<String, Value>,
-        labels: Vec<String>,
+        mut fields: Map<String, Value>,
+        mut labels: Vec<String>,
         tail: &str,
         reference: &str,
     ) -> Result<bool> {
-        if self
-            .source
-            .pending(conn, self.profile.id, tail, &e.resource, self.reviewed_ingest)
-            .await?
-        {
-            self.skipped("duplicate");
-            return Ok(false);
-        }
-        // An assistant-supplied bundle never learns about an earlier protected version.
-        let previous = if self.reviewed_ingest {
-            None
-        } else {
-            log_previous(conn, spec, self.profile.id, tail).await?
+        let mut checks = Vec::new();
+        let identity = ResourceIdentity {
+            table: spec.table,
+            tail,
+            resource: &e.resource,
+            medicine: None,
         };
-        if let Some((_, stored)) = &previous
-            && spec.fields.iter().all(|f| stored.get(f.name) == fields.get(f.name))
-        {
+        let (skip, previous) = self.dedupe(conn, &identity, &mut checks).await?;
+        if skip {
             self.skipped("duplicate");
             return Ok(false);
         }
-        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, "structured_valid");
-        let decision = auto_accept(1.0, &[], allowance, self.identity, DEFAULT_THRESHOLD);
+        let allowance = if checks.is_empty() {
+            "structured_valid"
+        } else {
+            "structured_partial"
+        };
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
+        let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
         let when = spec
             .when_fields
             .iter()
@@ -1422,11 +1418,23 @@ impl Run<'_> {
             .and_then(|w| ownhealth_core::pyjson::parse_datetime(w).ok());
         let src = self.src(reference, when);
         if decision.auto {
-            write_log(conn, spec, self.profile.id, &fields, &labels, previous.map(|(id, _)| id), &SrcRef::New(src), "import")
+            let mut opts = ownhealth_core::health_log::WriteOptions::new("import", false);
+            opts.fhir = Some(e.resource.clone());
+            ownhealth_core::health_log::add(conn, spec, self.profile.id, &fields, &labels, &SrcRef::New(src), &opts)
                 .await?;
             self.summary.accepted += 1;
             return Ok(true);
         }
+        // Review visibility and document access both read record.sensitivity.
+        if let Some(id) = previous
+            && let Some(row) = ownhealth_core::health_log::get(conn, spec, self.profile.id, id, true).await?
+        {
+            labels.extend(ownhealth_core::health_log::row_labels(&row));
+            labels.sort();
+            labels.dedup();
+        }
+        fields.insert("sensitivity".into(), json!(labels));
+        fields.insert("fhir".into(), e.resource.clone());
         create_item(
             conn,
             &ReviewItemIn {
@@ -1440,9 +1448,9 @@ impl Run<'_> {
                     "projection": "health_log",
                     "record_kind": spec.kind,
                     "record": fields,
-                    "sensitivity": labels,
                     "src": serde_json::to_value(&src)?,
-                    "supersedes": previous.map(|(id, _)| id.to_string()),
+                    "supersedes": previous,
+                    "checks": checks,
                     "identity": self.identity,
                     "why_not": decision.why_not,
                     "resource_type": e.rtype(),
@@ -1458,75 +1466,13 @@ impl Run<'_> {
     }
 }
 
-/// The current version an earlier FHIR import made of the same resource (type and id), if any.
-async fn log_previous(
-    conn: &mut PgConnection,
-    spec: &ownhealth_core::health_log::KindSpec,
-    profile_id: Uuid,
-    tail: &str,
-) -> Result<Option<(Uuid, Map<String, Value>)>> {
-    let pattern = format!("%/{}", tail.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-    let row: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "select to_jsonb(t.*) from {} t join src s on s.id = t.src_id \
-         where t.profile_id = $1 and t.status = 'current' and s.kind = 'fhir_import' and s.import_ref like $2 \
-         order by t.recorded_at desc limit 1",
-        spec.table
-    )))
-    .bind(profile_id)
-    .bind(pattern)
-    .fetch_optional(conn)
-    .await?;
-    Ok(match row {
-        Some(Value::Object(row)) => {
-            let row = ownhealth_core::health_log::stored_fields(spec, row);
-            row.get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| Uuid::parse_str(id).ok())
-                .map(|id| (id, row))
-        }
-        _ => None,
-    })
-}
-
-/// Add a health log record, or correct `previous` when it is still current.
-#[allow(clippy::too_many_arguments)]
-async fn write_log(
-    conn: &mut PgConnection,
-    spec: &ownhealth_core::health_log::KindSpec,
-    profile_id: Uuid,
-    fields: &Map<String, Value>,
-    labels: &[String],
-    previous: Option<Uuid>,
-    src: &SrcRef,
-    accepted_by: &str,
-) -> Result<Uuid> {
-    use ownhealth_core::health_log as log;
-    // An import links nothing of the profile's, so there is no link visibility to check.
-    let opts = log::WriteOptions::new(accepted_by, true);
-    let current = match previous {
-        Some(id) => sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
-            "select status = 'current' from {} where id = $1 and profile_id = $2",
-            spec.table
-        )))
-        .bind(id)
-        .bind(profile_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .unwrap_or(false)
-        .then_some(id),
-        None => None,
-    };
-    let committed = match current {
-        Some(id) => {
-            log::correct(conn, spec, profile_id, id, fields, Some(labels), src, &opts, "updated at the source").await?
-        }
-        None => log::add(conn, spec, profile_id, fields, labels, src, &opts).await?,
-    };
-    Ok(committed.id)
-}
-
 /// A held health log record becomes a record: the reviewer's edits are field changes.
-async fn accept_log_item(conn: &mut PgConnection, item: &ReviewItem, user_id: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
+async fn accept_log_item(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    edits: Option<&Value>,
+) -> Result<Vec<Uuid>> {
     let payload = &item.payload;
     let spec = payload
         .get("record_kind")
@@ -1536,22 +1482,61 @@ async fn accept_log_item(conn: &mut PgConnection, item: &ReviewItem, user_id: Uu
     let profile_id = item
         .profile_id
         .ok_or_else(|| Error::Review("the held record has no profile".into()))?;
-    let mut fields = payload.get("record").and_then(Value::as_object).cloned().unwrap_or_default();
+    use ownhealth_core::health_log as log;
+    let mut fields = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut labels = log::row_labels(&fields);
+    fields.shift_remove("sensitivity");
+    let received = fields.shift_remove("fhir");
+    let original = fields.clone();
     if let Some(Value::Object(e)) = edits {
+        // Local identifiers from an untrusted bundle or review edit cannot set a profile link.
+        if spec.links().any(|(key, _)| e.contains_key(key)) {
+            return Err(Error::Review("Add links from the health log after import.".into()));
+        }
         fields.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    let labels: Vec<String> = payload
-        .get("sensitivity")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
-        .unwrap_or_default();
-    let previous = payload
-        .get("supersedes")
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok());
     let src = SrcRef::New(held_src(payload, user_id)?);
-    let id = write_log(conn, spec, profile_id, &fields, &labels, previous, &src, "person").await?;
-    Ok(vec![id])
+    lock_versions(conn, profile_id).await?;
+    let version = held_version(
+        conn,
+        item,
+        user_id,
+        spec.table,
+        received.as_ref(),
+        None,
+        original != fields,
+    )
+    .await?;
+    let mut opts = log::WriteOptions::new("person", false);
+    opts.fhir = received;
+    let committed = match version {
+        Version::Unchanged => return Ok(Vec::new()),
+        Version::New => log::add(conn, spec, profile_id, &fields, &labels, &src, &opts).await?,
+        Version::Changed(id) => {
+            // A later export may omit security labels. Keep those of the earlier version.
+            let previous = log::get(conn, spec, profile_id, id, true)
+                .await?
+                .ok_or_else(|| Error::Review("The earlier version is no longer available.".into()))?;
+            labels.extend(log::row_labels(&previous));
+            log::correct(
+                conn,
+                spec,
+                profile_id,
+                id,
+                &fields,
+                Some(&labels),
+                &src,
+                &opts,
+                "updated at the source",
+            )
+            .await?
+        }
+    };
+    Ok(vec![committed.id])
 }
 
 impl Run<'_> {

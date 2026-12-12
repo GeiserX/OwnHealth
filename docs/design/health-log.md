@@ -14,10 +14,10 @@ A health log record is one thing that happened to a person at a time: a dose tak
 | Way in | How |
 | --- | --- |
 | Web | **Health log** in the menu. Each kind has its own card: add, correct, retract, and the version history. |
-| REST | `GET` and `POST /profiles/{p}/<kind>`, `GET /profiles/{p}/<kind>/{id}`, `POST .../{id}/correct` and `POST .../{id}/retract`. `?history=true` lists earlier versions too. Writing needs a signed-in person; adding or changing a link needs `read:records`; adding a label needs `read:sensitive`. |
+| REST | `GET` and `POST /profiles/{p}/<kind>`, `GET /profiles/{p}/<kind>/{id}`, `POST .../{id}/correct` and `POST .../{id}/retract`. `?history=true` lists earlier versions too. Writes need a signed-in person with write access and `read:records`. Changing an existing link or adding a label needs `read:sensitive`. Use `correction_reason` for the reason for a correction and `reason` for a retraction. |
 | MCP | `list_records` with the kind, and `propose_change` with `record_kind` set to it. A proposal waits for a person to accept it. Links are record handles from `list_records`; free text comes back as `untrusted_text`. |
 | Export | `fhir/<Resource>.ndjson` with every version, tagged with its lifecycle and labels, and `ownhealth/<table>.ndjson` with every stored column. |
-| Import | A FHIR bundle or NDJSON file with the resource. The same resource sent again is skipped; a changed one becomes a new version of the record it imported before. |
+| Import | A FHIR bundle or NDJSON file with the resource. The same resource sent again is skipped; a change from the same issuer goes to review and replaces the earlier version on approval. Earlier and retracted versions in an export stay out of the current list. |
 
 ## Doses: `dose_event`
 

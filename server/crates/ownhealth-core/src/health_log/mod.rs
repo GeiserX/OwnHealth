@@ -54,18 +54,29 @@ pub enum Ty {
     /// An RFC 3339 date and time with an offset.
     DateTime,
     /// A decimal number at or above `min`.
-    Number { min: Option<f64> },
+    Number {
+        min: Option<f64>,
+    },
     /// A whole number in `min..=max`.
-    Int { min: i64, max: i64 },
+    Int {
+        min: i64,
+        max: i64,
+    },
     Bool,
     /// Distinct trimmed texts.
-    TextList { items: usize, len: usize },
+    TextList {
+        items: usize,
+        len: usize,
+    },
     /// A string, number or boolean (an answer of any type), text up to this many characters.
     Scalar(usize),
     /// A link to one version of another record in the same profile.
     Link(LinkTarget),
     /// Child items of this version, each with these fields, stored with the parent.
-    Items { fields: &'static [Field], max: usize },
+    Items {
+        fields: &'static [Field],
+        max: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -119,9 +130,18 @@ pub struct KindSpec {
     pub from_fhir: fn(&Value) -> std::result::Result<Map<String, Value>, String>,
 }
 
+// Mapping functions do not participate in a kind's identity.
+impl PartialEq for KindSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
 impl std::fmt::Debug for KindSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KindSpec").field("kind", &self.kind).finish_non_exhaustive()
+        f.debug_struct("KindSpec")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
     }
 }
 
@@ -169,9 +189,10 @@ pub fn kind_for_fhir(resource: &Value) -> Option<&'static KindSpec> {
     let marked = |code: &str| {
         resource["category"].as_array().is_some_and(|cats| {
             cats.iter().any(|c| {
-                c["coding"]
-                    .as_array()
-                    .is_some_and(|cs| cs.iter().any(|x| x["system"] == RECORD_KIND_SYSTEM && x["code"] == code))
+                c["coding"].as_array().is_some_and(|cs| {
+                    cs.iter()
+                        .any(|x| x["system"] == RECORD_KIND_SYSTEM && x["code"] == code)
+                })
             })
         })
     };
@@ -298,7 +319,9 @@ fn normalize_value(field: &Field, value: &Value) -> Result<Option<Value>> {
             }
             Some(json!(n))
         }
-        Ty::Bool => Some(json!(value.as_bool().ok_or_else(|| invalid(name, "must be true or false"))?)),
+        Ty::Bool => Some(json!(
+            value.as_bool().ok_or_else(|| invalid(name, "must be true or false"))?
+        )),
         Ty::TextList { items, len } => {
             let Some(list) = value.as_array() else {
                 return Err(invalid(name, "must be an array of strings"));
@@ -367,7 +390,10 @@ fn normalize_fields(
             } else {
                 format!("{prefix}.{key}")
             };
-            return Err(invalid(&at, format!("unknown field (want one of {})", names.join(", "))));
+            return Err(invalid(
+                &at,
+                format!("unknown field (want one of {})", names.join(", ")),
+            ));
         }
     }
     let mut out = Map::new();
@@ -378,13 +404,15 @@ fn normalize_fields(
             format!("{prefix}.{}", field.name)
         };
         let value = match raw.get(field.name) {
-            Some(value) => normalize_value(field, value)
-                .map_err(|e| match e {
-                    Error::Invalid(msg) if !prefix.is_empty() => Error::Invalid(format!("{prefix}.{msg}")),
-                    other => other,
-                })?,
+            Some(value) => normalize_value(field, value).map_err(|e| match e {
+                Error::Invalid(msg) if !prefix.is_empty() => Error::Invalid(format!("{prefix}.{msg}")),
+                other => other,
+            })?,
             // A correction keeps what it does not mention.
-            None => previous.and_then(|p| p.get(field.name)).filter(|v| !v.is_null()).cloned(),
+            None => previous
+                .and_then(|p| p.get(field.name))
+                .filter(|v| !v.is_null())
+                .cloned(),
         };
         match value {
             Some(value) => {
@@ -401,7 +429,11 @@ fn normalize_fields(
 
 /// The complete fields of a new version: `raw` checked against the kind, and on a correction the
 /// fields `raw` omits taken from `previous`.
-pub fn normalize(spec: &KindSpec, raw: &Map<String, Value>, previous: Option<&Map<String, Value>>) -> Result<Map<String, Value>> {
+pub fn normalize(
+    spec: &KindSpec,
+    raw: &Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>> {
     let fields = normalize_fields("", spec.fields, raw, previous)?;
     (spec.check)(&fields)?;
     Ok(fields)
@@ -432,7 +464,9 @@ pub fn row_labels(row: &Map<String, Value>) -> Vec<String> {
 }
 
 fn link_id(row: &Map<String, Value>, field: &str) -> Option<Uuid> {
-    row.get(field).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok())
+    row.get(field)
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
 }
 
 // ------------------------------------------------------------------- write --
@@ -442,6 +476,8 @@ pub struct WriteOptions {
     pub accepted_by: String,
     /// Whether the writer may see sensitive records: a newly set link must be visible to it.
     pub include_sensitive: bool,
+    /// Original resource for deduplication. Manual entries leave this empty.
+    pub fhir: Option<Value>,
 }
 
 impl WriteOptions {
@@ -449,6 +485,7 @@ impl WriteOptions {
         Self {
             accepted_by: accepted_by.into(),
             include_sensitive,
+            fhir: None,
         }
     }
 }
@@ -480,6 +517,7 @@ async fn linked_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn insert(
     conn: &mut PgConnection,
     spec: &KindSpec,
@@ -521,20 +559,23 @@ async fn insert(
         .iter()
         .find_map(|f| fields.get(*f).and_then(Value::as_str).map(ToOwned::to_owned));
     let effective_at = when.and_then(|w| {
-        pyjson::parse_datetime(&w).ok().map(|d| d.with_timezone(&Utc)).or_else(|| {
-            NaiveDate::parse_from_str(&w, "%Y-%m-%d")
-                .ok()
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|d| d.and_utc())
-        })
+        pyjson::parse_datetime(&w)
+            .ok()
+            .map(|d| d.with_timezone(&Utc))
+            .or_else(|| {
+                NaiveDate::parse_from_str(&w, "%Y-%m-%d")
+                    .ok()
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .map(|d| d.and_utc())
+            })
     });
     let src_id = ensure_src(&mut *conn, src, Some(profile_id)).await?;
     let cols = spec.columns();
     let list = cols.join(", ");
     let from_record: Vec<String> = cols.iter().map(|c| format!("r.{c}")).collect();
     let sql = format!(
-        "insert into {table} (profile_id, {list}, effective_at, src_id, accepted_by, status, supersedes, sensitivity) \
-         select $1, {from}, $3, $4, $5, 'current', $6, $7 \
+        "insert into {table} (profile_id, {list}, effective_at, src_id, accepted_by, status, supersedes, sensitivity, fhir) \
+         select $1, {from}, $3, $4, $5, 'current', $6, $7, $8 \
          from jsonb_populate_record(null::{table}, $2) r returning id",
         table = spec.table,
         from = from_record.join(", "),
@@ -547,6 +588,7 @@ async fn insert(
         .bind(&opts.accepted_by)
         .bind(previous.and_then(|p| link_id(p, "id")))
         .bind(&labels)
+        .bind(opts.fhir.as_ref())
         .fetch_one(conn)
         .await?;
     Ok(Committed { id, src_id })
@@ -580,7 +622,10 @@ pub async fn correct(
     opts: &WriteOptions,
     reason: &str,
 ) -> Result<Committed> {
-    let previous = lifecycle::lock_current(&mut *conn, spec.table, previous_id).await?;
+    // Also protect callers using a bare connection. A rejected link or failed insert must
+    // leave the predecessor current. Inside an existing transaction this is a savepoint.
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let previous = lifecycle::lock_current(&mut tx, spec.table, previous_id).await?;
     if link_id(&previous, "profile_id") != Some(profile_id) {
         return Err(Error::Lifecycle(format!("{} belongs to another profile", spec.kind)));
     }
@@ -591,16 +636,21 @@ pub async fn correct(
         None => row_labels(&previous),
     };
     let reason = Some(reason.trim()).filter(|r| !r.is_empty()).unwrap_or("corrected");
-    lifecycle::mark_superseded(&mut *conn, spec.table, previous_id, Some(reason)).await?;
-    insert(conn, spec, profile_id, fields, labels, Some(&previous), src, opts).await
+    lifecycle::mark_superseded(&mut tx, spec.table, previous_id, Some(reason)).await?;
+    let committed = insert(&mut tx, spec, profile_id, fields, labels, Some(&previous), src, opts).await?;
+    tx.commit().await?;
+    Ok(committed)
 }
 
 pub async fn retract(conn: &mut PgConnection, spec: &KindSpec, profile_id: Uuid, id: Uuid, reason: &str) -> Result<()> {
-    let row = lifecycle::lock_current(&mut *conn, spec.table, id).await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let row = lifecycle::lock_current(&mut tx, spec.table, id).await?;
     if link_id(&row, "profile_id") != Some(profile_id) {
         return Err(Error::Lifecycle(format!("{} belongs to another profile", spec.kind)));
     }
-    lifecycle::retract(conn, spec.table, id, reason).await
+    lifecycle::retract(&mut tx, spec.table, id, reason).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 // -------------------------------------------------------------------- read --
@@ -776,11 +826,12 @@ mod tests {
             json!({"medicine": "Ibuprofen", "dose_state": "taken", "occurred_at": "2026-03-01T08:00:00+01:00",
                    "dose": 0.5, "unit": "tablet", "route": "oral"})
             .as_object()
-            .unwrap(),
+            .expect("object"),
             None,
         )
-        .unwrap();
-        let next = normalize(spec, json!({"route": null}).as_object().unwrap(), Some(&first)).unwrap();
+        .expect("valid dose");
+        let next = normalize(spec, json!({"route": null}).as_object().expect("object"), Some(&first))
+            .expect("valid correction");
         assert_eq!(next["dose"], json!(0.5));
         assert_eq!(next["unit"], json!("tablet"));
         assert_eq!(next["route"], Value::Null);
@@ -793,13 +844,16 @@ mod tests {
             spec,
             json!({"medicine": "x", "dose_state": "maybe", "occurred_at": "2026-03-01T08:00:00Z"})
                 .as_object()
-                .unwrap(),
+                .expect("object"),
             None,
         )
         .unwrap_err()
         .to_string();
-        assert!(err.starts_with("dose_state:") && err.contains("taken, skipped, unknown"), "{err}");
-        let err = normalize(spec, json!({"colour": "red"}).as_object().unwrap(), None)
+        assert!(
+            err.starts_with("dose_state:") && err.contains("taken, skipped, unknown"),
+            "{err}"
+        );
+        let err = normalize(spec, json!({"colour": "red"}).as_object().expect("object"), None)
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("colour: unknown field"), "{err}");

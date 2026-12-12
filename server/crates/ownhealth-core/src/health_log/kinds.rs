@@ -97,7 +97,9 @@ fn dose_check(f: &Map<String, Value>) -> Result<()> {
         ));
     }
     if has("dose") && !has("unit") {
-        return Err(Error::Invalid("unit: required with dose (for example tablet, mg or mL)".into()));
+        return Err(Error::Invalid(
+            "unit: required with dose (for example tablet, mg or mL)".into(),
+        ));
     }
     if f["dose_state"] == "taken" && !has("occurred_at") {
         return Err(Error::Invalid("occurred_at: required for a dose that was taken".into()));
@@ -116,7 +118,11 @@ fn dose_to_fhir(row: &Map<String, Value>) -> Value {
             _ => "unknown",
         }),
     );
-    put(&mut out, "medicationCodeableConcept", some(row, "medicine").map(|m| text_concept(&m)));
+    put(
+        &mut out,
+        "medicationCodeableConcept",
+        some(row, "medicine").map(|m| text_concept(&m)),
+    );
     put(
         &mut out,
         "effectiveDateTime",
@@ -129,7 +135,11 @@ fn dose_to_fhir(row: &Map<String, Value>) -> Value {
         );
     }
     if let Some(reason) = some(row, "reason") {
-        let key = if state == "skipped" { "statusReason" } else { "reasonCode" };
+        let key = if state == "skipped" {
+            "statusReason"
+        } else {
+            "reasonCode"
+        };
         out.insert(key.into(), json!([text_concept(&reason)]));
     }
     let mut dosage = Map::new();
@@ -159,11 +169,8 @@ fn dose_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, String> 
         Some(other) => return Err(format!("status {other} is not a dose that happened or was skipped")),
         None => return Err("no status".into()),
     };
-    let medicine = concept_text(&r["medicationCodeableConcept"]).or_else(|| {
-        r["medicationReference"]["display"]
-            .as_str()
-            .map(ToOwned::to_owned)
-    });
+    let medicine = concept_text(&r["medicationCodeableConcept"])
+        .or_else(|| r["medicationReference"]["display"].as_str().map(ToOwned::to_owned));
     let effective = r["effectiveDateTime"]
         .as_str()
         .or_else(|| r["effectivePeriod"]["start"].as_str())
@@ -171,12 +178,21 @@ fn dose_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, String> 
     let scheduled = extension_value(r, SCHEDULED_AT_URL, "valueDateTime")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    // A skip exported with only its due time says that time twice: it never happened.
-    let occurred = effective.filter(|e| state == "taken" || scheduled.as_deref() != Some(e.as_str()));
-    let reason = r[if state == "skipped" { "statusReason" } else { "reasonCode" }]
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(concept_text);
+    // An external not-done usually has an effective time but no OwnHealth extension.
+    // Never display that timestamp as a time the person took the medicine.
+    let (occurred, scheduled) = if state == "taken" {
+        (effective, scheduled)
+    } else {
+        (None, scheduled.or(effective))
+    };
+    let reason = r[if state == "skipped" {
+        "statusReason"
+    } else {
+        "reasonCode"
+    }]
+    .as_array()
+    .and_then(|a| a.first())
+    .and_then(concept_text);
     let dosage = &r["dosage"];
     let mut out = Map::new();
     out.insert("dose_state".into(), json!(state));
@@ -223,12 +239,21 @@ mod tests {
                    "route": null, "reason": "felt fine", "note": null, "course_id": null,
                    "sensitivity": ["mental_health"]}),
         ] {
-            let row = row.as_object().unwrap().clone();
+            let row = row.as_object().expect("object").clone();
             let resource = fhir_resource(DOSE_EVENT, &row);
             assert_eq!(resource["resourceType"], "MedicationAdministration");
-            let back = dose_from_fhir(&resource).unwrap();
-            let back = normalize(DOSE_EVENT, &back, None).unwrap();
-            for key in ["medicine", "dose_state", "scheduled_at", "occurred_at", "unit", "route", "reason", "note"] {
+            let back = dose_from_fhir(&resource).expect("valid FHIR");
+            let back = normalize(DOSE_EVENT, &back, None).expect("valid dose");
+            for key in [
+                "medicine",
+                "dose_state",
+                "scheduled_at",
+                "occurred_at",
+                "unit",
+                "route",
+                "reason",
+                "note",
+            ] {
                 assert_eq!(back[key], row[key], "{key}");
             }
             assert_eq!(back["dose"].as_f64(), row["dose"].as_f64());
@@ -240,9 +265,18 @@ mod tests {
     }
 
     #[test]
+    fn an_external_skip_never_invents_a_taken_time() {
+        let raw = json!({"status": "not-done", "effectiveDateTime": "2026-03-01T08:10:00Z",
+            "medicationCodeableConcept": {"text": "Synthetic tablets"}});
+        let fields = dose_from_fhir(&raw).expect("not-done");
+        assert_eq!(fields["scheduled_at"], raw["effectiveDateTime"]);
+        assert!(!fields.contains_key("occurred_at"));
+    }
+
+    #[test]
     fn a_taken_dose_needs_the_time_it_was_taken_and_a_dose_needs_a_unit() {
         let err = |v: Value| {
-            normalize(DOSE_EVENT, v.as_object().unwrap(), None)
+            normalize(DOSE_EVENT, v.as_object().expect("object"), None)
                 .unwrap_err()
                 .to_string()
         };

@@ -17,6 +17,7 @@ create table dose_event (
   route text check (route is null or char_length(route) <= 100),
   reason text check (reason is null or char_length(reason) <= 500),
   note text check (note is null or char_length(note) <= 4000),
+  fhir jsonb, -- received resource, used for issuer-aware import comparisons
   effective_at timestamptz,
   recorded_at timestamptz not null default now(),
   src_id text not null references src,
@@ -31,6 +32,7 @@ create table dose_event (
     check (sensitivity <@ array['mental_health', 'reproductive', 'sexual_health']),
   check (course_id is not null or medicine is not null),
   check (scheduled_at is not null or occurred_at is not null),
+  check (dose_state <> 'taken' or occurred_at is not null),
   check (dose is null or unit is not null));
 
 create trigger dose_event_lifecycle before update on dose_event

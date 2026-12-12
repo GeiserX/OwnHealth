@@ -284,7 +284,10 @@ pub async fn resource_versions(
     let table = identity.table;
     let category = if table == "observation" {
         "f.category"
-    } else if table == crate::family::TABLE || crate::records::KINDS.iter().any(|(_, t)| *t == table) {
+    } else if table == crate::family::TABLE
+        || crate::records::KINDS.iter().any(|(_, t)| *t == table)
+        || crate::health_log::kind_for_table(table).is_some()
+    {
         "null::text"
     } else {
         return Err(Error::Invalid(format!("unknown FHIR projection table {table}")));

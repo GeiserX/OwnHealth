@@ -85,7 +85,7 @@ test('desktop: log half a dose and a skip, correct the amount, retract the skip'
 	await dialog.getByLabel('Reason for the change').fill('It was a whole tablet');
 	const sent = page.waitForRequest((r) => r.url().endsWith('/correct') && r.method() === 'POST');
 	await dialog.getByRole('button', { name: 'Save as new version' }).click();
-	expect((await sent).postDataJSON()).toEqual({ dose: 1, reason: 'It was a whole tablet' });
+	expect((await sent).postDataJSON()).toEqual({ dose: 1, correction_reason: 'It was a whole tablet' });
 	await expect(dialog).toBeHidden();
 	const current = doses.filter({ visible: true, hasText: 'Taken at' });
 	await expect(current).toHaveCount(1);
@@ -110,8 +110,9 @@ test('desktop: log half a dose and a skip, correct the amount, retract the skip'
 test.describe('phone', () => {
 	test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 
-	test('log a dose by name alone', async ({ page }, testInfo) => {
+	test('log a dose by name alone', async ({ page, profile }, testInfo) => {
 		await page.goto('/health-log?lang=en');
+		expect((await page.request.get(profile + '/dose-events')).ok()).toBe(true);
 		const card = page.getByRole('region', { name: 'Doses', exact: true });
 		const dialog = page.getByRole('dialog');
 		await expect(card.getByText('No doses logged yet.')).toBeVisible();

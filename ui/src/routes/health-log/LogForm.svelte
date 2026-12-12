@@ -59,7 +59,7 @@
 				await withStepUp(() => retractLog(profile, spec.collection, row.id, reason.trim()));
 			} else {
 				const payload = body(spec, draft, row, canChangeLink);
-				if (row && reason.trim()) payload.reason = reason.trim();
+				if (row && reason.trim()) payload.correction_reason = reason.trim();
 				await withStepUp(() => saveLog(profile, spec.collection, payload, row?.id));
 			}
 			onsaved();
@@ -129,7 +129,8 @@
 								inputmode={field.type === 'number' ? 'decimal' : undefined}
 								maxlength={field.max}
 								required={field.required}
-								bind:value={draft[field.name]}
+								value={draft[field.name]}
+								oninput={(e) => draft[field.name] = e.currentTarget.value}
 							/>
 						{/if}
 						{#if (field.type !== 'link' || canChangeLink) && t(fieldKey(spec.kind, field.name) + '_hint') !== fieldKey(spec.kind, field.name) + '_hint'}

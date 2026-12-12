@@ -47,12 +47,38 @@ fn unknown_change_target() -> ToolError {
     )
 }
 
+/// Schema validation runs before the domain. Name only registered fields and choices,
+/// never the supplied values (they may be private text).
+pub(super) fn schema_error(args: &Map<String, Value>, path: &str) -> Option<ToolError> {
+    let spec = log::kind(args.get("record_kind")?.as_str()?)?;
+    let fields = args.get("fields")?.as_object()?;
+    let field = if path == "/fields" && args.get("op")?.as_str()? == "add" {
+        spec.fields
+            .iter()
+            .find(|f| f.required && !fields.contains_key(f.name))?
+    } else {
+        spec.field(path.strip_prefix("/fields/")?.split('/').next()?)?
+    };
+    let message = match field.ty {
+        Ty::Enum(choices) => format!("{}: choose one of {}.", field.name, choices.join(", ")),
+        _ => format!("{}: missing or invalid value.", field.name),
+    };
+    Some(ToolError::fix(
+        v2::BAD_INPUT,
+        message,
+        "Check the field in propose_change's input schema.",
+    ))
+}
+
 /// A field error that names the field and, for a fixed list, the allowed values.
 fn field_error(error: ownhealth_core::Error) -> Fail {
     match error {
-        ownhealth_core::Error::Invalid(message) => {
-            ToolError::fix(v2::BAD_INPUT, message, "Check propose_change's input schema for this record_kind.").into()
-        }
+        ownhealth_core::Error::Invalid(message) => ToolError::fix(
+            v2::BAD_INPUT,
+            message,
+            "Check propose_change's input schema for this record_kind.",
+        )
+        .into(),
         other => other.into(),
     }
 }
@@ -298,7 +324,10 @@ pub async fn list(call: &mut Call<'_>, spec: Spec) -> ToolResult<Answer> {
             }
             fields.insert(field.name.into(), wire_value(field, value, origin)?);
         }
-        fields.insert("sensitivity".into(), data.get("sensitivity").cloned().unwrap_or(json!([])));
+        fields.insert(
+            "sensitivity".into(),
+            data.get("sensitivity").cloned().unwrap_or(json!([])),
+        );
         let handle = v2::record_handle(secret, call.principal, spec.kind, id);
         let mut view = json!({
             "id": handle,
@@ -471,7 +500,12 @@ async fn target(
     Ok(Some((id, row)))
 }
 
-async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, spec: Spec, draft: &ChangeDraft) -> ToolResult<()> {
+async fn authorize(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    spec: Spec,
+    draft: &ChangeDraft,
+) -> ToolResult<()> {
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
         return Err(v2::scope_missing().into());
     }
@@ -505,7 +539,12 @@ struct Candidate {
     sets_link: bool,
 }
 
-async fn prepare(conn: &mut PgConnection, ctx: &ChangeContext<'_>, spec: Spec, draft: &ChangeDraft) -> ToolResult<Candidate> {
+async fn prepare(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    spec: Spec,
+    draft: &ChangeDraft,
+) -> ToolResult<Candidate> {
     let old = target(&mut *conn, ctx, spec, draft).await?;
     let profile_id = ctx.permission.profile.id;
     let secret = &ctx.runtime.settings.secret_key;
@@ -522,18 +561,26 @@ async fn prepare(conn: &mut PgConnection, ctx: &ChangeContext<'_>, spec: Spec, d
                 continue;
             };
             if let Ty::Link(link) = field.ty {
-                let Some(linked) = link_of(row, field.name) else { continue };
+                let Some(linked) = link_of(row, field.name) else {
+                    continue;
+                };
                 links.push((link, linked));
                 if let Some(mcp_kind) = link.mcp_kind
                     && link_is_visible(&mut *conn, ctx.permission, link, linked).await?
                 {
-                    before.insert(field.name.into(), json!(v2::record_handle(secret, ctx.principal, mcp_kind, linked)));
+                    before.insert(
+                        field.name.into(),
+                        json!(v2::record_handle(secret, ctx.principal, mcp_kind, linked)),
+                    );
                 }
                 continue;
             }
             before.insert(field.name.into(), value.clone());
         }
-        before.insert("sensitivity".into(), row.get("sensitivity").cloned().unwrap_or(json!([])));
+        before.insert(
+            "sensitivity".into(),
+            row.get("sensitivity").cloned().unwrap_or(json!([])),
+        );
     }
     let was_sensitive = labelled(before.get("sensitivity"));
 
@@ -608,7 +655,12 @@ async fn prepare(conn: &mut PgConnection, ctx: &ChangeContext<'_>, spec: Spec, d
     })
 }
 
-async fn prepared(conn: &mut PgConnection, ctx: &ChangeContext<'_>, spec: Spec, draft: ChangeDraft) -> ToolResult<PreparedChange> {
+async fn prepared(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    spec: Spec,
+    draft: ChangeDraft,
+) -> ToolResult<PreparedChange> {
     let candidate = prepare(conn, ctx, spec, &draft).await?;
     Ok(PreparedChange {
         document: None,
@@ -626,12 +678,20 @@ async fn prepared(conn: &mut PgConnection, ctx: &ChangeContext<'_>, spec: Spec, 
     })
 }
 
-async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, spec: Spec, change: &McpChange) -> ToolResult<AppliedChange> {
+async fn apply(
+    conn: &mut PgConnection,
+    ctx: &ReviewContext<'_>,
+    spec: Spec,
+    change: &McpChange,
+) -> ToolResult<AppliedChange> {
     if let Some((id, _)) = target(&mut *conn, &ctx.proposer, spec, &change.draft).await? {
-        sqlx::query(AssertSqlSafe(format!("select id from {} where id = $1 for update", spec.table)))
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "select id from {} where id = $1 for update",
+            spec.table
+        )))
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     }
     let candidate = prepare(&mut *conn, &ctx.proposer, spec, &change.draft).await?;
     let reviewer_sensitive = ctx.reviewer_permission.may_read_sensitive("read:records");
@@ -644,8 +704,8 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, spec: Spec, cha
     }
     let profile_id = ctx.proposer.permission.profile.id;
     // Proposer and reviewer both passed the link's source gate; a kept link needs no new check.
-    let include_sensitive = !candidate.sets_link
-        || (ctx.proposer.permission.may_read_sensitive("read:records") && reviewer_sensitive);
+    let include_sensitive =
+        !candidate.sets_link || (ctx.proposer.permission.may_read_sensitive("read:records") && reviewer_sensitive);
     let opts = WriteOptions::new("person", include_sensitive);
     let reason = change.draft.reason.as_deref().unwrap_or_default();
     let source = SrcIn {

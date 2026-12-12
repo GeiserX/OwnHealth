@@ -39,20 +39,28 @@ pub fn router() -> Router<Runtime> {
         router = router
             .route(
                 &base,
-                get(move |State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>, Query(q): Query<Vec<(String, String)>>| {
-                    list(spec, rt, caller, p, q)
-                })
+                get(
+                    move |State(rt): State<Runtime>,
+                          caller: Caller,
+                          Path(p): Path<String>,
+                          Query(q): Query<Vec<(String, String)>>| { list(spec, rt, caller, p, q) },
+                )
                 .post(
-                    move |State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>, body: Result<Json<Value>, JsonRejection>| {
+                    move |State(rt): State<Runtime>,
+                          caller: Caller,
+                          Path(p): Path<String>,
+                          body: Result<Json<Value>, JsonRejection>| {
                         add(spec, rt, caller, p, body)
                     },
                 ),
             )
             .route(
                 &format!("{base}/{{log_id}}"),
-                get(move |State(rt): State<Runtime>, caller: Caller, Path((p, id)): Path<(String, String)>| {
-                    read(spec, rt, caller, p, id)
-                }),
+                get(
+                    move |State(rt): State<Runtime>, caller: Caller, Path((p, id)): Path<(String, String)>| {
+                        read(spec, rt, caller, p, id)
+                    },
+                ),
             )
             .route(
                 &format!("{base}/{{log_id}}/correct"),
@@ -60,7 +68,9 @@ pub fn router() -> Router<Runtime> {
                     move |State(rt): State<Runtime>,
                           caller: Caller,
                           Path((p, id)): Path<(String, String)>,
-                          body: Result<Json<Value>, JsonRejection>| { correct(spec, rt, caller, p, id, body) },
+                          body: Result<Json<Value>, JsonRejection>| {
+                        correct(spec, rt, caller, p, id, body)
+                    },
                 ),
             )
             .route(
@@ -69,7 +79,9 @@ pub fn router() -> Router<Runtime> {
                     move |State(rt): State<Runtime>,
                           caller: Caller,
                           Path((p, id)): Path<(String, String)>,
-                          body: Result<Json<Value>, JsonRejection>| { retract(spec, rt, caller, p, id, body) },
+                          body: Result<Json<Value>, JsonRejection>| {
+                        retract(spec, rt, caller, p, id, body)
+                    },
                 ),
             );
     }
@@ -81,7 +93,11 @@ fn bad_input(message: impl Into<String>) -> ApiError {
 }
 
 fn unknown(spec: Spec) -> ApiError {
-    ApiError::new(StatusCode::NOT_FOUND, "unknown", format!("No such {}.", spec.kind.replace('_', " ")))
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "unknown",
+        format!("No such {}.", spec.kind.replace('_', " ")),
+    )
 }
 
 fn link_read_only() -> ApiError {
@@ -96,7 +112,11 @@ async fn audit(
     spec: Spec,
     ids: &[String],
 ) -> Result<(), ApiError> {
-    let via = if principal.kind == PrincipalKind::Token { "api" } else { "ui" };
+    let via = if principal.kind == PrincipalKind::Token {
+        "api"
+    } else {
+        "ui"
+    };
     let mut ev = AuditEvent::new(principal.actor_kind(), via, action);
     ev.actor_id = principal.user_id;
     ev.token_id = principal.token_id;
@@ -135,14 +155,14 @@ fn history_param(q: &[(String, String)]) -> Result<bool, ApiError> {
     }
 }
 
-/// The body without its envelope keys: `sensitivity` (the labels) and `reason` (a correction's).
+/// Keep the reason a dose was skipped separate from the reason for correcting the record.
 struct Body {
     fields: Map<String, Value>,
     labels: Option<Vec<String>>,
     reason: Option<String>,
 }
 
-fn split_body(mut body: Map<String, Value>) -> Result<Body, ApiError> {
+fn split_body(mut body: Map<String, Value>, reason_key: &str) -> Result<Body, ApiError> {
     let labels = match body.shift_remove("sensitivity") {
         None | Some(Value::Null) => None,
         Some(Value::Array(items)) => Some(
@@ -154,13 +174,13 @@ fn split_body(mut body: Map<String, Value>) -> Result<Body, ApiError> {
         ),
         Some(_) => return Err(bad_input("sensitivity: must be an array of strings.")),
     };
-    let reason = match body.shift_remove("reason") {
+    let reason = match body.shift_remove(reason_key) {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.trim().chars().count() > 500 => {
-            return Err(bad_input("reason: must be at most 500 characters."));
+            return Err(bad_input(format!("{reason_key}: must be at most 500 characters.")));
         }
         Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
-        Some(_) => return Err(bad_input("reason: must be a string.")),
+        Some(_) => return Err(bad_input(format!("{reason_key}: must be a string."))),
     };
     Ok(Body {
         fields: body,
@@ -203,7 +223,10 @@ pub async fn records_out(
             .filter_map(|s| Uuid::parse_str(s).ok())
             .collect();
         let ids = if perm.has("read:records") { ids } else { Vec::new() };
-        visible.insert(name, log::visible_links(conn, target, perm.profile.id, &ids, sensitive).await?);
+        visible.insert(
+            name,
+            log::visible_links(conn, target, perm.profile.id, &ids, sensitive).await?,
+        );
     }
     Ok(rows
         .iter()
@@ -246,7 +269,10 @@ async fn one_out(conn: &mut PgConnection, spec: Spec, perm: &Permission, id: Uui
     let row = log::get(&mut *conn, spec, perm.profile.id, id, true)
         .await?
         .ok_or_else(|| unknown(spec))?;
-    Ok(records_out(conn, spec, perm, &[row]).await?.pop().unwrap_or(Value::Null))
+    Ok(records_out(conn, spec, perm, &[row])
+        .await?
+        .pop()
+        .unwrap_or(Value::Null))
 }
 
 async fn list(spec: Spec, rt: Runtime, caller: Caller, p: String, q: Vec<(String, String)>) -> Answer {
@@ -254,7 +280,11 @@ async fn list(spec: Spec, rt: Runtime, caller: Caller, p: String, q: Vec<(String
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let sensitive = perm.may_read_sensitive("read:records");
-    let view = if history { VersionView::All } else { VersionView::Current };
+    let view = if history {
+        VersionView::All
+    } else {
+        VersionView::Current
+    };
     let mut rows = log::list(&mut tx, spec, perm.profile.id, None, sensitive, view).await?;
     if history {
         rows.sort_by_key(|row| row["status"] != "current");
@@ -285,17 +315,17 @@ async fn read(spec: Spec, rt: Runtime, caller: Caller, p: String, id: String) ->
 }
 
 async fn writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Permission, ApiError> {
-    Ok(caller.require(conn, p, None, Some("write")).await?.own_only())
+    caller
+        .require(conn, p, None, Some("write"))
+        .await?
+        .own("read:records")
+        .ok_or_else(|| ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:records.").into())
 }
 
 async fn add(spec: Spec, rt: Runtime, caller: Caller, p: String, body: Result<Json<Value>, JsonRejection>) -> Answer {
-    let body = split_body(body_object(body)?)?;
+    let body = split_body(body_object(body)?, "correction_reason")?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
-    // A writer who cannot read records never sees what a link points to, so it cannot set one.
-    if !perm.has("read:records") && spec.links().any(|(name, _)| body.fields.contains_key(name)) {
-        return Err(link_read_only());
-    }
     check_labels(spec, body.labels.as_deref(), &perm)?;
     let opts = WriteOptions::new("person", perm.may_read_sensitive("read:records"));
     let src = manual_src(&caller.0, perm.profile.id);
@@ -316,7 +346,7 @@ async fn correct(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Answer {
     let id = uuid_param(&id)?;
-    let body = split_body(body_object(body)?)?;
+    let body = split_body(body_object(body)?, "correction_reason")?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
     let sensitive = perm.may_read_sensitive("read:records");
@@ -358,7 +388,7 @@ async fn retract(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Answer {
     let id = uuid_param(&id)?;
-    let reason = split_body(body_object(body)?)?
+    let reason = split_body(body_object(body)?, "reason")?
         .reason
         .ok_or_else(|| bad_input("reason: required, and must not be blank."))?;
     let mut tx = rt.pool.begin().await?;

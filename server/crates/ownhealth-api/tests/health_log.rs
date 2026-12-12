@@ -117,6 +117,7 @@ async fn doses_log_a_partial_dose_and_a_skip_and_correct_as_a_patch() -> R {
     )
     .await?;
     assert_eq!(st, StatusCode::CREATED, "{skip}");
+    assert_eq!(skip["reason"], "felt fine");
 
     let (st, list) = get(&a, "alex", "/profiles/alex/dose-events").await?;
     assert_eq!(st, StatusCode::OK, "{list}");
@@ -129,12 +130,13 @@ async fn doses_log_a_partial_dose_and_a_skip_and_correct_as_a_patch() -> R {
         &a,
         "alex",
         &format!("/profiles/alex/dose-events/{}/correct", id(&half)),
-        json!({"dose": 1, "reason": "it was a whole tablet"}),
+        json!({"dose": 1, "reason": "with food", "correction_reason": "it was a whole tablet"}),
     )
     .await?;
     assert_eq!(st, StatusCode::CREATED, "{fixed}");
     assert_eq!(fixed["dose"], json!(1));
     assert_eq!(fixed["unit"], "tablet");
+    assert_eq!(fixed["reason"], "with food");
     assert_eq!(fixed["course_id"], course);
     assert_eq!(fixed["supersedes"], id(&half));
 
@@ -142,7 +144,10 @@ async fn doses_log_a_partial_dose_and_a_skip_and_correct_as_a_patch() -> R {
     assert_eq!(st, StatusCode::OK);
     let all = all["items"].as_array().expect("items");
     assert_eq!(all.len(), 3);
-    assert!(all.iter().any(|r| r["status"] == "superseded" && r["status_reason"] == "it was a whole tablet"));
+    assert!(
+        all.iter()
+            .any(|r| r["status"] == "superseded" && r["status_reason"] == "it was a whole tablet")
+    );
 
     let (st, gone) = post(
         &a,
@@ -153,7 +158,13 @@ async fn doses_log_a_partial_dose_and_a_skip_and_correct_as_a_patch() -> R {
     .await?;
     assert_eq!(st, StatusCode::OK, "{gone}");
     assert_eq!(gone["status"], "retracted");
-    let (st, missing) = post(&a, "alex", &format!("/profiles/alex/dose-events/{}/retract", id(&fixed)), json!({})).await?;
+    let (st, missing) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/dose-events/{}/retract", id(&fixed)),
+        json!({}),
+    )
+    .await?;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{missing}");
 
     // Errors name the field and the allowed values.
@@ -166,7 +177,10 @@ async fn doses_log_a_partial_dose_and_a_skip_and_correct_as_a_patch() -> R {
     .await?;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     let message = bad["detail"]["message"].as_str().unwrap_or_default().to_string();
-    assert!(message.contains("dose_state") && message.contains("taken, skipped, unknown"), "{bad}");
+    assert!(
+        message.contains("dose_state") && message.contains("taken, skipped, unknown"),
+        "{bad}"
+    );
     let (st, bad) = post(
         &a,
         "alex",
@@ -198,7 +212,11 @@ async fn a_dose_of_a_private_course_stays_private_and_tokens_cannot_write() -> R
     )
     .await?;
     assert_eq!(st, StatusCode::CREATED, "{dose}");
-    assert_eq!(dose["sensitivity"], json!(["mental_health"]), "the course's label carries over");
+    assert_eq!(
+        dose["sensitivity"],
+        json!(["mental_health"]),
+        "the course's label carries over"
+    );
 
     // Sam reads records without read:sensitive: the dose does not exist for Sam.
     grant(&a, "sam", "viewer", &["read:records"]).await?;

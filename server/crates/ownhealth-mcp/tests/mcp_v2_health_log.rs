@@ -33,25 +33,44 @@ async fn course(w: &World, name: &str, labels: &[&str]) -> anyhow::Result<Uuid> 
         "medication",
         json!({"profile_id": w.pid("alex"), "name": name, "med_status": "active", "sensitivity": labels}),
     )?;
-    Ok(add_record(&mut conn, &record, &SrcRef::New(SrcIn::manual(Some(w.user("alex")))), RecordOptions::new("person"))
-        .await?
-        .id)
+    Ok(add_record(
+        &mut conn,
+        &record,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        RecordOptions::new("person"),
+    )
+    .await?
+    .id)
 }
 
 async fn doses(mcp: &Client) -> anyhow::Result<Vec<Value>> {
-    let listed = mcp.call("list_records", json!({"profile": "alex", "kind": "dose_event"})).await?.ok();
+    let listed = mcp
+        .call("list_records", json!({"profile": "alex", "kind": "dose_event"}))
+        .await?
+        .ok();
     Ok(listed["data"]["records"].as_array().context("records")?.clone())
 }
 
 #[tokio::test]
 async fn an_agent_proposes_a_dose_and_a_correction_names_only_what_changes() -> R {
     let w = world().await?;
-    let token = w.token(Tok::default()).await?;
+    let token = w
+        .token(Tok {
+            identity_mode: "pseudonymous",
+            ..Tok::default()
+        })
+        .await?;
     let mcp = w.connect(&token).await?;
     course(&w, "Synthetic ibuprofen", &[]).await?;
 
-    let meds = mcp.call("list_records", json!({"profile": "alex", "kind": "medication"})).await?.ok();
-    let course_handle = meds["data"]["records"][0]["id"].as_str().context("course handle")?.to_string();
+    let meds = mcp
+        .call("list_records", json!({"profile": "alex", "kind": "medication"}))
+        .await?
+        .ok();
+    let course_handle = meds["data"]["records"][0]["id"]
+        .as_str()
+        .context("course handle")?
+        .to_string();
 
     // A dose without a time or a state is refused with the field named.
     let bad = mcp
@@ -62,7 +81,10 @@ async fn an_agent_proposes_a_dose_and_a_correction_names_only_what_changes() -> 
         )
         .await?
         .err();
-    assert!(bad.to_string().contains("dose_state"), "{bad}");
+    assert!(
+        bad.to_string().contains("dose_state") && bad.to_string().contains("taken, skipped, unknown"),
+        "{bad}"
+    );
 
     let add = proposed(
         &mcp,
@@ -78,10 +100,21 @@ async fn an_agent_proposes_a_dose_and_a_correction_names_only_what_changes() -> 
     let rows = doses(&mcp).await?;
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
-    assert!(row["id"].as_str().unwrap_or_default().starts_with("record_dose_event_"), "{row}");
-    assert_eq!(row["fields"]["course_id"], json!(course_handle), "the link is the course's handle");
+    assert!(
+        row["id"].as_str().unwrap_or_default().starts_with("record_dose_event_"),
+        "{row}"
+    );
+    assert!(!row.to_string().contains(&ids[0].to_string()));
+    assert_eq!(
+        row["fields"]["course_id"],
+        json!(course_handle),
+        "the link is the course's handle"
+    );
     assert_eq!(row["fields"]["dose_state"], "taken");
-    assert_eq!(row["fields"]["medicine"]["text"], "Synthetic ibuprofen", "free text is wrapped: {row}");
+    assert_eq!(
+        row["fields"]["medicine"]["text"], "Synthetic ibuprofen",
+        "free text is wrapped: {row}"
+    );
     let handle = row["id"].as_str().context("handle")?.to_string();
     let version = row["version"].as_str().context("version")?.to_string();
 
@@ -98,13 +131,19 @@ async fn an_agent_proposes_a_dose_and_a_correction_names_only_what_changes() -> 
     let stale = change::accept_queued(&mut tx, &w.rt, &reviewer, competing, None)
         .await
         .expect_err("the second correction is stale");
-    assert!(matches!(stale, Fail::Tool(ref e) if e.code == "stale_version"), "{stale:?}");
+    assert!(
+        matches!(stale, Fail::Tool(ref e) if e.code == "stale_version"),
+        "{stale:?}"
+    );
     tx.rollback().await?;
 
     let rows = doses(&mcp).await?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["fields"]["dose"], json!(1));
-    assert_eq!(rows[0]["fields"]["unit"]["text"], "tablet", "kept from the first version");
+    assert_eq!(
+        rows[0]["fields"]["unit"]["text"], "tablet",
+        "kept from the first version"
+    );
     assert_eq!(rows[0]["fields"]["course_id"], json!(course_handle));
 
     let retract = proposed(
@@ -140,7 +179,12 @@ async fn a_dose_of_a_private_course_is_hidden_from_a_token_without_read_sensitiv
     let full = w.connect(&w.token(Tok::default()).await?).await?;
     let rows = doses(&full).await?;
     assert_eq!(rows.len(), 1, "a token with read:sensitive sees it");
-    assert_eq!(rows[0]["fields"]["sensitivity"], json!(["mental_health"]), "{}", rows[0]);
+    assert_eq!(
+        rows[0]["fields"]["sensitivity"],
+        json!(["mental_health"]),
+        "{}",
+        rows[0]
+    );
 
     let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
     assert!(doses(&narrow).await?.is_empty(), "the dose inherits its course's label");
