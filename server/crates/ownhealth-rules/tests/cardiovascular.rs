@@ -1494,3 +1494,35 @@ async fn cardiovascular_regression_counts_ckd_only_before_its_recorded_end() -> 
     }
     Ok(())
 }
+
+/// A systolic pressure stored as activity (a wearable export) is a wearables fact: it feeds SCORE2
+/// only for a caller with read:wearables, like any other activity row.
+#[tokio::test]
+async fn an_activity_systolic_pressure_needs_the_wearables_scope() -> R {
+    install_fake_genome();
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let alex = s.pid("alex");
+    let src: String = sqlx::query_scalar("select src_id from observation where profile_id = $1 limit 1")
+        .bind(alex)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(
+        "insert into observation (profile_id, category, source_kind, printed_name, printed_value, value_num, \
+         unit_ucum, alias_group, derivation_version, effective_at, src_id, accepted_by, fhir) \
+         values ($1, 'activity', 'device', 'Systolic', '131', 131, 'mm[Hg]', 'bp_systolic', 'test', \
+         '2026-10-30 08:00+00', $2, 'import', '{}')",
+    )
+    .bind(alex)
+    .bind(&src)
+    .execute(&mut *tx)
+    .await?;
+    let without = scope_set(["read:summary", "read:labs", "read:vitals", "read:records"]);
+    let f = cardio::facts(&mut tx, cv(), alex, Some("ES"), as_of(), &without).await?;
+    assert!(f.withheld.is_empty() && f.sbp.is_none(), "{:?}", f.sbp);
+    let mut with = without.clone();
+    with.insert("read:wearables".into());
+    let f = cardio::facts(&mut tx, cv(), alex, Some("ES"), as_of(), &with).await?;
+    assert!(matches!(f.sbp, Some(Sbp::Office(_))), "{:?}", f.sbp);
+    Ok(())
+}

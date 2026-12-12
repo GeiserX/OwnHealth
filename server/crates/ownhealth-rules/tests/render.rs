@@ -318,3 +318,229 @@ async fn one_hidden_input_hides_the_whole_flag_and_minor_counts_need_genome() ->
     assert_eq!(full["data"]["stale"][0]["src"], row.src_id);
     Ok(())
 }
+
+/// One synthetic observation for the control-database tests below.
+struct Row {
+    category: &'static str,
+    group: &'static str,
+    day: &'static str,
+    value: &'static str,
+    flag: Option<&'static str>,
+    provisional: bool,
+    /// Retracted, with `superseded_at` set to noon of this day.
+    retracted_on: Option<&'static str>,
+}
+
+const fn row(category: &'static str, group: &'static str, day: &'static str, value: &'static str) -> Row {
+    Row {
+        category,
+        group,
+        day,
+        value,
+        flag: None,
+        provisional: false,
+        retracted_on: None,
+    }
+}
+
+/// Rows a labs reader may read: a provisional lab result older than every hidden pending row, and a
+/// lab correction older than every hidden correction.
+const LAB_ROWS: [Row; 2] = [
+    Row {
+        provisional: true,
+        ..row("laboratory", "glucose", "2026-09-01", "101")
+    },
+    Row {
+        retracted_on: Some("2026-09-02"),
+        ..row("laboratory", "ldl_c", "2026-08-01", "150")
+    },
+];
+
+/// Rows a labs reader may not read. Each one changes what the shared body says about a lab group:
+/// a newer normal exam Lp(a), a recent survey TSH, an activity row in the never-measured HCV group.
+/// Three provisional activity rows and three withdrawn survey answers are newer than the lab rows.
+const HIDDEN_ROWS: [Row; 9] = [
+    Row {
+        flag: Some("N"),
+        ..row("exam", "lpa", "2026-11-01", "20")
+    },
+    row("survey", "tsh", "2026-10-30", "2.0"),
+    row("activity", "hcv_ab", "2026-10-30", "0"),
+    Row {
+        provisional: true,
+        ..row("activity", "pending_activity", "2026-10-01", "4321")
+    },
+    Row {
+        provisional: true,
+        ..row("activity", "pending_activity", "2026-10-02", "4322")
+    },
+    Row {
+        provisional: true,
+        ..row("activity", "pending_activity", "2026-10-03", "4323")
+    },
+    Row {
+        retracted_on: Some("2026-10-01"),
+        ..row("survey", "survey_answer", "2026-07-01", "7951")
+    },
+    Row {
+        retracted_on: Some("2026-10-02"),
+        ..row("survey", "survey_answer", "2026-07-02", "7952")
+    },
+    Row {
+        retracted_on: Some("2026-10-03"),
+        ..row("survey", "survey_answer", "2026-07-03", "7953")
+    },
+];
+
+/// Commit `rows` for `pid`, in order, and return their src ids.
+async fn put(pool: &sqlx::PgPool, pid: uuid::Uuid, rows: &[Row]) -> anyhow::Result<Vec<String>> {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let mut c = pool.acquire().await?;
+    let mut srcs = Vec::new();
+    for r in rows {
+        let mut input = json!({
+            "profile_id": pid, "category": r.category, "printed_name": r.group, "printed_value": r.value,
+            "printed_unit": "mg/dL", "unit_ucum": "mg/dL", "value_num": r.value, "alias_group": r.group,
+            "derivation_version": "test", "effective_at": format!("{}T09:00:00Z", r.day)
+        });
+        if let Some(flag) = r.flag {
+            input["interpretation"] = json!(flag);
+        }
+        let mut source = SrcIn::new("manual");
+        source.profile_id = Some(pid);
+        source.actor_kind = "system".into();
+        let mut options = CommitOptions::new("person");
+        if r.provisional {
+            options.status = "provisional";
+        }
+        let stored =
+            commit_observation(&mut c, &ObservationIn::from_json(input)?, &SrcRef::New(source), options).await?;
+        if let Some(on) = r.retracted_on {
+            // retract_observation stamps the clock time, after as_of(); the lifecycle guard lets
+            // superseded_at change only together with the status, so retract in one statement
+            sqlx::query(
+                "update observation set status = 'retracted', status_reason = 'synthetic correction', \
+                 superseded_at = $2::date + time '12:00' where id = $1",
+            )
+            .bind(stored.id)
+            .bind(on)
+            .execute(&mut *c)
+            .await?;
+        }
+        srcs.push(stored.src_id);
+    }
+    Ok(srcs)
+}
+
+/// The alex status as `scopes` read it on a seeded database holding `rows` besides the lab rows, with
+/// the lab rows' src ids (random per database) and the shared hash taken out.
+async fn status_with(rows: &[Row], scopes: &ownhealth_core::access::Scopes) -> anyhow::Result<Value> {
+    let s = seeded().await?;
+    let pid = s.pid("alex");
+    let labs = put(s.pool(), pid, &LAB_ROWS).await?;
+    put(s.pool(), pid, rows).await?;
+    let mut tx = s.pool().begin().await?;
+    let body = build_state(&mut tx, pid, as_of(), None).await?;
+    let view = common::view(&mut tx, pid, &body, scopes).await?;
+    let mut out = render(&view, "en", "as_reported", "full")?;
+    out["state_hash"] = Value::Null;
+    let mut text = out.to_string();
+    for (i, src) in labs.iter().enumerate() {
+        text = text.replace(src.as_str(), &format!("src_lab_{i}"));
+    }
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Finding core-data-02's test: a labs reader's status equals the status of a database without the
+/// exam, survey and activity rows. The shared body evaluates the newest point of each group across
+/// every category, so without the reader's own evaluation a newer exam hides a lab range flag, a
+/// recent survey answer hides a stale lab and an activity row hides a never-measured group.
+#[tokio::test]
+async fn a_labs_reader_sees_what_a_database_without_the_hidden_rows_shows() -> R {
+    let labs = scope_set(["read:summary", "read:labs"]);
+    let shown = status_with(&HIDDEN_ROWS, &labs).await?;
+    let control = status_with(&[], &labs).await?;
+    assert_eq!(shown, control);
+
+    // the lab sections of a fully authorized reader of the control database, ranks aside (a gene-drug
+    // flag takes a rank there)
+    let full = status_with(&[], &all_scopes()).await?;
+    let lab_flags = |out: &Value| -> Vec<Value> {
+        let mut flags = out["data"]["flags"].as_array().cloned().unwrap_or_default();
+        flags.retain(|f| f["kind"] != "gene_drug");
+        for f in &mut flags {
+            f["rank"] = Value::Null;
+        }
+        flags
+    };
+    assert_eq!(lab_flags(&shown), lab_flags(&full));
+    for key in ["stale", "never_measured", "pending", "corrections"] {
+        assert_eq!(shown["data"][key], full["data"][key], "{key}");
+    }
+    assert_eq!(
+        shown["data"]["data_freshness"]["labs"],
+        full["data"]["data_freshness"]["labs"]
+    );
+    // the control shows each of the three: the lab Lp(a) flag, TSH stale, HCV never measured
+    let text = shown.to_string();
+    assert!(text.contains("Lp(a) 142"), "{text}");
+    let has = |key: &str, field: &str, want: &str| {
+        shown["data"][key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item[field] == want)
+    };
+    assert!(
+        has("stale", "src", "src_a05") && has("never_measured", "rule", "infect.hcv.once_adult"),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// Finding core-data-02: `pending` and `corrections` keep three rows. Hidden rows must not take those
+/// places, or a labs reader loses its own row and learns that newer hidden rows exist.
+#[tokio::test]
+async fn hidden_rows_do_not_push_a_readers_pending_or_corrected_rows_out() -> R {
+    let out = status_with(&HIDDEN_ROWS[3..], &scope_set(["read:summary", "read:labs"])).await?;
+    let srcs = |key: &str| -> Vec<Value> {
+        out["data"][key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| item["src"].clone())
+            .collect()
+    };
+    assert_eq!(srcs("pending"), vec![json!("src_lab_0")], "{out}");
+    assert_eq!(srcs("corrections"), vec![json!("src_lab_1")], "{out}");
+    Ok(())
+}
+
+/// Finding core-data-36: `withheld.by_scope` names every domain the reader lacks, whatever the
+/// profile holds, so the first lab or genome import does not show up as a new name there.
+#[tokio::test]
+async fn withheld_scopes_do_not_depend_on_what_the_profile_holds() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    for (scopes, want) in [
+        (
+            scope_set(["read:summary"]),
+            json!(["genome", "labs", "records", "wearables"]),
+        ),
+        (
+            scope_set(["read:summary", "read:labs"]),
+            json!(["genome", "records", "wearables"]),
+        ),
+        (all_scopes(), json!([])),
+    ] {
+        // alex has labs, a genome and medications; lucia has no flag, gap or medication
+        for slug in ["alex", "lucia"] {
+            let body = build_state(&mut tx, s.pid(slug), as_of(), None).await?;
+            let view = common::view(&mut tx, s.pid(slug), &body, &scopes).await?;
+            let out = render(&view, "en", "as_reported", "full")?;
+            assert_eq!(out["withheld"]["by_scope"], want, "{slug}: {scopes:?}");
+        }
+    }
+    Ok(())
+}

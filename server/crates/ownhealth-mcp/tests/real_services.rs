@@ -171,14 +171,35 @@ async fn visibility_status_gene_drug_needs_records_too() -> R {
     let read = |s| async { status(&w.connect_real(&w.tok_scopes(s).await?).await?).await };
     let control = read(scopes(&["read:summary", "read:genome", "read:records"])).await?;
     assert!(control.to_string().contains("SLCO1B1"), "{control}");
-    assert_eq!(control["data"]["flags"][0]["rank"], 1, "{control}");
+    // finding core-data-35 first: without read:records the gene-drug flag, which names a medicine,
+    // is left out
     let genome = read(scopes(&["read:summary", "read:genome"])).await?;
-    assert_eq!(control["data"]["state_hash"], genome["data"]["state_hash"]);
     assert!(!genome.to_string().contains("SLCO1B1"), "{genome}");
+    assert_eq!(control["data"]["state_hash"], genome["data"]["state_hash"]);
     assert_eq!(genome["data"]["never_measured"], json!([]));
+    // ranks count what the token is shown, not the flags left out before it
+    assert_eq!(control["data"]["flags"][0]["rank"], 1, "{control}");
     Ok(())
 }
 
+/// What a status answer tells a token about withheld content: the envelope's `withheld` and the
+/// text body's `withheld:` line.
+async fn withheld_of(c: &Client) -> anyhow::Result<(Value, Vec<String>)> {
+    let r = c.call_tool("get_health_status", json!({"profile": "alex"})).await?;
+    let lines = r
+        .text
+        .lines()
+        .filter(|l| l.starts_with("withheld:") || l.starts_with("limitations"))
+        .map(str::to_string)
+        .collect();
+    Ok((r.ok()["withheld"].clone(), lines))
+}
+
+/// Finding core-data-36 over MCP. The compact envelope carries no renderer count or limitation
+/// (status_data keeps only the rendered `data`), so what could tell a token about rows it cannot
+/// read is `withheld` and the text body's withheld line. Neither may change when only such rows
+/// change: a sensitive value, survey, activity and exam rows (one exam result out of range) and a
+/// sensitive genome finding. `by_scope` names every domain the token lacks from the start.
 #[tokio::test]
 async fn visibility_status_counts_only_granted_domains() -> R {
     let w = world().await?;
@@ -189,7 +210,12 @@ async fn visibility_status_counts_only_granted_domains() -> R {
     let genome = w
         .connect_real(&w.tok_scopes(scopes(&["read:summary", "read:genome"])).await?)
         .await?;
-    let before = status(&summary).await?;
+    let tokens = [("summary", &summary), ("labs", &labs), ("genome", &genome)];
+    let mut before = Vec::new();
+    for (_, c) in tokens {
+        before.push(withheld_of(c).await?);
+    }
+    let first = status(&summary).await?;
     let mut c = w.conn().await?;
     let pid = w.pid("alex");
     add_obs(
@@ -199,20 +225,13 @@ async fn visibility_status_counts_only_granted_domains() -> R {
         None,
     )
     .await?;
-    let after = status(&summary).await?;
-    assert_eq!(before["withheld"], after["withheld"]);
-    assert_eq!(before["limitations"], after["limitations"]);
-    let lab = status(&labs).await?;
-    // The compact MCP envelope omits the renderer's limitations and counts.
-    // Check the source count changed, then compare what each token received.
+    let ids = status_rows::rows(&w.db.pool, pid).await?;
     let day = ownhealth_core::access::today();
     let stored = ownhealth_rules::build_state(&mut c, pid, day, None).await?;
-    assert_ne!(before["data"]["state_hash"], after["data"]["state_hash"]);
     let ds = sqlx::query_scalar("select id from genome_dataset where profile_id=$1")
         .bind(pid)
         .fetch_one(&mut *c)
         .await?;
-
     add_finding(
         &mut c,
         pid,
@@ -226,18 +245,23 @@ async fn visibility_status_counts_only_granted_domains() -> R {
         },
     )
     .await?;
-    let new = status(&genome).await?;
     let updated = ownhealth_rules::build_state(&mut c, pid, day, None).await?;
+    // the rows reached the shared body: its hash and its sensitive count moved
     assert_eq!(
         updated["withheld"]["sensitive"].as_i64(),
         stored["withheld"]["sensitive"].as_i64().map(|n| n + 1)
     );
-    assert_eq!(new["data"]["state_hash"], updated["state_hash"]);
-    for (client, earlier) in [(&summary, before), (&labs, lab)] {
-        let now = status(client).await?;
-        assert_eq!(earlier["withheld"], now["withheld"]);
-        assert_eq!(earlier["limitations"], now["limitations"]);
-        assert_eq!(new["data"]["state_hash"], now["data"]["state_hash"]);
+    for ((name, client), earlier) in tokens.into_iter().zip(before) {
+        let now = withheld_of(client).await?;
+        assert_eq!(earlier, now, "{name}");
+        let env = status(client).await?;
+        assert_eq!(env["data"]["state_hash"], updated["state_hash"], "{name}");
+        assert_ne!(env["data"]["state_hash"], first["data"]["state_hash"], "{name}");
+        status_rows::assert_hidden(&env.to_string(), &ids);
     }
+    assert_eq!(
+        withheld_of(&summary).await?.0["by_scope"],
+        json!(["genome", "labs", "records", "wearables"])
+    );
     Ok(())
 }
