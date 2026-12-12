@@ -203,3 +203,45 @@ test('43 switching valid profiles resets the entire link draft', async ({ page }
 	await expect(days).toHaveValue('7');
 	await expect(language).toHaveValue('en');
 });
+
+test('33 a late viewer refusal cannot disable the next study', async ({ page }) => {
+	const hold = deferred();
+	await page.route('**/api/profiles/alex/timeline?*', r => r.fulfill({ json: {
+		withheld: { by_scope: [] }, events: ['1', '2'].map(id => ({
+			study_id: id, study_instance_uid: id, title: 'Study ' + id, date: '2026-01-01', viewer_open: true
+		}))
+	} }));
+	await page.route('**/imaging/studies/1/open', async r => {
+		await hold.wait;
+		await r.fulfill({ status: 409, json: { detail: 'Synthetic viewer refusal' } });
+	});
+	await page.goto('/imaging?lang=en');
+	const open = page.locator('.img button.pri');
+	await Promise.all([page.waitForRequest('**/imaging/studies/1/open'), open.click()]);
+	await page.locator('.study').last().click();
+	const finished = page.waitForResponse('**/imaging/studies/1/open');
+	hold.release();
+	await finished;
+	await expect(open).toBeEnabled();
+	await expect(page.locator('.img [role=alert]')).toHaveCount(0);
+});
+
+test('23 a delayed OAuth response cannot reset the newer form', async ({ page }) => {
+	const hold = deferred();
+	await page.route('**/api/oauth/requests/*', async r => {
+		const id = r.request().url().split('/').pop();
+		if (id === 'old') await hold.wait;
+		await r.fulfill({ json: { id, client_name: id, client_id: 'https://demo.invalid', redirect_uri: 'https://demo.invalid/start',
+			scopes: ['read:summary'], profiles: [profile], default_days: id === 'old' ? 10 : 20 } });
+	});
+	await Promise.all([page.waitForRequest('**/api/oauth/requests/old'), page.goto('/oauth/consent?request=old&lang=en')]);
+	await follow(page, '/oauth/consent?request=new');
+	const days = page.locator('form input[type=number]');
+	await expect(days).toHaveValue('20');
+	await days.fill('35');
+	const finished = page.waitForResponse('**/api/oauth/requests/old');
+	hold.release();
+	await finished;
+	await page.getByRole('checkbox').first().check();
+	await expect(days).toHaveValue('35');
+});
