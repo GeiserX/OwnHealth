@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { destinations } from '#lib/logic/recordControls';
 	import { appForm } from '#lib/actions/appForm';
 	// The allowlist of one mailbox: who may send, into which profile, and the PDF passwords tried on
 	// that sender's locked PDFs (only that sender's, never a global list). Adding a sender widens what
@@ -27,6 +28,7 @@
 
 	let busy = $state(false);
 	let error = $state<{ text: string; raw: string } | null>(null);
+	const destination = $derived(destinations(profiles));
 	let nr = $state({ pattern: '', profile_id: '', trust_unauthenticated: false });
 	let pwFor = $state<string | null>(null);
 	let pw = $state({ password: '', label: '' });
@@ -48,6 +50,7 @@
 	}
 	function add(e: SubmitEvent) {
 		e.preventDefault();
+		if (!destination.allows(nr.profile_id)) return;
 		const pattern = senderPattern(nr.pattern);
 		if (!pattern) {
 			error = { text: t('fu_err_pattern'), raw: '' };
@@ -136,15 +139,17 @@
 			</table>
 		</div>
 	{/if}
+	{#if destination.choices.length}
 	<form use:appForm class="p2row add" onsubmit={add}>
 		<input autocomplete="off" class="p2in mono" style="flex:1;min-width:200px" bind:value={nr.pattern} required placeholder="resultados@labnorte.example" aria-label={t('fu_sender')} />
 		<select class="p2in" bind:value={nr.profile_id} required aria-label={t('fu_f_profile')}>
 			<option value="" disabled>{t('fu_f_profile_pick')}</option>
-			{#each profiles as p (p.id)}<option value={p.id}>{p.display_name}</option>{/each}
+			{#each destination.choices as p (p.id)}<option value={p.id}>{p.display_name}</option>{/each}
 		</select>
 		<label class="ck" title={t('fu_unauth_d')}><input type="checkbox" bind:checked={nr.trust_unauthenticated} /> {t('fu_unauth')}</label>
-		<button class="btn sm pri" type="submit" disabled={busy}>{t('fu_sender_add')}</button>
+		<button class="btn sm pri" type="submit" disabled={busy || !destination.allows(nr.profile_id)}>{t('fu_sender_add')}</button>
 	</form>
+	{/if}
 	{#if nr.trust_unauthenticated}<div class="note" style="color:var(--watch)">{t('fu_unauth_d')}</div>{/if}
 </div>
 

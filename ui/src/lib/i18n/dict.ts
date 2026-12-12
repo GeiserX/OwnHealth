@@ -353,6 +353,7 @@ export const dict = {
 		// ---- end lane H-ui-1 ----
 		// ---- lane I-ui-2: import & review, genome, drug check, documents, MCP & access, settings, login ----
 		i2_imp_sub: "Nothing is silent: low confidence, unconvertible units and agent proposals wait here for a person",
+		import_view: "You have read-only access to this profile. Only people with import permission can add files or health cards.",
 		i2_upload: "Upload",
 		i2_up_t: "Upload to {name}",
 		i2_up_kinds: "PDF or photo · Apple Health export (ZIP) · Garmin or Strava export ZIP · Fitbit Takeout ZIP · Gadgetbridge database · FIT activity (.fit, .fit.gz) · LibreView or Dexcom Clarity CSV · FHIR / IPS bundle · C-CDA document (.xml) · OwnGenome output",
@@ -3168,6 +3169,7 @@ export const dict = {
 		// ---- end lane H-ui-1 ----
 		// ---- lane I-ui-2: import & review, genome, drug check, documents, MCP & access, settings, login ----
 		i2_imp_sub: "Nada pasa en silencio: la baja confianza, las unidades que no se convierten y las propuestas de agentes esperan aquí a una persona",
+		import_view: "Tienes acceso de solo lectura a este perfil. Solo quienes tienen permiso para importar pueden añadir archivos o tarjetas sanitarias.",
 		i2_upload: "Subir",
 		i2_up_t: "Subir a {name}",
 		i2_up_kinds: "PDF o foto · exportación de Apple Health (ZIP) · ZIP de Garmin o Strava · ZIP de Fitbit Takeout · base de datos de Gadgetbridge · actividad FIT (.fit, .fit.gz) · CSV de LibreView o Dexcom Clarity · paquete FHIR / IPS · documento C-CDA (.xml) · salida de OwnGenome",

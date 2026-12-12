@@ -1,0 +1,1 @@
+- Inbox destinations and import controls follow your access. Screen readers identify the record and date for each action and the scope of document searches. Historical medicines and withdrawn files keep their text contrast.

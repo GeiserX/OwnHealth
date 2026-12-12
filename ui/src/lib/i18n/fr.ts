@@ -348,6 +348,7 @@ export const fr: Table = {
 	h1_bg_r: "accès en cas d'urgence",
 	h1_you: "vous",
 	i2_imp_sub: "Rien ne passe en silence : faible confiance, unités non convertibles et propositions d'agents attendent ici une personne",
+	import_view: "Ce profil est en lecture seule. Seules les personnes autorisées à importer peuvent ajouter des fichiers ou des cartes de santé.",
 	i2_upload: "Envoyer",
 	i2_up_t: "Envoyer vers {name}",
 	i2_up_kinds: "PDF ou photo · export Apple Health (ZIP) · ZIP d'export Garmin ou Strava · ZIP Fitbit Takeout · base de données Gadgetbridge · activité FIT (.fit, .fit.gz) · CSV LibreView ou Dexcom Clarity · bundle FHIR / IPS · document C-CDA (.xml) · sortie OwnGenome",

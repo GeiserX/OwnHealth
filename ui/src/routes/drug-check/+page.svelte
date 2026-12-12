@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { recordName } from '#lib/logic/recordControls';
 	// Mockup screen #drug-check, the Medications screen: the medicines and supplements taken now (dose,
 	// schedule, since when, why, who prescribed them, the codes the source sent, PGx badges), the history
 	// of each medicine (a pause and a restart, corrected versions), and the check-a-drug box.
@@ -143,8 +144,8 @@
 							</div>{/if}
 						</div>
 						{#if canWrite}<div class="acts">
-							<button class="btn sm" onclick={() => ((stopping = stopping === r.id ? null : r.id), (correcting = null), (adding = false))} aria-expanded={stopping === r.id}>{t('me_no_longer')}</button>
-							<button class="btn sm" onclick={() => ((correcting = correcting === r.id ? null : r.id), (stopping = null), (adding = false))} aria-expanded={correcting === r.id}>{t('me_correct')}</button>
+							<button class="btn sm" onclick={() => ((stopping = stopping === r.id ? null : r.id), (correcting = null), (adding = false))} aria-expanded={stopping === r.id} aria-label={recordName(t('me_no_longer'), r, s(r, 'name') ?? r.title)}>{t('me_no_longer')}</button>
+							<button class="btn sm" onclick={() => ((correcting = correcting === r.id ? null : r.id), (stopping = null), (adding = false))} aria-expanded={correcting === r.id} aria-label={recordName(t('me_correct'), r, s(r, 'name') ?? r.title)}>{t('me_correct')}</button>
 						</div>{/if}
 					</div>
 					{#if correcting === r.id && prof}
@@ -247,6 +248,6 @@
 		gap: 3px;
 	}
 	.hist .old {
-		opacity: 0.7;
+		border-left-style: dashed;
 	}
 </style>

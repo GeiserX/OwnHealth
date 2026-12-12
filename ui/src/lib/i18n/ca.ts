@@ -348,6 +348,7 @@ export const ca: Table = {
 	h1_bg_r: "accés en urgències",
 	h1_you: "tu",
 	i2_imp_sub: "Res no passa en silenci: la confiança baixa, les unitats que no es converteixen i les propostes d'agents esperen aquí una persona",
+	import_view: "Tens accés de només lectura a aquest perfil. Només les persones amb permís per importar poden afegir fitxers o targetes sanitàries.",
 	i2_upload: "Pujar",
 	i2_up_t: "Pujar a {name}",
 	i2_up_kinds: "PDF o foto · exportació d'Apple Health (ZIP) · ZIP de Garmin o Strava · ZIP de Fitbit Takeout · base de dades de Gadgetbridge · activitat FIT (.fit, .fit.gz) · CSV de LibreView o Dexcom Clarity · paquet FHIR / IPS · document C-CDA (.xml) · sortida d'OwnGenome",

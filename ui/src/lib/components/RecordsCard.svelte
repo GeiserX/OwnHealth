@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { recordName } from '#lib/logic/recordControls';
 	import { appForm } from '#lib/actions/appForm';
 	// The profile's records by kind, each with Correct (a new version with a reason; a medicine's correction
 	// also says "I no longer take this") and Retract (with a reason), and a form to add one by hand. The forms
@@ -127,8 +128,8 @@
 						{/if}
 					</div>
 					{#if canWrite}
-						<button class="btn sm" onclick={() => ((correcting = r), (adding = false), (retracting = null))} aria-haspopup="dialog">{t('me_correct')}</button>
-						<button class="btn sm no" onclick={() => openRetract(r.id)} aria-expanded={retracting === r.id}>{t('me_retract')}</button>
+						<button class="btn sm" onclick={() => ((correcting = r), (adding = false), (retracting = null))} aria-haspopup="dialog" aria-label={recordName(t('me_correct'), r, r.title || kindName(kind))}>{t('me_correct')}</button>
+						<button class="btn sm no" onclick={() => openRetract(r.id)} aria-expanded={retracting === r.id} aria-label={recordName(t('me_retract'), r, r.title || kindName(kind))}>{t('me_retract')}</button>
 					{/if}
 				</div>
 				{#if retracting === r.id}
@@ -138,7 +139,7 @@
 						<!-- the two buttons wrap together, never one beside the box and one under it -->
 						<span class="p2row" style="flex:none;flex-wrap:nowrap">
 							<button class="btn sm" type="button" onclick={() => (retracting = null)}>{t('i2_cancel')}</button>
-							<button class="btn sm no" type="submit" disabled={busy}>{t('me_retract')}</button>
+							<button class="btn sm no" type="submit" disabled={busy} aria-label={recordName(t('me_retract'), r, r.title || kindName(kind))}>{t('me_retract')}</button>
 						</span>
 					</form>
 					{#if error}<div class="p2err" role="alert">{error}</div>{/if}

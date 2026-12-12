@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { destinations } from '#lib/logic/recordControls';
 	// The Inbox screen (v0.2): every configured source with its status, last run and errors; the
 	// quarantine of mail from senders not on the allowlist, with "release" and "release and allow
 	// sender". Held mail is never read, classified or indexed until a person releases it.
@@ -55,6 +56,10 @@
 	// Inline release form: which held message, into which profile.
 	let releasing = $state<string | null>(null);
 	let target = $state('');
+	const destination = $derived(destinations(profiles, currentProfile()?.id));
+	$effect(() => {
+		if (target && !destination.allows(target)) target = '';
+	});
 	// A held message waiting for "delete for good" (one click alone deletes nothing).
 	let deleting = $state<string | null>(null);
 
@@ -94,12 +99,13 @@
 		});
 	function startRelease(q: QuarantineOut) {
 		releasing = releasing === q.id ? null : q.id;
-		target = currentProfile()?.id ?? profiles[0]?.id ?? '';
+		target = destination.initial;
 	}
 	// A problem the server names by code reads in the reader's language; any other shows as sent.
 	const problemText = (p: { code: string; message: string }) => (t('fu_qp_' + p.code) !== 'fu_qp_' + p.code ? t('fu_qp_' + p.code) : errText(new Error(p.message)));
 	const release = (q: QuarantineOut, allow: boolean) =>
 		act(async () => {
+			if (!destination.allows(target)) return;
 			const r = await releaseQuarantined(q.id, { profile_id: target, allow_sender: allow });
 			releasing = null;
 			const sender = plain(q.sender);
@@ -305,11 +311,12 @@ Authorization: Bearer {fresh.token.slice(0, 12)}…</pre>
 									<div class="p2row" use:focusOnOpen={{ oncancel: () => (releasing = null) }}>
 										<span class="muted" style="font-size:12px">{t('fu_q_into')}</span>
 										<select class="p2in" bind:value={target} aria-label={t('fu_f_profile')}>
-											{#each profiles as p (p.id)}<option value={p.id}>{p.display_name}</option>{/each}
+											<option value="" disabled>{t('fu_f_profile_pick')}</option>
+											{#each destination.choices as p (p.id)}<option value={p.id}>{p.display_name}</option>{/each}
 										</select>
 										<!-- The safe choice is the main one: this message only. Allowing the sender reaches every future mail. -->
-										<button class="btn sm pri" disabled={busy || !target} onclick={() => release(q, false)}>{t('fu_q_once')}</button>
-										<button class="btn sm" disabled={busy || !target || q.reason === 'auth_failed'} onclick={() => release(q, true)}>{t('fu_q_allow')}</button>
+										<button class="btn sm pri" disabled={busy || !destination.allows(target)} onclick={() => release(q, false)}>{t('fu_q_once')}</button>
+										<button class="btn sm" disabled={busy || !destination.allows(target) || q.reason === 'auth_failed'} onclick={() => release(q, true)}>{t('fu_q_allow')}</button>
 										<button class="btn sm" onclick={() => (releasing = null)}>{t('i2_cancel')}</button>
 									</div>
 									{#if q.reason === 'auth_failed'}<div class="dim" style="font-size:11.5px;margin-top:4px">{t(why.key === 'fu_qr_auth_unchecked' ? 'fu_q_auth_unchecked_d' : 'fu_q_auth_no_allow')}</div>{:else}<div class="note" style="margin-top:4px;color:var(--watch)">{t('fu_q_allow_d')}</div>{/if}

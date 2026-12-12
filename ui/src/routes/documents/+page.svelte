@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { actionName, canImport, searchScope } from '#lib/logic/recordControls';
 	import { appForm } from '#lib/actions/appForm';
 	// Documents vault: every file imported for the profile, newest first, by type, with full-text search
 	// over the page text (needs read:documents_text; filenames are always searchable).
@@ -63,10 +64,11 @@
 		type = '';
 	});
 	// A viewer reads; uploading and retracting are for the roles that write.
-	const canWrite = $derived(!!prof && prof.role !== 'viewer');
+	const canWrite = $derived(canImport(prof));
 	// Not shared with you: nothing on this screen can work, so only the lock shows.
 	const denied = $derived(docs.error instanceof ApiError && docs.error.status === 403);
 	const canText = $derived(prof?.scopes.includes('read:documents_text') ?? false);
+	const search = $derived(searchScope(canText));
 	const rows = $derived(docs.data ?? []);
 	const byYear = $derived(documentYears(rows, t('i2_undated')));
 	let retractBusy = $state(false);
@@ -111,14 +113,14 @@
 	}}
 >
 	<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9aa3b2" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-	<input autocomplete="off" bind:value={q} placeholder={canText ? t('i2_docs_q') : t('i2_docs_q_name')} aria-label={t('i2_docs_q')} />
+	<input autocomplete="off" bind:value={q} placeholder={t(search.label)} aria-label={t(search.label)} aria-describedby={search.description} />
 	{#if applied}<button type="button" class="btn sm" onclick={() => { q = ''; applied = ''; }}>{t('i2_clear')}</button>{/if}
 </form>
 <div class="filters">
 	<span class="lab">{t('i2_type')}</span>
 	<button class="chip" class:on={!type} aria-pressed={!type} onclick={() => (type = '')}>{t('i2_all')}</button>
 	{#each seenTypes as ty (ty)}<button class="chip" class:on={type === ty} aria-pressed={type === ty} onclick={() => (type = ty)}>{t('i2_dt_' + ty)}</button>{/each}
-	{#if !canText}<span class="dim" style="font-size:11.5px;margin-left:8px">{t('i2_docs_notext')}</span>{/if}
+	{#if !canText}<span id={search.description} class="dim" style="font-size:11.5px;margin-left:8px">{t('i2_docs_notext')}</span>{/if}
 </div>
 
 {#if docs.error}
@@ -158,7 +160,7 @@
 								{#each flagWords(d.flags) as fw (fw)} <span class="pill p-out" title="trust: untrusted_text"><i aria-hidden="true"></i>{t('i2_flag_' + fw)}</span>{/each}
 							</td>
 							<td class="acts-cell" style="text-align:right;white-space:nowrap">
-								{#if canWrite && d.status !== 'retracted'}<button class="btn sm no" onclick={() => { retracting = retracting === d.id ? null : d.id; reason = ''; actionError = null; }} aria-expanded={retracting === d.id}>{t('i2_retract')}</button>{/if}
+								{#if canWrite && d.status !== 'retracted'}<button class="btn sm no" onclick={() => { retracting = retracting === d.id ? null : d.id; reason = ''; actionError = null; }} aria-expanded={retracting === d.id} aria-label={actionName(t('i2_retract'), plain(d.filename) || d.id.slice(0, 8), d.evidence_day)}>{t('i2_retract')}</button>{/if}
 							</td>
 						</tr>
 						{#if retracting === d.id}
@@ -168,7 +170,7 @@
 										<span class="muted" style="font-size:12px">{t('i2_retract_d')}</span>
 										<input autocomplete="off" class="p2in" style="flex:1;min-width:140px" bind:value={reason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
 										<button class="btn sm" type="button" onclick={() => (retracting = null)}>{t('i2_cancel')}</button>
-										<button class="btn sm no" type="submit" disabled={retractBusy}>{t('i2_retract')}</button>
+										<button class="btn sm no" type="submit" disabled={retractBusy} aria-label={actionName(t('i2_retract'), plain(d.filename) || d.id.slice(0, 8), d.evidence_day)}>{t('i2_retract')}</button>
 									</form>
 									{#if actionError}<div class="p2err" role="alert">{actionError}</div>{/if}
 								</td>
@@ -198,7 +200,7 @@
 		padding-top: 10px;
 	}
 	.gone td {
-		opacity: 0.55;
+		border-bottom: 1px dashed var(--line2);
 	}
 	/* width 0 with min-width 100%: the snippet takes the cell's width and never widens the table. */
 	.snip {

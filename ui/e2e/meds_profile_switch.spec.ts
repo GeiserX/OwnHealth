@@ -58,7 +58,7 @@ test('switching profile closes the open medicine forms', async ({ page }) => {
 	await expect(current.getByRole('form')).toHaveCount(0);
 
 	// "Correct" opened on Alex's medicine also stays closed after a trip to Lucía and back
-	await row.getByRole('button', { name: 'Correct', exact: true }).click();
+	await row.getByRole('button', { name: /^Correct · .+/ }).click();
 	await expect(row.getByRole('form', { name: 'Correct', exact: true })).toBeVisible();
 	await page.getByRole('button', { name: 'Lucía Rivera', exact: true }).click();
 	await expect(sub).toContainText('Lucía Rivera');

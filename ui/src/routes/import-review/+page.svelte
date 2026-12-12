@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { canImport } from '#lib/logic/recordControls';
 	// Mockup screen #import-review: inbox tiles, upload, and the split view (document page with the
 	// extracted rows boxed on the left, the rows waiting for a person on the right).
 	import '#lib/components/pages2/pages2.css';
@@ -73,11 +74,16 @@
 		inspectingTransfer = id;
 		void transfer.run(() => getImportReview(id), id);
 	}
+	const writable = $derived(canImport(prof));
 	let showUpload = $state(false);
 	// With nothing waiting for review, the page is where a file goes in: the upload panel starts open,
 	// once per profile, and the person can still close it (uploadStartsOpen).
 	const uploadDecided = new Set<string>();
 	$effect(() => {
+		if (!writable) {
+			showUpload = showShc = false;
+			return;
+		}
 		if (uploadStartsOpen(uploadDecided, prof?.slug ?? '', queue.data, queue.loading, !!page.url.searchParams.get('doc'))) showUpload = true;
 	});
 	let showShc = $state(false);
@@ -480,12 +486,17 @@
 
 <PageHeader title={t('nav_imp')} sub={t('i2_imp_sub')}>
 	{#snippet right()}
+		{#if writable}
 		<button class="btn" onclick={() => (showShc = !showShc)} aria-expanded={showShc}>{t('shc_btn')}</button>
 		<button class="btn pri" onclick={() => (showUpload = !showUpload)} aria-expanded={showUpload}>{t('i2_upload')}</button>
+		{/if}
 	{/snippet}
 </PageHeader>
+{#if prof && !writable}
+	<div class="note">{t('import_view')} <a href="/">{t('nav_dash')}</a></div>
+{/if}
 
-{#if showUpload && prof}
+{#if writable && showUpload && prof}
 	<!-- a new profile gets a new panel: no file row, job poll or upload in flight carries over to it -->
 	{#key prof.slug}
 		<UploadPanel
@@ -502,7 +513,7 @@
 	{/key}
 {/if}
 
-{#if showShc && prof}
+{#if writable && showShc && prof}
 	<!-- a new profile gets a new panel: no card or question carries over to it -->
 	{#key prof.slug}
 		<ShcPanel
