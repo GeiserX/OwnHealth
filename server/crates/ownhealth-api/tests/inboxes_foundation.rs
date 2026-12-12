@@ -129,13 +129,9 @@ async fn a_push_whose_inbox_goes_while_it_waits_answers_not_found() -> R {
     lock_set::lock_blob(&mut gate, alex, &sha, lock_set::BlobMode::Exclusive).await?;
     let key = lock_set::blob_lock_key(alex, &sha);
     let bearer = format!("Bearer {token}");
+    let headers = [("authorization", bearer.as_str())];
     let mut c = env.anon();
-    let pushing = c.send(
-        Method::POST,
-        "/api/ingest/health-auto-export",
-        Some(&body),
-        &[("authorization", &bearer)],
-    );
+    let pushing = c.send(Method::POST, "/api/ingest/health-auto-export", Some(&body), &headers);
     let deleting = async {
         let deleted = async {
             let mut waited = false;
