@@ -380,3 +380,57 @@ async fn propose_needs_write_scope_and_row_cap() -> R {
     assert_eq!(e["code"], "propose_cap");
     Ok(())
 }
+
+#[tokio::test]
+async fn visibility_review_observation_matches() -> R {
+    let w = world().await?;
+    let args = json!({"profile":"alex","kind":"observations","payload":{"doc_id":Uuid::nil(),"rows":[
+        {"name":"Colesterol LDL","value":97,"unit":"mg/dL","date":"2026-11-14","page":1}
+    ]}});
+    let restricted = w.connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    let owner = w.connect_real(&w.tok().await?).await?;
+    let base = restricted.call_tool("propose", args.clone()).await?.ok();
+    let initial = item(&w, base["data"]["proposal_id"].as_str().expect("proposal id")).await?;
+    let observation = &initial["payload"]["rows"][0]["observation"];
+    let mut conn = w.conn().await?;
+    for (group, value, expected) in [
+        ("other", "97", None),
+        ("ldl_c", "102", Some("conflict")),
+        ("ldl_c", "97", Some("duplicate")),
+    ] {
+        let o = obs(
+            "Colesterol LDL",
+            value,
+            Some("mg/dL"),
+            group,
+            Some("13457-7"),
+            "2026-11-14",
+        )
+        .sensitive("sexual_health")
+        .printed("method", observation["method"].clone());
+        let src = add_obs(&mut conn, w.pid("alex"), o, None).await?;
+        let id: Uuid = sqlx::query_scalar("select id from observation where src_id=$1")
+            .bind(src)
+            .fetch_one(&mut *conn)
+            .await?;
+        let response = restricted.call_tool("propose", args.clone()).await?.ok();
+        let stored = item(&w, response["data"]["proposal_id"].as_str().expect("proposal id")).await?;
+        for key in ["rows", "status"] {
+            assert_eq!(response["data"][key], base["data"][key]);
+        }
+        for key in ["payload", "reasons", "status"] {
+            assert_eq!(stored[key], initial[key]);
+        }
+        let allowed = owner.call_tool("propose", args.clone()).await?.ok();
+        if let Some(reason) = expected {
+            let stored = item(&w, allowed["data"]["proposal_id"].as_str().expect("proposal id")).await?;
+            assert!(
+                strs(&allowed["data"]["rows"][0]["failed"]).contains(&reason.to_string()),
+                "{allowed}"
+            );
+            assert!(strs(&stored["reasons"]).contains(&reason.to_string()));
+            assert!(stored["payload"].to_string().contains(&id.to_string()));
+        }
+    }
+    Ok(())
+}

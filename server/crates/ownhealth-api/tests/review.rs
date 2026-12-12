@@ -2169,3 +2169,247 @@ async fn staged_upload_approval_waits_for_profile_deletion_before_locking_the_it
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     Ok(())
 }
+
+async fn sam_reviews(a: &App, labs: bool) -> R {
+    let mut categories = vec!["read:summary"];
+    if labs {
+        categories.push("read:labs");
+    }
+    sqlx::query("update profile_grant set role = 'caregiver', categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(categories)
+        .execute(&a.rt.pool)
+        .await?;
+    Ok(())
+}
+
+async fn changed_labs(a: &App, who: &str, name: &str, sensitive: &[bool]) -> anyhow::Result<(Value, Uuid)> {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+    for &private in sensitive {
+        let obs = lane_i::obs(
+            a.family.profile("alex"),
+            if private { "112" } else { "97" },
+            json!({
+                "printed_name": name, "alias_group": "unknown", "loinc": null,
+                "sensitivity": if private {vec!["sexual_health"]} else {vec![]}
+            }),
+        );
+        commit_observation(
+            &mut *a.conn().await?,
+            &obs,
+            &SrcRef::New(lane_i::manual_src()),
+            CommitOptions::new("person"),
+        )
+        .await?;
+    }
+    let (s, reply) = a
+        .post(
+            who,
+            "/aliases",
+            Some(json!({"profile":"alex", "alias":name,
+        "alias_group":"ldl_c", "loinc":"13457-7"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{reply}");
+    let id =
+        sqlx::query_scalar("select id from review_item where kind='rederive_diff' order by created_at desc limit 1")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    Ok((reply["rederived"].clone(), id))
+}
+
+#[tokio::test]
+async fn visibility_review_alias_counts() -> R {
+    let a = app().await?;
+    sam_reviews(&a, true).await?;
+    assert_eq!(changed_labs(&a, "sam", "Sample mixed", &[false, true]).await?.0, 1);
+    assert_eq!(changed_labs(&a, "sam", "Sample private", &[true]).await?.0, 0);
+    sam_reviews(&a, false).await?;
+    assert_eq!(changed_labs(&a, "sam", "Sample ordinary", &[false]).await?.0, 0);
+    assert_eq!(changed_labs(&a, "alex", "Sample owner", &[false, true]).await?.0, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn visibility_review_diff_queue() -> R {
+    let a = app().await?;
+    let (_, mixed) = changed_labs(&a, "alex", "Sample mixed", &[false, true]).await?;
+    let (_, plain) = changed_labs(&a, "alex", "Sample plain", &[false]).await?;
+    let (_, private) = changed_labs(&a, "alex", "Sample private", &[true]).await?;
+    for (reader, labs, count, rows) in [("alex", true, 3, 2), ("sam", true, 2, 1), ("sam", false, 0, 0)] {
+        sam_reviews(&a, labs).await?;
+        let (s, list) = a.get(reader, "/review?profile=alex&limit=1").await?;
+        assert_eq!(s, StatusCode::OK, "{list}");
+        assert_eq!(list["open"], count);
+        assert_eq!(list["open_by_kind"]["rederive_diff"].as_i64().unwrap_or(0), count);
+        let (_, dashboard) = a
+            .get(reader, "/profiles/alex/dashboard?as_of=2026-11-07&lang=en")
+            .await?;
+        assert_eq!(dashboard["review_open"], count, "{dashboard}");
+        let (s, item) = a.get(reader, &format!("/review/{mixed}")).await?;
+        if !labs {
+            assert_eq!(s, StatusCode::NOT_FOUND);
+            assert_eq!(list["items"], json!([]));
+            assert_eq!(
+                a.post(reader, &format!("/review/{mixed}/dismiss"), None).await?.0,
+                StatusCode::NOT_FOUND
+            );
+            continue;
+        }
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(item["payload"]["rows"].as_array().map(Vec::len), Some(rows));
+        if reader == "sam" {
+            assert_eq!(list["items"][0]["id"], json!(plain));
+            let (_, page) = a.get(reader, "/review?profile=alex&limit=1&offset=1").await?;
+            assert_eq!(page["items"][0]["payload"], item["payload"]);
+            assert_eq!(
+                a.get(reader, &format!("/review/{private}")).await?.0,
+                StatusCode::NOT_FOUND
+            );
+            let (s, msg) = a.post(reader, &format!("/review/{mixed}/dismiss"), None).await?;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{msg}");
+            assert!(msg.to_string().contains("read:sensitive"));
+            assert_eq!(status_of(&a, mixed).await?, "open");
+        }
+    }
+    assert_eq!(
+        a.post("alex", &format!("/review/{mixed}/dismiss"), None).await?.0,
+        StatusCode::OK
+    );
+    sam_reviews(&a, true).await?;
+    assert_eq!(
+        a.post("sam", &format!("/review/{plain}/dismiss"), None).await?.0,
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn visibility_review_version_dependencies_and_legacy_checks() -> R {
+    let a = app().await?;
+    sam_reviews(&a, true).await?;
+    let (_, id) = changed_labs(&a, "alex", "Sample mixed", &[false, true]).await?;
+    let (_, full) = a.get("alex", &format!("/review/{id}")).await?;
+    let (_, part) = a.get("sam", &format!("/review/{id}")).await?;
+    let public = &part["payload"]["rows"][0];
+    let private = full["payload"]["rows"]
+        .as_array()
+        .expect("diff rows")
+        .iter()
+        .find(|r| *r != public)
+        .expect("second row");
+    for (old, new) in [
+        (&private["old"], &public["new"]),
+        (&public["old"], &private["new"]),
+        (&public["old"], &json!(Uuid::new_v4())),
+    ] {
+        let diff = item(
+            &a,
+            "alex",
+            "rederive_diff",
+            Some(json!({"rows":[{"old":old,"new":new,"changed":{}}]})),
+            json!({}),
+        )
+        .await?;
+        assert_eq!(a.get("sam", &format!("/review/{diff}")).await?.0, StatusCode::NOT_FOUND);
+    }
+    let reference = private["new"].as_str().expect("version id");
+    let id=create_item(&mut *a.conn().await?, &ReviewItemIn{
+        kind:"agent_proposal".into(),profile_id:Some(a.family.profile("alex")),household_id:Some(a.family.household_id),
+        reasons:vec!["duplicate".into(),"not_grounded".into()],
+        payload:json!({"kind":"observations","rows":[{"observation":{"category":"laboratory"},"checks":[
+            {"name":"duplicate","reason":"duplicate","detail":format!("the same value is already accepted as observation {reference}")},
+            {"name":"grounding","reason":"not_grounded"}]}]}),..Default::default()
+    }).await?;
+    for uri in [format!("/review/{id}"), "/review?kind=agent_proposal".into()] {
+        let (_, owner) = a.get("alex", &uri).await?;
+        assert!(owner.to_string().contains(reference));
+        let (s, v) = a.get("sam", &uri).await?;
+        assert_eq!(s, StatusCode::OK);
+        assert!(v.to_string().contains("not_grounded"));
+        assert!(
+            !v.to_string().contains(reference) && !v.to_string().contains("duplicate"),
+            "{v}"
+        );
+    }
+    Ok(())
+}
+
+async fn queued_candidate(a: &App) -> anyhow::Result<Uuid> {
+    use ownhealth_core::review::{self, CandidateIn};
+    let mut tx = a.rt.pool.begin().await?;
+    let (doc, boxes) = lab_document(&mut tx, a, "alex").await?;
+    let run = review::create_extraction_run(&mut tx, doc, "rules:test", "1", b"x", None, None).await?;
+    let result = review::submit_candidate(
+        &mut tx,
+        run,
+        &CandidateIn {
+            page_no: 1,
+            bbox: boxes[0],
+            cells: json!({}),
+            row_conf: 0.5,
+            observation: lane_i::obs(a.family.profile("alex"), "97", json!({})),
+            checks: vec![],
+        },
+        "rules_text",
+        "matched",
+        0.95,
+        false,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(result.review_item_id.expect("queued"))
+}
+
+async fn candidate_state(a: &App, id: Uuid, expected: (&str, &str)) -> R {
+    let (status, state): (String, String) = sqlx::query_as(
+        "select r.status,c.state from review_item r join candidate_row c on c.id=r.candidate_row_id where r.id=$1",
+    )
+    .bind(id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!((status.as_str(), state.as_str()), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn visibility_review_candidate_decisions() -> R {
+    let a = app().await?;
+    let id = queued_candidate(&a).await?;
+    let (s, v) = a.post("alex", &format!("/review/{id}/dismiss"), None).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v.to_string().contains("reject"));
+    candidate_state(&a, id, ("open", "in_review")).await?;
+    for (action, status, state) in [
+        ("reject", "rejected", "rejected"),
+        ("reopen", "open", "in_review"),
+        ("accept", "accepted", "confirmed"),
+    ] {
+        let (s, v) = a
+            .post(
+                "alex",
+                &format!("/review/{id}/{action}"),
+                Some(json!({"reason":"misread"})),
+            )
+            .await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        candidate_state(&a, id, (status, state)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn visibility_review_stranded_candidate() -> R {
+    let a = app().await?;
+    let id = queued_candidate(&a).await?;
+    sqlx::query("update review_item set status='dismissed' where id=$1")
+        .bind(id)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, v) = a.post("alex", &format!("/review/{id}/reopen"), None).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    candidate_state(&a, id, ("open", "in_review")).await?;
+    Ok(())
+}
