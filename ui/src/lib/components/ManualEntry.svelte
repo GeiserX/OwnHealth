@@ -362,7 +362,7 @@
 					{/each}
 				</select>
 			</label>
-			{#if identityFor === val('name') && f.medicine_identity === 'replace'}<label>{t('med_new_id')}<input class="p2in" required bind:value={f.ingredient} /></label>{/if}
+			{#if identityFor === val('name') && f.medicine_identity === 'replace'}<label>{t('med_new_id')}<input autocomplete="off" class="p2in" required bind:value={f.ingredient} /></label>{/if}
 		{/if}
 	{/if}
 	{#if visit && !visit.dateOnly && correcting}

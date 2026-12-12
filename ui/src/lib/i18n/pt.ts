@@ -3,7 +3,7 @@ import type { Table } from './langs.ts';
 
 export const pt: Table = {
 	// ---- Care plans ----
-	clock_repeat: "Esta hora repete-se. Escolha o desvio em relação a UTC.",
+	clock_repeat: "Esta hora repete-se. Escolhe o desvio em relação a UTC.",
 	med_identity: "O nome do medicamento mudou. O que fazer com a substância ativa e os códigos anteriores?",
 	med_remove_id: "Remover substância ativa e códigos",
 	med_keep_id: "Manter substância ativa e códigos",
