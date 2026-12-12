@@ -7,7 +7,7 @@
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import { body, draftOf, errorField, fieldKey, missing, optionKey, type KindUi, type LinkOption } from './kinds';
+	import { body, draftOf, errorField, fieldKey, missing, optionKey, type FieldUi, type KindUi, type LinkOption } from './kinds';
 
 	let {
 		profile, spec, row, retracting, canChangeLink, targets, loadingLinks, busy = $bindable(),
@@ -35,6 +35,13 @@
 	let error = $state<string | null>(null);
 	let stale = $state(false);
 	const id = (name: string) => `hl-${spec.kind}-${name}`;
+
+	function inputType(field: FieldUi) {
+		if (field.dateField) return 'time';
+		if (field.type === 'datetime') return 'datetime-local';
+		if (field.type === 'date') return 'date';
+		return field.type === 'number' || field.type === 'int' ? 'number' : 'text';
+	}
 
 	async function submit(event: SubmitEvent) {
 		event.preventDefault();
@@ -122,7 +129,7 @@
 								id={id(field.name)}
 								class="p2in"
 								autocomplete="off"
-								type={field.dateField ? 'time' : field.type === 'datetime' ? 'datetime-local' : field.type === 'date' ? 'date' : field.type === 'number' || field.type === 'int' ? 'number' : 'text'}
+								type={inputType(field)}
 								step={field.type === 'number' ? 'any' : field.type === 'int' ? 1 : undefined}
 								min={field.type === 'number' ? 0 : field.min}
 								max={field.type === 'int' ? field.max : undefined}

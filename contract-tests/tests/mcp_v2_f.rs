@@ -9,7 +9,7 @@ use serde_json::json;
 const FROM: &str = "2026-08-10";
 const TO: &str = "2026-11-07";
 
-const KINDS: [&str; 8] = [
+const KINDS: [&str; 9] = [
     "condition",
     "document",
     "imaging",
@@ -17,6 +17,7 @@ const KINDS: [&str; 8] = [
     "lab",
     "medication",
     "procedure",
+    "symptom_episode",
     "visit",
 ];
 
@@ -99,6 +100,11 @@ async fn v2_timeline_projects_the_record_with_sources_and_pages() -> anyhow::Res
         if reply.sc["budget"]["truncated"] == false {
             assert_eq!(got, same_day);
         }
+
+        let symptoms = mcp
+            .ok("get_timeline", json!({"profile": "alex", "kinds": ["symptom_episode"]}))
+            .await?;
+        assert!(events(&symptoms)?.iter().all(|row| row["kind"] == "symptom_episode"));
 
         // one kind only
         let labs = mcp

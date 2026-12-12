@@ -200,14 +200,16 @@ async fn symptom_episodes_use_condition_handles_and_review_each_change() -> R {
         "condition",
         json!({"profile_id": w.pid("alex"), "text": "Synthetic condition", "sensitivity": ["mental_health"]}),
     )?;
+    let mut conn = w.conn().await?;
     let condition_id = add_record(
-        &mut *w.conn().await?,
+        &mut conn,
         &condition,
         &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
         RecordOptions::new("person"),
     )
     .await?
     .id;
+    drop(conn);
     let conditions = mcp.call("list_records", json!({"profile":"alex", "kind":"condition"})).await?.ok();
     let handle = conditions["data"]["records"].as_array().context("conditions")?.iter()
         .find(|row| row["fields"]["text"]["text"] == "Synthetic condition").context("condition")?["id"].clone();
