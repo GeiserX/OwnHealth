@@ -515,7 +515,7 @@ export const pt: Table = {
 	i2_kind_document_identity: "De quem é este documento?",
 	rv_member: "Familiar",
 	rv_edge: "Parentesco",
-	rv_no_preview: "Não é possível verificar o registo. Abra a origem antes de decidir.",
+	rv_no_preview: "Não é possível verificar o registo. Abre a origem antes de decidir.",
 	rv_no_projection: "O ficheiro foi guardado. Esta entrada não pode ser importada. Se a ignorar, o ficheiro permanece em Documentos.",
 	rv_assign: "Mover e voltar a importar para {name}",
 	rv_keep: "Manter original",
