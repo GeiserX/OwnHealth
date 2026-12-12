@@ -288,6 +288,7 @@ pub async fn build_dashboard(
     pack: &Pack,
     lang: &str,
     scopes: &Scopes,
+    audience: &ownhealth_core::visibility::Audience,
 ) -> Result<Value> {
     let lang = ownhealth_core::langs::lang_or_default(lang);
     let as_of = ev.as_of;
@@ -479,7 +480,7 @@ pub async fn build_dashboard(
     // the Due card shows these and keeps a `due` row only when no item here has its rule
     // `prevention_withheld` names the scopes the card lacks, so an empty card is not read as nothing due
     let (prevention_due, prevention_withheld) = if scopes.contains("read:records") {
-        let doc = crate::prevention::from_evaluation(&mut *conn, ev, body, pack).await?;
+        let doc = crate::prevention::from_evaluation(&mut *conn, ev, body, pack, audience).await?;
         let mut shown = crate::prevention::render(&doc, pack, lang, scopes)?;
         (shown["items"].take(), shown["withheld_scopes"].take())
     } else {

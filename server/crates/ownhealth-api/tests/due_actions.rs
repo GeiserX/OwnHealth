@@ -202,9 +202,16 @@ async fn a_dismissal_needs_a_reason_and_hides_the_item_from_the_status_too() -> 
     let pack = ownhealth_rules::load_pack()?;
     let mut c = a.db.pool.acquire().await?;
     let body = ownhealth_rules::build_state(&mut c, pid, today, None).await?;
-    let open = ownhealth_rules::prevention::status_section(&mut c, pid, today, &body, &pack, &all_scopes())
-        .await?
-        .unwrap_or_default();
+    let open = ownhealth_rules::prevention::status_section(
+        &mut c,
+        pid,
+        today,
+        &body,
+        &pack,
+        &ownhealth_core::visibility::Audience::of_scopes(&all_scopes()),
+    )
+    .await?
+    .unwrap_or_default();
     assert!(open.get("due_hidden").is_none(), "{open}");
 
     let (s, v) = decide(
@@ -223,9 +230,16 @@ async fn a_dismissal_needs_a_reason_and_hides_the_item_from_the_status_too() -> 
     assert_eq!(h["decision"]["reason"], "Done abroad in 2025");
     assert!(h["title"].is_string(), "{h}");
 
-    let now = ownhealth_rules::prevention::status_section(&mut c, pid, today, &body, &pack, &all_scopes())
-        .await?
-        .unwrap_or_default();
+    let now = ownhealth_rules::prevention::status_section(
+        &mut c,
+        pid,
+        today,
+        &body,
+        &pack,
+        &ownhealth_core::visibility::Audience::of_scopes(&all_scopes()),
+    )
+    .await?
+    .unwrap_or_default();
     assert_eq!(now["due_hidden"], 1, "{now}");
     assert_eq!(now["due_total"].as_u64(), open["due_total"].as_u64().map(|n| n - 1));
     assert!(!now.to_string().contains(KEY), "{now}");

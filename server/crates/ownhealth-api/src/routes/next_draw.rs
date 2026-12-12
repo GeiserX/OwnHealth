@@ -25,6 +25,7 @@ use chrono::NaiveDate;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, today_utc};
 use ownhealth_core::audit::write_audit;
+use ownhealth_core::visibility::Audience;
 use ownhealth_rules::next_draw;
 use serde_json::Value;
 
@@ -53,7 +54,7 @@ async fn rendered(
     } else {
         perm
     };
-    let plan = next_draw::build_for(&mut *tx, perm.profile.id, as_of, perm.read_scopes()).await?;
+    let plan = next_draw::build_for(&mut *tx, perm.profile.id, as_of, &Audience::of(&perm)).await?;
     let pack = ownhealth_rules::load_pack().map_err(ownhealth_core::Error::from)?;
     Ok((next_draw::render(&plan, &pack, lang)?, perm))
 }

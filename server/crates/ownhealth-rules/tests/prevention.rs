@@ -724,9 +724,16 @@ async fn the_status_section_sends_no_window_start_as_a_due_date() -> R {
     let pack = load_pack()?;
     let carmen = s.pid("carmen");
     let body = build_state(&mut tx, carmen, as_of(), None).await?;
-    let sec = prevention::status_section(&mut tx, carmen, as_of(), &body, &pack, &all_scopes())
-        .await?
-        .unwrap_or_default();
+    let sec = prevention::status_section(
+        &mut tx,
+        carmen,
+        as_of(),
+        &body,
+        &pack,
+        &ownhealth_core::visibility::Audience::of_scopes(&all_scopes()),
+    )
+    .await?
+    .unwrap_or_default();
     assert!(sec["due_total"].as_u64().unwrap_or(0) >= 6, "{sec}");
     assert!(sec.get("total").is_none(), "{sec}");
     let items = sec["items"].as_array().cloned().unwrap_or_default();

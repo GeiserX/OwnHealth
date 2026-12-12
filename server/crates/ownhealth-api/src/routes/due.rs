@@ -11,7 +11,7 @@
 //!
 //! Every item is a record, so a caller without read:records gets an empty list, and an item a lab
 //! value shows also needs read:labs. What the scopes leave out is counted in `withheld`. The
-//! `prevention_hash` covers the whole document and is the same for every caller and language; a
+//! `prevention_hash` covers the document built with this reader's evidence, in any language. A
 //! caller without read:records gets none (the audit row keeps it).
 //!
 //! A decision is `snooze` (until a date, shown again the day after), `dismiss` (a reason is required)
@@ -35,6 +35,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, today_utc};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::provenance::{SrcIn, create_src};
+use ownhealth_core::visibility::Audience;
 use ownhealth_rules::prevention::{self, EVIDENCE_TABLES};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -61,8 +62,13 @@ pub async fn due(
     let perm = Caller(principal.clone())
         .require(&mut tx, p, Some("read:summary"), None)
         .await?;
-    let doc =
-        ownhealth_rules::prevention::build_document(&mut tx, perm.profile.id, as_of.unwrap_or_else(today_utc)).await?;
+    let doc = prevention::build_for(
+        &mut tx,
+        perm.profile.id,
+        as_of.unwrap_or_else(today_utc),
+        &Audience::of(&perm),
+    )
+    .await?;
     let mut e = event(principal, perm.profile.id, "GET /api/profiles/{p}/due");
     e.resource_type = Some("prevention".into());
     e.resource_ids = Some(vec![doc["prevention_hash"].as_str().unwrap_or_default().to_string()]);
@@ -75,8 +81,7 @@ pub async fn due(
             .await?;
     tx.commit().await?;
     let pack = ownhealth_rules::load_pack().map_err(ownhealth_core::Error::from)?;
-    let mut out =
-        ownhealth_rules::prevention::render(&doc, &pack, lang.unwrap_or(&principal.lang), perm.read_scopes())?;
+    let mut out = ownhealth_rules::prevention::render(&doc, &pack, lang.unwrap_or(&principal.lang), &perm.scopes)?;
     let reasons: HashMap<String, Option<String>> = reasons.into_iter().collect();
     for list in ["items", "hidden"] {
         for it in out.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
@@ -208,12 +213,12 @@ fn evidence_of(body: &Map<String, Value>) -> Result<(String, Uuid), ApiError> {
 /// Whether the profile's document today lists the item (shown or hidden) and the caller may see it:
 /// a lab gap the caller's scopes withhold is unknown to them, so they can neither learn of it nor
 /// hide it.
-async fn known_item(conn: &mut PgConnection, perm: &Permission, key: &str) -> Result<bool, ApiError> {
-    let doc = prevention::build_document(conn, perm.profile.id, today_utc()).await?;
+async fn known_item(conn: &mut PgConnection, pid: Uuid, key: &str, audience: &Audience) -> Result<bool, ApiError> {
+    let doc = prevention::build_for(conn, pid, today_utc(), audience).await?;
     Ok(["items", "hidden"].iter().any(|l| {
         doc[*l].as_array().is_some_and(|a| {
             a.iter()
-                .any(|i| i["key"].as_str() == Some(key) && prevention::visible(i, &perm.scopes))
+                .any(|i| i["key"].as_str() == Some(key) && prevention::visible(i, audience))
         })
     }))
 }
@@ -269,15 +274,16 @@ async fn decide(
     };
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), Some("write")).await?;
+    let audience = Audience::of(&perm.own_only());
     let pid = perm.profile.id;
-    if !known_item(&mut tx, &perm.own_only(), &key).await? {
+    if !known_item(&mut tx, pid, &key, &audience).await? {
         return Err(unknown_item());
     }
     if let Some((table, id)) = &evidence {
-        let Some(found) = prevention::evidence(&mut tx, pid, table, *id).await? else {
+        let Some(found) = prevention::evidence(&mut tx, pid, table, *id, &audience).await? else {
             return Err(bad_input(
                 "evidence_refused",
-                "The evidence is not a current, non-sensitive record or an active document of this profile.",
+                "For evidence.id, choose a current non-sensitive record or an active medical document you can read on this profile.",
             ));
         };
         // an undated record proves nothing on any day, and a later one not yet (a document gap takes
@@ -349,7 +355,7 @@ async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(S
             // never-measured item the profile really has reaches it, so a made-up `never:` key
             // cannot retract the decision of another row.
             None => match prevention::never_rule(&key) {
-                Some(rule) if known_item(&mut tx, &perm.own_only(), &key).await? => {
+                Some(rule) if known_item(&mut tx, perm.profile.id, &key, &Audience::of(&perm.own_only())).await? => {
                     current_decision(&mut tx, perm.profile.id, rule).await?
                 }
                 _ => None,

@@ -85,8 +85,15 @@ async fn status_for_five_years_of_labs_is_under_300ms_p95() -> anyhow::Result<()
         let body = build_state(&mut conn, pid, as_of, None).await?;
         render(&body, "es", "as_reported", "pseudonymous", None)?;
         // the status's due section (screenings and vaccines) is part of the same call
-        let due =
-            ownhealth_rules::prevention::status_section(&mut conn, pid, as_of, &body, &pack, &all_scopes()).await?;
+        let due = ownhealth_rules::prevention::status_section(
+            &mut conn,
+            pid,
+            as_of,
+            &body,
+            &pack,
+            &ownhealth_core::visibility::Audience::of_scopes(&all_scopes()),
+        )
+        .await?;
         assert!(due.is_some(), "the profile must exercise the prevention rows");
         times.push(t.elapsed().as_secs_f64() * 1000.0);
     }

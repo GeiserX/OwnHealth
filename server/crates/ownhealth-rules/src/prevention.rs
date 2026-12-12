@@ -21,9 +21,8 @@
 //!   evidence the pack already checks;
 //! - the record's document gaps (`crate::gaps`): key = `gap:<gap key>`, kind `document_request`.
 //!
-//! The document holds codes, dates and ids only: language and the caller are not inputs, so the
-//! hash is the same for every token. `render` adds the words in one language and drops what the
-//! caller's scopes do not cover.
+//! The document holds codes, dates and ids only. Document evidence and gaps are computed for this
+//! reader before hashing. `render` adds the words in one language and applies the item scopes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -33,6 +32,7 @@ use chrono::{Datelike, Months, NaiveDate};
 use ownhealth_core::Result;
 use ownhealth_core::access::Scopes;
 use ownhealth_core::canonical::canonical_json;
+use ownhealth_core::visibility::{Audience, Domain};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -876,22 +876,35 @@ impl Evidence {
     }
 }
 
+/// One document rule for Done, dated gap boundaries and reports that close visits. A raw
+/// activity export is never a medical record, even for someone who can read wearables.
+pub(crate) fn evidence_document_sql(audience: &Audience) -> String {
+    if !audience.has(Domain::Records) {
+        return "false".into();
+    }
+    format!(
+        "({} and {})",
+        ownhealth_core::documents::record_document_sql("d"),
+        audience.document_sql("d")
+    )
+}
+
 /// The evidence a `done` decision points at, when it still holds: a record of this profile that is
 /// current now (following its corrections to the version that replaced it) and not tagged sensitive,
-/// or an active document of this profile's record (not a wearables export). None when it was
-/// retracted, never existed, belongs to another profile or is sensitive.
+/// or an active document of this profile that this reader can cite. A hidden document behaves
+/// like missing evidence, without changing the decision for other readers.
 pub async fn evidence(
     conn: &mut PgConnection,
     profile_id: uuid::Uuid,
     table: &str,
     id: uuid::Uuid,
+    audience: &Audience,
 ) -> Result<Option<Evidence>> {
     let found: Option<(Option<NaiveDate>, Option<String>, Option<NaiveDate>)> = if table == "document" {
-        // a wearables export is no record: a run is evidence of nothing here
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select coalesce(d.collected_at, d.reported_at)::date, null::text, (d.created_at at time zone 'UTC')::date \
              from document d where d.id = $1 and d.profile_id = $2 and d.status = 'active' and {}",
-            ownhealth_core::documents::record_document_sql("d")
+            evidence_document_sql(audience)
         )))
         .bind(id)
         .bind(profile_id)
@@ -954,6 +967,7 @@ type DecisionRow = (
 async fn person_inputs(
     conn: &mut PgConnection,
     profile_id: uuid::Uuid,
+    audience: &Audience,
 ) -> Result<(HashMap<String, String>, BTreeMap<String, Decision>)> {
     let answers: Vec<(String, String)> =
         sqlx::query_as("select key, value from prevention_answer where profile_id = $1 and status = 'current'")
@@ -970,8 +984,8 @@ async fn person_inputs(
     let mut decisions = BTreeMap::new();
     for (key, kind, until, table, record, document) in rows {
         let found = match (table, record, document) {
-            (Some(t), Some(id), _) => evidence(&mut *conn, profile_id, &t, id).await?,
-            (_, _, Some(id)) => evidence(&mut *conn, profile_id, "document", id).await?,
+            (Some(t), Some(id), _) => evidence(&mut *conn, profile_id, &t, id, audience).await?,
+            (_, _, Some(id)) => evidence(&mut *conn, profile_id, "document", id, audience).await?,
             _ => None,
         }
         .map(|mut e| {
@@ -1068,8 +1082,9 @@ pub async fn decided(
     items: Vec<Value>,
     prefix: &str,
     as_of: NaiveDate,
+    audience: &Audience,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
-    let (_, decisions) = person_inputs(conn, profile_id).await?;
+    let (_, decisions) = person_inputs(conn, profile_id, audience).await?;
     let mine: BTreeMap<String, Decision> = decisions
         .into_iter()
         .filter_map(|(k, d)| k.strip_prefix(prefix).map(|k| (k.to_string(), d)))
@@ -1186,8 +1201,14 @@ pub fn prevention_hash(doc: &Value) -> Result<String> {
 }
 
 /// The document for one evaluation (the dashboard already holds one) and its state body.
-pub async fn from_evaluation(conn: &mut PgConnection, ev: &Evaluation, body: &Value, pack: &Pack) -> Result<Value> {
-    document(conn, &ev.profile, ev.as_of, body, pack).await
+pub async fn from_evaluation(
+    conn: &mut PgConnection,
+    ev: &Evaluation,
+    body: &Value,
+    pack: &Pack,
+    audience: &Audience,
+) -> Result<Value> {
+    document(conn, &ev.profile, ev.as_of, body, pack, audience).await
 }
 
 /// The document of one profile on one day, given its state body (for the pack's lab gaps).
@@ -1197,13 +1218,14 @@ pub async fn document(
     as_of: NaiveDate,
     body: &Value,
     pack: &Pack,
+    audience: &Audience,
 ) -> Result<Value> {
     let prev = load(pack)?;
     let country = profile.country.as_deref().filter(|c| !c.is_empty());
     let rules = country.and_then(|c| prev.countries.get(c));
     let mut items = Vec::new();
     let mut unmatched = Vec::new();
-    let (answers, decisions) = person_inputs(&mut *conn, profile.id).await?;
+    let (answers, decisions) = person_inputs(&mut *conn, profile.id, audience).await?;
     if let Some(rules) = rules {
         let (facts, unknown) = facts(&mut *conn, profile.id, as_of, prev).await?;
         unmatched = unknown;
@@ -1285,7 +1307,7 @@ pub async fn document(
         items.push(it);
     }
     // the record's document gaps are reminders too (`gap:<key>`)
-    let gaps = crate::gaps::document(&mut *conn, profile, as_of).await?;
+    let gaps = crate::gaps::document(&mut *conn, profile, as_of, audience).await?;
     items.extend(crate::gaps::due_items(&gaps));
     let rank = |v: &Value| {
         let s = v.get("status").and_then(Value::as_str).unwrap_or_default();
@@ -1331,26 +1353,42 @@ pub async fn document(
     Ok(doc)
 }
 
-/// The document for one profile on one day.
+/// Unrestricted fixture document. Caller-facing reads use [`build_for`].
 pub async fn build_document(conn: &mut PgConnection, profile_id: uuid::Uuid, as_of: NaiveDate) -> Result<Value> {
+    build_for(
+        conn,
+        profile_id,
+        as_of,
+        &Audience::of_scopes(&ownhealth_core::access::all_scopes()),
+    )
+    .await
+}
+
+/// Rebuild for the same audience that will read the result.
+pub async fn build_for(
+    conn: &mut PgConnection,
+    profile_id: uuid::Uuid,
+    as_of: NaiveDate,
+    audience: &Audience,
+) -> Result<Value> {
     let (body, ev) = crate::build_with_evaluation(&mut *conn, profile_id, as_of, None).await?;
     let pack = crate::load_pack()?;
-    from_evaluation(conn, &ev, &body, &pack).await
+    from_evaluation(conn, &ev, &body, &pack, audience).await
 }
 
 /// Whether the caller may see one item: every item is a record (read:records), and one that a lab
 /// value shows also needs read:labs.
-pub fn visible(item: &Value, scopes: &Scopes) -> bool {
-    needs(item, scopes).is_empty()
+pub fn visible(item: &Value, audience: &Audience) -> bool {
+    needs(item, audience).is_empty()
 }
 
 /// The scopes the caller lacks to see one item.
-pub fn needs(item: &Value, scopes: &Scopes) -> Vec<&'static str> {
+pub fn needs(item: &Value, audience: &Audience) -> Vec<&'static str> {
     let mut out = Vec::new();
-    if !scopes.contains("read:records") {
+    if !audience.has(Domain::Records) {
         out.push("read:records");
     }
-    if item.get("labs") == Some(&Value::Bool(true)) && !scopes.contains("read:labs") {
+    if item.get("labs") == Some(&Value::Bool(true)) && !audience.has(Domain::Labs) {
         out.push("read:labs");
     }
     out
@@ -1372,6 +1410,7 @@ fn pick(v: Option<&Value>, lang: &str) -> Option<String> {
 /// records it. Items the scopes do not cover are left out, counted in `withheld`, and the scopes they
 /// need are named in `withheld_scopes`. Without read:records `prevention_hash` is left out too.
 pub fn render(doc: &Value, pack: &Pack, lang: &str, scopes: &Scopes) -> Result<Value> {
+    let audience = Audience::of_scopes(scopes);
     let prev = load(pack)?;
     let lang = ownhealth_core::langs::lang_or_default(lang);
     let rules = doc
@@ -1394,9 +1433,10 @@ pub fn render(doc: &Value, pack: &Pack, lang: &str, scopes: &Scopes) -> Result<V
     for list in ["items", "hidden"] {
         let mut items = Vec::new();
         for it in doc.get(list).and_then(Value::as_array).into_iter().flatten() {
-            if !visible(it, scopes) {
+            let missing = needs(it, &audience);
+            if !missing.is_empty() {
                 withheld += 1;
-                for s in needs(it, scopes) {
+                for s in missing {
                     if !lacking.contains(&s) {
                         lacking.push(s);
                     }
@@ -1478,7 +1518,7 @@ pub fn render(doc: &Value, pack: &Pack, lang: &str, scopes: &Scopes) -> Result<V
     // the hash covers immunizations, procedures, encounters and the person's decisions and answers,
     // which the state body does not hold: without read:records the same hash twice would still say
     // whether one of them changed. (A lab change shows in the state_hash every token gets already.)
-    if !scopes.contains("read:records") {
+    if !audience.has(Domain::Records) {
         whole.shift_remove("unmatched");
         whole.shift_remove("prevention_hash");
     }
@@ -1508,18 +1548,18 @@ pub async fn status_section(
     as_of: NaiveDate,
     body: &Value,
     pack: &Pack,
-    scopes: &Scopes,
+    audience: &Audience,
 ) -> Result<Option<Value>> {
     let Some(profile) = ownhealth_core::access::get_profile(&mut *conn, profile_id).await? else {
         return Ok(None);
     };
-    let doc = document(conn, &profile, as_of, body, pack).await?;
+    let doc = document(conn, &profile, as_of, body, pack, audience).await?;
     let open_in = |list: &str| -> Vec<Value> {
         doc[list]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|i| i["area"] != "lab" && i["area"] != "document" && visible(i, scopes))
+            .filter(|i| i["area"] != "lab" && i["area"] != "document" && visible(i, audience))
             .filter(|i| i["status"].as_str().is_some_and(|s| OPEN.contains(&s)))
             .cloned()
             .collect()

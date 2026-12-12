@@ -1,0 +1,1 @@
+- **Due and record gaps respect document access.** Only reports you can read count as evidence, set the dates of a gap or close a visit request. If access changes, the original decision stays available to people who can still read its evidence.

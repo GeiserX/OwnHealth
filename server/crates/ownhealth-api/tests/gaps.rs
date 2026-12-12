@@ -410,7 +410,15 @@ async fn records_status(a: &App) -> anyhow::Result<Option<Value>> {
     let body = ownhealth_rules::build_state(&mut c, pid, today, None).await?;
     let pack = ownhealth_rules::load_pack()?;
     let scopes = ownhealth_core::access::scope_set(["read:summary", "read:records"]);
-    Ok(ownhealth_rules::prevention::status_section(&mut c, pid, today, &body, &pack, &scopes).await?)
+    Ok(ownhealth_rules::prevention::status_section(
+        &mut c,
+        pid,
+        today,
+        &body,
+        &pack,
+        &ownhealth_core::visibility::Audience::of_scopes(&scopes),
+    )
+    .await?)
 }
 
 #[tokio::test]

@@ -150,6 +150,7 @@ async fn a_caregiver_without_read_records_sees_only_the_lab_range_lines() -> R {
         .await?;
     let (st, locked) = json(&app, "/api/profiles/carmen/next-draw?as_of=2026-11-07&lang=en").await?;
     assert_eq!(st, StatusCode::OK, "{locked}");
+    assert!(locked["prevention_hash"].is_null(), "{locked}");
     let got = groups(&locked);
     assert!(!got.is_empty() && got.iter().all(|(_, k)| k == "lab_range"), "{got:?}");
     assert_eq!(locked["count"], got.len(), "{locked:#}");

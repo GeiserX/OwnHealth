@@ -49,6 +49,10 @@ pub const DECLARED: &[Surface] = &[
     s("GET /tokens", OwnAccount),
     s("POST /tokens", OwnAccount),
     s("DELETE /tokens/{token_id}", OwnAccount),
+    s("GET /profiles/{p}/due", Audience),
+    s("POST /profiles/{p}/due/{item_key}/decision", Audience),
+    s("GET /profiles/{p}/gaps", Audience),
+    s("GET /profiles/{p}/gaps/{key}/letter.pdf", Audience),
 ];
 
 /// Outputs that still decide visibility in their own code. Only shrinks.
@@ -187,9 +191,7 @@ pub const UNCONVERTED: &[&str] = &[
     "POST /profiles/{p}/directives/{directive_id}/retract",
     "GET /profiles/{p}/documents",
     "GET /profiles/{p}/drug-check",
-    "GET /profiles/{p}/due",
     "DELETE /profiles/{p}/due/{item_key}/decision",
-    "POST /profiles/{p}/due/{item_key}/decision",
     "POST /profiles/{p}/export",
     "GET /profiles/{p}/family",
     "POST /profiles/{p}/family",
@@ -209,8 +211,6 @@ pub const UNCONVERTED: &[&str] = &[
     "POST /profiles/{p}/family/{id}/descendants",
     "POST /profiles/{p}/family/{id}/documents",
     "GET /profiles/{p}/family/{id}/documents/{doc}",
-    "GET /profiles/{p}/gaps",
-    "GET /profiles/{p}/gaps/{key}/letter.pdf",
     "GET /profiles/{p}/genome",
     "POST /profiles/{p}/genome/consent",
     "GET /profiles/{p}/genome/events",

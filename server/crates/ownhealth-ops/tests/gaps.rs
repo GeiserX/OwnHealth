@@ -9,6 +9,7 @@ use chrono::NaiveDate;
 use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::demo::{DemoContext, as_of, create_rivera_family};
 use ownhealth_core::testing::TestDb;
+use ownhealth_core::visibility::Audience;
 use ownhealth_rules::{gaps, prevention};
 use serde_json::Value;
 use uuid::Uuid;
@@ -254,8 +255,7 @@ async fn a_gap_is_a_due_item_that_a_snooze_or_done_hides() -> R {
     Ok(())
 }
 
-/// A sensitive document clears no gap: the gaps document is the same for every caller, so a visit
-/// gap that vanished would tell a caller without read:sensitive that the document exists.
+/// A report with a sensitive source can only clear the visit for someone who may read it.
 #[tokio::test]
 async fn a_sensitive_report_from_the_provider_does_not_clear_the_visit_gap() -> R {
     let d = demo().await?;
@@ -275,9 +275,24 @@ async fn a_sensitive_report_from_the_provider_does_not_clear_the_visit_gap() -> 
         ownhealth_core::records::RecordOptions::new("person"),
     )
     .await?;
-    drop(c);
-    let doc = gaps_of(&d).await?;
+    let profile = ownhealth_core::access::get_profile(&mut c, d.alex)
+        .await?
+        .expect("profile");
+    let reader = Audience::of_scopes(&ownhealth_core::access::scope_set(["read:records"]));
+    let doc = gaps::document(&mut c, &profile, as_of(), &reader).await?;
     assert_eq!(doc["items"][0]["rule"], "visit_without_report", "{doc:#}");
+    let full = gaps::document(
+        &mut c,
+        &profile,
+        as_of(),
+        &Audience::of_scopes(&ownhealth_core::access::all_scopes()),
+    )
+    .await?;
+    assert!(
+        full["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|i| i["rule"] != "visit_without_report"))
+    );
     Ok(())
 }
 
@@ -304,7 +319,14 @@ async fn an_undated_upload_marks_a_visit_gap_done() -> R {
     // only a document gap takes the upload day: a screening still needs the day the document shows
     let e = {
         let mut c = d.db.pool.acquire().await?;
-        prevention::evidence(&mut c, d.alex, "document", undated).await?
+        prevention::evidence(
+            &mut c,
+            d.alex,
+            "document",
+            undated,
+            &Audience::of_scopes(&ownhealth_core::access::all_scopes()),
+        )
+        .await?
     };
     let e = e.ok_or_else(|| anyhow::anyhow!("no evidence"))?;
     assert_eq!(e.day, None);
@@ -324,7 +346,7 @@ async fn status_due(d: &Demo) -> anyhow::Result<Option<Value>> {
         as_of(),
         &body,
         &pack,
-        &ownhealth_core::access::all_scopes(),
+        &Audience::of_scopes(&ownhealth_core::access::all_scopes()),
     )
     .await?;
     let text = sec.as_ref().map(Value::to_string).unwrap_or_default();
@@ -343,7 +365,15 @@ async fn the_status_page_spends_nothing_on_document_requests() -> R {
         .ok_or_else(|| anyhow::anyhow!("no alex"))?;
     let body = ownhealth_rules::build_state(&mut c, d.alex, as_of(), None).await?;
     let pack = ownhealth_rules::load_pack()?;
-    let doc = prevention::document(&mut c, &alex, as_of(), &body, &pack).await?;
+    let doc = prevention::document(
+        &mut c,
+        &alex,
+        as_of(),
+        &body,
+        &pack,
+        &Audience::of_scopes(&ownhealth_core::access::all_scopes()),
+    )
+    .await?;
     drop(c);
     let requests = doc["items"]
         .as_array()

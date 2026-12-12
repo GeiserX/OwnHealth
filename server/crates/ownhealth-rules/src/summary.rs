@@ -927,9 +927,13 @@ pub async fn read_for(
     }
     let mut due = Vec::new();
     if records_ok && !slots.due.is_empty() {
-        let doc = crate::prevention::from_evaluation(&mut *conn, &ev, &body, &pack).await?;
+        // The sheet omits sensitive records even when the viewer can open them.
+        let mut due_scopes = scopes.clone();
+        due_scopes.remove("read:sensitive");
+        let audience = ownhealth_core::visibility::Audience::of_scopes(&due_scopes);
+        let doc = crate::prevention::from_evaluation(&mut *conn, &ev, &body, &pack, &audience).await?;
         due = due_rows(
-            &crate::prevention::render(&doc, &pack, lang, scopes)?,
+            &crate::prevention::render(&doc, &pack, lang, &due_scopes)?,
             &slots.due,
             &l,
             &pack.version,

@@ -289,9 +289,29 @@ pub async fn dashboard(
     lang: &str,
     scopes: &Scopes,
 ) -> Result<Value> {
+    dashboard_for(
+        conn,
+        profile_id,
+        as_of,
+        lang,
+        scopes,
+        &ownhealth_core::visibility::Audience::of_scopes(scopes),
+    )
+    .await
+}
+
+/// Preserve the permission source for sensitive documents when emergency access adds scopes.
+pub async fn dashboard_for(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    lang: &str,
+    scopes: &Scopes,
+    audience: &ownhealth_core::visibility::Audience,
+) -> Result<Value> {
     let (body, ev) = build_with_evaluation(&mut *conn, profile_id, as_of, None).await?;
     let pack = load_pack()?;
-    glance::build_dashboard(conn, &ev, &body, &pack, lang, scopes).await
+    glance::build_dashboard(conn, &ev, &body, &pack, lang, scopes, audience).await
 }
 
 /// mcp.md 5.6 `data`. An unknown drug is `Error::NotFound` (never "no interaction").

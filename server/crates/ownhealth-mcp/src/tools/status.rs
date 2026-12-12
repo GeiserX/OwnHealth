@@ -147,9 +147,15 @@ pub async fn status_data(call: &mut Call<'_>) -> ToolResult<(Map<String, Value>,
     // read; only for a token that may see it, so a viewer pays nothing for it
     if scopes.contains("read:records") {
         let pack = ownhealth_rules::load_pack().map_err(ownhealth_core::Error::from)?;
-        let due =
-            ownhealth_rules::prevention::status_section(&mut *call.conn, pid, call.as_of.day, &body, &pack, &scopes)
-                .await?;
+        let due = ownhealth_rules::prevention::status_section(
+            &mut *call.conn,
+            pid,
+            call.as_of.day,
+            &body,
+            &pack,
+            &ownhealth_core::visibility::Audience::of(&perm),
+        )
+        .await?;
         if let Some(due) = due {
             rendered.insert("due".into(), due);
         }

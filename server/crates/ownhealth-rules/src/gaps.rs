@@ -16,8 +16,8 @@
 //!   `hole:<from>:<to>`. A dated fact is a lab value, a diagnosis, a medicine start or stop, a vaccine,
 //!   a procedure, a visit or a dated document.
 //!
-//! Only current, non-sensitive rows and documents count, and nothing after `as_of`: the document is
-//! the same for every caller, so neither a gap nor its absence tells what only read:sensitive may see.
+//! Only current, non-sensitive clinical rows and documents the reader may cite count, through
+//! `as_of`. Filter documents before picking a day's representative or matching a visit.
 //! `letter` names the access request letter of the profile's country (`spain`, `eu`); a country in no
 //! list, or a deceased person's record, gets no letter. Each gap is also a reminder: `due_items` gives
 //! the prevention document its items `gap:<key>` (kind `document_request`), so a person can snooze,
@@ -31,7 +31,7 @@ use chrono::NaiveDate;
 use ownhealth_core::Result;
 use ownhealth_core::access::{Profile, Scopes};
 use ownhealth_core::canonical::canonical_json;
-use ownhealth_core::documents::{record_document_sql, sensitive_document_sql};
+use ownhealth_core::visibility::{Audience, Domain};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -40,7 +40,7 @@ use uuid::Uuid;
 use crate::cited::{self, CitedError};
 use crate::engine::iso;
 use crate::pack::{int, text};
-use crate::prevention::words;
+use crate::prevention::{evidence_document_sql, needs, words};
 
 pub const SCHEMA: &str = "ownhealth.gaps/v1";
 pub const RULES: [&str; 2] = ["visit_without_report", "records_hole"];
@@ -268,10 +268,8 @@ fn live(a: &str) -> String {
     format!("{a}.status = 'current' and {a}.superseded_at is null and cardinality({a}.sensitivity) = 0")
 }
 
-/// The dated facts of the record: clinical rows and documents. A wearables export is dated by its run
-/// but is no record ([`record_document_sql`]): it closes no hole, and no hole cites it to a member who
-/// may not read wearables.
-async fn facts(conn: &mut PgConnection, pid: Uuid, as_of: NaiveDate) -> Result<Vec<Fact>> {
+/// Dated clinical rows and the documents this reader may cite.
+async fn facts(conn: &mut PgConnection, pid: Uuid, as_of: NaiveDate, audience: &Audience) -> Result<Vec<Fact>> {
     let sql = format!(
         "select day, src, null::uuid as doc, lab from ( \
            select o.effective_at::date as day, o.src_id as src, true as lab from observation o \
@@ -290,15 +288,14 @@ async fn facts(conn: &mut PgConnection, pid: Uuid, as_of: NaiveDate) -> Result<V
          union all \
          select coalesce(d.collected_at, d.reported_at)::date, null, d.id, false from document d \
            where d.profile_id = $1 and d.status = 'active' and coalesce(d.collected_at, d.reported_at)::date <= $2 \
-           and {record} and not {sens}",
+           and {record}",
         o = live("o"),
         c = live("c"),
         m = live("m"),
         i = live("i"),
         p = live("p"),
         e = live("e"),
-        record = record_document_sql("d"),
-        sens = sensitive_document_sql("d.id"),
+        record = evidence_document_sql(audience),
     );
     let rows: Vec<(NaiveDate, Option<String>, Option<Uuid>, bool)> = sqlx::query_as(AssertSqlSafe(sql))
         .bind(pid)
@@ -338,16 +335,18 @@ async fn visits(conn: &mut PgConnection, pid: Uuid, as_of: NaiveDate) -> Result<
         .await?)
 }
 
-/// Active, non-sensitive documents of the record with a provider and a day up to `as_of`: (day,
-/// provider). A sensitive one clears no gap, or the gap's absence would tell a caller without
-/// read:sensitive that it exists; a wearables export ([`record_document_sql`]) is no record.
-async fn provider_documents(conn: &mut PgConnection, pid: Uuid, as_of: NaiveDate) -> Result<Vec<(NaiveDate, String)>> {
+/// Only a document this reader may cite can close a visit gap.
+async fn provider_documents(
+    conn: &mut PgConnection,
+    pid: Uuid,
+    as_of: NaiveDate,
+    audience: &Audience,
+) -> Result<Vec<(NaiveDate, String)>> {
     let sql = format!(
         "select coalesce(d.collected_at, d.reported_at)::date, d.provider_name from document d \
          where d.profile_id = $1 and d.status = 'active' and nullif(trim(d.provider_name), '') is not null \
-         and coalesce(d.collected_at, d.reported_at)::date <= $2 and {} and not {}",
-        record_document_sql("d"),
-        sensitive_document_sql("d.id")
+         and coalesce(d.collected_at, d.reported_at)::date <= $2 and {}",
+        evidence_document_sql(audience)
     );
     Ok(sqlx::query_as(AssertSqlSafe(sql))
         .bind(pid)
@@ -366,7 +365,12 @@ fn drop_nulls(v: Value) -> Value {
 }
 
 /// The document of one profile on one day.
-pub async fn document(conn: &mut PgConnection, profile: &Profile, as_of: NaiveDate) -> Result<Value> {
+pub async fn document(
+    conn: &mut PgConnection,
+    profile: &Profile,
+    as_of: NaiveDate,
+    audience: &Audience,
+) -> Result<Value> {
     let g = load()?;
     let country = profile.country.as_deref().filter(|c| !c.is_empty());
     // the right of access is the living person's own: a deceased person's record gets no letter
@@ -377,7 +381,7 @@ pub async fn document(conn: &mut PgConnection, profile: &Profile, as_of: NaiveDa
     let mut items = Vec::new();
 
     let (source, cite) = g.row("visit_without_report");
-    let docs = provider_documents(&mut *conn, profile.id, as_of).await?;
+    let docs = provider_documents(&mut *conn, profile.id, as_of, audience).await?;
     for (day, provider, src) in visits(&mut *conn, profile.id, as_of).await? {
         let end = day + chrono::Duration::days(g.window_days);
         // while the window is open the report may still come: not a gap yet
@@ -402,7 +406,7 @@ pub async fn document(conn: &mut PgConnection, profile: &Profile, as_of: NaiveDa
     }
 
     let (source, cite) = g.row("records_hole");
-    let facts = facts(&mut *conn, profile.id, as_of).await?;
+    let facts = facts(&mut *conn, profile.id, as_of, audience).await?;
     for w in facts.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         let days = (b.date - a.date).num_days();
@@ -444,12 +448,18 @@ pub async fn document(conn: &mut PgConnection, profile: &Profile, as_of: NaiveDa
     Ok(doc)
 }
 
-/// The document for one profile on one day.
+/// Unrestricted fixture document. Caller-facing reads use [`document`].
 pub async fn build_document(conn: &mut PgConnection, profile_id: Uuid, as_of: NaiveDate) -> Result<Value> {
     let profile = ownhealth_core::access::get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| ownhealth_core::Error::Invalid("gaps: no such profile".into()))?;
-    document(conn, &profile, as_of).await
+    document(
+        conn,
+        &profile,
+        as_of,
+        &Audience::of_scopes(&ownhealth_core::access::all_scopes()),
+    )
+    .await
 }
 
 /// The document with the person's Due decisions on its gaps (`gap:<key>`): a gap snoozed, dismissed or
@@ -460,9 +470,10 @@ pub async fn with_decisions(
     mut doc: Value,
     profile_id: Uuid,
     as_of: NaiveDate,
+    audience: &Audience,
 ) -> Result<Value> {
     let items = doc["items"].as_array().cloned().unwrap_or_default();
-    let (shown, hidden) = crate::prevention::decided(conn, profile_id, items, DUE_PREFIX, as_of).await?;
+    let (shown, hidden) = crate::prevention::decided(conn, profile_id, items, DUE_PREFIX, as_of, audience).await?;
     if let Some(m) = doc.as_object_mut() {
         m.insert("items".into(), json!(shown));
         if !hidden.is_empty() {
@@ -480,19 +491,6 @@ pub fn gaps_hash(doc: &Value) -> Result<String> {
     }
     let bytes = canonical_json(&clean).map_err(|e| ownhealth_core::Error::Other(anyhow::anyhow!("{e}")))?;
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
-}
-
-/// The scopes the caller lacks to see one gap: every gap is about records (read:records), and a hole
-/// whose edge is a lab value also needs read:labs.
-pub fn needs(item: &Value, scopes: &Scopes) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if !scopes.contains("read:records") {
-        out.push("read:records");
-    }
-    if item.get("labs") == Some(&Value::Bool(true)) && !scopes.contains("read:labs") {
-        out.push("read:labs");
-    }
-    out
 }
 
 fn params(item: &Value, g: &Gaps) -> Vec<(&'static str, String)> {
@@ -518,6 +516,7 @@ fn template(g: &Gaps, kind: &str, rule: &str, lang: &str) -> String {
 /// do not cover are left out and counted in `withheld`, with the scopes they need in
 /// `withheld_scopes`; without read:records `gaps_hash` is left out too.
 pub fn render(doc: &Value, lang: &str, scopes: &Scopes) -> Result<Value> {
+    let audience = Audience::of_scopes(scopes);
     let g = load()?;
     let lang = ownhealth_core::langs::lang_or_default(lang);
     let mut whole = doc.as_object().cloned().unwrap_or_default();
@@ -529,7 +528,7 @@ pub fn render(doc: &Value, lang: &str, scopes: &Scopes) -> Result<Value> {
         };
         let mut items = Vec::new();
         for it in all {
-            let need = needs(it, scopes);
+            let need = needs(it, &audience);
             if !need.is_empty() {
                 withheld += 1;
                 lacking.extend(need);
@@ -545,7 +544,7 @@ pub fn render(doc: &Value, lang: &str, scopes: &Scopes) -> Result<Value> {
         whole.insert(list.into(), json!(items));
     }
     whole.insert("lang".into(), json!(lang));
-    if !scopes.contains("read:records") {
+    if !audience.has(Domain::Records) {
         whole.shift_remove("gaps_hash");
     }
     whole.insert("withheld".into(), json!(withheld));

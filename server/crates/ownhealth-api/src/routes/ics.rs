@@ -460,7 +460,13 @@ async fn serve(rt: &Runtime, file: &str, meta: Meta) -> Result<Response, ApiErro
         return Ok(res);
     }
     let today = today_utc();
-    let doc = prevention::build_document(&mut tx, f.profile_id, today).await?;
+    let doc = prevention::build_for(
+        &mut tx,
+        f.profile_id,
+        today,
+        &ownhealth_core::visibility::Audience::of(&perm),
+    )
+    .await?;
     let pack = ownhealth_rules::load_pack().map_err(ownhealth_core::Error::from)?;
     let lang = ownhealth_core::langs::lang_or_default(&f.locale);
     let rendered = prevention::render(&doc, &pack, lang, &perm.scopes)?;

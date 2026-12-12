@@ -29,6 +29,7 @@ use axum::routing::get;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{majority, today_utc};
 use ownhealth_core::audit::write_audit;
+use ownhealth_core::visibility::Audience;
 use ownhealth_rules::gaps;
 use serde_json::{Value, json};
 
@@ -56,14 +57,15 @@ async fn get_gaps(
         .require(&mut tx, &p, Some("read:records"), None)
         .await?;
     let as_of = as_of.unwrap_or_else(today_utc);
-    let doc = gaps::document(&mut tx, &perm.profile, as_of).await?;
-    let doc = gaps::with_decisions(&mut tx, doc, perm.profile.id, as_of).await?;
+    let audience = Audience::of(&perm);
+    let doc = gaps::document(&mut tx, &perm.profile, as_of, &audience).await?;
+    let doc = gaps::with_decisions(&mut tx, doc, perm.profile.id, as_of, &audience).await?;
     let mut e = event(&c, perm.profile.id, "GET /api/profiles/{p}/gaps");
     e.resource_type = Some("gaps".into());
     e.resource_ids = Some(vec![doc["gaps_hash"].as_str().unwrap_or_default().to_string()]);
     write_audit(&mut tx, &e).await?;
     tx.commit().await?;
-    ok(gaps::render(&doc, lang.unwrap_or(&c.lang), perm.read_scopes())?)
+    ok(gaps::render(&doc, lang.unwrap_or(&c.lang), &perm.scopes)?)
 }
 
 async fn get_letter(
@@ -102,7 +104,7 @@ async fn get_letter(
     check.done()?;
     let g = gaps::load()?;
     let today = today_utc();
-    let doc = gaps::document(&mut tx, &perm.profile, today).await?;
+    let doc = gaps::document(&mut tx, &perm.profile, today, &Audience::of(&perm)).await?;
     // a minor's letter is their legal representative's request on their behalf
     let on_behalf = perm
         .profile
