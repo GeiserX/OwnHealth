@@ -2,8 +2,10 @@
 	// Notes: the current state and the profile narrative first, then every other note. ?appointment=
 	// shows the notes that prepare for or follow one appointment (linked from Care plans).
 	import '#lib/components/pages2/pages2.css';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { listCarePlans, type Appointment } from '#lib/api/care-plans';
+	import { ApiError } from '#lib/api/core';
 	import { listRecords } from '#lib/api/manage';
 	import { listNotes, SINGLETON_KINDS, type NoteDetail, type NoteSummary } from '#lib/api/notes';
 	import type { RecordOut } from '#lib/api/types';
@@ -31,6 +33,8 @@
 	const appointments = new Loader<Appointment[]>();
 	const records = new Loader<RecordOut[]>();
 	const groups = $derived(groupNotes(notes.data ?? []));
+	// A failed lookup of what a note can link or cite; a scope this person lacks is not a failure.
+	const linksError = $derived([records.error, appointments.error].find((error) => error && !(error instanceof ApiError && error.status === 403)) ?? null);
 	const current = $derived((appointments.data ?? []).filter((row) => row.status === 'current'));
 	const shownAppointment = $derived(appointmentFilter ? (appointments.data ?? []).find((row) => row.id === appointmentFilter) : undefined);
 	const labels = $derived(new Map((records.data ?? []).map((row) => [row.src, row.title || t('notes_cite_unknown')])));
@@ -66,6 +70,18 @@
 		}
 	});
 
+	// ?appointment= names an appointment of the profile it was opened from; another profile's notes
+	// start unfiltered, so a new note does not link that appointment.
+	let filterProfile: string | null = null;
+	$effect(() => {
+		const slug = profile?.slug;
+		if (!slug) return;
+		if (appointmentFilter && filterProfile !== null && slug !== filterProfile) {
+			void goto('/notes', { replace: true, reset: false });
+		}
+		filterProfile = slug;
+	});
+
 	$effect(() => {
 		if (editor && dialog && !dialog.open) dialog.showModal();
 	});
@@ -84,7 +100,13 @@
 	}
 
 	function write(kind: string) {
+		retryLinks();
 		editor = { row: null, kind };
+	}
+
+	/** Look the appointments and citable records up again when an earlier lookup failed. */
+	function retryLinks() {
+		if (linksError) loadLinks();
 	}
 
 	function noteName(row: NoteSummary) {
@@ -107,7 +129,10 @@
 				id={row.id}
 				{labels}
 				editable={writable && (editSensitive || row.sensitivity.length === 0)}
-				onedit={(note) => (editor = { row: note, kind: note.kind })}
+				onedit={(note) => {
+					retryLinks();
+					editor = { row: note, kind: note.kind };
+				}}
 				onretract={(note) => (editor = { row: note, kind: note.kind, retracting: true })}
 				onrestore={restorable(row) ? (note) => (editor = { row: null, kind: note.kind, from: note }) : undefined}
 			/>
@@ -172,6 +197,9 @@
 	{:else if !notes.data}
 		<div class="dim" role="status">{t('loading')}</div>
 	{:else}
+		{#if linksError}
+			<NotReady error={linksError} onretry={loadLinks} />
+		{/if}
 		{#if appointmentFilter}
 			<div class="p2row filter">
 				<strong>{t('notes_for_appointment')}{shownAppointment ? ': ' + shownAppointment.title + ' · ' + when.format(new Date(shownAppointment.starts_at)) : ''}</strong>
@@ -227,6 +255,7 @@
 					from={editor.from ?? null}
 					kind={editor.kind}
 					{startSingleton}
+					seesAll={editSensitive}
 					appointment={appointmentFilter}
 					retracting={editor.retracting ?? false}
 					{taken}

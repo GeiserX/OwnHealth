@@ -59,6 +59,7 @@ test('a retracted note stays readable and its text can be written again', async 
 test('a caregiver without sensitive access is told why a first narrative cannot be started', async ({ browser, baseURL, page: owner, profile }, testInfo) => {
 	const hidden = 'Synthetic private current state';
 	const privateNote = await create(owner, profile + '/notes', { kind: 'current_state', body: hidden, sensitivity: ['mental_health'] });
+	await create(owner, profile + '/notes', { kind: 'visit_prep', body: 'Synthetic questions for the clinic' });
 	const slug = profile.split('/').at(-1)!;
 	const headers = { Origin: baseURL! };
 	const invite = await owner.request.post('/api/household/invites', {
@@ -98,7 +99,67 @@ test('a caregiver without sensitive access is told why a first narrative cannot 
 		await expect(kinds.getByRole('option', { name: 'Note', exact: true })).toHaveCount(1);
 		await expect(kinds.locator('option[value="current_state"], option[value="profile_narrative"]')).toHaveCount(0);
 		await page.screenshot({ path: testInfo.outputPath('notes-caregiver-dark.png'), animations: 'disabled', fullPage: true });
+		await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+
+		// A note that shows no appointment may link one the caregiver cannot see: the form says why
+		// it offers no appointment instead of one the server would refuse.
+		await page.getByRole('article', { name: 'Visit preparation' }).getByRole('button', { name: 'Open' }).click();
+		await page.getByRole('button', { name: 'Correct', exact: true }).click();
+		const editor = page.getByRole('dialog', { name: 'Correct · Visit preparation' });
+		await expect(editor.getByText('Linking an appointment to this note needs access to sensitive notes', { exact: false })).toBeVisible();
+		await expect(editor.getByRole('combobox', { name: 'Appointment' })).toHaveCount(0);
 	} finally {
 		await context.close();
 	}
+});
+
+test('an appointment filter from one profile is dropped on another profile', async ({ page, profile }) => {
+	const appointment = await create(page, profile + '/appointments', {
+		title: 'Synthetic knee review', starts_at: '2027-03-02T09:00:00+01:00'
+	});
+	await page.goto(`/notes?appointment=${appointment.id}&lang=en`);
+	await expect(page.getByText('Notes for this appointment', { exact: false })).toBeVisible();
+	await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
+	await expect(page.locator('.ph .sub')).toContainText('Alex Rivera');
+	await expect(page).not.toHaveURL(/appointment=/);
+	await expect(page.getByText('Notes for this appointment', { exact: false })).toHaveCount(0);
+});
+
+test('a failed lookup of citable records is shown and can be retried', async ({ page, profile }) => {
+	expect(profile).toMatch(/notes-/);
+	let failing = true;
+	await page.route('**/records/procedure**', async (route) => {
+		if (failing) await route.fulfill({ status: 503, json: { code: 'unavailable', message: 'Synthetic outage' } });
+		else await route.continue();
+	});
+	await page.goto('/notes?lang=en');
+	await expect(page.getByText('Could not load')).toBeVisible();
+	failing = false;
+	await page.getByRole('button', { name: 'Retry' }).click();
+	await expect(page.getByText('Could not load')).toHaveCount(0);
+});
+
+test('an appointment that stops being available leaves the correction editable', async ({ page, profile }) => {
+	const appointment = await create(page, profile + '/appointments', {
+		title: 'Synthetic eye check', starts_at: '2027-04-06T11:00:00+02:00'
+	});
+	await create(page, profile + '/notes', { kind: 'visit_prep', body: 'Synthetic questions about the eyes' });
+	await page.goto('/notes?lang=en');
+	await page.getByRole('article', { name: 'Visit preparation' }).getByRole('button', { name: 'Open' }).click();
+	await page.getByRole('button', { name: 'Correct', exact: true }).click();
+	const dialog = page.getByRole('dialog', { name: 'Correct · Visit preparation' });
+	await dialog.getByRole('combobox', { name: 'Appointment' }).selectOption(appointment.id);
+	await dialog.getByLabel('Reason for the change').fill('Synthetic link');
+	// Someone else retracts the appointment before this person saves.
+	const retracted = await page.request.post(`${profile}/appointments/${appointment.id}/retract`, { data: { reason: 'Synthetic cancel' } });
+	expect(retracted.ok(), await retracted.text()).toBe(true);
+	const save = dialog.getByRole('button', { name: 'Save as new version' });
+	await save.click();
+	await expect(dialog.getByRole('alert')).toBeVisible();
+	await expect(save).toBeEnabled();
+	await dialog.getByRole('combobox', { name: 'Appointment' }).selectOption('');
+	await save.click();
+	await expect(dialog).toBeHidden();
+	const listed = await (await page.request.get(profile + '/notes')).json();
+	expect(listed.items).toEqual([expect.objectContaining({ kind: 'visit_prep', status: 'current', appointment_id: null })]);
 });

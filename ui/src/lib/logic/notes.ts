@@ -7,17 +7,17 @@ export interface DiffLine {
 	text: string;
 }
 
-/** Above this many lines on both sides a full comparison is too slow; the diff marks every line. */
+/** Above this many lines on both sides a full comparison is too slow. */
 const MAX_CELLS = 4_000_000;
 
 /** A line-by-line comparison of two versions, earlier first: the longest common run of lines stays,
- * the rest shows as removed from the earlier version or added in the later one. */
-export function lineDiff(before: string, after: string): DiffLine[] {
+ * the rest shows as removed from the earlier version or added in the later one. `null` when the
+ * versions differ and are too long to compare: no line is then reported as changed. */
+export function lineDiff(before: string, after: string): DiffLine[] | null {
 	const a = before.split('\n');
 	const b = after.split('\n');
-	if (a.length * b.length > MAX_CELLS) {
-		return [...a.map((text) => ({ op: 'removed' as const, text })), ...b.map((text) => ({ op: 'added' as const, text }))];
-	}
+	if (before === after) return a.map((text) => ({ op: 'same' as const, text }));
+	if (a.length * b.length > MAX_CELLS) return null;
 	// lcs[i][j]: the longest common subsequence of a[i..] and b[j..].
 	const lcs: Uint32Array[] = Array.from({ length: a.length + 1 }, () => new Uint32Array(b.length + 1));
 	for (let i = a.length - 1; i >= 0; i--) {
@@ -74,6 +74,12 @@ export function splitDirectives(rows: Directive[]) {
 		retired: current.filter((row) => row.directive_status === 'retired'),
 		history: rows.filter((row) => row.lifecycle === 'superseded' || row.lifecycle === 'retracted')
 	};
+}
+
+/** The citations a correction sends: none when the list is as it was, so the server keeps the
+ * whole earlier list, even one longer than a person may send at once. */
+export function changedSources(before: string[], after: string[]): string[] | undefined {
+	return before.length === after.length && before.every((id, index) => id === after[index]) ? undefined : after;
 }
 
 /** The sources of a new version: the ones kept, then the ones added, without repeats or blanks. */

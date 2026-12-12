@@ -57,7 +57,10 @@
 		{#if detail.sensitivity.length}<span class="chip">{t('i2_sens_chip')}</span>{/if}
 		{#if detail.status !== 'current'}<span class="chip">{t('med_st_' + detail.status)}</span>{/if}
 	</div>
-	{#if diff && counts}
+	{#if base && !diff}
+		<p class="dim" role="status">{t('notes_diff_too_long')}</p>
+		<div class="body">{detail.body}</div>
+	{:else if diff && counts}
 		<p class="dim" role="status">{tf('notes_diff_counts', counts)}</p>
 		<ol class="diff" aria-label={t('notes_compare') + ' ' + (base ? versionName(base) : '')}>
 			{#each diff as line, index (index)}

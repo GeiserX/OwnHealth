@@ -8,16 +8,16 @@
 	import { ApiError } from '#lib/api/core';
 	import {
 		APPOINTMENT_KINDS, MAX_SOURCES, NARRATIVE_MAX, NOTE_KINDS, SHORT_MAX, SINGLETON_KINDS, TITLE_MAX,
-		keepQuotes, retractNote, saveNote, type NoteDetail
+		getNote, keepQuotes, retractNote, saveNote, type NoteDetail
 	} from '#lib/api/notes';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
-	import { mergeSources } from '#lib/logic/notes';
+	import { changedSources, mergeSources } from '#lib/logic/notes';
 
 	let {
-		profile, row, from = null, kind: firstKind, appointment: firstAppointment, retracting, taken, startSingleton, appointments,
+		profile, row, from = null, kind: firstKind, appointment: firstAppointment, retracting, taken, startSingleton, seesAll, appointments,
 		known, citable, labels, busy = $bindable(), onstale, onsaved, oncancel
 	}: {
 		profile: string;
@@ -33,6 +33,9 @@
 		taken: string[];
 		/** Whether this person may start a current state or narrative where they see none. */
 		startSingleton: boolean;
+		/** Whether this person sees every appointment a note can link. Someone who does not cannot
+		 * link one to an existing note that shows none: it may link one hidden from them. */
+		seesAll: boolean;
 		/** Current appointments, the ones a note can newly link. */
 		appointments: Appointment[];
 		/** Every appointment version this person can see, to name a link to an earlier version. */
@@ -70,12 +73,24 @@
 	const max = $derived(long ? NARRATIVE_MAX : SHORT_MAX);
 	const chars = $derived(Array.from(draft.body).length);
 	const linkable = $derived(APPOINTMENT_KINDS.includes(draft.kind));
+	// The server refuses this person a link on a note that shows none, whether or not one is hidden.
+	const linkLocked = $derived(!!row && !row.appointment_id && !seesAll);
 	const pickable = $derived(citable.filter((item) => !draft.sources.includes(item.src)));
 	const when = $derived(new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium', timeStyle: 'short' }));
 	const optional = (text: string) => text.trim() || null;
 
 	function sourceName(src: string) {
 		return labels.get(src) ?? t('notes_cite_unknown');
+	}
+
+	/** Whether the note being corrected is still its current version: a 404 then names something
+	 * else in the draft, such as an appointment, which the person can change. */
+	async function stillCurrent(id: string) {
+		try {
+			return (await getNote(profile, id)).status === 'current';
+		} catch {
+			return false;
+		}
 	}
 
 	function addSource() {
@@ -124,7 +139,7 @@
 							visit_id: row?.visit_id ?? null,
 							relative_ids: row?.relative_ids ?? [],
 							sensitivity: (row ?? from)?.sensitivity ?? [],
-							sources: draft.sources,
+							sources: row ? changedSources(row.sources, draft.sources) : draft.sources,
 							...(row && { quotes: keepQuotes(row.quotes), reason: reason.trim() })
 						},
 						row?.id
@@ -133,11 +148,12 @@
 			}
 			onsaved();
 		} catch (err) {
-			if (err instanceof ApiError && (err.status === 409 || (row && err.status === 404 && !err.message.includes('source')))) {
+			if (err instanceof ApiError && (err.status === 409 || (row && err.status === 404 && !(await stillCurrent(row.id))))) {
 				stale = true;
 				error = t('notes_stale');
 				onstale();
 			} else {
+				// An appointment or source that stopped being available: change it and save again.
 				error = errText(err);
 			}
 		} finally {
@@ -169,7 +185,9 @@
 					{tf('notes_chars', { n: chars, max })}
 				</span>
 			</label>
-			{#if linkable}
+			{#if linkable && linkLocked}
+				<p class="dim">{t('notes_link_needs_sensitive')}</p>
+			{:else if linkable}
 				<label>
 					{t('notes_appointment')}
 					<select class="p2in" bind:value={draft.appointment}>

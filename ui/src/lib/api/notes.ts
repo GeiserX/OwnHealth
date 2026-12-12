@@ -79,7 +79,8 @@ export interface NoteEdit {
 	visit_id: Uuid | null;
 	relative_ids: Uuid[];
 	sensitivity: string[];
-	sources: string[];
+	/** Absent on a correction: the server keeps the earlier list as it is. */
+	sources?: string[];
 	quotes?: NoteQuoteIn[];
 	reason?: string;
 	/** Add only: the current version a singleton note replaces. */

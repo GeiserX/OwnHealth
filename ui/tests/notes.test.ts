@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Directive, NoteSummary } from '../src/lib/api/notes.ts';
-import { diffCounts, groupNotes, lineDiff, mergeSources, splitDirectives } from '../src/lib/logic/notes.ts';
+import { changedSources, diffCounts, groupNotes, lineDiff, mergeSources, splitDirectives } from '../src/lib/logic/notes.ts';
 
 test('a comparison keeps shared lines and marks what changed', () => {
 	const before = 'Synthetic summary\nTakes nothing daily\nNo allergies';
@@ -13,15 +13,38 @@ test('a comparison keeps shared lines and marks what changed', () => {
 		{ op: 'same', text: 'No allergies' },
 		{ op: 'added', text: 'New line' }
 	]);
-	assert.deepEqual(diffCounts(lineDiff(before, after)), { added: 2, removed: 1 });
+	assert.deepEqual(diffCounts(lineDiff(before, after)!), { added: 2, removed: 1 });
 });
 
 test('identical versions compare with no changes, and every line survives the comparison', () => {
 	const text = 'a\nb\nc';
-	assert.deepEqual(diffCounts(lineDiff(text, text)), { added: 0, removed: 0 });
-	const diff = lineDiff('x\ny\nz', 'y\nw\nz\nq');
+	assert.deepEqual(diffCounts(lineDiff(text, text)!), { added: 0, removed: 0 });
+	const diff = lineDiff('x\ny\nz', 'y\nw\nz\nq')!;
 	assert.deepEqual(diff.filter((l) => l.op !== 'added').map((l) => l.text), ['x', 'y', 'z']);
 	assert.deepEqual(diff.filter((l) => l.op !== 'removed').map((l) => l.text), ['y', 'w', 'z', 'q']);
+});
+
+test('a long body left unchanged compares with no changes', () => {
+	// 2001 lines of "x" fit the 24000-character limit and pass the comparison's work limit squared.
+	const body = Array.from({ length: 2001 }, () => 'x').join('\n');
+	const diff = lineDiff(body, body);
+	assert.ok(diff);
+	assert.deepEqual(diffCounts(diff), { added: 0, removed: 0 });
+	assert.equal(diff.length, 2001);
+});
+
+test('two long bodies too large to compare report no changed lines', () => {
+	const before = Array.from({ length: 2001 }, (_, i) => 'a' + i).join('\n');
+	const after = Array.from({ length: 2001 }, (_, i) => 'b' + i).join('\n');
+	assert.equal(lineDiff(before, after), null);
+});
+
+test('a correction sends its citations only when they changed', () => {
+	const many = Array.from({ length: 25 }, (_, i) => 'src_' + i);
+	assert.equal(changedSources(many, [...many]), undefined);
+	assert.deepEqual(changedSources(many, many.slice(1)), many.slice(1));
+	assert.deepEqual(changedSources(['src_a', 'src_b'], ['src_b', 'src_a']), ['src_b', 'src_a']);
+	assert.deepEqual(changedSources([], ['src_a']), ['src_a']);
 });
 
 const note = (id: string, kind: string, written_at: string, status: NoteSummary['status'] = 'current'): NoteSummary => ({
