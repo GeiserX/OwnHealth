@@ -87,6 +87,10 @@ async fn test_me_profiles_and_roles() -> R {
             "initials",
             "role",
             "can_manage",
+            "can_import",
+            "can_manage_feeds",
+            "locks_exempt",
+            "can_enable_sensitive",
             "relationship",
             "age",
             "sex_at_birth",
@@ -96,6 +100,7 @@ async fn test_me_profiles_and_roles() -> R {
             "unit_pref",
             "genome_sensitive_ui",
             "scopes",
+            "ordinary_scopes",
             "break_glass"
         ]
     );
@@ -103,6 +108,11 @@ async fn test_me_profiles_and_roles() -> R {
     let mut sorted = scopes.clone();
     sorted.sort_by(|x, y| x.as_str().cmp(&y.as_str()));
     assert_eq!(scopes, sorted);
+    let alex = &me["profiles"][0];
+    assert_eq!(alex["ordinary_scopes"], alex["scopes"]);
+    assert_eq!(alex["locks_exempt"], true);
+    assert_eq!(me["profiles"][1]["can_import"], false);
+    assert_eq!(lucia["can_enable_sensitive"], false);
 
     let (_, sam) = a.get("sam", "/profiles").await?;
     let mut got = slugs(&sam);
