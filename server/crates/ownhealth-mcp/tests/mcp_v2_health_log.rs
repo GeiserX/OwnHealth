@@ -259,6 +259,35 @@ async fn symptom_episodes_use_condition_handles_and_review_each_change() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_condition_labelled_later_hides_its_episodes_from_get_timeline() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::records::supersede_record;
+    let w = world().await?;
+    let src = SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
+    let mut conn = w.conn().await?;
+    let plain = RecordIn::from_json("condition", json!({"profile_id": w.pid("alex"), "text": "Synthetic condition"}))?;
+    let condition = add_record(&mut conn, &plain, &src, RecordOptions::new("person")).await?.id;
+    let fields = json!({"symptom": "Headache", "started_on": "2026-03-02", "condition_id": condition});
+    let opts = WriteOptions::new("person", true);
+    log::add(&mut conn, kinds::SYMPTOM_EPISODE, w.pid("alex"), fields.as_object().context("fields")?, &[], &src, &opts)
+        .await?;
+    let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    let timeline = json!({"profile":"alex","kinds":["symptom_episode"]});
+    let events = narrow.call("get_timeline", timeline.clone()).await?.ok();
+    assert_eq!(events["data"]["events"].as_array().context("events")?.len(), 1, "{events}");
+    let labelled = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": w.pid("alex"), "text": "Synthetic condition", "sensitivity": ["mental_health"]}),
+    )?;
+    supersede_record(&mut conn, condition, &labelled, &src, "person", "label").await?;
+    drop(conn);
+    let query = json!({"profile":"alex","kind":"symptom_episode"});
+    assert_eq!(narrow.call("list_records", query).await?.ok()["data"]["records"], json!([]));
+    assert_eq!(narrow.call("get_timeline", timeline).await?.ok()["data"]["events"], json!([]));
+    Ok(())
+}
+
 async fn log_dose(w: &World, linked: Uuid) -> R {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
     let mut conn = w.conn().await?;

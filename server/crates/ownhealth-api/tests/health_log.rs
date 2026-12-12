@@ -381,6 +381,38 @@ async fn symptom_episodes_inherit_cycle_privacy_even_when_corrected() -> R {
 }
 
 #[tokio::test]
+async fn labelling_a_linked_condition_hides_the_episode_from_the_timeline() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let src = SrcRef::New(SrcIn::manual(Some(a.family.user("alex"))));
+    let mut c = a.rt.pool.acquire().await?;
+    let plain = RecordIn::from_json("condition", json!({"profile_id": pid, "text": "Synthetic condition"}))?;
+    let condition = add_record(&mut c, &plain, &src, RecordOptions::new("person")).await?.id;
+    let (st, episode) = post(
+        &a,
+        "alex",
+        EPISODES,
+        json!({"symptom": "Headache", "started_on": "2026-03-02", "condition_id": condition}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{episode}");
+    grant(&a, "sam", "caregiver", &["read:records"]).await?;
+    let timeline = "/profiles/alex/timeline?types=symptom_episode";
+    assert_eq!(get(&a, "sam", timeline).await?.1["events"].as_array().expect("events").len(), 1);
+    let labelled = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": pid, "text": "Synthetic condition", "sensitivity": ["mental_health"]}),
+    )?;
+    supersede_record(&mut c, condition, &labelled, &src, "person", "label").await?;
+    assert_eq!(get(&a, "sam", EPISODES).await?.1["items"], json!([]));
+    assert_eq!(get(&a, "sam", timeline).await?.1["events"], json!([]));
+    assert_eq!(get(&a, "alex", timeline).await?.1["events"].as_array().expect("events").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn labelling_a_course_protects_earlier_doses_and_their_review_queue() -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::records::{RecordIn, supersede_record};

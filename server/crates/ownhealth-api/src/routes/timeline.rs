@@ -29,6 +29,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::Permission;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::documents::{record_document_sql, scope_for, sensitive_document_sql};
+use ownhealth_core::health_log::kinds::SYMPTOM_EPISODE;
 use ownhealth_core::issuer::{self, DocIssuer, document_issuers};
 use ownhealth_core::pyjson::py_date;
 use serde_json::{Value, json};
@@ -714,8 +715,13 @@ async fn records(
         let sql = format!(
             "select e.symptom, e.site, e.src_id, e.started_on, e.started_at, e.ended_on, e.ended_at, \
              (e.effective_at at time zone 'UTC')::date as day from symptom_episode e \
-             where e.profile_id = $1 and {}",
-            live("e", sens)
+             where e.profile_id = $1 and e.status = 'current' and e.superseded_at is null{}",
+            // A linked record labelled later protects the episode too, as in the health log itself.
+            if sens {
+                String::new()
+            } else {
+                format!(" and cardinality({}) = 0", SYMPTOM_EPISODE.sensitivity_sql("e"))
+            }
         );
         for r in rows(conn, &sql, pid).await? {
             if let Some(mut episode) = event(

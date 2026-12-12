@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::Principal;
 use ownhealth_core::documents::{record_document_sql, sensitive_document_sql};
+use ownhealth_core::health_log::kinds::SYMPTOM_EPISODE;
 use ownhealth_core::pyjson::py_date;
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
@@ -404,8 +405,10 @@ async fn symptom_episodes(conn: &mut PgConnection, ctx: &Ctx<'_>, sens: bool) ->
         "select e.id, e.symptom, (e.effective_at at time zone 'UTC')::date as day, \
          coalesce(e.ended_on, (e.ended_at at time zone 'UTC')::date) as end_day, e.src_id, s.kind as src_kind \
          from symptom_episode e join src s on s.id = e.src_id \
-         where e.profile_id = $1 and {} and e.recorded_at <= $3",
-        live("e")
+         where e.profile_id = $1 and e.status = 'current' and e.superseded_at is null \
+         and ($2 or cardinality({}) = 0) and e.recorded_at <= $3",
+        // A linked record labelled later protects the episode too, as in list_records.
+        SYMPTOM_EPISODE.sensitivity_sql("e")
     );
     let mut out = Vec::new();
     for r in rows(conn, sql, ctx, sens).await? {
