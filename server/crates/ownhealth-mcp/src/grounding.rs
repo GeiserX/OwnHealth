@@ -286,7 +286,7 @@ mod tests {
             ],
             150.0,
         );
-        let at = locate_row(&p, "LDL cholesterol", "50", Some("mg/dL"), None).unwrap();
+        let at = locate_row(&p, "LDL cholesterol", "50", Some("mg/dL"), None).expect("printed 50");
         // the location is kept for a person to compare, but it is not a match
         assert_eq!(at.mismatch, Some("name"));
         assert_eq!(ground_row(&p, "LDL cholesterol", "50", Some("mg/dL"), None), None);
@@ -296,30 +296,24 @@ mod tests {
     #[test]
     fn a_bound_is_not_a_measured_value() {
         let p = line(&[("Glucosa", 56.0, 100.0), ("<0,5H", 300.0, 330.0)], 150.0);
-        assert_eq!(
-            locate_row(&p, "Glucosa", "0.5", None, None).unwrap().mismatch,
-            Some("comparator")
-        );
+        let at = locate_row(&p, "Glucosa", "0.5", None, None).expect("printed bound");
+        assert_eq!(at.mismatch, Some("comparator"));
         assert!(ground_row(&p, "Glucosa", "<0.5", None, None).is_some());
         // a comparator printed apart counts the same
         let apart = line(
             &[("Glucosa", 56.0, 100.0), ("<", 290.0, 296.0), ("0,5", 300.0, 315.0)],
             150.0,
         );
-        assert_eq!(
-            locate_row(&apart, "Glucosa", "0.5", None, None).unwrap().mismatch,
-            Some("comparator")
-        );
+        let at = locate_row(&apart, "Glucosa", "0.5", None, None).expect("separate comparator");
+        assert_eq!(at.mismatch, Some("comparator"));
         assert!(ground_row(&apart, "Glucosa", "<0,5", None, None).is_some());
     }
 
     #[test]
     fn a_unit_printed_beside_the_value_must_be_the_proposed_one() {
         let p = page();
-        assert_eq!(
-            locate_row(&p, "Glucosa", "92", Some("mmol/L"), None).unwrap().mismatch,
-            Some("unit")
-        );
+        let at = locate_row(&p, "Glucosa", "92", Some("mmol/L"), None).expect("printed 92");
+        assert_eq!(at.mismatch, Some("unit"));
         // a localized decimal with the same unit in another spelling still matches
         let cells = line(
             &[
