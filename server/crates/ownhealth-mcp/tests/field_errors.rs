@@ -32,10 +32,10 @@ async fn a_new_record_without_a_field_it_needs_is_refused_by_name() -> R {
     let c = client(&w).await?;
     let complete = [
         ("condition", json!({"text": "Synthetic rash", "onset": "2026-05-01"}), "text"),
-        ("medication", json!({"name": "Examplemab", "dose": "1 mg"}), "name"),
-        ("allergy", json!({"substance": "Sampleberry"}), "substance"),
-        ("immunization", json!({"vaccine": "Synthetic vaccine", "date": "2026-02-01"}), "vaccine"),
-        ("procedure", json!({"text": "Synthetic procedure", "date": "2026-02-01"}), "text"),
+        ("medication", json!({"name": "Examplemab", "dose_text": "1 mg"}), "name"),
+        ("allergy", json!({"substance": "Sampleberry", "criticality": "low"}), "substance"),
+        ("immunization", json!({"vaccine": "Synthetic vaccine", "occurred": "2026-02-01"}), "vaccine"),
+        ("procedure", json!({"text": "Synthetic procedure", "performed": "2026-02-01"}), "text"),
     ];
     for (kind, fields, needed) in complete {
         let mut without = fields.clone();
