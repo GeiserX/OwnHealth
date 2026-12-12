@@ -181,3 +181,48 @@ test('a caregiver logs a dose without seeing or sending a private course', async
 		await context.close();
 	}
 });
+
+test('desktop: log two devices of one model, remove one with its procedure', async ({ page, profile }) => {
+	const placement = await create(page, profile + '/records/procedure', {
+		kind: 'procedure', text: 'Synthetic pump placement', performed: '2026-02-01'
+	});
+	await page.goto('/health-log?lang=en');
+	const card = page.getByRole('region', { name: 'Implants and devices', exact: true });
+	const dialog = page.getByRole('dialog');
+	const devices = card.getByRole('article', { name: 'Insulin pump' });
+	await expect(card.getByText('No devices logged yet.')).toBeVisible();
+
+	for (const serial of ['SN-SYN-1', 'SN-SYN-2']) {
+		await card.getByRole('button', { name: 'Log a device' }).click();
+		await dialog.getByLabel(/Type of device/).fill('Insulin pump');
+		await dialog.getByLabel('Model', { exact: true }).fill('SP-2');
+		await dialog.getByLabel('Serial number or UDI').fill(serial);
+		await dialog.getByLabel('Placed on').fill('2026-02-01');
+		await dialog.getByRole('combobox', { name: 'Procedure that placed it' }).selectOption(placement.id);
+		await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+		await expect(dialog).toBeHidden();
+	}
+	await expect(devices).toHaveCount(2);
+	await expect(devices.first().getByText('Synthetic pump placement')).toBeVisible();
+
+	// Removed before it was placed: the server names the field.
+	const first = devices.filter({ hasText: 'SN-SYN-1' });
+	await first.getByRole('button', { name: 'Correct' }).click();
+	await dialog.getByLabel('Removed on').fill('2026-01-01');
+	await dialog.getByRole('button', { name: 'Save as new version' }).click();
+	await expect(dialog.getByRole('alert')).toHaveText('Missing or invalid value for “Removed on”.');
+	await dialog.getByLabel('Removed on').fill('2026-09-01');
+	await dialog.getByLabel('Reason for the change').fill('Replaced');
+	const sent = page.waitForRequest((r) => r.url().endsWith('/correct') && r.method() === 'POST');
+	await dialog.getByRole('button', { name: 'Save as new version' }).click();
+	expect((await sent).postDataJSON()).toEqual({ removed_on: '2026-09-01', correction_reason: 'Replaced' });
+	await expect(dialog).toBeHidden();
+
+	const items = (await (await page.request.get(profile + '/device-uses')).json()).items;
+	expect(items).toHaveLength(2);
+	expect(items.find((r: { identifier: string }) => r.identifier === 'SN-SYN-1')).toMatchObject({
+		placed_on: '2026-02-01', removed_on: '2026-09-01', placement_procedure_id: placement.id, model: 'SP-2'
+	});
+	expect(items.find((r: { identifier: string }) => r.identifier === 'SN-SYN-2')).toMatchObject({ removed_on: null });
+	await assertDarkAndFits(page);
+});

@@ -1255,3 +1255,73 @@ async fn profile_export_writes_doses_as_medication_administration_and_raw_rows()
     assert_eq!(done["effectiveDateTime"], "2026-03-02T08:20:00Z");
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_export_writes_devices_as_device_with_patient_and_raw_rows() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (device export)").await?;
+    let pid = family.profile("alex");
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(pid),
+        ..SrcIn::manual(Some(family.user("alex")))
+    });
+    let opts = WriteOptions::new("person", false);
+    let device = json!({"device_type": "Insulin pump", "model": "SP-2", "identifier": "SN-1",
+                        "placed_on": "2025-02-01"});
+    let first = log::add(
+        &mut tx,
+        kinds::DEVICE_USE,
+        pid,
+        device.as_object().expect("object"),
+        &[],
+        &src,
+        &opts,
+    )
+    .await?;
+    let removal = json!({"removed_on": "2026-02-01"});
+    log::correct(
+        &mut tx,
+        kinds::DEVICE_USE,
+        pid,
+        first.id,
+        removal.as_object().expect("object"),
+        None,
+        &src,
+        &opts,
+        "replaced",
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    let manifest = export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    assert_eq!(manifest["counts"]["ownhealth/device_use"], 2, "{manifest}");
+    let raw = ndjson(&read(&mut zip, "ownhealth/device_use.ndjson")?)?;
+    assert!(raw.iter().all(|r| r["identifier"] == "SN-1"));
+    let fhir = ndjson(&read(&mut zip, "fhir/Device.ndjson")?)?;
+    assert_eq!(fhir.len(), 2, "every version, tagged with its lifecycle");
+    for resource in &fhir {
+        assert!(
+            resource["patient"]["reference"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("Patient/"),
+            "a Device names its patient: {resource}"
+        );
+        assert!(resource.get("subject").is_none());
+        assert_eq!(resource["identifier"][0]["value"], "SN-1");
+    }
+    let current = fhir
+        .iter()
+        .find(|r| r["meta"]["tag"][0]["code"] == "current")
+        .expect("current");
+    assert_eq!(current["status"], "inactive", "a removed device");
+    Ok(())
+}

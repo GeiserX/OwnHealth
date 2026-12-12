@@ -36,3 +36,19 @@ One dose of a medicine or supplement: taken, skipped on purpose, or not known. A
 A dose needs a course or a medicine name, and a due time or a taken time. Logging a dose never changes the course, the medication list or the drug check.
 
 FHIR: `MedicationAdministration`. `status` is `completed`, `not-done` or `unknown`; `effectiveDateTime` is the taken time (the due time for a dose not taken); the due time also travels in the extension `urn:ownhealth:fhir:scheduled-at`; the skip reason is `statusReason`, the reason for a dose taken is `reasonCode`; `dosage.dose` holds the amount; `supportingInformation` points at the `MedicationStatement` of the course. An imported administration marked `entered-in-error` is not stored.
+
+## Devices: `device_use`
+
+A device placed in or on the body: a pacemaker, an insulin pump, a joint implant, an intrauterine device. One record per device, so two devices of the same model stay two records. Removing a device is a correction that sets `removed_on`; a replacement is a new record.
+
+| Field | Meaning |
+| --- | --- |
+| `device_type` | What the device is. Required. It names the record. |
+| `manufacturer`, `model` | Who made it and its model. |
+| `identifier` | A serial number or UDI. It tells two devices of one model apart. It never names the record and stays out of summaries such as the import review card. |
+| `site` | Where on the body it sits. |
+| `placed_on`, `removed_on` | The days it was placed and removed. `removed_on` is empty while the device is in place and is never before `placed_on`. |
+| `placement_procedure_id`, `removal_procedure_id` | The procedure versions that placed and removed it. The device carries every label of a linked procedure. |
+| `note` | A free note. |
+
+FHIR: `Device`, with `patient`. `type.text` is the device type, `manufacturer`, `modelNumber`, and `identifier[0].value` the identifier; `status` is `inactive` once removed, else `active`. The days, the site and the procedure references travel in the extensions `urn:ownhealth:fhir:device-placed-on`, `-removed-on`, `-body-site`, `-placement-procedure` and `-removal-procedure`. On import, only a `Device` that names its `patient` is a device in or on the person; any other `Device` (an analyser, the watch behind a reading) stays context for the resources that cite it. The identifier is also read from `serialNumber` or `udiCarrier.deviceIdentifier`. Procedure references from another system are never read as local links. A device marked `entered-in-error` is not stored.

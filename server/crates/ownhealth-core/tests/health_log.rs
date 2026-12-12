@@ -332,3 +332,151 @@ async fn health_log_rows_are_immutable_except_for_their_lifecycle() -> R {
     assert!(r.is_err(), "the lifecycle guard refuses a direct edit");
     Ok(())
 }
+
+// ------------------------------------------------------------- device_use --
+
+async fn procedure(
+    c: &mut PgConnection,
+    f: &Family,
+    profile: Uuid,
+    text: &str,
+    performed: &str,
+    labels: &[&str],
+) -> anyhow::Result<Uuid> {
+    let record = RecordIn::from_json(
+        "procedure",
+        json!({"profile_id": profile, "kind": "procedure", "text": text, "performed": performed,
+               "sensitivity": labels}),
+    )?;
+    Ok(
+        add_record(c, &record, &manual(f, profile), RecordOptions::new("person"))
+            .await?
+            .id,
+    )
+}
+
+fn with_identifier<'a>(rows: &'a [Map<String, Value>], identifier: &str) -> Vec<&'a Map<String, Value>> {
+    rows.iter().filter(|r| r["identifier"] == identifier).collect()
+}
+
+#[tokio::test]
+async fn two_devices_of_one_model_stay_apart_through_removal_and_replacement() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let alex = f.profile("alex");
+    let src = manual(&f, alex);
+    let opts = WriteOptions::new("person", false);
+    let spec = kinds::DEVICE_USE;
+    let placement = procedure(&mut c, &f, alex, "Synthetic lead placement", "2024-05-02", &[]).await?;
+
+    let device = |identifier: &str, placed: &str| {
+        obj(json!({"device_type": "Neurostimulator", "manufacturer": "Synthetic Medical", "model": "SM-100",
+                   "identifier": identifier, "site": "lower back", "placed_on": placed,
+                   "placement_procedure_id": placement}))
+    };
+    let first = log::add(&mut c, spec, alex, &device("SN-A", "2024-05-02"), &[], &src, &opts).await?;
+    let second = log::add(&mut c, spec, alex, &device("SN-B", "2024-05-02"), &[], &src, &opts).await?;
+    assert_ne!(first.id, second.id, "the same model twice is two records");
+
+    // Removal is a correction of that one device; the other stays in place.
+    let removal = procedure(&mut c, &f, alex, "Synthetic device removal", "2026-03-01", &[]).await?;
+    let early = log::correct(
+        &mut c,
+        spec,
+        alex,
+        first.id,
+        &obj(json!({"removed_on": "2024-05-01"})),
+        None,
+        &src,
+        &opts,
+        "removed",
+    )
+    .await
+    .expect_err("removed before it was placed");
+    assert!(early.to_string().starts_with("removed_on:"), "{early}");
+    let removed = log::correct(
+        &mut c,
+        spec,
+        alex,
+        first.id,
+        &obj(json!({"removed_on": "2026-03-01", "removal_procedure_id": removal})),
+        None,
+        &src,
+        &opts,
+        "removed",
+    )
+    .await?;
+    let replacement = log::add(&mut c, spec, alex, &device("SN-C", "2026-03-01"), &[], &src, &opts).await?;
+
+    let current = log::list(&mut c, spec, alex, None, false, VersionView::Current).await?;
+    assert_eq!(current.len(), 3, "{current:?}");
+    assert_eq!(current[0]["id"], json!(replacement.id), "newest placement first");
+    let a = with_identifier(&current, "SN-A");
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0]["id"], json!(removed.id));
+    assert_eq!(a[0]["removed_on"], "2026-03-01");
+    assert_eq!(a[0]["placed_on"], "2024-05-02", "kept from the first version");
+    assert_eq!(a[0]["placement_procedure_id"], json!(placement));
+    assert_eq!(a[0]["removal_procedure_id"], json!(removal));
+    let b = with_identifier(&current, "SN-B");
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0]["id"], json!(second.id));
+    assert_eq!(b[0]["removed_on"], Value::Null, "the other device is still in place");
+
+    let all = log::list(&mut c, spec, alex, None, false, VersionView::All).await?;
+    let history = with_identifier(&all, "SN-A");
+    assert_eq!(history.len(), 2, "both versions of the removed device");
+    assert!(history.iter().any(|r| r["status"] == "superseded" && r["removed_on"].is_null()));
+    assert_eq!(log::history(&mut c, spec, removed.id).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_device_is_never_less_private_than_the_procedure_it_links() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let alex = f.profile("alex");
+    let src = manual(&f, alex);
+    let spec = kinds::DEVICE_USE;
+    let private = procedure(&mut c, &f, alex, "Synthetic IUD placement", "2025-01-10", &["reproductive"]).await?;
+    let fields = obj(json!({"device_type": "Intrauterine device", "placed_on": "2025-01-10",
+                            "placement_procedure_id": private}));
+
+    let refused = log::add(
+        &mut c,
+        spec,
+        alex,
+        &fields,
+        &[],
+        &src,
+        &WriteOptions::new("person", false),
+    )
+    .await
+    .expect_err("hidden procedure");
+    assert!(
+        refused
+            .to_string()
+            .starts_with("placement_procedure_id: unknown or unavailable"),
+        "{refused}"
+    );
+    let device = log::add(&mut c, spec, alex, &fields, &[], &src, &WriteOptions::new("person", true)).await?;
+    let row = log::get(&mut c, spec, alex, device.id, true).await?.expect("device");
+    assert_eq!(row["sensitivity"], json!(["reproductive"]));
+    assert!(log::get(&mut c, spec, alex, device.id, false).await?.is_none());
+
+    let sams = procedure(&mut c, &f, f.profile("sam"), "Synthetic sam procedure", "2025-01-10", &[]).await?;
+    let foreign = log::add(
+        &mut c,
+        spec,
+        alex,
+        &obj(json!({"device_type": "Hearing implant", "removal_procedure_id": sams})),
+        &[],
+        &src,
+        &WriteOptions::new("person", true),
+    )
+    .await;
+    assert!(foreign.is_err(), "same-profile procedures only");
+    Ok(())
+}

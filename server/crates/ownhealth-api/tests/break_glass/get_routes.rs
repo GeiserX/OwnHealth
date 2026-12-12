@@ -59,6 +59,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/cycle",
     "/profiles/{p}/cycle/{entry_id}",
     "/profiles/{p}/dashboard",
+    "/profiles/{p}/device-uses",
+    "/profiles/{p}/device-uses/{log_id}",
     "/profiles/{p}/directives",
     "/profiles/{p}/directives/{directive_id}",
     "/profiles/{p}/documents",
@@ -315,6 +317,20 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
         .await?;
     assert_eq!(dose.status, 201, "{:?}", dose.json);
     let log_id = dose.json["id"].as_str().expect("dose id").to_string();
+    let device = b
+        .alex
+        .post(
+            "/api/profiles/alex/device-uses",
+            &json!({
+                "device_type": "Synthetic insulin pump",
+                "identifier": "SN-SYN-0001",
+                "placed_on": "2026-11-01",
+                "sensitivity": ["mental_health"],
+            }),
+        )
+        .await?;
+    assert_eq!(device.status, 201, "{:?}", device.json);
+    let device_id = device.json["id"].as_str().expect("device id").to_string();
 
     let unavailable = Uuid::nil().to_string();
     let doc = doc.to_string();
@@ -341,7 +357,14 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{note_id}", &note_id)
             .replace("{directive_id}", &directive_id)
             .replace("{entry_id}", &entry_id)
-            .replace("{log_id}", &log_id)
+            .replace(
+                "{log_id}",
+                if route.starts_with("/profiles/{p}/device-uses/") {
+                    &device_id
+                } else {
+                    &log_id
+                },
+            )
             .replace("{token_id}", &unavailable)
             .replace("{ticket}", "unavailable")
             .replace("{code}", "unavailable");

@@ -2,6 +2,25 @@
 import type { Table } from './langs.ts';
 
 export const ca: Table = {
+	// ---- Health log: device_use ----
+	hl_device_use_title: "Implants i dispositius",
+	hl_device_use_add: "Registrar un dispositiu",
+	hl_device_use_note: "Dispositius col·locats dins o sobre el cos, com un marcapassos o una bomba d'insulina. Dos dispositius del mateix model són registres separats.",
+	hl_device_use_empty: "Encara no hi ha dispositius registrats.",
+	hl_device_use_untitled: "Dispositiu",
+	hl_device_use_f_device_type: "Tipus de dispositiu",
+	hl_device_use_f_device_type_hint: "Per exemple marcapassos, bomba d'insulina o pròtesi de maluc.",
+	hl_device_use_f_manufacturer: "Fabricant",
+	hl_device_use_f_model: "Model",
+	hl_device_use_f_identifier: "Número de sèrie o UDI",
+	hl_device_use_f_identifier_hint: "Distingeix dos dispositius del mateix model.",
+	hl_device_use_f_site: "On és al cos",
+	hl_device_use_f_placed_on: "Col·locat el",
+	hl_device_use_f_removed_on: "Retirat el",
+	hl_device_use_f_removed_on_hint: "Buit mentre el dispositiu continuï col·locat.",
+	hl_device_use_f_placement_procedure_id: "Procediment de col·locació",
+	hl_device_use_f_removal_procedure_id: "Procediment de retirada",
+	hl_device_use_f_note: "Nota",
 	// ---- Health log ----
 	hl_nav: "Diari de salut",
 	hl_intro: "El que registres amb el temps, cada cosa amb la seva data. Una correcció desa la versió anterior a l'historial.",

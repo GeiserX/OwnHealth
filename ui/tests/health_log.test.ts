@@ -7,7 +7,7 @@ import { dict } from '../src/lib/i18n/dict.ts';
 import { fr } from '../src/lib/i18n/fr.ts';
 import { it } from '../src/lib/i18n/it.ts';
 import { pt } from '../src/lib/i18n/pt.ts';
-import { KINDS, body, errorField, fieldKey, kindUi, localTime, missing, optionKey, reviewFields, when } from '../src/routes/health-log/kinds.ts';
+import { KINDS, body, errorField, fieldKey, isDay, kindUi, localTime, missing, optionKey, reviewFields, when } from '../src/routes/health-log/kinds.ts';
 
 const dose = kindUi('dose_event')!;
 
@@ -101,4 +101,55 @@ test('the import review shows the proposed dose without raw source content or lo
 		{ name: 'dose_state', value: 'skipped' }
 	]);
 	assert.equal(reviewFields({ ...payload, projection: 'record' }), null);
+});
+
+const device = kindUi('device_use')!;
+
+const placed: LogRecord = {
+	id: 'device-1',
+	kind: 'device_use',
+	effective_at: '2030-01-04T00:00:00Z',
+	recorded_at: '2030-01-05T08:21:00Z',
+	accepted_by: 'person',
+	status: 'current',
+	status_reason: null,
+	supersedes: null,
+	superseded_at: null,
+	sensitivity: [],
+	src: 'src-2',
+	device_type: 'Insulin pump',
+	manufacturer: null,
+	model: 'SP-2',
+	identifier: 'SN-1',
+	site: null,
+	placed_on: '2030-01-04',
+	removed_on: null,
+	placement_procedure_id: 'procedure-1',
+	removal_procedure_id: null,
+	note: null
+};
+
+test('a device removal sends only the removal day, kept as a date', () => {
+	const draft = Object.fromEntries(device.fields.map((f) => [f.name, placed[f.name] == null ? '' : String(placed[f.name])]));
+	assert.deepEqual(body(device, { ...draft, removed_on: '2030-06-01' }, placed, true), { removed_on: '2030-06-01' });
+	assert.deepEqual(missing(device, { ...draft, device_type: ' ' }), ['device_type']);
+	assert.equal(errorField(device, 'removed_on: must be on or after placed_on'), 'removed_on');
+});
+
+test('a device is placed at its placement day, shown as a day', () => {
+	assert.equal(when(device, placed), '2030-01-04');
+	assert.equal(when(device, { ...placed, placed_on: null, removed_on: '2030-06-01' }), '2030-06-01');
+	assert.ok(isDay('2030-01-04'));
+	assert.ok(!isDay('2030-01-04T08:20:00Z'));
+});
+
+test('the import review of a device leaves out its serial number', () => {
+	const payload = {
+		projection: 'health_log', record_kind: 'device_use',
+		record: { device_type: 'Insulin pump', model: 'SP-2', identifier: 'SN-1', placement_procedure_id: 'private' }
+	};
+	assert.deepEqual(reviewFields(payload)?.fields, [
+		{ name: 'device_type', value: 'Insulin pump' },
+		{ name: 'model', value: 'SP-2' }
+	]);
 });

@@ -190,3 +190,120 @@ async fn a_dose_of_a_private_course_is_hidden_from_a_token_without_read_sensitiv
     assert!(doses(&narrow).await?.is_empty(), "the dose inherits its course's label");
     Ok(())
 }
+
+async fn procedure(w: &World, text: &str, labels: &[&str]) -> anyhow::Result<Uuid> {
+    let mut conn = w.conn().await?;
+    let record = RecordIn::from_json(
+        "procedure",
+        json!({"profile_id": w.pid("alex"), "text": text, "performed": "2025-02-01", "sensitivity": labels}),
+    )?;
+    Ok(add_record(
+        &mut conn,
+        &record,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        RecordOptions::new("person"),
+    )
+    .await?
+    .id)
+}
+
+async fn devices(mcp: &Client) -> anyhow::Result<Vec<Value>> {
+    let listed = mcp
+        .call("list_records", json!({"profile": "alex", "kind": "device_use"}))
+        .await?
+        .ok();
+    Ok(listed["data"]["records"].as_array().context("records")?.clone())
+}
+
+#[tokio::test]
+async fn an_agent_proposes_a_device_linked_to_its_procedure_and_its_removal() -> R {
+    let w = world().await?;
+    let token = w
+        .token(Tok {
+            identity_mode: "pseudonymous",
+            ..Tok::default()
+        })
+        .await?;
+    let mcp = w.connect(&token).await?;
+    procedure(&w, "Synthetic pump placement", &[]).await?;
+    let listed = mcp
+        .call("list_records", json!({"profile": "alex", "kind": "procedure"}))
+        .await?
+        .ok();
+    let placement = listed["data"]["records"][0]["id"]
+        .as_str()
+        .context("procedure handle")?
+        .to_string();
+
+    let bad = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "device_use", "op": "add",
+                   "fields": {"device_type": "Insulin pump", "placed_on": "2025-02-01", "removed_on": "2025-01-01"}}),
+        )
+        .await?
+        .err();
+    assert!(bad.to_string().contains("removed_on"), "{bad}");
+
+    let add = proposed(
+        &mcp,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "device_use", "op": "add",
+               "fields": {"device_type": "Insulin pump", "model": "SP-2", "identifier": "SN-1",
+                          "placed_on": "2025-02-01", "placement_procedure_id": placement}}),
+    )
+    .await?;
+    assert!(devices(&mcp).await?.is_empty(), "nothing shows before review");
+    let ids = accept(&w, add).await?;
+    let rows = devices(&mcp).await?;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(
+        row["id"].as_str().unwrap_or_default().starts_with("record_device_use_"),
+        "{row}"
+    );
+    assert!(!row.to_string().contains(&ids[0].to_string()));
+    assert_eq!(row["fields"]["placement_procedure_id"], json!(placement));
+    assert_eq!(row["fields"]["identifier"]["text"], "SN-1", "free text is wrapped: {row}");
+    assert_eq!(row["fields"]["placed_on"], "2025-02-01");
+
+    let removal = proposed(
+        &mcp,
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "device_use", "op": "correct",
+               "target": {"id": row["id"], "version": row["version"]}, "reason": "replaced",
+               "fields": {"removed_on": "2026-02-01"}}),
+    )
+    .await?;
+    accept(&w, removal).await?;
+    let rows = devices(&mcp).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["fields"]["removed_on"], "2026-02-01");
+    assert_eq!(rows[0]["fields"]["identifier"]["text"], "SN-1", "kept");
+    assert_eq!(rows[0]["fields"]["placement_procedure_id"], json!(placement));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_device_of_a_private_procedure_is_hidden_from_a_token_without_read_sensitive() -> R {
+    let w = world().await?;
+    let private = procedure(&w, "Synthetic IUD placement", &["reproductive"]).await?;
+    let mut conn = w.conn().await?;
+    ownhealth_core::health_log::add(
+        &mut conn,
+        ownhealth_core::health_log::kinds::DEVICE_USE,
+        w.pid("alex"),
+        json!({"device_type": "Intrauterine device", "placement_procedure_id": private})
+            .as_object()
+            .context("object")?,
+        &[],
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        &ownhealth_core::health_log::WriteOptions::new("person", true),
+    )
+    .await?;
+    let full = w.connect(&w.token(Tok::default()).await?).await?;
+    let rows = devices(&full).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["fields"]["sensitivity"], json!(["reproductive"]));
+    let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    assert!(devices(&narrow).await?.is_empty(), "the device inherits its procedure's label");
+    Ok(())
+}

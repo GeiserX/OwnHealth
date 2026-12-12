@@ -3,6 +3,25 @@
 
 export const dict = {
 	en: {
+		// ---- Health log: device_use ----
+		hl_device_use_title: "Implants and devices",
+		hl_device_use_add: "Log a device",
+		hl_device_use_note: "Devices placed in or on the body, such as a pacemaker or an insulin pump. Two devices of the same model stay separate records.",
+		hl_device_use_empty: "No devices logged yet.",
+		hl_device_use_untitled: "Device",
+		hl_device_use_f_device_type: "Type of device",
+		hl_device_use_f_device_type_hint: "For example pacemaker, insulin pump or hip implant.",
+		hl_device_use_f_manufacturer: "Manufacturer",
+		hl_device_use_f_model: "Model",
+		hl_device_use_f_identifier: "Serial number or UDI",
+		hl_device_use_f_identifier_hint: "Tells apart two devices of the same model.",
+		hl_device_use_f_site: "Where in the body",
+		hl_device_use_f_placed_on: "Placed on",
+		hl_device_use_f_removed_on: "Removed on",
+		hl_device_use_f_removed_on_hint: "Empty while the device is still in place.",
+		hl_device_use_f_placement_procedure_id: "Procedure that placed it",
+		hl_device_use_f_removal_procedure_id: "Procedure that removed it",
+		hl_device_use_f_note: "Note",
 		// ---- Health log ----
 		hl_nav: "Health log",
 		hl_intro: "Things you log over time, each with its own date. A correction keeps the earlier version in its history.",
@@ -2852,6 +2871,25 @@ export const dict = {
 		fu_mon_token_d: "A token an uptime monitor (Uptime Kuma or similar) uses to read whether this inbox works. It reads nothing else.",
 	},
 	es: {
+		// ---- Health log: device_use ----
+		hl_device_use_title: "Implantes y dispositivos",
+		hl_device_use_add: "Registrar un dispositivo",
+		hl_device_use_note: "Dispositivos colocados en el cuerpo o sobre él, como un marcapasos o una bomba de insulina. Dos dispositivos del mismo modelo son registros separados.",
+		hl_device_use_empty: "Aún no hay dispositivos registrados.",
+		hl_device_use_untitled: "Dispositivo",
+		hl_device_use_f_device_type: "Tipo de dispositivo",
+		hl_device_use_f_device_type_hint: "Por ejemplo marcapasos, bomba de insulina o prótesis de cadera.",
+		hl_device_use_f_manufacturer: "Fabricante",
+		hl_device_use_f_model: "Modelo",
+		hl_device_use_f_identifier: "Número de serie o UDI",
+		hl_device_use_f_identifier_hint: "Distingue dos dispositivos del mismo modelo.",
+		hl_device_use_f_site: "Dónde está en el cuerpo",
+		hl_device_use_f_placed_on: "Colocado el",
+		hl_device_use_f_removed_on: "Retirado el",
+		hl_device_use_f_removed_on_hint: "Vacío mientras el dispositivo siga colocado.",
+		hl_device_use_f_placement_procedure_id: "Procedimiento de colocación",
+		hl_device_use_f_removal_procedure_id: "Procedimiento de retirada",
+		hl_device_use_f_note: "Nota",
 		// ---- Health log ----
 		hl_nav: "Diario de salud",
 		hl_intro: "Lo que registras con el tiempo, cada cosa con su fecha. Una corrección guarda la versión anterior en el historial.",

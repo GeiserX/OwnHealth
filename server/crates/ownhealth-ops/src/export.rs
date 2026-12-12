@@ -66,7 +66,7 @@ const SKIP_RAW: [&str; 16] = [
     "source_item",
 ];
 /// These name the person `patient`, not `subject`.
-const PATIENT_FIELD: [&str; 3] = ["AllergyIntolerance", "FamilyMemberHistory", "Immunization"];
+const PATIENT_FIELD: [&str; 4] = ["AllergyIntolerance", "Device", "FamilyMemberHistory", "Immunization"];
 const GENOME_FILES: [(&str, &str); 4] = [
     ("facts_blob", "genome-facts.json"),
     ("vcf_blob", "genome.vcf.gz"),

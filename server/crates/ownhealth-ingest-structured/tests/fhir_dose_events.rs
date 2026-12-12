@@ -1,4 +1,5 @@
-//! Doses taken or skipped (core-data-28) come back from a FHIR export as MedicationAdministration.
+//! Health log records come back from a FHIR export: doses taken or skipped (core-data-28) as
+//! MedicationAdministration, devices in or on the body (core-data-33) as Device.
 //! Synthetic Carmen Ortega bundle; one exported from Alex, imported into Carmen.
 
 mod common;
@@ -182,5 +183,107 @@ async fn an_administration_entered_in_error_is_not_imported() -> R {
     )
     .await?;
     assert!(rows.is_empty(), "{rows:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn exported_devices_of_one_model_reimport_apart_and_a_bare_device_stays_context() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let spec = kinds::DEVICE_USE;
+    let alex = fam.profile("alex");
+    let src = SrcRef::New(SrcIn::manual(Some(fam.user("alex"))));
+    let opts = WriteOptions::new("person", false);
+    let device = |identifier: &str, placed: &str| {
+        json!({"device_type": "Neurostimulator", "manufacturer": "Synthetic Medical", "model": "SM-100",
+               "identifier": identifier, "site": "lower back", "placed_on": placed})
+    };
+    let first = log::add(
+        &mut tx,
+        spec,
+        alex,
+        device("SN-A", "2024-05-02").as_object().expect("object"),
+        &[],
+        &src,
+        &opts,
+    )
+    .await?;
+    for (identifier, placed) in [("SN-B", "2024-05-02"), ("SN-C", "2026-03-01")] {
+        log::add(
+            &mut tx,
+            spec,
+            alex,
+            device(identifier, placed).as_object().expect("object"),
+            &[],
+            &src,
+            &opts,
+        )
+        .await?;
+    }
+    let removal = json!({"removed_on": "2026-03-01"});
+    log::correct(
+        &mut tx,
+        spec,
+        alex,
+        first.id,
+        removal.as_object().expect("object"),
+        None,
+        &src,
+        &opts,
+        "replaced",
+    )
+    .await?;
+
+    // Rendered the way the export writes them: every version, with its lifecycle tag and patient.
+    let mut exported = Vec::new();
+    for row in log::list(&mut tx, spec, alex, None, false, VersionView::All).await? {
+        let mut resource = log::fhir_resource(spec, &row);
+        resource["patient"] = json!({"reference": "Patient/carmen-ortega"});
+        resource["meta"]["tag"] = json!([{"system": "urn:ownhealth:lifecycle", "code": row["status"]}]);
+        exported.push(resource);
+    }
+    assert_eq!(exported.len(), 4);
+    // A device of the sender's lab, not affixed to anyone, is context for the others.
+    exported.push(json!({"resourceType": "Device", "id": "lab-analyser", "type": {"text": "Synthetic analyser"}}));
+
+    let data = serde_json::to_vec(&bundle("carmen-devices", &exported))?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "carmen", &data, "devices.json", JSON).await?;
+    import_fhir(&mut tx, &env.blobs, doc).await?;
+    let carmen = fam.profile("carmen");
+    let rows = log::list(&mut tx, spec, carmen, None, false, VersionView::All).await?;
+    assert_eq!(rows.len(), 3, "the current version of each device, no analyser: {rows:?}");
+    let by = |identifier: &str| -> Vec<&serde_json::Map<String, Value>> {
+        rows.iter().filter(|r| r["identifier"] == identifier).collect()
+    };
+    let a = by("SN-A");
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0]["placed_on"], "2024-05-02");
+    assert_eq!(a[0]["removed_on"], "2026-03-01");
+    assert_eq!(by("SN-B")[0]["removed_on"], Value::Null, "the twin device is still in place");
+    assert_eq!(by("SN-C")[0]["placed_on"], "2026-03-01");
+    for row in &rows {
+        assert_eq!(row["model"], "SM-100");
+        assert_eq!(row["site"], "lower back");
+    }
+
+    let again = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "carmen",
+        &[data.as_slice(), b"\n"].concat(),
+        "devices-2.json",
+        JSON,
+    )
+    .await?;
+    let summary = import_fhir(&mut tx, &env.blobs, again).await?;
+    assert_eq!(summary.accepted, 0, "{summary:?}");
+    assert_eq!(
+        log::list(&mut tx, spec, carmen, None, false, VersionView::All)
+            .await?
+            .len(),
+        3
+    );
     Ok(())
 }

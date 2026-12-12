@@ -2,6 +2,25 @@
 import type { Table } from './langs.ts';
 
 export const it: Table = {
+	// ---- Health log: device_use ----
+	hl_device_use_title: "Impianti e dispositivi",
+	hl_device_use_add: "Registra un dispositivo",
+	hl_device_use_note: "Dispositivi posizionati nel corpo o sul corpo, come un pacemaker o un microinfusore di insulina. Due dispositivi dello stesso modello restano record separati.",
+	hl_device_use_empty: "Nessun dispositivo registrato.",
+	hl_device_use_untitled: "Dispositivo",
+	hl_device_use_f_device_type: "Tipo di dispositivo",
+	hl_device_use_f_device_type_hint: "Per esempio pacemaker, microinfusore di insulina o protesi d'anca.",
+	hl_device_use_f_manufacturer: "Produttore",
+	hl_device_use_f_model: "Modello",
+	hl_device_use_f_identifier: "Numero di serie o UDI",
+	hl_device_use_f_identifier_hint: "Distingue due dispositivi dello stesso modello.",
+	hl_device_use_f_site: "Dove si trova nel corpo",
+	hl_device_use_f_placed_on: "Posizionato il",
+	hl_device_use_f_removed_on: "Rimosso il",
+	hl_device_use_f_removed_on_hint: "Vuoto finché il dispositivo è ancora in sede.",
+	hl_device_use_f_placement_procedure_id: "Intervento di posizionamento",
+	hl_device_use_f_removal_procedure_id: "Intervento di rimozione",
+	hl_device_use_f_note: "Nota",
 	// ---- Health log ----
 	hl_nav: "Diario della salute",
 	hl_intro: "Ciò che registri nel tempo, ognuno con la sua data. Una correzione conserva la versione precedente nella cronologia.",

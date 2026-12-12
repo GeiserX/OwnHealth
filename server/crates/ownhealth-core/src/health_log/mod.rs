@@ -124,6 +124,9 @@ pub struct KindSpec {
     /// For a resource type the importer already maps (Observation, Condition): only a resource whose
     /// `category` has this code under [`RECORD_KIND_SYSTEM`] is this kind; `to_fhir` must write it.
     pub fhir_marker: Option<&'static str>,
+    /// For a resource type that also arrives as context for other resources (a `Device` that made
+    /// a reading): only a resource this accepts is this kind. The others stay context.
+    pub fhir_claim: Option<fn(&Value) -> bool>,
     /// The FHIR resource for one stored version (row columns as JSON).
     pub to_fhir: fn(&Map<String, Value>) -> Value,
     /// The fields for a received FHIR resource, or why it cannot be read.
@@ -183,7 +186,7 @@ impl KindSpec {
 pub const RECORD_KIND_SYSTEM: &str = "urn:ownhealth:fhir:record-kind";
 
 /// The health log kind a received FHIR resource is: by its marker category first, else by its type
-/// for kinds without a marker.
+/// for kinds without a marker, and only when the kind's claim (if any) accepts it.
 pub fn kind_for_fhir(resource: &Value) -> Option<&'static KindSpec> {
     let rtype = resource["resourceType"].as_str()?;
     let marked = |code: &str| {
@@ -202,6 +205,7 @@ pub fn kind_for_fhir(resource: &Value) -> Option<&'static KindSpec> {
                 Some(code) => marked(code),
                 None => true,
             }
+            && k.fhir_claim.is_none_or(|claim| claim(resource))
     })
 }
 

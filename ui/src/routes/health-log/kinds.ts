@@ -10,6 +10,8 @@ export interface FieldUi {
 	/** For a link: the records it may point to (`/records/<kind>`). */
 	recordKind?: RecordOut['kind'];
 	max?: number;
+	/** `false`: never shown in a summary such as the import review card (a serial number). */
+	summary?: false;
 }
 
 export interface KindUi {
@@ -44,6 +46,24 @@ export const KINDS: KindUi[] = [
 			{ name: 'unit', type: 'text', max: 50 },
 			{ name: 'route', type: 'text', max: 100 },
 			{ name: 'reason', type: 'text', max: 500 },
+			{ name: 'note', type: 'textarea', max: 4000 }
+		]
+	},
+	{
+		kind: 'device_use',
+		collection: 'device-uses',
+		titleField: 'device_type',
+		whenFields: ['placed_on', 'removed_on'],
+		fields: [
+			{ name: 'device_type', type: 'text', required: true, max: 200 },
+			{ name: 'manufacturer', type: 'text', max: 200 },
+			{ name: 'model', type: 'text', max: 200 },
+			{ name: 'identifier', type: 'text', max: 200, summary: false },
+			{ name: 'site', type: 'text', max: 200 },
+			{ name: 'placed_on', type: 'date' },
+			{ name: 'removed_on', type: 'date' },
+			{ name: 'placement_procedure_id', type: 'link', recordKind: 'procedure' },
+			{ name: 'removal_procedure_id', type: 'link', recordKind: 'procedure' },
 			{ name: 'note', type: 'textarea', max: 4000 }
 		]
 	}
@@ -128,6 +148,9 @@ export function errorField(spec: KindUi, message: string): string | null {
 	return name && spec.fields.some((f) => f.name === name) ? name : null;
 }
 
+/** A date without a time (`YYYY-MM-DD`): shown as a day, never as midnight in some time zone. */
+export const isDay = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value);
+
 /** When a record happened: its first time field present. */
 export function when(spec: KindUi, row: LogRecord): string | null {
 	for (const name of spec.whenFields) {
@@ -144,7 +167,7 @@ export function reviewFields(payload: Record<string, unknown>) {
 	const record = payload.record as Record<string, unknown> | undefined;
 	if (!spec || !record) return null;
 	const fields = spec.fields
-		.filter((field) => field.type !== 'link' && record[field.name] != null)
+		.filter((field) => field.type !== 'link' && field.summary !== false && record[field.name] != null)
 		.map(({ name }) => ({ name, value: record[name] }));
 	return { kind: spec.kind, fields };
 }

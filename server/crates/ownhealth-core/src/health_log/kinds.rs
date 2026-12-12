@@ -7,7 +7,7 @@ use super::{Field, KindSpec, LinkTarget, Ty};
 use crate::error::{Error, Result};
 
 /// Every health log kind, in the order the app lists them.
-pub static KINDS: &[&KindSpec] = &[DOSE_EVENT];
+pub static KINDS: &[&KindSpec] = &[DOSE_EVENT, DEVICE_USE];
 
 /// The text of a FHIR CodeableConcept: its text, else its first coding's display or code.
 pub fn concept_text(concept: &Value) -> Option<String> {
@@ -82,6 +82,7 @@ pub const DOSE_EVENT: &KindSpec = &KindSpec {
     check: dose_check,
     fhir_type: "MedicationAdministration",
     fhir_marker: None,
+    fhir_claim: None,
     to_fhir: dose_to_fhir,
     from_fhir: dose_from_fhir,
 };
@@ -222,6 +223,188 @@ fn dose_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, String> 
     Ok(out)
 }
 
+// ------------------------------------------------------------- device_use --
+
+/// The date a device was placed, carried on the exported Device.
+pub const PLACED_ON_URL: &str = "urn:ownhealth:fhir:device-placed-on";
+/// The date a device was removed.
+pub const REMOVED_ON_URL: &str = "urn:ownhealth:fhir:device-removed-on";
+/// Where on the body the device sits.
+pub const BODY_SITE_URL: &str = "urn:ownhealth:fhir:device-body-site";
+/// The procedure that placed the device.
+pub const PLACEMENT_PROCEDURE_URL: &str = "urn:ownhealth:fhir:device-placement-procedure";
+/// The procedure that removed the device.
+pub const REMOVAL_PROCEDURE_URL: &str = "urn:ownhealth:fhir:device-removal-procedure";
+
+pub const DEVICE_USE: &KindSpec = &KindSpec {
+    kind: "device_use",
+    table: "device_use",
+    path: "device-uses",
+    fields: &[
+        Field::req("device_type", Ty::Text(200)),
+        Field::opt("manufacturer", Ty::Text(200)),
+        Field::opt("model", Ty::Text(200)),
+        // A serial number or UDI. It tells two devices of one model apart; it never names a record.
+        Field::opt("identifier", Ty::Text(200)),
+        Field::opt("site", Ty::Text(200)),
+        Field::opt("placed_on", Ty::Date),
+        Field::opt("removed_on", Ty::Date),
+        Field::opt(
+            "placement_procedure_id",
+            Ty::Link(LinkTarget {
+                table: "procedure",
+                mcp_kind: Some("procedure"),
+                copy: None,
+            }),
+        ),
+        Field::opt(
+            "removal_procedure_id",
+            Ty::Link(LinkTarget {
+                table: "procedure",
+                mcp_kind: Some("procedure"),
+                copy: None,
+            }),
+        ),
+        Field::opt("note", Ty::Text(4000)),
+    ],
+    title_field: "device_type",
+    when_fields: &["placed_on", "removed_on"],
+    forced_labels: &[],
+    check: device_check,
+    fhir_type: "Device",
+    fhir_marker: None,
+    fhir_claim: Some(device_claim),
+    to_fhir: device_to_fhir,
+    from_fhir: device_from_fhir,
+};
+
+fn device_check(f: &Map<String, Value>) -> Result<()> {
+    let date = |k: &str| f.get(k).and_then(Value::as_str);
+    // ISO dates compare as text.
+    if let (Some(placed), Some(removed)) = (date("placed_on"), date("removed_on"))
+        && removed < placed
+    {
+        return Err(Error::Invalid(
+            "removed_on: must be on or after placed_on (the day the device was placed)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A received Device is a device in or on this person only when it names the patient it is
+/// affixed to. Any other Device (a lab analyser, the watch behind a reading) stays context.
+fn device_claim(r: &Value) -> bool {
+    r["patient"]["reference"].as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn device_to_fhir(row: &Map<String, Value>) -> Value {
+    let mut out = Map::new();
+    out.insert(
+        "status".into(),
+        json!(if some(row, "removed_on").is_some() {
+            "inactive"
+        } else {
+            "active"
+        }),
+    );
+    put(&mut out, "type", some(row, "device_type").map(|t| text_concept(&t)));
+    put(&mut out, "manufacturer", some(row, "manufacturer"));
+    put(&mut out, "modelNumber", some(row, "model"));
+    put(
+        &mut out,
+        "identifier",
+        some(row, "identifier").map(|i| json!([{"value": i}])),
+    );
+    let mut extension = Vec::new();
+    if let Some(placed) = some(row, "placed_on") {
+        extension.push(json!({"url": PLACED_ON_URL, "valueDate": placed}));
+    }
+    if let Some(removed) = some(row, "removed_on") {
+        extension.push(json!({"url": REMOVED_ON_URL, "valueDate": removed}));
+    }
+    if let Some(site) = some(row, "site") {
+        extension.push(json!({"url": BODY_SITE_URL, "valueCodeableConcept": text_concept(&site)}));
+    }
+    for (field, url) in [
+        ("placement_procedure_id", PLACEMENT_PROCEDURE_URL),
+        ("removal_procedure_id", REMOVAL_PROCEDURE_URL),
+    ] {
+        if let Some(Value::String(id)) = some(row, field) {
+            extension.push(json!({"url": url, "valueReference": {"reference": format!("Procedure/{id}")}}));
+        }
+    }
+    if !extension.is_empty() {
+        out.insert("extension".into(), Value::Array(extension));
+    }
+    put(&mut out, "note", some(row, "note").map(|n| json!([{"text": n}])));
+    Value::Object(out)
+}
+
+fn device_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, String> {
+    if r["status"] == "entered-in-error" {
+        return Err("entered in error".into());
+    }
+    let device_type = concept_text(&r["type"])
+        .or_else(|| {
+            r["deviceName"]
+                .as_array()?
+                .iter()
+                .find_map(|n| n["name"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .ok_or("no device type")?;
+    let text = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| json!(s))
+    };
+    let identifier = r["identifier"]
+        .as_array()
+        .and_then(|ids| ids.iter().find_map(|i| text(&i["value"])))
+        .or_else(|| text(&r["serialNumber"]))
+        .or_else(|| {
+            r["udiCarrier"]
+                .as_array()
+                .and_then(|u| u.iter().find_map(|c| text(&c["deviceIdentifier"])))
+        });
+    let mut out = Map::new();
+    out.insert("device_type".into(), json!(device_type));
+    put(&mut out, "manufacturer", text(&r["manufacturer"]));
+    put(&mut out, "model", text(&r["modelNumber"]));
+    put(&mut out, "identifier", identifier);
+    put(
+        &mut out,
+        "site",
+        extension_value(r, BODY_SITE_URL, "valueCodeableConcept")
+            .and_then(concept_text)
+            .map(Value::String),
+    );
+    put(
+        &mut out,
+        "placed_on",
+        extension_value(r, PLACED_ON_URL, "valueDate").cloned(),
+    );
+    put(
+        &mut out,
+        "removed_on",
+        extension_value(r, REMOVED_ON_URL, "valueDate").cloned(),
+    );
+    // The procedure references name records of the sender's system: never read them as local links.
+    put(
+        &mut out,
+        "note",
+        r["note"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|n| n["text"].as_str())
+            .map(|n| json!(n)),
+    );
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +472,66 @@ mod tests {
                 .starts_with("unit:")
         );
         assert!(err(json!({"dose_state": "skipped", "scheduled_at": "2026-03-01T07:00:00Z"})).starts_with("medicine:"));
+    }
+
+    #[test]
+    fn a_device_round_trips_through_device_without_its_local_links() {
+        let row = json!({"id": "00000000-0000-0000-0000-000000000003", "device_type": "Pacemaker",
+               "manufacturer": "Synthetic Medical", "model": "SM-100", "identifier": "SN-0001",
+               "site": "left chest", "placed_on": "2024-05-02", "removed_on": "2026-03-01",
+               "placement_procedure_id": "00000000-0000-0000-0000-0000000000aa",
+               "removal_procedure_id": null, "note": "checked yearly", "sensitivity": []});
+        let row = row.as_object().expect("object").clone();
+        let resource = fhir_resource(DEVICE_USE, &row);
+        assert_eq!(resource["resourceType"], "Device");
+        assert_eq!(resource["status"], "inactive", "a removed device");
+        assert_eq!(
+            resource["extension"][3]["valueReference"]["reference"],
+            "Procedure/00000000-0000-0000-0000-0000000000aa"
+        );
+        let back = device_from_fhir(&resource).expect("valid FHIR");
+        let back = normalize(DEVICE_USE, &back, None).expect("valid device");
+        for key in [
+            "device_type",
+            "manufacturer",
+            "model",
+            "identifier",
+            "site",
+            "placed_on",
+            "removed_on",
+            "note",
+        ] {
+            assert_eq!(back[key], row[key], "{key}");
+        }
+        assert_eq!(back["placement_procedure_id"], Value::Null, "a foreign id is never a local link");
+    }
+
+    #[test]
+    fn only_a_device_affixed_to_the_patient_is_a_device_use() {
+        let analyser = json!({"resourceType": "Device", "type": {"text": "Synthetic analyser"}});
+        assert!(crate::health_log::kind_for_fhir(&analyser).is_none());
+        let mut implant = analyser.clone();
+        implant["patient"] = json!({"reference": "Patient/example"});
+        assert_eq!(crate::health_log::kind_for_fhir(&implant), Some(DEVICE_USE));
+        assert!(device_from_fhir(&json!({"status": "active"})).is_err(), "no type");
+        assert!(device_from_fhir(&json!({"status": "entered-in-error", "type": {"text": "x"}})).is_err());
+    }
+
+    #[test]
+    fn a_device_is_not_removed_before_it_was_placed() {
+        let err = normalize(
+            DEVICE_USE,
+            json!({"device_type": "Insulin pump", "placed_on": "2026-03-02", "removed_on": "2026-03-01"})
+                .as_object()
+                .expect("object"),
+            None,
+        )
+        .expect_err("removal first")
+        .to_string();
+        assert!(err.starts_with("removed_on:"), "{err}");
+        let err = normalize(DEVICE_USE, json!({"model": "X"}).as_object().expect("object"), None)
+            .expect_err("no type")
+            .to_string();
+        assert!(err.starts_with("device_type:"), "{err}");
     }
 }

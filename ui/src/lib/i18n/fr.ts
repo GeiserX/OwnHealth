@@ -2,6 +2,25 @@
 import type { Table } from './langs.ts';
 
 export const fr: Table = {
+	// ---- Health log: device_use ----
+	hl_device_use_title: "Implants et dispositifs",
+	hl_device_use_add: "Noter un dispositif",
+	hl_device_use_note: "Dispositifs placés dans ou sur le corps, comme un stimulateur cardiaque ou une pompe à insuline. Deux dispositifs du même modèle restent des enregistrements distincts.",
+	hl_device_use_empty: "Aucun dispositif noté pour l'instant.",
+	hl_device_use_untitled: "Dispositif",
+	hl_device_use_f_device_type: "Type de dispositif",
+	hl_device_use_f_device_type_hint: "Par exemple stimulateur cardiaque, pompe à insuline ou prothèse de hanche.",
+	hl_device_use_f_manufacturer: "Fabricant",
+	hl_device_use_f_model: "Modèle",
+	hl_device_use_f_identifier: "Numéro de série ou UDI",
+	hl_device_use_f_identifier_hint: "Distingue deux dispositifs du même modèle.",
+	hl_device_use_f_site: "Emplacement dans le corps",
+	hl_device_use_f_placed_on: "Posé le",
+	hl_device_use_f_removed_on: "Retiré le",
+	hl_device_use_f_removed_on_hint: "Vide tant que le dispositif est en place.",
+	hl_device_use_f_placement_procedure_id: "Intervention de pose",
+	hl_device_use_f_removal_procedure_id: "Intervention de retrait",
+	hl_device_use_f_note: "Note",
 	// ---- Health log ----
 	hl_nav: "Journal de santé",
 	hl_intro: "Ce que vous notez au fil du temps, chaque élément avec sa date. Une correction garde la version précédente dans l'historique.",

@@ -2,6 +2,25 @@
 import type { Table } from './langs.ts';
 
 export const de: Table = {
+	// ---- Health log: device_use ----
+	hl_device_use_title: "Implantate und Geräte",
+	hl_device_use_add: "Gerät eintragen",
+	hl_device_use_note: "Geräte im oder am Körper, zum Beispiel ein Herzschrittmacher oder eine Insulinpumpe. Zwei Geräte desselben Modells bleiben getrennte Einträge.",
+	hl_device_use_empty: "Noch keine Geräte eingetragen.",
+	hl_device_use_untitled: "Gerät",
+	hl_device_use_f_device_type: "Art des Geräts",
+	hl_device_use_f_device_type_hint: "Zum Beispiel Herzschrittmacher, Insulinpumpe oder Hüftprothese.",
+	hl_device_use_f_manufacturer: "Hersteller",
+	hl_device_use_f_model: "Modell",
+	hl_device_use_f_identifier: "Seriennummer oder UDI",
+	hl_device_use_f_identifier_hint: "Unterscheidet zwei Geräte desselben Modells.",
+	hl_device_use_f_site: "Stelle am Körper",
+	hl_device_use_f_placed_on: "Eingesetzt am",
+	hl_device_use_f_removed_on: "Entfernt am",
+	hl_device_use_f_removed_on_hint: "Leer, solange das Gerät noch eingesetzt ist.",
+	hl_device_use_f_placement_procedure_id: "Eingriff zum Einsetzen",
+	hl_device_use_f_removal_procedure_id: "Eingriff zum Entfernen",
+	hl_device_use_f_note: "Notiz",
 	// ---- Health log ----
 	hl_nav: "Gesundheitstagebuch",
 	hl_intro: "Was du mit der Zeit festhältst, jeweils mit Datum. Eine Korrektur behält die frühere Version im Verlauf.",

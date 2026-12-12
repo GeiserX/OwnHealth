@@ -7,7 +7,7 @@
 	import { errText, Loader } from '#lib/components/pages1/util.svelte';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
-	import { fieldKey, optionKey, split, when, type FieldUi, type KindUi } from './kinds';
+	import { fieldKey, isDay, optionKey, split, when, type FieldUi, type KindUi } from './kinds';
 	import LogForm from './LogForm.svelte';
 
 	let { profile, spec, canWrite }: { profile: ProfileSummary; spec: KindUi; canWrite: boolean } = $props();
@@ -106,7 +106,7 @@
 				{/if}
 				{#if row.sensitivity.length}<span class="chip">{t('i2_sens_chip')}</span>{/if}
 				{#if row.status !== 'current'}<span class="chip">{t('med_st_' + row.status)}</span>{/if}
-				{#if at}<span class="dim when">{dateTime.format(new Date(at))}</span>{/if}
+				{#if at}<span class="dim when">{(isDay(at) ? dateOnly : dateTime).format(new Date(at))}</span>{/if}
 			</div>
 			<dl>
 				{#each details as field (field.name)}

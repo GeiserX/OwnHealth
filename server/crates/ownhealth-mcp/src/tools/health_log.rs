@@ -763,6 +763,7 @@ macro_rules! domain {
 }
 
 domain!(DOSE_EVENT, kinds::DOSE_EVENT);
+domain!(DEVICE_USE, kinds::DEVICE_USE);
 
 /// Every health log change domain, for `propose_change`.
-pub static DOMAINS: &[&ChangeDomain] = &[&DOSE_EVENT];
+pub static DOMAINS: &[&ChangeDomain] = &[&DOSE_EVENT, &DEVICE_USE];

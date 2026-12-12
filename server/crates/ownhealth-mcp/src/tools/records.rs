@@ -42,7 +42,7 @@ fn all_kinds() -> Vec<&'static str> {
 pub static SPEC: ToolSpec = ToolSpec {
     name: "list_records",
     title: "Clinical records",
-    description: "List or read clinical records, observations, appointments, supplement plans and health log records (doses taken or skipped) with their revisions and source citations.",
+    description: "List or read clinical records, observations, appointments, supplement plans and health log records (doses taken or skipped, devices in or on the body) with their revisions and source citations.",
     input_schema,
     any_scope: &[CLINICAL_SCOPE, "read:labs", "read:vitals", "read:wearables"],
     all_scopes: &[],

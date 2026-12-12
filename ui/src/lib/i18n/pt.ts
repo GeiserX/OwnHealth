@@ -2,6 +2,25 @@
 import type { Table } from './langs.ts';
 
 export const pt: Table = {
+	// ---- Health log: device_use ----
+	hl_device_use_title: "Implantes e dispositivos",
+	hl_device_use_add: "Registar um dispositivo",
+	hl_device_use_note: "Dispositivos colocados no corpo ou sobre ele, como um pacemaker ou uma bomba de insulina. Dois dispositivos do mesmo modelo ficam como registos separados.",
+	hl_device_use_empty: "Ainda não há dispositivos registados.",
+	hl_device_use_untitled: "Dispositivo",
+	hl_device_use_f_device_type: "Tipo de dispositivo",
+	hl_device_use_f_device_type_hint: "Por exemplo pacemaker, bomba de insulina ou prótese da anca.",
+	hl_device_use_f_manufacturer: "Fabricante",
+	hl_device_use_f_model: "Modelo",
+	hl_device_use_f_identifier: "Número de série ou UDI",
+	hl_device_use_f_identifier_hint: "Distingue dois dispositivos do mesmo modelo.",
+	hl_device_use_f_site: "Onde está no corpo",
+	hl_device_use_f_placed_on: "Colocado em",
+	hl_device_use_f_removed_on: "Retirado em",
+	hl_device_use_f_removed_on_hint: "Vazio enquanto o dispositivo continuar colocado.",
+	hl_device_use_f_placement_procedure_id: "Procedimento de colocação",
+	hl_device_use_f_removal_procedure_id: "Procedimento de remoção",
+	hl_device_use_f_note: "Nota",
 	// ---- Health log ----
 	hl_nav: "Diário de saúde",
 	hl_intro: "O que registas ao longo do tempo, cada coisa com a sua data. Uma correção guarda a versão anterior no histórico.",

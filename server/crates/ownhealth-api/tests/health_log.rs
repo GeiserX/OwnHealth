@@ -286,3 +286,104 @@ async fn a_dose_of_a_private_course_stays_private_and_tokens_cannot_write() -> R
     assert_eq!(st, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+#[tokio::test]
+async fn devices_log_two_of_one_model_remove_one_and_name_a_bad_date() -> R {
+    let a = app().await?;
+    let (st, placement) = post(
+        &a,
+        "alex",
+        "/profiles/alex/records/procedure",
+        json!({"kind": "procedure", "text": "Synthetic pump placement", "performed": "2025-02-01"}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{placement}");
+    let device = |identifier: &str| {
+        json!({"device_type": "Insulin pump", "manufacturer": "Synthetic Medical", "model": "SP-2",
+               "identifier": identifier, "site": "abdomen", "placed_on": "2025-02-01",
+               "placement_procedure_id": id(&placement)})
+    };
+    let (st, first) = post(&a, "alex", "/profiles/alex/device-uses", device("SN-1")).await?;
+    assert_eq!(st, StatusCode::CREATED, "{first}");
+    assert_eq!(first["kind"], "device_use");
+    assert_eq!(first["placement_procedure_id"], id(&placement));
+    let (st, second) = post(&a, "alex", "/profiles/alex/device-uses", device("SN-2")).await?;
+    assert_eq!(st, StatusCode::CREATED, "{second}");
+
+    // Removed before it was placed: the error names the field.
+    let (st, bad) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/device-uses/{}/correct", id(&first)),
+        json!({"removed_on": "2025-01-01"}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    let message = bad["detail"]["message"].as_str().unwrap_or_default().to_string();
+    assert!(message.starts_with("removed_on:"), "{bad}");
+
+    let (st, removed) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/device-uses/{}/correct", id(&first)),
+        json!({"removed_on": "2026-02-01", "correction_reason": "replaced"}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{removed}");
+    assert_eq!(removed["identifier"], "SN-1");
+    assert_eq!(removed["placed_on"], "2025-02-01");
+    assert_eq!(removed["removed_on"], "2026-02-01");
+
+    let (st, list) = get(&a, "alex", "/profiles/alex/device-uses").await?;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2);
+    let identifiers: Vec<&str> = items.iter().filter_map(|r| r["identifier"].as_str()).collect();
+    assert!(identifiers.contains(&"SN-1") && identifiers.contains(&"SN-2"), "{list}");
+    let (st, one) = get(&a, "alex", &format!("/profiles/alex/device-uses/{}", id(&second))).await?;
+    assert_eq!(st, StatusCode::OK, "{one}");
+    assert_eq!(one["removed_on"], Value::Null);
+
+    let (st, missing) = post(&a, "alex", "/profiles/alex/device-uses", json!({"model": "SP-2"})).await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{missing}");
+    assert!(
+        missing["detail"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("device_type:"),
+        "{missing}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_device_linked_to_a_private_procedure_is_hidden_without_read_sensitive() -> R {
+    let a = app().await?;
+    let (st, procedure) = post(
+        &a,
+        "alex",
+        "/profiles/alex/records/procedure",
+        json!({"kind": "procedure", "text": "Synthetic IUD placement", "performed": "2025-02-01",
+               "sensitivity": ["reproductive"]}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{procedure}");
+    let (st, device) = post(
+        &a,
+        "alex",
+        "/profiles/alex/device-uses",
+        json!({"device_type": "Intrauterine device", "placed_on": "2025-02-01",
+               "placement_procedure_id": id(&procedure)}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{device}");
+    assert_eq!(device["sensitivity"], json!(["reproductive"]));
+
+    grant(&a, "sam", "viewer", &["read:records"]).await?;
+    let (st, list) = get(&a, "sam", "/profiles/alex/device-uses").await?;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    assert!(list["items"].as_array().expect("items").is_empty());
+    let (st, _) = get(&a, "sam", &format!("/profiles/alex/device-uses/{}", id(&device))).await?;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    Ok(())
+}
