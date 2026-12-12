@@ -30,8 +30,11 @@
 //! blanked when its description names a position or says it stands for a profile position field
 //! ([`PROFILE_POSITIONS`]), even when the description comes after its values.
 //!
-//! Times: FIT timestamps are UTC (seconds since 1989-12-31 00:00 UTC), so no time zone is read or
-//! guessed and samples keep no offset. A time before 2000 (a device whose clock was never set writes
+//! Times: FIT timestamps are UTC (seconds since 1989-12-31 00:00 UTC). The `activity` message also
+//! carries the watch's local time (`local_timestamp`): the two give the offset the watch was in, which
+//! every sample of the file keeps ([`Read::offset_min`]), so a run at 00:30 +02:00 falls on its own
+//! local day. A file without it, or with a difference that is no real offset (not a quarter hour, past
+//! ±14 h), keeps no offset; nothing is guessed. A time before 2000 (a device whose clock was never set writes
 //! times near 1990) or more than a day ahead, an activity that ends more than a day ahead or lasts more
 //! than [`MAX_SPAN_DAYS`] days, is counted as `bad_time`.
 //!
@@ -193,6 +196,9 @@ pub struct Read {
     pub bad_time: i64,
     /// Readings and activities past [`MAX_MINUTES`] and [`MAX_ACTIVITIES`].
     pub over_limit: i64,
+    /// The UTC offset in minutes the device wrote its local times in (FIT `activity.local_timestamp`,
+    /// an explicit offset of a GPX or TCX time), when the file says it.
+    pub offset_min: Option<i16>,
     /// The file held at least one position (never its value).
     pub positions: bool,
     /// (global message number, field number) of the profile fields that held a position: what
@@ -246,6 +252,24 @@ fn timestamp(v: &FitValue) -> Option<DateTime<Utc>> {
         FitValue::Timestamp(t) => Some(t.with_timezone(&Utc)),
         _ => None,
     }
+}
+
+/// The offset between a FIT UTC time and its local time, in minutes, when it is a real zone's offset.
+/// fitparser turns both into instants of the server's own zone from the FIT epoch, so the seconds each
+/// is past that epoch are compared, never the server's clock.
+fn local_offset(utc: &DateTime<chrono::Local>, local: &DateTime<chrono::Local>) -> Option<i16> {
+    let epoch = chrono::NaiveDate::from_ymd_opt(1989, 12, 31)?.and_hms_opt(0, 0, 0)?;
+    let utc_secs = (utc.with_timezone(&Utc) - epoch.and_utc()).num_seconds();
+    let local_epoch = chrono::Local.from_local_datetime(&epoch).earliest()?;
+    let local_secs = (*local - local_epoch).num_seconds();
+    whole_offset(local_secs - utc_secs)
+}
+
+/// `seconds` as an offset in minutes, when it is a whole quarter hour within ±14 h.
+pub(crate) fn whole_offset(seconds: i64) -> Option<i16> {
+    (seconds % 900 == 0 && seconds.abs() <= 14 * 3600)
+        .then(|| i16::try_from(seconds / 60).ok())
+        .flatten()
 }
 
 fn number(v: &FitValue) -> Option<f64> {
@@ -411,6 +435,13 @@ fn take(out: &mut Read, kind: MesgNum, fields: &[fitparser::FitDataField], lates
                 return;
             };
             archive_heart_rate(out, t, hr, latest);
+        }
+        MesgNum::Activity => {
+            if let (Some(FitValue::Timestamp(utc)), Some(FitValue::Timestamp(local))) =
+                (get("timestamp"), get("local_timestamp"))
+            {
+                out.offset_min = out.offset_min.or_else(|| local_offset(utc, local));
+            }
         }
         MesgNum::Session => {
             if out.sessions.len() >= MAX_ACTIVITIES {
@@ -732,7 +763,7 @@ pub fn samples(read: &Read, latest: DateTime<Utc>) -> (Vec<Sample>, BTreeMap<&'s
             t,
             t_end: None,
             v: (sum / f64::from(*n)).round(),
-            tz: None,
+            tz: read.offset_min,
             source: 0,
         });
     }
@@ -771,7 +802,7 @@ pub fn samples(read: &Read, latest: DateTime<Utc>) -> (Vec<Sample>, BTreeMap<&'s
                     t: start,
                     t_end: end,
                     v: (km * 1000.0).round() / 1000.0,
-                    tz: None,
+                    tz: read.offset_min,
                     source: 0,
                 });
             } else {
@@ -786,7 +817,7 @@ pub fn samples(read: &Read, latest: DateTime<Utc>) -> (Vec<Sample>, BTreeMap<&'s
                     t: start,
                     t_end: end,
                     v: kcal.round(),
-                    tz: None,
+                    tz: read.offset_min,
                     source: 0,
                 });
             } else {

@@ -1039,6 +1039,52 @@ async fn a_sample_can_return_to_a_previous_value() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn an_impossible_value_is_counted_and_never_averaged() -> anyhow::Result<()> {
+    let env = Env::new().await?;
+    let id = env.seed_source().await?;
+    let t = env.fake().t;
+    {
+        let mut fake = env.fake();
+        fake.connections = json!([["polar", "active"]]);
+        fake.rows = vec![
+            sample("raw", "polar", "oxygen_saturation", 50., "%", t),
+            sample(
+                "raw",
+                "polar",
+                "oxygen_saturation",
+                150.,
+                "%",
+                t + chrono::Duration::minutes(5),
+            ),
+            sample(
+                "raw",
+                "polar",
+                "steps",
+                -40.,
+                "count",
+                t + chrono::Duration::minutes(10),
+            ),
+        ];
+        fake.scores.clear();
+    }
+    let out = poll(&env.ctx, &env.base, id).await?;
+    assert_eq!(out.skipped.get("invalid_value"), Some(&2), "{out:?}");
+    assert_eq!(
+        env.count("select count(*) from wearable_sample where profile_id = $1")
+            .await?,
+        1
+    );
+    assert_eq!(
+        env.count(
+            "select v_avg::int8 from wearable_rollup where profile_id = $1 and metric = 'spo2' and bucket = 'day'"
+        )
+        .await?,
+        50
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_vendor_score_can_return_to_a_previous_value() -> anyhow::Result<()> {
     let env = Env::new().await?;
     let id = env.seed_source().await?;

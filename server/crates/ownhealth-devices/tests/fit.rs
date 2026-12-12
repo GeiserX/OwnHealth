@@ -85,14 +85,15 @@ async fn a_generated_fit_file_gives_per_minute_heart_rate_and_one_distance_and_e
     assert_eq!(rows(&env, "distance").await?, [(at(fw::RUN_START), end, 5.23)]);
     assert_eq!(rows(&env, "active_energy").await?, [(at(fw::RUN_START), end, 312.0)]);
     assert_eq!(samples(&env).await?, 32);
-    // FIT times are UTC: no offset is stored, even though the activity message carries a local time
+    // FIT times are UTC; the activity message's local time says the watch was at +01:00, and every
+    // sample keeps that offset, so the run falls on its local day
     assert_eq!(
         env.count(
-            "select count(*) from wearable_sample where profile_id = $1 and tz_offset_min is not null",
+            "select count(*) from wearable_sample where profile_id = $1 and tz_offset_min = 60",
             env.fam.profile("lucia"),
         )
         .await?,
-        0
+        32
     );
     // one device, named by the file, its serial number as the external id
     let sources: Vec<(String, Option<String>, Option<String>)> =

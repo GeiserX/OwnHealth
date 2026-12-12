@@ -309,6 +309,43 @@ const LABELS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// The values one stored sample of a metric can hold, in the registry unit: `(lowest, lowest allowed,
+/// highest)`, both ends inclusive unless `lowest allowed` is false (then the value must be above it).
+/// The limits are what a body or a device can physically produce, wide enough to keep real extremes (a
+/// pulse of 250 in a sprint, an SpO2 of 60 in a crisis): they catch a negative count, a saturation
+/// above 100 % or a number past what the store's 4-byte real holds, not an unusual reading.
+const VALID: [(&str, f64, bool, f64); 16] = [
+    ("steps", 0.0, true, 500_000.0),
+    ("hr", 0.0, false, 350.0),
+    ("hr_resting", 0.0, false, 250.0),
+    ("hrv_sdnn", 0.0, false, 3_000.0),
+    ("hrv_rmssd", 0.0, false, 3_000.0),
+    ("vo2max", 0.0, false, 120.0),
+    ("spo2", 0.0, false, 100.0),
+    ("resp_rate", 0.0, false, 150.0),
+    ("weight", 0.0, false, 700.0),
+    ("bp_systolic", 0.0, false, 400.0),
+    ("bp_diastolic", 0.0, false, 300.0),
+    ("active_energy", 0.0, true, 50_000.0),
+    ("distance", 0.0, true, 2_000.0),
+    ("sleep_asleep", 0.0, false, 1_440.0),
+    ("sleep_in_bed", 0.0, false, 1_440.0),
+    ("glucose_cgm", 0.0, false, 2_000.0),
+];
+
+/// Whether `v` can be one sample of `key` in the registry unit ([`VALID`]). Every device writer checks
+/// it after converting units and before storing, so an impossible number is reported, never averaged.
+/// A metric without limits takes any finite number a 4-byte real holds.
+pub fn plausible(key: &str, v: f64) -> bool {
+    if !v.is_finite() || v.abs() > f64::from(f32::MAX) {
+        return false;
+    }
+    VALID
+        .iter()
+        .find(|m| m.0 == key)
+        .is_none_or(|&(_, lo, lo_in, hi)| (v > lo || (lo_in && v == lo)) && v <= hi)
+}
+
 pub const SLEEP_METRICS: [&str; 2] = ["sleep_asleep", "sleep_in_bed"];
 
 pub fn daily_metrics() -> Vec<String> {
@@ -1092,6 +1129,27 @@ pub fn day_start(d: NaiveDate) -> DateTime<Utc> {
 #[cfg(test)]
 mod note_tests {
     use super::*;
+
+    #[test]
+    fn impossible_values_are_not_samples_and_real_extremes_are() {
+        // every charted metric has limits, so no device writer stores a number nothing could measure
+        for m in METRICS {
+            assert!(VALID.iter().any(|v| v.0 == m.0), "{} has no limits", m.0);
+        }
+        assert!(!plausible("spo2", 150.0));
+        assert!(plausible("spo2", 100.0));
+        assert!(!plausible("spo2", 0.0));
+        assert!(plausible("spo2", 62.0));
+        assert!(!plausible("hr", -60.0));
+        assert!(plausible("hr", 230.0));
+        assert!(!plausible("steps", -5.0));
+        assert!(plausible("steps", 0.0));
+        assert!(!plausible("sleep_asleep", 0.0));
+        assert!(!plausible("weight", 1e39));
+        assert!(!plausible("unknown_metric", 1e39));
+        assert!(plausible("unknown_metric", -3.0));
+        assert!(!plausible("hr", f64::NAN));
+    }
 
     #[test]
     fn a_device_id_is_shown_by_its_end() {

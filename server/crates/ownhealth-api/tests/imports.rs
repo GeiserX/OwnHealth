@@ -995,6 +995,35 @@ async fn cgm_export_in(a: &App, slug: &str, bytes: &[u8], zone: &str) -> anyhow:
     Ok(doc)
 }
 
+#[tokio::test]
+async fn only_an_explicit_timezone_reread_moves_a_cgm_upload() -> R {
+    let a = app().await?;
+    ownhealth_devices::register();
+    let doc = cgm_export_in(&a, "lucia", CLARITY, "Europe/Madrid").await?;
+    for (reread, expected) in [("false", 60), ("true", -300)] {
+        let (status, result) = a
+            .upload(
+                "alex",
+                &[
+                    ("profile", "lucia"),
+                    ("timezone", "America/New_York"),
+                    ("timezone_reread", reread),
+                ],
+                &[("clarity.csv", CLARITY)],
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, None).await?;
+        let offsets: Vec<Option<i16>> =
+            sqlx::query_scalar("select tz_offset_min from wearable_sample where document_id = $1")
+                .bind(doc)
+                .fetch_all(&a.rt.pool)
+                .await?;
+        assert_eq!(offsets, [Some(expected)], "timezone_reread={reread}");
+    }
+    Ok(())
+}
+
 /// A running CGM import holds its profile's export lock and then writes the document row. Moving that
 /// export through the API waits for the lock before it locks the row, so the move and the import run
 /// one after the other: neither is aborted as a deadlock (40P01).

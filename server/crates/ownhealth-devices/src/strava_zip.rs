@@ -452,7 +452,13 @@ impl XmlReadings {
         match path {
             [Gpx, Track, Type] => self.activity.sport = gpx_sport(value),
             [Gpx, Track, Segment, Point, Time] | [Tcx, Activities, Activity, Lap, TcxTrack, TcxPoint, Time] => {
-                self.point.time = utc(value)
+                self.point.time = utc(value);
+                // a time written with its local offset (not `Z`) says the zone the activity was in
+                if self.out.offset_min.is_none() && !value.ends_with(['Z', 'z']) {
+                    self.out.offset_min = DateTime::parse_from_rfc3339(value)
+                        .ok()
+                        .and_then(|t| fit::whole_offset(i64::from(t.offset().local_minus_utc())));
+                }
             }
             [Gpx, Track, Segment, Point, Extensions, PointExtension, Hr]
             | [Tcx, Activities, Activity, Lap, TcxTrack, TcxPoint, Bpm, Value] => self.point.hr = positive(),
@@ -608,6 +614,33 @@ mod tests {
         );
         let (samples, _) = xml_readings(Format::Gpx, source.as_bytes()).expect("well-formed GPX");
         samples.iter().map(|s| (s.metric, s.v)).collect()
+    }
+
+    #[test]
+    fn a_gpx_time_with_its_local_offset_keeps_it_and_a_utc_time_keeps_none() {
+        let gpx = |a: &str, b: &str| {
+            format!(
+                r#"<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><type>running</type><trkseg>
+                <trkpt lat="40.0" lon="-3.0"><time>{a}</time></trkpt>
+                <trkpt lat="40.01" lon="-3.0"><time>{b}</time></trkpt></trkseg></trk></gpx>"#
+            )
+        };
+        // a run at 00:30 +02:00 on 4 July is 3 July in UTC; its offset puts it on its local day
+        let (samples, _) = xml_readings(
+            Format::Gpx,
+            gpx("2024-07-04T00:30:00+02:00", "2024-07-04T00:35:00+02:00").as_bytes(),
+        )
+        .expect("well-formed GPX");
+        assert_eq!(
+            samples.iter().map(|s| (s.t.to_rfc3339(), s.tz)).collect::<Vec<_>>(),
+            [("2024-07-03T22:30:00+00:00".to_string(), Some(120))]
+        );
+        let (samples, _) = xml_readings(
+            Format::Gpx,
+            gpx("2024-07-03T22:30:00Z", "2024-07-03T22:35:00Z").as_bytes(),
+        )
+        .expect("well-formed GPX");
+        assert_eq!(samples.iter().map(|s| s.tz).collect::<Vec<_>>(), [None]);
     }
 
     #[test]

@@ -74,6 +74,8 @@ enum Metric {
     Resting,
     Rmssd,
     Spo2,
+    /// Global Export Data `steps-*.json`: a count per minute, kept as interval readings.
+    Steps,
 }
 
 impl Metric {
@@ -83,8 +85,11 @@ impl Metric {
             Self::Resting => ("hr_resting", 25.0..=250.0),
             Self::Rmssd => ("hrv_rmssd", 1.0..=500.0),
             Self::Spo2 => ("spo2", 1.0..=100.0),
+            Self::Steps => ("steps", 0.0..=100_000.0),
         };
-        (t <= latest && t.date_naive().year() >= 2000 && bounds.contains(&v)).then_some(Sample {
+        // a step count is whole: 12.5 steps is not a reading
+        let whole = !matches!(self, Self::Steps) || v.fract() == 0.0;
+        (t <= latest && t.date_naive().year() >= 2000 && bounds.contains(&v) && whole).then_some(Sample {
             metric,
             t,
             t_end: None,
@@ -101,6 +106,7 @@ impl Metric {
             Self::Resting => &["value", "restingHeartRate", "bpm"],
             Self::Rmssd => &["rmssd", "dailyRmssd"],
             Self::Spo2 => &["avg", "average_value", "spo2"],
+            Self::Steps => &["steps"],
         };
         fields
             .iter()
@@ -133,6 +139,7 @@ impl Metric {
                 "spo2",
                 "spo2 percent",
             ],
+            Self::Steps => &["steps"],
         }
     }
 }
@@ -194,6 +201,7 @@ fn member_kind(path: &str) -> Option<MemberKind> {
             ("hrv", Metric::Rmssd),
             ("spo2", Metric::Spo2),
             ("oxygen saturation", Metric::Spo2),
+            ("steps", Metric::Steps),
         ] {
             if named(&stem, label) {
                 // A legacy JSON HRV row is a day's value (dailyRmssd), even when it carries a time.
@@ -286,8 +294,8 @@ fn when(raw: &str, member: Member, zone: Option<Tz>) -> Option<(DateTime<Utc>, i
             .find_map(|format| NaiveDateTime::parse_from_str(raw, format).ok())
     };
     let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok();
-    // A minute heart-rate row needs its time of day; a date alone names only a day's value.
-    if member.daily || (date.is_some() && !matches!(member.metric, Metric::HeartRate)) {
+    // A minute heart-rate or step row needs its time of day; a date alone names only a day's value.
+    if member.daily || (date.is_some() && !matches!(member.metric, Metric::HeartRate | Metric::Steps)) {
         // A day's value keeps its calendar day: midnight UTC, the day rollup's own convention.
         let day = date
             .or_else(|| written.map(|t| t.naive_local().date()))

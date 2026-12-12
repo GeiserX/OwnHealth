@@ -42,12 +42,14 @@ pub enum Conflict {
     Adopt,
 }
 
-/// What a write did. `seen` counts distinct samples after merging repeats inside the batch.
+/// What a write did. `seen` counts distinct samples after merging repeats inside the batch;
+/// `rejected` counts samples no body or device could produce (`wearables::plausible`), never stored.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Written {
     pub seen: i64,
     pub new: i64,
     pub refreshed: i64,
+    pub rejected: i64,
 }
 
 impl Written {
@@ -61,6 +63,7 @@ impl Written {
         self.seen += o.seen;
         self.new += o.new;
         self.refreshed += o.refreshed;
+        self.rejected += o.rejected;
     }
 }
 
@@ -150,14 +153,20 @@ pub async fn insert(
     }
 
     let mut unique: BTreeMap<(&'static str, i16, DateTime<Utc>), Sample> = BTreeMap::new();
+    let mut rejected = 0;
     for s in samples {
-        if s.v.is_finite() {
+        // the one check every device writer passes: an impossible number (a negative count, an SpO2
+        // above 100 %, a value past a 4-byte real) is counted, never stored or averaged
+        if wearables::plausible(s.metric, s.v) {
             unique.insert((s.metric, s.source, s.t), s);
+        } else {
+            rejected += 1;
         }
     }
     let rows: Vec<Sample> = unique.into_values().collect();
     let mut out = Written {
         seen: rows.len() as i64,
+        rejected,
         ..Written::default()
     };
     let on_conflict = match conflict {

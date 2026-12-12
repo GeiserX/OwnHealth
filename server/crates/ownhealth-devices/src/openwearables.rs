@@ -1224,6 +1224,11 @@ async fn write(
         let Some((key, value)) = metric(&row.series, &row.unit, row.value) else {
             continue;
         };
+        if !ownhealth_ingest_structured::wearables::plausible(key, value) {
+            // a value nothing could measure (a negative count, an SpO2 above 100 %): counted, not stored
+            *out.skipped.entry("invalid_value".into()).or_default() += 1;
+            continue;
+        }
         let t_end = window_end(&row);
         // Keep a provider's daily or overnight HRV apart from its spot readings: even when both
         // start at the same instant, neither may replace the other in the sample store. Daily values

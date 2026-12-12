@@ -908,10 +908,38 @@ pub async fn dispatch_upload_in_zone(
     .await
 }
 
+/// [`dispatch_upload_in_zone`] for a person who asked to read a CGM export again in `zone`: a file read
+/// before in another zone has its readings replaced at the new instants. An ordinary upload keeps the
+/// zone the file was first read in, so uploading the same file from another place moves nothing.
+pub async fn dispatch_upload_rereading_zone(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    household_id: Uuid,
+    profile_id: Uuid,
+    files: &[StoredFile],
+    zone: &str,
+) -> Result<Value> {
+    dispatch_upload_with_policy(
+        conn,
+        blobs,
+        household_id,
+        profile_id,
+        files,
+        Some(zone),
+        IntakePolicy::RereadZone,
+    )
+    .await
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum IntakePolicy {
     Ordinary,
-    Reviewed { existing: Option<Uuid>, format: UploadKind },
+    /// Ordinary intake whose CGM exports are read again in the upload's zone on request.
+    RereadZone,
+    Reviewed {
+        existing: Option<Uuid>,
+        format: UploadKind,
+    },
 }
 
 pub(super) async fn dispatch_upload_with_policy(
@@ -1033,9 +1061,14 @@ pub(super) async fn dispatch_upload_with_policy(
                     && let Some(z) = zone
                 {
                     payload["timezone"] = json!(z);
-                    // the same file sent again in another zone is read again in it, even while the job
+                    // a request to read the file again in this zone: its own job, even while the job
                     // of the first sending is still queued or running
-                    key = format!("{key}:{z}");
+                    if matches!(policy, IntakePolicy::RereadZone) {
+                        payload["timezone_reread"] = json!(true);
+                        key = format!("{key}:{z}:reread");
+                    } else {
+                        key = format!("{key}:{z}");
+                    }
                 }
                 if *kind == "genome_facts" {
                     let attached: Map<String, Value> = kinds

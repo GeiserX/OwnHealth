@@ -27,9 +27,11 @@
 //! profile's other active exports for import again (`retract::retract_document_facts`), so what they
 //! hold comes back.
 //!
-//! Gadgetbridge stores instants without the phone's UTC offset, so samples are stored with no offset
-//! and the daily totals and resting heart rate of this source fall on UTC days, not local ones: in
-//! Madrid, steps between midnight and 01:00 or 02:00 local count to the day before. Other `*_SAMPLE` tables with rows (sleep stages, stress, PAI, HRV, vendor scores) are not
+//! Most Gadgetbridge tables store instants without the phone's UTC offset: their samples are stored with
+//! no offset, and their daily totals fall on UTC days, not local ones (in Madrid, steps between
+//! midnight and 01:00 or 02:00 local count to the day before). A table with a `UTC_OFFSET` column
+//! (resting heart rate and sleeping respiratory rate on Huami and Zepp bands) keeps each row's offset
+//! ([`offset_minutes`]), so those readings fall on their local day. Other `*_SAMPLE` tables with rows (sleep stages, stress, PAI, HRV, vendor scores) are not
 //! imported yet and are listed in the import summary by table. Sleep needs per-device stage decoding;
 //! HRV needs the method stored with it (connectors.md 4), so neither is guessed here.
 
@@ -101,6 +103,26 @@ pub struct Raw {
     pub metric: &'static str,
     pub t_ms: i64,
     pub v: f64,
+    /// The row's UTC offset in minutes, when its table records one (`UTC_OFFSET`, [`offset_minutes`]).
+    pub tz: Option<i16>,
+}
+
+/// A `UTC_OFFSET` cell in minutes. Gadgetbridge tables write it in different units, and no offset of a
+/// real zone is ambiguous between them: up to 840 is minutes (±14 h), a multiple of 900 up to 50,400
+/// is seconds, a multiple of 60,000 up to 50,400,000 is milliseconds. Anything else, or an offset that
+/// is not a whole quarter hour, is no offset.
+pub fn offset_minutes(raw: i64) -> Option<i16> {
+    let a = raw.unsigned_abs();
+    let minutes = if a <= 840 {
+        raw
+    } else if a.is_multiple_of(900) && a <= 50_400 {
+        raw / 60
+    } else if a.is_multiple_of(60_000) && a <= 50_400_000 {
+        raw / 60_000
+    } else {
+        return None;
+    };
+    (minutes % 15 == 0).then(|| i16::try_from(minutes).ok()).flatten()
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -227,8 +249,10 @@ pub fn read_db(path: &Path) -> Result<Read> {
             })
             .collect();
         let select: Vec<String> = picked.iter().map(|(c, ..)| (*c).to_string()).collect();
+        // a table that records the phone's offset keeps it, so its readings fall on their local day
+        let offset = if has("UTC_OFFSET") { "UTC_OFFSET" } else { "null" };
         let sql = format!(
-            "select TIMESTAMP, DEVICE_ID, {} from {}",
+            "select TIMESTAMP, DEVICE_ID, {offset}, {} from {}",
             select.join(", "),
             quote(table)
         );
@@ -238,6 +262,7 @@ pub fn read_db(path: &Path) -> Result<Read> {
         while let Some(r) = rows.next().map_err(sql_err)? {
             let ts: i64 = r.get(0).map_err(sql_err)?;
             let device_id: i64 = r.get(1).map_err(sql_err)?;
+            let tz = r.get::<_, Option<i64>>(2).map_err(sql_err)?.and_then(offset_minutes);
             // greenDAO activity samples hold seconds, time samples milliseconds
             let t_ms = if ts > 100_000_000_000 {
                 ts
@@ -245,13 +270,14 @@ pub fn read_db(path: &Path) -> Result<Read> {
                 ts.saturating_mul(1000)
             };
             for (i, (_, metric, lo, hi)) in picked.iter().enumerate() {
-                let v: Option<f64> = r.get(i + 2).map_err(sql_err)?;
+                let v: Option<f64> = r.get(i + 3).map_err(sql_err)?;
                 if let Some(v) = v.filter(|v| (*lo..=*hi).contains(v)) {
                     out.samples.push(Raw {
                         device_id,
                         metric,
                         t_ms,
                         v,
+                        tz,
                     });
                     n += 1;
                 }
@@ -339,7 +365,7 @@ pub async fn import_gadgetbridge(
                 t,
                 t_end: None,
                 v: s.v,
-                tz: None,
+                tz: s.tz,
                 source: *source,
             });
         }
