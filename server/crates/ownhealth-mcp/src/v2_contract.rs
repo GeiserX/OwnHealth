@@ -163,10 +163,10 @@ pub fn bad_input_at(path: &str, reason: &str, allowed: Option<&[Value]>) -> Tool
 }
 
 /// A UUID argument, or an error that names the field and shows the form.
-pub fn uuid_arg(args: &Map<String, Value>, field: &str) -> std::result::Result<uuid::Uuid, ToolError> {
+pub fn uuid_arg(args: &Map<String, Value>, field: &str) -> ToolResult<Uuid> {
     args.get(field)
         .and_then(Value::as_str)
-        .and_then(|text| uuid::Uuid::parse_str(text).ok())
+        .and_then(|text| Uuid::parse_str(text).ok())
         .ok_or_else(|| {
             ToolError::fix(
                 BAD_INPUT,
@@ -174,26 +174,23 @@ pub fn uuid_arg(args: &Map<String, Value>, field: &str) -> std::result::Result<u
                 format!("Send a new random UUID as {field}."),
             )
             .with("field", json!(field))
+            .into()
         })
 }
 
 /// A YYYY-MM-DD argument, or an error that names the field.
-pub fn date_arg(args: &Map<String, Value>, field: &str) -> std::result::Result<NaiveDate, ToolError> {
+pub fn date_arg(args: &Map<String, Value>, field: &str) -> ToolResult<NaiveDate> {
     args.get(field)
         .and_then(Value::as_str)
         .and_then(date)
-        .ok_or_else(|| bad_input_at(field, "is not a date in YYYY-MM-DD form, such as 2026-03-01", None))
+        .ok_or_else(|| bad_input_at(field, "is not a date in YYYY-MM-DD form, such as 2026-03-01", None).into())
 }
 
 /// `from` and `to` in order, or an error that names `to`.
-pub fn date_range(args: &Map<String, Value>) -> std::result::Result<(NaiveDate, NaiveDate), ToolError> {
+pub fn date_range(args: &Map<String, Value>) -> ToolResult<(NaiveDate, NaiveDate)> {
     let (from, to) = (date_arg(args, "from")?, date_arg(args, "to")?);
     if from > to {
-        return Err(bad_input_at(
-            "to",
-            &format!("{to} is before from ({from}); send from <= to"),
-            None,
-        ));
+        return Err(bad_input_at("to", &format!("{to} is before from ({from}); send from <= to"), None).into());
     }
     Ok((from, to))
 }
