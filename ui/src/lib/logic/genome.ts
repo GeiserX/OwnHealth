@@ -108,7 +108,7 @@ export function resultCell(f: ResultRow, t: T, tf: TF): string {
 	if (f.category === 'prs') return tf('i2_prs_pct', { p: String(v('percentile') ?? '—'), pop: String(v('most_similar_pop') ?? '') });
 	if (f.category === 'hla') return `${(v('alleles') as string[] | undefined)?.join(' · ') ?? ''} · ${v('marker')} ${markerWord(v('present'), t)}`;
 	if (f.category === 'trait') return `${v('trait') ?? ''} ${v('call') ?? ''}`.trim();
-	return [f.zygosity ? t('i2_zyg_' + f.zygosity) : null, f.condition?.name].filter(Boolean).join(' · ');
+	return [f.zygosity ? callWord('i2_zyg_', f.zygosity, t) : null, f.condition?.name].filter(Boolean).join(' · ');
 }
 
 /** The parts of the overview the empty state reads. */
