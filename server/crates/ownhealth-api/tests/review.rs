@@ -2269,7 +2269,11 @@ async fn visibility_review_diff_queue() -> R {
             );
             let (s, msg) = a.post(reader, &format!("/review/{mixed}/dismiss"), None).await?;
             assert_eq!(s, StatusCode::FORBIDDEN, "{msg}");
-            assert!(msg.to_string().contains("read:sensitive"));
+            assert_eq!(msg["detail"]["code"], "scope_missing");
+            assert_eq!(
+                msg["detail"]["message"],
+                "Reviewing all changes requires read:labs and read:sensitive on this profile."
+            );
             assert_eq!(status_of(&a, mixed).await?, "open");
         }
     }
