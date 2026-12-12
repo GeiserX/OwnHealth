@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, correctionValue, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
@@ -172,6 +172,17 @@ test('a diagnosis can be resolved with no end date, and an Active choice clears 
 	assert.deepEqual([corrected.clinical_status, corrected.abatement], ['active', null]);
 	assert.equal(recordBody('condition', { ...fresh, clinical_status: 'inactive', abatement: '2024-03-01' }, today).clinical_status, 'inactive');
 	assert.equal(recordBody('condition', { text: 'Bronchitis' }, today).clinical_status, 'active', 'no choice: active, as before');
+});
+
+test('an active diagnosis can keep, correct or clear its stored end while an Active choice clears it', () => {
+	const stored = { clinical_status: 'active', onset: '2020-02-01', abatement: '2019-01-01' };
+	const fields = fieldsOf('condition', stored);
+	assert.equal(recordBody('condition', fields, today, stored).abatement, stored.abatement);
+	fields.abatement = '2020-03-01';
+	assert.equal(recordBody('condition', fields, today, stored).abatement, '2020-03-01');
+	assert.equal(recordBody('condition', fields, today, { ...stored, clinical_status: 'resolved' }).abatement, null);
+	fields.abatement = '';
+	assert.equal(recordBody('condition', fields, today, stored).abatement, null);
 });
 
 test('a diagnosis typed by hand says whether a doctor confirmed it; a stored status the form does not offer is kept', () => {
@@ -348,6 +359,16 @@ test('validateRefRange validates numeric bounds and text ranges', () => {
 	assert.equal(displayComparator(null), '');
 });
 
+test('a correction uses the reported number and comparator, keeping nonnumeric text and exact digits', () => {
+	assert.equal(correctionValue(5000, null, '5,000'), '5000');
+	assert.equal(correctionValue(5000, '<=', '≤5,000'), '<=5000');
+	assert.equal(correctionValue(0, '>', '0'), '>0');
+	assert.equal(correctionValue(1e-7, null, '1E-7'), '0.0000001');
+	assert.equal(correctionValue(1.2345678901234567, null, '1.23456789012345678'), '1.23456789012345678');
+	assert.equal(correctionValue(null, null, 'Negative'), 'Negative');
+	assert.equal(correctionValue(null, '<', '<1/160'), '<1/160');
+});
+
 const grammarVectors: {
 	values: [string, string | null, string | null][];
 	reference_ranges: [string, boolean][];
@@ -425,4 +446,28 @@ test('allergy status agrees with the feminine noun in each applicable language',
 		const label = (status: string) => table[statusParts('allergy', { clinical_status: status })[0].k];
 		assert.deepEqual([label('inactive'), label('resolved')], [inactive, resolved], lang);
 	}
+});
+
+// Checking "no longer taken" on a medicine with no end fills in today; unchecking it takes that day
+// back, so the medicine saves as still taken. A day the person typed stays either way.
+test('the no-longer-taken box takes back only the end date it filled in', () => {
+	const today = '2026-12-11';
+	const f: Record<string, string> = { name: 'Synthetic zinc', stopped: '' };
+	let filled = toggleNoLonger(f, true, today, null);
+	assert.deepEqual([f.no_longer, f.stopped, filled], ['1', today, today]);
+	filled = toggleNoLonger(f, false, today, filled);
+	assert.deepEqual([f.no_longer, f.stopped, filled], ['', '', null]);
+	assert.equal(medStatus(f, today), 'active');
+	// a typed end is not the box's: it stays when the box is unchecked
+	const typed: Record<string, string> = { stopped: '2026-12-20' };
+	filled = toggleNoLonger(typed, true, today, null);
+	assert.equal(filled, null);
+	toggleNoLonger(typed, false, today, filled);
+	assert.equal(typed.stopped, '2026-12-20');
+	// the filled-in day, changed by the person afterwards, is theirs too
+	const changed: Record<string, string> = { stopped: '' };
+	filled = toggleNoLonger(changed, true, today, null);
+	changed.stopped = '2026-12-01';
+	toggleNoLonger(changed, false, today, filled);
+	assert.equal(changed.stopped, '2026-12-01');
 });
