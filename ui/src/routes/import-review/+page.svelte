@@ -51,7 +51,7 @@
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
 	import { day, fileSize, plain } from '#lib/components/pages2/fmt';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
-	import { app, currentProfile, setProfile } from '#lib/state/app.svelte';
+	import { app, currentProfile, setProfile, refreshReviewTotal } from '#lib/state/app.svelte';
 
 	const THRESHOLD = 0.95;
 	const transferFormats: Readonly<Record<string, string>> = {
@@ -298,7 +298,7 @@
 			actionError = { text: errText(e), raw: errRaw(e) };
 		} finally {
 			busy = false;
-			refreshReviewTotal();
+			void refreshReviewTotal(getMe);
 			// Also after a failure: a batch that failed at row N already accepted rows 1 to N-1.
 			load().then(async () => {
 				await tick();
@@ -346,15 +346,7 @@
 			return;
 		}
 	}
-	// The top bar and the sidebar show the household total; refresh it from /me after every decision.
-	// If that call fails the old number stays, and the queue's own load shows the error.
-	function refreshReviewTotal() {
-		getMe()
-			.then((m) => {
-				if (app.me) app.me.review_open = m.review_open;
-			})
-			.catch(() => undefined);
-	}
+
 	const acceptPicked = () => act(async () => { for (const id of picked) await acceptReview(id); });
 	const rowAct = (fn: () => Promise<unknown>) => act(fn, true);
 	async function rejectDoc() {
@@ -495,7 +487,7 @@
 			failedOf={(id) => failedDocs.has(id)}
 			ondone={(ids) => {
 				load();
-				refreshReviewTotal();
+				void refreshReviewTotal(getMe);
 				if (ids[0]) goto(`?doc=${ids[0]}`);
 			}}
 		/>
@@ -510,7 +502,7 @@
 			profileName={prof.display_name}
 			ondone={() => {
 				load();
-				refreshReviewTotal();
+				void refreshReviewTotal(getMe);
 			}}
 		/>
 	{/key}
