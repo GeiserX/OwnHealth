@@ -123,6 +123,16 @@ async fn a_reading_after_local_midnight_is_found_and_shown_on_its_own_day() -> R
     let mut dates = col(&all["data"]["results"], "date");
     dates.sort_by_key(ToString::to_string);
     assert_eq!(dates, vec![json!("2026-05-02"), json!("2026-05-03")]);
+    // This synthetic marker has no conversion table. Aggregate its reported unit.
+    let c = w
+        .connect(
+            &w.token(Tok {
+                units: "as_reported",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
     for resolution in ["raw", "day"] {
         let trend = c
             .call(
