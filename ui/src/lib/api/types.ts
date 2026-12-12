@@ -52,6 +52,8 @@ export interface ProfileSummary {
 	scopes: Scope[];
 	/** an emergency grant: it reads, and never shares (routes/shl.rs) */
 	break_glass: boolean;
+	/** Archive uploads require the caller's own grant, independent of emergency access. */
+	archive_intake: boolean;
 	flags?: number; // added by lane E when the status snapshot exists
 }
 

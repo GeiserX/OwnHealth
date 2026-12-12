@@ -27,6 +27,10 @@
 	let error = $state(false);
 	let accepted = $state<number>();
 	function load() { return data.run(() => previewArchive(id), id); }
+	function refresh() {
+		error = false;
+		return load();
+	}
 	$effect(() => { void id; void load(); });
 
 	async function decide(action: () => Promise<number | undefined>) {
@@ -89,7 +93,7 @@
 <section class="card clinical-review" aria-label={t('arc_review')}>
 	<div class="p2row">
 		<h2>{t('arc_review')}</h2>
-		<button class="btn sm" onclick={load} disabled={busy || data.loading}>{t('arc_refresh')}</button>
+		<button class="btn sm" onclick={refresh} disabled={busy || data.loading}>{t('arc_refresh')}</button>
 	</div>
 	<p>{person} · {name}</p>
 	{#if data.loading}<p role="status">{t('loading')}</p>{/if}
@@ -140,19 +144,22 @@
 							{#if row.matches.length}
 								<p>{t('arc_saved')}</p>
 								<ul>
-									{#each row.matches as fact, index (fact.id)}
-										<li>
-											{[fact.label, values(fact.value, fact.unit), fact.detail, fact.date].filter(Boolean).join(' · ')}
-											{#if fact.exact && !row.matches_truncated && ['exact', 'ambiguous', 'identity'].includes(row.outcome)}
-												<button class="btn sm" disabled={busy || data.loading} onclick={() => approve(row, fact.id)}
-													aria-label={tf('arc_link_to', {
-														n: index + 1,
-														record: [fact.label, values(fact.value, fact.unit), fact.date].filter(Boolean).join(' · ')
-													})}>
-													{t('arc_link')}
-												</button>
-											{/if}
-										</li>
+									{#each row.matches as match, index (match.id)}
+										{@const fact = data.data?.facts?.[match.id]}
+										{#if fact}
+											<li>
+												{[fact.label, values(fact.value, fact.unit), fact.detail, fact.date].filter(Boolean).join(' · ')}
+												{#if match.exact && !row.matches_truncated && ['exact', 'ambiguous', 'identity'].includes(row.outcome)}
+													<button class="btn sm" disabled={busy || data.loading} onclick={() => approve(row, match.id)}
+														aria-label={tf('arc_link_to', {
+															n: index + 1,
+															record: [fact.label, values(fact.value, fact.unit), fact.date].filter(Boolean).join(' · ')
+														})}>
+														{t('arc_link')}
+													</button>
+												{/if}
+											</li>
+										{/if}
 									{/each}
 								</ul>
 							{/if}

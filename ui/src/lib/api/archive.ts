@@ -4,12 +4,16 @@ export type ArchiveOutcome = 'exact' | 'linked' | 'ambiguous' | 'conflict' | 'un
 
 export interface ArchiveMatch {
 	id: string;
+	exact: boolean;
+}
+
+interface ArchiveFact {
+	id: string;
 	label: string | null;
 	value: string | null;
 	unit: string | null;
 	date: string | null;
 	detail: string | null;
-	exact: boolean;
 }
 
 export interface ArchiveRow {
@@ -33,6 +37,7 @@ export interface ArchiveRow {
 interface ArchivePreview {
 	version: string;
 	rows: ArchiveRow[];
+	facts: Record<string, ArchiveFact>;
 }
 
 export interface AcceptedDocumentFact {

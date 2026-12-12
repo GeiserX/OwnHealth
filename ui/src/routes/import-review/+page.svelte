@@ -219,7 +219,8 @@
 		const id = docId;
 		if (id) doc.run(() => getDocument(id), id);
 	}
-	const rows = $derived(items.filter((i) => i.kind === 'candidate_row' && i.document_id === docId));
+	// The queue can arrive before the document flags. Archive rows always need a versioned preview.
+	const rows = $derived(items.filter((i) => i.kind === 'candidate_row' && i.document_id === docId && !i.payload.archive_pdf));
 	const docProposals = $derived(items.filter((i) => isObsProposal(i) && i.document_id === docId).map((i) => ({ item: i, rows: proposalRows(i) ?? [] })));
 	// v0.2: "probably the same as document X" (dedup level 2) is a banner over that document's rows.
 	const near = $derived(nearDuplicateOf(items, docId));
@@ -483,6 +484,16 @@
 	const imagingAcceptable = (i: ReviewItem) => ['identity_mismatch', 'second_patient', 'unsupported_charset'].includes(String((i.payload as Record<string, unknown>).reason));
 </script>
 
+{#snippet proposals()}
+	{#each docProposals as p (p.item.id)}
+		<div class="prop" data-row={p.item.id}>
+			<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
+			<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
+			<AgentContext item={p.item} docName={docNameOf} />
+		</div>
+	{/each}
+{/snippet}
+
 <PageHeader title={t('nav_imp')} sub={t('i2_imp_sub')}>
 	{#snippet right()}
 		<button class="btn" onclick={() => (showShc = !showShc)} aria-expanded={showShc}>{t('shc_btn')}</button>
@@ -496,7 +507,7 @@
 		<UploadPanel
 			profile={prof.slug}
 			profileName={prof.display_name}
-			archiveAllowed={prof.scopes.includes('read:records') && prof.scopes.includes('read:sensitive') && prof.role !== 'viewer'}
+			archiveAllowed={prof.archive_intake}
 			rowsOf={(id) => items.filter((i) => i.kind === 'candidate_row' && i.document_id === id).length}
 			failedOf={(id) => failedDocs.has(id)}
 			ondone={(ids) => {
@@ -633,9 +644,14 @@
 		</div>
 
 		{#if canReviewArchive && doc.data?.id === docId && doc.data.status === 'active' && (doc.data.flags?.clinical_archive || doc.data.flags?.archive_source)}
-			{#key docId}
-				<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
-			{/key}
+			<div class="archive-panel">
+				{#key docId}
+					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
+				{/key}
+				{#if docProposals.length}
+					<div class="card" style="padding:0">{@render proposals()}</div>
+				{/if}
+			</div>
 		{:else}
 		<div class="card" style="padding:0;overflow:hidden;align-self:start">
 			<div class="rowshd">
@@ -708,13 +724,7 @@
 			{:else}
 				{#if !docProposals.length}<div class="empty">{docFailed ? t('i2_doc_failed_rows') : cgm ? t('i2_doc_cgm_rows') : t('i2_doc_done')}</div>{/if}
 			{/each}
-			{#each docProposals as p (p.item.id)}
-				<div class="prop" data-row={p.item.id}>
-					<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
-					<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
-					<AgentContext item={p.item} docName={docNameOf} />
-				</div>
-			{/each}
+			{@render proposals()}
 			<div style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
 				{#if agentCount}
 					<div class="muted" style="font-size:11.5px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> {t('i2_agent_note')}</div>
@@ -1059,6 +1069,13 @@
 	}
 	a.lnkt {
 		color: inherit;
+	}
+	.archive-panel {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 12px;
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.prop {
 		padding: 8px 12px;
