@@ -434,7 +434,20 @@ pub fn normalize(
     raw: &Map<String, Value>,
     previous: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>> {
-    let fields = normalize_fields("", spec.fields, raw, previous)?;
+    let mut fields = normalize_fields("", spec.fields, raw, previous)?;
+    // A changed link must not carry over the old target's name. Leave it empty for
+    // insert to copy from the new target after checking visibility.
+    if let Some(previous) = previous {
+        for (name, target) in spec.links() {
+            if let Some((_, to)) = target.copy
+                && !raw.contains_key(to)
+                && let Some(id) = link_id(&fields, name)
+                && Some(id) != link_id(previous, name)
+            {
+                fields.insert(to.into(), Value::Null);
+            }
+        }
+    }
     (spec.check)(&fields)?;
     Ok(fields)
 }

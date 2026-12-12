@@ -186,6 +186,25 @@ async fn a_partial_dose_and_a_skip_survive_a_change_to_their_course() -> R {
         3,
         "the retracted and the superseded versions stay in history"
     );
+
+    let different = course(&mut c, &f, alex, "Synthetic replacement", &[]).await?;
+    let relinked = log::correct(
+        &mut c,
+        spec,
+        alex,
+        fixed.id,
+        &obj(json!({"course_id": different})),
+        None,
+        &src,
+        &opts,
+        "wrong course",
+    )
+    .await?;
+    let row = log::get(&mut c, spec, alex, relinked.id, false)
+        .await?
+        .expect("relinked dose");
+    assert_eq!(row["medicine"], "Synthetic replacement");
+    assert_eq!(row["unit"], "tablet");
     Ok(())
 }
 
