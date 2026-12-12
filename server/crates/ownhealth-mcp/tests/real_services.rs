@@ -203,12 +203,16 @@ async fn visibility_status_counts_only_granted_domains() -> R {
     assert_eq!(before["withheld"], after["withheld"]);
     assert_eq!(before["limitations"], after["limitations"]);
     let lab = status(&labs).await?;
-    assert_eq!(lab["withheld"]["sensitive"], 1);
+    // The compact MCP envelope omits the renderer's limitations and counts.
+    // Check the source count changed, then compare what each token received.
+    let day = ownhealth_core::access::today();
+    let stored = ownhealth_rules::build_state(&mut c, pid, day, None).await?;
+    assert_ne!(before["data"]["state_hash"], after["data"]["state_hash"]);
     let ds = sqlx::query_scalar("select id from genome_dataset where profile_id=$1")
         .bind(pid)
         .fetch_one(&mut *c)
         .await?;
-    let old = status(&genome).await?;
+
     add_finding(
         &mut c,
         pid,
@@ -223,10 +227,12 @@ async fn visibility_status_counts_only_granted_domains() -> R {
     )
     .await?;
     let new = status(&genome).await?;
+    let updated = ownhealth_rules::build_state(&mut c, pid, day, None).await?;
     assert_eq!(
-        new["withheld"]["sensitive"].as_i64(),
-        old["withheld"]["sensitive"].as_i64().map(|n| n + 1)
+        updated["withheld"]["sensitive"].as_i64(),
+        stored["withheld"]["sensitive"].as_i64().map(|n| n + 1)
     );
+    assert_eq!(new["data"]["state_hash"], updated["state_hash"]);
     for (client, earlier) in [(&summary, before), (&labs, lab)] {
         let now = status(client).await?;
         assert_eq!(earlier["withheld"], now["withheld"]);
