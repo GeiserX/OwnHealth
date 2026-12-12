@@ -90,6 +90,8 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
         other.call("get_import_status", absent).await?.sc
     );
     assert_eq!(foreign.code(), Some("unknown"));
+    let refused = other.call("cancel_import", query.clone()).await?;
+    assert_eq!(refused.code(), Some("unknown"));
 
     let mut submit = query.clone();
     submit["request_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0f773");
@@ -100,6 +102,9 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
     let receipt = &first["data"];
     assert_eq!(*receipt, retry["data"]);
     let proposal = receipt["proposal_id"].as_str().context("proposal id")?;
+    // The token can discard staging bytes only until the person owns the decision.
+    let refused = modern.call("cancel_import", query.clone()).await?;
+    assert_eq!(refused.code(), Some("bad_input"));
     let staged = api
         .get(&format!("/api/imports/review/{proposal}"))
         .await?

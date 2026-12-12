@@ -37,6 +37,7 @@ const LIMITATION: &str = "Nothing is saved until a person confirms it in the rev
 #[allow(clippy::unwrap_used)]
 // These validation patterns are source literals.
 static SRC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^src_[a-z0-9_]+$").unwrap());
+
 /// Keep actionable errors for known requests before the closed schema rejects them.
 pub(super) fn check_limits(args: &Map<String, Value>) -> ToolResult<()> {
     match args.get("kind").and_then(Value::as_str) {
