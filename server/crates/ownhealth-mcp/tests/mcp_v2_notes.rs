@@ -455,7 +455,8 @@ async fn an_agent_retracts_a_note_and_a_directive_through_review() -> R {
         .call("get_note", json!({"profile": "alex", "id": note.to_string()}))
         .await?
         .ok();
-    let directive = &mcp.call("list_care_directives", json!({"profile": "alex"})).await?.ok()["data"]["directives"][0];
+    let directives = mcp.call("list_care_directives", json!({"profile": "alex"})).await?.ok();
+    let directive = &directives["data"]["directives"][0];
     for (kind, target) in [
         (
             "note",
@@ -906,6 +907,351 @@ async fn an_agent_edit_keeps_the_links_it_cannot_see_and_follows_corrected_ones(
         relative_ids,
         [corrected, hidden_relative],
         "the corrected relative is followed and the hidden one kept"
+    );
+    Ok(())
+}
+
+// ------------------------------------------------------------- CodeRabbit round 1 ----
+
+async fn appointment(w: &World, title: &str, sensitivity: &[&str]) -> anyhow::Result<Uuid> {
+    let mut conn = w.conn().await?;
+    Ok(ownhealth_core::care_plans::add_appointment(
+        &mut conn,
+        &serde_json::from_value(json!({"profile_id": w.pid("alex"), "title": title,
+                                       "starts_at": "2030-05-04T10:00:00+02:00", "sensitivity": sensitivity}))?,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        ownhealth_core::care_plans::CarePlanOptions::new("person", true),
+    )
+    .await?
+    .id)
+}
+
+/// A new version of `note` written by Alex directly, with `src` as its source.
+async fn correct_as_owner(w: &World, note: Uuid, body: &str, src: SrcRef) -> anyhow::Result<Uuid> {
+    use ownhealth_core::notes::{NoteCorrection, correct_note};
+    let mut tx = w.db.pool.begin().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let perm = effective_permission(&mut tx, &owner, w.pid("alex")).await?;
+    let input: NoteIn = serde_json::from_value(json!({"profile_id": w.pid("alex"), "kind": "note", "body": body}))?;
+    let detail = correct_note(
+        &mut tx,
+        &w.rt.blobs,
+        &perm,
+        &OpensEverySource,
+        note,
+        NoteCorrection {
+            input: &input,
+            sensitivity_override: None,
+            reason: "Synthetic edit",
+            keep_quotes: true,
+            sources: None,
+        },
+        &src,
+        true,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(detail.note.id)
+}
+
+#[tokio::test]
+async fn note_sections_take_whole_numbers_written_as_decimals_and_refuse_fractions() -> R {
+    let w = world().await?;
+    let body: String = (0..120).map(|i| format!("Synthetic line {i:03}\n")).collect();
+    let note = person_note(&w, json!({"kind": "doctor_brief", "body": body})).await?;
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let read = |args: Value| {
+        let mcp = &mcp;
+        async move { mcp.call("get_note", args).await }
+    };
+    let ints = read(json!({"profile": "alex", "id": note.to_string(), "offset": 600, "max_chars": 500}))
+        .await?
+        .ok();
+    let decimals = read(json!({"profile": "alex", "id": note.to_string(), "offset": 600.0, "max_chars": 500.0}))
+        .await?
+        .ok();
+    assert_eq!(decimals["data"]["note"]["body"], ints["data"]["note"]["body"]);
+    assert_eq!(
+        decimals["data"]["note"]["body_section"],
+        ints["data"]["note"]["body_section"]
+    );
+    assert_eq!(ints["data"]["note"]["body_section"]["offset"], 600);
+    for bad in [
+        json!({"offset": 600.5}),
+        json!({"max_chars": 900.25}),
+        json!({"offset": "600"}),
+    ] {
+        let mut args = json!({"profile": "alex", "id": note.to_string()});
+        args.as_object_mut()
+            .context("args")?
+            .extend(bad.as_object().context("bad")?.clone());
+        let refused = read(args).await?.err();
+        assert_eq!(refused["code"], "bad_input", "{bad}: {refused}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pseudonymous_read_scrubs_a_name_that_crosses_a_section_boundary() -> R {
+    let w = world().await?;
+    // 497 letters, a space, then the surname: a 500-character section ends inside it.
+    let body = format!("{} Rivera called about the results.", "y".repeat(497));
+    let note = person_note(&w, json!({"kind": "doctor_brief", "body": body})).await?;
+    let mcp = w
+        .connect(
+            &w.token(Tok {
+                identity_mode: "pseudonymous",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    let listed = mcp
+        .call("list_notes", json!({"profile": "alex", "kind": "doctor_brief"}))
+        .await?
+        .ok();
+    let id = listed["data"]["notes"][0]["id"].clone();
+    assert!(!id.is_null(), "{listed} ({note})");
+    let mut read = String::new();
+    let mut offset = 0;
+    loop {
+        let part = mcp
+            .call(
+                "get_note",
+                json!({"profile": "alex", "id": id, "offset": offset, "max_chars": 500}),
+            )
+            .await?
+            .ok();
+        read.push_str(part["data"]["note"]["body"]["text"].as_str().context("section")?);
+        let section = &part["data"]["note"]["body_section"];
+        assert_eq!(section["total_chars"], part["data"]["note"]["body_chars"], "{section}");
+        match section["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert!(!read.contains("Rivera") && !read.contains(" Ri"), "{read}");
+    assert_eq!(read, format!("{} [name] called about the results.", "y".repeat(497)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn earlier_versions_stop_at_the_first_one_whose_source_is_hidden() -> R {
+    let w = world().await?;
+    let first = person_note(&w, json!({"kind": "note", "body": "Synthetic first version"})).await?;
+    // The middle version's source is a sensitive record, which the record gate hides from this agent.
+    let hidden_src = condition(&w, "Synthetic private condition", true).await?;
+    let middle = correct_as_owner(&w, first, "Synthetic middle version", SrcRef::Id(hidden_src)).await?;
+    let last = correct_as_owner(
+        &w,
+        middle,
+        "Synthetic last version",
+        SrcRef::New(SrcIn {
+            profile_id: Some(w.pid("alex")),
+            ..SrcIn::manual(Some(w.user("alex")))
+        }),
+    )
+    .await?;
+    let owner = w.connect(&w.token(Tok::default()).await?).await?;
+    let all = owner
+        .call("get_note", json!({"profile": "alex", "id": last.to_string()}))
+        .await?
+        .ok();
+    assert_eq!(all["data"]["versions"].as_array().map(Vec::len), Some(2), "{all}");
+    let mcp = w.connect(&w.token(agent_without_sensitive()).await?).await?;
+    let read = mcp
+        .call("get_note", json!({"profile": "alex", "id": last.to_string()}))
+        .await?
+        .ok();
+    assert_eq!(read["data"]["versions"], json!([]), "{read}");
+    assert!(!read.to_string().contains(&first.to_string()), "{read}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_request_replays_its_answer_after_the_change_was_applied() -> R {
+    let w = world().await?;
+    let note = person_note(&w, json!({"kind": "visit_prep", "body": "Synthetic questions"})).await?;
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let added = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "care_directive", "op": "add",
+                   "fields": {"title": "Synthetic preference", "body": "Synthetic text"}}),
+        )
+        .await?
+        .ok();
+    accept(&w, &added).await?;
+    let read = mcp
+        .call("get_note", json!({"profile": "alex", "id": note.to_string()}))
+        .await?
+        .ok();
+    let directives = mcp.call("list_care_directives", json!({"profile": "alex"})).await?.ok();
+    let directive = &directives["data"]["directives"][0];
+    for (kind, target, fields) in [
+        (
+            "note",
+            json!({"id": read["data"]["note"]["id"], "version": read["data"]["note"]["version"]}),
+            json!({"body": "Synthetic questions, revised"}),
+        ),
+        (
+            "care_directive",
+            json!({"id": directive["id"], "version": directive["version"]}),
+            json!({"body": "Synthetic text, revised"}),
+        ),
+    ] {
+        let args = json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind, "op": "correct",
+                          "target": target, "reason": "Synthetic", "fields": fields});
+        let first = mcp.call("propose_change", args.clone()).await?.ok();
+        accept(&w, &first).await?;
+        // The same request again: its target is no longer current, and the answer is the stored one.
+        let again = mcp.call("propose_change", args.clone()).await?.ok();
+        assert_eq!(again["data"], first["data"], "{kind}");
+        // A new request on the old version is stale.
+        let mut fresh = args;
+        fresh["request_id"] = json!(Uuid::new_v4());
+        let stale = mcp.call("propose_change", fresh).await?.err();
+        assert_eq!(stale["code"], "stale_version", "{kind}: {stale}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_appointment_link_must_be_current_when_proposed() -> R {
+    let w = world().await?;
+    let old = appointment(&w, "Synthetic review", &[]).await?;
+    let mut conn = w.conn().await?;
+    ownhealth_core::care_plans::supersede_appointment(
+        &mut conn,
+        old,
+        &serde_json::from_value(json!({"profile_id": w.pid("alex"), "title": "Synthetic review",
+                                       "starts_at": "2030-05-06T10:00:00+02:00"}))?,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        "person",
+        "Moved",
+        false,
+    )
+    .await?;
+    drop(conn);
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let proposed = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "add",
+                   "fields": {"kind": "visit_prep", "body": "Synthetic questions", "appointment_id": old.to_string()}}),
+        )
+        .await?
+        .err();
+    assert_eq!(proposed["code"], "unknown", "{proposed}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reviewer_must_see_the_appointment_a_correction_follows_to() -> R {
+    use ownhealth_core::access::{scope_set, set_grant};
+    let w = world().await?;
+    let first = appointment(&w, "Synthetic review", &[]).await?;
+    let note = person_note(
+        &w,
+        json!({"kind": "visit_prep", "body": "Synthetic questions", "appointment_id": first}),
+    )
+    .await?;
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let read = mcp
+        .call("get_note", json!({"profile": "alex", "id": note.to_string()}))
+        .await?
+        .ok();
+    // The appointment moves to a sensitive new version; the correction will follow the link there.
+    let mut conn = w.conn().await?;
+    let moved = ownhealth_core::care_plans::supersede_appointment(
+        &mut conn,
+        first,
+        &serde_json::from_value(json!({"profile_id": w.pid("alex"), "title": "Synthetic review",
+                                       "starts_at": "2030-05-05T10:00:00+02:00", "sensitivity": ["mental_health"]}))?,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        "person",
+        "Moved",
+        true,
+    )
+    .await?
+    .id;
+    set_grant(
+        &mut conn,
+        w.user("sam"),
+        w.pid("alex"),
+        "caregiver",
+        Some(&scope_set(["read:records"])),
+        Some(w.user("alex")),
+        None,
+    )
+    .await?;
+    drop(conn);
+    let queued = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "correct",
+                   "target": {"id": read["data"]["note"]["id"], "version": read["data"]["note"]["version"]},
+                   "reason": "Synthetic", "fields": {"body": "Synthetic questions, revised"}}),
+        )
+        .await?
+        .ok();
+    let proposal: Uuid = queued["data"]["proposal_id"].as_str().context("proposal id")?.parse()?;
+    let sam = Principal::session(w.user("sam"), w.family.household_id);
+    let mut tx = w.db.pool.begin().await?;
+    let refused = change::accept_queued(&mut tx, &w.rt, &sam, proposal, None).await;
+    tx.rollback().await?;
+    assert!(refused.is_err(), "a reviewer without sensitive access bound {moved}");
+    // Alex sees the new version, so Alex may apply it.
+    let applied = accept(&w, &queued).await?[0];
+    let mut conn = w.conn().await?;
+    let linked: Option<Uuid> = sqlx::query_scalar("select appointment_id from note where id = $1")
+        .bind(applied)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(linked, Some(moved));
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_and_directive_reads_audit_the_records_they_return() -> R {
+    let w = world().await?;
+    let note = person_note(&w, json!({"kind": "visit_prep", "body": "Synthetic questions"})).await?;
+    let token = w.token(Tok::default()).await?;
+    let mcp = w.connect(&token).await?;
+    let added = mcp
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "care_directive", "op": "add",
+                   "fields": {"title": "Synthetic preference", "body": "Synthetic text"}}),
+        )
+        .await?
+        .ok();
+    let directive = accept(&w, &added).await?[0];
+    let listed = note_ids(&mcp.call("list_notes", json!({"profile": "alex"})).await?.ok());
+    assert!(listed.contains(&note.to_string()), "{listed:?}");
+    mcp.call("get_note", json!({"profile": "alex", "id": note.to_string()}))
+        .await?
+        .ok();
+    mcp.call("list_care_directives", json!({"profile": "alex"})).await?.ok();
+    let audits: Vec<(String, String, Vec<String>)> = sqlx::query_as(
+        "select action, coalesce(resource_type, ''), coalesce(resource_ids, '{}') from audit_event
+         where token_id = $1 and action in ('tools/call:list_notes', 'tools/call:get_note',
+                                            'tools/call:list_care_directives') order by id",
+    )
+    .bind(w.token_id(&token).await?)
+    .fetch_all(&w.db.pool)
+    .await?;
+    assert_eq!(
+        audits,
+        [
+            ("tools/call:list_notes".into(), "note".into(), listed),
+            ("tools/call:get_note".into(), "note".into(), vec![note.to_string()]),
+            (
+                "tools/call:list_care_directives".into(),
+                "care_directive".into(),
+                vec![directive.to_string()]
+            ),
+        ]
     );
     Ok(())
 }

@@ -5293,6 +5293,92 @@ async fn a_note_edit_keeps_its_appointment_link_when_rescheduled_or_hidden() -> 
     Ok(())
 }
 
+/// A writer who does not see every appointment cannot fill an appointment slot they see empty on an
+/// existing note: it may hold one hidden from them, which the new version would lose. They get the
+/// same refusal whether or not one is hidden; the note keeps its link, and the owner may set one.
+#[tokio::test]
+async fn choosing_an_appointment_where_a_note_shows_none_keeps_a_hidden_one() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    sqlx::query("update profile_grant set role = 'caregiver' where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    let mut appointments = Vec::new();
+    for sensitivity in [json!(["mental_health"]), json!([])] {
+        let (s, row) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/appointments",
+            Some(
+                json!({"title": "Synthetic review", "starts_at": "2030-04-02T09:00:00+02:00",
+                        "sensitivity": sensitivity}),
+            ),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{row}");
+        appointments.push(row["id"].as_str().context("appointment id")?.to_owned());
+    }
+    let (hidden, open) = (appointments[0].clone(), appointments[1].clone());
+    let mut notes = Vec::new();
+    for link in [json!(hidden), Value::Null] {
+        let (s, row) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/notes",
+            Some(json!({"kind": "visit_prep", "body": "Synthetic questions", "appointment_id": link})),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{row}");
+        notes.push(row["id"].as_str().context("note id")?.to_owned());
+    }
+    let (linked, unlinked) = (notes[0].clone(), notes[1].clone());
+
+    let mut answers = Vec::new();
+    for note in [&linked, &unlinked] {
+        let answer = req_as(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("/profiles/alex/notes/{note}/correct"),
+            Some(json!({"kind": "visit_prep", "body": "Synthetic questions from Sam",
+                        "appointment_id": open, "reason": "Linked the review"})),
+        )
+        .await?;
+        assert_eq!(answer.0, StatusCode::FORBIDDEN, "{}", answer.1);
+        assert_eq!(answer.1["detail"]["code"], "insufficient_scope", "{}", answer.1);
+        answers.push(answer);
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "a hidden appointment changes nothing in the refusal"
+    );
+
+    let (s, owner_view) = req_as(&a, "alex", Method::GET, &format!("/profiles/alex/notes/{linked}"), None).await?;
+    assert_eq!(s, StatusCode::OK, "{owner_view}");
+    assert_eq!(
+        (&owner_view["status"], &owner_view["appointment_id"]),
+        (&json!("current"), &json!(hidden))
+    );
+    let (s, owner_edit) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{unlinked}/correct"),
+        Some(
+            json!({"kind": "visit_prep", "body": "Synthetic questions", "appointment_id": open,
+                    "reason": "Linked the review"}),
+        ),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{owner_edit}");
+    assert_eq!(owner_edit["appointment_id"], json!(open));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_note_edit_keeps_the_links_its_writer_cannot_see_and_follows_corrected_ones() -> R {
     let a = app().await?;
@@ -5370,7 +5456,8 @@ async fn a_note_edit_keeps_the_links_its_writer_cannot_see_and_follows_corrected
         json!([corrected, hidden_relative]),
         "the corrected relative is followed and the hidden one kept"
     );
-    // Linking a record Sam cannot see is refused like linking one that does not exist.
+    // Linking a record Sam cannot see is refused like linking one that does not exist. The visit
+    // slot shows empty to Sam, so any visit is refused for scope, hidden or missing alike.
     for (field, hidden) in [("visit_id", json!(visit)), ("relative_ids", json!([hidden_relative]))] {
         let mut body = json!({"kind": "visit_note", "body": "Synthetic", "reason": "Synthetic"});
         body[field] = hidden;
@@ -5396,7 +5483,12 @@ async fn a_note_edit_keeps_the_links_its_writer_cannot_see_and_follows_corrected
             Some(body),
         )
         .await?;
-        assert_eq!(h.0, StatusCode::NOT_FOUND, "{}", h.1);
+        let expected = if field == "visit_id" {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(h.0, expected, "{}", h.1);
         assert_eq!(h, m, "{field}");
     }
     Ok(())
@@ -5532,6 +5624,11 @@ async fn mcp_call_once(a: &App, token: &str, tool: &str, args: Value) -> anyhow:
     let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
     let v: Value = serde_json::from_slice(&bytes).with_context(|| format!("{tool} returned invalid JSON"))?;
+    // A JSON-RPC error never reached the tool, so it proves nothing about what the tool reveals.
+    anyhow::ensure!(
+        v["result"].is_object() && v["result"]["structuredContent"].is_object(),
+        "{tool} returned no tool result: {v}"
+    );
     Ok(v["result"].clone())
 }
 
@@ -5578,6 +5675,67 @@ async fn agent_token(
         .execute(&mut *c)
         .await?;
     Ok((tok.plaintext, tok.id))
+}
+
+/// An agent that cannot read document text cannot keep a note's excerpts, so its correction is
+/// refused when it is proposed, not queued for a review that can only fail. A note without excerpts
+/// still takes a proposal from the same token.
+#[tokio::test]
+async fn an_agent_correction_that_cannot_keep_the_excerpts_is_refused_when_proposed() -> R {
+    let a = app().await?;
+    let (_, quoted) = quoted_note(&a, "other", json!({})).await?;
+    let (s, plain) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "note", "body": "Synthetic note without excerpts"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{plain}");
+    let mut c = a.rt.pool.acquire().await?;
+    let tok = create_token(
+        &mut c,
+        &TokenIn {
+            user_id: a.family.user("alex"),
+            label: "Synthetic agent · test",
+            profile_ids: vec![a.family.profile("alex")],
+            scopes: ownhealth_core::access::all_scopes()
+                .into_iter()
+                .filter(|s| s != "read:documents_text")
+                .collect(),
+            default_profile: None,
+            days: 7,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?;
+    drop(c);
+    for (note, refused) in [(quoted.to_string(), true), (id_of(&plain), false)] {
+        let read = mcp_call(&a, &tok.plaintext, "get_note", json!({"profile": "alex", "id": note})).await?;
+        let version = read["structuredContent"]["data"]["note"]["version"].clone();
+        assert!(version.is_string(), "{read}");
+        let proposed = mcp_call(
+            &a,
+            &tok.plaintext,
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "correct",
+                   "target": {"id": note, "version": version}, "reason": "Synthetic wording",
+                   "fields": {"body": "Synthetic corrected text"}}),
+        )
+        .await?;
+        if refused {
+            assert_eq!(proposed["structuredContent"]["code"], "scope_missing", "{proposed}");
+        } else {
+            assert_eq!(
+                proposed["structuredContent"]["data"]["status"], "queued_for_review",
+                "{proposed}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `probe` answers alike for a hidden thing and a missing one: same status, same body once the
@@ -6146,8 +6304,21 @@ async fn a_reader_learns_nothing_hidden_from_any_notes_route_or_tool() -> R {
                 h_args["request_id"] = json!(h_req);
                 m_args["request_id"] = json!(m_req);
             }
-            let h = mcp_seen(&mcp_call(&a, &token, tool, h_args.clone()).await?);
-            let m = mcp_seen(&mcp_call(&a, &token, tool, m_args).await?);
+            let (h, m) = (
+                mcp_call(&a, &token, tool, h_args.clone()).await?,
+                mcp_call(&a, &token, tool, m_args).await?,
+            );
+            // Both must be the tool's own refusal of an unknown record, not two errors alike for
+            // another reason.
+            for (which, result) in [("hidden", &h), ("missing", &m)] {
+                assert_eq!(
+                    (&result["isError"], &result["structuredContent"]["code"]),
+                    (&json!(true), &json!("unknown")),
+                    "agent {label} {tool} {}: {which} {result}",
+                    h_args["op"]
+                );
+            }
+            let (h, m) = (mcp_seen(&h), mcp_seen(&m));
             let named = |v: Value, pairs: &[(&str, &str)]| -> Value {
                 let mut text = v.to_string();
                 for (from, to) in pairs {

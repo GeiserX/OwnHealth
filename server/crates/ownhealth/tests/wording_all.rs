@@ -124,6 +124,8 @@ const SOURCES: &[(&str, Source)] = &[
             for tool in [&LIST_SPEC, &GET_SPEC, &DIRECTIVES_SPEC] {
                 words.push(json!({"title": tool.title, "description": tool.description}));
             }
+            // What the REST API answers when a note change is refused.
+            words.push(ownhealth_core::notes::phrases());
             Ok(words)
         })
     }),

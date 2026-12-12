@@ -22,7 +22,7 @@ use ownhealth_core::Error;
 use ownhealth_core::access::Permission;
 use ownhealth_core::notes::{
     self, LEGACY_NOTE_KINDS, LifecycleFilter, MAX_SOURCES, NARRATIVE_BODY_MAX_CHARS, NOTE_KINDS, NoteCorrection,
-    NoteIn, NoteListFilter, NoteRow, SINGLETON_KINDS, SourceGate, TITLE_MAX_CHARS,
+    NoteIn, NoteListFilter, NoteRow, SINGLETON_KINDS, SourceGate, SourceUse, TITLE_MAX_CHARS,
 };
 use ownhealth_core::observations::SENSITIVITY;
 use ownhealth_core::private_records::{
@@ -68,7 +68,8 @@ fn unknown_change_target() -> ToolError {
     )
 }
 
-/// The record gate as the notes source gate: the sources this token can open.
+/// The record gate as the notes source gate: the sources this token can open. A change is checked
+/// against the token's own grant.
 struct RecordSources<'a>(&'a Permission);
 
 impl SourceGate for RecordSources<'_> {
@@ -76,9 +77,18 @@ impl SourceGate for RecordSources<'_> {
         &'a self,
         conn: &'a mut PgConnection,
         ids: &'a [String],
+        purpose: SourceUse,
     ) -> BoxFuture<'a, ownhealth_core::Result<HashSet<String>>> {
         Box::pin(async move {
-            let hidden = gate::hidden_record_sources(conn, self.0, ids).await?;
+            let own;
+            let perm = match purpose {
+                SourceUse::Read => self.0,
+                SourceUse::Write => {
+                    own = self.0.own_only();
+                    &own
+                }
+            };
+            let hidden = gate::hidden_record_sources(conn, perm, ids).await?;
             Ok(ids.iter().filter(|id| !hidden.contains_key(*id)).cloned().collect())
         })
     }
@@ -224,6 +234,49 @@ fn body_origin(src_kind: Option<&str>, author_kind: &str) -> &'static str {
     }
 }
 
+/// The household names a pseudonymous or minimal answer scrubs, as the envelope does; `None` in
+/// full mode, where the text stays as written.
+async fn scrub_names(call: &mut Call<'_>, perm: &Permission) -> ToolResult<Option<Vec<String>>> {
+    if call.mode == "full" {
+        return Ok(None);
+    }
+    Ok(Some(
+        super::household_names(&mut *call.conn, Some(perm.profile.household_id)).await?,
+    ))
+}
+
+/// A note body as the agent reads it: scrubbed whole before it is cut into sections, so a name or
+/// number that crosses a section boundary is still found. Lengths and offsets count this text.
+fn shown_body<'a>(body: &'a str, names: Option<&[String]>) -> std::borrow::Cow<'a, str> {
+    match names {
+        Some(names) => std::borrow::Cow::Owned(crate::redact::scrub(body, names)),
+        None => std::borrow::Cow::Borrowed(body),
+    }
+}
+
+/// A whole number of characters from the arguments: an integer, or a number with no fraction such
+/// as `500.0`. Anything else is refused, never replaced with the default.
+fn whole_arg(call: &Call<'_>, name: &str, default: usize) -> ToolResult<usize> {
+    let Some(value) = call.args.get(name) else {
+        return Ok(default);
+    };
+    let whole = value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64)
+            .map(|n| n as u64)
+    });
+    match whole.and_then(|n| usize::try_from(n).ok()) {
+        Some(n) => Ok(n),
+        None => Err(ToolError::fix(
+            "bad_input",
+            format!("{name} must be a whole number of characters."),
+            "Pass an integer such as 0 or 8000.",
+        )
+        .into()),
+    }
+}
+
 async fn src_kinds(conn: &mut PgConnection, ids: &[String]) -> ToolResult<std::collections::HashMap<String, String>> {
     let rows: Vec<(String, String)> = sqlx::query_as("select id, kind from src where id = any($1)")
         .bind(ids)
@@ -280,6 +333,7 @@ async fn note_head(
     row: &NoteRow,
     citations: &[String],
     src_kind: Option<&str>,
+    names: Option<&[String]>,
 ) -> ToolResult<Map<String, Value>> {
     let secret = call.rt.settings.secret_key.clone();
     let cutoff = call.as_of.at_utc();
@@ -302,7 +356,7 @@ async fn note_head(
         ("recorded_at".into(), instant(row.recorded_at)),
         ("author_kind".into(), json!(row.author_kind)),
         ("sensitivity".into(), json!(row.sensitivity)),
-        ("body_chars".into(), json!(row.body.chars().count())),
+        ("body_chars".into(), json!(shown_body(&row.body, names).chars().count())),
         (
             "citations".into(),
             json!(citations.iter().map(|src| json!({"src": src})).collect::<Vec<_>>()),
@@ -407,6 +461,7 @@ pub async fn list_notes(call: &mut Call<'_>) -> ToolResult<Answer> {
     let srcs: Vec<String> = rows.iter().filter_map(|row| row.src_id.clone()).collect();
     let kinds = src_kinds(&mut *call.conn, &srcs).await?;
     let lifecycle = call.arg_str("lifecycle").unwrap_or("current").to_owned();
+    let names = scrub_names(call, &perm).await?;
     let mut records = Vec::with_capacity(rows.len());
     let mut backing = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -423,7 +478,7 @@ pub async fn list_notes(call: &mut Call<'_>) -> ToolResult<Answer> {
         }
         let citations = cited.remove(&row.id).unwrap_or_default();
         let src_kind = row.src_id.as_ref().and_then(|src| kinds.get(src)).map(String::as_str);
-        let mut head = note_head(call, &perm, row, &citations, src_kind).await?;
+        let mut head = note_head(call, &perm, row, &citations, src_kind, names.as_deref()).await?;
         head.insert("quote_count".into(), json!(quotes.get(&row.id).copied().unwrap_or(0)));
         backing.push((head["id"].as_str().unwrap_or_default().to_owned(), row.id));
         records.push(Value::Object(head));
@@ -523,15 +578,13 @@ pub async fn get_note(call: &mut Call<'_>) -> ToolResult<Answer> {
     let kinds = src_kinds(&mut *call.conn, &srcs).await?;
     let src_kind = row.src_id.as_ref().and_then(|src| kinds.get(src)).map(String::as_str);
     let origin = body_origin(src_kind, &row.author_kind);
-    let mut head = note_head(call, &perm, row, &detail.sources, src_kind).await?;
+    let names = scrub_names(call, &perm).await?;
+    let mut head = note_head(call, &perm, row, &detail.sources, src_kind, names.as_deref()).await?;
 
-    let offset = call.args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let max = call
-        .args
-        .get("max_chars")
-        .and_then(Value::as_u64)
-        .map_or(DEFAULT_SECTION_CHARS, |n| n as usize);
-    let total = row.body.chars().count();
+    let offset = whole_arg(call, "offset", 0)?;
+    let max = whole_arg(call, "max_chars", DEFAULT_SECTION_CHARS)?;
+    let body = shown_body(&row.body, names.as_deref());
+    let total = body.chars().count();
     if offset > total {
         return Err(ToolError::fix(
             "bad_input",
@@ -540,7 +593,7 @@ pub async fn get_note(call: &mut Call<'_>) -> ToolResult<Answer> {
         )
         .into());
     }
-    let (text, next) = section(&row.body, offset, max);
+    let (text, next) = section(&body, offset, max);
     head.insert("body".into(), untrusted(Some(&text), origin)?);
     head.insert(
         "body_section".into(),
@@ -565,17 +618,20 @@ pub async fn get_note(call: &mut Call<'_>) -> ToolResult<Answer> {
         .collect::<ToolResult<_>>()?;
     head.insert("quotes".into(), json!(quotes));
 
-    // Earlier versions an agent can open and compare with this one, newest first.
+    // Earlier versions an agent can open and compare with this one, newest first. Like
+    // `note_history`, the list stops at the first version the agent cannot open: one without a
+    // source, or one whose source the record gate hides. A version behind it would show that it
+    // exists.
     let history = notes::note_history(&mut *call.conn, &perm, id).await?;
     let mut versions = Vec::new();
     for version in history.iter().filter(|version| version.id != id) {
-        let Some(src) = &version.src_id else { continue };
+        let Some(src) = &version.src_id else { break };
         let mut entry = json!({
             "id": v2::record_handle(&secret, call.principal, "note", version.id),
             "version": v2::record_version(&secret, call.principal, "note", version.id),
             "lifecycle": lifecycle_at(&version.status, version.superseded_at, cutoff),
             "recorded_at": instant(version.recorded_at),
-            "body_chars": version.body.chars().count(),
+            "body_chars": shown_body(&version.body, names.as_deref()).chars().count(),
             "src": src,
         });
         if let Some(reason) = &version.status_reason {
@@ -587,7 +643,15 @@ pub async fn get_note(call: &mut Call<'_>) -> ToolResult<Answer> {
     let Some(note) = rows.pop() else {
         return Err(unknown_note().into());
     };
-    let (versions, _) = visible_record_rows(call, versions).await?;
+    let order: Vec<Value> = versions.iter().map(|entry| entry["id"].clone()).collect();
+    let (shown, _) = visible_record_rows(call, versions).await?;
+    // The gate keeps the order, so the first gap is the first version it hid.
+    let versions: Vec<Value> = shown
+        .into_iter()
+        .zip(&order)
+        .take_while(|(entry, id)| entry["id"] == **id)
+        .map(|(entry, _)| entry)
+        .collect();
     let mut answer = Answer::new(Map::from_iter([
         ("note".into(), note),
         ("versions".into(), json!(versions)),
@@ -771,12 +835,7 @@ pub static NOTE: ChangeDomain = ChangeDomain {
     available: |perm| perm.has("read:records") && perm.can("write"),
     action: |_| "write",
     fields_schema: note_fields_schema,
-    authorize: |conn, ctx, draft| {
-        Box::pin(async move {
-            prepare_note(conn, ctx, draft).await?;
-            Ok(())
-        })
-    },
+    authorize: |conn, ctx, draft| Box::pin(async move { authorize_note(conn, ctx, draft).await }),
     prepare: |conn, ctx, draft| {
         Box::pin(async move {
             let candidate = prepare_note(conn, ctx, &draft).await?;
@@ -812,12 +871,47 @@ fn require_write(ctx: &ChangeContext<'_>, labels: Option<&Value>) -> ToolResult<
     Ok(())
 }
 
+/// How much of a change's target to check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// That the proposer may still see it: checked before a repeated request replays its stored
+    /// answer, when an applied change has already replaced the target.
+    Visible,
+    /// Also that it is the current version the proposer named: checked for a new proposal and when
+    /// it is applied.
+    Current,
+}
+
+/// Access only, rechecked even when a repeated request replays its stored answer: the proposer may
+/// still write, still sees the target, and still sees a named appointment and every citation they
+/// send. Whether the target is still current is checked only for a new proposal ([`prepare_note`]),
+/// so a retry of a change that was applied gets its receipt.
+async fn authorize_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<()> {
+    let patch = draft.fields.clone().unwrap_or_default();
+    require_write(ctx, patch.get("sensitivity"))?;
+    note_target(&mut *conn, ctx, draft, Target::Visible).await?;
+    if let Some(Value::String(handle)) = patch.get("appointment_id") {
+        resolve_appointment(&mut *conn, ctx, handle).await?;
+    }
+    if let Some(sent) = patch.get("sources") {
+        let sent: Vec<String> = serde_json::from_value(sent.clone()).map_err(|_| v2::bad_input())?;
+        let open = RecordSources(ctx.permission)
+            .openable(&mut *conn, &sent, SourceUse::Write)
+            .await?;
+        if sent.iter().any(|id| !open.contains(id)) {
+            return Err(unknown_change_target().into());
+        }
+    }
+    Ok(())
+}
+
 /// The target version of a correction or retraction, as the proposer sees it: links and citations
 /// hidden from them are already gone from it.
 async fn note_target(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
+    check: Target,
 ) -> ToolResult<Option<notes::NoteDetail>> {
     let Some(target) = &draft.target else { return Ok(None) };
     let secret = &ctx.runtime.settings.secret_key;
@@ -856,7 +950,9 @@ async fn note_target(
         )
         .into());
     }
-    if detail.note.status != "current" || target.version != v2::record_version(secret, ctx.principal, "note", id) {
+    if check == Target::Current
+        && (detail.note.status != "current" || target.version != v2::record_version(secret, ctx.principal, "note", id))
+    {
         return Err(v2::stale_version().into());
     }
     Ok(Some(detail))
@@ -913,7 +1009,7 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
     require_write(ctx, patch.get("sensitivity"))?;
     let secret = &ctx.runtime.settings.secret_key;
     let gate = RecordSources(ctx.permission);
-    let old = note_target(&mut *conn, ctx, draft).await?;
+    let old = note_target(&mut *conn, ctx, draft, Target::Current).await?;
     if draft.op != ChangeOp::Add && old.is_none() {
         return Err(v2::bad_input().into());
     }
@@ -985,7 +1081,6 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
             sources: Vec::new(),
         },
     };
-    let mut new_appointment = None;
     let mut sent_sources = None;
     for (key, value) in &patch {
         if !NOTE_FIELDS.contains(&key.as_str()) {
@@ -1018,11 +1113,7 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
             }
             "appointment_id" => {
                 input.appointment_id = match optional_text(value)? {
-                    Some(handle) => {
-                        let id = resolve_appointment(&mut *conn, ctx, &handle).await?;
-                        new_appointment = Some(id);
-                        Some(id)
-                    }
+                    Some(handle) => Some(resolve_appointment(&mut *conn, ctx, &handle).await?),
                     None => None,
                 };
             }
@@ -1060,16 +1151,30 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
             .into());
         }
     }
+    let target = old.as_ref().map(|old| old.note.id);
+    // The links the new version will store, checked and followed as the write itself will: a new
+    // appointment must be current, a link the proposer sees is followed to its newest version they
+    // see, and links hidden from them are kept. Review must cover every one of them.
+    let mut link_sources = Vec::new();
     if draft.op != ChangeOp::Retract {
         notes::validate_note(&input).map_err(core_fail)?;
         if input.title.as_deref().is_some_and(|title| title.trim().is_empty()) {
             input.title = None;
         }
+        link_sources = notes::revision_link_sources(&mut *conn, ctx.permission, target, &input)
+            .await
+            .map_err(core_fail)?;
+        // The correction keeps the version's document excerpts: the proposer must be able to keep
+        // them now, as the write will check, rather than queue a change no reviewer can apply.
+        if let Some(id) = target {
+            notes::check_kept_quotes(&mut *conn, ctx.permission, id)
+                .await
+                .map_err(core_fail)?;
+        }
     }
 
     // What the new version will cite: what the proposer sends, plus the earlier citations hidden
     // from them. Checked here so a source the proposer cannot open fails now, not at review.
-    let target = old.as_ref().map(|old| old.note.id);
     let citations = if draft.op == ChangeOp::Retract {
         Vec::new()
     } else {
@@ -1078,20 +1183,14 @@ async fn prepare_note(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &
             .map_err(core_fail)?
     };
     // Everything the change touches on the server's side, hidden parts included: the version, its
-    // citations and links, the new citations and a new appointment. Review needs all of them; the
-    // proposer's answer carries none.
+    // citations and links, the new citations and the links the new version stores. Review needs all
+    // of them; the proposer's answer carries none.
     let mut sources = match target {
         Some(id) => notes::review_sources(&mut *conn, id).await?,
         None => Vec::new(),
     };
     sources.extend(citations.iter().cloned());
-    if let Some(id) = new_appointment {
-        let linked: Option<String> = sqlx::query_scalar("select src_id from appointment where id = $1")
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?;
-        sources.extend(linked);
-    }
+    sources.extend(link_sources);
     sources.sort_unstable();
     sources.dedup();
     let was_sensitive = old.as_ref().is_some_and(|old| !old.note.sensitivity.is_empty());
@@ -1235,7 +1334,9 @@ pub static CARE_DIRECTIVE: ChangeDomain = ChangeDomain {
     fields_schema: directive_fields_schema,
     authorize: |conn, ctx, draft| {
         Box::pin(async move {
-            prepare_directive(conn, ctx, draft).await?;
+            let patch = draft.fields.clone().unwrap_or_default();
+            require_write(ctx, patch.get("sensitivity"))?;
+            directive_target(conn, ctx, draft, Target::Visible).await?;
             Ok(())
         })
     },
@@ -1273,6 +1374,7 @@ async fn directive_target(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
+    check: Target,
 ) -> ToolResult<Option<DirectiveRow>> {
     let Some(target) = &draft.target else { return Ok(None) };
     let secret = &ctx.runtime.settings.secret_key;
@@ -1296,7 +1398,10 @@ async fn directive_target(
     {
         return Err(unknown_change_target().into());
     }
-    if row.status != "current" || target.version != v2::record_version(secret, ctx.principal, "care_directive", id) {
+    if check == Target::Current
+        && (row.status != "current"
+            || target.version != v2::record_version(secret, ctx.principal, "care_directive", id))
+    {
         return Err(v2::stale_version().into());
     }
     Ok(Some(row))
@@ -1309,7 +1414,7 @@ async fn prepare_directive(
 ) -> ToolResult<DirectiveChange> {
     let patch = draft.fields.clone().unwrap_or_default();
     require_write(ctx, patch.get("sensitivity"))?;
-    let old = directive_target(&mut *conn, ctx, draft).await?;
+    let old = directive_target(&mut *conn, ctx, draft, Target::Current).await?;
     if draft.op != ChangeOp::Add && old.is_none() {
         return Err(v2::bad_input().into());
     }

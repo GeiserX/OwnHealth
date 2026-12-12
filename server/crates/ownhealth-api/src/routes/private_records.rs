@@ -19,6 +19,7 @@ use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::notes::{
     self, LifecycleFilter, NoteCorrection, NoteDetail, NoteIn, NoteListFilter, NoteQuoteIn, NoteRow, SourceGate,
+    SourceUse,
 };
 use ownhealth_core::private_records::{
     self as pr, CYCLE_SYMPTOMS, CycleEntryIn, CycleEntryRow, CycleListFilter, DirectiveIn, DirectiveListFilter,
@@ -300,6 +301,7 @@ async fn get_note(State(rt): State<Runtime>, caller: Caller, Path((p, note_id)):
 }
 
 /// The browser's source gate for notes: the sources this caller can open with `GET /api/sources`.
+/// A read records the emergency use a citation needs; a change uses the caller's own grant only.
 struct BrowserSources<'a>(&'a Principal);
 
 impl SourceGate for BrowserSources<'_> {
@@ -307,10 +309,14 @@ impl SourceGate for BrowserSources<'_> {
         &'a self,
         conn: &'a mut PgConnection,
         ids: &'a [String],
+        purpose: SourceUse,
     ) -> BoxFuture<'a, ownhealth_core::Result<HashSet<String>>> {
         Box::pin(async move {
             let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-            super::core::visible_sources(conn, self.0, &ids).await
+            match purpose {
+                SourceUse::Read => super::core::visible_sources_recorded(conn, self.0, &ids).await,
+                SourceUse::Write => super::core::own_sources(conn, self.0, &ids).await,
+            }
         })
     }
 }

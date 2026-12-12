@@ -1234,6 +1234,22 @@ async fn run(
             "doc_id",
             &audit_record_handles,
         ));
+    } else if spec.name == notes::LIST_SPEC.name {
+        e.resource_type = Some("note".into());
+        e.resource_ids = Some(v2_contract::returned_ids(&data, "notes", "id", &audit_record_handles));
+    } else if spec.name == notes::GET_SPEC.name {
+        // One note, and only when the answer still carries it.
+        e.resource_type = Some("note".into());
+        let shown = json!({"notes": data.get("note").into_iter().cloned().collect::<Vec<_>>()});
+        e.resource_ids = Some(v2_contract::returned_ids(&shown, "notes", "id", &audit_record_handles));
+    } else if spec.name == notes::DIRECTIVES_SPEC.name {
+        e.resource_type = Some("care_directive".into());
+        e.resource_ids = Some(v2_contract::returned_ids(
+            &data,
+            "directives",
+            "id",
+            &audit_record_handles,
+        ));
     } else if let Some((kind, ids)) = audit_resources {
         e.resource_type = Some(kind.into());
         e.resource_ids = Some(ids);

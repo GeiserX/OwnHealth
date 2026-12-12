@@ -127,6 +127,7 @@ impl crate::notes::SourceGate for OpensEverySource {
         &'a self,
         _: &'a mut PgConnection,
         ids: &'a [String],
+        _: crate::notes::SourceUse,
     ) -> futures::future::BoxFuture<'a, crate::Result<std::collections::HashSet<String>>> {
         Box::pin(async move { Ok(ids.iter().cloned().collect()) })
     }

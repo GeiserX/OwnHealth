@@ -74,6 +74,12 @@ pub const MAX_QUOTES: usize = 4;
 pub const MAX_QUOTE_CHARS: usize = 2_000;
 pub const MAX_TOTAL_QUOTE_CHARS: usize = 4_000;
 
+const SOURCES_UNAVAILABLE: &str = "One or more cited sources are not available.";
+const SENSITIVE_NOTE: &str = "read:sensitive scope is required for sensitive notes.";
+const KEPT_EXCERPTS: &str = "You need access to the excerpts before replacing this note.";
+const KEPT_GENOME_EXCERPTS: &str = "Confirm it is you before replacing a note that quotes a genome document.";
+const NO_SUCH_NOTE: &str = "No such note.";
+
 /// Maximum body length in Unicode scalar values for a given note kind.
 pub fn body_limit(kind: &str) -> usize {
     if NARRATIVE_KINDS.contains(&kind) {
@@ -431,10 +437,7 @@ fn readable_note(perm: &Permission, row: &NoteRow) -> bool {
 
 fn require_sensitive_write(perm: &Permission, kind: &str) -> Result<()> {
     if !perm.own_only().may_read_sensitive(read_scope(kind)) {
-        return Err(Error::access_denied(
-            "insufficient_scope",
-            "read:sensitive scope is required for sensitive notes.",
-        ));
+        return Err(Error::access_denied("insufficient_scope", SENSITIVE_NOTE));
     }
     Ok(())
 }
@@ -448,10 +451,28 @@ fn require_sensitive_write(perm: &Permission, kind: &str) -> Result<()> {
 // cannot see (`revision_links`, `revision_sources`), and the new version keeps it. A hidden note,
 // link, version or citation answers like a missing one.
 
+/// Why a gate is asked which sources a caller can open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceUse {
+    /// The citations go into an answer. Emergency access counts, and a citation that only emergency
+    /// access opens is recorded as an emergency use.
+    Read,
+    /// A change: which citations the writer may add, and which earlier ones they could not have
+    /// chosen to drop. Only the writer's own grant counts, since emergency access only reads.
+    Write,
+}
+
 /// The source gate of the surface a caller reads through (`GET /api/sources` for the browser, the
-/// record gate for agents): the sources of `ids` the caller can open.
+/// record gate for agents): the sources of `ids` the caller can open for `purpose`. The notes module
+/// passes `purpose` itself ([`visible_sources`] reads, [`revision_sources`] writes), so no surface
+/// decides it per route.
 pub trait SourceGate: Send + Sync {
-    fn openable<'a>(&'a self, conn: &'a mut PgConnection, ids: &'a [String]) -> BoxFuture<'a, Result<HashSet<String>>>;
+    fn openable<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        ids: &'a [String],
+        purpose: SourceUse,
+    ) -> BoxFuture<'a, Result<HashSet<String>>>;
 }
 
 /// A gate that opens no source, for server code that writes no citation of its own: every earlier
@@ -459,7 +480,12 @@ pub trait SourceGate: Send + Sync {
 pub struct OpensNoSource;
 
 impl SourceGate for OpensNoSource {
-    fn openable<'a>(&'a self, _: &'a mut PgConnection, _: &'a [String]) -> BoxFuture<'a, Result<HashSet<String>>> {
+    fn openable<'a>(
+        &'a self,
+        _: &'a mut PgConnection,
+        _: &'a [String],
+        _: SourceUse,
+    ) -> BoxFuture<'a, Result<HashSet<String>>> {
         Box::pin(async { Ok(HashSet::new()) })
     }
 }
@@ -629,10 +655,34 @@ struct RevisionLinks {
     relative_ids: Vec<Uuid>,
 }
 
+/// Whether this writer sees every visit and appointment a note can link. A writer who does not may
+/// find a visit or appointment slot of an existing note empty while it holds one hidden from them.
+fn sees_every_link(own: &Permission) -> bool {
+    own.has("read:records") && own.may_read_sensitive("read:records")
+}
+
+fn link_needs_sensitive(link: Link) -> Error {
+    let what = if link == Link::Visit {
+        "a visit"
+    } else {
+        "an appointment"
+    };
+    Error::access_denied(
+        "insufficient_scope",
+        format!(
+            "Linking {what} to an existing note needs read:sensitive, because the note may already link one you cannot see."
+        ),
+    )
+}
+
 /// The links of a new version of `old` (or of a new note when `old` is `None`): the links the writer
 /// sends, each kept one followed to its newest version they can see, then the links of `old` the
 /// writer cannot see, which they could not have chosen to drop. Only a link the writer adds is
 /// checked; one they cannot see is not available, whether or not `old` already had it.
+///
+/// A visit and an appointment each fill one slot. A writer who does not see every link may change a
+/// slot they see filled, but not fill one they see empty on an existing note: it may hold a link
+/// hidden from them, which would be lost. They get the same refusal whether or not it does.
 async fn revision_links(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -666,8 +716,12 @@ async fn revision_links(
             &mut out.appointment_id,
         ),
     ] {
+        let seen_empty = previous.iter().all(|id| hidden_set.contains(id));
         *slot = match sent {
             Some(id) if kept(previous, hidden_set, id) => Some(newest_visible(conn, &own, link, id).await?),
+            Some(_) if old.is_some() && seen_empty && !sees_every_link(&own) => {
+                return Err(link_needs_sensitive(link));
+            }
             Some(id) => {
                 check_new_link(conn, &own, link, id).await?;
                 Some(id)
@@ -694,6 +748,56 @@ async fn revision_links(
     Ok(out)
 }
 
+/// The sources of the visit, appointment and relatives a new version of `previous` (or a new note)
+/// will link, after the same checks and the same following of corrected links as the write itself
+/// ([`revision_links`]), hidden links included. For review checks only: who may approve a change
+/// that stores these links, and whether it needs sensitive review; never part of an answer.
+pub async fn revision_link_sources(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    previous: Option<Uuid>,
+    input: &NoteIn,
+) -> Result<Vec<String>> {
+    let old = match previous {
+        Some(id) => {
+            let sql = format!("select {NOTE_COLS} from note where id = $1 and profile_id = $2");
+            let row: Option<NoteRow> = sqlx::query_as(AssertSqlSafe(sql))
+                .bind(id)
+                .bind(perm.profile.id)
+                .fetch_optional(&mut *conn)
+                .await?;
+            Some(row.ok_or_else(|| Error::NotFound(NO_SUCH_NOTE.into()))?)
+        }
+        None => None,
+    };
+    let mut relative_ids = Vec::with_capacity(input.relative_ids.len());
+    for id in &input.relative_ids {
+        if !relative_ids.contains(id) {
+            relative_ids.push(*id);
+        }
+    }
+    let links = revision_links(
+        conn,
+        perm,
+        old.as_ref(),
+        input.visit_id,
+        input.appointment_id,
+        &relative_ids,
+    )
+    .await?;
+    let mut out = Vec::new();
+    for (link, ids) in [
+        (Link::Visit, links.visit_id.into_iter().collect::<Vec<_>>()),
+        (Link::Appointment, links.appointment_id.into_iter().collect()),
+        (Link::Relative, links.relative_ids),
+    ] {
+        out.extend(link_rows(&mut *conn, link, &ids).await?.into_values().map(|r| r.src_id));
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
 /// The citations of each version that the gate opens, in order.
 pub async fn visible_sources(
     conn: &mut PgConnection,
@@ -711,7 +815,7 @@ pub async fn visible_sources(
     if all.is_empty() {
         return Ok(cited);
     }
-    let open = gate.openable(&mut *conn, &all).await?;
+    let open = gate.openable(&mut *conn, &all, SourceUse::Read).await?;
     for sources in cited.values_mut() {
         sources.retain(|id| open.contains(id));
     }
@@ -719,7 +823,7 @@ pub async fn visible_sources(
 }
 
 /// The citations a new version stores: the ones the writer sends (at most [`MAX_SOURCES`], each one
-/// they can open), then the citations of `previous` they cannot open, which they could not have
+/// their own grant opens), then the citations of `previous` their own grant cannot open, which they could not have
 /// chosen to drop. The limit counts only what the writer sends, so it says nothing about the hidden
 /// ones. With nothing sent, the earlier list stays as it is.
 ///
@@ -744,10 +848,10 @@ pub async fn revision_sources(
     let open = if asked.is_empty() {
         HashSet::new()
     } else {
-        gate.openable(&mut *conn, &asked).await?
+        gate.openable(&mut *conn, &asked, SourceUse::Write).await?
     };
     if out.iter().any(|id| !open.contains(id)) {
-        return Err(Error::NotFound("One or more cited sources are not available.".into()));
+        return Err(Error::NotFound(SOURCES_UNAVAILABLE.into()));
     }
     for id in before {
         if !open.contains(&id) && !out.contains(&id) {
@@ -818,6 +922,29 @@ fn singleton_needs_sensitive(kind: &str) -> Error {
         "insufficient_scope",
         format!("Starting {what} needs read:sensitive, because an earlier version may hold sensitive text."),
     )
+}
+
+/// The refusals and conflicts a person reads when a note change is refused, as the REST API returns
+/// them, for the wording lint. Built by the same functions the writes use.
+pub fn phrases() -> serde_json::Value {
+    let text = |error: Error| serde_json::Value::String(error.to_string());
+    serde_json::json!({
+        "start_current_state": text(singleton_needs_sensitive("current_state")),
+        "start_narrative": text(singleton_needs_sensitive("profile_narrative")),
+        "changed_current_state": text(changed_singleton("current_state")),
+        "changed_narrative": text(changed_singleton("profile_narrative")),
+        "link_visit": text(link_needs_sensitive(Link::Visit)),
+        "link_appointment": text(link_needs_sensitive(Link::Appointment)),
+        "visit_unavailable": text(Link::Visit.unavailable()),
+        "appointment_unavailable": text(Link::Appointment.unavailable()),
+        "relatives_unavailable": text(Link::Relative.unavailable()),
+        "sources_unavailable": SOURCES_UNAVAILABLE,
+        "sources_limit": format!("sources: at most {MAX_SOURCES} citations are allowed."),
+        "sensitive_note": SENSITIVE_NOTE,
+        "kept_excerpts": KEPT_EXCERPTS,
+        "kept_genome_excerpts": KEPT_GENOME_EXCERPTS,
+        "no_such_note": NO_SUCH_NOTE,
+    })
 }
 
 struct ResolvedQuote {
@@ -1118,7 +1245,7 @@ async fn insert_sources(conn: &mut PgConnection, note_id: Uuid, sources: &[Strin
     .execute(&mut *conn)
     .await?;
     if inserted.rows_affected() != sources.len() as u64 {
-        return Err(Error::NotFound("One or more cited sources are not available.".into()));
+        return Err(Error::NotFound(SOURCES_UNAVAILABLE.into()));
     }
     Ok(())
 }
@@ -1564,6 +1691,12 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
     Ok(chain)
 }
 
+/// Whether this writer may save a new version of `note_id` that keeps its document excerpts: the
+/// check a correction makes before it is written, for a proposal to make before it is queued.
+pub async fn check_kept_quotes(conn: &mut PgConnection, perm: &Permission, note_id: Uuid) -> Result<()> {
+    check_predecessor_quotes(conn, perm, note_id, false).await
+}
+
 /// A replacement must not drop active excerpts outside the caller's ordinary grant.
 async fn check_predecessor_quotes(
     conn: &mut PgConnection,
@@ -1573,16 +1706,10 @@ async fn check_predecessor_quotes(
 ) -> Result<()> {
     let quotes = quote_access(conn, &perm.own_only(), &[note_id]).await?;
     if quotes.iter().any(|quote| quote.scope.is_none()) {
-        return Err(Error::access_denied(
-            "insufficient_scope",
-            "You need access to the excerpts before replacing this note.",
-        ));
+        return Err(Error::access_denied("insufficient_scope", KEPT_EXCERPTS));
     }
     if !allow_genome_quotes && quotes.iter().any(|quote| quote.scope.as_deref() == Some("read:genome")) {
-        return Err(Error::access_denied(
-            "step_up_required",
-            "Confirm it is you before replacing a note that quotes a genome document.",
-        ));
+        return Err(Error::access_denied("step_up_required", KEPT_GENOME_EXCERPTS));
     }
     Ok(())
 }
@@ -1765,10 +1892,10 @@ pub async fn correct_note(
         .fetch_optional(&mut *conn)
         .await?
     else {
-        return Err(Error::NotFound("No such note.".into()));
+        return Err(Error::NotFound(NO_SUCH_NOTE.into()));
     };
     if old.profile_id != perm.profile.id || !readable_note(&perm.own_only(), &old) {
-        return Err(Error::NotFound("No such note.".into()));
+        return Err(Error::NotFound(NO_SUCH_NOTE.into()));
     }
     if old.status != "current" {
         return Err(Error::Lifecycle(format!(
@@ -1870,10 +1997,10 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
         .fetch_optional(&mut *conn)
         .await?
     else {
-        return Err(Error::NotFound("No such note.".into()));
+        return Err(Error::NotFound(NO_SUCH_NOTE.into()));
     };
     if old.profile_id != perm.profile.id || !readable_note(&perm.own_only(), &old) {
-        return Err(Error::NotFound("No such note.".into()));
+        return Err(Error::NotFound(NO_SUCH_NOTE.into()));
     }
     if old.status != "current" {
         return Err(Error::Lifecycle(format!(
