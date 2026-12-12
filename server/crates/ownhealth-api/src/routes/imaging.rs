@@ -30,6 +30,7 @@ use axum::routing::{delete, post};
 use axum::{Json, Router};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
+use ownhealth_core::features::Feature;
 use ownhealth_core::{Error, Runtime};
 use ownhealth_imaging::import::MAX_ENTRIES;
 use ownhealth_imaging::remove::{self, Removal};
@@ -178,7 +179,7 @@ async fn spool(field: &mut axum::extract::multipart::Field<'_>, path: &std::path
 }
 
 async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Json<Value>> {
-    if rt.settings.orthanc.is_none() {
+    if !Feature::Imaging.on(&rt.settings) {
         return Err(Fail::Api(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "imaging_off",
