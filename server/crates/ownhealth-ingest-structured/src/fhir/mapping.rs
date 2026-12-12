@@ -5,7 +5,7 @@
 //! (rows plus the structural checks that decide auto-accept). A resource type with no projection is
 //! stored and listed in review as "stored, not projected" by the importer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 use ownhealth_core::acceptance::Check;
@@ -781,22 +781,21 @@ pub fn allergy(r: &Value, profile_id: Uuid) -> Mapped {
 /// description that says something they do not, then its severity. The same episode said twice is
 /// kept once. None when no reaction says anything.
 fn reactions(r: &Value) -> Option<String> {
+    // FHIR sets no upper bound on reactions or manifestations, so each list keeps a set beside it
+    // for the duplicate check (case-blind ASCII for the words, exact for an episode).
     let mut episodes: Vec<String> = Vec::new();
+    let mut seen_episodes: HashSet<String> = HashSet::new();
     for rx in list(Some(r), "reaction") {
         let mut parts: Vec<String> = Vec::new();
-        for p in list(Some(rx), "manifestation")
+        let mut seen: HashSet<String> = HashSet::new();
+        let words = list(Some(rx), "manifestation")
             .iter()
             .filter_map(|m| concept_text(Some(m)))
-        {
+            .chain(get_truthy(Some(rx), "description").map(text_of));
+        for p in words {
             let p = p.trim().to_string();
-            if !p.is_empty() && !parts.iter().any(|q| q.eq_ignore_ascii_case(&p)) {
+            if !p.is_empty() && seen.insert(p.to_ascii_lowercase()) {
                 parts.push(p);
-            }
-        }
-        if let Some(d) = get_truthy(Some(rx), "description").map(text_of) {
-            let d = d.trim().to_string();
-            if !d.is_empty() && !parts.iter().any(|q| q.eq_ignore_ascii_case(&d)) {
-                parts.push(d);
             }
         }
         if parts.is_empty() {
@@ -810,7 +809,7 @@ fn reactions(r: &Value) -> Option<String> {
         {
             episode = format!("{episode} ({sev})");
         }
-        if !episodes.contains(&episode) {
+        if seen_episodes.insert(episode.clone()) {
             episodes.push(episode);
         }
     }
@@ -2130,6 +2129,20 @@ mod tests {
             Some("Hives")
         );
         assert_eq!(allergy_with(json!([{}, {"manifestation": []}])), None);
+        // repeats are dropped in source order: words case-blind, a whole episode exactly
+        let rash = json!({"manifestation": [{"text": "Rash"}, {"text": "Swelling"}, {"text": "rash"},
+            {"text": " SWELLING "}], "description": "Swelling", "severity": "moderate"});
+        let rash_again = json!({"manifestation": [{"text": "rash"}, {"text": "Swelling"}], "severity": "moderate"});
+        assert_eq!(
+            allergy_with(json!([rash, itching, rash_again, rash, itching])).as_deref(),
+            Some("Rash, Swelling (moderate); Itching (mild); rash, Swelling (moderate)")
+        );
+        // a source allergy with very many distinct manifestations keeps every one, in order
+        let many: Vec<Value> = (0..20_000).map(|i| json!({"text": format!("Sign {i}")})).collect();
+        let text = allergy_with(json!([{"manifestation": many}])).expect("reactions");
+        assert!(text.starts_with("Sign 0, Sign 1, Sign 2"), "{}", &text[..40]);
+        assert!(text.ends_with("Sign 19998, Sign 19999"));
+        assert_eq!(text.matches(", ").count(), 19_999);
     }
 
     #[test]
