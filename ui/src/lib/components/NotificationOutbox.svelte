@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { collection } from '#lib/logic/loader';
 	// The in-app notices (GET /notifications): emergency access to the profiles you own. One entry per
 	// request, so twenty reads through it are one line with their count. The badge counts the requests
 	// with something unread and stays until Mark all as read. Unread notices open the panel by
@@ -76,10 +77,12 @@
 		const onDown = (e: PointerEvent) => {
 			if (view.open && root && e.target instanceof Node && !root.contains(e.target)) view.open = false;
 		};
+		window.addEventListener('online', load);
 		document.addEventListener('visibilitychange', onVisible);
 		document.addEventListener('pointerdown', onDown);
 		document.addEventListener('focusin', onFocus);
 		return () => {
+			window.removeEventListener('online', load);
 			document.removeEventListener('visibilitychange', onVisible);
 			document.removeEventListener('pointerdown', onDown);
 			document.removeEventListener('focusin', onFocus);
@@ -121,6 +124,9 @@
 	const step = (kind: string, by: string | null) => tf('nt_k_' + kind.replace('break_glass.', ''), { by: by ?? t('nt_someone') });
 </script>
 
+{#if collection(data?.items, view.error) === 'failed'}
+	<div role="alert">{t('nt_btn')} · {t('h1_na')} <button class="btn sm" onclick={load}>{t('retry')}</button></div>
+{/if}
 {#if data && data.items.length}
 	<div class="nt" bind:this={root}>
 		<button

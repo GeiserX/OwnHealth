@@ -198,4 +198,9 @@
 		width: 100%;
 		box-sizing: border-box;
 	}
+	@media (max-width: 480px) {
+		.su-row { grid-template-columns: minmax(0, 1fr); }
+		.login, .p2form { min-width: 0; overflow-wrap: anywhere; }
+		.login .btn { white-space: normal; }
+	}
 </style>

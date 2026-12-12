@@ -2,6 +2,21 @@
 import type { Table } from './langs.ts';
 
 export const ca: Table = {
+	i2_zyg_unknown: "Desconegut",
+	call_ref: "Al·lel de referència",
+	call_alt: "Al·lel alternatiu",
+	call_no_call: "Sense resultat fiable",
+	call_not_on_array: "Posició absent del xip",
+	call_not_covered: "Cobertura insuficient",
+	i2_minor_rule_one: "Es reserva {n} troballa fins a la majoria d’edat.",
+	i2_rc_left_one: "en queda {n}",
+	provider_unlinked: "Aquest inici de sessió no està vinculat a cap compte.",
+	provider_linked: "Aquest accés ja pertany a un altre compte.",
+	provider_verify: "Ha fallat la verificació. Torna a entrar amb el mateix compte.",
+	provider_failed: "No s’ha pogut iniciar la sessió. Torna-ho a provar.",
+	logout_failed: "No s’ha pogut tancar la sessió. Pot seguir activa.",
+	visible_matches: "Troballes visibles coincidents",
+	share_revoke_only: "Destinatari desconegut. Només pots retirar el permís.",
 	// ---- Care plans ----
 	cp_nav: "Plans de cures",
 	cp_appointments: "Cites",

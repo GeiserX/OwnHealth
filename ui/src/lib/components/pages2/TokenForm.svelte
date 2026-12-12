@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { personLabel } from '#lib/logic/people';
 	import { appForm } from '#lib/actions/appForm';
 	// New personal access token for an MCP client: label, profiles, scopes, lifetime. The plaintext comes
 	// back once; the parent shows it with the Claude Code snippet and never stores it.
@@ -75,7 +76,7 @@
 	<fieldset class="fs">
 		<legend>{t('i2_tok_profiles')}</legend>
 		{#each profiles as p (p.id)}
-			<label class="ck"><input type="checkbox" value={p.slug} bind:group={chosen} /> {p.display_name}</label>
+			<label class="ck"><input type="checkbox" value={p.slug} bind:group={chosen} /> {personLabel(p, profiles)}</label>
 		{/each}
 	</fieldset>
 	<fieldset class="fs col">

@@ -9,7 +9,8 @@ export const app = $state<{
 	loading: boolean;
 	error: string | null;
 	unauthenticated: boolean;
-}>({ me: null, profile: browser ? saved.getItem('oh.profile') : null, loading: true, error: null, unauthenticated: false });
+	logout: 'pending' | 'failed' | null;
+}>({ me: null, profile: browser ? saved.getItem('oh.profile') : null, loading: true, error: null, logout: null, unauthenticated: false });
 
 export function setProfile(slug: string): void {
 	app.profile = slug;

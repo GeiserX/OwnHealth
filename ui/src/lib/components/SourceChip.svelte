@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { openable } from '#lib/logic/people';
 	// A value's provenance: 'LabNorte · 2026-09-14 · p2'. Click opens the source (page + box).
 	import { t } from '#lib/i18n/index.svelte';
 	import { sourceLabel } from '#lib/logic/format';
@@ -9,6 +10,7 @@
 	const said = $derived(label || name || t('source'));
 </script>
 
+{#if openable(src, onopen)}
 <button
 	type="button"
 	class="src"
@@ -20,6 +22,9 @@
 >
 	<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4" /></svg><span class="lbl">{label}</span>
 </button>
+{:else}
+	<span class="src" style="cursor:default" title={said}><span class="lbl">{said}</span></span>
+{/if}
 
 <style>
 	/* A label longer than its place ends in an ellipsis; the title holds the whole of it. */

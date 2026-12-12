@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { fileSize } from '#lib/components/pages2/fmt';
+	import { personLabel, handoffLost } from '#lib/logic/people';
 	// The share screen (PWA share target, Android): files shared from another app arrive here through
 	// the service worker; the person picks whose they are and sends them to /api/ingest/share. It also
 	// works as a plain file picker, so a phone without the share sheet can use it.
@@ -33,7 +35,9 @@
 		waiting = true;
 		const onMsg = (e: MessageEvent) => {
 			if (e.data?.type !== 'share-files') return;
-			files = [...files, ...(e.data.files as File[])];
+			const incoming = (e.data.files ?? []) as File[];
+			lost = handoffLost(incoming);
+			files = [...files, ...incoming.filter(f => f.size > 0)];
 			waiting = false;
 		};
 		navigator.serviceWorker.addEventListener('message', onMsg);
@@ -76,8 +80,8 @@
 		if (profile) setProfile(profile);
 		goto('/import-review');
 	}
-	const size = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
-	const whose = $derived(profiles.find((p) => p.slug === profile)?.display_name ?? '');
+	const recipient = $derived(profiles.find((p) => p.slug === profile));
+	const whose = $derived(recipient ? personLabel(recipient, profiles) : '');
 </script>
 
 <PageHeader title={t('fu_share')} sub={t('fu_share_sub')} />
@@ -91,7 +95,7 @@
 					<li>
 						<span class="mono nm" class:dim={!shareAccepts(f)}>{f.name}</span>
 						{#if !shareAccepts(f)}<span class="pill p-watch"><i aria-hidden="true"></i>{t('fu_share_unsupported')}</span>{/if}
-						<span class="dim">{size(f.size)}</span>
+						<span class="dim">{fileSize(f.size)}</span>
 						<button class="btn sm" aria-label="{t('i2_remove')} {f.name}" onclick={() => (files = files.filter((_, j) => j !== i))}>×</button>
 					</li>
 				{/each}
@@ -101,7 +105,7 @@
 		<label
 			>{t('fu_share_whose')}
 			<select class="p2in" bind:value={profile} required>
-				{#each profiles as p (p.id)}<option value={p.slug}>{p.display_name}</option>{/each}
+				{#each profiles as p (p.id)}<option value={p.slug}>{personLabel(p, profiles)}</option>{/each}
 			</select>
 		</label>
 		<div class="note">{t('fu_share_note')}</div>

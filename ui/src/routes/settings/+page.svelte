@@ -15,7 +15,6 @@
 		getAuthState,
 		getHousehold,
 		listPasskeys,
-		logout,
 		newRecoveryCodes,
 		putGrant,
 		putLocks,
@@ -27,14 +26,14 @@
 	import type { AuthState, Household, PasskeyOut, Role, Scope } from '#lib/api/types';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
-	import { Loader, errRaw, errText, scopeText, tf } from '#lib/components/pages1/util.svelte';
+	import { Loader, errRaw, errText, scopeText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import Switch from '#lib/components/pages2/Switch.svelte';
 	import ConnectedApps from '#lib/components/inbox/ConnectedApps.svelte';
 	import ClinvarSwitch from '#lib/components/ClinvarSwitch.svelte';
 	import DueAnswers from '#lib/components/DueAnswers.svelte';
 	import RecoveryCodes from '#lib/components/pages2/RecoveryCodes.svelte';
 	import CalendarFeed from './CalendarFeed.svelte';
-	import { ago, day } from '#lib/components/pages2/fmt';
+	import { ago, day, stamp } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { createPasskey } from '#lib/components/pages2/webauthn';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
@@ -88,9 +87,8 @@
 			await tick();
 			codesEl?.focus();
 		}, false);
-	async function signOut() {
-		await logout().catch(() => null);
-		location.href = '/';
+	function signOut() {
+		app.logout = 'pending';
 	}
 	const managed = $derived(((hh.data?.profiles ?? []) as HhProfile[]).filter((p) => p.can_manage));
 	const profileName = (slug: string) => hh.data?.profiles.find((p) => p.slug === slug)?.display_name ?? slug;
@@ -292,7 +290,7 @@
 			{@render fail('pk')}
 		</section>
 		<section class="card">
-			<h3>{t('i2_rc')}<span class="r">{codesLeft != null ? tf('i2_rc_left', { n: codesLeft }) : ''}</span></h3>
+			<h3>{t('i2_rc')}<span class="r">{codesLeft != null ? tp('i2_rc_left', codesLeft) : ''}</span></h3>
 			<div class="muted" style="font-size:12px">{t('i2_rc_d')}</div>
 			{#if codes}
 				<div class="rc"><RecoveryCodes {codes} person={app.me?.user.display_name ?? ''} household={app.me?.household.name} bind:el={codesEl} /></div>
@@ -331,7 +329,7 @@
 										{#each ROLES as r (r)}<option value={r}>{t('r_' + r)}</option>{/each}
 									</select>
 								</td>
-								<td class="muted" data-label={t('i2_t_exp')}><span class="num" style="white-space:nowrap">{g.expires_at ? day(g.expires_at) : t('i2_never')}</span></td>
+								<td class="muted" data-label={t('i2_t_exp')}><span class="num" style="white-space:nowrap">{g.expires_at ? stamp(g.expires_at) : t('i2_never')}</span></td>
 								<td class="acts-cell" style="text-align:right">
 									<button class="btn sm no" disabled={busy} aria-expanded={confirming === key} aria-label="{t('i2_revoke')} {member(g.user_id)} · {profileName(g.profile)}" onclick={() => (confirming = key)}>{t('i2_revoke')}</button>
 								</td>

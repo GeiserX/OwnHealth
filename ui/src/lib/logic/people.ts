@@ -333,3 +333,39 @@ export function around(sentence: string, words: string): [string, string, string
 	const i = words ? sentence.indexOf(words) : -1;
 	return i < 0 ? null : [sentence.slice(0, i), words, sentence.slice(i + words.length)];
 }
+
+type Person = { display_name: string; slug: string };
+export function personLabel(p: Person, choices: readonly Person[]): string {
+	return nameTaken(p.display_name, choices.filter(other => other.slug !== p.slug))
+		? `${p.display_name} · ${p.slug}` : p.display_name;
+}
+
+// Use the public management identifier in full. It is independent of any URL or access key.
+export const reference = (id: string) => '#' + id;
+
+export function canToggleShare(row: { masked: boolean; minor: boolean | null; categories: string[] }, category: string) {
+	return row.categories.includes(category) || (!row.masked && !(row.minor && category === 'cascade'));
+}
+
+export function inviteLanguage(url: string, language: string) {
+	const link = new URL(url);
+	link.searchParams.set('lang', language);
+	return link.href;
+}
+
+export function providerMessage(code: string | null) {
+	if (!code) return null;
+	if (code === 'oidc_not_linked') return 'provider_unlinked';
+	if (code === 'oidc_already_linked') return 'provider_linked';
+	if (code === 'oidc_wrong_user' || code === 'oidc_not_fresh') return 'provider_verify';
+	return 'provider_failed';
+}
+
+export const handoffLost = (files: { size: number }[]) => !files.some(file => file.size > 0);
+export const openable = (src?: string | null, handler?: (src: string) => void) => !!src && !!handler;
+
+export function sizeLabel(bytes: number, locale: string) {
+	const mb = bytes >= 1048576;
+	return new Intl.NumberFormat(locale, { minimumFractionDigits: mb ? 1 : 0, maximumFractionDigits: mb ? 1 : 0 })
+		.format(mb ? bytes / 1048576 : Math.max(1, Math.round(bytes / 1024))) + (mb ? ' MB' : ' KB');
+}

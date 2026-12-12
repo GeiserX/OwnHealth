@@ -1,4 +1,7 @@
 <script lang="ts">
+	import { logout } from '#lib/api/manage';
+	import { errorTitle } from '#lib/logic/loader';
+	import { providerMessage, personLabel } from '#lib/logic/people';
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	// The app shell from the mockup: sidebar (brand, household profiles, views), top bar, main view.
 	import '#lib/styles/app.css';
@@ -21,6 +24,19 @@
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
 	let { children }: { children: Snippet } = $props();
+	const providerError = $derived(providerMessage(page.url.searchParams.get('auth_error')));
+	async function finishLogout() {
+		try {
+			await logout();
+		} catch (e) {
+			if (!(e instanceof ApiError && e.status === 401)) { app.logout = 'failed'; return; }
+		}
+		app.me = null;
+		saved.removeItem('oh.profile');
+		location.replace('/login');
+	}
+	$effect(() => { if (app.logout === 'pending') void finishLogout(); });
+	let genes = $state(false);
 	let search = $state('');
 	let searchEl: HTMLInputElement | undefined = $state();
 	let sideEl: HTMLElement | undefined = $state();
@@ -113,7 +129,7 @@
 		'/oauth/consent': 'pt_consent'
 	};
 	const pageTitle = $derived.by(() => {
-		if (page.error) return t('nf_t');
+		if (page.error) return t(errorTitle(page.status));
 		if (app.unauthenticated) return t('login');
 		const path = page.url.pathname;
 		if (TITLES[path]) return t(TITLES[path]);
@@ -124,7 +140,7 @@
 	function onSearch(e: KeyboardEvent) {
 		if (e.key !== 'Enter') return;
 		// Until full search lands (v0.2), route by keyword and carry the term to the page that filters by it.
-		const to = searchTarget(search);
+		const to = genes && search.trim() ? '/genome?q=' + encodeURIComponent(search.trim()) : searchTarget(search);
 		if (to) goto(to);
 	}
 
@@ -138,10 +154,16 @@
 
 <svelte:head><title>{pageTitle ? `${pageTitle} · OwnHealth` : 'OwnHealth'}</title></svelte:head>
 
-{#if bare}
+{#if providerError}<div class="p2err" role="alert">{t(providerError)}</div>{/if}
+{#if app.logout}
+	<main class="bare" aria-live="polite">
+		{#if app.logout === 'failed'}<div role="alert">{t('logout_failed')}</div><button class="btn" onclick={() => app.logout = 'pending'}>{t('retry')}</button>
+		{:else}{t('loading')}{/if}
+	</main>
+{:else if bare}
 	<main class="bare" id="main" tabindex="-1" bind:this={mainEl}>
 		{#if app.unauthenticated && page.url.pathname !== '/enroll'}
-			<LoginScreen />
+			<LoginScreen ondone={page.url.pathname === '/share' ? load : undefined} />
 		{:else if page.url.pathname === '/oauth/consent' && app.loading && !me}
 			<div class="empty">{t('loading')}</div>
 		{:else}
@@ -162,9 +184,9 @@
 		<div class="plabel">{t('household')}</div>
 		<div class="profiles">
 			{#each me?.profiles ?? [] as p, i (p.id)}
-				<button class="prof" class:on={p.slug === profile?.slug} onclick={() => setProfile(p.slug)} aria-pressed={p.slug === profile?.slug} aria-label={p.display_name} title={p.display_name}>
+				<button class="prof" class:on={p.slug === profile?.slug} onclick={() => setProfile(p.slug)} aria-pressed={p.slug === profile?.slug} aria-label={personLabel(p, me?.profiles ?? [])} title={personLabel(p, me?.profiles ?? [])}>
 					<span class="av" style="background:{AVATAR_COLORS[i % AVATAR_COLORS.length]}">{p.initials}</span>
-					<span><div class="nm">{p.display_name}</div><div class="rl">{roleLine(p)}</div></span>
+					<span><div class="nm">{personLabel(p, me?.profiles ?? [])}</div><div class="rl">{roleLine(p)}</div></span>
 					{#if p.flags}<span class="bdg">{p.flags}</span>{/if}
 				</button>
 			{/each}
@@ -184,7 +206,13 @@
 	</aside>
 	<div class="main">
 		<header class="top">
+			{#if me && profile}
+				<select class="phone-profile" aria-label={t('profile')} value={profile.slug} onchange={e => setProfile(e.currentTarget.value)}>
+					{#each me.profiles as p (p.id)}<option value={p.slug}>{personLabel(p, me.profiles)}</option>{/each}
+				</select>
+			{/if}
 			<div class="search">
+				<button class="btn sm" aria-pressed={genes} onclick={() => { genes = !genes; searchEl?.focus(); }}>{t('nav_gen')}</button>
 				<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#8a93a4" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
 				<input autocomplete="off" bind:this={searchEl} bind:value={search} onkeydown={onSearch} placeholder={t('search')} aria-label={t('search')} />
 				<span class="kbd">/</span>

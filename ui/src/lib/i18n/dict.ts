@@ -3,6 +3,21 @@
 
 export const dict = {
 	en: {
+		i2_zyg_unknown: "Unknown",
+		call_ref: "Reference allele",
+		call_alt: "Alternative allele",
+		call_no_call: "No reliable result",
+		call_not_on_array: "Site absent from chip",
+		call_not_covered: "Insufficient coverage",
+		i2_minor_rule_one: "{n} finding is withheld until adulthood.",
+		i2_rc_left_one: "{n} left",
+		provider_unlinked: "This sign-in is not linked to an account.",
+		provider_linked: "This sign-in already belongs to another account.",
+		provider_verify: "Verification failed. Sign in again with the same account.",
+		provider_failed: "Sign-in failed. Try again.",
+		logout_failed: "Sign-out failed. Your session may still be active.",
+		visible_matches: "Matching visible findings",
+		share_revoke_only: "Unknown recipient. You can only withdraw sharing.",
 		// ---- Care plans ----
 		cp_nav: "Care plans",
 		cp_appointments: "Appointments",
@@ -2818,6 +2833,21 @@ export const dict = {
 		fu_mon_token_d: "A token an uptime monitor (Uptime Kuma or similar) uses to read whether this inbox works. It reads nothing else.",
 	},
 	es: {
+		i2_zyg_unknown: "Desconocido",
+		call_ref: "Alelo de referencia",
+		call_alt: "Alelo alternativo",
+		call_no_call: "Sin resultado fiable",
+		call_not_on_array: "Posición ausente del chip",
+		call_not_covered: "Cobertura insuficiente",
+		i2_minor_rule_one: "Se reserva {n} hallazgo hasta la mayoría de edad.",
+		i2_rc_left_one: "queda {n}",
+		provider_unlinked: "Este inicio de sesión no está vinculado a una cuenta.",
+		provider_linked: "Este acceso ya pertenece a otra cuenta.",
+		provider_verify: "Falló la verificación. Vuelve a entrar con la misma cuenta.",
+		provider_failed: "No se pudo iniciar sesión. Inténtalo de nuevo.",
+		logout_failed: "No se pudo cerrar la sesión. Puede seguir activa.",
+		visible_matches: "Hallazgos visibles coincidentes",
+		share_revoke_only: "Destinatario desconocido. Solo puedes retirar el permiso.",
 		// ---- Care plans ----
 		cp_nav: "Planes de cuidado",
 		cp_appointments: "Citas",

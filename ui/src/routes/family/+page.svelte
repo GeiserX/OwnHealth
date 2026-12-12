@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { personLabel, inviteLanguage } from '#lib/logic/people';
 	import { appForm } from '#lib/actions/appForm';
 	// Family (mockup screen #family): the household's profiles, the profile switcher and the grant matrix.
 	// Profiles come from GET /me; the full matrix from GET /household (lane G). Pedigree and hints are
@@ -96,8 +97,9 @@
 		e.preventDefault();
 		act('invite', async () => {
 			const name = inv.display_name.trim();
-			const r = await inviteMember({ display_name: name, locale: inv.locale, claim_profile: inv.claim_profile || null });
-			invited = { name, url: r.url, code: r.code, days: r.expires_in_days };
+			const locale = inv.locale;
+			const r = await inviteMember({ display_name: name, locale, claim_profile: inv.claim_profile || null });
+			invited = { name, url: inviteLanguage(r.url, locale), code: r.code, days: r.expires_in_days };
 			copied = null;
 			load();
 			form = '';
@@ -214,7 +216,7 @@
 			<label>{t('fm_claim')}
 				<select class="p2in" bind:value={inv.claim_profile}>
 					{#if isOwner}<option value="">{t('fm_claim_none')}</option>{/if}
-					{#each unclaimed as p (p.slug)}<option value={p.slug}>{p.display_name}</option>{/each}
+					{#each unclaimed as p (p.slug)}<option value={p.slug}>{personLabel(p, profiles)}</option>{/each}
 				</select>
 			</label>
 		</div>
@@ -290,12 +292,12 @@
 			class="mcard"
 			style="text-align:left;{on ? 'border-color:var(--accent);background:var(--raised)' : ''}"
 			aria-pressed={on}
-			title={tf('h1_show', { name: p.display_name })}
+			title={tf('h1_show', { name: personLabel(p, profiles) })}
 			onclick={() => setProfile(p.slug)}
 		>
 			<div class="av" style="background:{color(p.slug)};width:34px;height:34px">{p.initials}</div>
 			<div style="min-width:0">
-				<div style="font-weight:600">{p.display_name}{#if on}<span class="sr-only"> · {t('h1_on_screen')}</span>{/if}</div>
+				<div style="font-weight:600">{personLabel(p, profiles)}{#if on}<span class="sr-only"> · {t('h1_on_screen')}</span>{/if}</div>
 				<div class="muted" style="font-size:11.5px">{rel(p)}{p.age != null ? ', ' + p.age : ''} · {tf('h1_your_role', { r: t('r_' + p.role).toLowerCase() })}</div>
 				{#if p.is_minor}<div class="dim" style="font-size:11px">{t('h1_minor')}</div>{/if}
 			</div>

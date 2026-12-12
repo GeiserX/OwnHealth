@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { setLang } from '#lib/i18n/index.svelte';
+	import { isLang } from '#lib/i18n/langs';
 	import { appForm } from '#lib/actions/appForm';
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	// The page an invite link opens (/enroll?code=…): who the invite is for, then a passkey (or the
@@ -12,6 +14,10 @@
 	import LangPicker from '#lib/components/LangPicker.svelte';
 	import RecoveryCodes from '#lib/components/pages2/RecoveryCodes.svelte';
 
+	$effect(() => {
+		const lang = page.url.searchParams.get('lang');
+		if (isLang(lang)) setLang(lang);
+	});
 	const code = $derived(page.url.searchParams.get('code') ?? '');
 	const inv = new Loader<InviteInfo>();
 	$effect(() => {

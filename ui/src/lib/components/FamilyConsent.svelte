@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { canToggleShare, personLabel, reference } from '#lib/logic/people';
 	// Consent per relative for cross-profile hints (v0.3, GET/PUT /profiles/{p}/family-shares): for each
 	// other profile of the household, whether this profile's lab results and genetic findings may feed a
 	// cited hint there. Only the profile's manager sees the boxes; anyone else reads who chooses. Adding a
@@ -23,12 +24,18 @@
 	let busy = $state('');
 	let error = $state<{ target: string; text: string; raw: string } | null>(null);
 
+	function nameOf(item: Item) {
+		if (item.masked || !item.display_name) return t('fam_share_masked') + ' · ' + reference(item.profile);
+		const options = (shares.data?.items ?? []).map(x => ({slug:x.profile, display_name:x.display_name ?? ''}));
+		return personLabel({slug:item.profile, display_name:item.display_name},options);
+	}
 	type Item = FamilyShares['items'][number];
 	// The box keeps focus while it saves (no `disabled`), and shows what is stored: a click during a save,
 	// a failed save and a cancelled step-up put it back, because `checked` alone never writes it back.
 	function toggle(item: Item, cat: ShareCategory, input: HTMLInputElement) {
 		const stored = () => (input.checked = item.categories.includes(cat));
-		if (busy) return stored();
+		if (busy || !canToggleShare(item, cat)) return stored();
+		if (item.masked && !window.confirm(nameOf(item) + ' · ' + t('fam_share_' + cat) + ' · ' + t('i2_revoke'))) return stored();
 		const next = (shares.data?.categories ?? []).filter((c) => (c === cat ? input.checked : item.categories.includes(c)));
 		busy = item.profile;
 		error = null;
@@ -62,22 +69,22 @@
 		<div class="note">{tf('fam_share_d', { name: first })}</div>
 		<ul>
 			{#each shares.data.items as item (item.profile)}
-				{@const name = item.display_name ?? t('fam_share_masked')}
+				{@const name = nameOf(item)}
 				<li>
 					<div class="who">
 						<b class:dim={item.masked}>{name}</b>
-						<span class="dim">{item.history ? degree(item.degree) : t('fam_share_masked_d')}</span>
+						<span class="dim">{item.masked ? t('share_revoke_only') : item.history ? degree(item.degree) : t('fam_share_masked_d')}</span>
 					</div>
 					<div class="cats" role="group" aria-label={tf('fam_share_with', { name })} aria-busy={busy === item.profile}>
 						<label>
-							<input type="checkbox" checked={item.categories.includes('labs')} onchange={(e) => toggle(item, 'labs', e.currentTarget)} />
+							<input type="checkbox" aria-label={t('fam_share_labs') + ' · ' + name} disabled={!canToggleShare(item, 'labs')} checked={item.categories.includes('labs')} onchange={(e) => toggle(item, 'labs', e.currentTarget)} />
 							{t('fam_share_labs')}
 						</label>
 						<label class:off={item.minor}>
 							<input
 								type="checkbox"
 								checked={item.categories.includes('cascade')}
-								disabled={!!item.minor && !item.categories.includes('cascade')}
+								aria-label={t('fam_share_cascade') + ' · ' + name} disabled={!canToggleShare(item, 'cascade')}
 								aria-describedby={item.minor ? `fam-share-minor-${item.profile}` : undefined}
 								onchange={(e) => toggle(item, 'cascade', e.currentTarget)}
 							/>

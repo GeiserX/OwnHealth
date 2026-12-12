@@ -2,6 +2,21 @@
 import type { Table } from './langs.ts';
 
 export const it: Table = {
+	i2_zyg_unknown: "Sconosciuto",
+	call_ref: "Allele di riferimento",
+	call_alt: "Allele alternativo",
+	call_no_call: "Nessun risultato affidabile",
+	call_not_on_array: "Posizione assente dal chip",
+	call_not_covered: "Copertura insufficiente",
+	i2_minor_rule_one: "{n} risultato è nascosto fino alla maggiore età.",
+	i2_rc_left_one: "ne resta {n}",
+	provider_unlinked: "Questo accesso non è collegato a un account.",
+	provider_linked: "Questo accesso appartiene già a un altro account.",
+	provider_verify: "Verifica non riuscita. Accedi di nuovo con lo stesso account.",
+	provider_failed: "Accesso non riuscito. Riprova.",
+	logout_failed: "Disconnessione non riuscita. La sessione potrebbe essere ancora attiva.",
+	visible_matches: "Risultati visibili corrispondenti",
+	share_revoke_only: "Destinatario sconosciuto. Puoi solo revocare la condivisione.",
 	// ---- Care plans ----
 	cp_nav: "Piani di cura",
 	cp_appointments: "Appuntamenti",

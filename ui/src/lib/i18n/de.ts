@@ -2,6 +2,21 @@
 import type { Table } from './langs.ts';
 
 export const de: Table = {
+	i2_zyg_unknown: "Unbekannt",
+	call_ref: "Referenzallel",
+	call_alt: "Alternatives Allel",
+	call_no_call: "Kein zuverlässiges Ergebnis",
+	call_not_on_array: "Position nicht auf dem Chip",
+	call_not_covered: "Unzureichende Abdeckung",
+	i2_minor_rule_one: "{n} Befund bleibt bis zur Volljährigkeit verborgen.",
+	i2_rc_left_one: "{n} übrig",
+	provider_unlinked: "Diese Anmeldung ist mit keinem Konto verknüpft.",
+	provider_linked: "Diese Anmeldung gehört bereits zu einem anderen Konto.",
+	provider_verify: "Bestätigung fehlgeschlagen. Melde dich mit demselben Konto erneut an.",
+	provider_failed: "Anmeldung fehlgeschlagen. Versuche es erneut.",
+	logout_failed: "Abmeldung fehlgeschlagen. Deine Sitzung ist möglicherweise noch aktiv.",
+	visible_matches: "Passende sichtbare Befunde",
+	share_revoke_only: "Unbekannter Empfänger. Du kannst die Freigabe nur widerrufen.",
 	// ---- Care plans ----
 	cp_nav: "Versorgungspläne",
 	cp_appointments: "Termine",

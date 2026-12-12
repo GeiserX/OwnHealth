@@ -35,3 +35,18 @@ export function latestRunner<T>(s: LoadState<T>): (fn: () => Promise<T>, key?: s
 		}
 	};
 }
+
+export function failure(status?: number, code?: string): 'ended' | 'revoked' | 'withheld' | 'failed' {
+	if (status === 401) return 'ended';
+	if ((status === 403 || status === 404) && code === 'profile_not_granted') return 'revoked';
+	if (status === 403 && (code === 'insufficient_scope' || code === 'forbidden')) return 'withheld';
+	return 'failed';
+}
+
+export function collection(items: readonly unknown[] | null | undefined, error: unknown): 'failed' | 'pending' | 'empty' | 'ready' {
+	if (error) return 'failed';
+	if (!items) return 'pending';
+	return items.length ? 'ready' : 'empty';
+}
+
+export const errorTitle = (status: number) => status >= 500 ? 'nf_err' : 'nf_t';

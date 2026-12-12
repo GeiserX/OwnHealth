@@ -160,3 +160,18 @@ export function releaseParts(dbVersions: Record<string, string>, clinvarNow: str
 		.map(([k, v]) => (k === 'clinvar' ? `ClinVar ${clinvarNow ?? v}` : `CPIC ${v}`));
 	return clinvarNow && !('clinvar' in dbVersions) ? [...parts, `ClinVar ${clinvarNow}`] : parts;
 }
+
+export function searchRows<R extends {gene?: string | null}>(rows: R[], query: string, variant: (row: R) => string) {
+	const term = query.trim().toLowerCase();
+	return term ? rows.filter(r => [r.gene, variant(r)].some(v => v?.toLowerCase().includes(term))) : rows;
+}
+
+export function callValue(call: { genotype?: string | null; gt?: string | null }) {
+	return call.genotype || (call.gt ? 'GT ' + call.gt : '—');
+}
+
+export function callWord(prefix: 'call_' | 'i2_zyg_', value: string | null | undefined, t: T) {
+	const key = prefix + value;
+	const word = t(key);
+	return word === key ? t('i2_zyg_unknown') : word;
+}

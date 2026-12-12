@@ -1,4 +1,10 @@
 <script lang="ts">
+	import type { VariantLookup as Lookup } from '#lib/api/types';
+	import { app } from '#lib/state/app.svelte';
+	import { getMe } from '#lib/api/core';
+	import { collection } from '#lib/logic/loader';
+	import { callValue, callWord, searchRows } from '#lib/logic/genome';
+	import { page } from '$app/state';
 	import { appForm } from '#lib/actions/appForm';
 	// Mockup screen #genome: findings imported from OwnGenome, with evidence levels, call_state, and
 	// sensitive findings behind the profile's consent switch. OwnHealth runs no genome engine.
@@ -34,15 +40,6 @@
 	let actionError = $state<string | null>(null);
 	let lookupOpen = $state(false);
 	let rsid = $state('');
-	// The answer of GET /genome/variant, as far as this page shows it; the whole answer stays under 'Raw'.
-	type Call = { source?: string; assay?: string; call_state?: string | null; genotype?: string | null; zygosity?: string | null; dp?: number | null; gq?: number | null };
-	type Lookup = {
-		variant?: { chrom?: string; pos?: number; ref?: string; alt?: string; rsid?: string; gene?: string | null };
-		calls?: Call[];
-		cited_by_findings?: string[];
-		limitations?: string[];
-		limitation_codes?: string[];
-	};
 	const lookup = new Loader<Lookup>();
 	// A lookup's limitation in the reader's language by its code; the server's sentence when it has none.
 	const limText = (L: Lookup, i: number, text: string) => {
@@ -85,8 +82,11 @@
 	async function markRead(id: string) {
 		actionError = null;
 		try {
+			const user = app.me?.user.id;
 			await dismissReview(id, 'read');
 			load();
+			const me = await getMe();
+			if (app.me && app.me.user.id === user && me.user.id === user) app.me.review_open = me.review_open;
 		} catch (e) {
 			actionError = errText(e);
 		}
@@ -123,6 +123,12 @@
 	const empty = $derived(!!g && genomeEmpty(g, !!ds));
 	const denied = $derived(gen.error instanceof ApiError && gen.error.status === 403);
 	const canRaw = $derived(prof?.scopes.includes('read:genome_raw') ?? false);
+	const query = $derived(page.url.searchParams.get('q')?.trim() ?? '');
+	const matches = $derived(searchRows(g?.findings ?? [], query, variantCell));
+	$effect(() => {
+		lookupOpen = canRaw && /^rs\d+$/i.test(query);
+		rsid = lookupOpen ? query.toLowerCase() : '';
+	});
 	const catLabel = (c: string) => (t('i2_cat_' + c) === 'i2_cat_' + c ? c : t('i2_cat_' + c));
 	const findingById = (id: string) => g?.findings.find((f) => f.id === id) ?? null;
 	// The PGx gene grid: one box per CPIC gene, with its call or why there is none.
@@ -167,7 +173,7 @@
 </div>
 
 {#if lookupOpen && prof}
-	<form use:appForm class="card p2row" style="margin-bottom:12px" onsubmit={(e) => { e.preventDefault(); lookup.run(() => lookupVariant(prof.slug, rsid.trim()) as Promise<Lookup>); }} use:focusOnOpen={{ oncancel: () => (lookupOpen = false) }}>
+	<form use:appForm class="card p2row" style="margin-bottom:12px" onsubmit={(e) => { e.preventDefault(); lookup.run(() => lookupVariant(prof.slug, rsid.trim())); }} use:focusOnOpen={{ oncancel: () => (lookupOpen = false) }}>
 		<label for="rsid" class="dim">rsID</label>
 		<input id="rsid" class="p2in mono" bind:value={rsid} placeholder="rs4244285" required pattern="rs\d+" data-hint="fv_rsid" autocomplete="off" spellcheck="false" />
 		<button class="btn sm pri" type="submit" disabled={lookup.loading}>{t('i2_lookup_go')}</button>
@@ -187,7 +193,7 @@
 				{#each L.calls ?? [] as c, i (i)}
 					<dt>{t('i2_lk_call')}{(L.calls?.length ?? 0) > 1 ? ' ' + (i + 1) : ''}</dt>
 					<dd>
-						<b class="mono">{c.genotype ?? '—'}</b>{#if c.zygosity}{' · '}{t('i2_zyg_' + c.zygosity)}{/if}{' · '}<span class="mono">{c.call_state ?? 'n/a'}</span>{#if c.dp != null || c.gq != null}{' · '}<span class="num">{tf('i2_lk_depth', { dp: c.dp ?? '—', gq: c.gq ?? '—' })}</span>{/if}{#if c.assay}{' · '}<span class="dim">{c.assay.toUpperCase()}</span>{/if}
+						<b class="mono">{callValue(c)}</b>{#if c.zygosity}{' · '}{callWord('i2_zyg_', c.zygosity, t)}{/if}{' · '}<span class="mono">{callWord('call_', c.call_state, t)}{#if c.source} · {c.source}{/if}</span>{#if c.dp != null || c.gq != null}{' · '}<span class="num">{tf('i2_lk_depth', { dp: c.dp ?? '—', gq: c.gq ?? '—' })}</span>{/if}{#if c.assay}{' · '}<span class="dim">{c.assay.toUpperCase()}</span>{/if}
 					</dd>
 				{:else}
 					<dt>{t('i2_lk_call')}</dt><dd class="dim">{t('i2_lk_nocall')}</dd>
@@ -205,6 +211,9 @@
 	</form>
 {/if}
 
+{#if collection(alerts.data, alerts.error) === 'failed'}
+	<section class="card"><h3>{t('i2_reinterp')}</h3><NotReady error={alerts.error} onretry={load} /></section>
+{/if}
 {#each alerts.data ?? [] as a (a.id)}
 	<div class="banner" role="status">
 		<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#e0a84a" stroke-width="2" aria-hidden="true"><path d="M12 3 2 20h20zM12 10v4M12 17v.5" /></svg>
@@ -265,11 +274,12 @@
 	<div class="card" style="padding:4px 6px">
 		<div class="tscroll">
 		<table class="t gtab">
+			{#if query}<caption role="status">{t('visible_matches')} · {query} · {matches.length} <a href="/genome">{t('nav_gen')}</a></caption>{/if}
 			<thead>
 				<tr><th>{t('i2_g_cat')}</th><th>{t('i2_g_gene')}</th><th>{t('i2_g_var')}</th><th>{t('i2_g_res')}</th><th>{t('i2_g_ev')}</th><th>{t('i2_g_conf')}</th><th>{t('i2_g_cs')}</th><th>{t('i2_g_note')}</th></tr>
 			</thead>
 			<tbody>
-				{#each g.findings as f (f.id)}
+				{#each matches as f (f.id)}
 					<tr id="f-{f.id}" class:sens={f.sensitive}>
 						<td><span class="chip" title={f.category}>{catLabel(f.category)}</span></td>
 						<td><b>{f.gene ?? '—'}</b></td>
@@ -283,7 +293,7 @@
 						</td>
 						<td><span class="pgx ev-{f.evidence}" title={t('i2_ev_' + f.evidence)}>{f.evidence}</span></td>
 						<td>{#if f.confidence}<span class="pill {conf(f.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + f.confidence)}</span>{:else}<span class="dim">—</span>{/if}</td>
-						<td class="mono" style="color:{f.call_state === 'alt' ? 'var(--text)' : 'var(--muted)'}">{f.call_state ?? 'n/a'}</td>
+						<td class="mono" style="color:{f.call_state === 'alt' ? 'var(--text)' : 'var(--muted)'}">{callWord('call_', f.call_state, t)}</td>
 						<td class="muted" style="font-size:12px">
 							{noteCell(f) || '—'}
 							{#if f.sensitive}
@@ -314,7 +324,7 @@
 					{/if}
 				{/if}
 				{#if g.withheld.minor_rule}
-					<div class="lockline"><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tf('i2_minor_rule', { n: g.withheld.minor_rule })}</span></div>
+					<div class="lockline"><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tp('i2_minor_rule', g.withheld.minor_rule)}</span></div>
 				{/if}
 			</div>
 		{/if}
@@ -337,7 +347,7 @@
 	<div style="display:flex;gap:18px;margin-top:6px" class="note cov">
 		<span>
 			<b style="color:var(--text)">{t('i2_coverage')}</b>{' · '}{tf('i2_cov_line', { a: coverage.assessed, n: coverage.total })}{#if coverage.partial.length}{' · '}{t('i2_cov_partial')}: {coverage.partial.join(', ')}{/if}
-			{' · '}call_state: ref / alt / no_call / not_on_array / not_covered; n/a {t('i2_cs_na')}
+			{' · '}{t('i2_g_cs')} · {['ref', 'alt', 'no_call', 'not_on_array', 'not_covered'].map(s => callWord('call_', s, t)).join(' / ')}
 			{#if g.not_assessed.length}{' · '}{t('i2_not_assessed')}: {g.not_assessed.map((x) => x.gene ?? (t('i2_cat_' + x.panel) === 'i2_cat_' + x.panel ? x.panel.replace(/_/g, ' ') : t('i2_cat_' + x.panel))).join(', ')}{/if}
 			{#each limits as l (l)}{' · '}{l}{/each}
 		</span>

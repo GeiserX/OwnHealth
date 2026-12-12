@@ -190,7 +190,7 @@ export interface MarkerRow {
 	status: Status;
 	stale: boolean;
 	date: IsoDate;
-	src: string; // src id
+	src: string | null; // src id
 	src_label: string | null; // 'LabNorte · 2026-09-14 · p2'; null until the importer labels the source
 	spark: number[];
 	band: [number, number] | null;
@@ -340,6 +340,7 @@ export interface VariantCall {
 }
 
 export interface VariantLookup {
+	limitation_codes?: string[];
 	query: string;
 	variant?: { gene: string | null; chrom: string; pos: number; ref: string | null; alt: string | null; rsid: string | null };
 	calls?: VariantCall[];

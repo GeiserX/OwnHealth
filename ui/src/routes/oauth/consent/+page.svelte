@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { personLabel } from '#lib/logic/people';
 	import { appForm } from '#lib/actions/appForm';
 	import BrandMark from '#lib/components/BrandMark.svelte';
 	// The OAuth consent screen (mcp.md 2.2, security-privacy.md 5). The authorization server sends the
@@ -153,7 +154,7 @@
 			<fieldset class="fs">
 				<legend>{t('fu_oa_profiles')}</legend>
 				{#each shownProfiles as p (p.id)}
-					<label class="ck"><input type="checkbox" value={p.id} bind:group={profiles} /> {p.display_name}</label>
+					<label class="ck"><input type="checkbox" value={p.id} bind:group={profiles} /> {personLabel(p, shownProfiles)}</label>
 				{:else}
 					<span class="dim">{t('fu_oa_noprofiles')}</span>
 				{/each}

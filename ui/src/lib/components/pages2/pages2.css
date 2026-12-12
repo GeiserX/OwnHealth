@@ -1,6 +1,6 @@
 /* Shared looks for the lane I-ui-2 pages (import & review, genome, drug check, documents, MCP & access,
    settings, login). Values come from app.css / docs/mockup/index.html. */
-.p2in{background:var(--surface);border:1px solid var(--line2);border-radius:8px;color:var(--text);font:inherit;padding:5px 9px;min-width:0}
+.p2in{background:var(--surface);border:1px solid var(--control-border);border-radius:8px;color:var(--text);font:inherit;padding:5px 9px;min-width:0}
 .p2in:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 select.p2in{padding:4px 6px}
 .p2dlg{padding:0;border:0;background:transparent;color:var(--text);width:min(440px,92vw)}

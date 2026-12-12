@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { reference } from '#lib/logic/people';
 	// Share links: the owner or a guardian sends the profile's summary to a doctor as a SMART Health
 	// Link (backend routes/shl.rs). New link: what it carries, expiry, an optional PIN, the language.
 	// The link and its QR code show once, right after it is made, and live only in this page's memory:
@@ -17,7 +18,7 @@
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
-	import { ago, day, stamp } from '#lib/components/pages2/fmt';
+	import { ago, stamp } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS, type Lang } from '#lib/i18n/langs';
@@ -182,8 +183,8 @@
 		// the feedback is for the link that was copied: another one may be on screen by now
 		if (fresh?.id === f.id) copied = ok;
 	}
-	const title = (x: ShlLink) => x.ice ? t('ice_title') : x.label ?? t('shl_nolabel');
-	const madeTitle = (x: { label: string | null }) => (x.label ? tf('shl_made', { label: x.label }) : t('shl_made0'));
+	const title = (x: ShlLink) => (x.ice ? t('ice_title') : x.label ?? t('shl_nolabel')) + ' · ' + reference(x.id);
+	const madeTitle = (x: { id: string; label: string | null }) => (x.label ? tf('shl_made', { label: x.label }) : t('shl_made0')) + ' · ' + reference(x.id);
 	const cat = (c: string) => t('shl_c_' + c.replace('read:', ''));
 	// One line of what a link carries, one of its dates and use.
 	function carries(x: ShlLink): string {
@@ -193,7 +194,7 @@
 		return parts.join(' · ');
 	}
 	function when(x: ShlLink): string {
-		const parts = [`${t('shl_created')} ${day(x.created_at)}`, `${t(expiryKey(x, now))} ${day(x.expires_at)}`];
+		const parts = [`${t('shl_created')} ${stamp(x.created_at)}`, `${t(expiryKey(x, now))} ${stamp(x.expires_at)}`];
 		if (!x.ice || x.online) parts.push(x.opened ? tp('shl_opened', x.opened) : t('shl_opened0'));
 		if (x.last_access_at) parts.push(`${t('shl_last')} ${ago(x.last_access_at)}`);
 		return parts.join(' · ');
@@ -318,7 +319,7 @@
 								</div>
 							</div>
 							{#if confirming === x.id}
-								<ConfirmRow text={t(x.ice ? 'ice_revoke_d' : 'shl_revoke_d')} confirmLabel={t('i2_revoke')} {busy} onconfirm={() => revoke(x)} oncancel={() => (confirming = null)} />
+								<ConfirmRow text={title(x) + ' · ' + t(x.ice ? 'ice_revoke_d' : 'shl_revoke_d')} confirmLabel={t('i2_revoke')} {busy} onconfirm={() => revoke(x)} oncancel={() => (confirming = null)} />
 							{/if}
 							{#if rowError?.id === x.id}<div class="p2err" role="alert" title={rowError.raw}>{rowError.text}</div>{/if}
 							{#if logOf === x.id}

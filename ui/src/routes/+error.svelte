@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { errorTitle } from '#lib/logic/loader';
 	// An address the app does not have, or a page that failed while it loaded: said in the page's language,
 	// with the one way back. A failure (5xx) never claims the page does not exist. The status stays small,
 	// for whoever reports it.
@@ -7,12 +8,8 @@
 </script>
 
 <div class="card nf">
-	{#if page.status >= 500}
-		<h1>{t('nf_err')}</h1>
-		<p class="dim hint">{t('nf_err_hint')}</p>
-	{:else}
-		<h1>{t('nf_t')}</h1>
-	{/if}
+	<h1>{t(errorTitle(page.status))}</h1>
+	{#if page.status >= 500}<p class="dim hint">{t('nf_err_hint')}</p>{/if}
 	<a href="/">{t('nf_go')}</a>
 	<div class="dim num">{page.status}</div>
 </div>

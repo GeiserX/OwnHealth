@@ -9,7 +9,7 @@
  * avatar, timeline visits). The brand coral is not used: it reads as a status.
  */
 :root{
-  --bg:#0c141c;--surface:#131c26;--raised:#1a2430;--hover:#202c39;--line:#2a3644;--line2:#33404f;
+  --bg:#0c141c;--surface:#131c26;--raised:#1a2430;--hover:#202c39;--line:#2a3644;--line2:#33404f;--control-border:#768aa0;
   --text:#e6e8ee;--muted:#9aa3b2;--dim:#8a93a4;
   --accent:#3cbadd;--accent-bg:rgba(60,186,221,.13);
   --ok:#3fb68b;--ok-bg:rgba(63,182,139,.14);
@@ -361,3 +361,6 @@ table.stack tr:hover td{background:none}
 .fv-tip{position:fixed;inset:auto;margin:0;z-index:30;background:#2a1418;color:var(--text);border:1px solid var(--out);border-radius:7px;padding:5px 9px;font-size:12px;line-height:1.35;box-shadow:0 4px 14px rgba(0,0,0,.45);overflow-wrap:anywhere}
 .fv-tip[hidden]{display:none}
 :is(input,select,textarea)[aria-invalid=true]{border-color:var(--out)}
+
+.phone-profile{display:none}
+@media(max-width:760px){.phone-profile{display:block;max-width:100%;min-width:0;flex-basis:100%;background:var(--surface);color:var(--text);border:1px solid var(--control-border);padding:4px}}

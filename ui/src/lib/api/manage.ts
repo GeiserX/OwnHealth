@@ -125,7 +125,7 @@ export const getGenomeEvents = (profile: string) => get<GenomeEvents>(`${p(profi
 /** Needs a fresh step-up (withStepUp). */
 export const setGenomeConsent = (profile: string, body: { ui?: boolean; agents?: boolean }) =>
 	post<{ ui: boolean; agents: boolean }>(`${p(profile)}/genome/consent`, body);
-export const lookupVariant = (profile: string, rsid: string) => get<Record<string, unknown>>(`${p(profile)}/genome/variant`, { rsid });
+export const lookupVariant = (profile: string, rsid: string) => get<import('./types').VariantLookup>(`${p(profile)}/genome/variant`, { rsid });
 
 export const getDrugCheckView = (profile: string, drug: string, lang?: string) =>
 	get<DrugCheckView>(`${p(profile)}/drug-check`, { drug, lang });
