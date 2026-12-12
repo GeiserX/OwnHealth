@@ -2728,3 +2728,66 @@ async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() 
     }
     Ok(())
 }
+
+/// core-data-12: a correction that does not mention sensitivity keeps the labels of the version it
+/// replaces. Only an explicit array changes them.
+#[tokio::test]
+async fn a_correction_that_omits_sensitivity_keeps_the_previous_labels() -> R {
+    let a = app().await?;
+    sqlx::query(
+        "insert into profile_grant (user_id, profile_id, role, categories, granted_by) \
+         values ($1, $2, 'viewer', array['read:records'], $3) \
+         on conflict (user_id, profile_id) do update set role = 'viewer', categories = array['read:records']",
+    )
+    .bind(a.family.user("sam"))
+    .bind(a.family.profile("alex"))
+    .bind(a.family.user("alex"))
+    .execute(&a.rt.pool)
+    .await?;
+    for (kind, body) in [
+        ("condition", json!({"text": "Synthetic condition"})),
+        ("allergy", json!({"substance": "Synthetic allergen"})),
+        ("medication", json!({"name": "Synthetic medicine"})),
+        ("immunization", json!({"vaccine": "Synthetic vaccine"})),
+        ("procedure", json!({"text": "Synthetic procedure"})),
+        ("visit", json!({"period_start": "2024-01-02T10:00:00Z"})),
+    ] {
+        let path = format!("/profiles/alex/records/{kind}");
+        let private = merge(&body, json!({"sensitivity": ["mental_health"]}));
+        let (status, mut current) = post(&a, "alex", &path, private).await?;
+        assert_eq!(status, StatusCode::CREATED, "{kind}: {current}");
+        for (edit, expected) in [
+            (json!({"reason": "spelling"}), json!(["mental_health"])),
+            (
+                json!({"sensitivity": ["mental_health", "reproductive"]}),
+                json!(["mental_health", "reproductive"]),
+            ),
+            (json!({"sensitivity": []}), json!([])),
+        ] {
+            let id = current["id"].as_str().expect("record id");
+            let url = format!("{path}/{id}/correct");
+            let (status, saved) = post(&a, "alex", &url, merge(&body, edit)).await?;
+            assert_eq!(status, StatusCode::CREATED, "{kind}: {saved}");
+            assert_eq!(saved["detail"]["sensitivity"], expected, "{kind}");
+            assert_eq!(saved["supersedes"], id);
+            current = saved;
+            for suffix in ["", "?history=true"] {
+                let url = format!("{path}{suffix}");
+                let (status, visible) = get(&a, "sam", &url).await?;
+                assert_eq!(status, StatusCode::OK, "{kind}: {visible}");
+                if expected == json!([]) {
+                    assert_eq!(visible["items"].as_array().map(Vec::len), Some(1), "{visible}");
+                    assert_eq!(visible["items"][0]["id"], current["id"]);
+                } else {
+                    assert_eq!(visible["items"], json!([]), "{kind}");
+                }
+                let (status, owner) = get(&a, "alex", &url).await?;
+                assert_eq!(status, StatusCode::OK, "{kind}: {owner}");
+                assert_eq!(owner["items"][0]["id"], current["id"]);
+                assert_eq!(owner["items"][0]["status"], "current");
+                assert_eq!(owner["items"][0]["detail"]["sensitivity"], expected);
+            }
+        }
+    }
+    Ok(())
+}

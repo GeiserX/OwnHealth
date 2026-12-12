@@ -287,6 +287,17 @@ impl RecordIn {
         }
     }
 
+    fn common_mut(&mut self) -> &mut Common {
+        match self {
+            RecordIn::Condition(r) => &mut r.common,
+            RecordIn::Medication(r) => &mut r.common,
+            RecordIn::Allergy(r) => &mut r.common,
+            RecordIn::Immunization(r) => &mut r.common,
+            RecordIn::Procedure(r) => &mut r.common,
+            RecordIn::Visit(r) => &mut r.common,
+        }
+    }
+
     /// `MODELS[kind].model_validate(data)`.
     pub fn from_json(kind: &str, v: Value) -> Result<RecordIn> {
         let invalid = |e: serde_json::Error| Error::Invalid(e.to_string());
@@ -601,7 +612,9 @@ pub async fn add_record(
     Ok(Committed { id, src_id })
 }
 
-/// A correction: the new version replaces the old one, which becomes superseded.
+/// A new version from a writer that cannot clear a label (a source update, an agent's stop or
+/// change): the old version becomes superseded and the new one keeps every label the old one had,
+/// plus any it brings. Explicit label changes go through [`supersede_record_with_decision`].
 pub async fn supersede_record(
     conn: &mut PgConnection,
     old_id: Uuid,
@@ -610,7 +623,12 @@ pub async fn supersede_record(
     accepted_by: &str,
     reason: &str,
 ) -> Result<Committed> {
-    supersede_record_with_decision(conn, old_id, new, src, accepted_by, reason, true).await
+    replace_record(conn, old_id, new, src, accepted_by, reason, Replacement::Source).await
+}
+
+enum Replacement {
+    Source,
+    Correction { retain_decision: bool },
 }
 
 /// Version a record. An explicit decision patch is authoritative, including a null that clears it.
@@ -624,6 +642,27 @@ pub async fn supersede_record_with_decision(
     reason: &str,
     retain_decision: bool,
 ) -> Result<Committed> {
+    replace_record(
+        conn,
+        old_id,
+        new,
+        src,
+        accepted_by,
+        reason,
+        Replacement::Correction { retain_decision },
+    )
+    .await
+}
+
+async fn replace_record(
+    conn: &mut PgConnection,
+    old_id: Uuid,
+    new: &RecordIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    reason: &str,
+    replacement: Replacement,
+) -> Result<Committed> {
     let table = new.table();
     // One transaction (a savepoint inside the caller's), as in `supersede_observation`.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
@@ -633,11 +672,25 @@ pub async fn supersede_record_with_decision(
             "a correction cannot move a record to another profile".into(),
         ));
     }
+    let mut record = std::borrow::Cow::Borrowed(new);
+    let retain_decision = match replacement {
+        Replacement::Source => {
+            // Source updates can add labels, but only a deliberate correction can remove one.
+            let labels: Vec<String> = serde_json::from_value(old["sensitivity"].clone())?;
+            for label in labels {
+                if !record.common().sensitivity.contains(&label) {
+                    record.to_mut().common_mut().sensitivity.push(label);
+                }
+            }
+            true
+        }
+        Replacement::Correction { retain_decision } => retain_decision,
+    };
     lifecycle::mark_superseded(&mut tx, table, old_id, Some(reason)).await?;
     // A new version that says nothing of the decision (a source update, a correction from a form
     // without it) keeps the person's recorded decision, as the label photos below do.
     let carried;
-    let new = match new {
+    let new = match record.as_ref() {
         RecordIn::Medication(m)
             if retain_decision && m.decision.is_none() && m.decision_reason.is_none() && m.decision_on.is_none() =>
         {

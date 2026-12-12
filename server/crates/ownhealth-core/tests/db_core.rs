@@ -1431,3 +1431,34 @@ async fn supersedable_fact_tables_match_schema() -> R {
     );
     Ok(())
 }
+
+/// core-data-12: a source update or an agent's change cannot drop a label the old version had.
+#[tokio::test]
+async fn a_version_from_a_source_keeps_the_previous_labels() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("alex");
+    let src: SrcRef = manual_src().into();
+    let first = add_record(
+        &mut c,
+        &record(
+            "condition",
+            json!({"profile_id": p, "text": "Synthetic condition", "sensitivity": ["mental_health"]}),
+        ),
+        &src,
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let update = record(
+        "condition",
+        json!({"profile_id": p, "text": "Synthetic condition", "sensitivity": ["reproductive"]}),
+    );
+    let second = supersede_record(&mut c, first.id, &update, &src, "person", "updated at the source").await?;
+    let labels: Vec<String> = sqlx::query_scalar("select sensitivity from condition where id = $1")
+        .bind(second.id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(labels, ["reproductive", "mental_health"]);
+    Ok(())
+}

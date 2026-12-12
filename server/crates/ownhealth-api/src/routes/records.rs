@@ -240,6 +240,13 @@ fn model(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     data.insert("profile_id".into(), json!(profile_id.to_string()));
+    // A correction that does not mention sensitivity keeps the labels of the version it replaces:
+    // only an explicit array, `[]` included, changes them.
+    if let Some(labels) = previous.and_then(|row| row.get("sensitivity"))
+        && !data.contains_key("sensitivity")
+    {
+        data.insert("sensitivity".into(), labels.clone());
+    }
     // a medicine read and sent back as it came keeps its reason: the marked text is unwrapped
     if let Some(text) = data
         .get("decision_reason")
