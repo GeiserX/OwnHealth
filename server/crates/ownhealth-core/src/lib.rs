@@ -52,6 +52,7 @@ pub mod sources;
 pub mod testing;
 pub mod text;
 pub mod titre;
+pub mod visibility;
 pub mod zip_directory;
 
 pub use error::{Error, Result};

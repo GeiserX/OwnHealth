@@ -1208,11 +1208,16 @@ pub fn scope_for(doc_type: Option<&str>, cgm: bool) -> &'static str {
 
 /// The same scope classification as [`scope_for`], over the document alias `d`.
 pub fn scope_sql() -> String {
+    scope_sql_for("d")
+}
+
+/// [`scope_sql`] over the document alias `doc`.
+pub fn scope_sql_for(doc: &str) -> String {
     use std::fmt::Write;
-    let mut sql = format!("case when {CGM_SQL} then 'read:wearables'");
+    let mut sql = format!("case when coalesce({doc}.flags ? 'cgm_csv', false) then 'read:wearables'");
     for (scope, types) in DOCUMENT_TYPE_SCOPES {
         let types = types.join("', '");
-        let _ = write!(sql, " when d.doc_type in ('{types}') then '{scope}'");
+        let _ = write!(sql, " when {doc}.doc_type in ('{types}') then '{scope}'");
     }
     sql.push_str(" else 'read:records' end");
     sql
