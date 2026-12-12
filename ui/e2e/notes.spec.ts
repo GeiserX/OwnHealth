@@ -62,7 +62,7 @@ test('a caregiver without sensitive access is told why a first narrative cannot 
 	const slug = profile.split('/').at(-1)!;
 	const headers = { Origin: baseURL! };
 	const invite = await owner.request.post('/api/household/invites', {
-		headers, data: { display_name: 'Pat Rivera', locale: 'en' }
+		headers, data: { display_name: `Pat Rivera ${slug}`, locale: 'en' }
 	});
 	expect(invite.status(), await invite.text()).toBe(201);
 	const { user_id, code } = await invite.json();
