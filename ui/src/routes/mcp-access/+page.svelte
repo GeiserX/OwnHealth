@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tokenScopes } from '#lib/logic/grants';
 	import { grantClock } from '#lib/logic/grantClock.svelte';
 	import { personLabel } from '#lib/logic/people';
 	// Mockup screen #mcp-access: personal access tokens for MCP clients (create, scope, revoke, last
@@ -177,7 +178,12 @@
 								<tr>
 									<td><b>{x.label}</b><div class="dim mono" style="font-size:10.5px">{x.prefix}…</div></td>
 									<td>{x.profiles.map(name).join(', ')}
-										<div class="note">{t('agent_default')} · {x.default_profile ? name(x.default_profile) : '—'} · {x.lang}</div></td>
+										<div class="note">{t('agent_default')} · {x.default_profile ? name(x.default_profile) : '—'} · {x.lang}</div>
+										{#each x.profiles as slug (slug)}
+											{@const profile = app.me?.profiles.find(p => p.slug === slug)}
+											<div class="note">{name(slug)} · {tokenScopes(x.scopes, profile?.ordinary_scopes).map(scopeText).join(', ') || '—'}</div>
+										{/each}
+									</td>
 									<td>{#each x.scopes as s (s)}<span class="chip mono {tone(s)}" title={scopeText(s)}>{s}</span> {/each}</td>
 									<td data-label={t('i2_t_last')}><span class="num">{ago(x.last_used_at)}</span></td>
 									<td data-label={t('i2_t_exp')}><span class="num" style="white-space:nowrap">{x.expires_at ? stamp(x.expires_at) : t('i2_never')}</span></td>

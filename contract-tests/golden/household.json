@@ -96,6 +96,9 @@
         "[]": "empty"
       },
       "locks_exempt": "bool",
+      "ordinary_scopes": {
+        "[]": "string"
+      },
       "relationship": {
         "|": [
           "=child",

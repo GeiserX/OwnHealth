@@ -45,6 +45,7 @@ export interface ProfileSummary {
 	can_import?: boolean;
 	can_enable_sensitive?: boolean;
 	locks_exempt?: boolean;
+	ordinary_scopes?: Scope[];
 	relationship: string | null;
 	age: number | null;
 	sex_at_birth: 'female' | 'male' | 'unknown' | null;

@@ -50,9 +50,11 @@
 	const hh = new Loader<Household>();
 	const now = grantClock(() => hh.data?.grants ?? []);
 	let majority = $state<number | undefined>();
+	let ageRequest = $state<number>();
 	function changeAge() {
-		const age = majority;
-		if (!age || !window.confirm(t('grant_age_note') + ' · ' + age)) return;
+		const age = ageRequest;
+		if (!age) return;
+		ageRequest = undefined;
 		act('age', async () => {
 			await put('/household/settings', {age_of_majority:age});
 			majority = undefined;
@@ -180,7 +182,9 @@
 	const idSameName = $derived(
 		editing !== null && nameTaken(idf.display_name, (hh.data?.profiles ?? []).filter((x) => x.slug !== editing))
 	);
+	let reviewed = $state<{slug: string; draft: typeof idf} | null>(null);
 	function editIdentity(p: HhProfile) {
+		reviewed = null;
 		idf = { relationship: p.relationship ?? '', display_name: p.display_name, birth_date: p.birth_date ?? '', sex_at_birth: p.sex_at_birth ?? '', country: p.country ?? '', deceased: !!p.deceased };
 		savedFor = null;
 		idError = null;
@@ -195,7 +199,7 @@
 			meStale = true;
 		}
 	}
-	async function saveIdentity(e: SubmitEvent, slug: string) {
+	function reviewIdentity(e: SubmitEvent, slug: string) {
 		e.preventDefault();
 		error = null;
 		const problem = identityNameProblem(idf.display_name);
@@ -204,19 +208,26 @@
 			return;
 		}
 		const person = managed.find(p => p.slug === slug);
-		if (idf.relationship && person && idf.relationship !== person.relationship &&
-			!window.confirm(t('h1_rel_' + idf.relationship) + ' · ' + t(person.handover_at_majority ? 'grant_pending' : 'grant_retained'))) return;
+		const draft = { ...idf };
+		if (draft.relationship && person && draft.relationship !== person.relationship) {
+			reviewed = {slug, draft};
+			return;
+		}
+		saveIdentity(slug, draft);
+	}
+	async function saveIdentity(slug: string, draft: typeof idf) {
+		reviewed = null;
 		idError = null;
 		busy = true;
 		try {
 			const r = await withStepUp(() =>
 				put<{ ok: true; slug: string; changed: string[] }>(`${profilePath(slug)}/identity`, {
-					display_name: idf.display_name.trim(),
-					birth_date: idf.birth_date || null,
-					sex_at_birth: (idf.sex_at_birth || null) as 'female' | 'male' | 'unknown' | null,
-					country: idf.country.trim().toUpperCase() || null,
-					deceased: idf.deceased,
-					...(idf.relationship && idf.relationship !== 'self' && idf.relationship !== managed.find(p => p.slug === slug)?.relationship ? {relationship:idf.relationship} : {})
+					display_name: draft.display_name.trim(),
+					birth_date: draft.birth_date || null,
+					sex_at_birth: (draft.sex_at_birth || null) as 'female' | 'male' | 'unknown' | null,
+					country: draft.country.trim().toUpperCase() || null,
+					deceased: draft.deceased,
+					...(draft.relationship && draft.relationship !== 'self' && draft.relationship !== managed.find(p => p.slug === slug)?.relationship ? {relationship:draft.relationship} : {})
 				})
 			);
 			editing = null;
@@ -404,12 +415,15 @@
 				<h3>{t('grant_age')} · {hh.data.age_of_majority}</h3>
 				{#if hh.data.can_set_majority}
 					<div class="note">{t('grant_age_note')}</div>
-					<form use:appForm class="p2row" onsubmit={e => {e.preventDefault(); changeAge();}}>
+					<form use:appForm class="p2row" onsubmit={e => {e.preventDefault(); ageRequest = majority;}}>
 						<label>{t('grant_age')} ({hh.data.majority_min}–{hh.data.majority_max})
-							<input type="number" class="p2in" required min={hh.data.majority_min} max={hh.data.majority_max} placeholder={String(hh.data.age_of_majority)} bind:value={majority} />
+							<input type="number" class="p2in" required min={hh.data.majority_min} max={hh.data.majority_max} disabled={busy || ageRequest !== undefined} placeholder={String(hh.data.age_of_majority)} bind:value={majority} />
 						</label>
-						<button class="btn sm" disabled={busy || majority === hh.data.age_of_majority}>{t('pid_save')}</button>
+						<button class="btn sm" disabled={busy || ageRequest !== undefined || majority === hh.data.age_of_majority}>{t('pid_save')}</button>
 					</form>
+					{#if ageRequest}
+						<ConfirmRow text={t('grant_age_note') + ' · ' + ageRequest} confirmLabel={t('pid_save')} {busy} onconfirm={changeAge} oncancel={() => ageRequest = undefined} />
+					{/if}
 					{@render fail('age')}
 				{/if}
 			</section>
@@ -428,11 +442,11 @@
 		</div>
 		{#each managed as p (p.id)}
 			<section class="card">
-				<h3>{p.display_name}<span class="r">{t('r_' + p.role)}{p.is_minor ? ' · ' + t('i2_minor') : ''}</span></h3>
+				<h3>{profileName(p.slug)}<span class="r">{t('r_' + p.role)}{p.is_minor ? ' · ' + t('i2_minor') : ''}</span></h3>
 				{@render fail(p.slug)}
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:2px">{t('pid_title')}</div>
 				{#if editing === p.slug}
-					<form use:appForm class="p2form" style="margin:4px 0 6px" onsubmit={(e) => saveIdentity(e, p.slug)} aria-label="{t('pid_title')} · {p.display_name}" use:focusOnOpen={{ oncancel: () => (editing = null) }}>
+					<form use:appForm class="p2form" style="margin:4px 0 6px" onsubmit={(e) => reviewIdentity(e, p.slug)} oninput={() => reviewed = null} aria-label="{t('pid_title')} · {profileName(p.slug)}" use:focusOnOpen={{ oncancel: () => (editing = null) }}>
 						<label>{t('fm_name')}<input autocomplete="off" class="p2in" bind:value={idf.display_name} required maxlength="80" aria-describedby={idSameName ? `pid-d-${p.slug} pid-same-${p.slug}` : `pid-d-${p.slug}`} /></label>
 						<div class="note" id="pid-d-{p.slug}">{t(p.is_self ? 'pid_hint_self' : 'pid_hint_rel')}</div>
 						{#if idSameName}<div class="note" id="pid-same-{p.slug}" style="color:var(--watch)">{t('pid_same_name')}</div>{/if}
@@ -461,14 +475,19 @@
 							<button class="btn sm" type="button" onclick={() => (editing = null)}>{t('i2_cancel')}</button>
 							<button class="btn sm pri" type="submit" disabled={busy}>{t('pid_save')}</button>
 						</div>
+						{#if reviewed?.slug === p.slug}
+							{@const request = reviewed}
+							<ConfirmRow text={profileName(p.slug) + ' · ' + t('h1_rel_' + request.draft.relationship) + ' · ' + t(p.handover_at_majority ? 'grant_pending' : 'grant_retained')}
+								confirmLabel={t('pid_save')} {busy} onconfirm={() => saveIdentity(request.slug, request.draft)} oncancel={() => reviewed = null} />
+						{/if}
 					</form>
 				{:else}
 					<div class="set">
 						<div style="flex:1;min-width:0">
-							<div>{p.display_name}</div>
+							<div>{profileName(p.slug)}</div>
 							<div class="dim" style="font-size:11px"><span class="num">{day(p.birth_date)}</span> · {sexWord(p.sex_at_birth)} · {p.country ?? '—'}{#if p.deceased} · {t('fam_deceased')}{/if}</div>
 						</div>
-						<button class="btn sm" id="pid-edit-{p.slug}" disabled={busy || hh.loading} onclick={() => editIdentity(p)} aria-label="{t('pid_edit')} · {p.display_name}">{t('pid_edit')}</button>
+						<button class="btn sm" id="pid-edit-{p.slug}" disabled={busy || hh.loading} onclick={() => editIdentity(p)} aria-label="{t('pid_edit')} · {profileName(p.slug)}">{t('pid_edit')}</button>
 					</div>
 					{#if savedFor === p.slug}
 						{@const parts = around(t('pid_not_rechecked'), t('nav_imp'))}
@@ -481,21 +500,21 @@
 				{/if}
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('i2_sensitive')}</div>
 				<div class="set">
-					<Switch on={p.genome_sensitive_ui} label="{t('i2_sens_ui')} · {p.display_name}" disabled={busy || (!p.can_enable_sensitive && !p.genome_sensitive_ui)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { ui: on }))} />
+					<Switch on={p.genome_sensitive_ui} label="{t('i2_sens_ui')} · {profileName(p.slug)}" disabled={busy || (!p.can_enable_sensitive && !p.genome_sensitive_ui)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { ui: on }))} />
 					<div style="flex:1;min-width:0"><div>{t('i2_sens_ui')}</div><div class="dim" style="font-size:11px">{t('i2_sens_ui_d')}</div></div>
 				</div>
 				<div class="set">
-					<Switch on={!!p.genome_sensitive_agents} label="{t('i2_sens_ag')} · {p.display_name}" disabled={busy || (!p.can_enable_sensitive && !p.genome_sensitive_agents)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { agents: on }))} />
+					<Switch on={!!p.genome_sensitive_agents} label="{t('i2_sens_ag')} · {profileName(p.slug)}" disabled={busy || (!p.can_enable_sensitive && !p.genome_sensitive_agents)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { agents: on }))} />
 					<div style="flex:1;min-width:0"><div>{t('i2_sens_ag')}</div><div class="dim" style="font-size:11px">{t('i2_sens_ag_d')}</div></div>
 				</div>
 				{#if p.is_minor}<div class="note">{t('i2_minor_d')}</div>{/if}
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('i2_locks')}</div>
 				<div class="note" style="margin-bottom:4px">{t('grant_owner')} <a href="/mcp-access">{t('nav_mcp')}</a>
-					{#if p.locks_exempt}<div>{t('r_owner')} · {p.scopes.map(scopeText).join(', ')}</div>{/if}</div>
+					{#if p.locks_exempt}<div>{t('r_owner')} · {(p.ordinary_scopes ?? []).map(scopeText).join(', ')}</div>{/if}</div>
 				{#each lockChoices(hh.data?.allowed_locks ?? [], p.locks ?? []) as s (s)}
 					{@const locked = (p.locks ?? []).includes(s)}
 					<div class="set">
-						<Switch on={locked} label="{t('i2_lock')} {scopeText(s)} · {p.display_name}" words={[t('i2_lock_on'), t('i2_lock_off')]} disabled={busy} onchange={(on) => toggleLock(p.slug, p.locks ?? [], s, on)} />
+						<Switch on={locked} label="{t('i2_lock')} {scopeText(s)} · {profileName(p.slug)}" words={[t('i2_lock_on'), t('i2_lock_off')]} disabled={busy} onchange={(on) => toggleLock(p.slug, p.locks ?? [], s, on)} />
 						<div style="flex:1;min-width:0"><div>{scopeText(s)}</div><div class="dim mono" style="font-size:10.5px">{s}</div></div>
 					</div>
 				{/each}
@@ -504,7 +523,7 @@
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('st_data')}</div>
 				<div class="set">
 					<div style="flex:1;min-width:0"><div>{t('st_export')}</div><div class="dim" style="font-size:11px">{t('st_export_d')}</div></div>
-					<button class="btn sm" disabled={busy} onclick={() => download(p.slug)} aria-label="{t('st_export')} · {p.display_name}">{t('st_export_btn')}</button>
+					<button class="btn sm" disabled={busy} onclick={() => download(p.slug)} aria-label="{t('st_export')} · {profileName(p.slug)}">{t('st_export_btn')}</button>
 				</div>
 				<div class="set">
 					<div style="flex:1;min-width:0"><div>{t('st_delete')}</div><div class="dim" style="font-size:11px">{t('st_delete_d')}</div></div>

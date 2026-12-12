@@ -228,7 +228,7 @@
 {#if collection(alerts.data, alerts.error) === 'failed'}
 	<section class="card"><h3>{t('i2_reinterp')}</h3><NotReady error={alerts.error} onretry={load} /></section>
 {/if}
-{#each alerts.data ?? [] as a (a.id)}
+{#each concealed ? [] : alerts.data ?? [] as a (a.id)}
 	<div class="banner" role="status">
 		<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#e0a84a" stroke-width="2" aria-hidden="true"><path d="M12 3 2 20h20zM12 10v4M12 17v.5" /></svg>
 		<div><b>{t('i2_reinterp')}</b><div class="muted" style="font-size:12px">{reinterpText(a.payload, i18n.lang)}</div></div>

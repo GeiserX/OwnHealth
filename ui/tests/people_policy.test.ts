@@ -16,7 +16,12 @@ test('14 creation assigns a guardian and never offers caregiver',()=>{
 	assert.match(read('family'),/role: 'guardian'/);
 });
 test('18 feeds follow the personal capability',()=>assert.match(read('settings'),/can_manage_feeds/));
-test('19 owner tokens show the lock exception',()=>assert.match(read('settings'),/locks_exempt/));
+test('19 a locked scope stays available to the owner token only, never by emergency elevation',()=>{
+	assert.match(read('settings'),/locks_exempt/);
+	assert.deepEqual(policy.tokenScopes(['read:labs'],['read:summary','read:labs']),['read:labs']);
+	assert.deepEqual(policy.tokenScopes(['read:labs'],['read:summary']),[]);
+	assert.deepEqual(policy.tokenScopes(['read:labs'],undefined),[]);
+});
 test('20 expiry takes effect even while the matrix stays mounted',()=>{
 	assert.equal(policy.roleCell([grant],grant,'alex',true,Date.parse(grant.expires_at)-1),'guardian');
 	assert.equal(policy.roleCell([grant],grant,'alex',true,Date.parse(grant.expires_at)),'expired');
