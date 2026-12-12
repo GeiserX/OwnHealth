@@ -46,7 +46,7 @@ test('34 the visit editor and list agree on the local day',async ({page})=>{
 		}
 	}]}}));
 	await page.goto('/timeline?lang=en');
-	const card=page.locator('.card',{has:page.getByRole('heading',{name:'Records',exact:true})});
+	const card=page.locator('.card',{has:page.getByRole('heading',{name:/^Records/})});
 	await card.getByRole('button',{name:'Visit',exact:true}).click();
 	const row=card.locator('.p2row',{hasText:'Synthetic clinic'});
 	await expect(row).toContainText('2026-02-13');
