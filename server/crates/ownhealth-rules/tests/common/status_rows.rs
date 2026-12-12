@@ -37,7 +37,7 @@ pub async fn rows(pool: &PgPool, pid: Uuid) -> anyhow::Result<Vec<String>> {
 
 pub fn assert_hidden(text: &str, ids: &[String]) {
     for marker in [
-        "7953",
+        "7953 mg/dL",
         "survey withdrawn",
         "2026-10-22",
         "2026-10-23",

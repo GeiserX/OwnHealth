@@ -250,7 +250,8 @@ Each crate's `src/lib.rs` documents them. The shapes:
 | | `lookup_variant(conn, blobs, profile, &Gate, &VariantQuery) -> Result<Result<Value, GenomeQueryError>>` (inner: a query it cannot answer, `{code, message, fix}`) | F, I |
 | | `pgx_for_drug(conn, profile, cpic_drug_id, as_of) -> Result<Vec<Value>>`; `is_sensitive_gene(gene)`; `CALL_STATES`, `EVIDENCE`, `CONFIDENCE` (final) | E, F |
 | rules (E) | `rules_version()`; `build_state(conn, profile, as_of, known_at) -> Result<Value>` | F, H, I |
-| | `render(&body, lang, units, identity_mode, scopes) -> Result<Value>` | F, I |
+| | `state_view(conn, audience, profile, &body, as_of) -> Result<StateView>` | F, I |
+| | `render(&view, lang, units, identity_mode) -> Result<Value>` | F, I |
 | | `status_word(conn, profile, group, as_of) -> Result<&str>`; `dashboard(conn, profile, as_of, lang, &scopes)` | I |
 | | `check_drug(conn, profile, drug, &scopes, lang, as_of) -> Result<Value>`; `resolve_drug(conn, name)` | F, I, C |
 | mcp (F) | `router(Runtime) -> Router` (`/mcp` behind the PAT guard, and `/.well-known/oauth-protected-resource`) | bin |

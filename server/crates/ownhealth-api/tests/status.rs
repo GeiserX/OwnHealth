@@ -387,3 +387,38 @@ async fn visibility_status_calculators_ignore_exam_creatinine() -> R {
     assert_eq!(after, before);
     Ok(())
 }
+
+#[tokio::test]
+async fn visibility_status_counts_and_localized_limits_follow_domains() -> R {
+    let e = env().await?;
+    let pid = e.s.pid("alex");
+    let summary = ["read:summary"];
+    let labs = ["read:summary", "read:labs"];
+    let before = e.read_status(&summary).await?;
+    let lab_before = e.read_status(&labs).await?;
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let input = ObservationIn::from_json(serde_json::json!({
+        "profile_id": pid, "category": "survey", "printed_name": "Question", "printed_value": "3",
+        "value_num": "3", "alias_group": "question", "derivation_version": "test",
+        "effective_at": "2026-10-20T12:00:00Z", "sensitivity": ["mental_health"]
+    }))?;
+    let mut c = e.s.pool().acquire().await?;
+    commit_observation(
+        &mut c,
+        &input,
+        &SrcRef::New(SrcIn::new("manual")),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let after = e.read_status(&summary).await?;
+    let lab_after = e.read_status(&labs).await?;
+    assert_eq!(after["withheld"]["sensitive"], before["withheld"]["sensitive"]);
+    assert_eq!(after["limitations"], before["limitations"]);
+    assert_eq!(lab_after["withheld"]["sensitive"], lab_before["withheld"]["sensitive"]);
+    assert_eq!(lab_after["limitations"], lab_before["limitations"]);
+    let vitals = e.read_status(&["read:summary", "read:vitals"]).await?;
+    assert_eq!(vitals["withheld"]["sensitive"], 1);
+    assert_ne!(vitals["limitations"], after["limitations"]);
+    Ok(())
+}

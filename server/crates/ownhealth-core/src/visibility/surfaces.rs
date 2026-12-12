@@ -49,6 +49,9 @@ pub const DECLARED: &[Surface] = &[
     s("GET /tokens", OwnAccount),
     s("POST /tokens", OwnAccount),
     s("DELETE /tokens/{token_id}", OwnAccount),
+    s("GET /profiles/{p}/calculators", Audience),
+    s("GET /profiles/{p}/status", Audience),
+    s("mcp tool get_health_status", Audience),
 ];
 
 /// Outputs that still decide visibility in their own code. Only shrinks.
@@ -168,7 +171,6 @@ pub const UNCONVERTED: &[&str] = &[
     "PUT /profiles/{p}/break-glass/contacts/{user}",
     "POST /profiles/{p}/break-glass/requests/{id}/cancel",
     "POST /profiles/{p}/break-glass/requests/{id}/revoke",
-    "GET /profiles/{p}/calculators",
     "GET /profiles/{p}/calendar-feeds",
     "POST /profiles/{p}/calendar-feeds",
     "DELETE /profiles/{p}/calendar-feeds/{id}",
@@ -243,7 +245,6 @@ pub const UNCONVERTED: &[&str] = &[
     "POST /profiles/{p}/shl",
     "DELETE /profiles/{p}/shl/{id}",
     "GET /profiles/{p}/shl/{id}/access",
-    "GET /profiles/{p}/status",
     "POST /profiles/{p}/summary.pdf",
     "GET /profiles/{p}/supplement-plans",
     "POST /profiles/{p}/supplement-plans",
@@ -280,7 +281,6 @@ pub const UNCONVERTED: &[&str] = &[
     "mcp tool get_document_page",
     "mcp tool get_family_history",
     "mcp tool get_genome_findings",
-    "mcp tool get_health_status",
     "mcp tool get_import_status",
     "mcp tool get_source",
     "mcp tool get_timeline",

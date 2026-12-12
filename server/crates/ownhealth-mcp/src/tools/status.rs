@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use ownhealth_core::visibility::Audience;
 use serde_json::{Map, Value, json};
 
 use super::{Answer, Call, ToolResult, ToolSpec};
@@ -82,8 +83,9 @@ pub async fn status_data(call: &mut Call<'_>) -> ToolResult<(Map<String, Value>,
     let body = call.svc.build_state(&mut *call.conn, pid, call.as_of.day).await?;
     // a pending or corrected row's group shows its lab as the token may see it, as every read of it does
     let perm = call.perm()?.clone();
-    let groups = ownhealth_rules::groups_of(&mut *call.conn, &perm, pid, &body, None).await?;
-    let rendered = call.svc.render(&body, &call.lang, &call.units, &call.mode, &groups)?;
+    let view = ownhealth_rules::state_view(&mut *call.conn, Audience::of(&perm), pid, &body, call.as_of.day).await?;
+    let groups = ownhealth_rules::groups_of(&mut *call.conn, &perm, &view).await?;
+    let rendered = call.svc.render(&view, &call.lang, &call.units, &call.mode, &groups)?;
     let mut rendered = match rendered {
         Value::Object(mut m) => match m.shift_remove("data") {
             Some(Value::Object(d)) => d,
@@ -140,7 +142,6 @@ pub async fn status_data(call: &mut Call<'_>) -> ToolResult<(Map<String, Value>,
     let mut by_scope: BTreeSet<String> = BTreeSet::new();
     // open review rows are not facts: a count of what waits for a person, as the review list shows
     // this grant (GET /api/review, the same rule)
-    let perm = call.perm()?.clone();
     let review_open = crate::review_shown::count_shown_on_profile(&mut *call.conn, &perm).await?;
     rendered.insert("review_open".into(), json!(review_open));
     // screenings and vaccines the country's guideline lists (ownhealth.prevention/v1), computed on
@@ -160,7 +161,6 @@ pub async fn status_data(call: &mut Call<'_>) -> ToolResult<(Map<String, Value>,
     // on read from the relatives this token may read; a viewer is told above that records were withheld.
     // First page only: a later page carries the remaining flags, and its 2 KB has no room to repeat it.
     if call.offset == 0 && scopes.contains("read:records") {
-        let perm = call.perm()?.clone();
         let doc =
             ownhealth_rules::family::build_document(&mut *call.conn, call.principal, &perm, call.as_of.day).await?;
         if let Some(family) = ownhealth_rules::family::status_section(&doc) {

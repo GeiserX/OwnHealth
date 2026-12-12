@@ -19,6 +19,7 @@ use chrono::NaiveDate;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Principal, PrincipalKind, today_utc};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::visibility::Audience;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -94,9 +95,10 @@ pub async fn status(rt: &Runtime, principal: &Principal, p: &str, q: &StatusPara
     let perm = Caller(principal.clone())
         .require(&mut tx, p, Some("read:summary"), None)
         .await?;
-    let body = ownhealth_rules::build_state(&mut tx, perm.profile.id, q.as_of.unwrap_or_else(today_utc), None).await?;
-    let scopes = perm.read_scopes();
-    let groups = ownhealth_rules::groups_of(&mut tx, &perm, perm.profile.id, &body, Some(scopes)).await?;
+    let as_of = q.as_of.unwrap_or_else(today_utc);
+    let body = ownhealth_rules::build_state(&mut tx, perm.profile.id, as_of, None).await?;
+    let view = ownhealth_rules::state_view(&mut tx, Audience::of(&perm), perm.profile.id, &body, as_of).await?;
+    let groups = ownhealth_rules::groups_of(&mut tx, &perm, &view).await?;
     audit(
         &mut tx,
         principal,
@@ -107,11 +109,10 @@ pub async fn status(rt: &Runtime, principal: &Principal, p: &str, q: &StatusPara
     .await?;
     tx.commit().await?;
     Ok(ownhealth_rules::render_shown(
-        &body,
+        &view,
         q.lang.as_deref().unwrap_or(&principal.lang),
         q.units.as_deref().unwrap_or(&principal.units),
         q.identity_mode.as_deref().unwrap_or(&principal.identity_mode),
-        Some(scopes),
         &groups,
     )?)
 }

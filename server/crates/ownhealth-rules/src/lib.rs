@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! body     = build_state(conn, profile, as_of, None)   // language-neutral, includes state_hash
-//! response = render(&body, lang, units, identity_mode, scopes)
+//! view     = state_view(conn, audience, profile, &body, as_of)
+//! response = render(&view, lang, units, identity_mode)
 //! ```
 //!
 //! `status_word` is the single place that maps a value to ok / watch / out / stale / nodata; the UI
@@ -40,7 +41,7 @@ use uuid::Uuid;
 
 pub use ownhealth_core::canonical::{canonical_json, state_hash};
 pub use pack::{Pack, PackError, cpic_snapshot, load_pack};
-pub use rendering::groups_of;
+pub use rendering::{StateView, groups_of, state_view};
 
 pub const STATUS_WORDS: [&str; 5] = ["ok", "watch", "out", "stale", "nodata"];
 pub const STATE_SCHEMA: &str = "ownhealth.state/v1";
@@ -247,25 +248,24 @@ pub async fn build_state(
 }
 
 /// Localized text, unit preference and redaction, applied after hashing (never changes the hash).
-/// `identity_mode`: full | pseudonymous | minimal. With `scopes`, sections the scopes do not cover
+/// `identity_mode`: full | pseudonymous | minimal. Sections outside the audience
 /// are left out and named in `withheld.by_scope`.
 ///
 /// A group the body names (a pending or corrected row's) hides its lab part; [`render_shown`] shows it.
-pub fn render(body: &Value, lang: &str, units: &str, identity_mode: &str, scopes: Option<&Scopes>) -> Result<Value> {
-    rendering::render_with(&*load_pack()?, body, lang, units, identity_mode, scopes)
+pub fn render(view: &StateView<'_>, lang: &str, units: &str, identity_mode: &str) -> Result<Value> {
+    rendering::render_with(&*load_pack()?, view, lang, units, identity_mode)
 }
 
 /// [`render`], with the groups the body names shown as `groups` says: the reader's own view of them
 /// ([`groups_of`]), so a lab reader keeps the lab of a pending or corrected row.
 pub fn render_shown(
-    body: &Value,
+    view: &StateView<'_>,
     lang: &str,
     units: &str,
     identity_mode: &str,
-    scopes: Option<&Scopes>,
     groups: &ownhealth_core::issuer::GroupsShown,
 ) -> Result<Value> {
-    rendering::render_shown(&*load_pack()?, body, lang, units, identity_mode, scopes, groups)
+    rendering::render_shown(&*load_pack()?, view, lang, units, identity_mode, groups)
 }
 
 /// ok | watch | out | stale | nodata

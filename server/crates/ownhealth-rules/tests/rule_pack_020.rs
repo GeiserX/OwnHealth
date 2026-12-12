@@ -290,6 +290,7 @@ async fn carmen_creatinine_drift_is_outside_her_usual_level() -> R {
         manual_creatinine(&mut tx, carmen, day, v).await?;
     }
     let body = build_state(&mut tx, carmen, as_of(), None).await?;
+    let view = common::view(&mut tx, carmen, &body, &all_scopes()).await?;
     let f = flag_for(&body, "creatinine").cloned().unwrap_or(Value::Null);
     assert_eq!(
         (
@@ -313,7 +314,7 @@ async fn carmen_creatinine_drift_is_outside_her_usual_level() -> R {
     // three earlier results and this one, never the LabNorte value from another lab
     assert_eq!(f["src"].as_array().map(Vec::len), Some(4), "{f}");
     assert_eq!(body["systems"]["kidney"], "out"); // eGFR 58 is under the lab's range
-    let text = render(&body, "es", "as_reported", "full", None)?;
+    let text = render(&view, "es", "as_reported", "full")?;
     let shown = text["data"]["flags"]
         .as_array()
         .and_then(|a| a.iter().find(|x| x["rule"] == "baseline.personal"))

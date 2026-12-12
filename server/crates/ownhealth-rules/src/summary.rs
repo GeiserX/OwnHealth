@@ -26,6 +26,7 @@ use chrono::NaiveDate;
 use ownhealth_core::access::{Principal, Scopes};
 use ownhealth_core::issuer::{DocIssuer, src_label_shown};
 use ownhealth_core::records::list_records;
+use ownhealth_core::visibility::Audience;
 use ownhealth_core::{Error, Result};
 use ownhealth_genome::{FindingsQuery, Gate};
 use serde_json::{Map, Value, json};
@@ -776,7 +777,8 @@ pub async fn read_for(
         .ok_or_else(|| Error::Invalid(format!("unknown specialty {:?}", opts.specialty)))?;
     let l = labels(&d.templates, lang);
     let (body, ev) = crate::evaluate_state(&mut *conn, profile_id, opts.as_of, None).await?;
-    let rendered = render_with(&pack, &body, lang, "as_reported", "full", Some(scopes))?;
+    let view = crate::state_view(conn, Audience::of_scopes(scopes), profile_id, &body, opts.as_of).await?;
+    let rendered = render_with(&pack, &view, lang, "as_reported", "full")?;
     let allowed = |s: &str| scopes.contains(s);
     let (labs_ok, records_ok, genome_ok) = (allowed("read:labs"), allowed("read:records"), allowed("read:genome"));
 

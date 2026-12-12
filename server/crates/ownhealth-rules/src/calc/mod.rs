@@ -37,6 +37,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::{Profile, Scopes, all_scopes, get_profile};
 use ownhealth_core::canonical::canonical_json;
 use ownhealth_core::lifecycle::visible_sql;
+use ownhealth_core::visibility::{Audience, Domain};
 use ownhealth_core::{Error, Result};
 use rust_decimal::{Decimal, MathematicalOps};
 use serde::Deserialize;
@@ -286,13 +287,23 @@ async fn draws(
     as_of: NaiveDate,
     known_at: Option<DateTime<Utc>>,
     groups: &[String],
+    scopes: &Scopes,
 ) -> Result<Vec<Draw>> {
+    // Only lab draws feed these formulas. Extra scopes (including read:sensitive)
+    // must never change the draw chosen for a lab input.
+    let labs = scopes
+        .iter()
+        .filter(|s| s.as_str() == Domain::Labs.scope())
+        .cloned()
+        .collect();
+    let audience = Audience::of_scopes(&labs);
     let sql = format!(
         "select o.alias_group, o.value_num, o.value_cmp, o.printed_value, coalesce(o.unit_ucum, o.printed_unit) as unit, \
          o.effective_at, o.src_id, o.method, coalesce(o.report_key, o.document_id::text || ':' || o.effective_at::date::text, o.effective_at::date::text) as draw \
          from observation o where o.profile_id = $1 and {} and o.effective_at < $3 and o.alias_group = any($4) \
-         and cardinality(o.sensitivity) = 0 order by o.effective_at, o.recorded_at, o.id",
-        visible_sql("o", "$2")
+         and {} order by o.effective_at, o.recorded_at, o.id",
+        visible_sql("o", "$2"),
+        audience.observation_sql("o")
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(profile_id)
@@ -677,7 +688,7 @@ pub async fn document_for(
     groups.push("ldl_c".into());
     groups.sort();
     groups.dedup();
-    let draws = draws(&mut *conn, profile_id, as_of, None, &groups).await?;
+    let draws = draws(&mut *conn, profile_id, as_of, None, &groups, scopes).await?;
     let facts = cardio::facts(
         &mut *conn,
         cardio::data()?,

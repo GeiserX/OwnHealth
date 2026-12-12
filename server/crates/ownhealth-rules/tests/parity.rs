@@ -46,6 +46,7 @@ async fn bodies_hashes_and_renders_match_python() -> R {
     let mut tx = s.pool().begin().await?;
     for slug in SLUGS {
         let body = build_state(&mut tx, s.pid(slug), as_of(), None).await?;
+        let view = common::view(&mut tx, s.pid(slug), &body, &all_scopes()).await?;
         let want = &EXPECTED["bodies"][slug];
         same(&format!("{slug} body"), &body, want);
         assert_eq!(canonical_json(&body)?, canonical_json(want)?);
@@ -55,7 +56,7 @@ async fn bodies_hashes_and_renders_match_python() -> R {
                 let key = format!("{slug}/{lang}/{mode}");
                 same(
                     &key,
-                    &render(&body, lang, "as_reported", mode, None)?,
+                    &render(&view, lang, "as_reported", mode)?,
                     &EXPECTED["renders"][&key],
                 );
             }
@@ -67,17 +68,32 @@ async fn bodies_hashes_and_renders_match_python() -> R {
     no_genome.remove("read:genome");
     same(
         "alex/summary",
-        &render(&body, "en", "as_reported", "pseudonymous", Some(&summary))?,
+        &render(
+            &common::view(&mut tx, s.pid("alex"), &body, &summary).await?,
+            "en",
+            "as_reported",
+            "pseudonymous",
+        )?,
         &EXPECTED["renders"]["alex/summary"],
     );
     same(
         "alex/no_genome",
-        &render(&body, "en", "as_reported", "pseudonymous", Some(&no_genome))?,
+        &render(
+            &common::view(&mut tx, s.pid("alex"), &body, &no_genome).await?,
+            "en",
+            "as_reported",
+            "pseudonymous",
+        )?,
         &EXPECTED["renders"]["alex/no_genome"],
     );
     same(
         "alex/all",
-        &render(&body, "en", "as_reported", "pseudonymous", Some(&all_scopes()))?,
+        &render(
+            &common::view(&mut tx, s.pid("alex"), &body, &all_scopes()).await?,
+            "en",
+            "as_reported",
+            "pseudonymous",
+        )?,
         &EXPECTED["renders"]["alex/all"],
     );
     let past = chrono::NaiveDate::from_ymd_opt(2025, 2, 1).unwrap_or_default();
@@ -97,12 +113,13 @@ async fn renders_in_si_and_conventional_units_match_python() -> R {
     let mut tx = s.pool().begin().await?;
     for slug in SLUGS {
         let body = build_state(&mut tx, s.pid(slug), as_of(), None).await?;
+        let view = common::view(&mut tx, s.pid(slug), &body, &all_scopes()).await?;
         for lang in ["en", "es"] {
             for units in ["si", "conventional"] {
                 let key = format!("{slug}/{lang}/units:{units}");
                 same(
                     &key,
-                    &render(&body, lang, units, "pseudonymous", None)?,
+                    &render(&view, lang, units, "pseudonymous")?,
                     &EXPECTED["renders"][&key],
                 );
             }

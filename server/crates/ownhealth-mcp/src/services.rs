@@ -9,6 +9,7 @@ use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::issuer::GroupsShown;
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
+use ownhealth_rules::StateView;
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -71,10 +72,16 @@ pub trait Services: Send + Sync {
         profile_id: Uuid,
         as_of: NaiveDate,
     ) -> BoxFuture<'a, Result<Value>>;
-    /// The state body rendered for an agent: every section stays (the tool trims by scope), and the
+    /// Render the state for this agent before the tool applies its budget. The
     /// groups the body names show as `groups` says ([`ownhealth_rules::groups_of`]).
-    fn render(&self, body: &Value, lang: &str, units: &str, identity_mode: &str, groups: &GroupsShown)
-    -> Result<Value>;
+    fn render(
+        &self,
+        view: &StateView<'_>,
+        lang: &str,
+        units: &str,
+        identity_mode: &str,
+        groups: &GroupsShown,
+    ) -> Result<Value>;
     fn check_drug<'a>(
         &'a self,
         conn: &'a mut PgConnection,
@@ -161,13 +168,13 @@ impl Services for Lanes {
 
     fn render(
         &self,
-        body: &Value,
+        view: &StateView<'_>,
         lang: &str,
         units: &str,
         identity_mode: &str,
         groups: &GroupsShown,
     ) -> Result<Value> {
-        ownhealth_rules::render_shown(body, lang, units, identity_mode, None, groups)
+        ownhealth_rules::render_shown(view, lang, units, identity_mode, groups)
     }
 
     fn check_drug<'a>(

@@ -1,0 +1,1 @@
+- **Status respects sharing permissions.** REST and MCP now check which observations a reader can see before showing flags, corrections, pending results and dates. Counts of sensitive results cover only the domains shared with that reader. Lab calculators ignore measurements entered as exams, surveys or activities.

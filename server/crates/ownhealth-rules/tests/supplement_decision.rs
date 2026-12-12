@@ -5,6 +5,7 @@
 mod common;
 
 use common::{EXPECTED, FIXTURES, Seeded, as_of, install_fake_genome, seeded};
+use ownhealth_core::access::all_scopes;
 use ownhealth_core::migrate::{embedded, migrate, migrate_embedded};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
@@ -147,11 +148,12 @@ async fn six_supplements_with_decisions_fit_the_status_budget_and_say_nothing_of
         .await?;
     }
     let body = build_state(&mut tx, carmen, as_of(), None).await?;
+    let view = common::view(&mut tx, carmen, &body, &all_scopes()).await?;
     assert_eq!(body["supplements"].as_array().map(Vec::len), Some(6), "{body}");
     let bytes = String::from_utf8(canonical_json(&body)?)?;
     assert!(bytes.len() <= MAX_STATE_BYTES, "{}", bytes.len());
     for lang in ["es", "en"] {
-        let status = render(&body, lang, "as_reported", "pseudonymous", None)?;
+        let status = render(&view, lang, "as_reported", "pseudonymous")?;
         let text = serde_json::to_string(&status)?;
         for word in [MARKER, "decision", "do_not_repurchase"] {
             assert!(!text.contains(word), "{lang}: {word} in {text}");

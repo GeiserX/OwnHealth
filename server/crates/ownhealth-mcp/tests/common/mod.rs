@@ -33,6 +33,7 @@ use ownhealth_core::{Error, Result};
 use ownhealth_mcp::envelope::dumps as py_dumps;
 use ownhealth_mcp::services::{FindingsArgs, Lanes, LookupError, ProposedRow, Services, VariantArgs};
 use ownhealth_normalize::Normalized;
+use ownhealth_rules::StateView;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -1191,12 +1192,13 @@ impl Services for Fakes {
 
     fn render(
         &self,
-        body: &Value,
+        view: &StateView<'_>,
         lang: &str,
         _units: &str,
         _identity_mode: &str,
         _groups: &GroupsShown,
     ) -> Result<Value> {
+        let body = view.body();
         match self.state_mode() {
             StateMode::ManyFlags | StateMode::Noted => {
                 let mut b = body.clone();
@@ -1446,13 +1448,13 @@ impl Services for RealWords {
     }
     fn render(
         &self,
-        body: &Value,
+        view: &StateView<'_>,
         lang: &str,
         units: &str,
         identity_mode: &str,
         groups: &GroupsShown,
     ) -> Result<Value> {
-        Lanes.render(body, lang, units, identity_mode, groups)
+        Lanes.render(view, lang, units, identity_mode, groups)
     }
     fn check_drug<'a>(
         &'a self,

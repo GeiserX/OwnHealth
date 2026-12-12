@@ -83,7 +83,8 @@ async fn status_for_five_years_of_labs_is_under_300ms_p95() -> anyhow::Result<()
     for _ in 0..RUNS {
         let t = Instant::now();
         let body = build_state(&mut conn, pid, as_of, None).await?;
-        render(&body, "es", "as_reported", "pseudonymous", None)?;
+        let view = common::view(&mut conn, pid, &body, &all_scopes()).await?;
+        render(&view, "es", "as_reported", "pseudonymous")?;
         // the status's due section (screenings and vaccines) is part of the same call
         let due =
             ownhealth_rules::prevention::status_section(&mut conn, pid, as_of, &body, &pack, &all_scopes()).await?;

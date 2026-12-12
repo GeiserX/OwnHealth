@@ -67,9 +67,10 @@ async fn status_and_dashboard_text_has_no_imperatives() -> R {
     for slug in ["alex", "sam", "lucia", "carmen"] {
         let pid = s.pid(slug);
         let body = build_state(&mut tx, pid, as_of(), None).await?;
+        let view = common::view(&mut tx, pid, &body, &all_scopes()).await?;
         for lang in ["en", "es"] {
             for mode in ["full", "pseudonymous", "minimal"] {
-                hits.extend(lint(&render(&body, lang, "as_reported", mode, None)?, &SKIP_KEYS));
+                hits.extend(lint(&render(&view, lang, "as_reported", mode)?, &SKIP_KEYS));
             }
             hits.extend(lint(
                 &dashboard(&mut tx, pid, as_of(), lang, &all_scopes()).await?,

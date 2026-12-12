@@ -275,9 +275,10 @@ async fn status(s: &Seeded) -> anyhow::Result<Vec<Value>> {
     let mut out = Vec::new();
     for slug in SLUGS {
         let body = build_state(&mut tx, s.pid(slug), as_of(), None).await?;
+        let view = common::view(&mut tx, s.pid(slug), &body, &all_scopes()).await?;
         for lang in LANGS {
             for mode in ["full", "pseudonymous", "minimal"] {
-                out.push(render(&body, lang, "as_reported", mode, None)?);
+                out.push(render(&view, lang, "as_reported", mode)?);
             }
         }
     }

@@ -155,3 +155,14 @@ pub async fn seeded() -> anyhow::Result<Seeded> {
     }
     Ok(s)
 }
+
+/// Project a seeded body through the same read path as REST and MCP.
+pub async fn view<'a>(
+    conn: &mut PgConnection,
+    pid: Uuid,
+    body: &'a Value,
+    scopes: &ownhealth_core::access::Scopes,
+) -> Result<ownhealth_rules::StateView<'a>> {
+    let audience = ownhealth_core::visibility::Audience::of_scopes(scopes);
+    ownhealth_rules::state_view(conn, audience, pid, body, as_of()).await
+}

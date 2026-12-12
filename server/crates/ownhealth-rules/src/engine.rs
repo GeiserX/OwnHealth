@@ -280,6 +280,15 @@ impl Evaluation {
 
 // ------------------------------------------------------------------ loading ----
 
+/// Also used when projecting sensitive counts and freshness for a reader.
+pub(crate) fn point_predicates() -> Vec<String> {
+    vec![
+        "o.profile_id = $1".to_string(),
+        visible_sql("o", "$2"),
+        "o.effective_at < $3".to_string(),
+    ]
+}
+
 async fn load_points(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -288,11 +297,7 @@ async fn load_points(
     group: Option<&str>,
     pack: &Pack,
 ) -> Result<(HashMap<String, Vec<Point>>, i64)> {
-    let mut where_ = vec![
-        "o.profile_id = $1".to_string(),
-        visible_sql("o", "$2"),
-        "o.effective_at < $3".to_string(),
-    ];
+    let mut where_ = point_predicates();
     let mut codes: Vec<String> = Vec::new();
     if let Some(g) = group {
         codes = pack

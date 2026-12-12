@@ -21,12 +21,13 @@ async fn same_hash_for_every_language_unit_and_identity_setting() -> R {
     let s = seeded().await?;
     let mut tx = s.pool().begin().await?;
     let body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
+    let view = common::view(&mut tx, s.pid("alex"), &body, &all_scopes()).await?;
     let mut hashes = BTreeSet::new();
     let mut versions = BTreeSet::new();
     for lang in ["en", "es"] {
         for units in ["as_reported", "si", "conventional"] {
             for mode in ["full", "pseudonymous", "minimal"] {
-                let out = render(&body, lang, units, mode, None)?;
+                let out = render(&view, lang, units, mode)?;
                 hashes.insert(out["state_hash"].to_string());
                 versions.insert(out["rules_version"].to_string());
             }
@@ -35,7 +36,7 @@ async fn same_hash_for_every_language_unit_and_identity_setting() -> R {
     assert_eq!(hashes, BTreeSet::from([body["state_hash"].to_string()]));
     assert_eq!(versions, BTreeSet::from([json!("ownhealth-rules 0.2.0").to_string()]));
     let text = |lang| -> anyhow::Result<Value> {
-        Ok(render(&body, lang, "as_reported", "pseudonymous", None)?["data"]["flags"][0]["text"].clone())
+        Ok(render(&view, lang, "as_reported", "pseudonymous")?["data"]["flags"][0]["text"].clone())
     };
     assert_eq!(text("en")?, "Lp(a) 142 nmol/L (H, lab range < 75) on 2025-09-08.");
     assert_eq!(text("es")?, "Lp(a) 142 nmol/L (H, rango lab. < 75) el 2025-09-08.");
@@ -48,13 +49,9 @@ async fn same_hash_for_every_language_unit_and_identity_setting() -> R {
 async fn rendered_flags_follow_mcp_5_1() -> R {
     let s = seeded().await?;
     let mut tx = s.pool().begin().await?;
-    let out = render(
-        &build_state(&mut tx, s.pid("alex"), as_of(), None).await?,
-        "en",
-        "as_reported",
-        "pseudonymous",
-        None,
-    )?;
+    let body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
+    let view = common::view(&mut tx, s.pid("alex"), &body, &all_scopes()).await?;
+    let out = render(&view, "en", "as_reported", "pseudonymous")?;
     let f = &out["data"]["flags"];
     assert_eq!(
         (
@@ -104,13 +101,9 @@ async fn rendered_flags_follow_mcp_5_1() -> R {
 async fn free_text_goes_out_wrapped() -> R {
     let s = seeded().await?;
     let mut tx = s.pool().begin().await?;
-    let out = render(
-        &build_state(&mut tx, s.pid("alex"), as_of(), None).await?,
-        "en",
-        "as_reported",
-        "pseudonymous",
-        None,
-    )?;
+    let body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
+    let view = common::view(&mut tx, s.pid("alex"), &body, &all_scopes()).await?;
+    let out = render(&view, "en", "as_reported", "pseudonymous")?;
     let note = &out["data"]["notes"][0]["text"];
     assert!(is_untrusted(note) && note["origin"] == "person_note");
     assert_eq!(note["text"], "Recheck vitamin D in winter.");
@@ -121,13 +114,9 @@ async fn free_text_goes_out_wrapped() -> R {
 async fn minimal_identity_mode_drops_free_text_and_makes_dates_relative() -> R {
     let s = seeded().await?;
     let mut tx = s.pool().begin().await?;
-    let out = render(
-        &build_state(&mut tx, s.pid("alex"), as_of(), None).await?,
-        "en",
-        "as_reported",
-        "minimal",
-        None,
-    )?;
+    let body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
+    let view = common::view(&mut tx, s.pid("alex"), &body, &all_scopes()).await?;
+    let out = render(&view, "en", "as_reported", "minimal")?;
     assert_eq!(out["data"]["notes"], json!([]));
     assert_eq!(out["data"]["flags"][0]["date"], "425 days ago");
     assert_eq!(
@@ -143,12 +132,12 @@ async fn scopes_leave_sections_out_and_name_them() -> R {
     let s = seeded().await?;
     let mut tx = s.pool().begin().await?;
     let body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
+    let summary = scope_set(["read:summary"]);
     let summary_only = render(
-        &body,
+        &common::view(&mut tx, s.pid("alex"), &body, &summary).await?,
         "en",
         "as_reported",
         "pseudonymous",
-        Some(&scope_set(["read:summary"])),
     )?;
     assert_eq!(
         (&summary_only["data"]["flags"], &summary_only["data"]["medications"]),
@@ -160,7 +149,12 @@ async fn scopes_leave_sections_out_and_name_them() -> R {
     );
     let mut scopes = all_scopes();
     scopes.remove("read:genome");
-    let no_genome = render(&body, "en", "as_reported", "pseudonymous", Some(&scopes))?;
+    let no_genome = render(
+        &common::view(&mut tx, s.pid("alex"), &body, &scopes).await?,
+        "en",
+        "as_reported",
+        "pseudonymous",
+    )?;
     let flags = no_genome["data"]["flags"].as_array().cloned().unwrap_or_default();
     assert!(!flags.iter().any(|f| f["kind"] == "gene_drug"));
     assert_eq!(no_genome["withheld"]["by_scope"], json!(["genome"]));
@@ -170,7 +164,12 @@ async fn scopes_leave_sections_out_and_name_them() -> R {
                 .as_array()
                 .is_some_and(|m| !m.is_empty())
     );
-    let full = render(&body, "en", "as_reported", "pseudonymous", Some(&all_scopes()))?;
+    let full = render(
+        &common::view(&mut tx, s.pid("alex"), &body, &all_scopes()).await?,
+        "en",
+        "as_reported",
+        "pseudonymous",
+    )?;
     assert_eq!(full["withheld"]["by_scope"], json!([]));
     assert_eq!(full["data"]["flags"].as_array().map(Vec::len), Some(5));
     assert!(summary_only["state_hash"] == no_genome["state_hash"] && no_genome["state_hash"] == full["state_hash"]);
@@ -205,7 +204,8 @@ async fn a_pack_defined_lab_reason_renders() -> R {
         .and_then(|f| f.iter().position(|f| f["rule"] == "range.lab"))
         .unwrap_or(0);
     body["flags"][first]["reason"] = json!("LAB_CRITICAL_HIGH");
-    let out = render_with(&pack, &body, "en", "as_reported", "pseudonymous", None)?;
+    let view = common::view(&mut tx, s.pid("alex"), &body, &all_scopes()).await?;
+    let out = render_with(&pack, &view, "en", "as_reported", "pseudonymous")?;
     let flag = &out["data"]["flags"][0];
     assert!(
         flag["kind"] == "out_of_range"
@@ -254,23 +254,58 @@ async fn a_pending_or_corrected_group_names_its_lab_only_to_a_lab_reader() -> R 
     let pid = s.pid("alex");
     let lab_reader = scope_set(["read:summary", "read:labs"]);
     let summary_reader = scope_set(["read:summary"]);
-    for scopes in [None, Some(&lab_reader)] {
-        let blind = render(&body, "en", "as_reported", "full", scopes)?;
-        let shown = json!([blind["data"]["pending"], blind["data"]["corrections"]]).to_string();
-        assert!(!shown.contains("labnorte"), "{shown}");
-        assert!(shown.contains("indice_q@provider"), "{shown}");
-    }
-    // an MCP token renders every section (scopes None) and shows the groups as the token sees them
-    for (reader, scopes) in [(&lab_reader, None), (&lab_reader, Some(&lab_reader))] {
-        let groups = groups_of(&mut tx, reader, pid, &body, scopes).await?;
-        let labs = render_shown(&body, "en", "as_reported", "full", scopes, &groups)?;
-        let shown = json!([labs["data"]["pending"], labs["data"]["corrections"]]).to_string();
-        assert_eq!(shown.matches("indice_q@labnorte").count(), 2, "{shown}");
-    }
-    let groups = groups_of(&mut tx, &summary_reader, pid, &body, None).await?;
-    let hidden = render_shown(&body, "en", "as_reported", "full", None, &groups)?;
-    let shown = json!([hidden["data"]["pending"], hidden["data"]["corrections"]]).to_string();
+    let view = common::view(&mut tx, pid, &body, &lab_reader).await?;
+    let blind = render(&view, "en", "as_reported", "full")?;
+    let shown = json!([blind["data"]["pending"], blind["data"]["corrections"]]).to_string();
     assert!(!shown.contains("labnorte"), "{shown}");
     assert!(shown.contains("indice_q@provider"), "{shown}");
+
+    let groups = groups_of(&mut tx, &lab_reader, &view).await?;
+    let labs = render_shown(&view, "en", "as_reported", "full", &groups)?;
+    let shown = json!([labs["data"]["pending"], labs["data"]["corrections"]]).to_string();
+    assert_eq!(shown.matches("indice_q@labnorte").count(), 2, "{shown}");
+
+    let view = common::view(&mut tx, pid, &body, &summary_reader).await?;
+    let groups = groups_of(&mut tx, &summary_reader, &view).await?;
+    let hidden = render_shown(&view, "en", "as_reported", "full", &groups)?;
+    assert_eq!(hidden["data"]["pending"], json!([]));
+    assert_eq!(hidden["data"]["corrections"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_hidden_input_hides_the_whole_flag_and_minor_counts_need_genome() -> R {
+    let s = seeded().await?;
+    let pid = s.pid("alex");
+    let mut tx = s.pool().begin().await?;
+    let mut body = build_state(&mut tx, pid, as_of(), None).await?;
+    let mut first = body["flags"][0].clone();
+    let input = ownhealth_core::observations::ObservationIn::from_json(json!({
+        "profile_id": pid, "category": "exam", "printed_name": "Exam", "printed_value": "1",
+        "alias_group": "exam", "derivation_version": "test", "effective_at": "2026-10-25T12:00:00Z"
+    }))?;
+    let row = ownhealth_core::observations::commit_observation(
+        &mut tx,
+        &input,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::new("manual")),
+        ownhealth_core::observations::CommitOptions::new("person"),
+    )
+    .await?;
+    first["src"] = json!([first["src"], row.src_id]);
+    body["flags"] = json!([first, body["flags"][1]]);
+    body["stale"][0]["src"] = json!(row.src_id);
+    body["withheld"] = json!({"sensitive": 0, "minor_rule": 3});
+    let labs = scope_set(["read:summary", "read:labs"]);
+    let view = common::view(&mut tx, pid, &body, &labs).await?;
+    let shown = render(&view, "en", "as_reported", "full")?;
+    assert_eq!(shown["withheld"]["minor_rule"], 0);
+    assert!(!shown.to_string().contains(&row.src_id));
+    assert_eq!(shown["data"]["flags"].as_array().map(Vec::len), Some(1));
+    assert_eq!(shown["data"]["flags"][0]["rank"], 1);
+    let view = common::view(&mut tx, pid, &body, &all_scopes()).await?;
+    let full = render(&view, "en", "as_reported", "full")?;
+    assert_eq!(full["withheld"]["minor_rule"], 3);
+    assert_eq!(full["data"]["flags"][0]["src"][1], row.src_id);
+    assert_eq!(full["data"]["stale"][0]["src"], row.src_id);
     Ok(())
 }
