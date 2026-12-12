@@ -229,6 +229,12 @@ pub struct EmergencyPermission {
     added: Scopes,
 }
 
+/// Both grants must come from the same source. An emergency permission
+/// checks its component grants separately in Permission::may_read_sensitive.
+pub(crate) fn grants_sensitive(scopes: &Scopes, category_scope: &str) -> bool {
+    scopes.contains(category_scope) && scopes.contains("read:sensitive")
+}
+
 impl Permission {
     pub fn has(&self, scope: &str) -> bool {
         self.scopes.contains(scope)
@@ -236,7 +242,7 @@ impl Permission {
 
     /// A sensitive fact needs both scopes from one permission source.
     pub fn may_read_sensitive(&self, category_scope: &str) -> bool {
-        let has_both = |scopes: &Scopes| scopes.contains(category_scope) && scopes.contains("read:sensitive");
+        let has_both = |scopes: &Scopes| grants_sensitive(scopes, category_scope);
         has_both(&self.scopes)
             && self.emergency.as_ref().is_none_or(|e| {
                 has_both(&e.scopes) || (!e.added.contains(category_scope) && !e.added.contains("read:sensitive"))
