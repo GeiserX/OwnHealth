@@ -2282,6 +2282,7 @@ export const ca: Table = {
 	ice_revoke_d: "Revocar aquesta targeta? L'accés en línia s'acaba al moment. Les còpies impreses i desades continuen mostrant el QR sense connexió.",
 	ice_closed: "La targeta d'emergència necessita accés al resum i a les dades d'aquest perfil.",
 	ice_contact: "Introdueix un nom i un número de telèfon vàlid per a cada contacte.",
+	ice_changed: "Les dades han canviat. Revisa la llista abans de crear la targeta.",
 	ice_picks: "Ha canviat la llista de dades sensibles disponibles. Revisa la teva selecció.",
 	ice_full: "La informació d'emergència és massa llarga per a un QR de mida cartera. Desmarca algunes dades a A la targeta i torna-ho a provar.",
 	ice_sharing_off: "Aquesta instància té desactivat l'accés compartit en línia.",

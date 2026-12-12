@@ -76,7 +76,18 @@ async fn record(env: &Env, kind: &str, mut fields: Value) -> R {
     Ok(())
 }
 
-async fn issue(client: &mut Client, body: Value) -> anyhow::Result<Value> {
+async fn reviewed_ids(client: &mut Client) -> anyhow::Result<Vec<Value>> {
+    let options = client.get(CARD).await?;
+    Ok(options.json["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| item["id"].clone())
+        .collect())
+}
+
+async fn issue(client: &mut Client, mut body: Value) -> anyhow::Result<Value> {
+    body["reviewed_ids"] = json!(reviewed_ids(client).await?);
     let r = client.post(CARD, &body).await?;
     assert_eq!(r.status, StatusCode::CREATED);
     assert_eq!(r.header("cache-control"), "no-store");
@@ -507,7 +518,8 @@ async fn a_record_too_long_for_one_qr_fits_once_the_owner_leaves_items_out() -> 
         .await?;
     }
     let mut alex = env.as_user(env.user("alex")).await?;
-    let full = alex.post(CARD, &json!({"lang": "en"})).await?;
+    let ids = reviewed_ids(&mut alex).await?;
+    let full = alex.post(CARD, &json!({"lang": "en", "reviewed_ids": ids})).await?;
     assert_eq!(full.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(full.code(), "ice_full");
     let options = alex.get(CARD).await?;
@@ -549,5 +561,22 @@ async fn card_opens_are_one_notice_entry_per_profile_with_their_count() -> R {
     assert_eq!(ice[0]["count"], 250);
     assert_eq!(ice[0]["unread"], 250);
     assert!(ice[0]["last_at"].is_string());
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_card_membership_requires_another_review() -> R {
+    let env = Env::new(true).await?;
+    let old = condition(&env, "Synthetic A", &[]).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let options = alex.get(CARD).await?;
+    assert_eq!(options.json["items"][0]["id"], old.to_string());
+    condition(&env, "Synthetic B", &[]).await?;
+    let stale = alex
+        .post(CARD, &json!({"reviewed_ids": [old], "left_out": [old]}))
+        .await?;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert!(stale.json.get("png").is_none());
+    assert!(stale.json.get("pdf").is_none());
     Ok(())
 }

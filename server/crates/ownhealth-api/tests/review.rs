@@ -369,7 +369,8 @@ async fn test_bulk_accept_takes_only_clean_rows_of_a_document() -> R {
     let mut queued = Vec::new();
     for (value, checks) in [
         ("97", vec![Check::pass("loinc")]),
-        ("98", vec![Check::fail("loinc", "loinc_unknown")]),
+        ("98", vec![Check::pass("loinc")]),
+        ("99", vec![Check::fail("loinc", "loinc_unknown")]),
     ] {
         let r = review::submit_candidate(
             &mut tx,
@@ -391,6 +392,26 @@ async fn test_bulk_accept_takes_only_clean_rows_of_a_document() -> R {
         queued.push(r.review_item_id);
     }
     tx.commit().await?;
+    let profile = a.family.profile("alex");
+    // The requested set must be validated before any row is committed.
+    let (status, _) = a
+        .post(
+            "alex",
+            "/review/bulk-accept",
+            Some(json!({"profile_id": profile, "document_id": doc, "item_ids": [queued[0], Uuid::new_v4()]})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, response) = a
+        .post(
+            "alex",
+            "/review/bulk-accept",
+            Some(json!({"profile_id": profile, "document_id": doc, "item_ids": [queued[1]], "selected": true})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["accepted"], json!([queued[1]]));
+
     let (s, v) = a
         .post("sam", "/review/bulk-accept", Some(json!({"document_id": doc})))
         .await?;
@@ -399,12 +420,16 @@ async fn test_bulk_accept_takes_only_clean_rows_of_a_document() -> R {
         .post(
             "alex",
             "/review/bulk-accept",
-            Some(json!({"document_id": doc, "min_row_conf": 0.9})),
+            Some(json!({"document_id": doc, "profile_id": profile, "item_ids": [queued[0]], "min_row_conf": 0.9})),
         )
         .await?;
-    assert_eq!((s, v), (StatusCode::OK, json!({"accepted": []})));
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let (s, v) = a
-        .post("alex", "/review/bulk-accept", Some(json!({"document_id": doc})))
+        .post(
+            "alex",
+            "/review/bulk-accept",
+            Some(json!({"document_id": doc, "profile_id": profile, "item_ids": [queued[0]]})),
+        )
         .await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v, json!({"accepted": [queued[0]]}));
@@ -442,7 +467,11 @@ async fn bulk_approval_retries_when_the_document_moves_to_another_profile() -> R
         .bind(alex)
         .fetch_one(&mut *mover)
         .await?;
-    let approve = a.post("alex", "/review/bulk-accept", Some(json!({"document_id": doc})));
+    let approve = a.post(
+        "alex",
+        "/review/bulk-accept",
+        Some(json!({"document_id": doc, "profile_id": lucia, "item_ids": []})),
+    );
     let move_document = async {
         wait_for_review_lock(&a.rt.pool, holder, None).await?;
         ownhealth_ingest_pdf::assign_document(&mut mover, &a.rt.blobs, doc, lucia, a.family.user("alex"), None).await?;

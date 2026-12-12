@@ -129,7 +129,8 @@ struct CardIn {
     contacts: Vec<Contact>,
     #[serde(default)]
     sensitive_ids: BTreeSet<Uuid>,
-    /// Records to keep off the card. An id that is no longer on the record is ignored.
+    /// All versions returned by the options request, including excluded records.
+    reviewed_ids: Option<BTreeSet<Uuid>>,
     #[serde(default)]
     left_out: BTreeSet<Uuid>,
 }
@@ -168,11 +169,17 @@ async fn issue(State(rt): State<Runtime>, caller: Caller, Path(slug): Path<Strin
         .and_time(NaiveTime::MIN)
         .and_utc();
     let profile = perm.profile.id;
-    let may_pick = perm.may_share_sensitive("read:records") && !input.sensitive_ids.is_empty();
+    let may_pick = perm.may_share_sensitive("read:records");
     let items = ice::items(&mut tx, profile, may_pick).await?;
     let available: BTreeSet<Uuid> = items.iter().filter(|item| item.sensitive).map(|item| item.id).collect();
     if !input.sensitive_ids.is_subset(&available) {
         return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "ice_picks", PICKS).into());
+    }
+    // The record id is the immutable revision. Compare and render this same read,
+    // so a correction or an insertion cannot slip into a previously reviewed card.
+    let versions: BTreeSet<_> = items.iter().map(|item| item.id).collect();
+    if input.reviewed_ids.as_ref() != Some(&versions) || !input.left_out.is_subset(&versions) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "ice_changed", PICKS).into());
     }
     let shown: Vec<_> = items
         .iter()

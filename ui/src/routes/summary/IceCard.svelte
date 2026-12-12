@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { reviewed } from '#lib/logic/reviewed';
 	import { appForm } from '#lib/actions/appForm';
 	import { onMount } from 'svelte';
 	import { ApiError, get, p, post } from '#lib/api/core';
@@ -16,6 +17,7 @@
 	type Options = { online: boolean; items: Item[] };
 	type Files = { pdf: string; png: string; expires_at: string };
 
+	let changed = $state<string[]>([]);
 	let options = $state<Options | null>(null);
 	let contacts = $state<Contact[]>([{ name: '', phone: '' }]);
 	// the card is for whoever reads it nearby: it starts in the screen's language, not the sheet's
@@ -48,15 +50,22 @@
 
 	function errorKey(e: unknown): string {
 		const code = e instanceof ApiError ? e.code : '';
-		const specific = ['ice_closed', 'ice_contact', 'ice_picks', 'ice_full', 'ice_sharing_off', 'ice_share_url'];
+		const specific = ['ice_closed', 'ice_contact', 'ice_picks', 'ice_changed', 'ice_full', 'ice_sharing_off', 'ice_share_url'];
 		return specific.includes(code) ? code : 'ice_failed';
 	}
 
-	async function readOptions() {
+	async function readOptions(compare = false) {
 		problem = '';
 		try {
 			const available = await get<Options>(`${p(slug)}/ice`);
 			if (!mounted) return;
+			if (compare && options) {
+				const old = new Set(options.items.map(i => i.id));
+				const next = new Set(available.items.map(i => i.id));
+				changed = [...options.items.filter(i => !next.has(i.id)).map(i => '− ' + i.name),
+					...available.items.filter(i => !old.has(i.id)).map(i => '+ ' + i.name)];
+				shownOpen = true;
+			}
 			options = available;
 			selected = selected.filter((id) => available.items.some((item) => item.id === id && item.sensitive));
 			leftOut = leftOut.filter((id) => available.items.some((item) => item.id === id && !item.sensitive));
@@ -94,14 +103,16 @@
 	async function issue() {
 		problem = '';
 		pending = true;
-		const body = {
+		const command = reviewed({ profile: slug, target: 'ice', fields: {
+			reviewed_ids: options?.items.map(i => i.id) ?? [],
 			lang, days, online, sensitive_ids: [...selected], left_out: [...leftOut],
 			contacts: contacts.filter((c) => c.name.trim() || c.phone.trim()).map((c) => ({ name: c.name.trim(), phone: c.phone.trim() }))
-		};
+		} });
 		try {
-			const made = await withStepUp(() => post<Files>(`${p(slug)}/ice`, body));
+			const made = await withStepUp(() => post<Files>(`${p(command.profile)}/ice`, command.fields));
 			if (!mounted) return;
 			clearFiles();
+			changed = [];
 			files = {
 				pdf: urlFor(made.pdf, 'application/pdf'),
 				png: urlFor(made.png, 'image/png'),
@@ -113,7 +124,7 @@
 			ready?.focus();
 		} catch (e) {
 			if (!mounted || (e instanceof ApiError && e.code === 'step_up_required')) return;
-			if (e instanceof ApiError && e.code === 'ice_picks') await readOptions();
+			if (e instanceof ApiError && ['ice_picks', 'ice_changed'].includes(e.code)) await readOptions(true);
 			problem = errorKey(e);
 			// too long: the list where records can be left out
 			if (problem === 'ice_full') shownOpen = true;
@@ -183,6 +194,9 @@
 		</form>
 	{:else if !problem}
 		<p class="dim" role="status">{t('loading')}</p>
+	{/if}
+	{#if changed.length}
+		<ul>{#each changed as line}<li>{line}</li>{/each}</ul>
 	{/if}
 	{#if problem}<p class="problem" role="alert">{t(problem)}</p>{/if}
 	{#if files}

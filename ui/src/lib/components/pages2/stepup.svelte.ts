@@ -8,6 +8,7 @@ import { askUntilRight } from '#lib/logic/people';
 import { PasskeyCancelled, usePasskey } from './webauthn';
 
 export const stepUp = $state<{
+	destination?: string;
 	asking: boolean;
 	busy: boolean;
 	error: string | null;
@@ -71,12 +72,21 @@ async function confirmItIsYou(): Promise<boolean | undefined> {
 
 let confirmation: Promise<boolean | undefined> | null = null;
 
-export async function withStepUp<T>(fn: () => Promise<T>, onCancelled?: () => void): Promise<T> {
+export async function withStepUp<T>(fn: () => Promise<T>, onCancelled?: () => void, destination?: string): Promise<T> {
 	try {
 		return await fn();
 	} catch (e) {
 		if (!(e instanceof ApiError && e.code === 'step_up_required')) throw e;
-		confirmation ??= confirmItIsYou().finally(() => (confirmation = null));
+		if (!confirmation) {
+			stepUp.destination = destination;
+			confirmation = confirmItIsYou().finally(() => {
+				stepUp.destination = undefined;
+				confirmation = null;
+			});
+		} else if (destination || stepUp.destination) {
+			// A destination-specific challenge cannot confirm another pending action.
+			throw e;
+		}
 		let confirmed: boolean | undefined;
 		try {
 			confirmed = await confirmation;

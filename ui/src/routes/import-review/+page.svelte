@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { reviewed, belongsTo } from '#lib/logic/reviewed';
 	// Mockup screen #import-review: inbox tiles, upload, and the split view (document page with the
 	// extracted rows boxed on the left, the rows waiting for a person on the right).
 	import '#lib/components/pages2/pages2.css';
@@ -62,7 +63,25 @@
 	const queue = new Loader<{ slug: string; items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
-	const doc = new Loader<DocumentDetail>();
+	const preview = new Loader<DocumentDetail>();
+	const doc = {
+		get data() { return belongsTo(preview.data, prof?.id, docId) ? preview.data : null; },
+		get error() { return preview.error; }
+	};
+	let previousProfile: string | undefined;
+	let followingLink = false;
+	let droppingLink = $state(false);
+	$effect.pre(() => {
+		const id = prof?.id;
+		if (id && previousProfile && id !== previousProfile && !followingLink) {
+			const url = new URL(page.url.href);
+			for (const key of ['item', 'doc', 'page']) url.searchParams.delete(key);
+			droppingLink = true;
+			void goto(url, { replaceState: true }).finally(() => { droppingLink = false; });
+		}
+		followingLink = false;
+		previousProfile = id;
+	});
 	const transfer = new Loader<Awaited<ReturnType<typeof getImportReview>>>();
 	let inspectingTransfer = $state<string | null>(null);
 	function inspectTransfer(id: string) {
@@ -101,7 +120,7 @@
 		enteredIds = [];
 		confirmDismiss = null;
 	}
-	const itemParam = $derived(page.url.searchParams.get('item'));
+	const itemParam = $derived(droppingLink ? null : page.url.searchParams.get('item'));
 	const documentSummary = (id: string | null) =>
 		doc.data?.id === id ? doc.data : queue.data?.docs.find((d) => d.id === id);
 	const docName = (id: string | null) => {
@@ -135,9 +154,9 @@
 		load();
 	});
 
-	const linkedChange = $derived(queue.data?.linkedChange?.id === itemParam ? queue.data?.linkedChange : null);
+	const linkedChange = $derived(queue.data?.slug === prof?.slug && queue.data?.linkedChange?.id === itemParam ? queue.data?.linkedChange : null);
 	const items = $derived.by(() => {
-		const rows = queue.data?.items ?? [];
+		const rows = queue.data?.slug === prof?.slug ? queue.data?.items ?? [] : [];
 		const linked = linkedChange;
 		if (linked && linked.profile_id === prof?.id && !rows.some((row) => row.id === linked.id)) {
 			return [linked, ...rows];
@@ -154,7 +173,7 @@
 	let revealedChange: string | null = null;
 	$effect(() => {
 		const item = linkedChange;
-		if (!item) {
+		if (!item || droppingLink) {
 			revealedChange = null;
 			return;
 		}
@@ -162,6 +181,7 @@
 		const profile = app.me?.profiles.find((p) => p.id === item.profile_id);
 		if (!profile) return;
 		if (profile.slug !== prof?.slug) {
+			followingLink = true;
 			setProfile(profile.slug);
 			return;
 		}
@@ -181,7 +201,9 @@
 		const it = items.find((i) => i.id === itemParam);
 		return it && (it.kind === 'candidate_row' || isObsProposal(it)) ? it.document_id : null;
 	});
-	const docId = $derived(page.url.searchParams.get('doc') ?? itemDoc ?? docsWithRows[0]?.id ?? null);
+	const docId = $derived(droppingLink ? null : page.url.searchParams.get('doc') ?? itemDoc ?? docsWithRows[0]?.id ?? null);
+	const owner = $derived(preview.data?.id === docId && preview.data?.profile_id !== prof?.id
+		? app.me?.profiles.find(p => p.id === preview.data?.profile_id) : null);
 	// The select always holds the open document, also one with no rows left (a scan, a link from MCP).
 	const docOptions = $derived.by(() => {
 		if (!docId || docsWithRows.some((d) => d.id === docId)) return docsWithRows;
@@ -200,6 +222,9 @@
 	// The two-click "reject as duplicate" belongs to one document: another document starts unarmed.
 	$effect(() => {
 		void docId;
+		void prof?.id;
+		rejectingDoc = false;
+		docReason = '';
 		confirmDup = false;
 	});
 	$effect(() => {
@@ -208,11 +233,11 @@
 		selected = itemParam;
 		checked = {};
 		pageNo = Number(page.url.searchParams.get('page')) || 1;
-		doc.run(() => getDocument(id), id);
+		preview.run(() => getDocument(id), `${prof?.id}:${id}`);
 	});
 	function reloadDoc() {
 		const id = docId;
-		if (id) doc.run(() => getDocument(id), id);
+		if (id) preview.run(() => getDocument(id), `${prof?.id}:${id}`);
 	}
 	const rows = $derived(items.filter((i) => i.kind === 'candidate_row' && i.document_id === docId));
 	const docProposals = $derived(items.filter((i) => isObsProposal(i) && i.document_id === docId).map((i) => ({ item: i, rows: proposalRows(i) ?? [] })));
@@ -270,7 +295,8 @@
 	const paperlessUrl = $derived(paperlessLink(doc.data?.flags));
 	const untrusted = $derived(!!doc.data?.flags?.possible_injection || flagged.length > 0 || rows.some((r) => r.reasons.includes('possible_injection')));
 	const duplicate = $derived(rows.flatMap((i) => ((i.payload as { checks?: { reason: string | null; detail: string | null }[] }).checks ?? []).filter((c) => c.reason === 'duplicate'))[0] ?? null);
-	const bulkable = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD).length);
+	const eligible = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD).map(i => i.id));
+	const bulkable = $derived(eligible.length);
 	const picked = $derived(rows.filter((i) => checked[i.id]).map((i) => i.id));
 	// Only this document's rows: the footer must not claim an agent proposed rows a PDF import produced.
 	const agentCount = $derived(
@@ -299,7 +325,7 @@
 		} finally {
 			busy = false;
 			refreshReviewTotal();
-			// Also after a failure: a batch that failed at row N already accepted rows 1 to N-1.
+			// On conflict, refresh eligibility and preserve any still-open checked rows.
 			load().then(async () => {
 				await tick();
 				refocus(plan);
@@ -355,14 +381,28 @@
 			})
 			.catch(() => undefined);
 	}
-	const acceptPicked = () => act(async () => { for (const id of picked) await acceptReview(id); });
+	function acceptBatch(selected: boolean) {
+		if (!prof || !docId || busy) return;
+		const command = reviewed({ profile: prof.id, target: docId, fields: {
+			profile_id: prof.id, document_id: docId, item_ids: selected ? picked : eligible,
+			selected, min_row_conf: THRESHOLD
+		} });
+		return act(() => bulkAccept(command.fields));
+	}
+	function acceptProposal(item: ReviewItem, edits: { rows: number[] }) {
+		if (!prof || item.profile_id !== prof.id || busy) return;
+		const command = reviewed({ profile: prof.id, target: item.id, fields: edits });
+		return act(() => acceptReview(command.target, command.fields));
+	}
 	const rowAct = (fn: () => Promise<unknown>) => act(fn, true);
 	async function rejectDoc() {
-		const id = docId;
-		if (!id) return;
+		if (!prof || !docId || !rejectingDoc || busy) return;
+		const command = reviewed({ profile: prof.id, target: docId, fields: { reason: docReason.trim() } });
+		const id = command.target;
 		const name = docName(id) || (doc.data ? plain(doc.data.filename) : '');
 		await act(async () => {
-			await retractDocument(id, docReason.trim());
+			await retractDocument(id, command.fields.reason);
+			if (command.profile !== prof?.id || command.target !== docId) return;
 			rejectingDoc = false;
 			docReason = '';
 			await goto('?');
@@ -565,6 +605,9 @@
 	<NotReady error={queue.error} onretry={load} />
 {:else if queue.loading && !queue.data}
 	<div class="empty">{t('loading')}</div>
+{:else if owner}
+	{@const target = owner}
+	<button class="btn" onclick={() => { followingLink = true; setProfile(target.slug); }}>{t('i2_doc')} · {target.display_name}</button>
 {:else if !docId}
 	<div class="card"><div class="empty">{items.length ? t('i2_no_doc_rows') : t('i2_queue_empty')} <a href="/documents">{t('i2_docs_link')}</a></div></div>
 {:else}
@@ -630,10 +673,10 @@
 				<span class="dim" style="font-size:12px;white-space:nowrap">{tf('i2_rows_need', { n: rows.length })}</span>
 				<span class="rowacts">
 					{#if paperlessUrl}<a class="btn sm" href={paperlessUrl} target="_blank" rel="noopener noreferrer">{t('fu_open_paperless')} ↗</a>{/if}
-					{#if picked.length}<button class="btn sm ok" onclick={acceptPicked} disabled={busy}>{tf('i2_accept_sel', { n: picked.length })}</button>{/if}
+					{#if picked.length}<button class="btn sm ok" onclick={() => acceptBatch(true)} disabled={busy}>{tf('i2_accept_sel', { n: picked.length })}</button>{/if}
 					<!-- A document with nothing left to decide offers neither: there is nothing to accept or withdraw here. -->
 					{#if rows.length}
-						<button class="btn sm" onclick={() => docId && act(() => bulkAccept(docId, THRESHOLD))} disabled={busy || !bulkable} title="{t('i2_bulk_d')} (≥ {fmtNum(THRESHOLD, 2)})">{tf('i2_bulk', { n: bulkable })}</button>
+						<button class="btn sm" onclick={() => acceptBatch(false)} disabled={busy || !bulkable} title="{t('i2_bulk_d')} (≥ {fmtNum(THRESHOLD, 2)})">{tf('i2_bulk', { n: bulkable })}</button>
 						<button class="btn sm no" onclick={() => (rejectingDoc = !rejectingDoc)} aria-expanded={rejectingDoc}>{t('i2_reject_doc')}</button>
 					{/if}
 				</span>
@@ -698,7 +741,7 @@
 			{#each docProposals as p (p.item.id)}
 				<div class="prop" data-row={p.item.id}>
 					<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
-					<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
+					<ProposalRows rows={p.rows} {busy} onaccept={(edits) => acceptProposal(p.item, edits)} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
 					<AgentContext item={p.item} docName={docNameOf} />
 				</div>
 			{/each}
@@ -744,7 +787,7 @@
 								{#if it.kind === 'family_proposal'}<div class="dim" style="font-size:11.5px">{t('i2_fp_d')}</div>{/if}
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
-									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
+									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => acceptProposal(it, edits)} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
 								{:else if isTransfer}
 									{#if transferFile}
 										<p style="overflow-wrap:anywhere">{plain(transferFile.filename)}{transferFormat ? ` · ${transferFormat}` : ''} · {fileSize(transferFile.bytes)}</p>

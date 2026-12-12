@@ -1556,7 +1556,7 @@ async fn bulk_review_needs_the_ordinary_document_scope() -> R {
     let item = candidate(&b, Some(doc)).await?;
     let mut sam = b.sam().await?;
     b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
-    let body = json!({"document_id": doc});
+    let body = json!({"document_id": doc, "profile_id": b.alex_id(), "item_ids": [item]});
     let r = sam.post("/api/review/bulk-accept", &body).await?;
     assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
     assert_eq!(
@@ -2563,7 +2563,7 @@ async fn bulk_review_skips_items_outside_the_ordinary_category_scope() -> R {
     let mut sam = b.sam().await?;
     b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
     let path = "/api/review/bulk-accept";
-    let body = json!({"document_id": doc});
+    let body = json!({"document_id": doc, "profile_id": b.alex_id(), "item_ids": [lab_row]});
     let r = sam.post(path, &body).await?;
     assert_eq!(r.status, 200, "{:?}", r.json);
     assert_eq!(r.json["accepted"], json!([lab_row]));
@@ -2574,6 +2574,7 @@ async fn bulk_review_skips_items_outside_the_ordinary_category_scope() -> R {
     );
 
     b.grant_sam("guardian", &["read:labs", "read:records"]).await?;
+    let body = json!({"document_id": doc, "profile_id": b.alex_id(), "item_ids": [records_row]});
     let r = sam.post(path, &body).await?;
     assert_eq!(r.status, 200, "{:?}", r.json);
     assert_eq!(r.json["accepted"], json!([records_row]));

@@ -37,6 +37,7 @@
 			}}
 		>
 			<h3 id="su-h">{t('i2_su_t')}</h3>
+			{#if stepUp.destination}<p>{t('fu_q_into')} <strong>{stepUp.destination}</strong></p>{/if}
 			<p class="muted" style="margin:0 0 8px">{t('i2_su_d')}</p>
 			<label class="dim" for="su-pw" style="font-size:11px">{t('i2_pw')}</label>
 			<input

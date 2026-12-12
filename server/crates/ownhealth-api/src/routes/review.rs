@@ -7,7 +7,7 @@
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
-//! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0}
+//! POST /api/review/bulk-accept         {"document_id": uuid, "profile_id": uuid, "item_ids": [uuid], "min_row_conf": 0.0}
 //! ```
 //!
 //! An item on a profile the caller cannot review, whose held values the caller's scopes would not
@@ -859,13 +859,41 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     }
     let doc = changeable_document(&mut tx, principal, document_id, "review", "review on this profile").await?;
     let own = doc.perm.own_only();
-    let items = review::bulk_candidates(&mut tx, document_id, min_row_conf).await?;
+    let conflict = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "review_changed",
+            "The selection changed. Review the rows again.",
+        )
+    };
+    let ids: Vec<Uuid> =
+        serde_json::from_value(body.get("item_ids").cloned().unwrap_or_default()).map_err(|_| conflict())?;
+    if body.get("profile_id") != Some(&json!(profile_id)) {
+        return Err(conflict().into());
+    }
+    // Manual selection has the same eligibility as individual Accept. The
+    // threshold shortcut additionally requires clean checks on every row.
+    let selected = body.get("selected") == Some(&Value::Bool(true));
+    let items: Vec<ReviewItem> = sqlx::query_as(
+        "select * from review_item where id = any($1) and document_id = $2 and profile_id = $3
+         and kind = 'candidate_row' and status = 'open'
+         and ($4 or (reasons = '{}' and coalesce(row_conf, 0) >= $5))
+         order by created_at, id for update",
+    )
+    .bind(&ids)
+    .bind(document_id)
+    .bind(profile_id)
+    .bind(selected)
+    .bind(min_row_conf)
+    .fetch_all(&mut *tx)
+    .await?;
+    if items.len() != ids.len() || items.iter().any(|item| !visible(item, &own)) {
+        return Err(conflict().into());
+    }
     let mut accepted = Vec::new();
     for item in items {
-        if item.profile_id == Some(profile_id) && visible(&item, &own) {
-            review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), None).await?;
-            accepted.push(item.id);
-        }
+        review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), None).await?;
+        accepted.push(item.id);
     }
     let mut a = AuditEvent::new(principal.actor_kind(), "ui", "review_bulk_accept");
     a.actor_id = principal.user_id;

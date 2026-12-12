@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { reviewed } from '#lib/logic/reviewed';
 	// The Inbox screen (v0.2): every configured source with its status, last run and errors; the
 	// quarantine of mail from senders not on the allowlist, with "release" and "release and allow
 	// sender". Held mail is never read, classified or indexed until a person releases it.
@@ -59,13 +60,13 @@
 	let deleting = $state<string | null>(null);
 
 	// `on`: the source card the action belongs to; its result shows there instead of at the top.
-	async function act(fn: () => Promise<unknown>, done?: string, on?: string) {
+	async function act(fn: () => Promise<unknown>, done?: string, on?: string, destination?: string) {
 		busy = true;
 		error = null;
 		notice = null;
 		card = null;
 		try {
-			await withStepUp(fn);
+			await withStepUp(fn, undefined, destination);
 			if (done && on) card = { id: on, notice: done };
 			else if (done) notice = { text: done, tone: 'ok' };
 		} catch (e) {
@@ -98,9 +99,12 @@
 	}
 	// A problem the server names by code reads in the reader's language; any other shows as sent.
 	const problemText = (p: { code: string; message: string }) => (t('fu_qp_' + p.code) !== 'fu_qp_' + p.code ? t('fu_qp_' + p.code) : errText(new Error(p.message)));
-	const release = (q: QuarantineOut, allow: boolean) =>
-		act(async () => {
-			const r = await releaseQuarantined(q.id, { profile_id: target, allow_sender: allow });
+	function release(q: QuarantineOut, allow: boolean) {
+		if (busy || releasing !== q.id || !target) return;
+		const command = reviewed({ profile: target, target: q.id, fields: { profile_id: target, allow_sender: allow } });
+		const destination = profiles.find(p => p.id === command.profile)?.display_name;
+		return act(async () => {
+			const r = await releaseQuarantined(command.target, command.fields);
 			releasing = null;
 			const sender = plain(q.sender);
 			const problems = r.problems ?? [];
@@ -112,7 +116,8 @@
 			}
 			notice = { text: tp(allow ? 'fu_q_released_allowed' : 'fu_q_released', n, { sender }), tone: problems.length ? 'watch' : 'ok' };
 			if (problems.length) notice.lines = [tp('fu_q_released_skipped', problems.length), ...problems.map(problemText)];
-		});
+		}, undefined, undefined, destination);
+	}
 	let secretEl: HTMLElement | undefined = $state();
 	async function copy() {
 		if (!fresh) return;
@@ -284,7 +289,7 @@ Authorization: Bearer {fresh.token.slice(0, 12)}…</pre>
 							<td class="rsn"><span class="pill {why.tone}" title={why.key === 'fu_qr_auth_unchecked' ? t('fu_q_auth_unchecked_d') : undefined}><i aria-hidden="true"></i>{t(why.key)}</span></td>
 							<td class="nw acts-cell" style="text-align:right">
 								{#if q.reason !== 'too_large'}
-									<button class="btn sm" onclick={() => startRelease(q)} aria-expanded={releasing === q.id}>{t('fu_q_release')}</button>
+									<button class="btn sm" disabled={busy} onclick={() => startRelease(q)} aria-expanded={releasing === q.id}>{t('fu_q_release')}</button>
 								{/if}
 								<button class="btn sm no" disabled={busy} onclick={() => (deleting = deleting === q.id ? null : q.id)} aria-expanded={deleting === q.id}>{t('fu_delete')}</button>
 							</td>
@@ -302,15 +307,15 @@ Authorization: Bearer {fresh.token.slice(0, 12)}…</pre>
 						{#if releasing === q.id}
 							<tr class="rel">
 								<td colspan="6">
-									<div class="p2row" use:focusOnOpen={{ oncancel: () => (releasing = null) }}>
+									<div class="p2row" use:focusOnOpen={{ oncancel: busy ? undefined : () => (releasing = null) }}>
 										<span class="muted" style="font-size:12px">{t('fu_q_into')}</span>
-										<select class="p2in" bind:value={target} aria-label={t('fu_f_profile')}>
+										<select class="p2in" disabled={busy} bind:value={target} aria-label={t('fu_f_profile')}>
 											{#each profiles as p (p.id)}<option value={p.id}>{p.display_name}</option>{/each}
 										</select>
 										<!-- The safe choice is the main one: this message only. Allowing the sender reaches every future mail. -->
 										<button class="btn sm pri" disabled={busy || !target} onclick={() => release(q, false)}>{t('fu_q_once')}</button>
 										<button class="btn sm" disabled={busy || !target || q.reason === 'auth_failed'} onclick={() => release(q, true)}>{t('fu_q_allow')}</button>
-										<button class="btn sm" onclick={() => (releasing = null)}>{t('i2_cancel')}</button>
+										<button class="btn sm" disabled={busy} onclick={() => (releasing = null)}>{t('i2_cancel')}</button>
 									</div>
 									{#if q.reason === 'auth_failed'}<div class="dim" style="font-size:11.5px;margin-top:4px">{t(why.key === 'fu_qr_auth_unchecked' ? 'fu_q_auth_unchecked_d' : 'fu_q_auth_no_allow')}</div>{:else}<div class="note" style="margin-top:4px;color:var(--watch)">{t('fu_q_allow_d')}</div>{/if}
 									<div class="note" style="margin-top:4px">{t('fu_q_release_d')}</div>

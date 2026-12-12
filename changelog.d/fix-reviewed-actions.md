@@ -1,0 +1,1 @@
+- Emergency cards require review after a record changes. Bulk approval saves exactly the reviewed selection together. A pinned report stays with its owner, and confirming inbox delivery keeps the chosen destination.

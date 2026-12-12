@@ -95,8 +95,8 @@ export const rejectReview = (id: Uuid, reason: string) => post<{ id: Uuid; statu
 export const reopenReview = (id: Uuid) => post<{ id: Uuid; status: 'open' }>(`/review/${id}/reopen`);
 export const dismissReview = (id: Uuid, reason?: string) =>
 	post<{ id: Uuid; status: 'dismissed' }>(`/review/${id}/dismiss`, reason ? { reason } : undefined);
-export const bulkAccept = (documentId: Uuid, minRowConf: number) =>
-	post<{ accepted: Uuid[] }>('/review/bulk-accept', { document_id: documentId, min_row_conf: minRowConf });
+export const bulkAccept = (body: { profile_id: Uuid; document_id: Uuid; item_ids: Uuid[]; selected: boolean; min_row_conf: number }) =>
+	post<{ accepted: Uuid[] }>('/review/bulk-accept', body);
 
 /** The browser's IANA time zone ('Europe/Madrid'), or '' when it names none. */
 export function browserZone(): string {

@@ -2282,6 +2282,7 @@ export const fr: Table = {
 	ice_revoke_d: "Révoquer cette carte ? Tout accès en ligne prend fin immédiatement. Les copies imprimées et enregistrées montrent toujours le QR hors ligne.",
 	ice_closed: "La carte d'urgence exige l'accès au résumé et aux dossiers de ce profil.",
 	ice_contact: "Saisissez un nom et un numéro de téléphone valide pour chaque contact.",
+	ice_changed: "Les données ont changé. Vérifiez la liste avant de créer la carte.",
 	ice_picks: "La liste des données sensibles disponibles a changé. Vérifiez votre sélection.",
 	ice_full: "Les informations d'urgence sont trop longues pour un code QR de format carte. Décochez quelques données sous Sur la carte et réessayez.",
 	ice_sharing_off: "Le partage en ligne est désactivé sur cette instance.",

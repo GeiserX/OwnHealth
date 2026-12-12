@@ -2282,6 +2282,7 @@ export const it: Table = {
 	ice_revoke_d: "Revocare questa tessera? Ogni accesso online termina subito. Le copie stampate e salvate mostrano ancora il QR offline.",
 	ice_closed: "La tessera di emergenza richiede l'accesso al riepilogo e ai dati clinici di questo profilo.",
 	ice_contact: "Inserisci un nome e un numero di telefono valido per ogni contatto.",
+	ice_changed: "I dati sono cambiati. Controlla l’elenco prima di creare la tessera.",
 	ice_picks: "L'elenco dei dati sensibili disponibili è cambiato. Controlla la tua selezione.",
 	ice_full: "Le informazioni di emergenza sono troppo lunghe per un codice QR formato tessera. Togli la spunta ad alcuni dati in Sulla tessera e riprova.",
 	ice_sharing_off: "La condivisione online è spenta su questa istanza.",

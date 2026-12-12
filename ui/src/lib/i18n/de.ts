@@ -2282,6 +2282,7 @@ export const de: Table = {
 	ice_revoke_d: "Diese Karte widerrufen? Jeder Online-Zugriff endet sofort. Gedruckte und gespeicherte Kopien zeigen den Offline-QR weiterhin.",
 	ice_closed: "Die Notfallkarte braucht Zugriff auf die Zusammenfassung und die Einträge dieses Profils.",
 	ice_contact: "Gib für jeden Kontakt einen Namen und eine gültige Telefonnummer ein.",
+	ice_changed: "Die Einträge haben sich geändert. Prüfe die Liste vor dem Erstellen der Karte.",
 	ice_picks: "Die Liste der verfügbaren sensiblen Einträge hat sich geändert. Prüfe deine Auswahl.",
 	ice_full: "Die Notfallangaben sind zu lang für einen QR-Code in Kartengröße. Wähle unter Auf der Karte einige Einträge ab und versuche es noch einmal.",
 	ice_sharing_off: "Online-Teilen ist auf dieser Instanz aus.",
