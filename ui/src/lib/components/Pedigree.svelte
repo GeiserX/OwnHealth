@@ -88,9 +88,6 @@
 		display_name: string;
 		sex_at_birth: Sex | '';
 		born_year: number | null;
-		/** The stored birth and death dates the form does not edit; they set the oldest onset age. */
-		born_date: string | null;
-		death_date: string | null;
 		deceased: boolean;
 		death_age: number | null;
 		linked_profile: string;
@@ -111,7 +108,7 @@
 	let staleSharedDraft = $state(false);
 	const rels = $derived(catalog?.relationships ?? []);
 	// a new relative starts as a father, so the sex the relationship says is filled before anyone answers
-	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, born_date: null, death_date: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', selectedEdgeId: '', memberEdges: [], initialMemberId: null, addingLink: false, linkSession: { edgeId: null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null }, conditions: [], sensitivity: [] });
+	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', selectedEdgeId: '', memberEdges: [], initialMemberId: null, addingLink: false, linkSession: { edgeId: null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null }, conditions: [], sensitivity: [] });
 	// The relationship says the sex of a father, a sister or a son: the form asks it only for one that
 	// does not (a sibling, a cousin), or when a stored value differs from what the relationship says.
 	// what the row being edited holds, when it keeps its relationship: a stored value the relationship
@@ -155,8 +152,6 @@
 			display_name: m.display_name ?? '',
 			sex_at_birth: m.sex_at_birth ?? '',
 			born_year: m.born_year,
-			born_date: m.born_date ?? null,
-			death_date: m.death_date ?? null,
 			deceased: m.deceased,
 			death_age: m.death_age,
 			linked_profile: m.linked_profile?.slug ?? '',
@@ -294,9 +289,8 @@
 		const k = catalog?.conditions.find((x) => x.kind === kind);
 		return k ? k[lang] : kind;
 	};
-	// the oldest the relative in the form is or was, the top of every onset age
-	// the server's calendar day (UTC), so a birthday today counts as it does there
-	const ageLimit = $derived(draft ? onsetLimit(draft, serverToday()) : null);
+	// Hidden dates belong to the latest saved member, even when its parent link still needs a retry.
+	const ageLimit = $derived(draft ? onsetLimit(draft, serverToday(), editing) : null);
 	// the drawing's short names with their full names, for the legend
 	const abbrs = $derived(ped.data && ped.data.profile.slug === profile.slug ? abbreviations(ped.data.nodes, lang) : []);
 	const condNames = (kind: string) => kindNames(catalog?.conditions.find((x) => x.kind === kind));

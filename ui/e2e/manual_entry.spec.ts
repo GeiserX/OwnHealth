@@ -693,44 +693,46 @@ test('correcting a medication in the Spanish Timeline keeps its on-hold status o
 
 // A diagnosis stored before ends were checked can be active with an end before its start. Correcting
 // it must leave a way out: the end stays editable, and clearing it saves the correction.
-test('a stored active diagnosis with an end before its start can have that end cleared', async ({ page }) => {
-	const before = 'Rinitis sintética invertida';
-	const after = 'Rinitis sintética corregida';
-	const created = await page.request.post('/api/profiles/lucia/records/condition', {
-		data: { text: before, clinical_status: 'active', onset: '2020-02-01' }
-	});
-	expect(created.ok()).toBe(true);
-	const original = (await created.json()) as { id: string };
-	// the row as an older release stored it: the record rules refuse it now, so it is planted with psql
-	const db = process.env.OWNHEALTH_E2E_DB ?? '';
-	execFileSync('docker', [
-		'exec', 'ownhealth-testpg', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', db, '-qAtc',
-		`set session_replication_role = replica; update condition set abatement = '2019-01-01' where id = '${original.id}'`
-	], { encoding: 'utf8' });
-	await page.goto('/timeline?lang=es');
-	const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
-	await card.getByRole('group', { name: 'Qué añadir' }).getByRole('button', { name: 'Diagnóstico' }).click();
-	await card.locator('.p2row', { hasText: before }).getByRole('button', { name: 'Corregir' }).click();
+for (const [action, replacement] of [['cleared', ''], ['corrected', '2020-03-01']] as const) {
+	test(`a stored active diagnosis with an end before its start can have that end ${action}`, async ({ page }) => {
+		const before = `Rinitis sintética invertida ${action}`;
+		const after = `Rinitis sintética corregida ${action}`;
+		const created = await page.request.post('/api/profiles/lucia/records/condition', {
+			data: { text: before, clinical_status: 'active', onset: '2020-02-01' }
+		});
+		expect(created.ok()).toBe(true);
+		const original = (await created.json()) as { id: string };
+		// the row as an older release stored it: the record rules refuse it now, so it is planted with psql
+		const db = process.env.OWNHEALTH_E2E_DB ?? '';
+		execFileSync('docker', [
+			'exec', 'ownhealth-testpg', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', db, '-qAtc',
+			`set session_replication_role = replica; update condition set abatement = '2019-01-01' where id = '${original.id}'`
+		], { encoding: 'utf8' });
+		await page.goto('/timeline?lang=es');
+		const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
+		await card.getByRole('group', { name: 'Qué añadir' }).getByRole('button', { name: 'Diagnóstico' }).click();
+		await card.locator('.p2row', { hasText: before }).getByRole('button', { name: 'Corregir' }).click();
 
-	const dialog = page.getByRole('dialog');
-	const end = dialog.getByLabel('Finalizó el');
-	await expect(end).toHaveValue('2019-01-01');
-	await expect(end).toBeEditable();
-	await dialog.getByLabel('Diagnóstico').fill(after);
-	await dialog.getByLabel('Motivo del cambio').fill('Corrección del nombre');
-	// kept as it is, the end is refused on the field, in the page's language
-	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
-	await expect(dialog.locator('.fv-tip')).toHaveText('Usa una fecha a partir del 2020-02-01.');
-	await expect(end).toHaveAttribute('aria-invalid', 'true');
-	await expect(dialog).toBeVisible();
-	await end.fill('');
-	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
-	await expect(dialog).toBeHidden();
-	await expect(card.getByText(after, { exact: true })).toBeVisible();
-	const res = await page.request.get('/api/profiles/lucia/records/condition');
-	const current = ((await res.json()) as { items: { supersedes: string | null; detail: { text: string; onset: string | null; abatement: string | null } }[] }).items;
-	expect(current.find((c) => c.detail.text === after)).toMatchObject({ supersedes: original.id, detail: { onset: '2020-02-01', abatement: null } });
-});
+		const dialog = page.getByRole('dialog');
+		const end = dialog.getByLabel('Finalizó el');
+		await expect(end).toHaveValue('2019-01-01');
+		await expect(end).toBeEditable();
+		await dialog.getByLabel('Diagnóstico').fill(after);
+		await dialog.getByLabel('Motivo del cambio').fill('Corrección del nombre');
+		// kept as it is, the end is refused on the field, in the page's language
+		await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+		await expect(dialog.locator('.fv-tip')).toHaveText('Usa una fecha a partir del 2020-02-01.');
+		await expect(end).toHaveAttribute('aria-invalid', 'true');
+		await expect(dialog).toBeVisible();
+		await end.fill(replacement);
+		await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+		await expect(dialog).toBeHidden();
+		await expect(card.getByText(after, { exact: true })).toBeVisible();
+		const res = await page.request.get('/api/profiles/lucia/records/condition');
+		const current = ((await res.json()) as { items: { supersedes: string | null; detail: { text: string; onset: string | null; abatement: string | null } }[] }).items;
+		expect(current.find((c) => c.detail.text === after)).toMatchObject({ supersedes: original.id, detail: { onset: '2020-02-01', abatement: replacement || null } });
+	});
+}
 
 // A lab value is corrected or withdrawn from its biomarker table. A correction keeps the time of day
 // the value was drawn (the form names only the day), and a withdrawal needs a reason that says something.

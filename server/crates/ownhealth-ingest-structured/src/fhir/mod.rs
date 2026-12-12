@@ -1625,16 +1625,12 @@ async fn accept_fhir_item(
         );
     }
     let edited = data != received;
+    // Compare both endpoints with the last saved pair, after applying only the supplied edits
+    // (including explicit clears). Only an untouched legacy range may be repaired automatically.
+    let range_edited = ownhealth_core::date_range::fields(kind)
+        .is_some_and(|(start, end)| [start, end].iter().any(|key| data.get(*key) != received.get(*key)));
     let mut record = RecordIn::parse_json(kind, Value::Object(data))?;
-    // An item held before imports dropped an end before the start still holds it: approved, it loses
-    // that end and is flagged as a new import is (mapping::reversed_end_check). An end the reviewer
-    // typed is theirs, and the date-range check below names it.
-    let typed_end = ownhealth_core::date_range::fields(kind).is_some_and(|(_, end)| {
-        edits
-            .and_then(|e| e.get(end))
-            .is_some_and(|v| Some(v) != received.get(end))
-    });
-    let dropped = if typed_end {
+    let dropped = if range_edited {
         None
     } else {
         mapping::reversed_end_check(&mut record)
@@ -1643,10 +1639,7 @@ async fn accept_fhir_item(
     // a visit whose period was edited: the stored resource carries the edited period, so the export
     // never says a date the visit's columns do not
     if let RecordIn::Visit(v) = &mut record
-        && let Some(Value::Object(e)) = edits
-        && ["period_start", "period_end"]
-            .iter()
-            .any(|k| e.contains_key(*k) && e.get(*k) != received.get(*k))
+        && range_edited
     {
         let period = ownhealth_core::fhir::encounter(v)["period"].clone();
         if let Some(Value::Object(resource)) = v.common.fhir.as_mut() {

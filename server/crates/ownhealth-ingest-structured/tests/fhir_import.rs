@@ -2673,13 +2673,32 @@ async fn a_held_record_ending_before_it_starts_is_approved_without_the_end() -> 
     );
     assert!(row["fhir"]["effectivePeriod"].get("end").is_none(), "{}", row["fhir"]);
 
-    // an end the reviewer types before the start is refused, naming both dates
-    let item = held(&mut tx, "synthetic-reversed-typed", "condition", condition).await?;
-    let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
-    let typed = json!({"abatement": "2018-05-05"});
-    let refused = review::accept(&mut attempt, item, reviewer, Some(&typed)).await;
-    attempt.rollback().await?;
-    assert!(matches!(refused, Err(Error::DateRange { .. })), "{refused:?}");
+    // Review and the forms use the same edit cases. A null expected pair means refusal.
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../../../../fixtures/date-range-edits.json"))?;
+    for case in cases {
+        let mut held_record = condition.clone();
+        held_record["onset"] = case["saved"][0].clone();
+        held_record["abatement"] = case["saved"][1].clone();
+        held_record["fhir"]["id"] = json!("synthetic-range-edit");
+        held_record["fhir"]["onsetDateTime"] = case["saved"][0].clone();
+        held_record["fhir"]["abatementDateTime"] = case["saved"][1].clone();
+        let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
+        let item = held(&mut attempt, "synthetic-range-edit", "condition", held_record).await?;
+        let result = review::accept(&mut attempt, item, reviewer, Some(&case["edit"])).await;
+        if case["expected"].is_null() {
+            assert!(matches!(result, Err(Error::DateRange { .. })), "{case}: {result:?}");
+        } else {
+            let accepted = result?;
+            let [id] = accepted.as_slice() else {
+                anyhow::bail!("{case}: expected one condition, got {accepted:?}");
+            };
+            let row = ownhealth_core::records::get_record(&mut attempt, "condition", *id)
+                .await?
+                .expect("the condition");
+            assert_eq!(json!([row["onset"], row["abatement"]]), case["expected"], "{case}");
+        }
+        attempt.rollback().await?;
+    }
     Ok(())
 }
 

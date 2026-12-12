@@ -7,6 +7,7 @@
 // square male, circle female, diamond unknown, a slash for deceased, a fill when a condition is
 // recorded, an arrow at the proband).
 import type { Pedigree, PedigreeNode, Sex } from '#lib/api/family';
+import { rangeAfterEdit } from './date_range.ts';
 import { LANGS, type Lang } from '../i18n/langs.ts';
 
 export const SLOT_PX = 10;
@@ -147,6 +148,8 @@ export function serverToday(now = new Date()): string {
 /** The highest age at onset the server takes for anyone (ownhealth-core family.rs). */
 export const ONSET_MAX = 130;
 
+type VitalDates = { born_date?: string | null; death_date?: string | null };
+
 /**
  * The oldest a relative is or was, so no condition starts later in life: the age at death, else the
  * whole years from the earliest birth day (the stored birth date while the birth year still matches
@@ -155,14 +158,19 @@ export const ONSET_MAX = 130;
  * family.rs, `age_limit`).
  */
 export function onsetLimit(
-	m: { born_year?: number | null; born_date?: string | null; deceased?: boolean; death_age?: number | null; death_date?: string | null },
-	today: string
+	m: VitalDates & { born_year?: number | null; deceased?: boolean; death_age?: number | null },
+	today: string,
+	saved: VitalDates | null = m
 ): number | null {
 	if (m.deceased && m.death_age != null) return Math.min(m.death_age, ONSET_MAX);
 	if (m.born_year == null) return null;
-	const stored = m.born_date && m.born_date.startsWith(String(m.born_year).padStart(4, '0')) ? dayOf(m.born_date, false) : null;
-	const born = stored ?? `${String(m.born_year).padStart(4, '0')}-01-01`;
-	const died = m.deceased && m.death_date ? dayOf(m.death_date, true) : null;
+	const year = String(m.born_year).padStart(4, '0');
+	const dates = rangeAfterEdit(
+		{ start: saved?.born_date, end: saved?.death_date },
+		{ start: saved?.born_date?.startsWith(year) ? undefined : year, end: m.deceased ? undefined : null }
+	);
+	const born = (dates.start && dayOf(dates.start, false)) || `${year}-01-01`;
+	const died = dates.end ? dayOf(dates.end, true) : null;
 	const years = yearsSince(born, died && died < today ? died : today);
 	return years == null ? null : Math.min(years, ONSET_MAX);
 }

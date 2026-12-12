@@ -20,6 +20,17 @@ export function rangeFields(kind: string): { start: string; end: string } | null
 	return r ? { start: r[1], end: r[2] } : null;
 }
 
+type DatePair<T> = { start?: T; end?: T };
+
+/** Apply a correction to the latest committed pair. An omitted endpoint stays as saved, an
+ * explicit null clears it. Validate the resulting pair together, as FHIR review does. */
+export function rangeAfterEdit<T>(saved: DatePair<T>, edits: DatePair<T>) {
+	return {
+		start: edits.start === undefined ? saved.start : edits.start,
+		end: edits.end === undefined ? saved.end : edits.end
+	};
+}
+
 /** A day ('2020-02-01'), a local time ('2020-02-01T10:00') or a time with an offset, as a number to
  * compare; null when empty or unreadable. A day compares as its own start, so the same day is fine. */
 function instant(v: unknown): number | null {

@@ -174,6 +174,17 @@ test('a diagnosis can be resolved with no end date, and an Active choice clears 
 	assert.equal(recordBody('condition', { text: 'Bronchitis' }, today).clinical_status, 'active', 'no choice: active, as before');
 });
 
+test('an active diagnosis can keep, correct or clear its stored end while an Active choice clears it', () => {
+	const stored = { clinical_status: 'active', onset: '2020-02-01', abatement: '2019-01-01' };
+	const fields = fieldsOf('condition', stored);
+	assert.equal(recordBody('condition', fields, today, stored).abatement, stored.abatement);
+	fields.abatement = '2020-03-01';
+	assert.equal(recordBody('condition', fields, today, stored).abatement, '2020-03-01');
+	assert.equal(recordBody('condition', fields, today, { ...stored, clinical_status: 'resolved' }).abatement, null);
+	fields.abatement = '';
+	assert.equal(recordBody('condition', fields, today, stored).abatement, null);
+});
+
 test('a diagnosis typed by hand says whether a doctor confirmed it; a stored status the form does not offer is kept', () => {
 	assert.equal(recordBody('condition', { text: 'Asthma', verification_choice: 'confirmed' }, today).verification_status, 'confirmed');
 	assert.equal(recordBody('condition', { text: 'Asthma', verification_choice: 'provisional' }, today).verification_status, 'provisional');

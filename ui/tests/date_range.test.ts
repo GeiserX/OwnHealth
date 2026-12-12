@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { RANGES, endBeforeStart, endMin, rangeError, rangeFields } from '../src/lib/logic/date_range.ts';
+import { recordBody, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 test('the forms list the same record kinds and fields as the server', () => {
@@ -27,6 +28,16 @@ test('an end before the start is caught, the same day and unknown dates are fine
 	assert.ok(endBeforeStart('2026-05-12', '2026-05-11T23:30:00Z'));
 	assert.equal(endMin('2020-02-01'), '2020-02-01');
 	assert.equal(endMin(''), undefined);
+});
+
+test('partial date edits and explicit clears agree with import review', () => {
+	const cases: { saved: [string, string]; edit: Fields; expected: [string, string | null] | null }[] =
+		JSON.parse(readFileSync(new URL('../../fixtures/date-range-edits.json', import.meta.url), 'utf8'));
+	for (const { saved, edit, expected } of cases) {
+		const stored = { onset: saved[0], abatement: saved[1], clinical_status: 'active' };
+		const body = recordBody('condition', { clinical_status: 'active', ...edit }, '2026-12-11', stored);
+		assert.deepEqual(rangeError('condition', body) ? null : [body.onset, body.abatement], expected, JSON.stringify(edit));
+	}
 });
 
 test('the date range error is said in every language', () => {

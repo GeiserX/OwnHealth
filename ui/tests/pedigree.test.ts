@@ -889,6 +889,14 @@ test('an onset age above the relative\'s age is caught before saving', () => {
 	assert.equal(onsetTooOld([{ onset_age: 99 }], null), null);
 });
 
+test('a link retry uses both hidden dates from the latest saved member', () => {
+	const today = '2026-12-11';
+	const draft = { born_year: 1958, deceased: true };
+	assert.equal(onsetLimit(draft, today, { born_date: '1958-12-20', death_date: '2020-01-10' }), 61);
+	assert.equal(onsetLimit(draft, today, { born_date: '1960', death_date: null }), 68);
+	assert.equal(onsetLimit(draft, today, { born_date: '1958', death_date: '2022' }), 64);
+});
+
 // The form counts the relative's age on the server's calendar day (UTC): at 02:00 UTC on 11 December a
 // browser in UTC-8 still has the 10th, yet a father born on 11 December 1958 is 68 on the server.
 // A relative born long ago still has the server's absolute onset bound of 130.
