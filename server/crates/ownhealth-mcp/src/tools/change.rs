@@ -464,6 +464,32 @@ pub(crate) async fn review_record_sources_visible(
     let Some(access) = RecordSourceAccess::from_payload(payload)? else {
         return Ok(true);
     };
+    // A pending add has no parent row yet. Its pinned course can acquire a
+    // sensitive successor while it waits for review.
+    if !perm.may_read_sensitive("read:records")
+        && let Some(spec) = payload
+            .pointer("/draft/record_kind")
+            .and_then(Value::as_str)
+            .and_then(ownhealth_core::health_log::kind)
+    {
+        for (_, target) in spec.links() {
+            let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "select id from {} where profile_id = $1 and src_id = any($2)",
+                target.table
+            )))
+            .bind(perm.profile.id)
+            .bind(&access.sources)
+            .fetch_all(&mut *conn)
+            .await?;
+            if ownhealth_core::health_log::visible_links(conn, target, perm.profile.id, &ids, false)
+                .await?
+                .len()
+                != ids.len()
+            {
+                return Ok(false);
+            }
+        }
+    }
     Ok(crate::gate::hidden_record_sources(conn, perm, &access.sources)
         .await?
         .is_empty())

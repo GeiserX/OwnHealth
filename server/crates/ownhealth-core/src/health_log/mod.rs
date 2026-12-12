@@ -18,6 +18,8 @@
 //!   version, so they share its lifecycle and labels.
 
 pub mod kinds;
+mod links;
+pub use links::LinkField;
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde_json::{Map, Number, Value, json};
@@ -154,10 +156,7 @@ impl KindSpec {
     }
 
     pub fn links(&self) -> impl Iterator<Item = (&'static str, LinkTarget)> + '_ {
-        self.fields.iter().filter_map(|f| match f.ty {
-            Ty::Link(target) => Some((f.name, target)),
-            _ => None,
-        })
+        self.link_fields().into_iter().map(|f| (f.name, f.target))
     }
 
     pub fn required(&self) -> Vec<&'static str> {
@@ -442,8 +441,10 @@ pub fn normalize(
     // A changed link must not carry over the old target's name. Leave it empty for
     // insert to copy from the new target after checking visibility.
     if let Some(previous) = previous {
-        for (name, target) in spec.links() {
-            if let Some((_, to)) = target.copy
+        for field in spec.fields {
+            let name = field.name;
+            if let Ty::Link(target) = field.ty
+                && let Some((_, to)) = target.copy
                 && !raw.contains_key(to)
                 && let Some(id) = link_id(&fields, name)
                 && Some(id) != link_id(previous, name)
@@ -518,13 +519,17 @@ async fn linked_row(
     must_be_visible: bool,
     include_sensitive: bool,
 ) -> Result<Map<String, Value>> {
+    let labels = links::successor_labels(target, "t", "pinned.id = t.id");
     let row: Option<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "select to_jsonb(t.*) from {} t where t.id = $1 and t.profile_id = $2 \
-         and t.status in ('current', 'superseded') and ($3 or cardinality(t.sensitivity) = 0)",
+        "select to_jsonb(t.*) || jsonb_build_object('sensitivity', {labels}) from {} t
+         where t.id = $1 and t.profile_id = $2
+         and (t.status in ('current', 'superseded') or (not $3 and t.status = 'retracted'))
+         and ($4 or cardinality({labels}) = 0)",
         target.table
     )))
     .bind(id)
     .bind(profile_id)
+    .bind(must_be_visible)
     .bind(include_sensitive || !must_be_visible)
     .fetch_optional(conn)
     .await?;
@@ -532,6 +537,49 @@ async fn linked_row(
         Some(Value::Object(row)) => Ok(row),
         _ => Err(invalid(field, "unknown or unavailable record")),
     }
+}
+
+/// Check normalized links and fill their copied values before either queuing or committing.
+/// A patch replaces an Items array as a whole. A retained id at the same path is still historical.
+pub async fn resolve_links(
+    conn: &mut PgConnection,
+    spec: &KindSpec,
+    profile_id: Uuid,
+    fields: &mut Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+    include_sensitive: bool,
+) -> Result<Vec<String>> {
+    let mut labels = Vec::new();
+    for link in spec.link_fields() {
+        let kept: std::collections::HashSet<_> = previous.into_iter().flat_map(|p| link.ids(p)).collect();
+        for item in link.containers_mut(fields) {
+            let Some(id) = link_id(item, link.name) else { continue };
+            let row = linked_row(
+                conn,
+                link.name,
+                link.target,
+                profile_id,
+                id,
+                !kept.contains(&id),
+                include_sensitive,
+            )
+            .await?;
+            labels.extend(row_labels(&row));
+            if let Some((from, to)) = link.target.copy
+                && item.get(to).is_none_or(Value::is_null)
+                && let Some(text) = row.get(from)
+            {
+                let destination = link
+                    .siblings
+                    .iter()
+                    .find(|f| f.name == to)
+                    .ok_or_else(|| invalid(to, "unknown copy destination"))?;
+                let value = normalize_value(destination, text)?.ok_or_else(|| invalid(to, "required"))?;
+                item.insert(to.into(), value);
+            }
+        }
+    }
+    Ok(labels)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -554,23 +602,9 @@ async fn insert(
             labels.push((*label).to_string());
         }
     }
-    for (name, target) in spec.links() {
-        let Some(id) = link_id(&fields, name) else { continue };
-        let kept = previous.and_then(|p| link_id(p, name)) == Some(id);
-        let row = linked_row(&mut *conn, name, target, profile_id, id, !kept, opts.include_sensitive).await?;
-        for label in row_labels(&row) {
-            if !labels.contains(&label) {
-                labels.push(label);
-            }
-        }
-        if let Some((from, to)) = target.copy
-            && fields.get(to).is_none_or(Value::is_null)
-            && let Some(Value::String(text)) = row.get(from)
-        {
-            fields.insert(to.into(), Value::String(text.clone()));
-        }
-    }
+    labels.extend(resolve_links(conn, spec, profile_id, &mut fields, previous, opts.include_sensitive).await?);
     labels.sort();
+    labels.dedup();
     let when = spec
         .when_fields
         .iter()
@@ -591,8 +625,9 @@ async fn insert(
     let list = cols.join(", ");
     let from_record: Vec<String> = cols.iter().map(|c| format!("r.{c}")).collect();
     let sql = format!(
-        "insert into {table} (profile_id, {list}, effective_at, src_id, accepted_by, status, supersedes, sensitivity, fhir) \
-         select $1, {from}, $3, $4, $5, 'current', $6, $7, $8 \
+        "insert into {table} (profile_id, {list}, effective_at, src_id, accepted_by, status, supersedes, sensitivity, fhir, recorded_at) \
+         select $1, {from}, $3, $4, $5, 'current', $6, $7, $8, \
+         coalesce((select superseded_at from {table} where id = $6), now()) \
          from jsonb_populate_record(null::{table}, $2) r returning id",
         table = spec.table,
         from = from_record.join(", "),
@@ -710,9 +745,10 @@ pub async fn get(
     include_sensitive: bool,
 ) -> Result<Option<Map<String, Value>>> {
     let sql = format!(
-        "select to_jsonb(t.*) from {} t where t.id = $1 and t.profile_id = $2 \
-         and ($3 or cardinality(t.sensitivity) = 0)",
-        spec.table
+        "select {} from {} t where t.id = $1 and t.profile_id = $2 and ($3 or cardinality({}) = 0)",
+        spec.row_sql("t"),
+        spec.table,
+        spec.sensitivity_sql("t")
     );
     let found: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(sql))
         .bind(id)
@@ -734,11 +770,13 @@ pub async fn list(
 ) -> Result<Vec<Map<String, Value>>> {
     let predicate = view.predicate("$2");
     let sql = format!(
-        "select to_jsonb(t.*) || jsonb_build_object('when', {when}) from {table} t \
-         where profile_id = $1 and {predicate} and ($3 or cardinality(sensitivity) = 0) \
+        "select {row} from {table} t \
+         where profile_id = $1 and {predicate} and ($3 or cardinality({labels}) = 0) \
          order by {when} desc, id",
         table = spec.table,
         when = spec.when_sql(),
+        row = spec.row_sql("t"),
+        labels = spec.sensitivity_sql("t"),
     );
     let found: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(sql))
         .bind(profile_id)
@@ -758,7 +796,6 @@ pub async fn list(
             row.insert("status_reason".into(), Value::Null);
             row.insert("superseded_at".into(), Value::Null);
         }
-        row.shift_remove("when");
     }
     Ok(found)
 }
@@ -775,8 +812,9 @@ pub async fn visible_links(
         return Ok(Default::default());
     }
     let found: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "select id from {} where profile_id = $1 and id = any($2) and ($3 or cardinality(sensitivity) = 0)",
-        target.table
+        "select id from {} t where profile_id = $1 and id = any($2) and ($3 or cardinality({}) = 0)",
+        target.table,
+        links::successor_labels(target, "t", "pinned.id = t.id")
     )))
     .bind(profile_id)
     .bind(ids)
@@ -786,13 +824,38 @@ pub async fn visible_links(
     Ok(found.into_iter().collect())
 }
 
-/// Every version of one record, oldest first.
-pub async fn history(conn: &mut PgConnection, spec: &KindSpec, id: Uuid) -> Result<Vec<Map<String, Value>>> {
-    Ok(lifecycle::history(conn, spec.table, id)
-        .await?
-        .into_iter()
-        .map(|row| stored_fields(spec, row))
-        .collect())
+/// Visible approved versions, oldest first. A hidden anchor cannot reveal a related id.
+pub async fn history(
+    conn: &mut PgConnection,
+    spec: &KindSpec,
+    profile_id: Uuid,
+    id: Uuid,
+    include_sensitive: bool,
+) -> Result<Vec<Map<String, Value>>> {
+    let sql = format!(
+        "with recursive anchor as (
+            select t.id, t.supersedes, 0 as pos from {table} t where t.id = $1 and t.profile_id = $2
+            and t.status <> 'provisional' and ($3 or cardinality({labels}) = 0)
+        ), older as (
+            select * from anchor union all
+            select t.id, t.supersedes, o.pos - 1 from {table} t join older o on t.id = o.supersedes
+            where t.profile_id = $2
+        ), newer as (
+            select * from anchor union all
+            select t.id, t.supersedes, n.pos + 1 from {table} t join newer n on t.supersedes = n.id
+            where t.profile_id = $2
+        )
+        select {row} from {table} t join (select * from older union all select * from newer where pos > 0) c on t.id = c.id
+        where t.status <> 'provisional' and ($3 or cardinality({labels}) = 0) order by c.pos",
+        table = spec.table, labels = spec.sensitivity_sql("t"), row = spec.row_sql("t")
+    );
+    let values = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(id)
+        .bind(profile_id)
+        .bind(include_sensitive)
+        .fetch_all(conn)
+        .await?;
+    Ok(objects(spec, values))
 }
 
 /// The FHIR resource of a stored version: the kind's mapping plus the shared metadata (id, the

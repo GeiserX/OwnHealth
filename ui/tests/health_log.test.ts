@@ -7,7 +7,7 @@ import { dict } from '../src/lib/i18n/dict.ts';
 import { fr } from '../src/lib/i18n/fr.ts';
 import { it } from '../src/lib/i18n/it.ts';
 import { pt } from '../src/lib/i18n/pt.ts';
-import { KINDS, body, errorField, fieldKey, isDay, kindUi, localTime, missing, optionKey, reviewFields, when } from '../src/routes/health-log/kinds.ts';
+import { KINDS, InvalidLocalTime, amount, body, courseLabel, instant, errorField, fieldKey, isDay, kindUi, localTime, missing, optionKey, reviewFields, when } from '../src/routes/health-log/kinds.ts';
 
 const dose = kindUi('dose_event')!;
 
@@ -101,6 +101,36 @@ test('the import review shows the proposed dose without raw source content or lo
 		{ name: 'dose_state', value: 'skipped' }
 	]);
 	assert.equal(reviewFields({ ...payload, projection: 'record' }), null);
+});
+
+test('dose amounts retain fractional precision in the display locale', () => {
+	assert.equal(amount(0.001, 'en-US'), '0.001');
+	assert.equal(amount(0.125, 'es-ES'), '0,125');
+});
+
+test('nonexistent times fail and an unchanged ambiguous time keeps its instant', () => {
+	const original = process.env.TZ;
+	try {
+		process.env.TZ = 'Europe/Madrid';
+		assert.throws(() => instant('2026-03-29T02:30', null), InvalidLocalTime);
+		assert.equal(instant('2026-03-29T01:30', null), '2026-03-29T00:30:00.000Z');
+		const saved = '2026-10-25T01:30:24Z';
+		assert.equal(instant('2026-10-25T02:30', saved), saved);
+	} finally {
+		if (original === undefined) delete process.env.TZ;
+		else process.env.TZ = original;
+	}
+});
+
+test('same-strength courses show the plan, version status and date', () => {
+	const course = {
+		...stored, kind: 'medication' as const, title: 'Synthetic 400 mg',
+		detail: { dose_text: '1 tablet', started: '2026-03-02' }
+	};
+	const old = courseLabel(course, 'Replaced', 'en-US');
+	const current = courseLabel({ ...course, detail: { dose_text: '2 tablets' } }, 'Current', 'en-US');
+	assert.match(old, /1 tablet · 2026-03-02 · Replaced · .*2030/);
+	assert.match(current, /2 tablets · Current · .*2030/);
 });
 
 const device = kindUi('device_use')!;

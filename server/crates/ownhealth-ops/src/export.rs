@@ -397,10 +397,23 @@ pub async fn export_profile<W: Write + Seek>(
     );
     for table in &fhir_tables {
         let log_kind = health_log::kind_for_table(table);
-        let q = if log_kind.is_some() {
+        let q = if let Some(spec) = log_kind {
             // Render every version from its columns. The raw file also keeps the received FHIR.
+            let mut row = spec.row_sql("t");
+            // Replace only the FHIR projection's links, with the id the linked resource has in this
+            // export (a course's MedicationStatement, a device's Procedure). The raw row pins the
+            // local version. Table and field names come from the static kind registry.
+            for (name, target) in spec.links() {
+                if spec.field(name).is_some() && fhir_tables.iter().any(|t| t == target.table) {
+                    row.push_str(&format!(
+                        " || jsonb_build_object('{name}', (select coalesce(l.fhir->>'id', l.id::text) \
+                         from {table} l where l.id = t.{name} and l.profile_id = t.profile_id))",
+                        table = quote(target.table),
+                    ));
+                }
+            }
             format!(
-                "select id::text, to_jsonb(t.*), status, src_id, null::jsonb, null::uuid, null::jsonb from {} t where profile_id = $1 order by id",
+                "select id::text, {row}, status, src_id, null::jsonb, null::uuid, null::jsonb from {} t where profile_id = $1 order by id",
                 quote(table)
             )
         } else if table == family::TABLE {
@@ -682,7 +695,8 @@ pub async fn export_profile<W: Write + Seek>(
         w.touch(&path);
         // `t.*`, not `t`: in a table with a column named t (wearable_sample, wearable_rollup,
         // vendor_score), `to_jsonb(t)` reads that column and each line would be a bare timestamp
-        let q = format!("select to_jsonb(t.*) from {} t where profile_id = $1", quote(table));
+        let row = health_log::kind_for_table(table).map_or_else(|| "to_jsonb(t.*)".into(), |spec| spec.row_sql("t"));
+        let q = format!("select {row} from {} t where profile_id = $1", quote(table));
         let mut rows = sqlx::query_scalar::<_, Value>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);

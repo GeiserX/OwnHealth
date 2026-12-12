@@ -6,8 +6,6 @@
 //! `propose_change`, and a person reviews). A correction is a patch: a field it omits keeps its
 //! value, a field set to `null` is cleared, and the labels carry over unless it names new ones.
 
-use std::collections::{HashMap, HashSet};
-
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -215,18 +213,26 @@ pub async fn records_out(
     rows: &[Map<String, Value>],
 ) -> Result<Vec<Value>, ApiError> {
     let sensitive = perm.may_read_sensitive("read:records");
-    let mut visible: HashMap<&str, HashSet<Uuid>> = HashMap::new();
-    for (name, target) in spec.links() {
-        let ids: Vec<Uuid> = rows
-            .iter()
-            .filter_map(|r| r.get(name).and_then(Value::as_str))
-            .filter_map(|s| Uuid::parse_str(s).ok())
-            .collect();
-        let ids = if perm.has("read:records") { ids } else { Vec::new() };
-        visible.insert(
-            name,
-            log::visible_links(conn, target, perm.profile.id, &ids, sensitive).await?,
-        );
+    let mut rows = rows.to_vec();
+    for link in spec.link_fields() {
+        let ids: Vec<_> = rows.iter().flat_map(|r| link.ids(r)).collect();
+        let visible = if perm.has("read:records") {
+            log::visible_links(conn, link.target, perm.profile.id, &ids, sensitive).await?
+        } else {
+            Default::default()
+        };
+        for row in &mut rows {
+            for item in link.containers_mut(row) {
+                if let Some(value) = item.get_mut(link.name)
+                    && !value
+                        .as_str()
+                        .and_then(|s| s.parse::<Uuid>().ok())
+                        .is_some_and(|id| visible.contains(&id))
+                {
+                    *value = Value::Null;
+                }
+            }
+        }
     }
     Ok(rows
         .iter()
@@ -236,16 +242,7 @@ pub async fn records_out(
             out.insert("id".into(), field("id"));
             out.insert("kind".into(), json!(spec.kind));
             for f in spec.fields {
-                let value = match visible.get(f.name) {
-                    Some(ids) => row
-                        .get(f.name)
-                        .and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                        .filter(|id| ids.contains(id))
-                        .map_or(Value::Null, |id| json!(id)),
-                    None => field(f.name),
-                };
-                out.insert(f.name.into(), value);
+                out.insert(f.name.into(), field(f.name));
             }
             for k in [
                 "effective_at",
@@ -266,9 +263,15 @@ pub async fn records_out(
 }
 
 async fn one_out(conn: &mut PgConnection, spec: Spec, perm: &Permission, id: Uuid) -> Result<Value, ApiError> {
-    let row = log::get(&mut *conn, spec, perm.profile.id, id, true)
-        .await?
-        .ok_or_else(|| unknown(spec))?;
+    let row = log::get(
+        &mut *conn,
+        spec,
+        perm.profile.id,
+        id,
+        perm.may_read_sensitive("read:records"),
+    )
+    .await?
+    .ok_or_else(|| unknown(spec))?;
     Ok(records_out(conn, spec, perm, &[row])
         .await?
         .pop()
@@ -355,7 +358,12 @@ async fn correct(
         .ok_or_else(|| unknown(spec))?;
     // Decided from the permission and the request alone, so the refusal says nothing about
     // whether the previous version had a link the writer cannot see.
-    if !sensitive && spec.links().any(|(name, _)| body.fields.contains_key(name)) {
+    if !sensitive
+        && spec
+            .link_fields()
+            .iter()
+            .any(|link| body.fields.contains_key(link.root()))
+    {
         return Err(link_read_only());
     }
     check_labels(spec, body.labels.as_deref(), &perm)?;

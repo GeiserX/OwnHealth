@@ -1257,6 +1257,58 @@ async fn profile_export_writes_doses_as_medication_administration_and_raw_rows()
 }
 
 #[tokio::test]
+async fn exported_dose_references_the_issuer_course_id_and_inherits_live_labels() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let f = create_rivera_family(&mut tx, "Rivera (imported course)").await?;
+    let pid = f.profile("alex");
+    let src = SrcRef::New(SrcIn::manual(Some(f.user("alex"))));
+    let med = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid, "name":"Synthetic course",
+        "fhir":{"resourceType":"MedicationStatement","id":"issuer-course","status":"active"}}),
+    )?;
+    let course = add_record(&mut tx, &med, &src, RecordOptions::new("import")).await?.id;
+    let raw = json!({"course_id":course,"dose_state":"taken","occurred_at":"2026-03-02T08:00:00Z"});
+    log::add(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        raw.as_object().expect("dose"),
+        &[],
+        &src,
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    let private = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid,"name":"Synthetic course","sensitivity":["mental_health"]}),
+    )?;
+    supersede_record(&mut tx, course, &private, &src, "person", "label").await?;
+    tx.commit().await?;
+    let mut c = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let meds = ndjson(&read(&mut zip, "fhir/MedicationStatement.ndjson")?)?;
+    assert!(meds.iter().any(|m| m["id"] == "issuer-course"));
+    let doses = ndjson(&read(&mut zip, "fhir/MedicationAdministration.ndjson")?)?;
+    assert_eq!(
+        doses[0]["supportingInformation"][0]["reference"],
+        "MedicationStatement/issuer-course"
+    );
+    assert_eq!(log::fhir_labels(&doses[0]), ["mental_health"]);
+    let raw = ndjson(&read(&mut zip, "ownhealth/dose_event.ndjson")?)?;
+    assert_eq!(raw[0]["course_id"], json!(course));
+    assert_eq!(raw[0]["sensitivity"], json!(["mental_health"]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn profile_export_writes_devices_as_device_with_patient_and_raw_rows() -> R {
     use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
 
@@ -1271,8 +1323,20 @@ async fn profile_export_writes_devices_as_device_with_patient_and_raw_rows() -> 
         ..SrcIn::manual(Some(family.user("alex")))
     });
     let opts = WriteOptions::new("person", false);
+    let procedure = ownhealth_core::records::RecordIn::from_json(
+        "procedure",
+        json!({"profile_id": pid, "text": "Synthetic pump placement", "performed": "2025-02-01"}),
+    )?;
+    let placement = ownhealth_core::records::add_record(
+        &mut tx,
+        &procedure,
+        &src,
+        ownhealth_core::records::RecordOptions::new("person"),
+    )
+    .await?
+    .id;
     let device = json!({"device_type": "Insulin pump", "model": "SP-2", "identifier": "SN-1",
-                        "placed_on": "2025-02-01"});
+                        "placed_on": "2025-02-01", "placement_procedure_id": placement});
     let first = log::add(
         &mut tx,
         kinds::DEVICE_USE,
@@ -1305,6 +1369,14 @@ async fn profile_export_writes_devices_as_device_with_patient_and_raw_rows() -> 
     assert_eq!(manifest["counts"]["ownhealth/device_use"], 2, "{manifest}");
     let raw = ndjson(&read(&mut zip, "ownhealth/device_use.ndjson")?)?;
     assert!(raw.iter().all(|r| r["identifier"] == "SN-1"));
+    assert!(
+        raw.iter().all(|r| r["placement_procedure_id"] == json!(placement)),
+        "the raw row keeps the local link"
+    );
+    let procedures: Vec<String> = ndjson(&read(&mut zip, "fhir/Procedure.ndjson")?)?
+        .iter()
+        .filter_map(|p| p["id"].as_str().map(|id| format!("Procedure/{id}")))
+        .collect();
     let fhir = ndjson(&read(&mut zip, "fhir/Device.ndjson")?)?;
     assert_eq!(fhir.len(), 2, "every version, tagged with its lifecycle");
     for resource in &fhir {
@@ -1317,6 +1389,19 @@ async fn profile_export_writes_devices_as_device_with_patient_and_raw_rows() -> 
         );
         assert!(resource.get("subject").is_none());
         assert_eq!(resource["identifier"][0]["value"], "SN-1");
+        let placed_by = resource["extension"]
+            .as_array()
+            .and_then(|e| {
+                e.iter()
+                    .find(|x| x["url"] == "urn:ownhealth:fhir:device-placement-procedure")
+            })
+            .and_then(|x| x["valueReference"]["reference"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            procedures.contains(&placed_by),
+            "the placement points at a Procedure in this export: {placed_by} not in {procedures:?}"
+        );
     }
     let current = fhir
         .iter()

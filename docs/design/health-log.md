@@ -6,9 +6,9 @@ A health log record is one thing that happened to a person at a time: a dose tak
 
 - **Versions, never edits.** A record is never changed in place. A correction writes a new version that points at the one it replaces; the old version stays in history with the reason. A retraction keeps the record and the reason, marked retracted. The database refuses a direct edit of a stored row.
 - **A correction is a patch.** It names only the fields that change. A field it leaves out keeps its value; a field it sets to `null` is cleared. This means a writer who cannot see a linked record never clears that link by accident.
-- **Links point at one version.** A dose links the medication course version it was taken under. When the course changes later, the dose still says what was planned at the time.
+- **Links point at one version.** A dose links the medication course version it was taken under. When the course changes later, the dose still says what was planned at the time. Corrections may retain the original link even after the course is retracted.
 - **Links stay inside one profile and must be visible.** A new link must point at a current or earlier version of a record in the same profile that the writer can see.
-- **Labels only grow through links.** A record carries its own sensitivity labels plus every label of the records it links. A reader without `read:sensitive` never sees a record with a label, and never sees the link to a labelled record.
+- **Labels only grow through links.** A record carries its own sensitivity labels plus the labels of linked versions. Each read also checks the latest version in each linked chain, including for historical entries and child items. A reader without `read:sensitive` never sees a record with a label, and never sees the link to a labelled record.
 - **Three ways in, the same checks.** The web page, the REST API and an assistant over MCP all go through the same write, so they refuse the same input with the same message. An error names the field and, for a choice, the allowed values.
 
 | Way in | How |
@@ -35,7 +35,7 @@ One dose of a medicine or supplement: taken, skipped on purpose, or not known. A
 
 A dose needs a course or a medicine name, and a due time or a taken time. Logging a dose never changes the course, the medication list or the drug check.
 
-FHIR: `MedicationAdministration`. `status` is `completed`, `not-done` or `unknown`; `effectiveDateTime` is the taken time (the due time for a dose not taken); the due time also travels in the extension `urn:ownhealth:fhir:scheduled-at`; the skip reason is `statusReason`, the reason for a dose taken is `reasonCode`; `dosage.dose` holds the amount; `supportingInformation` points at the `MedicationStatement` of the course. An imported administration marked `entered-in-error` is not stored.
+FHIR: `MedicationAdministration`. `status` is `completed`, `not-done` or `unknown`; `effectiveDateTime` is the taken time (the due time for a dose not taken); the due time also travels in the extension `urn:ownhealth:fhir:scheduled-at`. For skipped and unknown doses an explicit occurrence travels in `urn:ownhealth:fhir:occurred-at`. The skip reason is `statusReason`, the reason for a dose taken is `reasonCode`; `dosage.dose` holds the amount; `supportingInformation` points at the `MedicationStatement` of the course. An imported administration marked `entered-in-error` is not stored.
 
 ## Devices: `device_use`
 
