@@ -140,3 +140,26 @@ test('40 and 47 the first-run date has a full row and a visible boundary on a na
 	await page.locator('.su-row').evaluate(el=>{el.style.fontSize='200%';});
 	expect(await page.locator('.su-row').evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
 });
+
+test('26 the chosen invitation language follows enrollment through the first signed-in page', async ({page, browser, baseURL}) => {
+	await page.goto('/family?lang=en');
+	await page.getByRole('button',{name:'Invite member',exact:true}).click();
+	const form=page.locator('form[aria-labelledby=fm-inv-h]');
+	await form.locator('input[autocomplete=off]').fill('Example Invitee');
+	await form.locator('select').first().selectOption('es');
+	await form.getByRole('button',{name:'Create invite'}).click();
+	const link=new URL((await page.getByTestId('invite-url').innerText()).trim());
+	expect(link.searchParams.get('lang')).toBe('es');
+	const guest=await browser.newContext({baseURL,locale:'fr-FR'});
+	try {
+		const enroll=await guest.newPage();
+		await enroll.goto(link.pathname+link.search);
+		await expect(enroll.locator('html')).toHaveAttribute('lang','es');
+		await enroll.locator('input[autocomplete=new-password]').fill('example-password-1234');
+		await enroll.locator('form button[type=submit]').click();
+		await expect(enroll.getByTestId('recovery-codes')).toBeVisible();
+		await enroll.getByRole('link',{name:'Continuar'}).click();
+		await expect(enroll).toHaveURL(/\/$/);
+		await expect(enroll.locator('html')).toHaveAttribute('lang','es');
+	} finally { await guest.close(); }
+});

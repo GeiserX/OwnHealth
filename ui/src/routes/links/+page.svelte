@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { reference } from '#lib/logic/people';
+	import { personLabel, reference } from '#lib/logic/people';
 	// Share links: the owner or a guardian sends the profile's summary to a doctor as a SMART Health
 	// Link (backend routes/shl.rs). New link: what it carries, expiry, an optional PIN, the language.
 	// The link and its QR code show once, right after it is made, and live only in this page's memory:
@@ -42,7 +42,7 @@
 
 	const prof = $derived(currentProfile());
 	const slug = $derived(prof?.slug ?? '');
-	const name = $derived(prof?.display_name ?? '');
+	const name = $derived(prof ? personLabel(prof, app.me?.profiles ?? []) : '');
 	const sharer = $derived(mayShare(prof?.role, prof?.break_glass));
 
 	const links = new Loader<ShlList>();

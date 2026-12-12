@@ -304,7 +304,8 @@ export interface Trend {
 
 // ------------------------------------------------------- lane D: genome ----
 
-export type CallState = 'ref' | 'alt' | 'no_call' | 'not_on_array' | 'not_covered';
+export const CALL_STATES = ['ref', 'alt', 'no_call', 'not_on_array', 'not_covered'] as const;
+export type CallState = (typeof CALL_STATES)[number];
 
 export interface GenomeFinding {
 	id: string; // f_ + 16 hex

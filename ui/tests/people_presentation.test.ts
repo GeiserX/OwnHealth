@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as people from '../src/lib/logic/people.ts';
 import * as loads from '../src/lib/logic/loader.ts';
+import * as api from '../src/lib/api/types.ts';
 import * as genome from '../src/lib/logic/genome.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 import { pluralKey } from '../src/lib/logic/plural.ts';
@@ -40,6 +41,7 @@ test('28 repeated searches match only visible genes and variants', () => {
 });
 test('30 every server call and zygosity has a translation and GT survives a facts-only answer', () => {
 	const states = read('../../server/crates/ownhealth-genome/src/lib.rs').match(/pub const CALL_STATES.*?= \[(.*?)\]/)![1];
+	assert.deepEqual(api.CALL_STATES, [...states.matchAll(/"([a-z_]+)"/g)].map(m => m[1]));
 	const zyg = read('../../server/crates/ownhealth-genome/src/lookup.rs').split('let zygosity =')[1].split('};')[0];
 	for (const {table} of LANGS) {
 		for (const [prefix, source] of [['call_', states], ['i2_zyg_', zyg]]) {
@@ -48,6 +50,9 @@ test('30 every server call and zygosity has a translation and GT survives a fact
 				assert.ok(table[prefix + value], prefix + value);
 			}
 		}
+		const t = (key:string) => (table as Record<string,string>)[key] ?? key;
+		assert.equal(genome.callWord('call_', 'future', t),table.i2_zyg_unknown);
+		assert.equal(genome.resultCell({category:'carrier',zygosity:'future'},t,t),table.i2_zyg_unknown);
 		assert.equal(genome.callValue({gt:'0/1'}), 'GT 0/1');
 		assert.equal(genome.callValue({genotype:'A/C',gt:'0/1'}), 'A/C');
 	}

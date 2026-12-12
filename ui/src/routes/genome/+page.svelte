@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { CALL_STATES } from '#lib/api/types';
 	import type { VariantLookup as Lookup } from '#lib/api/types';
 	import { app } from '#lib/state/app.svelte';
 	import { getMe } from '#lib/api/core';
@@ -296,7 +297,7 @@
 						</td>
 						<td><span class="pgx ev-{f.evidence}" title={t('i2_ev_' + f.evidence)}>{f.evidence}</span></td>
 						<td>{#if f.confidence}<span class="pill {conf(f.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + f.confidence)}</span>{:else}<span class="dim">—</span>{/if}</td>
-						<td class="mono" style="color:{f.call_state === 'alt' ? 'var(--text)' : 'var(--muted)'}">{callWord('call_', f.call_state, t)}</td>
+						<td class="mono" title={f.call_state ?? undefined} style="color:{f.call_state === 'alt' ? 'var(--text)' : 'var(--muted)'}">{callWord('call_', f.call_state, t)}</td>
 						<td class="muted" style="font-size:12px">
 							{noteCell(f) || '—'}
 							{#if f.sensitive}
@@ -350,7 +351,7 @@
 	<div style="display:flex;gap:18px;margin-top:6px" class="note cov">
 		<span>
 			<b style="color:var(--text)">{t('i2_coverage')}</b>{' · '}{tf('i2_cov_line', { a: coverage.assessed, n: coverage.total })}{#if coverage.partial.length}{' · '}{t('i2_cov_partial')}: {coverage.partial.join(', ')}{/if}
-			{' · '}{t('i2_g_cs')} · {['ref', 'alt', 'no_call', 'not_on_array', 'not_covered'].map(s => callWord('call_', s, t)).join(' / ')}
+			{' · '}{t('i2_g_cs')} · {CALL_STATES.map(s => callWord('call_', s, t)).join(' / ')}
 			{#if g.not_assessed.length}{' · '}{t('i2_not_assessed')}: {g.not_assessed.map((x) => x.gene ?? (t('i2_cat_' + x.panel) === 'i2_cat_' + x.panel ? x.panel.replace(/_/g, ' ') : t('i2_cat_' + x.panel))).join(', ')}{/if}
 			{#each limits as l (l)}{' · '}{l}{/each}
 		</span>

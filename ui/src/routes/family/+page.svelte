@@ -240,12 +240,12 @@
 
 {#each takeOver as { p, invited } (p.slug)}
 	<section class="card xfer" aria-labelledby="xfer-{p.slug}">
-		<h3 id="xfer-{p.slug}">{tf('xfer_title', { name: first(p.display_name), age: p.age ?? '' })}</h3>
-		<div class="note">{tf('xfer_d', { name: first(p.display_name) })}</div>
+		<h3 id="xfer-{p.slug}">{tf('xfer_title', { name: personLabel(p, profiles), age: p.age ?? '' })}</h3>
+		<div class="note">{tf('xfer_d', { name: personLabel(p, profiles) })}</div>
 		{#if invited}
-			<div class="p2row muted" role="status">{tf('xfer_invited', { name: first(p.display_name) })}</div>
+			<div class="p2row muted" role="status">{tf('xfer_invited', { name: personLabel(p, profiles) })}</div>
 		{:else}
-			<div class="p2row"><button class="btn pri" onclick={() => inviteToTakeOver(p)}>{tf('xfer_invite', { name: first(p.display_name) })}</button></div>
+			<div class="p2row"><button class="btn pri" onclick={() => inviteToTakeOver(p)}>{tf('xfer_invite', { name: personLabel(p, profiles) })}</button></div>
 		{/if}
 	</section>
 {/each}
