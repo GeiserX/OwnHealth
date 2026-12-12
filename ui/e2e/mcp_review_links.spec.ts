@@ -59,7 +59,7 @@ test('a citation link selects the cited box on its page, or says the page is all
 	const [doc, pageNo] = sql(
 		`select d.id || ' ' || p.page_no from document d join document_page p on p.document_id = d.id
 		 join profile pr on pr.id = d.profile_id
-		 where pr.slug = 'alex' and d.status = 'active' order by p.page_no desc, d.created_at limit 1`
+		 where pr.slug = 'alex' and d.status = 'active' order by p.page_no desc, d.created_at, d.id limit 1`
 	).split(' ');
 	expect(doc).toBeTruthy();
 	sql(
@@ -69,10 +69,12 @@ test('a citation link selects the cited box on its page, or says the page is all
 		 where d.id = '${doc}' on conflict (id) do nothing`
 	);
 	await page.goto(`/import-review?lang=en&doc=${doc}&page=${pageNo}&src=src_e2e_cited_box`);
+	await page.locator('.pv').waitFor();
 	await expect(page.locator('.pv .box.on')).toHaveCount(1);
 	await expect(page.locator('.pv .box.on')).toHaveAttribute('title', 'Synthetic citation');
 
 	await page.goto(`/import-review?lang=en&doc=${doc}&page=${pageNo}&src=src_e2e_cited_page`);
+	await page.locator('.pv').waitFor();
 	await expect(page.getByText('The cited value is on this page')).toBeVisible();
 	await expect(page.locator('.pv .box.on')).toHaveCount(0);
 });
