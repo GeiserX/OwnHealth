@@ -135,11 +135,13 @@ fn expand(res: Value, prefix: &str, out: &mut Read) {
         });
         return;
     }
-    // A sensitive label on the Bundle covers every entry in it: each entry takes the Bundle's labels
-    // into its own `meta.security`, so its facts, its held review item and the document's
-    // `sensitive` flag read them as the entry's own. The Bundle counts on its own too, so a labelled
-    // Bundle with no entry still makes its file sensitive.
-    let inherited: Vec<Value> = if mapping::sensitivity(&res).is_empty() {
+    // A sensitive label on the Bundle covers every entry in it: each entry takes the Bundle's HL7
+    // labels into its own `meta.security` and our exact tags into its own `meta.tag`, so its facts,
+    // its held review item and the document's `sensitive` flag read them as the entry's own. An
+    // exact tag we do not know travels too, so the entry is held as the Bundle would be. The Bundle
+    // counts on its own too, so a labelled Bundle with no entry still makes its file sensitive.
+    let tags = exact_tags(py::list(res.get("meta"), "tag"));
+    let labels = if mapping::sensitivity(&res).is_empty() {
         Vec::new()
     } else {
         out.labelled_bundles += 1;
@@ -149,7 +151,8 @@ fn expand(res: Value, prefix: &str, out: &mut Read) {
         for (i, e) in entries.iter().enumerate() {
             if let Some(r) = e.get("resource").filter(|r| r.is_object()) {
                 let mut resource = r.clone();
-                inherit_labels(&mut resource, &inherited);
+                inherit_labels(&mut resource, "security", &labels);
+                inherit_labels(&mut resource, "tag", &tags);
                 out.entries.push(Entry {
                     pointer: format!("{prefix}/entry/{i}/resource"),
                     resource,
@@ -160,9 +163,21 @@ fn expand(res: Value, prefix: &str, out: &mut Read) {
     }
 }
 
-/// Add `labels` (a Bundle's sensitivity labels, one per code) to an entry resource's own
-/// `meta.security`, once each.
-fn inherit_labels(resource: &mut Value, labels: &[Value]) {
+/// Our exact sensitivity tags among a Bundle's `meta.tag`, one per code in first-seen order, each
+/// as its system and code only: what each entry of the Bundle takes into its own `meta.tag`.
+fn exact_tags(tags: &[Value]) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    tags.iter()
+        .filter(|t| t["system"] == family::SENSITIVITY_TAG)
+        .filter_map(|t| t["code"].as_str())
+        .filter(|code| seen.insert(code.to_string()))
+        .map(|code| json!({"system": family::SENSITIVITY_TAG, "code": code}))
+        .collect()
+}
+
+/// Add `labels` (a Bundle's sensitivity labels or tags, one per code) to an entry resource's own
+/// `meta.<key>` (`security` or `tag`), once each.
+fn inherit_labels(resource: &mut Value, key: &str, labels: &[Value]) {
     if labels.is_empty() {
         return;
     }
@@ -170,11 +185,11 @@ fn inherit_labels(resource: &mut Value, labels: &[Value]) {
     if !meta.is_object() {
         *meta = json!({});
     }
-    let security = &mut meta["security"];
-    if !security.is_array() {
-        *security = json!([]);
+    let own = &mut meta[key];
+    if !own.is_array() {
+        *own = json!([]);
     }
-    if let Some(own) = security.as_array_mut() {
+    if let Some(own) = own.as_array_mut() {
         for label in labels {
             if !own.contains(label) {
                 own.push(label.clone());
@@ -1839,5 +1854,33 @@ mod inherit_tests {
             );
             assert_eq!(mapping::sensitivity(&e.resource), ["mental_health", "sexual_health"]);
         }
+    }
+
+    /// A Bundle marked only with our exact tags (no HL7 label) hands them to each entry, so an
+    /// entry is never imported less private than its Bundle; a tag we do not know travels too.
+    #[test]
+    fn a_bundle_hands_each_entry_its_exact_sensitivity_tags() {
+        let tag = |code: &str| json!({"system": family::SENSITIVITY_TAG, "code": code});
+        let bundle = json!({"resourceType": "Bundle", "type": "collection",
+        "meta": {"tag": [tag("mental_health"), tag("mental_health"), {"system": "urn:other", "code": "x"}]},
+        "entry": [
+            {"resource": {"resourceType": "Condition", "id": "c1"}},
+            {"resource": {"resourceType": "Condition", "id": "c2",
+                "meta": {"tag": [tag("reproductive")]}}}
+        ]});
+        let out = read(&serde_json::to_vec(&bundle).expect("bundle as bytes"), false).expect("a valid Bundle");
+        assert_eq!(out.labelled_bundles, 1);
+        assert_eq!(mapping::sensitivity(&out.entries[0].resource), ["mental_health"]);
+        assert_eq!(out.entries[0].resource["meta"]["tag"], json!([tag("mental_health")]));
+        assert_eq!(
+            mapping::sensitivity(&out.entries[1].resource),
+            ["mental_health", "reproductive"]
+        );
+        let newer = json!({"resourceType": "Bundle", "type": "collection",
+            "meta": {"tag": [tag("from_a_newer_export")]},
+            "entry": [{"resource": {"resourceType": "Condition", "id": "c3"}}]});
+        let out = read(&serde_json::to_vec(&newer).expect("bundle as bytes"), false).expect("a valid Bundle");
+        let (_, unknown) = ownhealth_core::fhir::local::exported_sensitivity(&out.entries[0].resource);
+        assert_eq!(unknown, ["from_a_newer_export"]);
     }
 }

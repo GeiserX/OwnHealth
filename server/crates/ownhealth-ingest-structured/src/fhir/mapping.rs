@@ -832,11 +832,15 @@ pub fn immunization(r: &Value, profile_id: Uuid) -> Mapped {
     let (code_system, code) = first_coding(r.get("vaccineCode"), None);
     let mut dose = None;
     for pa in list(Some(r), "protocolApplied") {
-        // a number outside 1..99 is not a dose we can show: the stored resource keeps it
-        if let Some(n) = pa.get("doseNumberPositiveInt").and_then(Value::as_i64) {
-            dose = i32::try_from(n)
-                .ok()
-                .filter(|n| ownhealth_core::records::valid_dose_number(i64::from(*n)));
+        // a number outside 1..99 is not a dose we can show: the stored resource keeps it, and it
+        // never clears a valid dose another entry gives
+        if let Some(n) = pa
+            .get("doseNumberPositiveInt")
+            .and_then(Value::as_i64)
+            .filter(|n| ownhealth_core::records::valid_dose_number(*n))
+            .and_then(|n| i32::try_from(n).ok())
+        {
+            dose = Some(n);
         }
     }
     let occurred = parse_date(r.get("occurrenceDateTime"));
@@ -2145,6 +2149,22 @@ mod tests {
         assert_eq!(dose(json!(0)), None);
         assert_eq!(dose(json!(-1)), None);
         assert_eq!(dose(json!(100)), None);
+        // an invalid entry beside a valid one, in either order, keeps the valid dose
+        let doses = |list: Value| {
+            let r = json!({"resourceType": "Immunization", "vaccineCode": {"text": "Synthetic flu"},
+                "occurrenceDateTime": "2025-10-01", "protocolApplied": list});
+            let Mapped::Record { record, .. } = immunization(&r, Uuid::nil()) else {
+                panic!("a vaccine")
+            };
+            let RecordIn::Immunization(i) = *record else {
+                panic!("a vaccine")
+            };
+            i.dose_number
+        };
+        let entry = |n: i64| json!({"doseNumberPositiveInt": n});
+        assert_eq!(doses(json!([entry(2), entry(100)])), Some(2));
+        assert_eq!(doses(json!([entry(100), entry(2)])), Some(2));
+        assert_eq!(doses(json!([entry(0), entry(100)])), None);
     }
 
     #[test]
