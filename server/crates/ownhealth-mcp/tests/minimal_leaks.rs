@@ -23,10 +23,7 @@ use uuid::Uuid;
 
 /// A calendar date written with dashes, or as 8 digits on its own (`LN-20260914-AL9`).
 #[allow(clippy::unwrap_used)]
-static DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:19|20)\d{2}-[01]\d-[0-3]\d|(?:^|[^0-9A-Za-z_])(?:19|20)\d{2}[01]\d[0-3]\d(?:$|[^0-9A-Za-z_])")
-        .unwrap()
-});
+static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]{4}-[0-9]{2}-[0-9]{2}|(?-u:\b[0-9]{8}\b)").unwrap());
 /// The synthetic household, its slugs, its labs and the initials of the fixture's report key.
 #[allow(clippy::unwrap_used)]
 static WHO: LazyLock<Regex> = LazyLock::new(|| {
@@ -103,6 +100,10 @@ fn leaks(v: &Value, today: &str, at: &str, out: &mut Vec<String>) {
                 return leaks(&inner, today, &format!("{at}~"), out);
             }
             for m in DATE.find_iter(s) {
+                let format = if m.as_str().len() == 8 { "%Y%m%d" } else { "%Y-%m-%d" };
+                if chrono::NaiveDate::parse_from_str(m.as_str(), format).is_err() {
+                    continue;
+                }
                 let is_today = m.as_str().contains(today) || m.as_str().contains(&today.replace('-', ""));
                 if !(is_today && own_clock(s, m.start(), at)) && !reference(s, m.start(), at) {
                     out.push(format!(
@@ -414,7 +415,9 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
     }
     // a whole document transfer, its client filename naming the household, a lab and a day
     let begin = declare(&f.alex, PDF, PDF);
-    let id = cl.call("begin_import", begin.clone()).await?.ok()["data"]["transfer_id"].clone();
+    let fresh = cl.call("begin_import", begin.clone()).await?;
+    let id = fresh.ok()["data"]["transfer_id"].clone();
+    payloads.push(("begin_import fresh".into(), fresh.raw));
     let steps = [
         // the same request_id replays the first answer
         ("begin_import", begin),
@@ -734,6 +737,14 @@ async fn no_tool_answer_carries_a_name_a_lab_or_a_date() -> R {
     let f = fixture().await?;
     let cl = f.w.connect(&f.tok).await?;
     let (payloads, called) = tool_payloads(&f, &cl).await?;
+    assert_eq!(
+        payloads
+            .iter()
+            .filter(|(label, _)| label.starts_with("begin_import "))
+            .count(),
+        2,
+        "scan both the fresh response and the replay"
+    );
     let unexercised: Vec<_> = cl.tool_names().await?.difference(&called).cloned().collect();
     assert!(unexercised.is_empty(), "add calls for {unexercised:?}");
     assert_no_leaks(&payloads, &f.today);
