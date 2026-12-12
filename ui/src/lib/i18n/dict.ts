@@ -4,6 +4,7 @@
 export const dict = {
 	en: {
 		// ---- Care plans ----
+		bio_converted: "Lab reference range in the displayed unit (converted)",
 		cp_nav: "Care plans",
 		cp_appointments: "Appointments",
 		cp_supplement_plans: "Supplement plans",
@@ -2819,6 +2820,7 @@ export const dict = {
 	},
 	es: {
 		// ---- Care plans ----
+		bio_converted: "Intervalo de referencia del laboratorio en la unidad mostrada (convertido)",
 		cp_nav: "Planes de cuidado",
 		cp_appointments: "Citas",
 		cp_supplement_plans: "Planes de suplementos",

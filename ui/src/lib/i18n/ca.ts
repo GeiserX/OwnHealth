@@ -3,6 +3,7 @@ import type { Table } from './langs.ts';
 
 export const ca: Table = {
 	// ---- Care plans ----
+	bio_converted: "Interval de referència del laboratori en la unitat mostrada (convertit)",
 	cp_nav: "Plans de cures",
 	cp_appointments: "Cites",
 	cp_supplement_plans: "Plans de suplements",

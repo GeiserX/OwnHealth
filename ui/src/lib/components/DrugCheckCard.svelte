@@ -15,7 +15,8 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
 	import { Loader, tf, tp, unitLabel } from '#lib/components/pages1/util.svelte';
-	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
+	import { clinicalText } from '#lib/logic/observation';
+	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { phenotypeText } from '#lib/logic/genome';
 	import { isActionable, withheldBy } from '#lib/logic/health';
 	import { statusParts } from '#lib/logic/manual_entry';
@@ -63,7 +64,7 @@
 	};
 	// CPIC quotes are plain text; DPWG quotes come from the genome file wrapped as untrusted text.
 	const quoteText = (q: DrugCheckView['guidance'][number]['quote']) => (q == null ? '' : typeof q === 'string' ? q : q.text);
-	const labValue = (v: string) => (/^-?\d+(\.\d+)?$/.test(v) ? fmtNum(Number(v)) : v);
+	const labValue = (v: string) => clinicalText(v, i18n.lang);
 	const allergyItems = $derived((allergies.data ?? []).filter((r) => r.status === 'current' || r.status === 'provisional'));
 </script>
 

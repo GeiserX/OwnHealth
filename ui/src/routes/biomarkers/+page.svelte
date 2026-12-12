@@ -17,10 +17,10 @@
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
-	import { buildBars, changeMarkLabel, labsOf, layoutEventLabels, layoutMarks, measKey, niceStep } from '#lib/logic/axis';
+	import { buildBars, changeMarkLabel, labsOf, layoutEventLabels, layoutMarks, measKey } from '#lib/logic/axis';
 	import { calcUnit, forGroup, rowsForCard } from '#lib/logic/calc';
-	import { refRange, sourceLabel } from '#lib/logic/format';
-	import { displayComparator } from '#lib/logic/manual_entry';
+	import { sourceLabel } from '#lib/logic/format';
+	import { clinicalText, deltaText, exactLines, observation, quantity, signedAxis } from '#lib/logic/observation';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const profile = $derived(currentProfile());
@@ -83,20 +83,24 @@
 	});
 
 	// Each marker's status word from the dashboard (lane E). A marker the dashboard does not show has none.
-	const statusOf = $derived(new Map((dash.data?.systems ?? []).flatMap((s) => (s.withheld ? [] : s.markers.map((m) => [m.alias_group, m.status] as const)))));
+	const statusOf = $derived(new Map((dash.data?.systems ?? []).flatMap((s) => (s.withheld ? [] : s.markers.map((m) => [m.alias_group, m] as const)))));
 	// An unknown code is not an outage: there is nothing to retry.
 	const unknown = $derived(trends.error instanceof ApiError && trends.error.status === 404 && trends.error.code === 'unknown');
 
 	const tr = $derived(trends.data?.[Math.min(unitIdx, (trends.data?.length ?? 1) - 1)] ?? null);
-	const pts = $derived((tr?.points ?? []) as TrendPointStatus[]);
-	const numPts = $derived(pts.filter((p): p is TrendPointStatus & { value: number } => p.value != null));
+	const pts = $derived(((tr?.points ?? []) as TrendPointStatus[]).map(p => {
+		const display = observation(p, i18n.lang, statusOf.get(tr?.alias_group ?? ''));
+		return { ...p, display, status: display.status };
+	}));
+	const bandText = $derived(!pts.some(p => p.value != null && p.display.hasBounds) ? ''
+		: t(pts.some(p => p.display.hasBounds && p.display.converted) ? 'bio_converted' : 'h1_band'));
+	const numPts = $derived(pts.filter((p): p is (typeof pts)[number] & { value: number } => p.value != null));
 	const last = $derived(pts.length ? pts[pts.length - 1] : null);
 	// the labs in the order first seen; a point entered by hand (no lab) has its own shape but is no lab
 	const labInfo = $derived(labsOf(pts));
 	const labs = $derived(labInfo.keys);
 	// The dashboard card holding this marker gives its status and the related markers.
 	const card = $derived(dash.data?.systems.find((s) => s.markers.some((m) => m.alias_group === tr?.alias_group)) ?? null);
-	const marker = $derived(card?.markers.find((m) => m.alias_group === tr?.alias_group) ?? null);
 	const related = $derived((card?.markers ?? []).filter((m) => m.alias_group !== tr?.alias_group) as MarkerRow[]);
 	// The calculators that read this marker, and the computed rows of its dashboard card.
 	const calcShown = $derived(forGroup(calcs.data?.items ?? [], tr?.alias_group ?? code ?? ''));
@@ -109,8 +113,7 @@
 		if (p.flag && ABN.has(p.flag)) return C.out;
 		return p.flag === 'N' ? C.ok : C.accent;
 	}
-	const fmtObsVal = (o: ObservationOut) => (o.value != null ? `${displayComparator(o.comparator)}${fmtNum(o.value)}` : o.printed.value);
-	const fmtPtVal = (p: TrendPointStatus) => (p.value != null ? `${displayComparator(p.comparator)}${fmt(p.value)}` : p.printed);
+	const fmtPtVal = (p: (typeof pts)[number]) => p.display.value;
 	const SHAPES = ['circle', 'square', 'diamond', 'triangle'] as const;
 	const GLYPH = { circle: '●', square: '■', diamond: '◆', triangle: '▲' };
 	const shapeOf = (lab: string | null | undefined) => SHAPES[Math.max(0, labs.indexOf(lab ?? null)) % SHAPES.length];
@@ -134,15 +137,9 @@
 		const x1 = Math.max(Math.ceil(yfrac(numPts[numPts.length - 1].date) + 0.01), Math.ceil(yfrac(asOf)));
 		const bl = tr.stats.baseline ?? null;
 		const vals = [...numPts.flatMap((p) => [p.value, p.ref_low, p.ref_high]), bl?.low, bl?.high].filter((v): v is number => v != null);
-		const lo = Math.min(...vals);
-		const hi = Math.max(...vals);
-		const step = niceStep((hi - lo || Math.abs(hi) || 1) / 4);
-		const y0 = Math.max(0, Math.floor((lo - step * 0.5) / step) * step);
-		const y1 = Math.ceil((hi + step * 0.3) / step) * step;
+		const {y0, y1, ticks} = signedAxis(vals);
 		const sx = (y: number) => pl + ((y - x0) / (x1 - x0)) * iw;
 		const sy = (v: number) => pt + ih - ((v - y0) / (y1 - y0 || 1)) * ih;
-		const ticks: number[] = [];
-		for (let v = y0; v <= y1 + 1e-9; v += step) ticks.push(+v.toFixed(6));
 		const years: number[] = [];
 		for (let y = x0; y <= x1; y++) years.push(y);
 		const xy = numPts.map((p) => [sx(yfrac(p.date)), sy(p.value)] as [number, number]);
@@ -207,8 +204,8 @@
 	const extra = $derived(geo ? Math.max(0, ...geo.bars.filter((b) => b.span).map((b) => b.row)) * 14 : 0);
 	// Hover: the printed string and its provenance.
 	let tip = $state<{ i: number; x: number; y: number } | null>(null);
-	const fmt = (v: number) => fmtNum(v);
-	const pctFmt = (v: number) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${fmtNum(Math.abs(v), 1)}%`;
+	const fmt = (v: number) => quantity(v, i18n.lang);
+	const pctFmt = (v: number) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${deltaText(Math.abs(v), i18n.lang)}%`;
 	const change = $derived.by(() => {
 		const newest = pts.at(-1);
 		if (!newest || newest.value == null || newest.comparator) return null;
@@ -218,21 +215,8 @@
 		}
 		return null;
 	});
-	// The printed range is in the lab's unit. In another unit the range comes from the converted numbers,
-	// while text/titre ranges have no unit to convert and stay as printed.
-	const converted = $derived(unitIdx > 0);
-	const rangeOf = (p: TrendPointStatus) =>
-		converted && (p.ref_low != null || p.ref_high != null)
-			? refRange(p.ref_low, p.ref_high, fmt)
-			: (p.range || refRange(p.ref_low, p.ref_high, fmt));
 	const years = (a: string, b: string) => (a === b ? a : `${a}–${b}`);
-	// A number from the dashboard ('5.6') in the reader's language; words such as '7:14' stay as they are.
-	// a number in the reader's language; a censored value ('<5', '>=0.3') keeps its comparator
-	const numText = (v: string | number) => {
-		if (typeof v === 'number') return fmtNum(v);
-		const m = /^([<>]=?)?(-?\d+(\.\d+)?)$/.exec(v);
-		return m ? (m[1] ?? '') + fmtNum(Number(m[2])) : v;
-	};
+	const numText = (v: string | number) => clinicalText(v, i18n.lang);
 </script>
 
 {#if !code}
@@ -266,13 +250,14 @@
 				<thead><tr><th>{t('h1_th_name')}</th><th>{t('h1_th_latest')}</th><th>{t('h1_th_status')}</th><th class="ph-hide">{t('h1_th_printed')}</th><th>{t('h1_th_date')}</th><th>{t('h1_th_lab')}</th><th style="text-align:right">{t('h1_th_n')}</th><th>{t('h1_th_source')}</th></tr></thead>
 				<tbody>
 					{#each groups as g (g.latest.alias_group)}
+						{@const display = observation(g.latest, i18n.lang, statusOf.get(g.latest.alias_group))}
 						<tr>
 							<td><a href="/biomarkers?code={encodeURIComponent(g.latest.alias_group)}">{g.latest.name}</a></td>
 							<td class="num" style="font-weight:600" title={g.latest.printed.value + (g.latest.printed.unit ? ' ' + g.latest.printed.unit : '')}>
-								{fmtObsVal(g.latest)}{#if g.latest.value != null && (g.latest.unit ?? g.latest.printed.unit)}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.unit ?? g.latest.printed.unit)}</span>{:else if g.latest.value == null && g.latest.printed.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.printed.unit)}</span>{/if}
+								{display.value}{#if g.latest.value != null && (g.latest.unit ?? g.latest.printed.unit)}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.unit ?? g.latest.printed.unit)}</span>{:else if g.latest.value == null && g.latest.printed.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.printed.unit)}</span>{/if}
 							</td>
 							<td>
-								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} />
+								{#if display.status}<StatusChip status={display.status} />
 								{:else if g.latest.interpretation}<span class="flag" style={ABN.has(g.latest.interpretation) ? `color:${C.out};border-color:${C.out}` : g.latest.interpretation === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{g.latest.interpretation}</span>
 								{:else}<span class="dim">—</span>{/if}
 							</td>
@@ -320,7 +305,7 @@
 				<div class="card" style="padding:12px 14px 6px">
 					<div style="display:flex;align-items:center;gap:6px 16px;margin-bottom:4px;flex-wrap:wrap">
 						<div class="kv"><span class="big num">{fmtPtVal(last)}</span>{#if last.unit}<span class="muted">{unitLabel(last.unit)}</span>{/if}</div>
-						{#if marker}<StatusChip status={marker.status} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{/if}
+						{#if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{/if}
 						<span class="muted" style="font-size:12px"><span class="num" style="white-space:nowrap">{last.date}</span> · <SourceChip label={last.src_label ?? last.src} src={last.src} onopen={openSource} /></span>
 						{#if (trends.data?.length ?? 0) > 1}
 							<div class="seg" role="group" aria-label={t('h1_th_value')} style="margin-left:auto">
@@ -336,7 +321,7 @@
 						<span><i style="width:9px;height:9px;border-radius:50%;background:{C.watch}"></i>{t('calc_lg_watch')}</span>
 						<span><i style="width:9px;height:9px;border-radius:50%;background:{C.out}"></i>{t('h1_lg_out')}</span>
 						<span class="dim">{t('h1_lg_shape')} {#each labs as l (l ?? '')}{GLYPH[shapeOf(l)]} {l ?? t('src_manual')}{' '}{/each}</span>
-						<span class="dim">{t('h1_lg_flags')}</span>
+						{#if bandText}<span class="dim">{bandText}</span>{/if}
 						{#if tr.stats.baseline}<span><i style="width:14px;height:0;border-top:1.5px dashed {C.accent}"></i>{tf('calc_bl_band', { n: tr.stats.baseline.n })}</span>{/if}
 					</div>
 					<!-- role=group, not img: its points are buttons a keyboard and a screen reader reach one by one. -->
@@ -350,7 +335,7 @@
 							{#if b}<rect x={b.x} y={b.y} width={b.w} height={b.h} fill="#3fb68b" opacity=".08" />{/if}
 						{/each}
 						<!-- Only when it fits: on a phone the legend line above says what the band is. -->
-						{#if t('h1_band').length * 5.8 < iw - 12}<text x={pl + 6} y={geo.sy(geo.y0) - 6} fill="#3fb68b" font-size="10.5" opacity=".9">{t('h1_band')}</text>{/if}
+						{#if bandText && bandText.length * 5.8 < iw - 12}<text x={pl + 6} y={geo.sy(geo.y0) - 6} fill="#3fb68b" font-size="10.5" opacity=".9">{bandText}</text>{/if}
 						{#if geo.usual}
 							{@const u = geo.usual}
 							<rect x={pl} y={u.y} width={iw} height={u.h} fill={C.accent} opacity=".07" />
@@ -365,7 +350,9 @@
 							<line x1={m.x} x2={m.x} y1={pt} y2={pt + ih} stroke="#56607a" stroke-dasharray="2 3" />
 							<text x={m.tx} y={pt + 10 + m.row * 12} fill="#8a93a5" font-size="10" text-anchor={m.anchor}>{m.label}</text>
 						{/each}
-						<polyline points={geo.xy.map((p) => p.join(',')).join(' ')} fill="none" stroke="#8792a6" stroke-width="1.6" />
+						{#each exactLines(numPts, geo.xy) as points, line (line)}
+							<polyline {points} fill="none" stroke="#8792a6" stroke-width="1.6" />
+						{/each}
 						{#each numPts as p, i (p.src + "|" + i)}
 							{@const [x, y] = geo.xy[i]}
 							{@const shape = shapeOf(p.lab)}
@@ -376,7 +363,7 @@
 								style="cursor:pointer"
 								role="button"
 								tabindex="0"
-								aria-label={[p.date, p.printed, p.lab, p.method_change && t('calc_pt_change')].filter(Boolean).join(' · ')}
+								aria-label={[p.date, [p.display.value, p.display.unit].join(' '), p.status ? t(p.status) : p.flag || t('nodata'), p.lab ?? t('src_manual'), p.method_change && t('calc_pt_change'), t('open_src')].filter(Boolean).join(' · ')}
 								onmousemove={(e) => (tip = { i, x: e.clientX, y: e.clientY })}
 								onmouseleave={() => (tip = null)}
 								onfocus={(e) => {
@@ -391,12 +378,15 @@
 									openSource(p.src);
 								}}
 							>
-								{#if shape === 'circle'}<circle cx={x} cy={y} r="5.5" />
+								{#if p.comparator}
+									{@const dir = p.comparator.startsWith('<') ? 1 : -1}
+									<path d="M{x-6} {y-dir*4}H{x+6}L{x} {y+dir*6}Z" />
+								{:else if shape === 'circle'}<circle cx={x} cy={y} r="5.5" />
 								{:else if shape === 'square'}<rect x={x - 5} y={y - 5} width="10" height="10" rx="1.5" />
 								{:else if shape === 'diamond'}<path d="M{x} {y - 7}L{x + 7} {y}L{x} {y + 7}L{x - 7} {y}Z" />
 								{:else}<path d="M{x} {y - 6.5}L{x + 6.5} {y + 5}L{x - 6.5} {y + 5}Z" />{/if}
 							</g>
-							{#if i >= numPts.length - 2}
+							{#if p.comparator || i >= numPts.length - 2}
 								<text {x} y={y - 11} fill="#e6e8ee" font-size="11" font-weight="600" text-anchor="middle">{fmtPtVal(p)}</text>
 							{/if}
 						{/each}
@@ -442,7 +432,7 @@
 									<td class="num">{p.date}</td>
 									<td class="num" style="font-weight:600;color:{p.status && p.status !== 'ok' && p.status !== 'nodata' ? C[p.status] : p.flag && ABN.has(p.flag) ? C.out : 'inherit'}">{fmtPtVal(p)}{#if p.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span>{/if}</td>
 									<td class="mono muted">{p.printed}</td>
-									<td class="num">{rangeOf(p)}</td>
+									<td class="num">{p.display.range}</td>
 									<td class="mono">{p.loinc ?? '—'}</td>
 									<td>{p.lab ?? '—'}</td>
 									<td>
@@ -465,7 +455,7 @@
 						<div style="display:flex;gap:16px;align-items:baseline">
 							<div>
 								<div class="dim" style="font-size:11px">{t('h1_change')}</div>
-								<div style="font-size:18px;font-weight:650;white-space:nowrap">{change > 0 ? '+' : change < 0 ? '−' : ''}{fmt(Math.abs(+change.toFixed(4)))} {unitLabel(last.unit)}</div>
+								<div style="font-size:18px;font-weight:650;white-space:nowrap">{change > 0 ? '+' : change < 0 ? '−' : ''}{deltaText(Math.abs(change), i18n.lang)} {unitLabel(last.unit)}</div>
 								{#if tr.stats.last_vs_previous_pct != null}<div class="muted" style="font-size:11.5px">{pctFmt(tr.stats.last_vs_previous_pct)}</div>{/if}
 							</div>
 							{#if tr.stats.rcv_pct != null}
@@ -595,7 +585,7 @@
 		<b>{fmtPtVal(p)}{#if p.unit}&nbsp;{unitLabel(p.unit)}{/if}</b>{#if p.status && p.status !== 'nodata'}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<span class="flag">{p.flag}</span>{/if}<br />
 		<span class="mono">{p.printed}</span><br />
 		<span class="num" style="white-space:nowrap">{p.date}</span> · {p.lab ?? '—'}{p.method ? ' · ' + methodLabel(p.method) : ''}<br />
-		<span class="dim">{t('h1_printed_range')} {rangeOf(p)}{p.loinc ? ' · LOINC ' + p.loinc : ''}</span><br />
+		<span class="dim">{t('h1_printed_range')} {p.display.range}{p.loinc ? ' · LOINC ' + p.loinc : ''}</span><br />
 		<span style="color:#3cbadd;white-space:nowrap">{tf('h1_open_page', { p: sourceLabel(p.src_label ?? p.src, t('src_manual')) })}</span>
 	</Tip>
 {/if}

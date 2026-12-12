@@ -1,0 +1,1 @@
+- Lab values keep small decimals and comparison signs. Trend charts show signed values, separate limits from exact measurements and match ranges and source buttons to the selected units. An older assessment no longer replaces a newer flag.
