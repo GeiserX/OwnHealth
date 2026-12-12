@@ -241,7 +241,7 @@ mod tests {
             (s, v),
             (
                 StatusCode::OK,
-                json!({"seen": 1, "new": 1, "duplicate": 0, "skipped": skipped})
+                json!({"seen": 1, "new": 1, "duplicate": 0, "skipped": skipped, "problems": []})
             )
         );
         let (s, v) = send(&app, Method::POST, push, &[("x-ownhealth-secret", &token)], body).await?;
@@ -249,7 +249,7 @@ mod tests {
             (s, v),
             (
                 StatusCode::OK,
-                json!({"seen": 1, "new": 0, "duplicate": 1, "skipped": skipped})
+                json!({"seen": 1, "new": 0, "duplicate": 1, "skipped": skipped, "problems": []})
             )
         );
         let (s, v) = send(
