@@ -977,10 +977,11 @@ async fn a_two_letter_or_common_word_slug_shows_nowhere_and_changes_no_other_wor
         assert!(p["slug"].as_str().is_some_and(|s| s.starts_with("profile_")), "{p}");
     }
 
+    // obs() sets 08:00 UTC. Pin the end of that day even when this runs before 08:00.
     let found = cl
         .call(
             "search_observations",
-            json!({"profile": f.alex, "query": "Hemoglobina", "detail": "full"}),
+            json!({"profile": f.alex, "query": "Hemoglobina", "detail": "full", "as_of": f.today}),
         )
         .await?;
     let mut all = Vec::new();
