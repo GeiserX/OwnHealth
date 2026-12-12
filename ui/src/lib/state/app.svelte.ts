@@ -1,4 +1,5 @@
 import type { Me, ProfileSummary } from '#lib/api/types';
+import { featureOn, type Feature } from '#lib/logic/features';
 import { saved } from '#lib/storage';
 import { initialProfile, profileKey, selectionKey, sessionKey } from '#lib/logic/lifetime';
 import { latestRunner, type LoadState } from '#lib/logic/loader';
@@ -90,3 +91,8 @@ export async function refreshReviewTotal(fetchMe: () => Promise<Me>) {
 
 // Avatar colours from the mockup, in household order.
 export const AVATAR_COLORS = ['#6ea8fe', '#3fb68b', '#e0a84a', '#c39bd3', '#ef6b73', '#8fd3b8'];
+
+/** Whether this install has an optional feature on (`GET /api/me` features): read before a form shows. */
+export function isOn(f: Feature): boolean {
+	return featureOn(app.me?.features, f);
+}
