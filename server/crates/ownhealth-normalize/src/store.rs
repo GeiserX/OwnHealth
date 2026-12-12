@@ -164,9 +164,11 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    // a correction reads the stored range in the language it was printed in, as rederive does; the
-    // corrector's language applies to the value they typed, not to the report's range
-    let range_lang = match previous {
+    // a correction that types a new range is read and judged like a new entry; one that keeps the
+    // stored range reads it in the language it was printed in, as rederive does (the corrector's
+    // language applies to what they typed, not to the report's range)
+    let kept_range = previous.filter(|old| old.printed_ref_range.as_deref().filter(|r| !r.is_empty()) == printed_range);
+    let range_lang = match kept_range {
         Some(old) => range_language(&mut *conn, old.document_id).await?,
         None => row.lang,
     };
@@ -210,7 +212,7 @@ async fn normalize_with_previous(
     }
 
     let literal_result = pdf && is_literal_result(row.printed_value);
-    if let Some(old) = previous {
+    if let Some(old) = kept_range {
         range = judging_range(old, range, range_lang, row.printed_unit)?;
     } else if pdf
         && pv.value.is_none()
@@ -302,17 +304,17 @@ async fn normalize_with_previous(
         value_text,
         value_code: pv.text_code.clone(),
         method: derived.method,
-        // a correction keeps the bounds the row stored, as rederive does: the range picked again only
-        // judges the value, it never adds numeric bounds the row did not have
-        ref_low: match previous {
+        // a correction that keeps the range keeps the bounds the row stored, as rederive does: the range
+        // picked again only judges the value, it never adds numeric bounds the row did not have
+        ref_low: match kept_range {
             Some(old) => old.ref_low,
             None => range.as_ref().and_then(|r| r.low),
         },
-        ref_high: match previous {
+        ref_high: match kept_range {
             Some(old) => old.ref_high,
             None => range.as_ref().and_then(|r| r.high),
         },
-        ref_applies: match previous {
+        ref_applies: match kept_range {
             Some(old) if old.ref_low.is_some() || old.ref_high.is_some() => old.ref_applies.clone(),
             // a range without stored bounds was picked again for this date: keep what it applies to
             Some(_) => range

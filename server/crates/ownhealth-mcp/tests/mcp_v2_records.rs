@@ -1951,3 +1951,126 @@ async fn a_rename_correction_with_same_value_and_unit_refreshes_canonical_units(
     assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
     Ok(())
 }
+
+async fn add_observation(mcp: &Client, fields: Value) -> anyhow::Result<ToolRes> {
+    mcp.call(
+        "propose_change",
+        json!({
+            "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "add",
+            "fields": fields,
+        }),
+    )
+    .await
+}
+
+/// A qualitative result or a titre is added the way it is corrected: read as hand entry reads it,
+/// never checked as a number, with its printed text and comparator kept.
+#[tokio::test]
+async fn a_qualitative_result_or_a_titre_can_be_added() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    for (value, code, cmp) in [
+        ("positive", Some("positive"), None),
+        ("negative", Some("negative"), None),
+        ("<1/80", None, Some("<")),
+        ("1:160", None, None),
+    ] {
+        let queued = add_observation(
+            &mcp,
+            json!({"name": "Synthetic antibody", "value": value, "category": "lab", "timing": {"date": "2024-03-03"}}),
+        )
+        .await?
+        .ok();
+        let id = accept_correction(&w, queued).await?;
+        let saved = get_observation(&mut conn, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("added {value}"))?;
+        assert_eq!(saved.printed_value, value);
+        assert_eq!(saved.value_num, None, "{value}");
+        assert_eq!(saved.value_code.as_deref(), code, "{value}");
+        assert_eq!(saved.value_cmp.as_deref(), cmp, "{value}");
+    }
+    // an ordinal code must agree with the value it codes
+    let mismatched = add_observation(
+        &mcp,
+        json!({"name": "Synthetic antibody", "value": "positive", "value_code": "negative", "category": "lab",
+               "timing": {"date": "2024-03-03"}}),
+    )
+    .await?
+    .err();
+    assert_eq!(mismatched["code"], "bad_input");
+    let agreeing = add_observation(
+        &mcp,
+        json!({"name": "Synthetic antibody", "value": "positive", "value_code": "positive", "category": "lab",
+               "timing": {"date": "2024-03-03"}}),
+    )
+    .await?;
+    assert!(!agreeing.is_error, "{}", agreeing.sc);
+    // a number stays checked as one
+    let words = add_observation(
+        &mcp,
+        json!({"name": "Synthetic count", "value": "twelve thousand", "category": "lab", "timing": {"date": "2024-03-03"}}),
+    )
+    .await?
+    .err();
+    assert_eq!(words["code"], "bad_input");
+    Ok(())
+}
+
+/// The lab's printed range and flag can be added, corrected without touching the number, and
+/// cleared; the interpretation is judged again from the new range and the old revision stays.
+#[tokio::test]
+async fn a_printed_range_and_flag_can_be_added_corrected_and_cleared() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    let queued = add_observation(
+        &mcp,
+        json!({"name": "Synthetic count", "value": "92", "unit": "mg/dL", "range": "< 100", "flag": "N",
+               "category": "lab", "timing": {"date": "2024-03-03"}}),
+    )
+    .await?
+    .ok();
+    let first = accept_correction(&w, queued).await?;
+    let added = get_observation(&mut conn, first)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("added"))?;
+    assert_eq!(added.printed_ref_range.as_deref(), Some("< 100"));
+    assert_eq!(added.printed_flag.as_deref(), Some("N"));
+    assert_eq!(added.ref_high, Some(100.into()));
+    assert_eq!(added.interpretation.as_deref(), Some("N"));
+
+    // only the range changes: the number stays, the interpretation follows the new range
+    let queued = propose_correction(&mcp, first, json!({"range": "< 90", "flag": null}))
+        .await?
+        .ok();
+    let second = accept_correction(&w, queued).await?;
+    let corrected = get_observation(&mut conn, second)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected"))?;
+    assert_ne!(second, first);
+    assert_eq!(corrected.printed_value, "92");
+    assert_eq!(corrected.value_num, Some(92.into()));
+    assert_eq!(corrected.printed_ref_range.as_deref(), Some("< 90"));
+    assert_eq!(corrected.printed_flag, None);
+    assert_eq!(corrected.ref_high, Some(90.into()));
+    assert_eq!(corrected.interpretation.as_deref(), Some("H"));
+    let original = get_observation(&mut conn, first)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("original revision"))?;
+    assert_eq!(original.printed_ref_range.as_deref(), Some("< 100"));
+
+    // null clears the range
+    let queued = propose_correction(&mcp, second, json!({"range": null})).await?.ok();
+    let third = accept_correction(&w, queued).await?;
+    let cleared = get_observation(&mut conn, third)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("cleared"))?;
+    assert_eq!(cleared.printed_ref_range, None);
+    assert_eq!((cleared.ref_low, cleared.ref_high), (None, None));
+    assert_eq!(cleared.value_num, Some(92.into()));
+    Ok(())
+}

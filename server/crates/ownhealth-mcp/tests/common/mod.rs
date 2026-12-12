@@ -1397,14 +1397,15 @@ impl Services for Fakes {
         value: &'a str,
         _unit: Option<&'a str>,
         _near: Option<[f64; 4]>,
-    ) -> BoxFuture<'a, Result<Option<[f64; 4]>>> {
+    ) -> BoxFuture<'a, Result<Option<ownhealth_mcp::grounding::Located>>> {
         let v = value.replace(',', ".");
         Box::pin(async move {
             Ok(match v.as_str() {
                 "97" => Some([300.0, 120.0, 320.0, 129.0]),
                 "24" => Some([300.0, 136.0, 320.0, 145.0]),
                 _ => None,
-            })
+            }
+            .map(|bbox| ownhealth_mcp::grounding::Located { bbox, mismatch: None }))
         })
     }
 
@@ -1512,7 +1513,7 @@ impl Services for RealWords {
         value: &'a str,
         unit: Option<&'a str>,
         near: Option<[f64; 4]>,
-    ) -> BoxFuture<'a, Result<Option<[f64; 4]>>> {
+    ) -> BoxFuture<'a, Result<Option<ownhealth_mcp::grounding::Located>>> {
         Box::pin(Lanes.ground_value(conn, blobs, document_id, page_no, name, value, unit, near))
     }
     fn page_words<'a>(

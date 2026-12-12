@@ -312,6 +312,18 @@ test('an observations proposal shows each row with its grounding and problems', 
 	assert.equal(proposalRows({ kind: 'candidate_row', payload: {} }), null);
 });
 
+test('a grounded row whose number reads two ways starts unticked', () => {
+	const row = (reason: string | null) => ({
+		input: { name: 'Leucocitos', value: '6.800', unit: '/µL', date: '2026-09-14', page: 1 },
+		observation: { value_num: '6800' },
+		grounding: 'grounded',
+		bbox: [10, 20, 60, 30],
+		checks: reason ? [{ name: 'value', ok: false, reason, detail: 'reads as 6.8 or 6800' }] : []
+	});
+	const rows = proposalRows({ kind: 'agent_proposal', payload: { kind: 'observations', rows: [row(null), row('ambiguous_separator'), row('implausible')] } }) ?? [];
+	assert.deepEqual(proposalDefaultKeep(rows), [0, 2]);
+});
+
 test('accepting a proposal keeps only the ticked rows; ungrounded rows start unticked', () => {
 	const rows = proposalRows(proposal) ?? [];
 	assert.deepEqual(proposalDefaultKeep(rows), [0]);

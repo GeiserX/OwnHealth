@@ -154,6 +154,18 @@ fn observation_schema() -> Value {
             ]},
             "loinc": {"type": ["string", "null"], "pattern": "^[0-9]{1,7}-[0-9]$"},
             "value_code": text_schema(40, true),
+            "range": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 80,
+                "description": "The lab's printed reference range, as printed (e.g. '70 - 100' or '< 200'). Left out: the stored range stays. null: the range is cleared.",
+            },
+            "flag": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 10,
+                "description": "The lab's printed flag beside the value (e.g. 'H', 'L', '*'). Left out: the stored flag stays. null: the flag is cleared.",
+            },
             "note": text_schema(500, true),
         },
         "additionalProperties": false
@@ -452,6 +464,8 @@ fn observation_previous(old: &Observation) -> Map<String, Value> {
         ("unit".into(), json!(old.printed_unit)),
         ("loinc".into(), json!(old.loinc)),
         ("value_code".into(), json!(old.value_code)),
+        ("range".into(), json!(old.printed_ref_range)),
+        ("flag".into(), json!(old.printed_flag)),
         ("timing".into(), observation_timing(old)),
         ("category".into(), json!(wire_category(&old.category))),
     ])
@@ -537,6 +551,16 @@ async fn observation_input(
         .map(|unit| if edited("unit") { unit.trim() } else { unit })
         .filter(|unit| !unit.is_empty());
     let loinc = text("loinc").map(str::trim);
+    // the lab's printed range and flag: left out keeps the stored ones, null clears them
+    let printed = |key: &str| {
+        text(key)
+            .map(|v| if edited(key) { v.trim() } else { v })
+            .filter(|v| !v.is_empty())
+    };
+    let range = printed("range");
+    let flag = printed("flag");
+    let printed_changed =
+        old.is_some_and(|old| old.printed_ref_range.as_deref() != range || old.printed_flag.as_deref() != flag);
     if fields
         .get("note")
         .and_then(Value::as_str)
@@ -555,7 +579,9 @@ async fn observation_input(
 
     let lang = ctx.principal.lang.as_str();
     let clear_code = fields.get("value_code").is_some_and(Value::is_null);
-    let parsed = (edited("value_code") || (old.is_some() && value_changed))
+    // every new value is read the way hand entry reads it: a number, a qualitative result or a titre
+    let kind = manual::parse_manual_value(value, None).ok();
+    let parsed = (edited("value_code") || value_changed)
         .then(|| parse_value(value, lang, unit))
         .transpose()?;
     let ordinal = parsed.as_ref().and_then(|p| p.text_code.as_deref());
@@ -565,7 +591,7 @@ async fn observation_input(
     let validate_code =
         edited("value_code") || old.is_some_and(|old| old.loinc.as_deref() != loinc || old.category != category);
     let explicit_code = if edited("value_code") { requested_code } else { old_code }.filter(|code| !ordinal_code(code));
-    if requested_code.is_some_and(ordinal_code) && (old.is_none() || requested_code != ordinal) {
+    if requested_code.is_some_and(ordinal_code) && requested_code != ordinal {
         return Err(v2::bad_input().into());
     }
     if let Some(code) = explicit_code
@@ -589,8 +615,14 @@ async fn observation_input(
     }) {
         return Err(v2::bad_input().into());
     }
-    let numeric_value =
-        explicit_code.is_none() && ordinal.is_none() && (value_changed || (old_explicit && edited("value_code")));
+    // a qualitative result or a titre is no number: only a numeric value is checked as one
+    let numeric_value = explicit_code.is_none()
+        && ordinal.is_none()
+        && !matches!(
+            kind,
+            Some(manual::ManualValueKind::Qualitative { .. } | manual::ManualValueKind::Titre { .. })
+        )
+        && (value_changed || (old_explicit && edited("value_code")));
     validate_observation_entry(
         value,
         at,
@@ -618,8 +650,8 @@ async fn observation_input(
         printed_name: name,
         printed_value: value,
         printed_unit: unit,
-        printed_range: old.and_then(|row| row.printed_ref_range.as_deref()),
-        printed_flag: old.and_then(|row| row.printed_flag.as_deref()),
+        printed_range: range,
+        printed_flag: flag,
         effective_at: at,
         lang,
         specimen: old.and_then(|row| row.specimen.as_deref()),
@@ -632,6 +664,7 @@ async fn observation_input(
     let mut obs = match old {
         Some(old)
             if !value_changed
+                && !printed_changed
                 && old.printed_name == name
                 && old.printed_unit.as_deref() == unit
                 && old.loinc.as_deref() == loinc
