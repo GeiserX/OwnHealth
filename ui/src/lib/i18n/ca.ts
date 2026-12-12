@@ -403,6 +403,8 @@ export const ca: Table = {
 	i2_up_attached: "Adjuntat",
 	i2_job_queued: "En cua",
 	i2_job_running: "S'està important",
+	i2_job_stored: "Desat",
+	i2_job_unknown: "Estat de la importació no disponible",
 	i2_job_done: "Importat",
 	i2_job_failed: "Ha fallat, es torna a provar",
 	i2_job_dead: "Ha fallat",

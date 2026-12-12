@@ -30,18 +30,18 @@
 	const check = new Loader<DrugCheckView>();
 	const allergies = new Loader<RecordOut[]>();
 
-	$effect(() => {
+	function loadCheck() {
 		const slug = prof?.slug;
 		const d = drug.trim();
-		void i18n.lang;
-		if (!slug || !d) return;
-		check.run(() => getDrugCheckView(slug, d, i18n.lang), `${slug}/${d}`);
-	});
-	$effect(() => {
+		const lang = i18n.lang;
+		if (slug && d) void check.run(() => getDrugCheckView(slug, d, lang), JSON.stringify([slug, d, lang]));
+	}
+	function loadAllergies() {
 		const slug = prof?.slug;
-		if (!slug) return;
-		allergies.run(async () => (await listRecords(slug, 'allergy')).items, slug);
-	});
+		if (slug) void allergies.run(async () => (await listRecords(slug, 'allergy')).items, slug);
+	}
+	$effect(loadCheck);
+	$effect(loadAllergies);
 
 	function submit(e: SubmitEvent) {
 		e.preventDefault();
@@ -90,7 +90,7 @@
 {:else if unknown}
 	<div class="card"><div class="empty">{tf('i2_drug_unknown', { drug })}</div></div>
 {:else if check.error}
-	<div class="card"><NotReady error={check.error} /></div>
+	<div class="card"><NotReady error={check.error} onretry={loadCheck} /></div>
 {:else if check.loading && !c}
 	<div class="card"><div class="empty">{t('loading')}</div></div>
 {:else if c}
@@ -206,7 +206,7 @@
 			<section class="card">
 				<h3>{t('i2_allergies')}</h3>
 				{#if allergies.error}
-					<NotReady error={allergies.error} />
+					<NotReady error={allergies.error} onretry={loadAllergies} />
 				{:else if allergyItems.length}
 					{#each allergyItems as a (a.id)}<div>
 							<b>{a.title}</b>

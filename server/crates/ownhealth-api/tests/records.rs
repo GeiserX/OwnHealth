@@ -2728,3 +2728,24 @@ async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn done_picker_uses_current_ordinary_evidence_days() -> R {
+    let a = app().await?;
+    for (kind, fields) in [
+        ("visit", json!({"period_start":"2024-05-03T14:00:00Z", "reason_text":"Synthetic visit"})),
+        ("procedure", json!({"performed":"2024-05-02", "text":"Synthetic private", "sensitivity":["mental_health"]})),
+        ("immunization", json!({"occurred":"2099-01-01", "vaccine":"Synthetic future"})),
+    ] {
+        let url = format!("/profiles/alex/records/{kind}");
+        let (status, _) = post(&a, "alex", &url, fields).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, result) = get(&a, "alex", &format!("{url}?evidence=true")).await?;
+        if kind == "visit" {
+            assert_eq!(result["items"][0]["evidence_day"], "2024-05-03");
+        } else {
+            assert_eq!(result["items"], json!([]));
+        }
+    }
+    Ok(())
+}

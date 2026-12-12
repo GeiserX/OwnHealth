@@ -1921,3 +1921,16 @@ async fn a_fhir_file_with_relatives_moves_without_touching_a_shared_relative() -
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn document_pages_distinguish_stored_files_from_imports() -> R {
+    let a = app().await?;
+    let doc = imported(&a).await?;
+    let page = get(&a, "alex", "/profiles/alex/documents?limit=1&offset=0").await?.json();
+    assert_eq!(page["items"][0]["id"], doc.to_string());
+    assert_eq!(page["items"][0].get("import_state"), Some(&Value::Null));
+    assert_eq!(page.get("next_offset"), Some(&Value::Null));
+    let end = get(&a, "alex", "/profiles/alex/documents?limit=1&offset=1").await?.json();
+    assert_eq!(end["items"], json!([]));
+    Ok(())
+}

@@ -3,6 +3,7 @@
 	// schedule, since when, why, who prescribed them, the codes the source sent, PGx badges), the history
 	// of each medicine (a pause and a restart, corrected versions), and the check-a-drug box.
 	import '#lib/components/pages2/pages2.css';
+	import { readState } from '#lib/logic/completeness';
 	import { getDrugCheckView, listRecords } from '#lib/api';
 	import type { DrugCheckView, RecordOut } from '#lib/api/types';
 	import DrugCheckCard from '#lib/components/DrugCheckCard.svelte';
@@ -16,14 +17,14 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { phenotypeText } from '#lib/logic/genome';
 	import { isActionable } from '#lib/logic/health';
-	import { DECISION_RECORDED, codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, medicationState, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
+	import { DECISION_RECORDED, codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, medicationState, replacedReason } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
 	const canWrite = $derived(!!prof && prof.role !== 'viewer');
 	const today = new Date().toISOString().slice(0, 10);
 	const meds = new Loader<RecordOut[]>();
-	const pgx = new Loader<PgxViews<DrugCheckView>>();
+	let checks = $state.raw<Record<string, Loader<DrugCheckView>>>({});
 	let adding = $state(false);
 	let correcting = $state<string | null>(null);
 	// the current row whose "I no longer take this" form is open
@@ -62,20 +63,27 @@
 	// The name the drug check resolves: the ingredient when the record has one.
 	const drugOf = (r: RecordOut) => s(r, 'ingredient') ?? s(r, 'name') ?? r.title;
 
-	// One drug check per current medicine, for its PGx badges. A drug the check does not know has none;
-	// supplements are not in CPIC, so they are not asked about. Answers carry the profile they were asked
-	// for, so another profile's answers never show here.
+	// A slow or unavailable check only affects that medicine. On profile or
+	// language change the old loaders are detached, including late retries.
 	$effect(() => {
 		const slug = prof?.slug;
 		const lang = i18n.lang;
-		const names = [...new Set(current.filter((r) => s(r, 'kind') !== 'supplement').map(drugOf))].sort();
-		if (!slug || !names.length) return;
-		pgx.run(async () => {
-			const answers = await Promise.all(names.map((n) => getDrugCheckView(slug, n, lang).catch(() => null)));
-			return { slug, views: Object.fromEntries(names.map((n, i) => [n, answers[i]])) };
-		}, `${slug}/${lang}/${names.join('|')}`);
+		const names = new Set(current.filter(r => s(r, 'kind') !== 'supplement').map(drugOf));
+		const next: typeof checks = Object.create(null);
+		if (slug) for (const name of names) {
+			const check = new Loader<DrugCheckView>();
+			next[name] = check;
+			void check.run(() => getDrugCheckView(slug, name, lang));
+		}
+		checks = next;
 	});
-	const view = (r: RecordOut) => pgxFor(pgx.data, prof?.slug, drugOf(r), r.detail.kind);
+	const lookup = (r: RecordOut) => r.detail.kind === 'supplement' ? null : checks[drugOf(r)];
+	const view = (r: RecordOut) => lookup(r)?.data;
+	function retry(r: RecordOut) {
+		const slug = prof?.slug;
+		const name = drugOf(r);
+		if (slug) void lookup(r)?.run(() => getDrugCheckView(slug, name, i18n.lang));
+	}
 	const badges = (r: RecordOut) => view(r)?.pgx ?? [];
 	const guided = (r: RecordOut, gene: string) => (view(r)?.guidance ?? []).some((g) => g.source !== 'DPWG' && g.applies_to.startsWith(gene));
 	// Why a version was replaced, in the reader's language when an agent proposal replaced it.
@@ -110,6 +118,7 @@
 		{:else}
 			{#each current as r (r.id)}
 				{@const chips = codeChips(r.detail)}
+				{@const result = lookup(r)}
 				<div class="medrow">
 					<div class="p2row" style="align-items:flex-start;flex-wrap:nowrap">
 						<div style="flex:1;min-width:0">
@@ -127,6 +136,16 @@
 									{#if s(r, 'reason_text')}{t('med_reason')}: {s(r, 'reason_text')}{/if}
 									{#if s(r, 'prescriber')}{s(r, 'reason_text') ? ' · ' : ''}{t('med_prescriber')}: {s(r, 'prescriber')}{/if}
 								</div>
+							{/if}
+							{#if result?.loading}<div class="dim">{t('loading')}</div>
+							{:else if result?.error}
+								{#if readState(result) === 'unknown'}
+									<div class="dim">{t('err_drug_unknown')}</div>
+								{:else if readState(result) === 'denied'}
+									<div class="dim">{t('h1_noaccess')}</div>
+								{:else}
+									<NotReady error={result.error} onretry={() => retry(r)} />
+								{/if}
 							{/if}
 							{#if badges(r).length || chips.length}<div class="chips">
 								{#each badges(r) as x (x.gene)}

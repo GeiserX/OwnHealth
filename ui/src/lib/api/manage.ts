@@ -1,6 +1,7 @@
 // Endpoints the "manage" pages read (lane I owns this file): wearables, import & review, family, MCP & access.
 // Backends: lane C (wearables.py, records.py), lane B (documents.py), lane G (tokens.py, audit.py, family.py),
 // lane F (mcp_usage.py). Review and uploads are in core.ts.
+import { collect } from '#lib/logic/completeness';
 import { del, get, p, post, put, request, requestBlob } from './core';
 import type { Lang } from '../i18n/langs';
 import type { Relationship } from '../logic/people';
@@ -30,7 +31,11 @@ import type {
 export const getWearables = (profile: string, lang?: string, days?: number) =>
 	get<WearablesSummary>(`${p(profile)}/wearables/summary`, { lang, days });
 
-/** `latest: 'fhir'`: only the documents a FHIR import read (a file or a connector pull), the newest stored first. */
+export const allDocuments = (profile: string, q?: string) => collect(async offset => {
+	const page = await get<{ items: DocumentSummary[]; next_offset?: number | null }>(`${p(profile)}/documents`, { q, offset, limit: 100 });
+	return { items: page.items, next: page.next_offset ?? null };
+});
+/** `latest: 'fhir'`: only the documents a FHIR import read, the newest stored first. */
 export const listDocuments = (profile: string, q: { q?: string; type?: string; latest?: 'fhir'; limit?: number } = {}) =>
 	get<{ items: DocumentSummary[] }>(`${p(profile)}/documents`, q);
 export const getDocument = (id: Uuid) => get<DocumentDetail>(`/documents/${id}`);
@@ -42,6 +47,8 @@ export const requestDocumentFile = (id: Uuid, filename: string) => requestBlob('
 export const requestPageImage = (id: Uuid, page: number) => requestBlob('GET', pageImagePath(id, page), undefined, 'page.png');
 
 /** `history` adds the superseded and retracted versions of every current record. */
+export const listEvidence = (profile: string, kind: 'visit' | 'procedure' | 'immunization') =>
+	get<{ items: (RecordOut & {evidence_day: string})[] }>(`${p(profile)}/records/${kind}`, {evidence:true});
 export const listRecords = (profile: string, kind: RecordOut['kind'], history = false) =>
 	get<{ items: RecordOut[] }>(`${p(profile)}/records/${kind}`, history ? { history: true } : undefined);
 

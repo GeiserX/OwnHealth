@@ -482,6 +482,7 @@ export interface Timeline {
 // ------------------------------------------------ lane B: documents ----
 
 export interface DocumentSummary {
+	import_state?: JobInfo['state'] | null;
 	id: Uuid;
 	profile_id: Uuid | null;
 	filename: UntrustedText | null;

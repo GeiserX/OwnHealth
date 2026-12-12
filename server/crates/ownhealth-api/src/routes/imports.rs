@@ -289,6 +289,7 @@ fn withhold(j: &mut Value) {
 async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>) -> R<Json<Value>> {
     let mut e = Errors::new();
     let limit = e.int("query", &q, "limit", 50, Some(1), Some(200));
+    let before = param(&q, "before").map(|_| e.int("query", &q, "before", 0, Some(1), None));
     e.done()?;
     let ids: Option<Vec<i64>> = param(&q, "ids").filter(|s| !s.is_empty()).map(|s| {
         s.split(',')
@@ -305,11 +306,12 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
          payload->>'profile_id' as profile_id, payload->>'filename' as filename, \
          payload->>'document_id' as document_id from job \
          where payload->>'profile_id' = any($1) and ($2::bigint[] is null or id = any($2)) \
-         order by id desc limit $3",
+         and ($4::bigint is null or id < $4) order by id desc limit $3",
     )
     .bind(&pids)
     .bind(&ids)
     .bind(limit)
+    .bind(before)
     .fetch_all(&mut *tx)
     .await?;
     let mut jobs = rows

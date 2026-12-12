@@ -1,0 +1,1 @@
+- Documents, import review and prevention evidence include older pages. Imports track every job, stored files have a separate status, and unavailable history and medicine checks offer recovery without suggesting that the record is empty.

@@ -7,6 +7,7 @@
 	import type { ImportItem, JobInfo } from '#lib/api/types';
 	import { t } from '#lib/i18n/index.svelte';
 	import { errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
+	import { pendingJobs, terminal } from '#lib/logic/completeness';
 	import { poller } from '#lib/logic/poll';
 	import { cgmLines, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocId, fitHidden, fitLines } from '#lib/logic/fit_import';
@@ -40,11 +41,12 @@
 
 	// OwnGenome folders hold reports too; only these travel.
 	const GENOME_FILE = /(\.json|\.ndjson|\.vcf\.gz|\.vcf\.bgz|\.tbi)$/i;
-	const TERMINAL = new Set(['done', 'failed', 'dead']);
+	let tracking = $state(false);
+	const busyBatch = $derived(busy || tracking);
 
 	async function send(list: File[], fromFolder = false) {
 		// A drop does not go through the disabled buttons, so a second upload is refused here.
-		if (busy) return;
+		if (busyBatch) return;
 		const files = fromFolder ? list.filter((f) => GENOME_FILE.test(f.name)) : list;
 		skipped = list.length - files.length;
 		error = null;
@@ -58,6 +60,7 @@
 			// the panel closed or moved to another profile while the files travelled: their rows stay out
 			if (gone) return;
 			items = res.items;
+			jobs = {};
 			poll();
 		} catch (e) {
 			error = { text: errText(e), raw: errRaw(e) };
@@ -70,15 +73,19 @@
 	const jobPoll = poller({
 		tick: async () => {
 			const ids = items.map((i) => i.job_id).filter((x): x is number => typeof x === 'number');
-			if (!ids.length) return true;
-			const res = await listJobs(ids);
-			for (const j of res.jobs) jobs[j.id] = j;
-			return ids.every((id) => jobs[id] && TERMINAL.has(jobs[id].state));
+			return pendingJobs(ids, jobs, async batch => (await listJobs(batch)).jobs);
 		},
-		ondone: () => ondone(docIds()),
-		onfail: (e) => (error = { text: errText(e), raw: errRaw(e) })
+		ondone: () => {
+			tracking = false;
+			ondone([...new Set(docIds())]);
+		},
+		onfail: (e) => { error = { text: t('i2_job_unknown'), raw: errRaw(e) }; }
 	});
-	const poll = () => jobPoll.start();
+	function poll() {
+		error = null;
+		tracking = true;
+		jobPoll.start();
+	}
 	// The document each upload made, from the upload answer or its finished job (a FIT or CGM export's
 	// job names it in its result, which reaches only those who may read wearables).
 	const docOf = (i: ImportItem) =>
@@ -131,17 +138,19 @@
 >
 	<h3>{tf('i2_up_t', { name: profileName })}<span class="r kinds">{t('i2_up_kinds')}</span></h3>
 	<div class="p2row">
-		<button class="btn pri" onclick={() => fileEl?.click()} disabled={busy}>{t('i2_up_files')}</button>
-		<button class="btn" onclick={() => dirEl?.click()} disabled={busy}>{t('i2_up_folder')}</button>
+		<button class="btn pri" onclick={() => fileEl?.click()} disabled={busyBatch}>{t('i2_up_files')}</button>
+		<button class="btn" onclick={() => dirEl?.click()} disabled={busyBatch}>{t('i2_up_folder')}</button>
 		<span class="muted" style="font-size:12px">{t('i2_up_drop')}</span>
 		<input bind:this={fileEl} type="file" multiple hidden accept=".pdf,image/*,.heic,.zip,.json,.ndjson,.fit,.gz,.bgz,.tbi,.db,.sqlite,.sqlite3,.csv,text/csv,.xml,text/xml,application/xml,application/vnd.sqlite3,application/x-sqlite3,application/octet-stream" onchange={(e) => send(files(e))} />
-		<input bind:this={dirEl} type="file" hidden {...{ webkitdirectory: true }} onchange={(e) => send(files(e), true)} />
+		<input bind:this={dirEl} type="file" disabled={busyBatch} hidden {...{ webkitdirectory: true }} onchange={(e) => send(files(e), true)} />
 	</div>
 	<div class="note" style="margin-top:8px">
 		<span>{t('i2_up_genome')} <a href="https://github.com/GeiserX/OwnGenome" target="_blank" rel="noopener">OwnGenome</a> (https://github.com/GeiserX/OwnGenome).</span>
 	</div>
 	{#if busy}<div class="muted" role="status" style="margin-top:8px">{t('i2_up_sending')}</div>{/if}
-	{#if error}<div class="p2err" role="alert" style="margin-top:8px" title={error.raw || undefined}>{error.text}</div>{/if}
+	{#if error}<div class="p2err" role="alert" style="margin-top:8px" title={error.raw || undefined}>{error.text}
+		{#if tracking}<button class="btn sm" onclick={poll}>{t('retry')}</button>{/if}
+	</div>{/if}
 	{#if skipped}<div class="dim" style="margin-top:6px;font-size:11.5px">{tf('i2_up_skipped', { n: skipped })}</div>{/if}
 	{#if items.length}
 		<div class="tscroll">
@@ -154,7 +163,7 @@
 					{@const n = d && j?.state === 'done' ? rowsOf(d) : 0}
 					{@const cgm = j?.state === 'done' ? cgmLines(j.result) : null}
 					{@const fit = j?.state === 'done' ? fitLines(j.result) : null}
-					{@const archive = j && isActivityExportJob(j.kind) && TERMINAL.has(j.state) ? exportSummary(j.result) : null}
+					{@const archive = j && isActivityExportJob(j.kind) && terminal.has(j.state) ? exportSummary(j.result) : null}
 					<tr>
 						<td class="fname">{#if d && (j?.state === 'done' || i.duplicate)}<a href="?doc={d}">{i.filename}</a>{:else}{i.filename}{/if}</td>
 						<td class="dim" title={i.kind}>{t('i2_ik_' + i.kind) !== 'i2_ik_' + i.kind ? t('i2_ik_' + i.kind) : i.kind}</td>

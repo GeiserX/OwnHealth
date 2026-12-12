@@ -4,14 +4,15 @@
 	// over the page text (needs read:documents_text; filenames are always searchable).
 	import '#lib/components/pages2/pages2.css';
 	import { page } from '$app/state';
-	import { listDocuments, listJobs, retractDocument } from '#lib/api';
-	import type { DocumentSummary, JobInfo } from '#lib/api/types';
+	import { allDocuments, retractDocument } from '#lib/api';
+	import type { DocumentSummary } from '#lib/api/types';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { errText, Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { day, plain } from '#lib/components/pages2/fmt';
+	import { importStatus } from '#lib/logic/completeness';
 	import { documentYears } from '#lib/logic/documents';
 	import { cgmDoc } from '#lib/logic/cgm_import';
 	import { t } from '#lib/i18n/index.svelte';
@@ -19,8 +20,7 @@
 
 	const prof = $derived(currentProfile());
 	const docs = new Loader<DocumentSummary[]>();
-	// The newest import job per document: a file is "imported" only once its job is done.
-	let jobs = $state<Record<string, JobInfo>>({});
+	let limit = $state(100);
 	let q = $state('');
 	let applied = $state('');
 	let type = $state('');
@@ -37,37 +37,29 @@
 	function load() {
 		const slug = prof?.slug;
 		if (!slug) return;
-		docs.run(async () => (await listDocuments(slug, { q: applied || undefined, type: type || undefined })).items, slug);
-		listJobs()
-			.then((r) => {
-				const m: Record<string, JobInfo> = {};
-				for (const j of r.jobs) if (j.document_id && !m[j.document_id]) m[j.document_id] = j;
-				jobs = m;
-			})
-			.catch(() => (jobs = {}));
+		const search = applied;
+		docs.run(() => allDocuments(slug, search || undefined), JSON.stringify([slug, search]));
 	}
-	$effect(() => {
+	$effect(load);
+	const seenTypes = $derived([...new Set((docs.data ?? []).map(d => d.doc_type ?? 'other'))]);
+	$effect.pre(() => {
+		void prof?.slug;
+		void applied;
+		type = '';
+	});
+	$effect.pre(() => {
 		void prof?.slug;
 		void applied;
 		void type;
-		load();
-	});
-	// Types seen in the unfiltered list, so the chips do not vanish once one is picked.
-	let seenTypes = $state<string[]>([]);
-	$effect(() => {
-		for (const d of docs.data ?? []) if (d.doc_type && !seenTypes.includes(d.doc_type)) seenTypes = [...seenTypes, d.doc_type];
-	});
-	$effect(() => {
-		void prof?.slug;
-		seenTypes = [];
-		type = '';
+		limit = 100;
 	});
 	// A viewer reads; uploading and retracting are for the roles that write.
 	const canWrite = $derived(!!prof && prof.role !== 'viewer');
 	// Not shared with you: nothing on this screen can work, so only the lock shows.
 	const denied = $derived(docs.error instanceof ApiError && docs.error.status === 403);
 	const canText = $derived(prof?.scopes.includes('read:documents_text') ?? false);
-	const rows = $derived(docs.data ?? []);
+	const matches = $derived((docs.data ?? []).filter(d => !type || (d.doc_type ?? 'other') === type));
+	const rows = $derived(matches.slice(0, limit));
 	const byYear = $derived(documentYears(rows, t('i2_undated')));
 	let retractBusy = $state(false);
 	async function retract(id: string) {
@@ -126,7 +118,7 @@
 {:else if docs.loading && !docs.data}
 	<div class="card"><div class="empty">{t('loading')}</div></div>
 {:else if !rows.length}
-	<div class="card"><div class="empty">{applied ? tf('i2_docs_nohit', { q: applied }) : t('i2_docs_none')}</div></div>
+	<div class="card"><div class="empty">{type || applied ? tf('i2_docs_nohit', { q: type ? t('i2_dt_' + type) : applied }) : t('i2_docs_none')}</div></div>
 {:else}
 	<div class="card" style="padding:6px 6px 2px">
 		<div class="tscroll">
@@ -136,6 +128,7 @@
 				{#each byYear as [year, list] (year)}
 					<tr class="yr-row"><td colspan="7">{year}</td></tr>
 					{#each list as d (d.id)}
+						{@const state = importStatus(d.import_state)}
 						{@const cgm = cgmDoc(d.flags)}
 						{@const provider = cgm ? vendorName(cgm.vendor) : d.provider_name}
 						<tr class:gone={d.status === 'retracted'}>
@@ -151,10 +144,8 @@
 							<td class="st">
 								{#if d.status === 'retracted'}<span class="pill p-stale"><i aria-hidden="true"></i>{t('i2_retracted')}</span>
 								{:else if d.open_review}<a class="pill p-watch" href="/import-review?doc={d.id}"><i aria-hidden="true"></i>{tf('i2_to_review', { n: d.open_review })}</a>
-								{:else if jobs[d.id] && jobs[d.id].state !== 'done'}
-									{@const j = jobs[d.id]}
-									<span class="pill {j.state === 'dead' ? 'p-out' : 'p-info'}" title={j.last_error ?? ''}><i aria-hidden="true"></i>{t('i2_job_' + j.state)}</span>
-								{:else}<span class="pill p-ok"><i aria-hidden="true"></i>{t('i2_imported')}</span>{/if}
+								{:else if state === 'done'}<span class="pill p-ok"><i aria-hidden="true"></i>{t('i2_imported')}</span>
+								{:else}<span class="pill {state === 'dead' || state === 'failed' ? 'p-out' : 'p-info'}">{t('i2_job_' + state)}</span>{/if}
 								{#each flagWords(d.flags) as fw (fw)} <span class="pill p-out" title="trust: untrusted_text"><i aria-hidden="true"></i>{t('i2_flag_' + fw)}</span>{/each}
 							</td>
 							<td class="acts-cell" style="text-align:right;white-space:nowrap">
@@ -178,6 +169,7 @@
 				{/each}
 			</tbody>
 		</table>
+		{#if matches.length > limit}<button class="btn" onclick={() => (limit += 100)}>{t('i2_garmin_more')}</button>{/if}
 		</div>
 	</div>
 {/if}

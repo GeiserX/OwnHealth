@@ -1,4 +1,5 @@
 // Typed fetch wrapper and the foundation endpoints. Same-origin; the session cookie rides along.
+import { collect } from '#lib/logic/completeness';
 import { filenameFromDisposition } from '#lib/logic/download';
 import { validationDetail } from '#lib/logic/errors';
 import { app } from '#lib/state/app.svelte';
@@ -86,8 +87,17 @@ export const getProfiles = () => get<ProfileSummary[]>('/profiles');
 export const getSource = (srcId: string, includeText = false) =>
 	get<SourceDetail>(`/sources/${encodeURIComponent(srcId)}`, { include_text: includeText || undefined });
 
-export const listReview = (q: { status?: string; profile?: string; kind?: string; document_id?: Uuid } = {}) =>
+export const listReview = (q: { status?: string; profile?: string; kind?: string; document_id?: Uuid; limit?: number; offset?: number } = {}) =>
 	get<{ items: ReviewItem[]; open: number; open_by_kind?: Record<string, number> }>('/review', q);
+export async function completeReview(profile: string, document_id?: Uuid) {
+	const limit = 100;
+	const first = await listReview({ status: 'open', profile, document_id, offset: 0, limit });
+	const items = await collect(async offset => {
+		const page = offset ? await listReview({ status: 'open', profile, document_id, offset, limit }) : first;
+		return { items: page.items, next: page.items.length === limit ? offset + limit : null };
+	});
+	return { ...first, items };
+}
 export const getReviewItem = (id: Uuid) => get<ReviewItem>(`/review/${id}`);
 export const acceptReview = (id: Uuid, edits?: Record<string, unknown>) =>
 	post<{ id: Uuid; status: 'accepted'; result_ids: Uuid[] }>(`/review/${id}/accept`, { edits: edits ?? null });
@@ -117,4 +127,8 @@ export function uploadFiles(profile: string, files: File[]): Promise<{ items: Im
 	for (const f of files) form.append('files', f, f.name);
 	return request('POST', '/imports', { body: form });
 }
-export const listJobs = (ids?: number[]) => get<{ jobs: JobInfo[] }>('/jobs', { ids: ids?.join(',') });
+export const listJobs = (ids?: number[]) => get<{ jobs: JobInfo[] }>('/jobs', { ids: ids?.join(','), limit: ids?.length });
+export const importHistory = () => collect(async before => {
+	const { jobs } = await get<{jobs:JobInfo[]}>('/jobs', { limit: 200, before: before || undefined });
+	return { items: jobs, next: jobs.length === 200 ? jobs[jobs.length-1].id : null };
+});

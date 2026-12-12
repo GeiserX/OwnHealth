@@ -355,6 +355,19 @@ pub async fn list_for(
     limit: i64,
     fhir_newest: bool,
 ) -> Result<Value, ApiError> {
+    list_page(conn, principal, p, q, doc_type, (limit, None), fhir_newest).await
+}
+
+async fn list_page(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    p: &str,
+    q: Option<&str>,
+    doc_type: Option<&str>,
+    page: (i64, Option<i64>),
+    fhir_newest: bool,
+) -> Result<Value, ApiError> {
+    let (limit, offset) = page;
     let r = match Uuid::parse_str(p) {
         Ok(id) => ProfileRef::Id(id),
         Err(_) => ProfileRef::Name(p),
@@ -423,12 +436,12 @@ pub async fn list_for(
     let order = if fhir_newest {
         "d.created_at desc, d.id".to_string()
     } else {
-        format!("{EVIDENCE_AT} desc nulls last, d.created_at desc")
+        format!("{EVIDENCE_AT} desc nulls last, d.created_at desc, d.id")
     };
     let sql = format!(
         "select {COLS}, d.reported_at, ({scope}) as access_scope, {EVIDENCE_AT}::date as evidence_day{snippet} \
          from document d where {} and ($4::text is null or true) \
-         order by {order} limit $3",
+         order by {order} limit $3 offset $5",
         wh.join(" and ")
     );
     // Use the search snapshot for the audit, including when the match query returns no rows.
@@ -445,8 +458,9 @@ pub async fn list_for(
     let mut rows: Vec<PgRow> = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(perm.profile.id)
         .bind(doc_type)
-        .bind(limit)
+        .bind(limit + i64::from(offset.is_some()))
         .bind(q)
+        .bind(offset.unwrap_or_default())
         .fetch_all(&mut *conn)
         .await?;
     // Even an empty result can disclose that no readable page text matched the query.
@@ -462,7 +476,28 @@ pub async fn list_for(
             rows.clear();
         }
     }
+    let more = rows.len() as i64 > limit;
+    if more {
+        rows.pop();
+    }
     let docs: Vec<Uuid> = rows.iter().map(|row| row.try_get("id")).collect::<Result<_, _>>()?;
+    // Resolve only states for documents on the authorized page. A stored file
+    // without an import job is distinct from a successful import.
+    let mut states = std::collections::HashMap::<String, String>::new();
+    if offset.is_some() && !docs.is_empty() {
+        let keys: Vec<_> = docs.iter().map(ToString::to_string).collect();
+        let latest: Vec<(String, String)> = sqlx::query_as(
+            "select distinct on (doc) doc, state from (
+                select id, state, coalesce(payload->>'document_id', result->>'document_id') as doc
+                from job where payload->>'profile_id' = $1 and kind like 'import.%'
+             ) j where doc = any($2) order by doc, id desc",
+        )
+        .bind(perm.profile.id.to_string())
+        .bind(keys)
+        .fetch_all(&mut *conn)
+        .await?;
+        states.extend(latest);
+    }
     let open = super::review::shown_per_document(&mut *conn, &perm, &docs).await?;
     let mut items = Vec::new();
     let mut ids = Vec::new();
@@ -483,6 +518,9 @@ pub async fn list_for(
             "evidence_day".into(),
             j.get("evidence_day").cloned().unwrap_or(Value::Null),
         );
+        if offset.is_some() {
+            item.insert("import_state".into(), json!(states.get(&doc.to_string())));
+        }
         items.push(Value::Object(item));
     }
     let action = if q.is_some() { "search" } else { "read" };
@@ -495,7 +533,11 @@ pub async fn list_for(
         action,
     )
     .await?;
-    Ok(json!({ "items": items }))
+    let mut response = json!({ "items": items });
+    if let Some(start) = offset {
+        response["next_offset"] = json!(more.then(|| start.saturating_add(limit)));
+    }
+    Ok(response)
 }
 
 async fn list_documents(
@@ -507,6 +549,7 @@ async fn list_documents(
     let mut e = Errors::new();
     let q = e.str_max(&qs, "q", 200);
     let limit = e.int("query", &qs, "limit", 100, Some(1), Some(500));
+    let offset = param(&qs, "offset").map(|_| e.int("query", &qs, "offset", 0, Some(0), None));
     let latest = param(&qs, "latest");
     if let Some(v) = latest.filter(|v| *v != "fhir") {
         e.push(
@@ -520,7 +563,7 @@ async fn list_documents(
     e.done()?;
     let doc_type = param(&qs, "type");
     let mut tx = rt.pool.begin().await?;
-    let out = list_for(&mut tx, &principal, &p, q, doc_type, limit, latest.is_some()).await?;
+    let out = list_page(&mut tx, &principal, &p, q, doc_type, (limit, offset), latest.is_some()).await?;
     tx.commit().await?;
     Ok(private_json(out))
 }

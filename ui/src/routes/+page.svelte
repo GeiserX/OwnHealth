@@ -1,8 +1,9 @@
 <script lang="ts">
 	// Health at a glance (mockup screen #dashboard). Everything shown comes from GET /profiles/{p}/dashboard
 	// (lane E): status words, markers, sparklines, changes, due items. The page never computes a status.
+	import { readState } from '#lib/logic/completeness';
 	import { untrack } from 'svelte';
-	import { getDashboard, getStatus, listReview } from '#lib/api';
+	import { getDashboard, getStatus, completeReview } from '#lib/api';
 	import type { Dashboard, ReviewItem, Status, SystemCard } from '#lib/api/types';
 	import { C } from '#lib/components/colors';
 	import HouseholdRow from '#lib/components/HouseholdRow.svelte';
@@ -56,7 +57,7 @@
 		const lang = i18n.lang;
 		if (!slug) return;
 		dash.run(() => getDashboard(slug, lang), slug);
-		queue.run(() => listReview({ status: 'open', profile: slug }), slug);
+		queue.run(() => completeReview(slug), slug);
 	}
 	$effect(load);
 
@@ -65,8 +66,9 @@
 	// singular, and the agent part only shows when an agent proposed something.
 	const queueLine = $derived.by(() => {
 		const items = queue.data?.items ?? [];
+		if (items.length !== reviewOpen) return tp('h1_q_rows', reviewOpen);
 		const docs = new Set(items.map((i) => i.document_id).filter(Boolean)).size;
-		const agent = items.filter((i) => i.kind === 'agent_proposal').length;
+		const agent = items.filter((i) => i.kind === 'agent_proposal' || i.kind === 'mcp_change').length;
 		const line = `${tp('h1_q_rows', reviewOpen)} ${docs ? tp('h1_q_docs', docs) : t('h1_q_nodoc')}`;
 		return agent ? `${line}, ${tp('h1_q_agent', agent)}` : line;
 	});
@@ -151,9 +153,8 @@
 	</div>
 {:else if dash.loading && !dash.data}
 	<div class="card"><div class="empty">{t('loading')}</div></div>
-{:else if dash.error}
+{:else if ['denied', 'failed', 'unknown'].includes(readState(dash))}
 	<div class="card"><NotReady error={dash.error} onretry={load} /></div>
-	<div class="card" style="margin-top:12px"><div class="empty">{t('h1_nodash')}</div></div>
 {:else if dash.data}
 	{@const d = dash.data}
 	{#if blank}

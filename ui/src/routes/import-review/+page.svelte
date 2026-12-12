@@ -17,8 +17,9 @@
 		getDocument,
 		listDocuments,
 		listInboxes,
-		listJobs,
-		listReview,
+		importHistory,
+		allDocuments,
+		completeReview,
 		rejectReview,
 		retractDocument
 	} from '#lib/api';
@@ -27,6 +28,7 @@
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
 	import { FHIR_ITEM_KINDS, clinvarFailing, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { readState } from '#lib/logic/completeness';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -58,8 +60,22 @@
 		pdf: 'PDF', image: 'PNG / JPEG', fhir_json: 'FHIR (JSON)', fhir_ndjson: 'FHIR (NDJSON)', ccda: 'C-CDA',
 	};
 	const prof = $derived(currentProfile());
-	// sources is null when the inbox list failed for another reason than "not yours to manage".
-	const queue = new Loader<{ slug: string; items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
+	const queue = new Loader<{ slug: string; items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number> }>();
+	// Independent reads: a failed tile can retry without rebuilding active review forms.
+	const documents = new Loader<DocumentSummary[]>();
+	const jobs = new Loader<JobInfo[]>();
+	const sources = new Loader<InboxSource[]>();
+	const newestFhir = new Loader<DocumentSummary | null>();
+	function loadDocuments() {
+		const slug = prof?.slug;
+		if (slug) return documents.run(() => allDocuments(slug), slug);
+	}
+	function loadFhir() {
+		const slug = prof?.slug;
+		if (slug) return newestFhir.run(async () => (await listDocuments(slug, { latest: 'fhir', limit: 1 })).items[0] ?? null, slug);
+	}
+	const loadJobs = () => jobs.run(importHistory, prof?.slug);
+	const loadSources = () => sources.run(async () => (await listInboxes()).items, prof?.slug);
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
@@ -103,7 +119,7 @@
 	}
 	const itemParam = $derived(page.url.searchParams.get('item'));
 	const documentSummary = (id: string | null) =>
-		doc.data?.id === id ? doc.data : queue.data?.docs.find((d) => d.id === id);
+		doc.data?.id === id ? doc.data : documents.data?.find((d) => d.id === id);
 	const docName = (id: string | null) => {
 		const d = documentSummary(id);
 		return d ? docLabel(d) : '';
@@ -114,21 +130,26 @@
 		if (!slug) return Promise.resolve();
 		inspectingTransfer = null;
 		const linkedId = itemParam;
+		const pinned = page.url.searchParams.get('doc');
+		void loadDocuments();
+		void loadFhir();
+		void loadJobs();
+		void loadSources();
 		return queue.run(async () => {
-			const [r, d, f, j, s, linked] = await Promise.all([
-				listReview({ status: 'open', profile: slug }),
-				listDocuments(slug).catch(() => ({ items: [] as DocumentSummary[] })),
-				// the FHIR tile's newest import, whatever the evidence order of the list above puts first
-				listDocuments(slug, { latest: 'fhir', limit: 1 }).then((x) => x.items[0] ?? null, () => null),
-				listJobs().catch(() => ({ jobs: [] as JobInfo[] })),
-				// The inbox tile; a viewer who cannot manage sources (403) just sees the setup tile. Any other
-				// failure leaves the tile at '—' rather than claiming there is no inbox.
-				listInboxes().catch((e) => (e instanceof ApiError && e.status === 403 ? { items: [] as InboxSource[] } : { items: null })),
-				linkedId ? getReviewItem(linkedId).catch(() => null) : null
+			const [r, linked, pinnedRows] = await Promise.all([
+				completeReview(slug),
+				linkedId ? getReviewItem(linkedId).catch(e => {
+					if (e instanceof ApiError && e.status === 404) return null;
+					throw e;
+				}) : null,
+				pinned ? completeReview(slug, pinned) : null
 			]);
-			const linkedChange = linked?.kind === 'mcp_change' && linked.status === 'open' ? linked : null;
-			return { slug, items: r.items, linkedChange, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
-		}, `${slug}:${linkedId ?? ''}`);
+			const linkedChange = linked?.status === 'open' ? linked : null;
+			const items = pinnedRows
+				? [...r.items.filter(i => i.document_id !== pinned), ...pinnedRows.items.filter(i => i.document_id === pinned)]
+				: r.items;
+			return { slug, items, linkedChange, openByKind: r.open_by_kind };
+		}, JSON.stringify([slug, linkedId, pinned]));
 	}
 	$effect(() => {
 		void prof?.slug;
@@ -148,7 +169,7 @@
 	const isObsProposal = (i: ReviewItem) => i.kind === 'agent_proposal' && !!i.document_id && proposalRows(i) != null;
 	const docsWithRows = $derived.by(() => {
 		const ids = new Set(items.filter((i) => (i.kind === 'candidate_row' || isObsProposal(i)) && i.document_id).map((i) => i.document_id as string));
-		return (queue.data?.docs ?? []).filter((d) => ids.has(d.id));
+		return (documents.data ?? []).filter((d) => ids.has(d.id));
 	});
 	// A proposal link can point to another profile or beyond the first queue page.
 	let revealedChange: string | null = null;
@@ -185,7 +206,7 @@
 	// The select always holds the open document, also one with no rows left (a scan, a link from MCP).
 	const docOptions = $derived.by(() => {
 		if (!docId || docsWithRows.some((d) => d.id === docId)) return docsWithRows;
-		const d = (queue.data?.docs ?? []).find((x) => x.id === docId);
+		const d = (documents.data ?? []).find((x) => x.id === docId);
 		return d ? [...docsWithRows, d] : docsWithRows;
 	});
 	// A link to a scan waiting for values opens its entry form once.
@@ -223,13 +244,13 @@
 	);
 	const nearOf = $derived.by(() => {
 		const id = (near?.payload as { same_as?: string } | undefined)?.same_as;
-		return id ? { id, doc: (queue.data?.docs ?? []).find((x) => x.id === id) ?? null } : null;
+		return id ? { id, doc: (documents.data ?? []).find((x) => x.id === id) ?? null } : null;
 	});
 	// Documents whose import failed: they have no pages and no rows, and the reason is in Other items.
 	const failedDocs = $derived(new Set(items.filter((i) => i.kind === 'job_failed' && i.document_id).map((i) => i.document_id as string)));
 	const docFailed = $derived(!!docId && failedDocs.has(docId));
 	const docNameOf = (id: string) => {
-		const d = (queue.data?.docs ?? []).find((x) => x.id === id);
+		const d = (documents.data ?? []).find((x) => x.id === id);
 		return d ? docLabel(d) : '';
 	};
 	const pg = (i: ReviewItem) => Number((i.payload as { page_no?: number }).page_no ?? 1);
@@ -377,37 +398,39 @@
 		});
 
 	// Inbox tiles: what each channel left in the queue, and its newest import.
-	const docOf = (id: string | null) => (queue.data?.docs ?? []).find((x) => x.id === id) ?? null;
+	const docOf = (id: string | null) => (documents.data ?? []).find((x) => x.id === id) ?? null;
 	// this profile's newest job of a kind: the jobs list holds every profile the caller may read
-	const latest = (kind: string) => latestJob(queue.data?.jobs ?? [], kind, prof?.id);
-	const latestDoc = (type: string) => (queue.data?.docs ?? []).find((d) => d.doc_type === type) ?? null;
-	// The item list holds one page. The server's breakdown covers the whole queue and can confirm zero.
+	const latest = (kind: string) => latestJob(jobs.data ?? [], kind, prof?.id);
+	const latestDoc = (type: string) => (documents.data ?? []).find((d) => d.doc_type === type) ?? null;
+	// The queue may be changing while pages load. The server's breakdown covers the whole queue and can confirm zero.
 	const count = (...kinds: string[]) => {
 		const byKind = queue.data?.openByKind;
 		if (!byKind) return undefined;
 		return kinds.reduce((total, kind) => total + (byKind[kind] ?? 0), 0);
 	};
 	// A connector pull runs no import job: the tile then names the newest FHIR document itself.
-	const fhir = $derived(fhirTileSource(latest('import.fhir_bundle'), queue.data?.fhirDoc ?? null));
+	const fhir = $derived(fhirTileSource(latest('import.fhir_bundle'), newestFhir.data ?? null));
 	// Each count says what it counts ("3 to review"): a bare 0 under a finished import read as "nothing happened".
 	const tiles = $derived<{ k: string; d: JobInfo | null; doc?: DocumentSummary | null; n: number | null | undefined; sub?: string; warn?: string }[]>([
 		{ k: 'i2_in_lab', d: latest('import.pdf'), doc: latestDoc('lab_report'), n: count('candidate_row', 'document_identity', 'amended_report', 'pending_document') },
 		// An Apple Health export's own records go straight in. Its clinical records (clinical-records/*.json)
 		// are FHIR: the ones that need a look wait as fhir_unmapped and count on the FHIR / IPS tile, so this
 		// tile has no count of its own.
-		{ k: 'i2_in_apple', d: latest('import.apple_health'), doc: (queue.data?.docs ?? []).find((x) => x.flags?.apple_health) ?? null, n: null },
+		{ k: 'i2_in_apple', d: latest('import.apple_health'), doc: (documents.data ?? []).find((x) => x.flags?.apple_health) ?? null, n: null },
 		{ k: 'i2_in_fhir', d: fhir.job, doc: fhir.doc, n: count(...FHIR_ITEM_KINDS) },
 		// the weekly ClinVar check is no inbox, so its failure shows here, with what it finds
-		{ k: 'i2_in_genome', d: latest('import.genome_facts'), doc: latestDoc('genomics'), n: count('genome_reinterpretation'), warn: clinvarFailing(queue.data?.sources) ? t('i2_cv_failing') : undefined },
+		{ k: 'i2_in_genome', d: latest('import.genome_facts'), doc: latestDoc('genomics'), n: count('genome_reinterpretation'), warn: clinvarFailing(sources.data) ? t('i2_cv_failing') : undefined },
 		{ k: 'i2_in_agent', d: null, n: count('agent_proposal', 'mcp_change'), sub: t('i2_in_agent_d') },
 	]);
 	// v0.2: one Inbox tile, as the mockup draws it: how many sources, how many failing, and the held mail
 	// (the server's count). The per-source detail lives on the Inbox screen. No inbox yet: a setup tile.
-	const ready = $derived(!!queue.data);
-	const inbox = $derived(queue.data ? inboxSummary(queue.data.sources) : null);
+	const ready = $derived(readState(queue) === 'ready');
+	const inbox = $derived(queue.data && sources.data ? inboxSummary(sources.data) : null);
+	const canManage = $derived(app.me?.profiles.some(p => p.can_manage));
+	const denied = (error: unknown) => error instanceof ApiError && error.status === 403;
 	// The newest import's file name and day, apart: a long name gives way, the day always shows.
 	function jobParts(j: JobInfo | null, d?: DocumentSummary | null): { name: string | null; when: string | null } {
-		const doc = j?.document_id ? (queue.data?.docs ?? []).find((x) => x.id === j.document_id) : d;
+		const doc = j?.document_id ? (documents.data ?? []).find((x) => x.id === j.document_id) : d;
 		const name = j?.filename ?? (doc ? plain(doc.filename) : null);
 		const when = j ? day(j.finished_at ?? j.created_at) : doc?.collected_at ? day(doc.collected_at) : null;
 		return { name: name || null, when };
@@ -439,7 +462,7 @@
 			return file ? tf('i2_jf_t', { file }) : t('i2_kind_job_failed');
 		}
 		if (i.kind === 'candidate_row') {
-			const d = (queue.data?.docs ?? []).find((x) => x.id === i.document_id);
+			const d = (documents.data ?? []).find((x) => x.id === i.document_id);
 			return tf('i2_cr_t', { name: String((p.observation as { printed_name?: string })?.printed_name ?? ''), doc: d ? docLabel(d) : '—' });
 		}
 		// A row from a FHIR bundle or a SMART Health Card names its source: the card's signer, type and day.
@@ -516,9 +539,21 @@
 	{/key}
 {/if}
 
+{#snippet unavailable(error: unknown, retry: () => unknown)}
+	<div class="ibs dim wrap">
+		{#if denied(error)}{t('h1_noaccess')}{:else}
+			{t('h1_na')} <button class="btn sm" onclick={() => retry()}>{t('retry')}</button>
+		{/if}
+	</div>
+{/snippet}
+
 <div class="inbox">
 	{#each tiles as b (b.k)}
 		{@const job = b.sub == null && ready ? jobParts(b.d, b.doc) : null}
+		{@const fhirTile = b.k === 'i2_in_fhir'}
+		{@const history = fhirTile ? newestFhir : documents}
+		{@const failure = jobs.error ?? history.error}
+		{@const retryHistory = jobs.error ? loadJobs : fhirTile ? loadFhir : loadDocuments}
 		<div class="ib">
 			<div class="ibt">{t(b.k)}</div>
 			{#if !ready}
@@ -531,14 +566,23 @@
 				<span class="cnt"><span class="c" style="color:{b.n ? 'var(--watch)' : 'var(--dim)'}">{b.n}</span> <span class="cw">{t('i2_tile_review')}</span></span>
 			{/if}
 			{#if b.warn}<div class="ibw">{b.warn}</div>{/if}
-			{#if job && (job.name || job.when)}
+			{#if !b.sub && failure}
+				{@render unavailable(failure, retryHistory)}
+			{:else if !b.sub && (jobs.loading || history.loading)}
+				<div class="ibs dim">{t('loading')}</div>
+			{:else if job && (job.name || job.when)}
 				<div class="ibs dim job" title={[job.name, job.when].filter(Boolean).join(' · ')}>{#if job.name}<span class="nm">{job.name}</span>{/if}{#if job.name && job.when}<span class="dt">&nbsp;·&nbsp;</span>{/if}{#if job.when}<span class="dt">{job.when}</span>{/if}</div>
 			{:else}
 				<div class="ibs dim wrap">{b.sub ?? (ready ? t(b.k === 'i2_in_fhir' ? 'i2_in_fhir_none' : 'i2_in_none') : '')}&nbsp;</div>
 			{/if}
 		</div>
 	{/each}
-	{#if ready && inbox && !inbox.sources}
+	{#if sources.error || !canManage}
+		<div class="ib">
+			<div class="ibt">{t('i2_inbox_tile')}</div>
+			{#if sources.error}{@render unavailable(sources.error, loadSources)}{:else}{t('h1_noaccess')}{/if}
+		</div>
+	{:else if ready && inbox && !inbox.sources}
 		<a class="ib lnkt" href="/inbox">
 			<div class="ibt">{t('i2_inbox_tile')}</div>
 			<div class="ibs dim wrap">{t('fu_tile_setup')}</div>
@@ -564,6 +608,10 @@
 {#if queue.error}
 	<NotReady error={queue.error} onretry={load} />
 {:else if queue.loading && !queue.data}
+	<div class="empty">{t('loading')}</div>
+{:else if !docId && documents.error}
+	<NotReady error={documents.error} onretry={loadDocuments} />
+{:else if !docId && documents.loading}
 	<div class="empty">{t('loading')}</div>
 {:else if !docId}
 	<div class="card"><div class="empty">{items.length ? t('i2_no_doc_rows') : t('i2_queue_empty')} <a href="/documents">{t('i2_docs_link')}</a></div></div>

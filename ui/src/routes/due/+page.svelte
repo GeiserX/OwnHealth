@@ -6,7 +6,7 @@
 	// A person with write access acts on an item: snooze it to a date, mark it done by pointing at the
 	// record or document that shows it, or dismiss it with a reason (POST /profiles/{p}/due/{key}/decision).
 	import '#lib/components/pages2/pages2.css';
-	import { createRecord, decideDue, gapLetterUrl, getDue, listDocuments, listRecords, undoDue } from '#lib/api';
+	import { createRecord, decideDue, gapLetterUrl, getDue, allDocuments, listEvidence, undoDue } from '#lib/api';
 	import { ApiError } from '#lib/api/core';
 	import DueAnswers from '#lib/components/DueAnswers.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
@@ -17,7 +17,8 @@
 	import { errCode, errText, Loader, shortHash, tf } from '#lib/components/pages1/util.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
-	import { addDays, documentEvidence, dueColor, dueGroups, evidenceDay, evidenceLimit, isOpen, type DueDecisionIn, type DueDoc, type DueItem } from '#lib/logic/due';
+	import { evidenceOption } from '#lib/logic/completeness';
+	import { addDays, documentEvidence, dueColor, dueGroups, evidenceLimit, isOpen, type DueDecisionIn, type DueDoc, type DueItem } from '#lib/logic/due';
 	import { todayIso } from '#lib/logic/people';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import Tabs from './next-draw/Tabs.svelte';
@@ -131,22 +132,24 @@
 		};
 		const now = new Date();
 		const limit = evidenceLimit(now);
-		const day = (v: unknown) => evidenceDay(v, limit);
-		const [proc, imm, docs] = await Promise.all([
-			listRecords(slug, 'procedure').catch(empty),
-			listRecords(slug, 'immunization').catch(empty),
-			listDocuments(slug).catch(empty)
+		const [proc, imm, visits, docs] = await Promise.all([
+			listEvidence(slug, 'procedure').catch(empty),
+			listEvidence(slug, 'immunization').catch(empty),
+			listEvidence(slug, 'visit').catch(empty),
+			allDocuments(slug).catch(e => empty(e).items)
 		]);
-		type Rec = { id: string; title: string; detail: Record<string, unknown> };
-		const recDay = (r: Rec) => day(r.detail.performed ?? r.detail.occurred ?? r.detail.effective_at);
-		const rec = (kind: string, group: string) => (r: Rec) => ({ value: `${kind}:${r.id}`, label: [r.title, recDay(r)].join(' · '), group });
+		const records = (list: typeof proc, group: string) => list.items.flatMap(r => {
+			const option = evidenceOption(r, limit);
+			return option ? [{ ...option, group }] : [];
+		});
 		if (seq !== evidenceSeq) return;
 		evidenceErr = failed[0] ?? null;
 		// a record with no day, or one after today, proves nothing yet, so the server refuses it as evidence
 		evidenceList = [
-			...imm.items.filter(recDay).map(rec('immunization', t('due_f_vaccine'))),
-			...proc.items.filter(recDay).map(rec('procedure', t('due_f_procedure'))),
-			...documentEvidence(docs.items, anyDocument, now).map((o) => ({ ...o, group: t('due_ev_document') }))
+			...records(imm, t('due_f_vaccine')),
+			...records(proc, t('due_f_procedure')),
+			...records(visits, t('h1_ty_visit')),
+			...documentEvidence(docs, anyDocument, now).map((o) => ({ ...o, group: t('due_ev_document') }))
 		];
 	}
 	function startAct(i: DueItem) {
@@ -169,7 +172,7 @@
 		if (act === 'snooze') body = { kind: 'snooze', until, reason: note };
 		else if (act === 'dismiss') body = { kind: 'dismiss', reason: reason.trim() };
 		else {
-			const [table, id] = evidence.split(':') as ['immunization' | 'procedure' | 'document', string];
+			const [table, id] = evidence.split(':') as ['immunization' | 'procedure' | 'encounter' | 'document', string];
 			body = { kind: 'done', evidence: { table, id }, reason: note };
 		}
 		const form = formSeq;

@@ -403,6 +403,8 @@ export const fr: Table = {
 	i2_up_attached: "Joint",
 	i2_job_queued: "En file",
 	i2_job_running: "Import en cours",
+	i2_job_stored: "Enregistré",
+	i2_job_unknown: "État de l’importation indisponible",
 	i2_job_done: "Importé",
 	i2_job_failed: "Échec, nouvel essai",
 	i2_job_dead: "Échec",

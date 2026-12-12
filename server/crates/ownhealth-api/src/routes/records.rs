@@ -679,7 +679,8 @@ async fn list(
     Query(q): Query<Vec<(String, String)>>,
 ) -> Answer {
     let kind = kind_param(&kind)?;
-    let history = bool_param(&q, "history")?;
+    let evidence = bool_param(&q, "evidence")?;
+    let history = !evidence && bool_param(&q, "history")?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let sensitive = perm.may_read_sensitive("read:records");
@@ -695,7 +696,23 @@ async fn list(
     }
     let ids: Vec<String> = rows.iter().map(id_of).collect();
     audit(&mut tx, &caller.0, &perm, "read", kind, &ids).await?;
-    let items = records_out(&mut tx, &caller.0, &perm, kind, &rows).await?;
+    let mut items = records_out(&mut tx, &caller.0, &perm, kind, &rows).await?;
+    if evidence {
+        let table = if kind == "visit" { "encounter" } else { kind };
+        let today = ownhealth_core::access::today_utc();
+        let mut eligible = Vec::new();
+        for mut item in items {
+            let Some(id) = item["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+                continue;
+            };
+            let proof = ownhealth_rules::prevention::evidence(&mut tx, perm.profile.id, table, id).await?;
+            if let Some(day) = proof.and_then(|p| p.day).filter(|day| *day <= today) {
+                item["evidence_day"] = json!(day);
+                eligible.push(item);
+            }
+        }
+        items = eligible;
+    }
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({ "items": items }))))
 }
