@@ -1,4 +1,8 @@
 <script lang="ts">
+	import LocalOffset from '#lib/components/LocalOffset.svelte';
+	import { occurrences } from '#lib/logic/calendar';
+	let startChoice = $state('');
+	let endChoice = $state('');
 	import { appForm } from '#lib/actions/appForm';
 	import { untrack } from 'svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
@@ -88,8 +92,12 @@
 				await withStepUp(() => retractCarePlan(profile, kind, row.id, reason.trim()));
 			} else if (appointments) {
 				const previous = row?.kind === 'appointment' ? row : null;
-				const start = appointmentTime(appointment.start, previous?.starts_at ?? null);
-				const end = appointmentTime(appointment.end, previous?.ends_at ?? null);
+				const start = appointmentTime(appointment.start, previous?.starts_at ?? null, startChoice);
+				const end = appointmentTime(appointment.end, previous?.ends_at ?? null, endChoice);
+				if ((appointment.start && !start) || (appointment.end && !end)) {
+					error = t(occurrences(!start ? appointment.start : appointment.end).length ? 'clock_repeat' : 'err_local_time');
+					return;
+				}
 				if (!start || !appointment.title.trim()) {
 					error = t('cp_required_appointment');
 					return;
@@ -168,7 +176,9 @@
 				<label>{t('cp_appointment_title')}<input autocomplete="off" class="p2in" bind:value={appointment.title} maxlength={MAX_TEXT} required /></label>
 				<div class="fields">
 					<label>{t('cp_start_time')}<input class="p2in" type="datetime-local" bind:value={appointment.start} required /></label>
+					<LocalOffset local={appointment.start} label={t('cp_start_time')} bind:choice={startChoice} />
 					<label>{t('cp_end_time')}<input class="p2in" type="datetime-local" bind:value={appointment.end} /></label>
+					<LocalOffset local={appointment.end} label={t('cp_end_time')} bind:choice={endChoice} />
 					<label>{t('cp_provider')}<input autocomplete="off" class="p2in" bind:value={appointment.provider} maxlength={MAX_TEXT} /></label>
 					<label>{t('cp_location')}<input autocomplete="off" class="p2in" bind:value={appointment.location} maxlength={MAX_TEXT} /></label>
 				</div>

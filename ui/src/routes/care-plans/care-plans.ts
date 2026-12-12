@@ -1,3 +1,5 @@
+import { visitDate } from '../../lib/logic/visit.ts';
+export { appointmentTime, localTime } from '../../lib/logic/calendar.ts';
 import type { CarePlan, CarePlanKind } from '../../lib/api/care-plans.ts';
 import type { RecordOut } from '../../lib/api/types.ts';
 
@@ -30,24 +32,14 @@ export function targetDate(target: RecordOut, locale: string): string | null {
 	const date = target.kind === 'visit' ? target.detail.period_start : target.detail.started;
 	if (typeof date !== 'string') return null;
 	if (target.kind !== 'visit') return date.slice(0, 10);
-	const instant = new Date(date);
+	const visit = visitDate(target.detail);
+	if (!visit) return null;
+	const instant = new Date(visit.dateOnly ? visit.day + 'T12:00' : date);
 	return Number.isNaN(instant.getTime()) ? null : new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(instant);
 }
 
 export function linkedId(row: CarePlan): string | null {
 	return row.kind === 'appointment' ? row.visit_id : row.course_id;
-}
-
-/** datetime-local represents browser wall time. Keep the original instant when its field hasn't changed. */
-export function localTime(instant: string | null): string {
-	if (!instant) return '';
-	const date = new Date(instant);
-	return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
-}
-
-export function appointmentTime(local: string, original: string | null): string | null {
-	if (!local) return null;
-	return original && local === localTime(original) ? original : new Date(local).toISOString();
 }
 
 export function linkChange<K extends 'visit_id' | 'course_id'>(key: K, selected: string, previous: CarePlan | null) {

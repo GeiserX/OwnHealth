@@ -1,0 +1,1 @@
+- Appointments flag skipped and repeated hours. Visits keep their times when moved. Medicine corrections confirm changes of identity, support pauses and keep each product visible in history. Inbox dates and current medicines follow the local calendar.

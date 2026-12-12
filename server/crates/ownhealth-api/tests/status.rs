@@ -181,7 +181,7 @@ async fn bad_query_parameters_answer_422() -> R {
 async fn a_viewer_gets_the_summary_but_no_drug_check() -> R {
     let e = env().await?;
     let sam = e.session("sam").await?;
-    let refused = drug_check::drug_check(&e.rt, &sam, "alex", "clopidogrel", None).await;
+    let refused = drug_check::drug_check(&e.rt, &sam, "alex", "clopidogrel", None, None).await;
     assert!(refused.is_err());
     let res = axum::response::IntoResponse::into_response(refused.err().ok_or_else(|| anyhow::anyhow!("allowed"))?);
     assert_eq!(res.status(), StatusCode::FORBIDDEN);

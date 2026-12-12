@@ -13,10 +13,10 @@ export interface MedRecord {
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
 
-type MedicationState = 'active' | 'stopped' | 'on_hold' | 'later' | 'superseded' | 'retracted';
+export type MedicationState = 'active' | 'stopped' | 'on_hold' | 'later' | 'superseded' | 'retracted';
 
 /**
- * The displayed status of one medication version on a UTC day (YYYY-MM-DD). A live course is current
+ * The displayed status of one medication version on a local calendar day (YYYY-MM-DD). A live course is current
  * between its start and stop as in the server's active_medications. A kept supplement pauses after a stop.
  */
 export function medicationState(r: MedRecord, today: string): MedicationState {
@@ -60,7 +60,9 @@ export function historyGroups<T extends MedRecord>(records: T[], today: string):
 		const state = states.includes('active')
 			? 'active'
 			: states.find((s) => s !== 'superseded' && s !== 'retracted') ?? (states.includes('retracted') ? 'retracted' : null);
-		return { key, title: str(entries[0].detail.name) ?? entries[0].title, current: state === 'active', state: state === 'active' ? null : state, entries };
+		const names = new Set(entries.map(r => str(r.detail.name) ?? r.title));
+		const title = names.size > 1 ? str(entries[0].detail.ingredient)?.trim() ?? key : str(entries[0].detail.name) ?? entries[0].title;
+		return { key, title, current: state === 'active', state: state === 'active' ? null : state, entries };
 	});
 	return groups.sort((a, b) => Number(b.current) - Number(a.current) || since(b.entries[0]).localeCompare(since(a.entries[0])) || a.title.localeCompare(b.title));
 }
@@ -202,4 +204,16 @@ export function supplementRows<T extends MedRecord>(records: T[], today: string)
 	return records
 		.filter((r) => (r.status === 'current' || r.status === 'provisional') && r.detail.kind === 'supplement')
 		.sort((a, b) => Number(medicationState(b, today) === 'active') - Number(medicationState(a, today) === 'active') || a.title.localeCompare(b.title));
+}
+
+export function medicineChanged(detail: Record<string, unknown>, name: string | null) {
+	return !!name && name !== String(detail.name ?? '').trim() &&
+		!!(detail.ingredient || detail.code || detail.code_system || (Array.isArray(detail.codes) && detail.codes.length));
+}
+
+export function identityChange(detail: Record<string, unknown>, name: string | null, decision: unknown, ingredient: string | null) {
+	if (!medicineChanged(detail, name)) return {};
+	if (decision === 'keep') return { medicine_identity: decision };
+	if (decision !== 'remove' && !(decision === 'replace' && ingredient)) throw new RangeError('medicine_identity');
+	return { medicine_identity: decision, ingredient: decision === 'replace' ? ingredient : null, code: null, code_system: null, codes: null };
 }

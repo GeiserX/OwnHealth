@@ -4,6 +4,11 @@
 export const dict = {
 	en: {
 		// ---- Care plans ----
+		clock_repeat: "This time occurs twice. Choose the UTC offset.",
+		med_identity: "The medicine name changed. What should happen to the previous ingredient and codes?",
+		med_remove_id: "Remove ingredient and codes",
+		med_keep_id: "Keep ingredient and codes",
+		med_new_id: "Replace ingredient and clear codes",
 		cp_nav: "Care plans",
 		cp_appointments: "Appointments",
 		cp_supplement_plans: "Supplement plans",
@@ -2819,6 +2824,11 @@ export const dict = {
 	},
 	es: {
 		// ---- Care plans ----
+		clock_repeat: "Esta hora se repite. Elige el desfase respecto a UTC.",
+		med_identity: "Ha cambiado el nombre del medicamento. ¿Qué hacemos con el principio activo y los códigos anteriores?",
+		med_remove_id: "Eliminar principio activo y códigos",
+		med_keep_id: "Conservar principio activo y códigos",
+		med_new_id: "Sustituir principio activo y borrar códigos",
 		cp_nav: "Planes de cuidado",
 		cp_appointments: "Citas",
 		cp_supplement_plans: "Planes de suplementos",

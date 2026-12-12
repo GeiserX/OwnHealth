@@ -3,6 +3,11 @@ import type { Table } from './langs.ts';
 
 export const fr: Table = {
 	// ---- Care plans ----
+	clock_repeat: "Cette heure se répète. Choisissez le décalage UTC.",
+	med_identity: "Le nom du médicament a changé. Que faire du principe actif et des codes précédents ?",
+	med_remove_id: "Supprimer le principe actif et les codes",
+	med_keep_id: "Conserver le principe actif et les codes",
+	med_new_id: "Remplacer le principe actif et effacer les codes",
 	cp_nav: "Plans de soins",
 	cp_appointments: "Rendez-vous",
 	cp_supplement_plans: "Plans de compléments",

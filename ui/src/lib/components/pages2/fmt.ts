@@ -1,4 +1,5 @@
 // Formatting helpers for the lane I-ui-2 pages.
+import { relativeTime } from '#lib/logic/calendar';
 import { i18n, t } from '#lib/i18n/index.svelte';
 import { intlLocale } from '#lib/i18n/langs';
 
@@ -18,13 +19,8 @@ export function stamp(iso: string, now = new Date()): string {
 /** '4 min ago', 'yesterday', or the date. */
 export function ago(iso: string | null | undefined, now = new Date()): string {
 	if (!iso) return t('i2_never');
-	const s = Math.max(0, (now.getTime() - new Date(iso).getTime()) / 1000);
-	const rtf = new Intl.RelativeTimeFormat(i18n.lang, { numeric: 'auto' });
-	if (s < 60) return rtf.format(0, 'second');
-	if (s < 3600) return rtf.format(-Math.round(s / 60), 'minute');
-	if (s < 86400) return rtf.format(-Math.round(s / 3600), 'hour');
-	if (s < 2 * 86400) return rtf.format(-1, 'day');
-	return day(iso);
+	return relativeTime(iso, now, i18n.lang);
+
 }
 
 /** Thousands with the language's separator: 1,840 / 1.840. */

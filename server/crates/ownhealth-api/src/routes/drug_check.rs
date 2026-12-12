@@ -2,7 +2,7 @@
 //! `check_drug` tool.
 //!
 //! ```text
-//! GET /api/profiles/{p}/drug-check?drug=&lang=   read:genome, read:records or read:labs
+//! GET /api/profiles/{p}/drug-check?drug=&lang=&as_of=   read:genome, read:records or read:labs
 //! ```
 //!
 //! The audit row holds the drug's id and a hash of what was typed, never the typed name.
@@ -24,7 +24,14 @@ use crate::extract::Caller;
 
 const SCOPES: [&str; 3] = ["read:genome", "read:records", "read:labs"];
 
-pub async fn drug_check(rt: &Runtime, principal: &Principal, p: &str, drug: &str, lang: Option<&str>) -> R<Value> {
+pub async fn drug_check(
+    rt: &Runtime,
+    principal: &Principal,
+    p: &str,
+    drug: &str,
+    lang: Option<&str>,
+    as_of: Option<chrono::NaiveDate>,
+) -> R<Value> {
     let mut tx = rt.pool.begin().await?;
     let perm = Caller(principal.clone()).require(&mut tx, p, None, None).await?;
     if !SCOPES.iter().any(|s| perm.has(s)) {
@@ -36,7 +43,7 @@ pub async fn drug_check(rt: &Runtime, principal: &Principal, p: &str, drug: &str
     }
     let lang = lang.filter(|l| !l.is_empty()).unwrap_or(&principal.lang);
     let scopes = perm.read_scopes_for_sensitive("read:records");
-    let out = match ownhealth_rules::check_drug(&mut tx, perm.profile.id, drug, &scopes, lang, None).await {
+    let out = match ownhealth_rules::check_drug(&mut tx, perm.profile.id, drug, &scopes, lang, as_of).await {
         Err(Error::NotFound(_)) => {
             return Err(detail(
                 StatusCode::NOT_FOUND,
@@ -87,7 +94,10 @@ async fn get_drug_check(
     Query(q): Query<HashMap<String, String>>,
 ) -> R {
     let (drug, lang) = params(&q)?;
-    ok(drug_check(&rt, &c, &p, &drug, lang).await?)
+    let mut check = Check::query();
+    let as_of = super::status::parse_date(&q, &mut check);
+    check.done()?;
+    ok(drug_check(&rt, &c, &p, &drug, lang, as_of).await?)
 }
 
 pub fn router() -> Router<Runtime> {

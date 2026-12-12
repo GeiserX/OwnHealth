@@ -3,6 +3,11 @@ import type { Table } from './langs.ts';
 
 export const de: Table = {
 	// ---- Care plans ----
+	clock_repeat: "Diese Uhrzeit kommt zweimal vor. Wähle den UTC-Versatz.",
+	med_identity: "Der Arzneimittelname hat sich geändert. Was soll mit dem bisherigen Wirkstoff und den Codes geschehen?",
+	med_remove_id: "Wirkstoff und Codes entfernen",
+	med_keep_id: "Wirkstoff und Codes behalten",
+	med_new_id: "Wirkstoff ersetzen und Codes löschen",
 	cp_nav: "Versorgungspläne",
 	cp_appointments: "Termine",
 	cp_supplement_plans: "Pläne für Nahrungsergänzungsmittel",

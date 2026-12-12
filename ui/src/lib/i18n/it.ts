@@ -3,6 +3,11 @@ import type { Table } from './langs.ts';
 
 export const it: Table = {
 	// ---- Care plans ----
+	clock_repeat: "Quest’ora si ripete. Scegli lo scarto rispetto a UTC.",
+	med_identity: "Il nome del farmaco è cambiato. Cosa fare del principio attivo e dei codici precedenti?",
+	med_remove_id: "Rimuovi principio attivo e codici",
+	med_keep_id: "Mantieni principio attivo e codici",
+	med_new_id: "Sostituisci il principio attivo e cancella i codici",
 	cp_nav: "Piani di cura",
 	cp_appointments: "Appuntamenti",
 	cp_supplement_plans: "Piani per gli integratori",

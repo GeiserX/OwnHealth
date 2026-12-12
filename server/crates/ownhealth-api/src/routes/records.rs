@@ -228,6 +228,56 @@ async fn writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Per
     Ok(caller.require(conn, p, None, Some("write")).await?.own_only())
 }
 
+// The previous product's ingredient and codes are one identity. An older client sending
+// the whole detail object back after a rename has not confirmed that identity.
+fn medicine_identity(data: &mut Map<String, Value>, old: &Map<String, Value>) -> Result<(), Failure> {
+    let fields = ["ingredient", "code_system", "code", "codes"];
+    let decision = data.remove("medicine_identity");
+    let renamed = data.get("name").and_then(Value::as_str).map(str::trim)
+        != old.get("name").and_then(Value::as_str).map(str::trim);
+    let coded = fields.iter().any(|key| match old.get(*key) {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(v)) => !v.is_empty(),
+        _ => false,
+    });
+    if !renamed || !coded {
+        for key in fields {
+            if let Some(value) = old.get(key) {
+                data.entry(key).or_insert_with(|| value.clone());
+            }
+        }
+        return Ok(());
+    }
+    match decision.as_ref().and_then(Value::as_str) {
+        Some("keep") => {
+            for key in fields {
+                data.insert(key.into(), old.get(key).cloned().unwrap_or_default());
+            }
+        }
+        Some("remove") => {
+            for key in fields {
+                data.insert(key.into(), Value::Null);
+            }
+        }
+        Some("replace")
+            if data
+                .get("ingredient")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            for key in ["code_system", "code", "codes"] {
+                data.insert(key.into(), Value::Null);
+            }
+        }
+        _ => {
+            return Err(Failure::Api(bad_input(
+                "medicine_identity must be keep, remove or replace with a new ingredient.",
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn model(
     kind: &str,
     profile_id: Uuid,
@@ -239,6 +289,11 @@ fn model(
         .filter(|(k, _)| !matches!(k.as_str(), "profile_id" | "fhir" | "reason"))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    if kind == "medication"
+        && let Some(old) = previous
+    {
+        medicine_identity(&mut data, old)?;
+    }
     data.insert("profile_id".into(), json!(profile_id.to_string()));
     // a medicine read and sent back as it came keeps its reason: the marked text is unwrapped
     if let Some(text) = data

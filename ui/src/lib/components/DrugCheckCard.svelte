@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { localDay } from '#lib/state/calendar';
 	import { appForm } from '#lib/actions/appForm';
 	// The check-a-drug box of the Medications screen (mockup #drug-check): gene × drug from OwnGenome
 	// findings, phenoconversion by current medicines, relevant labs and allergies, with CPIC guidance
@@ -33,9 +34,9 @@
 	$effect(() => {
 		const slug = prof?.slug;
 		const d = drug.trim();
-		void i18n.lang;
+		const asOf = $localDay;
 		if (!slug || !d) return;
-		check.run(() => getDrugCheckView(slug, d, i18n.lang), `${slug}/${d}`);
+		check.run(() => getDrugCheckView(slug, d, i18n.lang, asOf), `${slug}/${d}/${asOf}`);
 	});
 	$effect(() => {
 		const slug = prof?.slug;

@@ -54,11 +54,11 @@ test('correcting a visit without moving its day keeps the stored start, so an im
 	assert.deepEqual(visitPeriod('2026-05-12', stored), { period_start: '2026-05-12T06:30:00Z' });
 });
 
-test('a new visit, or a moved day, is placed at noon UTC; an end before the new start is cleared', () => {
+test('a new visit uses noon UTC and a moved timed visit keeps its interval', () => {
 	assert.deepEqual(visitPeriod('2025-11-10'), { period_start: '2025-11-10T12:00:00Z' });
 	const stored = { period_start: '2026-05-12T06:30:00Z', period_end: '2026-05-12T07:00:00Z' };
-	assert.deepEqual(visitPeriod('2026-05-13', stored), { period_start: '2026-05-13T12:00:00Z', period_end: null });
-	assert.deepEqual(visitPeriod('2026-05-11', stored), { period_start: '2026-05-11T12:00:00Z' });
+	assert.deepEqual(visitPeriod('2026-05-13', stored), { period_start: '2026-05-13T06:30:00.000Z', period_end: '2026-05-13T07:00:00.000Z' });
+	assert.deepEqual(visitPeriod('2026-05-11', stored), { period_start: '2026-05-11T06:30:00.000Z', period_end: '2026-05-11T07:00:00.000Z' });
 	assert.deepEqual(visitPeriod(undefined, stored), {});
 });
 

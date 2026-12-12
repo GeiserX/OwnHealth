@@ -15,7 +15,11 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
-	import { todayIso } from '#lib/logic/people';
+	import { localDay } from '#lib/state/calendar';
+	import { localTime, occurrences } from '#lib/logic/calendar';
+	import { visitDate } from '#lib/logic/visit';
+	import { codeChips, medicineChanged } from '#lib/logic/meds';
+	import LocalOffset from './LocalOffset.svelte';
 
 	let {
 		profile,
@@ -58,7 +62,7 @@
 		};
 	}
 	const kindName = (k: EntryKind) => (k === 'visit' ? t('h1_ty_visit') : k === 'smoking' ? t('calc_smoking') : k === 'procedure' ? t('tl_ty_procedure') : t('me_k_' + k));
-	const today = todayIso();
+	const today = $derived($localDay);
 	// A saved date stays available for the next entry of that kind and is part of its baseline.
 	const savedDates: Partial<Record<'observation' | 'smoking', string>> = {};
 	const baseline = (k: EntryKind): Fields => {
@@ -103,7 +107,14 @@
 	const verificationChoice = $derived(
 		f.verification_choice === 'doctor-confirmed' && doctorConfirmedFor !== identity ? 'confirmed' : f.verification_choice
 	);
-	const body = () => recordBody(kind, { ...f, verification_choice: verificationChoice }, today, correcting?.detail);
+	// A confirmation applies only to the name the person reviewed.
+	let identityFor = $state('');
+	const renamed = $derived(kind === 'medication' && correcting && medicineChanged(correcting.detail, val('name')));
+	const visit = $derived(kind === 'visit' && correcting ? visitDate(correcting.detail) : null);
+	const moved = $derived(visit && !visit.dateOnly && f.period_start && visit.day !== f.period_start
+		? String(f.period_start) + localTime(visit.start).slice(10) : '');
+	let occurrence = $state('');
+	const body = () => recordBody(kind, { ...f, medicine_identity: identityFor === val('name') ? f.medicine_identity : '', occurrence, verification_choice: verificationChoice }, today, correcting?.detail);
 	// Marking a medicine as no longer taken asks only for the day it ended, which may stay empty; alone,
 	// that field is named as an end date, not as the "until" that pairs with "since".
 	const shown = $derived(
@@ -194,6 +205,14 @@
 		// no answer is chosen for the person: the block waits for one
 		if (kind === 'smoking' && !SMOKING.some(([c]) => c === f.code)) {
 			error = t('calc_smk_pick');
+			return;
+		}
+		if (renamed && (identityFor !== val('name') || !f.medicine_identity || (f.medicine_identity === 'replace' && !val('ingredient')))) {
+			error = t('med_identity');
+			return;
+		}
+		if (moved && occurrences(moved).length !== 1 && !occurrences(moved).includes(occurrence)) {
+			error = t(occurrences(moved).length ? 'clock_repeat' : 'err_local_time');
 			return;
 		}
 		let obsParsed: ReturnType<typeof parseManualValue> = null;
@@ -318,9 +337,37 @@
 		{/each}
 	</div>
 	{#if kind === 'medication' && !stopping}
-		<label class="mecheck"
-			><input type="checkbox" checked={f.no_longer === '1'} disabled={busy} onchange={(e) => (f.no_longer = e.currentTarget.checked ? '1' : '')} />{t('me_no_longer')}</label
-		>
+		<label>{t('me_f_cstatus')}
+			<select class="p2in" disabled={busy} value={f.course ?? (f.no_longer ? 'stopped' : f.held ? 'on_hold' : 'active')}
+				onchange={e => {
+					f.course = e.currentTarget.value;
+					f.no_longer = f.course === 'stopped' ? '1' : '';
+					if (!f.no_longer && f.stopped && String(f.stopped) <= today) f.stopped = '';
+				}}>
+				{#each ['active','on_hold','stopped'] as state (state)}<option value={state}>{t('med_st_' + state)}</option>{/each}
+			</select>
+		</label>
+		{#if renamed && correcting}
+			<div>{correcting.detail.name} · {correcting.detail.ingredient ?? '—'}
+				{#each codeChips(correcting.detail) as chip (chip.key)}<span class="chip">{chip.label} {chip.code}</span>{/each}
+			</div>
+			<label>{t('med_identity')}
+				<select class="p2in" required disabled={busy} value={identityFor === val('name') ? f.medicine_identity : ''} onchange={e => {
+						identityFor = val('name') ?? '';
+						f.medicine_identity = e.currentTarget.value;
+					}}>
+					<option value="">—</option>
+					{#each ['remove','keep','replace'] as decision (decision)}
+						<option value={decision}>{t(decision === 'replace' ? 'med_new_id' : 'med_' + decision + '_id')}</option>
+					{/each}
+				</select>
+			</label>
+			{#if identityFor === val('name') && f.medicine_identity === 'replace'}<label>{t('med_new_id')}<input class="p2in" required bind:value={f.ingredient} /></label>{/if}
+		{/if}
+	{/if}
+	{#if visit && !visit.dateOnly && correcting}
+		<div class="note">{localTime(visit.start)} → {localTime(String(correcting.detail.period_end ?? '')) || '—'} · {Intl.DateTimeFormat().resolvedOptions().timeZone}</div>
+		<LocalOffset local={moved} label={t('tl_f_day')} bind:choice={occurrence} />
 	{/if}
 	{#each CHOICES[kind] ?? [] as c (c.field)}
 		{@const selected = c.field === 'verification_choice' ? verificationChoice : f[c.field]}
@@ -407,12 +454,5 @@
 		gap: 3px;
 		font-size: 11.5px;
 		color: var(--muted);
-	}
-	.mecheck {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		font-size: 12.5px;
-		color: var(--text);
 	}
 </style>

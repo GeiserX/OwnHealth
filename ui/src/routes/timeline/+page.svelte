@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { localDay } from '#lib/state/calendar';
 	// Timeline (mockup screen #timeline): dated events from GET /profiles/{p}/timeline (lane H), newest first,
 	// grouped by year, filterable by type and country, each with its source chip. Above the list, the bars lane
 	// (slice 6): one row per condition and per medicine, a segment per course; phones get it as a list.
@@ -18,7 +19,7 @@
 	import { sourceLabel } from '#lib/logic/format';
 	import type { Bar } from '#lib/logic/axis';
 	import { buildLane, segRange } from '#lib/logic/lane';
-	import { todayIso } from '#lib/logic/people';
+
 
 	type Ty = TimelineEvent['type'];
 	// Colours and glyphs from the mockup's TYPES table (procedure and document added in slice 6).
@@ -42,7 +43,7 @@
 	let countries = $state(new Set<string>());
 
 	// one day for the drawn bars and the row names: the server names each medicine row on the day sent as as_of
-	const today = todayIso();
+	const today = $derived($localDay);
 	function load() {
 		const slug = profile?.slug;
 		const lang = i18n.lang;

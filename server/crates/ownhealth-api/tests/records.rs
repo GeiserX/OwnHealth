@@ -2728,3 +2728,22 @@ async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn renaming_a_coded_medicine_requires_an_identity_decision() -> R {
+    let a = app().await?;
+    let url = "/profiles/lucia/records/medication";
+    let body = json!({"name":"Brand A","ingredient":"Synthetic A","code":"123","code_system":"example"});
+    let (s, first) = post(&a, "alex", url, body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let url = format!("{url}/{}/correct", first["id"].as_str().unwrap_or_default());
+    let rename = merge(&body, json!({"name":"Brand B"}));
+    let (s, _) = post(&a, "alex", &url, rename.clone()).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let remove = merge(&rename, json!({"medicine_identity":"remove"}));
+    let (s, next) = post(&a, "alex", &url, remove).await?;
+    assert_eq!(s, StatusCode::CREATED, "{next}");
+    assert!(next["detail"]["ingredient"].is_null());
+    assert!(next["detail"]["code"].is_null());
+    Ok(())
+}

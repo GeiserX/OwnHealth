@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { localDay } from '#lib/state/calendar';
 	// Mockup screen #drug-check, the Medications screen: the medicines and supplements taken now (dose,
 	// schedule, since when, why, who prescribed them, the codes the source sent, PGx badges), the history
 	// of each medicine (a pause and a restart, corrected versions), and the check-a-drug box.
@@ -21,7 +22,7 @@
 
 	const prof = $derived(currentProfile());
 	const canWrite = $derived(!!prof && prof.role !== 'viewer');
-	const today = new Date().toISOString().slice(0, 10);
+	const today = $derived($localDay);
 	const meds = new Loader<RecordOut[]>();
 	const pgx = new Loader<PgxViews<DrugCheckView>>();
 	let adding = $state(false);
@@ -68,12 +69,13 @@
 	$effect(() => {
 		const slug = prof?.slug;
 		const lang = i18n.lang;
+		const asOf = today;
 		const names = [...new Set(current.filter((r) => s(r, 'kind') !== 'supplement').map(drugOf))].sort();
 		if (!slug || !names.length) return;
 		pgx.run(async () => {
-			const answers = await Promise.all(names.map((n) => getDrugCheckView(slug, n, lang).catch(() => null)));
+			const answers = await Promise.all(names.map((n) => getDrugCheckView(slug, n, lang, asOf).catch(() => null)));
 			return { slug, views: Object.fromEntries(names.map((n, i) => [n, answers[i]])) };
-		}, `${slug}/${lang}/${names.join('|')}`);
+		}, `${slug}/${lang}/${asOf}/${names.join('|')}`);
 	});
 	const view = (r: RecordOut) => pgxFor(pgx.data, prof?.slug, drugOf(r), r.detail.kind);
 	const badges = (r: RecordOut) => view(r)?.pgx ?? [];
@@ -175,6 +177,14 @@
 							{@const c = courseDates(e)}
 							{@const state = medicationState(e, today)}
 							<li class:old={e.status !== 'current'}>
+								<b>{s(e,'name') ?? e.title}</b>
+								{#if canWrite && state === 'on_hold' && e.status === 'current' && prof}
+									<button class="btn sm" onclick={() => correcting = correcting === e.id ? null : e.id}
+										aria-expanded={correcting === e.id}>{t('me_correct')} · {e.title} · {c.start ?? t('med_start_unknown')}</button>
+									{#if correcting === e.id}
+										<ManualEntry profile={prof.slug} correcting={e} onsaved={saved} oncancel={() => correcting = null} />
+									{/if}
+								{/if}
 								<!-- a replaced version's end is the version that replaced it, so it shows only its start -->
 								<span class="num" style="white-space:nowrap">{c.start ?? t('med_start_unknown')}{#if c.end}{' '}→ {c.end === 'ongoing' ? t('med_ongoing') : c.end === 'unknown' ? t('med_end_unknown') : c.end}{/if}</span>
 								{#if state !== 'active'}<span class="muted">· {t('med_st_' + state)}</span>{/if}

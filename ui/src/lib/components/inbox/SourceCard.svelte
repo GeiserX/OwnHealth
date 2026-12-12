@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { clock } from '#lib/state/calendar';
 	// One inbox on the Inbox screen: its status (OK, Out, Partial, Stale, No data, Off), last run, last successful
 	// sync, the last error, and its actions. Push sources get a token (shown once by the parent).
 	import { listRuns, type InboxSource, type SourceRun } from '#lib/api/inbox';
@@ -108,9 +109,9 @@
 		<dt>{t('fu_to')}</dt>
 		<dd style={who.warn ? 'color:var(--watch)' : ''}>{who.text}</dd>
 		<dt>{t('fu_last_run')}</dt>
-		<dd><span class="num" style="white-space:nowrap">{source.last_run_at ? ago(source.last_run_at) : t('i2_never')}</span></dd>
+		<dd><span class="num" style="white-space:nowrap">{source.last_run_at ? ago(source.last_run_at, $clock) : t('i2_never')}</span></dd>
 		<dt>{t('fu_last_ok')}</dt>
-		<dd class:stale={status === 'stale'}><span class="num" style="white-space:nowrap">{source.last_success_at ? ago(source.last_success_at) : t('i2_never')}</span></dd>
+		<dd class:stale={status === 'stale'}><span class="num" style="white-space:nowrap">{source.last_success_at ? ago(source.last_success_at, $clock) : t('i2_never')}</span></dd>
 		{#if source.kind === 'email' && source.quarantined}
 			<dt>{t('fu_quarantine')}</dt>
 			<dd style="color:var(--watch)">{source.quarantined}</dd>

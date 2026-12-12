@@ -1,6 +1,7 @@
 // Entering records by hand (ManualEntry.svelte): the fields each kind asks for, the body a form sends,
 // and the half-typed forms kept per kind while the person switches between kinds.
-import { visitPeriod } from './visit.ts';
+import { identityChange } from './meds.ts';
+import { visitDate, visitPeriod } from './visit.ts';
 
 export type EntryKind = 'observation' | 'medication' | 'condition' | 'allergy' | 'immunization' | 'visit' | 'procedure' | 'smoking';
 // a number input binds a number, or null when it is empty, so a field is not always text
@@ -112,6 +113,9 @@ export function conditionEndMax(end: FieldValue, today: string, storedEnd?: unkn
  * checked box or a past end date means stopped. A remaining hold stays on hold.
  */
 export function medStatus(f: Fields, today: string, stored?: Record<string, unknown>): 'active' | 'stopped' | 'on_hold' {
+	if (f.course === 'active' || f.course === 'stopped' || f.course === 'on_hold') {
+		return val(f, 'stopped') && String(f.stopped) <= today ? 'stopped' : f.course;
+	}
 	const stopped = val(f, 'stopped');
 	const noLonger = f.no_longer === '1';
 	const status = stored?.med_status;
@@ -135,6 +139,7 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 	for (const [k, , type] of FIELDS[kind]) out[k] = type === 'number' ? (val(f, k) ? Number(val(f, k)) : null) : val(f, k);
 	if (kind === 'medication') {
 		out.med_status = medStatus(f, today, stored);
+		if (stored) Object.assign(out, identityChange(stored, val(f, 'name'), f.medicine_identity, val(f, 'ingredient')));
 		out.kind = f.kind === 'supplement' ? 'supplement' : 'medication';
 	}
 	if (kind === 'condition') {
@@ -156,7 +161,7 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 		}
 	}
 	if (kind === 'allergy') out.criticality = val(f, 'criticality');
-	if (kind === 'visit') Object.assign(out, visitPeriod(val(f, 'period_start'), stored));
+	if (kind === 'visit') Object.assign(out, visitPeriod(val(f, 'period_start'), stored, val(f,'occurrence') ?? ''));
 	return out;
 }
 
@@ -164,7 +169,7 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fields {
 	const out: Fields = Object.fromEntries(
 		// a visit's day is the date part of its start
-		FIELDS[kind].map(([f]) => [f, detail[f] == null ? '' : f === 'period_start' ? String(detail[f]).slice(0, 10) : String(detail[f])])
+		FIELDS[kind].map(([f]) => [f, detail[f] == null ? '' : f === 'period_start' ? visitDate(detail)?.day ?? '' : String(detail[f])])
 	);
 	if (kind === 'medication') {
 		out.kind = String(detail.kind ?? 'medication');

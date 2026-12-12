@@ -3,6 +3,11 @@ import type { Table } from './langs.ts';
 
 export const ca: Table = {
 	// ---- Care plans ----
+	clock_repeat: "Aquesta hora es repeteix. Tria el desfasament respecte a UTC.",
+	med_identity: "Ha canviat el nom del medicament. Què fem amb el principi actiu i els codis anteriors?",
+	med_remove_id: "Elimina el principi actiu i els codis",
+	med_keep_id: "Conserva el principi actiu i els codis",
+	med_new_id: "Substitueix el principi actiu i esborra els codis",
 	cp_nav: "Plans de cures",
 	cp_appointments: "Cites",
 	cp_supplement_plans: "Plans de suplements",

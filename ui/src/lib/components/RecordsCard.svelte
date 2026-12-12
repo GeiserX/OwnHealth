@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { visitDate } from '#lib/logic/visit';
+	import { localDay } from '#lib/state/calendar';
 	import { appForm } from '#lib/actions/appForm';
 	// The profile's records by kind, each with Correct (a new version with a reason; a medicine's correction
 	// also says "I no longer take this") and Retract (with a reason), and a form to add one by hand. The forms
@@ -21,7 +23,7 @@
 	const KINDS: RK[] = ['medication', 'condition', 'allergy', 'immunization', 'visit', 'procedure'];
 	const kindName = (k: RK) => (k === 'visit' ? t('h1_ty_visit') : k === 'procedure' ? t('tl_ty_procedure') : t('me_k_' + k));
 	let kind = $state<RK>('medication');
-	const today = new Date().toISOString().slice(0, 10);
+	const today = $derived($localDay);
 	const recs = new Loader<RecordOut[]>();
 	let adding = $state(false);
 	// the record the dialog corrects
@@ -99,7 +101,7 @@
 		if (d.occurred) parts.push({ d: d.occurred });
 		if (d.performed) parts.push({ d: d.performed });
 		if (d.reaction_text) parts.push({ w: d.reaction_text });
-		if (d.period_start) parts.push({ d: d.period_start.slice(0, 10) });
+		if (d.period_start) parts.push({ d: visitDate(d)?.day ?? '' });
 		if (d.provider_name && d.provider_name !== r.title) parts.push({ w: d.provider_name });
 		for (const p of statusParts(r.kind, r.detail)) parts.push({ w: t(p.k), d: p.d, mark: p.mark });
 		return parts;

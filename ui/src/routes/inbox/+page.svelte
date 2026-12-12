@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { clock } from '#lib/state/calendar';
 	// The Inbox screen (v0.2): every configured source with its status, last run and errors; the
 	// quarantine of mail from senders not on the allowlist, with "release" and "release and allow
 	// sender". Held mail is never read, classified or indexed until a person releases it.
@@ -161,7 +162,7 @@
 	<div class="ib"><div><div class="k">{t('fu_sources')}</div><div class="dim d">{t('fu_sources_d')}</div></div><span class="c" class:dim={!sources.data}>{summary?.sources ?? '—'}</span></div>
 	<div class="ib"><div><div class="k">{t('fu_failing')}</div><div class="dim d">{t('fu_failing_d')}</div></div><span class="c" style="color:{failing ? 'var(--out)' : 'var(--dim)'}">{sources.data ? failing : '—'}</span></div>
 	<div class="ib"><div><div class="k">{t('fu_quarantine')}</div><div class="dim d">{t('fu_quarantine_d')}</div></div><span class="c" style="color:{heldCount ? 'var(--watch)' : 'var(--dim)'}">{heldCount ?? '—'}</span></div>
-	<div class="ib"><div><div class="k">{t('fu_last_ok')}</div><div class="dim d">{t('fu_last_ok_d')}</div></div><span class="c num" class:dim={!lastSync} style="font-size:12.5px;font-weight:560;white-space:nowrap">{!sources.data ? '—' : lastSync ? ago(lastSync) : t('i2_never')}</span></div>
+	<div class="ib"><div><div class="k">{t('fu_last_ok')}</div><div class="dim d">{t('fu_last_ok_d')}</div></div><span class="c num" class:dim={!lastSync} style="font-size:12.5px;font-weight:560;white-space:nowrap">{!sources.data ? '—' : lastSync ? ago(lastSync, $clock) : t('i2_never')}</span></div>
 </div>
 
 {#if error}<div class="p2err" role="alert" style="margin-bottom:8px" title={error.raw}>{error.text}</div>{/if}
@@ -273,7 +274,7 @@ Authorization: Bearer {fresh.token.slice(0, 12)}…</pre>
 					{#each held.data as q (q.id)}
 						{@const why = quarantineReason(q.reason, mailboxOf(q.source_id))}
 						<tr>
-							<td class="dim"><span class="num nw">{ago(q.received_at)}</span><div style="font-size:10.5px">{sourceName(q.source_id)}</div></td>
+							<td class="dim"><span class="num nw">{ago(q.received_at, $clock)}</span><div style="font-size:10.5px">{sourceName(q.source_id)}</div></td>
 							<td class="mono ut snd">{plain(q.sender) || '—'}</td>
 							<td class="ut"><span title={t('fu_untrusted_title')}>{plain(q.subject) || t('fu_q_nosubject')}</span></td>
 							<td data-label={q.attachments.length ? undefined : t('fu_q_files')}>
