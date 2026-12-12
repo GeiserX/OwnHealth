@@ -226,7 +226,15 @@ async fn a_withheld_course_source_hides_the_whole_dose() -> R {
         .call("list_records", json!({"profile":"alex", "kind":"medication"}))
         .await?
         .ok();
-    assert_eq!(meds["data"]["records"], json!([]), "{meds}");
+    // The shared world also seeds a visible medication, so check names rather than an empty list.
+    let names: Vec<&Value> = meds["data"]["records"]
+        .as_array()
+        .context("records")?
+        .iter()
+        .map(|r| &r["fields"]["name"]["text"])
+        .collect();
+    assert!(!names.is_empty(), "the fixture's own medication stays visible: {meds}");
+    assert!(!names.contains(&&json!("Synthetic withheld")), "{meds}");
     log_dose(&w, hidden.id).await?;
     assert!(
         doses(&mcp).await?.is_empty(),
