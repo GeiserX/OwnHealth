@@ -161,6 +161,10 @@ pub enum BoundsSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefBasis {
     pub source: BoundsSource,
+    /// Matching historical ranges disagree or the part cannot be recovered.
+    /// Different from a confirmed dimensionless range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
     #[serde(default)]
     pub unit: Option<String>,
     pub lang: String,
@@ -510,35 +514,13 @@ impl<'a> CommitOptions<'a> {
     }
 }
 
-/// What a reviewer changed on an accept, as the judge reads it: which inputs of the range and the
-/// unit are new. A row with nothing edited is judged on the basis it carries.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Edited {
-    /// The value's unit changed: its display unit, its UCUM code or both.
-    pub unit: bool,
-    /// The UCUM code the reviewer gave for the value, when they gave one.
-    pub ucum: Option<String>,
-    /// The printed range text changed (re-read as printed).
-    pub range: bool,
-    /// Numeric bounds were typed (stored as a typed range).
-    pub bounds: bool,
-    /// One bound was typed and the other kept. The judge refuses the pair when the kept bound's
-    /// unit is not on the value's scale, since it would be stored and judged in the value's unit.
-    pub kept_bound: Option<KeptBound>,
-    /// The date changed: a range a structured source sent for an age is picked again for it.
-    pub date: bool,
-}
-
-/// A stored bound a reviewer left beside one they typed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeptBound {
-    /// The kept bound is the upper one.
-    pub high: bool,
-    pub value: Decimal,
-    /// The unit of the basis it was read in (`Some(None)` for unitless bounds); none when the row
-    /// carries no basis (an item queued before migration 1394), so the judge reads it from the
-    /// range its source sent.
-    pub unit: Option<Option<String>>,
+/// Which inputs a commit may reconsider. Approval of a proposal preserves the
+/// identity presented for approval. A review names the columns the user supplied.
+#[derive(Debug, Clone, Copy)]
+pub enum Approval<'a> {
+    Review(&'a std::collections::BTreeSet<String>),
+    Proposal,
+    Seed,
 }
 
 /// The columns of a lab row a reviewer may change when accepting it from the review queue or as an
@@ -645,7 +627,7 @@ impl ObservationEdit {
         &self,
         mut obs: ObservationIn,
         precision: EffectivePrecision,
-    ) -> Result<(ObservationIn, std::collections::BTreeSet<String>, Edited)> {
+    ) -> Result<(ObservationIn, std::collections::BTreeSet<String>)> {
         let mut columns = std::collections::BTreeSet::new();
         let mut mark = |c: &str| {
             columns.insert(c.to_string());
@@ -684,7 +666,6 @@ impl ObservationEdit {
             return Err(Error::Invalid(format!("value_cmp: unknown value {c:?}")));
         }
         // the date: the same instant is no edit, except an exact row's new offset
-        let mut date_edited = false;
         if let Some(edit) = &self.effective_at {
             let text = edit
                 .as_deref()
@@ -696,29 +677,22 @@ impl ObservationEdit {
             };
             if !same {
                 obs.effective_at = at;
-                date_edited = true;
                 mark("effective_at");
             }
         }
-        let mut edited = Edited {
-            date: date_edited,
-            ..Edited::default()
-        };
         // the unit: a code alone is the value's unit, so the display follows it
         let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);
         if ucum.is_some() || display.is_some() {
-            edited.unit = true;
             // the code the reviewer sent with the edit, changed or not: the judge checks the pair
             // (a code it cannot read, or one on another scale than the display, is refused); a
             // display edited with no code sent drops the old code, which named the old display
-            edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
+            obs.unit_ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
             obs.printed_unit = match (display, &ucum) {
                 (Some(d), _) => d,
                 (None, Some(code)) => code.clone(),
                 (None, None) => obs.printed_unit,
             };
-            obs.unit_ucum = edited.ucum.clone();
             mark("printed_unit");
             mark("unit_ucum");
         }
@@ -729,16 +703,12 @@ impl ObservationEdit {
         if low.is_some() || high.is_some() {
             // a bound the reviewer sent is typed, also when they sent it unchanged; a bound they
             // left out is kept, read in its basis's unit
-            let kept = match (self.ref_low.is_some(), self.ref_high.is_some()) {
-                (true, true) => None,
-                (false, _) => obs.ref_low.map(|v| (false, v)),
-                (_, false) => obs.ref_high.map(|v| (true, v)),
-            };
-            edited.kept_bound = kept.map(|(high, value)| KeptBound {
-                high,
-                value,
-                unit: obs.ref_basis.as_ref().map(|b| b.unit.clone()),
-            });
+            if self.ref_low.is_some() {
+                mark("ref_low");
+            }
+            if self.ref_high.is_some() {
+                mark("ref_high");
+            }
             obs.ref_low = low.unwrap_or(obs.ref_low);
             obs.ref_high = high.unwrap_or(obs.ref_high);
             if let (Some(lo), Some(hi)) = (obs.ref_low, obs.ref_high)
@@ -761,25 +731,17 @@ impl ObservationEdit {
                 Some(text) => text,
                 None => written,
             };
-            edited.bounds = true;
-            mark("ref_low");
-            mark("ref_high");
             mark("printed_ref_range");
+            obs.ref_applies = None;
         } else if let Some(text) = range {
             obs.printed_ref_range = text;
-            edited.range = true;
+            obs.ref_low = None;
+            obs.ref_high = None;
+            obs.ref_applies = None;
             mark("printed_ref_range");
         }
-        if edited.range || edited.bounds {
-            // a range read now: the bounds and applicability of the old reading go
-            if !edited.bounds {
-                obs.ref_low = None;
-                obs.ref_high = None;
-            }
-            obs.ref_applies = None;
-            obs.ref_basis = None;
-        }
-        Ok((obs, columns, edited))
+        // Keep the previous basis until judgment. It is evidence for an omitted endpoint.
+        Ok((obs, columns))
     }
 }
 
@@ -787,13 +749,13 @@ impl ObservationEdit {
 /// reference range, flag and [`RefBasis`] rederive would give it. `received` is, for a row a FHIR
 /// source sent, the part of its resource the row's value came from (read from the row's
 /// `import_ref`, [`crate::fhir::ValuePart::of_import_ref`]), and none for a row from any other
-/// source; `edited` says which of its inputs a reviewer changed, so they are read again.
+/// source; `approval` says which of its inputs a reviewer changed, so they are read again.
 pub type Judge = for<'c> fn(
     &'c mut PgConnection,
     ObservationIn,
     EffectiveTiming,
     Option<crate::fhir::ValuePart>,
-    &'c Edited,
+    Approval<'c>,
 ) -> futures::future::BoxFuture<'c, Result<ObservationIn>>;
 
 static JUDGE: std::sync::RwLock<Option<Judge>> = std::sync::RwLock::new(None);
@@ -815,11 +777,11 @@ pub async fn judged(
     obs: ObservationIn,
     timing: EffectiveTiming,
     received: Option<crate::fhir::ValuePart>,
-    edited: &Edited,
+    approval: Approval<'_>,
 ) -> Result<ObservationIn> {
     let judge = JUDGE.read().ok().and_then(|j| *j);
     match judge {
-        Some(judge) if obs.category == "laboratory" => judge(conn, obs, timing, received, edited).await,
+        Some(judge) if obs.category == "laboratory" => judge(conn, obs, timing, received, approval).await,
         _ => Ok(obs),
     }
 }
@@ -1244,25 +1206,24 @@ mod tests {
             "unit_ucum": "mg/dL",
         })))
         .expect("edit");
-        let (obs, columns, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        let (obs, columns) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
         assert_eq!(obs.printed_unit.as_deref(), Some("milligram per decilitre"));
         assert_eq!(obs.unit_ucum.as_deref(), Some("mg/dL"));
-        assert!(edited.unit);
-        assert_eq!(edited.ucum.as_deref(), Some("mg/dL"));
+        assert!(columns.contains("unit_ucum"));
         assert!(columns.contains("printed_unit"));
         // a display edited with no code sent drops the old code, which named the old display
         let edit = ObservationEdit::from_json(Some(&serde_json::json!({"printed_unit": "mmol/L"}))).expect("edit");
-        let (obs, _, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        let (obs, columns) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
         assert_eq!(obs.unit_ucum, None);
-        assert_eq!(edited.ucum, None);
+        assert!(columns.contains("unit_ucum"));
         // the same code resent with the same display is no edit at all
         let edit = ObservationEdit::from_json(Some(&serde_json::json!({
             "printed_unit": "milligrams per deciliter",
             "unit_ucum": "mg/dL",
         })))
         .expect("edit");
-        let (obs, columns, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
-        assert!(!edited.unit && columns.is_empty());
+        let (obs, columns) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        assert!(columns.is_empty());
         assert_eq!(obs.unit_ucum.as_deref(), Some("mg/dL"));
     }
 

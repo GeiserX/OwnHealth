@@ -34,7 +34,7 @@ use ownhealth_core::{Error, Result};
 use ownhealth_rules::summary::{self, Options};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, Row};
 use uuid::Uuid;
 
 /// The summary view whose rows the Bundle carries.
@@ -393,6 +393,35 @@ async fn rows(conn: &mut PgConnection, table: &str, ids: &[Uuid]) -> Result<Vec<
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    if table == "observation" {
+        let found=sqlx::query("select o.*, s.import_ref, s.kind as src_kind from observation o join src s on s.id=o.src_id where o.id=any($1)").bind(ids).fetch_all(&mut *conn).await?;
+        let mut rows = Vec::with_capacity(found.len());
+        for r in found {
+            let obs = ownhealth_core::observations::Observation::from_row(&r)?;
+            let reference: Option<&str> = r.try_get("import_ref")?;
+            let mut row = Map::new();
+            row.insert("id".into(), json!(obs.id));
+            row.insert("status".into(), json!(obs.status));
+            row.insert("src_id".into(), json!(obs.src_id));
+            row.insert("import_ref".into(), json!(reference));
+            row.insert("source_fhir".into(), obs.source_resource().clone());
+            row.insert(
+                "timing".into(),
+                json!([
+                    obs.effective_at,
+                    obs.effective_precision,
+                    obs.effective_date,
+                    obs.effective_offset_minutes
+                ]),
+            );
+            row.insert(
+                "fhir".into(),
+                ownhealth_normalize::export_lab(obs, r.try_get::<&str, _>("src_kind")? == "fhir_import", reference)?,
+            );
+            rows.push(row);
+        }
+        return Ok(rows);
+    }
     let sql = format!(
         "select to_jsonb(t.*) || jsonb_build_object('import_ref', s.import_ref) from {table} t \
          left join src s on s.id = t.src_id where t.id = any($1)"
@@ -677,10 +706,10 @@ async fn read_in(
                 .and_then(|x| x.rsplit_once('#'))
                 .map_or("", |(_, p)| p)
                 .to_string();
-            match panels
-                .iter_mut()
-                .find(|(c, _)| sent_resource(&found_here[*c]) == Some(sent))
-            {
+            match panels.iter_mut().find(|(c, _)| {
+                sent_resource(&found_here[*c]) == Some(sent)
+                    && found_here[*c].get("timing") == found_here[i].get("timing")
+            }) {
                 Some((_, parts)) => {
                     again.insert(st(r, "id").to_string());
                     parts.push((i, part));

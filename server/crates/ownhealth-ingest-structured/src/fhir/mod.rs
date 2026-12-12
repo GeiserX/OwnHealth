@@ -1177,8 +1177,7 @@ impl Run<'_> {
             self.skipped("duplicate");
             return Ok(false);
         }
-        let base_tail = tail.split('#').next().unwrap_or(tail);
-        let (obs, norm_checks) = self.normalize(&mut *conn, row, resource, base_tail).await?;
+        let (obs, norm_checks) = self.normalize(&mut *conn, row, resource, tail).await?;
         let names: BTreeSet<String> = checks.iter().map(|c| c.name.clone()).collect();
         checks.extend(norm_checks.into_iter().filter(|check| {
             !names.contains(&check.name)
@@ -1229,24 +1228,15 @@ impl Run<'_> {
         let when = timing.at();
         let nonempty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
         let received_loinc = nonempty(&row.loinc);
-        let received_ucum = nonempty(&row.unit_ucum);
         let loinc_ok = mapping::loinc_valid(row.loinc.as_deref());
         // the resource's language, by the rule rederive reads it with
         let lang = normalize::resource_language(resource);
-        let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
-        // judged on the value and bounds it stores: the received ones, of the range that applies
-        let ctx = normalize::JudgingContext::new(timing, self.profile.sex_at_birth.as_deref(), self.profile.birth_date);
-        let sent = sent_range(row, &ctx);
         let received = normalize::Received {
             value_num: row.value_num,
             value_cmp: row.value_cmp.clone(),
             value_code: row.value_code.clone(),
-            ref_low: sent.low,
-            ref_high: sent.high,
-            printed_unit: row.printed_unit.clone(),
-            value_ucum: received_ucum.clone(),
-            bounds_unit: sent.unit.clone(),
-            ref_applies: sent.applies.clone().filter(|a| !a.is_empty()).map(Value::Object),
+            resource,
+            import_ref: tail,
         };
         let normalized = normalize::normalize_received_row(
             &mut *conn,
@@ -1254,8 +1244,8 @@ impl Run<'_> {
                 profile_id: self.profile.id,
                 printed_name: &row.printed_name,
                 printed_value: &row.printed_value,
-                printed_unit,
-                printed_range: sent.text.as_deref(),
+                printed_unit: row.printed_unit.as_deref(),
+                printed_range: None,
                 printed_flag: row.interpretation.as_deref(),
                 timing,
                 lang,
@@ -1279,23 +1269,17 @@ impl Run<'_> {
         obs.printed_name = row.printed_name.clone();
         obs.printed_value = row.printed_value.clone();
         obs.printed_unit = row.printed_unit.clone();
-        obs.printed_ref_range = sent.text.clone();
         obs.value_num = row.value_num;
         obs.value_cmp = row.value_cmp.clone();
         obs.value_text = row.value_text.clone();
         obs.value_code = row.value_code.clone();
-        obs.ref_low = sent.low;
-        obs.ref_high = sent.high;
         obs.effective_at = when;
         obs.document_id = Some(self.document_id);
-        obs.report_key = self.report_keys.get(tail).cloned();
+        obs.report_key = self.report_keys.get(tail.split('#').next().unwrap_or(tail)).cloned();
         obs.sensitivity = mapping::sensitivity(resource);
         obs.fhir = Some(ownhealth_core::fhir::Received::new(resource.clone()));
         if received_loinc.is_some() {
             obs.loinc = received_loinc;
-        }
-        if received_ucum.is_some() {
-            obs.unit_ucum = received_ucum;
         }
         // the flag is the one derived from the stored value and range, as rederive derives it; the
         // received interpretation stays as the printed flag, which consumers fall back to and which
@@ -1807,12 +1791,6 @@ pub(crate) fn accept_fhir_boxed<'c>(
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
     Box::pin(accept_fhir_item(conn, item, user_id, edits))
-}
-
-/// The reference range a FHIR row is judged and stored with: the one `normalize::pick_sent_range`
-/// picks of the ranges its part of the resource sent, for the profile on the row's date.
-fn sent_range(row: &mapping::ObsRow, ctx: &normalize::JudgingContext) -> mapping::SentRange {
-    normalize::pick_sent_range(&row.ref_ranges, ctx)
 }
 
 #[cfg(test)]

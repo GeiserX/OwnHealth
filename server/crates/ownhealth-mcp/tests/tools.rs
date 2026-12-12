@@ -1809,3 +1809,43 @@ async fn get_trend_auto_keeps_bounds_separate_from_monthly_averages() -> R {
     assert!(arr(&env["limitations"]).contains(&json!("Bound results are listed separately from averages.")));
     Ok(())
 }
+
+#[tokio::test]
+async fn round10_search_and_trend_omit_bounds_on_another_scale() -> R {
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    let measurement = obs(
+        "Synthetic glucose",
+        "90",
+        Some("mg/dL"),
+        "glucose",
+        Some("2345-7"),
+        "2026-10-01",
+    )
+    .low("3.9")
+    .high("5.5")
+    .printed("ref_basis", json!({"source":"received","unit":"mmol/L","lang":"en"}));
+    let src = add_obs(&mut conn, w.pid("alex"), measurement, None).await?;
+    let c = w.connect(&w.tok().await?).await?;
+    for (tool, args, key) in [
+        (
+            "search_observations",
+            json!({"profile":"alex","query":"Synthetic glucose"}),
+            "results",
+        ),
+        (
+            "get_trend",
+            json!({"profile":"alex","code":"LOINC:2345-7","window":"P6Y"}),
+            "points",
+        ),
+    ] {
+        let result = c.call(tool, args).await?.ok();
+        let row = result["data"][key]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| r["src"] == src);
+        assert!(row.is_some_and(|r| r.get("range").is_none()), "{result}");
+    }
+    Ok(())
+}

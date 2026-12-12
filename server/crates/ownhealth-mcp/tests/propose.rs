@@ -380,3 +380,59 @@ async fn propose_needs_write_scope_and_row_cap() -> R {
     assert_eq!(e["code"], "propose_cap");
     Ok(())
 }
+
+#[tokio::test]
+async fn round10_approval_keeps_the_proposed_language_identity() -> R {
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    sqlx::query("update document set language='en' where id=$1")
+        .bind(w.doc_id)
+        .execute(&mut *conn)
+        .await?;
+    for (lang, group, code) in [("es", "glucose", "2345-7"), ("en", "total_cholesterol", "2093-3")] {
+        ownhealth_normalize::add_alias(
+            &mut conn,
+            &ownhealth_normalize::AliasIn {
+                household_id: w.family.household_id,
+                alias: "Synthetic chemistry",
+                alias_group: group,
+                lang: Some(lang),
+                added_by: Some(w.user("alex")),
+                unit: None,
+                specimen: None,
+                loinc: Some(code),
+            },
+        )
+        .await?;
+    }
+    let doc = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
+    let token = w
+        .token(Tok {
+            lang: "es",
+            ..Tok::default()
+        })
+        .await?;
+    let c = w.connect_real(&token).await?;
+    let result = c
+        .call_tool(
+            "propose",
+            json!({"profile":"alex","kind":"observations","payload":{"doc_id":doc,"rows":[
+        {"name":"Synthetic chemistry","value":90,"unit":"mg/dL","date":"2026-09-14","page":1}
+    ]},"based_on":[doc]}),
+        )
+        .await?
+        .ok();
+    let it = item(&w, result["data"]["proposal_id"].as_str().expect("proposal")).await?;
+    let proposed = &it["payload"]["rows"][0]["observation"];
+    assert_eq!(proposed["loinc"], "2345-7", "{proposed}");
+    assert_eq!(proposed["alias_group"], "glucose");
+    let id = review::accept(&mut conn, item_id(&it)?, w.user("alex"), None).await?[0];
+    let saved = ownhealth_core::observations::get_observation(&mut conn, id)
+        .await?
+        .expect("accepted");
+    assert_eq!(
+        (saved.loinc.as_deref(), saved.alias_group.as_str()),
+        (Some("2345-7"), "glucose")
+    );
+    Ok(())
+}

@@ -920,15 +920,16 @@ pub fn pick_range<'r>(ranges: &'r [RefRange], sex: Option<&str>, age_years: Opti
 /// [`pick_range`] with the age at every precision, so a band whose age is given in months or days
 /// is placed by the age in months or days.
 pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<&Age>) -> Option<&'r RefRange> {
-    pick_range_by(ranges, sex, age, |_, _| true)
+    pick_range_by(ranges, sex, age, None, |_, _| true)
 }
 
 /// [`pick_range_at`], where two equally specific bands that read the same are one band only when
-/// `same` also says so (a structured source's bands in two units, [`crate::pick_sent_range`]).
-pub fn pick_range_by<'r>(
+/// `same` also says so (a structured source's bands in two units, [`crate::sent::pick_sent_range`]).
+pub(crate) fn pick_range_by<'r>(
     ranges: &'r [RefRange],
     sex: Option<&str>,
     age: Option<&Age>,
+    report: Option<(&str, Option<&str>)>,
     same: impl Fn(&RefRange, &RefRange) -> bool,
 ) -> Option<&'r RefRange> {
     let empty = Map::new();
@@ -954,12 +955,21 @@ pub fn pick_range_by<'r>(
     let first = top[0];
     let bounds = |r: &RefRange| (r.low, r.high, r.low_inclusive, r.high_inclusive);
     let first_titre = range_titre(&first.text);
-    // a band with no numbers and no code judges by its text, read as a range is typed (`< 50`);
+    // a band with no numbers and no code judges by its text in the report language and unit,
+    // or with the manual grammar for typed ranges;
     // text that does not read as one is compared as written, unless it reads as a titre, which
     // the titre reading compares (`<1/80 (IFI)` is `<1:80 (IFI)`)
     let text_reading = |r: &RefRange| {
         (r.low.is_none() && r.high.is_none() && r.text_code.is_none() && range_titre(&r.text).is_none()).then(|| {
-            match parse_manual_range(&r.text) {
+            let reading = match report {
+                Some((language, unit)) => {
+                    let ucum = unit.and_then(crate::to_ucum);
+                    let parsed = parse_range(&r.text, language, ucum.as_deref());
+                    pick_range_at(&parsed, sex, age).cloned()
+                }
+                None => parse_manual_range(&r.text),
+            };
+            match reading {
                 Some(p) => Ok((bounds(&p), p.text_code)),
                 None => Err(r.text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()),
             }

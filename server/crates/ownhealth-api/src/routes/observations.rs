@@ -415,6 +415,7 @@ async fn observations(
         let fq = tables::fold(text_q);
         rows.retain(|r| groups.contains(&r.alias_group) || tables::fold(&r.printed_name).contains(&fq));
     }
+    normalize::project_labs(&mut tx, &mut rows).await?;
     let returned: Vec<&Observation> = rows.iter().collect();
     let issuers = Shown::of(&mut tx, &perm, &returned).await?;
     // a row shows its group as a reply that names the group does, so the name it shows opens it again
@@ -854,6 +855,7 @@ async fn trend(
         // a value dated after today is not drawn, as get_trend leaves out what is after as_of
         .filter(|r| day_of(r) <= today)
         .collect();
+    normalize::project_labs(&mut tx, &mut rows).await?;
     // the engine's order, so the last point here is the one the state flag judges
     rows.sort_by_key(|r| (r.effective_at, r.recorded_at, r.id.to_string()));
     // the window limits what is drawn; the usual level still reads the results before it, as the

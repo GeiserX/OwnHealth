@@ -115,6 +115,25 @@ async fn row(
 }
 
 /// The judging context of a profile of unknown sex aged `age` on a fixed date-only day.
+fn test_resolution(
+    row: &ownhealth_core::observations::Observation,
+    basis: &ownhealth_normalize::RefBasis,
+    value: Option<Decimal>,
+    unit: Option<&str>,
+    ctx: &ownhealth_normalize::JudgingContext,
+) -> ownhealth_core::Result<ownhealth_normalize::ResolvedRange> {
+    use ownhealth_normalize::{LabEvent, LabInput, ValueSource};
+    Ok(LabInput {
+        event: LabEvent::Replace,
+        basis: Some(basis),
+        value,
+        display: unit,
+        ..LabInput::stored(row, ValueSource::new(false, None, None, None))
+    }
+    .resolve(ctx)?
+    .resolved)
+}
+
 fn aged(age: i32) -> ownhealth_normalize::JudgingContext {
     let on = chrono::NaiveDate::from_ymd_opt(2026, 6, 1).expect("date");
     let birth = chrono::NaiveDate::from_ymd_opt(2026 - age, 1, 1).expect("birth");
@@ -1593,7 +1612,7 @@ async fn rederive_band_only_change_records_ref_columns_in_diff() -> R {
 #[tokio::test]
 async fn unlabelled_band_repicks_in_both_directions() -> R {
     use ownhealth_core::observations::{get_observation, supersede_observation};
-    use ownhealth_normalize::{BoundsSource, RangeInput, normalize_correction, read_basis, resolve_stored_range};
+    use ownhealth_normalize::{BoundsSource, normalize_correction, read_basis};
 
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
@@ -1743,13 +1762,25 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
     let prev_back_18 = get_observation(&mut tx, back_18.id).await?.expect("row back at 18");
     let printed_basis = read_basis(BoundsSource::Printed, Some("mg/dL"), "es");
     let received_basis = read_basis(BoundsSource::Received, Some("mg/dL"), "es");
-    let res_again = resolve_stored_range(&RangeInput::stored(&prev_back_18, &printed_basis, None), &aged(17))?;
+    let res_again = test_resolution(
+        &prev_back_18,
+        &printed_basis,
+        prev_back_18.value_num,
+        prev_back_18.printed_unit.as_deref(),
+        &aged(17),
+    )?;
     assert_eq!(res_again.ref_high(), Some(Decimal::from(170)), "no one-way ratchet");
     assert_eq!(res_again.ref_applies(), Some(json!({"age_min": 0, "age_max": 17})));
 
     // Negative controls: FHIR received bounds never re-pick; a row with no bounds never gains
     // bounds, and a printed one is judged by the band its printed range gives.
-    let res_fhir = resolve_stored_range(&RangeInput::stored(&prev_back_18, &received_basis, None), &aged(17))?;
+    let res_fhir = test_resolution(
+        &prev_back_18,
+        &received_basis,
+        prev_back_18.value_num,
+        prev_back_18.printed_unit.as_deref(),
+        &aged(17),
+    )?;
     assert_eq!(
         res_fhir.ref_high(),
         Some(Decimal::from(200)),
@@ -1761,10 +1792,22 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
     no_bounds.ref_low = None;
     no_bounds.ref_high = None;
     no_bounds.ref_applies = None;
-    let res_none = resolve_stored_range(&RangeInput::stored(&no_bounds, &received_basis, None), &aged(17))?;
+    let res_none = test_resolution(
+        &no_bounds,
+        &received_basis,
+        no_bounds.value_num,
+        no_bounds.printed_unit.as_deref(),
+        &aged(17),
+    )?;
     assert_eq!(res_none.ref_low(), None);
     assert_eq!(res_none.ref_high(), None);
-    let res_printed = resolve_stored_range(&RangeInput::stored(&no_bounds, &printed_basis, None), &aged(17))?;
+    let res_printed = test_resolution(
+        &no_bounds,
+        &printed_basis,
+        no_bounds.value_num,
+        no_bounds.printed_unit.as_deref(),
+        &aged(17),
+    )?;
     assert_eq!(res_printed.ref_high(), None, "never gains a bound");
     assert_eq!(res_printed.range().and_then(|r| r.high), Some(Decimal::from(170)));
     Ok(())
@@ -2091,7 +2134,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
         CommitOptions, EffectivePrecision, ObservationIn, commit_observation, get_observation,
     };
     use ownhealth_core::provenance::{SrcIn, SrcRef};
-    use ownhealth_normalize::{BoundsSource, RangeInput, read_basis, resolve_stored_range};
+    use ownhealth_normalize::{BoundsSource, read_basis};
 
     let printed = read_basis(BoundsSource::Printed, Some("U/mL"), "en");
     let received = read_basis(BoundsSource::Received, Some("U/mL"), "en");
@@ -2146,7 +2189,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
 
     // At 18 the picked band is the text-only Adults: Negative, which cannot judge the number 50:
     // the stored numeric bound 40 is kept and is also the range that judges the value.
-    let at_18 = resolve_stored_range(&RangeInput::stored(&row, &printed, None), &aged(18))?;
+    let at_18 = test_resolution(&row, &printed, row.value_num, row.printed_unit.as_deref(), &aged(18))?;
     assert!(matches!(
         at_18.outcome(),
         ownhealth_normalize::RangeOutcome::KeptStored(_)
@@ -2158,7 +2201,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
 
     // A correction is judged on the value it stores, never the one it replaces. The number 50
     // corrected to `Negative` at 18 drops the number's bound and is judged by Adults: Negative.
-    let to_text = resolve_stored_range(&RangeInput::replacing(&row, &printed, None, None), &aged(18))?;
+    let to_text = test_resolution(&row, &printed, None, None, &aged(18))?;
     assert!(matches!(
         to_text.outcome(),
         ownhealth_normalize::RangeOutcome::PrintedBand(_)
@@ -2168,7 +2211,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
     assert_eq!(to_text.ref_applies(), Some(json!({"age_min": 18})));
     // Received bounds are the source's: the same number corrected to `Negative` keeps them as
     // received, and only the text band picked now judges the text.
-    let received_text = resolve_stored_range(&RangeInput::replacing(&row, &received, None, None), &aged(18))?;
+    let received_text = test_resolution(&row, &received, None, None, &aged(18))?;
     assert!(matches!(
         received_text.outcome(),
         ownhealth_normalize::RangeOutcome::Received { .. }
@@ -2185,10 +2228,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
     // A text row that kept the bound, corrected to the number 50, is judged by that bound.
     let mut text_row = row.clone();
     text_row.value_num = None;
-    let to_number = resolve_stored_range(
-        &RangeInput::replacing(&text_row, &printed, Some(Decimal::from(50)), Some("U/mL")),
-        &aged(18),
-    )?;
+    let to_number = test_resolution(&text_row, &printed, Some(Decimal::from(50)), Some("U/mL"), &aged(18))?;
     assert!(matches!(
         to_number.outcome(),
         ownhealth_normalize::RangeOutcome::KeptStored(_)
@@ -2215,7 +2255,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
     row.ref_low = at_18.ref_low();
     row.ref_high = at_18.ref_high();
     row.ref_applies = at_18.ref_applies();
-    let back_17 = resolve_stored_range(&RangeInput::stored(&row, &printed, None), &aged(17))?;
+    let back_17 = test_resolution(&row, &printed, row.value_num, row.printed_unit.as_deref(), &aged(17))?;
     assert_eq!(back_17.range().and_then(|r| r.high), Some(Decimal::from(40)));
     assert_eq!(back_17.ref_high(), Some(Decimal::from(40)));
     assert_eq!(back_17.ref_applies(), Some(json!({"age_max": 17})));
@@ -2374,7 +2414,7 @@ async fn parsed_titre_rejects_incompatible_unit_and_accepts_unitless() -> R {
 #[tokio::test]
 async fn a_cleared_unit_reads_the_range_again_never_on_another_scale() -> R {
     use ownhealth_core::observations::get_observation;
-    use ownhealth_normalize::{BoundsSource, RangeInput, RangeOutcome, read_basis, resolve_stored_range};
+    use ownhealth_normalize::{BoundsSource, RangeOutcome, read_basis};
 
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
@@ -2425,7 +2465,7 @@ async fn a_cleared_unit_reads_the_range_again_never_on_another_scale() -> R {
     let basis = read_basis(BoundsSource::Printed, Some("/uL"), "es");
 
     // unit cleared at 18: the adult band read with no unit replaces the `/uL` cutoff
-    let cleared = resolve_stored_range(&RangeInput::replacing(&row, &basis, value, None), &aged(18))?;
+    let cleared = test_resolution(&row, &basis, value, None, &aged(18))?;
     assert!(
         matches!(cleared.outcome(), RangeOutcome::Band(_)),
         "{:?}",
@@ -2435,15 +2475,12 @@ async fn a_cleared_unit_reads_the_range_again_never_on_another_scale() -> R {
     assert_eq!(cleared.ref_applies(), Some(json!({"age_min": 18})));
     assert_eq!(cleared.basis().unit, None);
     // a value on the 10^3 scale reads the text as `/uL` does: no per-µL cutoff judges it
-    let thousands = resolve_stored_range(
-        &RangeInput::replacing(&row, &basis, Some(Decimal::from(3)), Some("10^3/uL")),
-        &aged(18),
-    )?;
+    let thousands = test_resolution(&row, &basis, Some(Decimal::from(3)), Some("10^3/uL"), &aged(18))?;
     assert_eq!(thousands.outcome(), &RangeOutcome::None);
     assert_eq!(thousands.basis(), &basis);
 
     // unit kept at 18: same reading, so the adult band re-picks at 2234
-    let kept = resolve_stored_range(&RangeInput::replacing(&row, &basis, value, Some("/uL")), &aged(18))?;
+    let kept = test_resolution(&row, &basis, value, Some("/uL"), &aged(18))?;
     assert!(matches!(kept.outcome(), RangeOutcome::Band(_)), "{:?}", kept.outcome());
     assert_eq!(kept.ref_high(), Some(Decimal::from(2234)));
     assert_eq!(kept.ref_applies(), Some(json!({"age_min": 18})));
@@ -2454,13 +2491,16 @@ async fn a_cleared_unit_reads_the_range_again_never_on_another_scale() -> R {
     stored.printed_unit = None;
     stored.ref_high = cleared.ref_high();
     stored.ref_applies = cleared.ref_applies();
-    let again = resolve_stored_range(&RangeInput::stored(&stored, cleared.basis(), None), &aged(18))?;
-    assert_eq!(again.ref_high(), cleared.ref_high());
-    assert_eq!(again.basis(), cleared.basis());
-    let restored = resolve_stored_range(
-        &RangeInput::replacing(&stored, cleared.basis(), value, Some("/uL")),
+    let again = test_resolution(
+        &stored,
+        cleared.basis(),
+        stored.value_num,
+        stored.printed_unit.as_deref(),
         &aged(18),
     )?;
+    assert_eq!(again.ref_high(), cleared.ref_high());
+    assert_eq!(again.basis(), cleared.basis());
+    let restored = test_resolution(&stored, cleared.basis(), value, Some("/uL"), &aged(18))?;
     assert_eq!(restored.ref_high(), Some(Decimal::from(2234)));
     assert_eq!(restored.basis(), &basis);
     Ok(())

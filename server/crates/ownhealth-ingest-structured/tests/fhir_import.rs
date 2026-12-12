@@ -3669,3 +3669,137 @@ async fn equally_applicable_ranges_in_two_units_judge_nothing() -> R {
     }
     Ok(())
 }
+
+fn implicit_range() -> Value {
+    json!({"low":{"value":70},"high":{"value":100}})
+}
+
+async fn remove_queued_basis(conn: &mut PgConnection, item: Uuid) -> R {
+    sqlx::query("update review_item set payload = payload #- '{observation,ref_basis}' where id = $1")
+        .bind(item)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn round10_tied_ranges_inherit_the_sent_scale_in_either_order() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let explicit = mgdl_range()[0].clone();
+    for (id, ranges) in [
+        ("implicit-first", json!([implicit_range(), explicit])),
+        ("explicit-first", json!([explicit, implicit_range()])),
+    ] {
+        let sent = glucose(id, 120.0, ranges);
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let row = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+        let (flag, lo, hi, basis) = bounds(&mut tx, row).await?;
+        assert_eq!((flag.as_deref(), lo, hi), (Some("H"), Some(70.), Some(100.)));
+        assert_eq!(basis["unit"], "mg/dL");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn round10_legacy_partial_edit_cannot_relabel_a_unitless_endpoint() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    for both in [true, false] {
+        let id = if both { "both-typed" } else { "one-kept" };
+        let sent = glucose(id, 90., json!([implicit_range()]));
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        remove_queued_basis(&mut tx, held[0].id).await?;
+        let mut edit = json!({"value_num":"5","printed_unit":"mmol/L","ref_low":"4"});
+        if both {
+            edit["ref_high"] = json!("6");
+        }
+        let result = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edit)).await;
+        if both {
+            let (flag, _, _, basis) = bounds(&mut tx, result?[0]).await?;
+            assert_eq!(flag.as_deref(), Some("N"));
+            assert_eq!(basis["unit"], "mmol/L");
+        } else {
+            assert!(
+                matches!(&result,Err(Error::Invalid(m)) if m.contains("mg/dL")),
+                "{result:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn round10_redating_cannot_change_the_scale_of_sent_bounds() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let sent = glucose("implicit-redate", 90., json!([implicit_range()]));
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "moved", "urn:labnorte", &sent).await?;
+    let edit = json!({"effective_at":"2026-06-14T09:00:00+02:00","value_num":"5","printed_unit":"mmol/L"});
+    let row = review::accept(&mut tx, held[0].id, fam.user("alex"), Some(&edit)).await?[0];
+    let (flag, lo, hi, basis) = bounds(&mut tx, row).await?;
+    assert_eq!((flag, lo, hi), (None, Some(70.), Some(100.)));
+    assert_eq!(basis["unit"], "mg/dL");
+    Ok(())
+}
+
+#[tokio::test]
+async fn round10_legacy_accept_recovers_only_a_confirmed_endpoint_scale() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    for (id, value, ranges) in [
+        ("inclusive", 100., mgdl_range()),
+        ("foreign", 90., mmol_range()),
+        ("ambiguous", 90., mmol_range()),
+    ] {
+        let mut sent = glucose(id, value, ranges);
+        if id != "inclusive" {
+            sent["interpretation"] = flag_coding("N");
+        }
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let item = held[0].id;
+        remove_queued_basis(&mut tx, item).await?;
+        if id == "ambiguous" {
+            let other = json!({"low":ucum(3.9,"mg/dL","mg/dL"),"high":ucum(5.5,"mg/dL","mg/dL")});
+            sqlx::query("update review_item set payload = jsonb_set(payload, '{observation,fhir,referenceRange,1}', $2) where id = $1")
+                .bind(item).bind(other).execute(&mut *tx).await?;
+        }
+        let row = review::accept(&mut tx, item, fam.user("alex"), None).await?[0];
+        let (flag, lo, hi, basis) = bounds(&mut tx, row).await?;
+        assert_eq!(flag.as_deref(), Some("N"), "{id} {basis}");
+        if id != "inclusive" {
+            assert_eq!((lo, hi), (Some(3.9), Some(5.5)));
+        }
+        if id == "foreign" {
+            assert_eq!(basis["unit"], "mmol/L");
+        }
+        if id == "ambiguous" {
+            assert!(basis["unit"].is_null(), "{basis}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn round10_text_ties_use_report_language_and_original_unit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    for (id, a, b) in [("dot-first", "<2.234", "<2,234"), ("comma-first", "<2,234", "<2.234")] {
+        let mut sent = glucose(id, 1000., json!([{"text":a},{"text":b}]));
+        sent["language"] = json!("es-ES");
+        sent["valueQuantity"] = ucum(1000., "/uL", "/uL");
+        sent["code"] = lab_coded("6690-2");
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, id, "urn:labnorte", &sent).await?;
+        let queued = &held[0].payload["observation"];
+        assert!(
+            queued["printed_ref_range"].is_null() && queued["interpretation"].is_null(),
+            "{queued}"
+        );
+    }
+    Ok(())
+}

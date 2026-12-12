@@ -354,8 +354,14 @@ async fn load_points(
         }
         let alias_group: String = r.try_get("alias_group")?;
         let loinc: Option<String> = r.try_get("loinc")?;
-        let group = if pack.analytes.contains_key(&alias_group) {alias_group} else {
-            loinc.as_ref().and_then(|l| pack.loinc_to_group.get(l)).cloned().unwrap_or(alias_group)
+        let group = if pack.analytes.contains_key(&alias_group) {
+            alias_group
+        } else {
+            loinc
+                .as_ref()
+                .and_then(|l| pack.loinc_to_group.get(l))
+                .cloned()
+                .unwrap_or(alias_group)
         };
         let printed: Option<String> = r.try_get("printed_flag")?;
         let interpretation: Option<String> = r.try_get("interpretation")?;
@@ -368,29 +374,33 @@ async fn load_points(
         let source_fhir: Option<Value> = r.try_get("source_fhir")?;
         let unit_ucum: Option<String> = r.try_get("unit_ucum")?;
         let import_ref: Option<String> = r.try_get("import_ref")?;
-        let source = ownhealth_normalize::value_ucum(
-            ownhealth_normalize::ValueSource::new(
+        let value_num: Option<Decimal> = r.try_get("value_num")?;
+        let judgment = ownhealth_normalize::LabInput {
+            event: ownhealth_normalize::LabEvent::Read,
+            source: ownhealth_normalize::ValueSource::new(
                 source_fhir.is_some(),
                 source_fhir.as_ref(),
                 import_ref.as_deref(),
                 loinc.as_deref(),
             ),
-            ownhealth_normalize::ReviewedUnit::Stored {
-                unit_ucum: unit_ucum.as_deref(),
-                display: unit.as_deref(),
-            },
-        );
-        let value_num: Option<Decimal> = r.try_get("value_num")?;
-        let (ref_low, ref_high): (Option<Decimal>, Option<Decimal>) = (r.try_get("ref_low")?, r.try_get("ref_high")?);
-        // numeric bounds assess a number only: a text result keeps received bounds as stored, and
-        // only an independent lab flag assesses it
-        let (ref_low, ref_high) = if value_num.is_some()
-            && judge.judge(ref_low, ref_high, basis.as_deref(), source.as_deref(), unit.as_deref())
-        {
-            (ref_low, ref_high)
-        } else {
-            (None, None)
-        };
+            value: value_num,
+            display: unit.as_deref(),
+            ucum: unit_ucum.as_deref(),
+            printed: Some(r.try_get("printed_value")?),
+            comparator: r.try_get("value_cmp")?,
+            text: r.try_get("printed_ref_range")?,
+            low: r.try_get("ref_low")?,
+            high: r.try_get("ref_high")?,
+            basis: basis.as_deref(),
+            applies: None,
+            code: None,
+            lang: "en",
+            printed_flag: printed.as_deref(),
+            flag: interpretation.as_deref(),
+        }
+        .read(&mut judge)?;
+        let (ref_low, ref_high) = judgment.comparable_bounds();
+        let interpretation = judgment.flag;
         series.entry(group).or_default().push(Point {
             id: r.try_get("id")?,
             date: effective.date_naive(),
@@ -404,7 +414,9 @@ async fn load_points(
             ref_text: r.try_get("printed_ref_range")?,
             ref_low,
             ref_high,
-            flag: interpretation.filter(|s| !s.is_empty()).or_else(||printed.map(|p|p.trim().to_uppercase()).filter(|s|!s.is_empty())),
+            flag: interpretation
+                .filter(|s| !s.is_empty())
+                .or_else(|| printed.map(|p| p.trim().to_uppercase()).filter(|s| !s.is_empty())),
             loinc,
             method: r.try_get("method")?,
             lab: r.try_get("lab")?,

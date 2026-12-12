@@ -6,11 +6,11 @@ use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
-pub use ownhealth_core::observations::{BoundsSource, RefBasis};
 use ownhealth_core::observations::{
-    CommitOptions, Edited, EffectiveTiming, Observation, ObservationIn, register_judge,
+    Approval, CommitOptions, EffectiveTiming, Observation, ObservationIn, register_judge,
     supersede_observation_with_options,
 };
+pub use ownhealth_core::observations::{BoundsSource, RefBasis};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -22,8 +22,8 @@ use uuid::Uuid;
 
 use crate::text::{AGE_KEYS, Age, is_literal_result, looks_like_range, py_repr};
 use crate::{
-    DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, derive_measurement,
-    parse_range, parse_value, pick_range_at, tables,
+    DeriveIn, Derived, LabEvent, LabInput, LabJudgment, Normalized, ParsedValue, RefRange, RowIn, derivation_version,
+    derive_measurement, parse_range, parse_value, pick_range_at, tables,
 };
 
 const LANE: &str = "lane A (ownhealth-normalize)";
@@ -191,7 +191,7 @@ pub async fn normalize_correction(
 pub async fn normalize_received_row(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
-    received: &crate::Received,
+    received: &crate::Received<'_>,
 ) -> Result<Normalized> {
     // the printed text still says whether it reads two ways ("1.200" in a Spanish resource)
     let printed = parse_value(row.printed_value, known_lang(Some(row.lang)), row.printed_unit)?;
@@ -210,7 +210,7 @@ async fn normalize_with_previous(
     row: &RowIn<'_>,
     previous: Option<&Observation>,
     corrected_value: Option<ParsedValue>,
-    received: Option<&crate::Received>,
+    received: Option<&crate::Received<'_>>,
     pdf: bool,
 ) -> Result<Normalized> {
     // a regional tag (`es-ES`, `es-419`) reads as its language, as the judge and rederive read it
@@ -270,34 +270,40 @@ async fn normalize_with_previous(
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
     let ctx = JudgingContext::new(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date);
     let literal_result = pdf && is_literal_result(row.printed_value);
-    // judged as the row will be stored: the value it stores, in the unit saved now, with the range
-    // read on the basis it is stored with (see `RangeInput`); a correction keeps its range's basis
-    let basis = match (previous, received) {
-        (Some(old), _) => stored_basis(&mut *conn, old).await?,
-        // received bounds are on the scale of the unit sent with them, else on the value's
-        (None, Some(rc)) => {
-            let value_unit = crate::units::unit_of(rc.value_ucum.as_deref(), rc.printed_unit.as_deref());
-            let bounds = rc.ref_low.is_some() || rc.ref_high.is_some();
-            let unit = rc.bounds_unit.clone().filter(|_| bounds).or(value_unit);
-            read_basis(BoundsSource::Received, unit.as_deref(), row.lang)
-        }
-        (None, None) => read_basis(BoundsSource::Printed, row.printed_unit, row.lang),
+    let previous_basis = match previous {
+        Some(old) => Some(stored_basis(conn, old).await?),
+        None => None,
     };
-    let stored = match (previous, received) {
-        (Some(old), _) => RangeInput::replacing(old, &basis, pv.value, row.printed_unit),
-        (None, Some(rc)) => RangeInput::received(
-            printed_range,
-            rc.ref_low,
-            rc.ref_high,
-            rc.ref_applies.as_ref(),
-            pv.value,
-            rc.value_ucum.as_deref(),
-            rc.printed_unit.as_deref(),
-            &basis,
+    let event = match (previous, received) {
+        (Some(_), _) => LabEvent::Replace,
+        (_, Some(_)) => LabEvent::New(BoundsSource::Received),
+        _ => LabEvent::New(BoundsSource::Printed),
+    };
+    let judgment = LabInput {
+        event,
+        source: ValueSource::new(
+            received.is_some(),
+            received.map(|r| r.resource),
+            received.map(|r| r.import_ref),
+            row.loinc,
         ),
-        (None, None) => RangeInput::fresh(printed_range, pv.value, None, row.printed_unit, &basis),
-    };
-    let resolved = resolve_stored_range(&stored, &ctx)?;
+        lang: row.lang,
+        value: pv.value,
+        comparator: pv.comparator.as_deref(),
+        code: pv.text_code.as_deref(),
+        printed: Some(row.printed_value),
+        display: row.printed_unit,
+        ucum: None,
+        printed_flag: row.printed_flag,
+        flag: None,
+        text: previous.map_or(printed_range, |r| r.printed_ref_range.as_deref()),
+        low: previous.and_then(|r| r.ref_low),
+        high: previous.and_then(|r| r.ref_high),
+        applies: previous.and_then(|r| r.ref_applies.as_ref()),
+        basis: previous_basis.as_ref(),
+    }
+    .resolve(&ctx)?;
+    let resolved = &judgment.resolved;
     if let Some(c) = resolved.check() {
         checks.push(c.clone());
     }
@@ -306,7 +312,7 @@ async fn normalize_with_previous(
         Some(&mut *conn),
         &DeriveIn {
             printed_name: row.printed_name,
-            printed_unit: row.printed_unit,
+            printed_unit: judgment.source_code.as_deref().or(row.printed_unit),
             value: pv.value,
             comparator: pv.comparator.as_deref(),
             text_code: pv.text_code.as_deref(),
@@ -321,6 +327,7 @@ async fn normalize_with_previous(
             household_id: prof.household_id,
         },
         pdf,
+        Some(&judgment),
     )
     .await?;
     checks.extend(dchecks);
@@ -366,7 +373,7 @@ async fn normalize_with_previous(
         .await?,
     );
     let basis = resolved.basis().clone();
-    let interpretation = stored_flag(derived.interpretation, &basis, row.printed_flag);
+    let interpretation = judgment.flag;
     let observation = ObservationIn {
         profile_id: row.profile_id,
         category: "laboratory".into(),
@@ -374,7 +381,7 @@ async fn normalize_with_previous(
         printed_name: row.printed_name.into(),
         printed_value: row.printed_value.into(),
         printed_unit: row.printed_unit.map(String::from),
-        printed_ref_range: row.printed_range.map(String::from),
+        printed_ref_range: judgment.text,
         printed_flag: row.printed_flag.map(String::from),
         value_num: pv.value,
         value_cmp: pv.comparator.clone(),
@@ -389,7 +396,7 @@ async fn normalize_with_previous(
         specimen: derived.specimen,
         loinc: derived.loinc,
         alias_group: derived.alias_group,
-        unit_ucum: derived.unit_ucum,
+        unit_ucum: judgment.source_code.or(derived.unit_ucum),
         value_canonical: derived.value_canonical,
         unit_canonical: derived.unit_canonical,
         interpretation,
@@ -630,9 +637,9 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
 /// bounds that are stored with it.
 #[derive(Debug, Clone)]
 pub struct ResolvedRange {
-    outcome: RangeOutcome,
-    check: Option<Check>,
-    basis: RefBasis,
+    pub(crate) outcome: RangeOutcome,
+    pub(crate) check: Option<Check>,
+    pub(crate) basis: RefBasis,
 }
 
 /// What the resolver decided for a stored row. Each variant fixes both the range that judges the
@@ -810,6 +817,7 @@ pub fn resource_language(resource: &Value) -> &'static str {
 pub fn read_basis(source: BoundsSource, unit: Option<&str>, lang: &str) -> RefBasis {
     RefBasis {
         source,
+        uncertain: false,
         // the unit as every scale decision reads it: its UCUM code when we read one
         unit: crate::units::unit_of(None, unit),
         lang: known_lang(Some(lang)).into(),
@@ -857,6 +865,27 @@ pub async fn stored_basis(conn: &mut PgConnection, row: &Observation) -> Result<
             .bind(&row.src_id)
             .fetch_one(&mut *conn)
             .await?;
+    if fhir_import && (row.ref_low.is_some() || row.ref_high.is_some()) {
+        let sent = if row.source_fhir.is_none() {
+            legacy_sent(conn, row).await?
+        } else {
+            None
+        };
+        let source = ValueSource::new(
+            true,
+            Some(sent.as_ref().unwrap_or_else(|| row.source_resource())),
+            import_ref.as_deref(),
+            row.loinc.as_deref(),
+        );
+        return Ok(LabInput {
+            lang: doc_lang,
+            ..LabInput::stored(row, source)
+        }
+        .read(&mut crate::BoundsJudge::default())?
+        .resolved
+        .basis()
+        .clone());
+    }
     let source = value_ucum(
         ValueSource::stored(fhir_import, row, import_ref.as_deref()),
         ReviewedUnit::Stored {
@@ -867,119 +896,17 @@ pub async fn stored_basis(conn: &mut PgConnection, row: &Observation) -> Result<
     Ok(legacy_basis(row, received, doc_lang, source.as_deref()))
 }
 
-/// The columns of a row, as it will be stored, that decide its reference range: the range truth it
-/// carries (printed range, stored bounds and applicability), the [`RefBasis`] they are read with,
-/// and the value it stores with the unit that value is on.
-///
-/// The fields are private and every constructor takes the value and basis that will be stored, and
-/// the value's unit as its source gave it (a UCUM code and a display unit), which it reads through
-/// [`crate::units::unit_of`]; so every writer and rederive judge a row on the same inputs, and the
-/// rules live once in [`resolve_stored_range`].
-#[derive(Debug, Clone)]
-pub struct RangeInput<'a> {
-    printed_ref_range: Option<&'a str>,
-    ref_low: Option<Decimal>,
-    ref_high: Option<Decimal>,
-    ref_applies: Option<&'a Value>,
-    basis: &'a RefBasis,
-    numeric_value: bool,
-    /// the value's unit (`units::unit_of`)
-    unit: Option<String>,
-    /// A new row with no decision stored yet: its bounds are those of the band picked now.
-    fresh: bool,
-}
-
-impl<'a> RangeInput<'a> {
-    /// A stored row stored again as it is (`rederive`): its own value, unit, bounds and basis.
-    /// `source_ucum` is the UCUM code its value is read with ([`value_ucum`]).
-    pub fn stored(row: &'a Observation, basis: &'a RefBasis, source_ucum: Option<&str>) -> Self {
-        Self {
-            printed_ref_range: row.printed_ref_range.as_deref(),
-            ref_low: row.ref_low,
-            ref_high: row.ref_high,
-            ref_applies: row.ref_applies.as_ref(),
-            basis,
-            numeric_value: row.value_num.is_some(),
-            unit: crate::units::unit_of(source_ucum, row.printed_unit.as_deref()),
-            fresh: false,
-        }
-    }
-
-    /// The row that replaces `previous` and keeps its range: its printed range, bounds and basis
-    /// ([`stored_basis`]), with `value_num` stored in the display unit `unit`.
-    pub fn replacing(
-        previous: &'a Observation,
-        basis: &'a RefBasis,
-        value_num: Option<Decimal>,
-        unit: Option<&str>,
-    ) -> Self {
-        Self {
-            numeric_value: value_num.is_some(),
-            unit: crate::units::unit_of(None, unit),
-            ..Self::stored(previous, basis, None)
-        }
-    }
-
-    /// A row about to be committed as it stands (a review-queue or proposal accept, edits
-    /// included): its range, bounds, value and unit, read with `basis`. `source_ucum` is the UCUM
-    /// code its source (or its reviewer) gave with the value.
-    pub fn committing(obs: &'a ObservationIn, basis: &'a RefBasis, source_ucum: Option<&str>) -> Self {
-        Self {
-            printed_ref_range: obs.printed_ref_range.as_deref(),
-            ref_low: obs.ref_low,
-            ref_high: obs.ref_high,
-            ref_applies: obs.ref_applies.as_ref(),
-            basis,
-            numeric_value: obs.value_num.is_some(),
-            unit: crate::units::unit_of(source_ucum, obs.printed_unit.as_deref()),
-            fresh: false,
-        }
-    }
-
-    /// A new row whose range is read now with `basis` (printed on a report, typed on a form, or
-    /// edited by a reviewer): the band picked now judges it, and a number stores that band's bounds.
-    pub fn fresh(
-        printed_ref_range: Option<&'a str>,
-        value_num: Option<Decimal>,
-        source_ucum: Option<&str>,
-        unit: Option<&str>,
-        basis: &'a RefBasis,
-    ) -> Self {
-        Self {
-            printed_ref_range,
-            ref_low: None,
-            ref_high: None,
-            ref_applies: None,
-            basis,
-            numeric_value: value_num.is_some(),
-            unit: crate::units::unit_of(source_ucum, unit),
-            fresh: true,
-        }
-    }
-
-    /// A new row with the bounds its source sent (FHIR), or none: they are stored as received.
-    #[allow(clippy::too_many_arguments)]
-    pub fn received(
-        printed_ref_range: Option<&'a str>,
-        ref_low: Option<Decimal>,
-        ref_high: Option<Decimal>,
-        ref_applies: Option<&'a Value>,
-        value_num: Option<Decimal>,
-        source_ucum: Option<&str>,
-        unit: Option<&str>,
-        basis: &'a RefBasis,
-    ) -> Self {
-        Self {
-            printed_ref_range,
-            ref_low,
-            ref_high,
-            ref_applies,
-            basis,
-            numeric_value: value_num.is_some(),
-            unit: crate::units::unit_of(source_ucum, unit),
-            fresh: false,
-        }
-    }
+/// The single band decision after the source and edits have been reconciled.
+#[derive(Clone)]
+pub(crate) struct BandInput<'a> {
+    pub printed_ref_range: Option<&'a str>,
+    pub ref_low: Option<Decimal>,
+    pub ref_high: Option<Decimal>,
+    pub ref_applies: Option<&'a Value>,
+    pub basis: &'a RefBasis,
+    pub numeric_value: bool,
+    pub unit: Option<String>,
+    pub fresh: bool,
 }
 
 /// Where a row's value came from, as [`value_ucum`] reads its unit: the resource its FHIR source
@@ -987,9 +914,9 @@ impl<'a> RangeInput<'a> {
 /// importer named it in the row's `import_ref`, and the row's LOINC.
 #[derive(Debug, Clone, Copy)]
 pub struct ValueSource<'a> {
-    resource: Option<&'a Value>,
-    part: ValuePart,
-    loinc: Option<&'a str>,
+    pub(crate) resource: Option<&'a Value>,
+    pub(crate) part: ValuePart,
+    pub(crate) loinc: Option<&'a str>,
 }
 
 impl<'a> ValueSource<'a> {
@@ -1021,7 +948,7 @@ impl<'a> ValueSource<'a> {
 
     /// A row about to be committed by lane A's judge: `received` is the part a FHIR source's
     /// resource gave its value ([`ownhealth_core::observations::Judge`]).
-    fn committing(obs: &'a ObservationIn, received: Option<ValuePart>) -> Self {
+    pub(crate) fn committing(obs: &'a ObservationIn, received: Option<ValuePart>) -> Self {
         Self {
             resource: received.and(obs.fhir.as_ref().map(Received::sent)),
             part: received.unwrap_or_default(),
@@ -1035,7 +962,8 @@ impl<'a> ValueSource<'a> {
 pub enum ReviewedUnit<'a> {
     /// A row about to be committed, with the inputs its reviewer changed: a corrected unit is the
     /// code they gave (none for a display unit alone).
-    Edit(&'a Edited),
+    Edit(Option<&'a str>),
+    Original,
     /// A stored row, with the `unit_ucum` and display unit it stores. A stored code on another
     /// unit than the code its source sent is a reviewer's correction (the judge stores the code a
     /// reviewer gives, and the code sent otherwise); so is a display unit stored with no code, on
@@ -1055,10 +983,8 @@ pub enum ReviewedUnit<'a> {
 /// `ownhealth-api/tests/value_unit_readers.rs` refuses any other reader).
 pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option<String> {
     use crate::units::unit_of;
-    if let ReviewedUnit::Edit(edited) = reviewed
-        && edited.unit
-    {
-        return edited.ucum.clone();
+    if let ReviewedUnit::Edit(code) = reviewed {
+        return code.map(str::to_owned);
     }
     let sent = sent_ucum(source.resource?, source.part, source.loinc)?;
     let ReviewedUnit::Stored { unit_ucum, display } = reviewed else {
@@ -1079,7 +1005,7 @@ pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option
 
 /// Resolve the judging range and persisted bounds for a row.
 ///
-/// `row` is the row as it will be stored (see [`RangeInput`]); `ctx` is derived from the timing the
+/// `row` is the row as it will be stored (see [`BandInput`]); `ctx` is derived from the timing the
 /// row will be stored with. Every writer (hand entry, structured writer, MCP correction, imports,
 /// review-queue accepts) and `rederive` call this function, so a stored row is always the row
 /// rederive would store. The rules:
@@ -1096,10 +1022,11 @@ pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option
 ///   received and carries no printed or typed bounds.
 /// - **source**: received bounds are never re-picked; bounds out of order never judge, and the
 ///   printed band judges instead.
-pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<ResolvedRange> {
+pub(crate) fn resolve_stored_range(row: &BandInput<'_>, ctx: &JudgingContext) -> Result<ResolvedRange> {
     let basis = row.basis;
     let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
     if row.numeric_value
+        && !basis.uncertain
         && !crate::units::same_scale(basis.unit.as_deref(), row.unit.as_deref())
         && !(basis.source == BoundsSource::Received && stored_bounds)
         && let Some((moved, picked)) = reread_basis(row, ctx)?
@@ -1113,7 +1040,7 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
             .as_ref()
             .is_some_and(|b| (b.low, b.high) == (row.ref_low, row.ref_high));
         let replace = stored_bounds && !on_new_scale;
-        let again = RangeInput {
+        let again = BandInput {
             basis: &moved,
             ref_low: if replace { None } else { row.ref_low },
             ref_high: if replace { None } else { row.ref_high },
@@ -1142,7 +1069,7 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
 /// applicable band reads the same (`70 - 100` is the same cutoff whatever the unit, so it never
 /// judges a value on another scale), or when no band applies. A band that does not apply never
 /// moves the basis. A typed range reads the same in every unit.
-fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(RefBasis, Option<RefRange>)>> {
+fn reread_basis(row: &BandInput<'_>, ctx: &JudgingContext) -> Result<Option<(RefBasis, Option<RefRange>)>> {
     let Some(pr) = row.printed_ref_range.filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
@@ -1166,7 +1093,7 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     Ok(Some((read_basis(row.basis.source, row.unit.as_deref(), lang), picked)))
 }
 
-fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>)> {
+fn decide(row: &BandInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>)> {
     let basis = row.basis;
     let lang = basis.lang.as_str();
     let range_unit = basis.unit.as_deref();
@@ -1209,7 +1136,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
     let received = basis.source == BoundsSource::Received;
     let stored_bounds = row.ref_low.is_some() || row.ref_high.is_some();
 
-    if numeric_value && !crate::units::same_scale(range_unit, row.unit.as_deref()) {
+    if basis.uncertain || (numeric_value && !crate::units::same_scale(range_unit, row.unit.as_deref())) {
         // a number on another scale, and the range text reads the same in its unit: no cutoff of
         // this range judges it
         let outcome = if received {
@@ -1312,7 +1239,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
 
 /// Received bounds as they judge: both endpoints inclusive, as FHIR defines them (a synthesized
 /// `< 5` never makes a received upper bound of 5 strict), with the applicability stored.
-fn received_range(row: &RangeInput<'_>) -> RefRange {
+pub(crate) fn received_range(row: &BandInput<'_>) -> RefRange {
     RefRange {
         low: row.ref_low,
         high: row.ref_high,
@@ -1328,7 +1255,7 @@ fn received_range(row: &RangeInput<'_>) -> RefRange {
     }
 }
 
-fn stored_numeric_range(row: &RangeInput<'_>, parsed: Option<RefRange>) -> Result<RefRange> {
+fn stored_numeric_range(row: &BandInput<'_>, parsed: Option<RefRange>) -> Result<RefRange> {
     let applies_to = row
         .ref_applies
         .filter(|v| !v.is_null())
@@ -1365,7 +1292,7 @@ fn stored_numeric_range(row: &RangeInput<'_>, parsed: Option<RefRange>) -> Resul
 /// The flag stored for a lab row: the one its range gives, else, for a row whose bounds its source
 /// sent, the interpretation the source sent (kept as the printed flag). Every writer and rederive
 /// store this, so a received `H` without a range is kept and a range always wins.
-fn stored_flag(derived: Option<String>, basis: &RefBasis, printed_flag: Option<&str>) -> Option<String> {
+pub(crate) fn stored_flag(derived: Option<String>, basis: &RefBasis, printed_flag: Option<&str>) -> Option<String> {
     derived.or_else(|| {
         (basis.source == BoundsSource::Received)
             .then(|| crate::text::printed_flag_code(printed_flag).map(String::from))
@@ -1401,11 +1328,11 @@ struct LayerIn<'a> {
 /// that `rederive` stores for a row judged by `resolved`. The review-queue judge stores it too, so
 /// an accepted edit of the value, unit or name stores what rederive would. None when the row would
 /// lose the LOINC it has: rederive then leaves the row alone.
-async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &ResolvedRange) -> Result<Option<Derived>> {
+async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, judgment: &LabJudgment) -> Result<Option<Derived>> {
     let keep_code = x.loinc.filter(|l| x.received && tables::loinc_codes().contains_key(*l));
     let printed_unit = x.source_ucum.filter(|u| !u.is_empty()).or(x.printed_unit);
     let method = x.method.filter(|m| matches!(*m, "direct" | "calculated"));
-    let (mut derived, _res, _) = derive(
+    let (derived, _res, _) = derive_measurement(
         Some(&mut *conn),
         &DeriveIn {
             printed_name: x.printed_name,
@@ -1414,7 +1341,7 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
             comparator: x.value_cmp,
             text_code: x.value_code,
             printed_value: Some(x.printed_value),
-            range: resolved.range(),
+            range: judgment.resolved.range(),
             printed_flag: x.printed_flag,
             lang: x.lang,
             specimen: x.specimen,
@@ -1423,56 +1350,14 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
             loinc: keep_code,
             household_id: Some(x.household_id),
         },
+        false,
+        Some(judgment),
     )
     .await?;
     if derived.loinc.is_none() && x.loinc.is_some() {
         return Ok(None);
     }
-    derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
     Ok(Some(derived))
-}
-
-/// The reader of the `referenceRange`s of an Observation or one of its components, as the FHIR
-/// importer reads them (lane C installs it, [`register_sent_ranges`]).
-pub type SentRanges = fn(&Value) -> Vec<crate::SentRange>;
-
-static SENT_RANGES: std::sync::RwLock<Option<SentRanges>> = std::sync::RwLock::new(None);
-
-/// Install the FHIR importer's reader of sent ranges, so a review accept reads a queued row's
-/// ranges as its import did.
-pub fn register_sent_ranges(reader: SentRanges) {
-    if let Ok(mut r) = SENT_RANGES.write() {
-        *r = Some(reader);
-    }
-}
-
-/// The ranges `resource` sent with the part a row's value came from ([`ValuePart`]); none when the
-/// part cannot be told.
-fn sent_ranges(resource: &Value, part: ValuePart, loinc: Option<&str>) -> Result<Vec<crate::SentRange>> {
-    let reader = SENT_RANGES.read().ok().and_then(|r| *r).ok_or(Error::NotImplemented(
-        "reading a FHIR row's sent ranges: the FHIR importer is not registered",
-    ))?;
-    Ok(ownhealth_core::fhir::value_part(resource, part, loinc)
-        .map(|p| reader(&Value::Object(p.clone())))
-        .unwrap_or_default())
-}
-
-/// The unit a source sent the kept bound with: that of every sent range with that bound, when they
-/// agree (a range sent with no unit is on the value's scale, as the importer reads it); none when
-/// no sent range has it, or they disagree.
-fn kept_sent_unit(
-    ranges: &[crate::SentRange],
-    kept: &ownhealth_core::observations::KeptBound,
-    value_unit: Option<&str>,
-) -> Option<Option<String>> {
-    let mut units = ranges
-        .iter()
-        .filter(|r| if kept.high { r.high } else { r.low } == Some(kept.value))
-        .map(|r| r.unit.clone().or_else(|| value_unit.map(str::to_string)));
-    let first = units.next()?;
-    units
-        .all(|u| crate::units::same_scale(u.as_deref(), first.as_deref()))
-        .then_some(first)
 }
 
 /// The judge every lab writer that commits through core runs a row through (registered with
@@ -1482,7 +1367,7 @@ pub fn judge<'c>(
     mut obs: ObservationIn,
     timing: EffectiveTiming,
     part: Option<ValuePart>,
-    edited: &'c Edited,
+    approval: Approval<'c>,
 ) -> BoxFuture<'c, Result<ObservationIn>> {
     Box::pin(async move {
         // a row a FHIR source sent: its codes are received truth, and its value's unit is read on
@@ -1497,153 +1382,34 @@ pub fn judge<'c>(
         .fetch_one(&mut *conn)
         .await?;
         let doc_lang = known_lang(doc_lang.as_deref());
-        // a code a reviewer gave must name a unit we read, on the scale of the display unit
-        if edited.unit
-            && let Some(code) = &edited.ucum
-        {
-            let read = crate::units::to_ucum(Some(code)).filter(|u| crate::units::parse_ucum(u).is_ok());
-            if read.is_none() {
-                return Err(Error::Invalid(format!(
-                    "unit_ucum: {code:?} is not a UCUM unit we read"
-                )));
-            }
-            if !crate::units::same_scale(
-                crate::units::unit_of(None, obs.printed_unit.as_deref()).as_deref(),
-                read.as_deref(),
-            ) {
-                return Err(Error::Invalid(
-                    "unit_ucum and printed_unit name units on different scales.".into(),
-                ));
-            }
+        let ctx = JudgingContext::load(conn, obs.profile_id, timing).await?;
+        let judgment = LabInput {
+            event: LabEvent::Approve(approval),
+            source: ValueSource::committing(&obs, part),
+            lang: doc_lang,
+            value: obs.value_num,
+            comparator: obs.value_cmp.as_deref(),
+            code: obs.value_code.as_deref(),
+            printed: Some(&obs.printed_value),
+            display: obs.printed_unit.as_deref(),
+            ucum: obs.unit_ucum.as_deref(),
+            printed_flag: obs.printed_flag.as_deref(),
+            flag: obs.interpretation.as_deref(),
+            text: obs.printed_ref_range.as_deref(),
+            low: obs.ref_low,
+            high: obs.ref_high,
+            applies: obs.ref_applies.as_ref(),
+            basis: obs.ref_basis.as_ref(),
         }
-        // the unit the value is on: the code a reviewer gave, else (unit untouched) the code the
-        // source sent with the row's part; a new display unit alone is read as printed
-        let source = value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Edit(edited));
-        let value_unit = crate::units::unit_of(source.as_deref(), obs.printed_unit.as_deref());
-        // the resource a FHIR source sent the row in, read on the part the row's value came from
-        let sent = part.and(obs.fhir.as_ref().map(Received::sent));
-        let part = part.unwrap_or_default();
-        // a bound kept beside a typed one is stored and judged in the value's unit with it: it must
-        // have been read on the value's scale
-        if let Some(kept) = &edited.kept_bound {
-            let unit = match (&kept.unit, sent) {
-                (Some(unit), _) => Some(unit.clone()),
-                // a row queued before its basis was stored: the unit its source sent the bound with
-                (None, Some(resource)) => {
-                    let ranges = sent_ranges(resource, part, obs.loinc.as_deref())?;
-                    kept_sent_unit(&ranges, kept, value_unit.as_deref())
-                }
-                // printed or typed bounds of a row with no basis were read in the value's unit
-                (None, None) => Some(value_unit.clone()),
-            };
-            match unit {
-                Some(unit) if crate::units::same_scale(unit.as_deref(), value_unit.as_deref()) => {}
-                Some(unit) => {
-                    return Err(Error::Invalid(format!(
-                        "The kept reference bound is in {}, not in the value's unit: type both bounds, or clear the other one.",
-                        unit.as_deref().unwrap_or("no unit")
-                    )));
-                }
-                None => {
-                    return Err(Error::Invalid(
-                        "The unit of the kept reference bound cannot be told: type both bounds, or clear the other one."
-                            .into(),
-                    ));
-                }
-            }
-        }
-        // the language the range is read in: the one its basis names, else its resource's or report's
-        let resource = obs
-            .fhir
-            .as_ref()
-            .map(Received::sent)
-            .filter(|r| received && r.get("language").is_some());
-        let lang = match (&obs.ref_basis, resource) {
-            (Some(basis), _) => known_lang(Some(&basis.lang)),
-            (None, Some(resource)) => resource_language(resource),
-            (None, None) => doc_lang,
-        };
-        let ctx = JudgingContext::load(&mut *conn, obs.profile_id, timing).await?;
-        // a received range picked for a sex or an age is picked again, as the importer picks it, when
-        // a reviewer moves the row's date: the age it applies to is the age on the new date. Bounds
-        // or a range text a reviewer gave stay theirs
-        if edited.date
-            && !edited.bounds
-            && !edited.range
-            && let Some(resource) = sent
-            && obs
-                .ref_basis
-                .as_ref()
-                .is_none_or(|b| b.source == BoundsSource::Received)
-        {
-            let picked = crate::pick_sent_range(&sent_ranges(resource, part, obs.loinc.as_deref())?, &ctx);
-            let bounds = picked.low.is_some() || picked.high.is_some();
-            // received bounds are on the scale of the unit sent with them, else on the value's
-            let unit = picked.unit.clone().filter(|_| bounds).or_else(|| value_unit.clone());
-            obs.ref_low = picked.low;
-            obs.ref_high = picked.high;
-            obs.printed_ref_range = picked.text;
-            obs.ref_applies = picked.applies.filter(|a| !a.is_empty()).map(Value::Object);
-            obs.ref_basis = Some(read_basis(BoundsSource::Received, unit.as_deref(), lang));
-        }
-        let reread_printed = edited.unit
-            && match &obs.ref_basis {
-                Some(b) => b.source == BoundsSource::Printed,
-                None => !received,
-            };
-        let basis = if edited.bounds {
-            // typed bounds: a typed range, which reads the same in every unit
-            read_basis(BoundsSource::Typed, value_unit.as_deref(), RANGE_DEFAULT_LANG)
-        } else if edited.range || reread_printed {
-            // a range text a reviewer edited is read now as printed, in the value's unit; so is the
-            // printed range of a row whose unit a reviewer corrected, since the range was printed
-            // for the unit the reviewer read off the report (received and typed bounds keep theirs)
-            read_basis(BoundsSource::Printed, value_unit.as_deref(), lang)
-        } else {
-            match obs.ref_basis.clone() {
-                // read again so a basis written outside this crate has its unit and language in the
-                // form every writer stores
-                Some(basis) => read_basis(basis.source, basis.unit.as_deref(), &basis.lang),
-                None => {
-                    let source = if received {
-                        BoundsSource::Received
-                    } else {
-                        BoundsSource::Printed
-                    };
-                    read_basis(source, value_unit.as_deref(), lang)
-                }
-            }
-        };
-        if edited.bounds
-            && let Some(text) = obs.printed_ref_range.as_deref()
-        {
-            // a range typed beside the bounds must say what the bounds say
-            let typed = crate::text::parse_manual_range(text)
-                .ok_or_else(|| Error::Invalid("Reference range could not be understood.".into()))?;
-            if (typed.low, typed.high) != (obs.ref_low, obs.ref_high) {
-                return Err(Error::Invalid(
-                    "The reference range and the typed bounds disagree.".into(),
-                ));
-            }
-        }
-        let input = if edited.bounds || edited.range || reread_printed {
-            RangeInput::fresh(
-                obs.printed_ref_range.as_deref(),
-                obs.value_num,
-                source.as_deref(),
-                obs.printed_unit.as_deref(),
-                &basis,
-            )
-        } else {
-            RangeInput::committing(&obs, &basis, source.as_deref())
-        };
-        let resolved = resolve_stored_range(&input, &ctx)?;
+        .resolve(&ctx)?;
+        let resolved = &judgment.resolved;
+        obs.printed_ref_range = judgment.text.clone();
         obs.ref_low = resolved.ref_low();
         obs.ref_high = resolved.ref_high();
         obs.ref_applies = resolved.ref_applies();
         obs.ref_basis = Some(resolved.basis().clone());
         // the derived layer rederive stores for the row as it is committed: an accept commits with
-        // `accepted_by = person`, so only a FHIR source's codes are received truth
+        // a proposal keeps the identity shown to the reviewer, even when the report has another language
         let derived = derived_layer(
             &mut *conn,
             &LayerIn {
@@ -1657,36 +1423,33 @@ pub fn judge<'c>(
                 specimen: obs.specimen.as_deref(),
                 method: obs.method.as_deref(),
                 loinc: obs.loinc.as_deref(),
-                received,
-                source_ucum: source.as_deref(),
-                lang: doc_lang,
+                received: received || matches!(approval, Approval::Proposal),
+                source_ucum: judgment.source_code.as_deref(),
+                lang: if matches!(approval, Approval::Proposal) {
+                    &resolved.basis().lang
+                } else {
+                    doc_lang
+                },
                 provider: provider.as_deref(),
                 household_id,
             },
-            &resolved,
+            &judgment,
         )
         .await?;
         match derived {
             Some(d) => {
                 obs.method = d.method;
-                obs.loinc = d.loinc;
-                obs.alias_group = d.alias_group;
+                if !matches!(approval, Approval::Proposal) {
+                    obs.loinc = d.loinc;
+                    obs.alias_group = d.alias_group;
+                }
                 obs.unit_ucum = d.unit_ucum;
                 obs.value_canonical = d.value_canonical;
                 obs.unit_canonical = d.unit_canonical;
                 obs.interpretation = d.interpretation;
             }
             None => {
-                // the row keeps the code it has, as rederive keeps it; only its flag follows the range
-                let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
-                    value: obs.value_num,
-                    comparator: obs.value_cmp.as_deref(),
-                    text_code: obs.value_code.as_deref(),
-                    printed_value: Some(&obs.printed_value),
-                    range: resolved.range(),
-                    printed_flag: obs.printed_flag.as_deref(),
-                });
-                obs.interpretation = stored_flag(interpretation, resolved.basis(), obs.printed_flag.as_deref());
+                obs.interpretation = judgment.flag;
             }
         }
         Ok(obs)
@@ -1726,30 +1489,36 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
     for row in rows {
         let r = &row.o;
-        let lang = known_lang(row.doc_lang.as_deref());
+        let lang = r
+            .basis()
+            .map_or_else(|| known_lang(row.doc_lang.as_deref()), |b| b.lang.as_str());
         // a structured source's LOINC, UCUM code, and ref bounds are truth: keep them
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
-        // the value's unit as every writer reads it: the code its source (or its reviewer) gave,
-        // else its display
-        let source = value_ucum(
-            ValueSource::stored(fhir_import, r, row.src_import_ref.as_deref()),
-            ReviewedUnit::Stored {
-                unit_ucum: r.unit_ucum.as_deref(),
-                display: r.printed_unit.as_deref(),
-            },
-        );
-        // the range is read on the basis the row stores, as its writer read it
-        let basis = match r.basis() {
-            Some(basis) => basis.clone(),
-            None => {
-                let received_bounds =
-                    fhir_import || (r.supersedes.is_some() && has_fhir_bounds(&mut *conn, r.id).await?);
-                legacy_basis(r, received_bounds, lang, source.as_deref())
-            }
+        let recovered = if fhir_import && r.source_fhir.is_none() {
+            legacy_sent(conn, r).await?
+        } else {
+            None
         };
-        // rederive stores the row's own timing again, so it judges on that timing's date
+        let source = ValueSource::new(
+            fhir_import,
+            Some(recovered.as_ref().unwrap_or_else(|| r.source_resource())),
+            row.src_import_ref.as_deref(),
+            r.loinc.as_deref(),
+        );
+        let basis = if r.basis().is_none() && !fhir_import {
+            Some(stored_basis(conn, r).await?)
+        } else {
+            None
+        };
         let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
-        let resolved = resolve_stored_range(&RangeInput::stored(r, &basis, source.as_deref()), &ctx)?;
+        let judgment = LabInput {
+            event: LabEvent::Rederive,
+            lang,
+            basis: r.basis().or(basis.as_ref()),
+            ..LabInput::stored(r, source)
+        }
+        .resolve(&ctx)?;
+        let resolved = &judgment.resolved;
         let received = r.accepted_by == "import" || fhir_import;
         let Some(derived) = derived_layer(
             &mut *conn,
@@ -1765,18 +1534,18 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 method: r.method.as_deref(),
                 loinc: r.loinc.as_deref(),
                 received,
-                source_ucum: source.as_deref(),
+                source_ucum: judgment.source_code.as_deref(),
                 lang,
                 provider: row.provider_name.as_deref(),
                 household_id: row.household_id,
             },
-            &resolved,
+            &judgment,
         )
         .await?
         else {
             continue; // never lose a code a row already had
         };
-        let changed = diff(r, &derived, &resolved);
+        let changed = diff(r, &derived, resolved);
         if changed.is_empty() {
             continue;
         }
@@ -1813,7 +1582,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             sensitivity: r.sensitivity.clone(),
             // the resource its source sent; the stored one is built from it and this row
             fhir: if received {
-                Some(Received::of_row(r, legacy_sent(&mut *conn, r).await?))
+                Some(Received::of_row(r, recovered))
             } else {
                 None
             },
@@ -1981,23 +1750,11 @@ mod tests {
     fn a_unit_edited_on_accept_is_the_reviewers() {
         let r = sent("mg/dL");
         let source = ValueSource::new(true, Some(&r), Some("b/Observation/x"), None);
-        let edited = Edited {
-            unit: true,
-            ucum: Some("mmol/L".into()),
-            ..Edited::default()
-        };
         assert_eq!(
-            value_ucum(source, ReviewedUnit::Edit(&edited)).as_deref(),
+            value_ucum(source, ReviewedUnit::Edit(Some("mmol/L"))).as_deref(),
             Some("mmol/L")
         );
-        let display_only = Edited {
-            unit: true,
-            ..Edited::default()
-        };
-        assert_eq!(value_ucum(source, ReviewedUnit::Edit(&display_only)), None);
-        assert_eq!(
-            value_ucum(source, ReviewedUnit::Edit(&Edited::default())).as_deref(),
-            Some("mg/dL")
-        );
+        assert_eq!(value_ucum(source, ReviewedUnit::Edit(None)), None);
+        assert_eq!(value_ucum(source, ReviewedUnit::Original).as_deref(), Some("mg/dL"));
     }
 }

@@ -29,7 +29,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, PgConnection, Row};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, Row};
 use tempfile::SpooledTempFile;
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
@@ -397,21 +397,11 @@ pub async fn export_profile<W: Write + Seek>(
     // a FHIR panel is stored on each of its component rows, with only that row's own part judged:
     // each row is exported with only its own part (`component<n>`, or "" for the panel's own value),
     // so no part is exported twice with two judgments. The resource as sent stays in `source_fhir`
-    let parts: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
-        "select distinct s.id::text, s.import_ref from observation o join src s on s.id = o.src_id \
-         where o.profile_id = $1 and s.kind = 'fhir_import' and s.import_ref is not null",
-    )
-    .bind(profile_id)
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .map(|(src, import_ref)| {
-        let part = import_ref.rsplit_once('#').map_or("", |(_, p)| p).to_string();
-        (src, part)
-    })
-    .collect();
     for table in &fhir_tables {
-        let q = if table == family::TABLE {
+        let q = if table == "observation" {
+            "select o.id::text as export_id, null::jsonb, o.status::text, o.src_id::text, null::jsonb, null::uuid, null::jsonb,
+                o.*, s.kind as src_kind, s.import_ref from observation o join src s on s.id=o.src_id where o.profile_id=$1 order by o.id".to_string()
+        } else if table == family::TABLE {
             // An edited review item generates a fresh snapshot while keeping the import provenance.
             // Compare against the received FHIR to preserve untouched imports, including those accepted in review.
             "select m.id::text, m.fhir, m.status, case when r.previous_id is not null then rs.id else coalesce(rs.id, m.src_id) end,
@@ -447,10 +437,19 @@ pub async fn export_profile<W: Write + Seek>(
                 quote(table)
             )
         };
-        let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
-            .bind(profile_id)
-            .fetch(&mut *conn);
-        while let Some((id, fhir, status, src_id, family_conditions, ancestor, shared_facts)) = rows.try_next().await? {
+        let mut rows = sqlx::query(AssertSqlSafe(q)).bind(profile_id).fetch(&mut *conn);
+        while let Some(row) = rows.try_next().await? {
+            let (id, mut fhir, status, src_id, family_conditions, ancestor, shared_facts) = FhirRow::from_row(&row)?;
+            let mut panel_part = None;
+            if table == "observation" {
+                let obs = ownhealth_core::observations::Observation::from_row(&row)?;
+                let imported = row.try_get::<&str, _>("src_kind")? == "fhir_import";
+                let reference: Option<&str> = row.try_get("import_ref")?;
+                fhir = Some(ownhealth_normalize::export_lab(obs, imported, reference)?);
+                panel_part = reference
+                    .filter(|_| imported)
+                    .map(|r| r.rsplit_once('#').map_or("", |(_, p)| p).to_owned());
+            }
             let fhir = match shared_facts {
                 Some(value) => Some(family::fhir(&serde_json::from_value(value)?)?),
                 None => fhir,
@@ -459,10 +458,12 @@ pub async fn export_profile<W: Write + Seek>(
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),
             };
-            if table == "observation"
-                && let Some(part) = src_id.as_ref().and_then(|s| parts.get(s))
+            if let Some(part) = panel_part
+                && res.contains_key("component")
             {
-                crate::ips::only_shown(&mut res, std::slice::from_ref(part));
+                // Split resources must be independently addressable on reimport and in Provenance.
+                res.insert("id".into(), json!(id));
+                crate::ips::only_shown(&mut res, std::slice::from_ref(&part));
             }
             if let Some(Json(conditions)) = family_conditions
                 && ancestor.is_none()

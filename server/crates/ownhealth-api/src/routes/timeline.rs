@@ -563,7 +563,7 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
     // draw's lab is its report's issuer, shown only with the report's own scope ([`show_issuers`]).
     let sql = format!(
         "select min(o.effective_at)::date as day, count(*) as n, \
-         count(*) filter (where o.interpretation in ('L', 'H', 'LL', 'HH', 'A')) as flagged, \
+         array_agg(o.id) as lab_ids, \
          array_agg(distinct o.document_id order by o.document_id) filter (where o.document_id is not null) as docs, \
          min(o.src_id) as src \
          from observation o \
@@ -572,6 +572,23 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
         live("o", sens)
     );
     let found = rows(conn, &sql, pid).await?;
+    let ids = found
+        .iter()
+        .map(|r| r.try_get::<Vec<Uuid>, _>("lab_ids"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut labs = sqlx::query_as::<_, ownhealth_core::observations::Observation>(
+        "select * from observation where profile_id=$1 and id=any($2)",
+    )
+    .bind(pid)
+    .bind(ids.iter().flatten().copied().collect::<Vec<_>>())
+    .fetch_all(&mut *conn)
+    .await?;
+    ownhealth_normalize::project_labs(conn, &mut labs).await?;
+    let flagged_ids: std::collections::HashSet<_> = labs
+        .iter()
+        .filter(|r| matches!(r.interpretation.as_deref(), Some("L" | "H" | "LL" | "HH" | "A")))
+        .map(|r| r.id)
+        .collect();
     let docs: Vec<Uuid> = found
         .iter()
         .map(|r| r.try_get::<Option<Vec<Uuid>>, _>("docs"))
@@ -582,9 +599,9 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
         .collect();
     let issuers = document_issuers(conn, &docs).await?;
     let mut out = Vec::new();
-    for r in found {
+    for (r, group) in found.into_iter().zip(ids) {
         let n: i64 = r.try_get("n")?;
-        let flagged: i64 = r.try_get("flagged")?;
+        let flagged = group.iter().filter(|id| flagged_ids.contains(*id)).count();
         let docs: Vec<Uuid> = r.try_get::<Option<Vec<Uuid>>, _>("docs")?.unwrap_or_default();
         let flagged_text = match flagged {
             0 => None,

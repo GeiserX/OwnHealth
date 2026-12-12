@@ -12,11 +12,10 @@ use ownhealth_core::acceptance::Check;
 use ownhealth_core::family::{self, FamilyCondition, MemberIn};
 use ownhealth_core::fhir::loinc_of;
 use ownhealth_core::observations::{EffectiveTiming, SENSITIVITY};
-use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
-use ownhealth_normalize as normalize;
+use ownhealth_normalize::sent::age_years;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -107,21 +106,11 @@ pub struct ObsRow {
     pub printed_name: String,
     pub printed_value: String,
     pub printed_unit: Option<String>,
-    pub printed_ref_range: Option<String>,
     pub value_num: Option<Decimal>,
     pub value_cmp: Option<String>,
     pub value_text: Option<String>,
     pub value_code: Option<String>,
-    pub ref_low: Option<Decimal>,
-    pub ref_high: Option<Decimal>,
-    /// The unit sent with `ref_low` and `ref_high`, when the source sent one.
-    pub ref_unit: Option<String>,
-    /// Every normal reference range the source sent, in order, with what it applies to. The first
-    /// one fills `printed_ref_range`, `ref_low`, `ref_high` and `ref_unit`; when there are several, or
-    /// one is for a sex or an age, the importer picks the one that applies ([`SentRange`]).
-    pub ref_ranges: Vec<SentRange>,
     pub loinc: Option<String>,
-    pub unit_ucum: Option<String>,
     pub interpretation: Option<String>,
     pub effective_at: Option<DateTime<FixedOffset>>,
     /// How the source dated the row ([`parse_timing`]): it is judged and stored with this.
@@ -467,7 +456,6 @@ struct ValueFields {
     value_cmp: Option<String>,
     value_text: Option<String>,
     value_code: Option<String>,
-    unit_ucum: Option<String>,
     checks: Vec<Check>,
 }
 
@@ -498,7 +486,6 @@ fn value(src: &Value) -> Option<ValueFields> {
                 .map(text_of),
             value_num: py::dec(q.get("value")),
             value_cmp: comparator.filter(|c| ["<", "<=", ">", ">="].contains(&c.as_str())),
-            unit_ucum: ucum,
             checks,
             ..Default::default()
         });
@@ -543,104 +530,6 @@ fn value(src: &Value) -> Option<ValueFields> {
     None
 }
 
-/// One FHIR `referenceRange` as sent: read here, picked by `normalize::pick_sent_range`.
-pub use normalize::SentRange;
-
-/// The unit of a range endpoint: its UCUM code when `system` is UCUM, else its display unit
-/// (`unit`, else `code`), as `normalize::units::unit_of` reads them.
-fn quantity_unit(q: Option<&Value>) -> Option<String> {
-    let q = q?;
-    let code = (q.get("system").and_then(Value::as_str) == Some(UCUM))
-        .then(|| get_truthy(Some(q), "code").map(text_of))
-        .flatten();
-    let display = get_truthy(Some(q), "unit")
-        .or_else(|| get_truthy(Some(q), "code"))
-        .map(text_of);
-    normalize::units::unit_of(code.as_deref(), display.as_deref())
-}
-
-fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
-    let mut applies = serde_json::Map::new();
-    if let Some(age) = rr.get("age").filter(|a| truthy(Some(a))) {
-        for (end, key) in [("low", "age_min"), ("high", "age_max")] {
-            // an age the importer cannot read (an unknown unit) makes the range one it cannot pick
-            if let Some(q) = age.get(end).filter(|q| truthy(Some(q))) {
-                let (key, n) = age_bound(key, q)?;
-                applies.insert(key, n);
-            }
-        }
-    }
-    for cc in list(Some(rr), "appliesTo") {
-        let codes: Vec<String> = list(Some(cc), "coding")
-            .iter()
-            .filter_map(|c| c.get("code").and_then(Value::as_str))
-            .map(str::to_lowercase)
-            .chain(get_truthy(Some(cc), "text").map(|t| text_of(t).to_lowercase()))
-            .collect();
-        let sex = if codes.iter().any(|c| c == "248153007" || c == "male") {
-            "male"
-        } else if codes.iter().any(|c| c == "248152002" || c == "female") {
-            "female"
-        } else {
-            return None;
-        };
-        if applies.insert("sex".into(), serde_json::json!(sex)).is_some() {
-            return None;
-        }
-    }
-    Some(applies)
-}
-
-/// The `referenceRange`s of `src`, an Observation or one of its components, as sent. Installed in
-/// lane A with `normalize::register_sent_ranges`, so a review accept reads them as the import did.
-pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
-    list(Some(src), "referenceRange")
-        .iter()
-        .filter(|r| truthy(Some(r)))
-        .map(|rr| {
-            let low_unit = quantity_unit(rr.get("low").filter(|q| truthy(Some(q))));
-            let high_unit = quantity_unit(rr.get("high").filter(|q| truthy(Some(q))));
-            // endpoints on two scales (70 mg/dL and 5.6 mmol/L) are no range of one scale: no
-            // numeric bounds are read from them
-            let one_scale = match (&low_unit, &high_unit) {
-                (Some(l), Some(h)) => normalize::units::same_scale(Some(l), Some(h)),
-                _ => true,
-            };
-            let (low, high) = if one_scale {
-                (
-                    py::dec(rr.get("low").and_then(|l| l.get("value"))),
-                    py::dec(rr.get("high").and_then(|h| h.get("value"))),
-                )
-            } else {
-                (None, None)
-            };
-            let mut text = get_truthy(Some(rr), "text").map(text_of);
-            if text.is_none() {
-                text = match (&low, &high) {
-                    (Some(l), Some(h)) => Some(format!("{} - {}", py_decimal_str(l), py_decimal_str(h))),
-                    (None, Some(h)) => Some(format!("< {}", py_decimal_str(h))),
-                    (Some(l), None) => Some(format!("> {}", py_decimal_str(l))),
-                    (None, None) => None,
-                };
-            }
-            let unit = if one_scale { low_unit.or(high_unit) } else { None };
-            let normal = rr.get("type").filter(|t| truthy(Some(t))).is_none_or(|t| {
-                list(Some(t), "coding")
-                    .iter()
-                    .any(|c| c.get("code").and_then(Value::as_str) == Some("normal"))
-            });
-            SentRange {
-                text,
-                low,
-                high,
-                unit,
-                applies: sent_applies(rr),
-                normal,
-            }
-        })
-        .collect()
-}
-
 fn interp(src: &Value) -> Option<String> {
     list(Some(src), "interpretation").iter().find_map(|cc| {
         list(Some(cc), "coding")
@@ -674,25 +563,17 @@ fn obs_row(
     if when.is_none() {
         checks.push(Check::fail("effective_date", "date_invalid"));
     }
-    let ref_ranges = ref_ranges(src);
-    let first = ref_ranges.first().cloned().unwrap_or_default();
     Some(ObsRow {
         suffix: suffix.into(),
         category: category.into(),
         printed_name: name,
         printed_value: val.printed_value,
         printed_unit: val.printed_unit,
-        printed_ref_range: first.text,
         value_num: val.value_num,
         value_cmp: val.value_cmp,
         value_text: val.value_text,
         value_code: val.value_code,
-        ref_low: first.low,
-        ref_high: first.high,
-        ref_unit: first.unit,
-        ref_ranges,
         loinc,
-        unit_ucum: val.unit_ucum,
         interpretation: interp(src),
         effective_at: when,
         timing,
@@ -1174,69 +1055,6 @@ fn recorded_decision(r: &Value) -> (Option<String>, Option<String>, Option<Naive
 
 // ------------------------------------------------------------- family (v0.3) ----
 
-/// An age (`Age`: UCUM units `a`, `mo`, `wk`, `d`, `h`, `min`) in years, and whether its unit is
-/// years. Negative values are rejected.
-fn age_years(v: Option<&Value>) -> Option<(f64, bool)> {
-    let v = v?;
-    let n = v.get("value")?.as_f64()?;
-    if !n.is_finite() || n < 0.0 {
-        return None;
-    }
-    let unit = v
-        .get("code")
-        .or_else(|| v.get("unit"))
-        .and_then(Value::as_str)
-        .unwrap_or("a");
-    let (years, in_years) = match unit {
-        "a" | "yr" | "year" | "years" => (n, true),
-        "mo" | "month" | "months" => (n / 12.0, false),
-        "wk" | "week" | "weeks" => (n * 7.0 / 365.25, false),
-        "d" | "day" | "days" => (n / 365.25, false),
-        "h" | "hour" | "hours" => (n / (24.0 * 365.25), false),
-        "min" | "minute" | "minutes" => (n / (1440.0 * 365.25), false),
-        _ => return None,
-    };
-    (0.0..=130.0).contains(&years).then_some((years, in_years))
-}
-
-/// One end of a range's `age`, as a `ref_applies` key and the exact number it stores
-/// (`normalize::pick_range_at` compares it in that key's unit). Each bound keeps its own unit, read
-/// as the decimal it is written as: whole years as `age_min`/`age_max`, months as `_months`, days
-/// as `_days` (a week is 7 days), hours as `_hours`, minutes as `_minutes`. A fraction of a year is
-/// counted in months when it is a whole number of months, else in days (a UCUM year is 365.25 d).
-/// None for an age it cannot read.
-fn age_bound(key: &str, q: &Value) -> Option<(String, Value)> {
-    use normalize::AgeUnit;
-    // the same checks as every other age: a known unit, not negative, at most 130 years
-    age_years(Some(q))?;
-    let n = normalize::exact_decimal(q.get("value")?)?;
-    let unit = q
-        .get("code")
-        .or_else(|| q.get("unit"))
-        .and_then(Value::as_str)
-        .unwrap_or("a");
-    let (n, unit) = match unit {
-        "a" | "yr" | "year" | "years" if n.fract().is_zero() => (n, AgeUnit::Years),
-        "a" | "yr" | "year" | "years" if (n * Decimal::from(12)).fract().is_zero() => {
-            (n * Decimal::from(12), AgeUnit::Months)
-        }
-        "a" | "yr" | "year" | "years" => (n * Decimal::new(36525, 2), AgeUnit::Days),
-        "mo" | "month" | "months" => (n, AgeUnit::Months),
-        "wk" | "week" | "weeks" => (n * Decimal::from(7), AgeUnit::Days),
-        "d" | "day" | "days" => (n, AgeUnit::Days),
-        "h" | "hour" | "hours" => (n, AgeUnit::Hours),
-        "min" | "minute" | "minutes" => (n, AgeUnit::Minutes),
-        _ => return None,
-    };
-    Some((format!("{key}{}", unit.suffix()), exact_number(n)?))
-}
-
-/// A decimal as the JSON number written with the same digits, so it reads back as the same
-/// decimal (`normalize::exact_decimal`).
-fn exact_number(n: Decimal) -> Option<Value> {
-    serde_json::from_str(&n.normalize().to_string()).ok()
-}
-
 fn years_f64(v: Option<&Value>) -> Option<f64> {
     age_years(v).map(|(years, _)| years)
 }
@@ -1651,90 +1469,6 @@ mod tests {
         assert_eq!(map_age(json!({"value": -1, "unit": "a", "code": "a"})), (true, None));
         assert_eq!(map_age(json!({"value": -6, "unit": "mo", "code": "mo"})), (true, None));
         assert_eq!(map_age(json!({"value": -10, "unit": "d", "code": "d"})), (true, None));
-    }
-
-    /// Neonatal bands sent in days, weeks, hours and fractional years land each of the first 60 days
-    /// of life in the band its count says: `28 d` and `4 wk` both hold on day 28 and not on day 29,
-    /// `1 wk` on day 7, `2 wk` on day 14. The bounds are stored exactly, never through years.
-    #[test]
-    fn neonatal_age_bands_place_every_day_of_the_first_sixty_exactly() {
-        use chrono::Days;
-        let q = |value: Value, code: &str| json!({"value": value, "unit": code, "system": "http://unitsofmeasure.org", "code": code});
-        let band = |low: Option<Value>, high: Option<Value>, n: i64| {
-            let mut age = json!({});
-            if let Some(l) = low {
-                age["low"] = l;
-            }
-            if let Some(h) = high {
-                age["high"] = h;
-            }
-            let applies = sent_applies(&json!({"age": age})).expect("readable ages");
-            normalize::RefRange {
-                low: None,
-                high: Some(Decimal::from(n)),
-                text: String::new(),
-                applies_to: Value::Object(applies),
-                low_inclusive: true,
-                high_inclusive: true,
-                text_code: None,
-            }
-        };
-        // a named set of bands, and the band each day of life falls in
-        type Set = (&'static str, Vec<normalize::RefRange>, fn(u64) -> i64);
-        let sets: [Set; 4] = [
-            (
-                "days",
-                vec![
-                    band(None, Some(q(json!(28), "d")), 1),
-                    band(Some(q(json!(29), "d")), None, 2),
-                ],
-                |n| if n <= 28 { 1 } else { 2 },
-            ),
-            (
-                "weeks",
-                vec![
-                    band(None, Some(q(json!(1), "wk")), 1),
-                    band(Some(q(json!(8), "d")), Some(q(json!(2), "wk")), 2),
-                    band(Some(q(json!(15), "d")), Some(q(json!(4), "wk")), 3),
-                    band(Some(q(json!(29), "d")), Some(q(json!(9), "wk")), 4),
-                ],
-                |n| match n {
-                    0..=7 => 1,
-                    8..=14 => 2,
-                    15..=28 => 3,
-                    _ => 4,
-                },
-            ),
-            (
-                "hours",
-                vec![
-                    band(None, Some(q(json!(48), "h")), 1),
-                    band(Some(q(json!(49), "h")), None, 2),
-                ],
-                |n| if n <= 2 { 1 } else { 2 },
-            ),
-            (
-                // 0.1 a is 36.525 days
-                "fraction of a year",
-                vec![
-                    band(None, Some(q(json!(0.1), "a")), 1),
-                    band(Some(q(json!(37), "d")), None, 2),
-                ],
-                |n| if n <= 36 { 1 } else { 2 },
-            ),
-        ];
-        let born = NaiveDate::from_ymd_opt(2026, 1, 31).expect("date");
-        for (name, bands, want) in &sets {
-            for n in 0..=60u64 {
-                let age = normalize::Age::on(born, born + Days::new(n)).expect("born before the date");
-                let picked = normalize::pick_range_at(bands, None, Some(&age)).and_then(|r| r.high);
-                assert_eq!(picked, Some(Decimal::from(want(n))), "{name} band on day {n}");
-            }
-        }
-        // the stored keys and numbers, exactly as sent
-        let applies = sent_applies(&json!({"age": {"low": q(json!(29), "d"), "high": q(json!(4), "wk")}}))
-            .expect("readable ages");
-        assert_eq!(Value::Object(applies), json!({"age_min_days": 29, "age_max_days": 28}));
     }
 
     /// FHIR R4's common age units include weeks, hours and minutes: the same age in any of them
@@ -2239,8 +1973,7 @@ mod tests {
             panic!("an observation")
         };
         let r = &rows[0];
-        assert_eq!((r.printed_value.as_str(), r.unit_ucum.as_deref()), ("5.9", Some("%")));
-        assert_eq!(r.printed_ref_range.as_deref(), Some("4.0 - 5.6"));
+        assert_eq!(r.printed_value, "5.9");
         assert!(r.checks.is_empty());
         assert_eq!(
             name_tokens("Ñandú  O'Brien-x 7"),

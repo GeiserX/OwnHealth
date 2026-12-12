@@ -382,6 +382,9 @@ impl<'a> Judged<'a> {
     /// `referenceRange`: the stored bounds, each endpoint in the unit of its basis ([`bounds_unit`]),
     /// and the printed text; none when the row stores neither.
     fn reference_range(&self) -> Value {
+        if self.basis.is_some_and(|b| b.uncertain) {
+            return Value::Null;
+        }
         let (unit, code) = bounds_unit(self.basis, self.printed_unit, self.unit_ucum);
         // an endpoint is written only with its value: a unit alone states no bound
         let endpoint = |v: Option<&Decimal>| match v {

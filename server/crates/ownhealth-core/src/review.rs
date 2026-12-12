@@ -526,7 +526,7 @@ async fn accept_candidate(
         .and_then(Value::as_str)
         .and_then(EffectivePrecision::parse)
         .unwrap_or_default();
-    let (obs, edited, reread) = edit.apply(obs, precision)?;
+    let (obs, edited) = edit.apply(obs, precision)?;
     let timing = payload_timing(payload, &obs, edited.contains("effective_at"));
     let mut src_json = payload
         .get("src")
@@ -571,7 +571,14 @@ async fn accept_candidate(
     // writer and rederive give it, reading the unit of the part of the resource its value came from
     let received =
         (src.kind == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src.import_ref.as_deref()));
-    let obs = crate::observations::judged(&mut *conn, obs, timing, received, &reread).await?;
+    let obs = crate::observations::judged(
+        &mut *conn,
+        obs,
+        timing,
+        received,
+        crate::observations::Approval::Review(&edited),
+    )
+    .await?;
     // the edited value and code parts of the resource are built from the edited columns; the
     // commit builds the flag, range, unit and date from the judged row, so the export never carries
     // one the row does not store; the parts nobody edited stay as received

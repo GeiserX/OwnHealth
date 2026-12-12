@@ -561,6 +561,7 @@ async fn visible_rows(
         }
         out.push(r);
     }
+    ownhealth_normalize::project_labs(&mut *call.conn, &mut out).await?;
     Ok((
         out,
         json!({"sensitive": sensitive, "by_scope": by_scope, "minor_rule": 0}),

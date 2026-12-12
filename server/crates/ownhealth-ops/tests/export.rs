@@ -1239,3 +1239,129 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
     );
     Ok(())
 }
+
+async fn split_panel(c: &mut PgConnection, pid: Uuid, moved: bool) -> R {
+    let panel = json!({"resourceType":"Observation","id":"synthetic-export","status":"final",
+      "category":[{"coding":[{"system":"http://terminology.hl7.org/CodeSystem/observation-category","code":"laboratory"}]}],
+      "code":{"text":"Synthetic panel"},"effectiveDateTime":"2026-05-12T08:00:00+00:00",
+      "component":[{"code":{"text":"LDL","coding":[{"system":"http://loinc.org","code":"13457-7"}]},"valueQuantity":{"value":90,"unit":"mg/dL"}},
+                   {"code":{"text":"Glucose","coding":[{"system":"http://loinc.org","code":"2345-7"}]},"valueQuantity":{"value":91,"unit":"mg/dL"}}]});
+    for (n, day) in ["2026-05-12", if moved { "2026-05-13" } else { "2026-05-12" }]
+        .into_iter()
+        .enumerate()
+    {
+        let mut row = obs(pid, if n == 0 { "90" } else { "91" }, day)?;
+        if n == 1 {
+            row.loinc = Some("2345-7".into());
+            row.alias_group = "glucose".into();
+            row.printed_name = "Glucose".into();
+        }
+        row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(format!("synthetic/Observation/synthetic-export#component{n}")),
+            ..SrcIn::new("fhir_import")
+        };
+        commit_observation(
+            c,
+            &row,
+            &SrcRef::New(src),
+            CommitOptions {
+                effective_precision: EffectivePrecision::Exact,
+                ..CommitOptions::new("auto")
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn round10_split_panel_ids_are_distinct_stable_and_cited() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let pid = create_rivera_family(&mut c, "Rivera (ZIP)").await?.profile("alex");
+    split_panel(&mut c, pid, false).await?;
+    let mut previous = None;
+    for _ in 0..2 {
+        let mut out = Cursor::new(Vec::new());
+        export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+        let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+        let bytes = read(&mut zip, "fhir/Observation.ndjson")?;
+        let rows = ndjson(&bytes)?;
+        let references = ndjson(&read(&mut zip, "fhir/Provenance.ndjson")?)?;
+        let ids: Vec<_> = rows.iter().map(|r| r["id"].clone()).collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        for row in rows {
+            let target = format!("Observation/{}", row["id"].as_str().expect("id"));
+            assert!(
+                references.iter().any(|r| r["target"]
+                    .as_array()
+                    .is_some_and(|ts| ts.iter().any(|t| t["reference"] == target))),
+                "{references:?}"
+            );
+            assert_eq!(row["component"].as_array().map(Vec::len), Some(1));
+        }
+        if let Some(first) = previous.replace(ids.clone()) {
+            assert_eq!(first, ids);
+            let mut tx = db.pool.begin().await?;
+            let target = create_rivera_family(&mut tx, "Rivera (reimport)").await?;
+            let dest = target.profile("alex");
+            let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(dest), &bytes)?;
+            let doc = create_document(
+                &mut tx,
+                &NewDocument {
+                    filename: Some("Observation.ndjson"),
+                    ..NewDocument::upload(
+                        target.household_id,
+                        Some(dest),
+                        &sha,
+                        "application/fhir+ndjson",
+                        bytes.len() as i64,
+                    )
+                },
+            )
+            .await?;
+            ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc.id).await?;
+            let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &blobs, doc.id).await?;
+            let codes:Vec<String>=sqlx::query_scalar("select payload #>> '{observation,loinc}' from review_item where document_id=$1 and payload ? 'observation' order by 1")
+                .bind(doc.id).fetch_all(&mut *tx).await?;
+            assert_eq!(codes, ["13457-7", "2345-7"], "{summary:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn round10_ips_groups_only_the_same_measurement_time() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    for moved in [false, true] {
+        let pid = create_rivera_family(&mut c, &format!("Rivera (IPS {moved})"))
+            .await?
+            .profile("alex");
+        split_panel(&mut c, pid, moved).await?;
+        let scopes = BTreeSet::from(["read:summary".to_string(), "read:labs".to_string()]);
+        let ips = ownhealth_ops::ips::build(&mut c, pid, &scopes, "en", "2026-05-14".parse()?).await?;
+        let rows: Vec<_> = ips.bundle["entry"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|r| &r["resource"])
+            .filter(|r| r["resourceType"] == "Observation" && r["component"].is_array())
+            .collect();
+        assert_eq!(rows.len(), if moved { 2 } else { 1 }, "{rows:?}");
+        let mut dates = Vec::new();
+        for row in rows {
+            for _ in row["component"].as_array().expect("components") {
+                dates.push(&row["effectiveDateTime"].as_str().expect("date")[..10]);
+            }
+        }
+        dates.sort();
+        assert_eq!(dates, ["2026-05-12", if moved { "2026-05-13" } else { "2026-05-12" }]);
+    }
+    Ok(())
+}

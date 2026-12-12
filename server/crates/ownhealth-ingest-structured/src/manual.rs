@@ -328,30 +328,41 @@ pub async fn prepare_manual_observation(
             (None, None) => None,
         }
     };
-    let (basis, resolved, printed_range) = if let Some(text) = typed_range {
-        let basis = normalize::read_basis(normalize::BoundsSource::Typed, unit, &lang);
-        let typed = normalize::RangeInput::fresh(Some(&text), value_num, None, unit, &basis);
-        let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
-        (basis, Some(resolved), Some(text))
-    } else if let Some(prev) = input.previous {
-        let basis = normalize::stored_basis(&mut *conn, prev).await?;
-        // judged as the row will be stored: the corrected value, in the unit saved now
-        let stored = normalize::RangeInput::replacing(prev, &basis, value_num, unit);
-        let resolved = normalize::resolve_stored_range(&stored, &ctx)?;
-        (basis, Some(resolved), prev.printed_ref_range.clone())
-    } else {
-        (
-            normalize::read_basis(normalize::BoundsSource::Typed, unit, &lang),
-            None,
-            None,
-        )
+    let previous = input.previous.filter(|_| typed_range.is_none());
+    let basis = match previous {
+        Some(r) => Some(normalize::stored_basis(conn, r).await?),
+        None => None,
     };
-    let effective_range = resolved.as_ref().and_then(|r| r.range().cloned());
-    let mut warnings = resolved.as_ref().map(|r| r.warnings()).unwrap_or_default();
-
+    let judgment = normalize::LabInput {
+        event: if previous.is_some() {
+            normalize::LabEvent::Replace
+        } else {
+            normalize::LabEvent::New(normalize::BoundsSource::Typed)
+        },
+        source: normalize::ValueSource::new(false, None, None, None),
+        lang: &lang,
+        value: value_num,
+        comparator: value_cmp,
+        code: text_code,
+        printed: Some(&printed_value),
+        display: unit,
+        ucum: None,
+        printed_flag: None,
+        flag: None,
+        text: typed_range
+            .as_deref()
+            .or_else(|| previous.and_then(|p| p.printed_ref_range.as_deref())),
+        low: previous.and_then(|p| p.ref_low),
+        high: previous.and_then(|p| p.ref_high),
+        applies: previous.and_then(|p| p.ref_applies.as_ref()),
+        basis: basis.as_ref(),
+    }
+    .resolve(&ctx)?;
+    let resolved = &judgment.resolved;
+    let mut warnings = resolved.warnings();
     let provider = normalize::report_provider(&mut *conn, input.previous.and_then(|p| p.document_id)).await?;
-    let (derived, _res, derive_checks) = normalize::derive(
-        Some(&mut *conn),
+    let (derived, _res, derive_checks) = normalize::derive_judged(
+        &mut *conn,
         &normalize::DeriveIn {
             printed_name: input.name.trim(),
             printed_unit: unit,
@@ -359,7 +370,7 @@ pub async fn prepare_manual_observation(
             comparator: value_cmp,
             text_code,
             printed_value: Some(&printed_value),
-            range: effective_range.as_ref(),
+            range: resolved.range(),
             printed_flag: None,
             lang: &lang,
             specimen: input.previous.and_then(|row| row.specimen.as_deref()),
@@ -368,6 +379,7 @@ pub async fn prepare_manual_observation(
             loinc: input.loinc.filter(|l| !l.is_empty()),
             household_id,
         },
+        &judgment,
     )
     .await?;
     // a range the judgement needs a person for (a positive titre cutoff) warns too; never blocks
@@ -391,7 +403,7 @@ pub async fn prepare_manual_observation(
         printed_name: input.name.trim().to_string(),
         printed_value,
         printed_unit: unit.map(String::from),
-        printed_ref_range: printed_range,
+        printed_ref_range: judgment.text,
         printed_flag: None,
         value_num,
         value_cmp: value_cmp.map(String::from),
@@ -399,11 +411,11 @@ pub async fn prepare_manual_observation(
         value_code: text_code.map(String::from),
         method: None,
         // a text result never gets typed bounds (refused above); the resolver keeps received ones
-        ref_low: resolved.as_ref().and_then(|r| r.ref_low()),
-        ref_high: resolved.as_ref().and_then(|r| r.ref_high()),
-        ref_applies: resolved.as_ref().and_then(|r| r.ref_applies()),
+        ref_low: resolved.ref_low(),
+        ref_high: resolved.ref_high(),
+        ref_applies: resolved.ref_applies(),
         // the basis the range is read with, as the resolver read it
-        ref_basis: Some(resolved.as_ref().map_or(basis, |r| r.basis().clone())),
+        ref_basis: Some(resolved.basis().clone()),
         specimen: None,
         loinc: None,
         alias_group: String::new(),
