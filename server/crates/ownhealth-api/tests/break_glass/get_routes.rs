@@ -83,6 +83,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/notes/{note_id}",
     "/profiles/{p}/observations",
     "/profiles/{p}/pedigree",
+    "/profiles/{p}/pregnancy-episodes",
+    "/profiles/{p}/pregnancy-episodes/{log_id}",
     "/profiles/{p}/prevention-answers",
     "/profiles/{p}/records/{kind}",
     "/profiles/{p}/records/{kind}/{record_id}",
@@ -315,6 +317,19 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
         .await?;
     assert_eq!(dose.status, 201, "{:?}", dose.json);
     let log_id = dose.json["id"].as_str().expect("dose id").to_string();
+    let pregnancy = b
+        .alex
+        .post(
+            "/api/profiles/alex/pregnancy-episodes",
+            &json!({
+                "start_on": "2026-06-01",
+                "start_precision": "month",
+                "estimated_due_on": "2027-03-01",
+            }),
+        )
+        .await?;
+    assert_eq!(pregnancy.status, 201, "{:?}", pregnancy.json);
+    let pregnancy_id = pregnancy.json["id"].as_str().expect("pregnancy id").to_string();
 
     let unavailable = Uuid::nil().to_string();
     let doc = doc.to_string();
@@ -341,7 +356,14 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{note_id}", &note_id)
             .replace("{directive_id}", &directive_id)
             .replace("{entry_id}", &entry_id)
-            .replace("{log_id}", &log_id)
+            .replace(
+                "{log_id}",
+                if route.starts_with("/profiles/{p}/pregnancy-episodes/") {
+                    &pregnancy_id
+                } else {
+                    &log_id
+                },
+            )
             .replace("{token_id}", &unavailable)
             .replace("{ticket}", "unavailable")
             .replace("{code}", "unavailable");

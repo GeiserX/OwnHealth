@@ -17,8 +17,10 @@ export interface KindUi {
 	/** REST collection under /profiles/{p}/. */
 	collection: string;
 	fields: FieldUi[];
-	/** The field naming a record in the list. */
-	titleField: string;
+	/** The field naming a record in the list. Without one, every record is named after its kind. */
+	titleField?: string;
+	/** Every record of this kind carries a sensitivity label: only a reader of sensitive records sees any. */
+	sensitive?: true;
 	/** An enum shown as a chip next to the title. */
 	chipField?: string;
 	/** The fields that place a record in time, first present wins. */
@@ -26,6 +28,9 @@ export interface KindUi {
 }
 
 export const DOSE_STATES = ['taken', 'skipped', 'unknown'] as const;
+export const START_PRECISIONS = ['day', 'month', 'year'] as const;
+export const PREGNANCY_OUTCOMES = ['live_birth', 'miscarriage', 'termination', 'stillbirth', 'ectopic', 'other', 'unknown'] as const;
+export const DATING_SOURCES = ['lmp', 'ultrasound', 'assisted_reproduction', 'clinician', 'other'] as const;
 
 export const KINDS: KindUi[] = [
 	{
@@ -44,6 +49,22 @@ export const KINDS: KindUi[] = [
 			{ name: 'unit', type: 'text', max: 50 },
 			{ name: 'route', type: 'text', max: 100 },
 			{ name: 'reason', type: 'text', max: 500 },
+			{ name: 'note', type: 'textarea', max: 4000 }
+		]
+	},
+	{
+		kind: 'pregnancy_episode',
+		collection: 'pregnancy-episodes',
+		chipField: 'outcome',
+		sensitive: true,
+		whenFields: ['start_on', 'estimated_due_on', 'ended_on'],
+		fields: [
+			{ name: 'start_on', type: 'date' },
+			{ name: 'start_precision', type: 'enum', options: START_PRECISIONS },
+			{ name: 'estimated_due_on', type: 'date' },
+			{ name: 'ended_on', type: 'date' },
+			{ name: 'outcome', type: 'enum', options: PREGNANCY_OUTCOMES },
+			{ name: 'dating_source', type: 'enum', options: DATING_SOURCES },
 			{ name: 'note', type: 'textarea', max: 4000 }
 		]
 	}
@@ -126,6 +147,14 @@ export function missing(spec: KindUi, draft: Record<string, string>): string[] {
 export function errorField(spec: KindUi, message: string): string | null {
 	const name = /^([a-z_]+)[:[.]/.exec(message)?.[1];
 	return name && spec.fields.some((f) => f.name === name) ? name : null;
+}
+
+/** A date without a time (`YYYY-MM-DD`): shown as a day, never as midnight in some time zone. */
+export const isDay = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value);
+
+/** Whether this reader may see records of the kind at all (a sensitive kind needs `read:sensitive`). */
+export function readableBy(spec: KindUi, scopes: readonly string[]): boolean {
+	return scopes.includes('read:records') && (!spec.sensitive || scopes.includes('read:sensitive'));
 }
 
 /** When a record happened: its first time field present. */

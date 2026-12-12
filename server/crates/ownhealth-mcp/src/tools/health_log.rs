@@ -3,7 +3,7 @@
 //! `ownhealth_core::health_log::KindSpec`.
 //!
 //! Reads go through `list_records` with `kind: "<kind>"`: `read:records`, `read:sensitive` for
-//! labelled rows, source visibility through `visible_record_rows`, and a link only as a token-bound
+//! labelled rows (and for any read of a kind whose every record carries a label), source visibility through `visible_record_rows`, and a link only as a token-bound
 //! handle when the linked record is visible. A link to a record MCP has no view of is never shown.
 //!
 //! Writes go through `propose_change` into review, always. A correction is a patch (omitted fields
@@ -275,6 +275,11 @@ pub async fn list(call: &mut Call<'_>, spec: Spec) -> ToolResult<Answer> {
         .map_err(|_| v2::bad_cursor())?;
     let perm = call.perm()?.clone();
     let include_sensitive = perm.may_read_sensitive("read:records");
+    // Every record of a kind like this carries a label: without read:sensitive the token is told
+    // so, instead of getting an empty list that reads as "there are none".
+    if !spec.forced_labels.is_empty() && !include_sensitive {
+        return Err(v2::scope_missing().into());
+    }
     let sql = format!(
         "select to_jsonb(t.*) as data, coalesce(t.effective_at, t.recorded_at) as when_at, \
          case when t.superseded_at > $2 then 'current' else t.status end as lifecycle, s.kind as src_kind \
@@ -763,6 +768,7 @@ macro_rules! domain {
 }
 
 domain!(DOSE_EVENT, kinds::DOSE_EVENT);
+domain!(PREGNANCY_EPISODE, kinds::PREGNANCY_EPISODE);
 
 /// Every health log change domain, for `propose_change`.
-pub static DOMAINS: &[&ChangeDomain] = &[&DOSE_EVENT];
+pub static DOMAINS: &[&ChangeDomain] = &[&DOSE_EVENT, &PREGNANCY_EPISODE];

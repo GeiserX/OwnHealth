@@ -7,7 +7,7 @@ import { dict } from '../src/lib/i18n/dict.ts';
 import { fr } from '../src/lib/i18n/fr.ts';
 import { it } from '../src/lib/i18n/it.ts';
 import { pt } from '../src/lib/i18n/pt.ts';
-import { KINDS, body, errorField, fieldKey, kindUi, localTime, missing, optionKey, reviewFields, when } from '../src/routes/health-log/kinds.ts';
+import { KINDS, body, errorField, fieldKey, isDay, kindUi, localTime, missing, optionKey, readableBy, reviewFields, when } from '../src/routes/health-log/kinds.ts';
 
 const dose = kindUi('dose_event')!;
 
@@ -101,4 +101,55 @@ test('the import review shows the proposed dose without raw source content or lo
 		{ name: 'dose_state', value: 'skipped' }
 	]);
 	assert.equal(reviewFields({ ...payload, projection: 'record' }), null);
+});
+
+const pregnancy = kindUi('pregnancy_episode')!;
+
+const episode: LogRecord = {
+	id: 'pregnancy-1',
+	kind: 'pregnancy_episode',
+	effective_at: '2030-03-01T00:00:00Z',
+	recorded_at: '2030-03-20T09:00:00Z',
+	accepted_by: 'person',
+	status: 'current',
+	status_reason: null,
+	supersedes: null,
+	superseded_at: null,
+	sensitivity: ['reproductive'],
+	src: 'src-3',
+	start_on: '2030-03-01',
+	start_precision: 'month',
+	estimated_due_on: '2030-12-05',
+	ended_on: null,
+	outcome: null,
+	dating_source: 'lmp',
+	note: null
+};
+
+test('a pregnancy ends by a correction that sends only the end and the outcome, as dates', () => {
+	const draft = Object.fromEntries(pregnancy.fields.map((f) => [f.name, episode[f.name] == null ? '' : String(episode[f.name])]));
+	assert.deepEqual(body(pregnancy, { ...draft, ended_on: '2030-11-30', outcome: 'live_birth' }, episode, true), {
+		ended_on: '2030-11-30',
+		outcome: 'live_birth'
+	});
+	assert.deepEqual(missing(pregnancy, { ...draft, start_on: '', estimated_due_on: '' }), [], 'the server says which date it needs');
+	assert.equal(errorField(pregnancy, 'start_on: with start_precision month, give the first day of the month (YYYY-MM-01)'), 'start_on');
+	assert.equal(errorField(pregnancy, 'ended_on: required with outcome (the day the pregnancy ended)'), 'ended_on');
+});
+
+test('a pregnancy is placed at its start, else its due date, shown as a day', () => {
+	assert.equal(when(pregnancy, episode), '2030-03-01');
+	assert.equal(when(pregnancy, { ...episode, start_on: null }), '2030-12-05');
+	assert.ok(isDay('2030-03-01'));
+	assert.ok(!isDay('2030-03-01T08:20:00Z'));
+	assert.equal(pregnancy.titleField, undefined, 'every record is named "Pregnancy", never by a date');
+});
+
+test('only a reader of sensitive records sees the pregnancy card, while doses need records alone', () => {
+	assert.ok(!readableBy(pregnancy, ['read:records']));
+	assert.ok(readableBy(pregnancy, ['read:records', 'read:sensitive']));
+	assert.ok(!readableBy(pregnancy, ['read:sensitive']));
+	assert.ok(readableBy(dose, ['read:records']));
+	const tables: Record<string, Record<string, string>> = { en: dict.en, es: dict.es, ca, de, fr, it, pt };
+	for (const [lang, table] of Object.entries(tables)) assert.ok(table.hl_sensitive_only, lang);
 });
