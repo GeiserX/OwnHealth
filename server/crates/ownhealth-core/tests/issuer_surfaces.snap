@@ -229,15 +229,15 @@ insert_some(&mut out, "lab", lab);
 g.insert("lab".into(), m.get("lab").cloned().unwrap_or(Value::Null));
 .filter(|(k, _)| *k != "draw_id" && *k != "lab")
 -- shown comes from issuer::groups_shown
-resolved.insert("alias_groups".into(), json!(shown));
+("alias_groups".into(), json!(shown)),
 -- the raw lab only keys the method-change comparison; it is never shown
 let lab = r.document_id.and_then(|d| docs.get(&d)).and_then(|d| d.issuer.raw());
 -- the observation category names
 _ => "lab",
 "category": {"enum": ["lab", "vital", "wearable", "any"], "default": "any"},
 vec!["lab", "vital", "wearable"]
-if !visible_rows(call, &groups, window, &["lab", "vital"])
-let (mut rows, mut w) = visible_rows(call, &groups, window, &["lab", "vital"]).await?;
+if !visible_rows(call, &known, &res.groups, window, &["lab", "vital"])?
+let visible = visible_rows(call, &known, &res.groups, window, &["lab", "vital"])?;
 
 == ownhealth-mcp/src/tools/pending.rs
 -- the provider name goes through DocIssuer::shown before it is listed
