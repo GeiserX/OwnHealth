@@ -114,10 +114,11 @@ async fn exported_pregnancies_import_with_their_precision_and_labels_and_no_othe
     let mut unlabelled = exported[0].clone();
     unlabelled["id"] = json!("carmen-pregnancy-unlabelled");
     unlabelled["meta"] = json!({});
-    unlabelled["period"]["start"] = json!("2027-05");
+    unlabelled["period"]["start"] = json!("2026-04");
     let data = serde_json::to_vec(&bundle("carmen-pregnancy-3", &[unlabelled]))?;
     let third = store_doc(&mut tx, &env.blobs, &fam, "carmen", &data, "pregnancies-3.json", JSON).await?;
-    import_fhir(&mut tx, &env.blobs, third).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, third).await?;
+    assert_eq!(summary.accepted, 1, "{summary:?}");
     assert!(ownhealth_core::documents::document_is_sensitive(&mut tx, third).await?);
     let rows = log::list(&mut tx, spec, carmen, None, true, VersionView::All).await?;
     assert_eq!(rows.len(), 3, "{rows:?}");
