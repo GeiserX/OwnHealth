@@ -111,3 +111,127 @@ async fn lookup_of_a_withheld_sensitive_site_is_counted_not_crashed() -> R {
     assert!(env["withheld"]["sensitive"].as_i64().unwrap_or(0) >= 1);
     Ok(())
 }
+
+#[path = "../../ownhealth-rules/tests/common/status_rows.rs"]
+mod status_rows;
+
+async fn status(c: &Client) -> anyhow::Result<Value> {
+    Ok(c.call_tool("get_health_status", json!({"profile": "alex"})).await?.ok())
+}
+
+#[tokio::test]
+async fn visibility_status_tool_and_resources_gate_corrections_and_freshness() -> R {
+    let w = world().await?;
+    let ids = status_rows::rows(&w.db.pool, w.pid("alex")).await?;
+    let full = status(&w.connect_real(&w.tok().await?).await?).await?;
+    let hash = &full["data"]["state_hash"];
+    assert!(
+        hash.is_string() && full.to_string().contains("survey withdrawn"),
+        "{full}"
+    );
+    for s in [
+        scopes(&["read:summary"]),
+        scopes(&["read:summary", "read:labs"]),
+        scopes(&["read:summary", "read:genome"]),
+    ] {
+        let labs = s.contains("read:labs");
+        let c = w.connect_real(&w.tok_scopes(s).await?).await?;
+        let env = status(&c).await?;
+        assert_eq!(&env["data"]["state_hash"], hash);
+        assert_eq!(env.to_string().contains("lab withdrawn"), labs, "{env}");
+        if labs {
+            assert_eq!(env["data"]["data_freshness"]["labs"], "2026-09-14");
+        }
+        for text in [
+            env.to_string(),
+            c.read_resource("ownhealth://profile/alex/status")
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .to_string(),
+            c.read_resource("ownhealth://profile/alex/status.md")
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .to_string(),
+        ] {
+            status_rows::assert_hidden(&text, &ids);
+            if !labs {
+                for marker in ["lab withdrawn", "2026-10-24", &ids[3], &w.s("vitd")] {
+                    assert!(!text.contains(marker), "{marker} in {text}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn visibility_status_gene_drug_needs_records_too() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let read = |s| async { status(&w.connect_real(&w.tok_scopes(s).await?).await?).await };
+    let control = read(scopes(&["read:summary", "read:genome", "read:records"])).await?;
+    assert!(control.to_string().contains("SLCO1B1"), "{control}");
+    assert_eq!(control["data"]["flags"][0]["rank"], 1, "{control}");
+    let genome = read(scopes(&["read:summary", "read:genome"])).await?;
+    assert_eq!(control["data"]["state_hash"], genome["data"]["state_hash"]);
+    assert!(!genome.to_string().contains("SLCO1B1"), "{genome}");
+    assert_eq!(genome["data"]["never_measured"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn visibility_status_counts_only_granted_domains() -> R {
+    let w = world().await?;
+    let summary = w.connect_real(&w.tok_scopes(scopes(&["read:summary"])).await?).await?;
+    let labs = w
+        .connect_real(&w.tok_scopes(scopes(&["read:summary", "read:labs"])).await?)
+        .await?;
+    let genome = w
+        .connect_real(&w.tok_scopes(scopes(&["read:summary", "read:genome"])).await?)
+        .await?;
+    let before = status(&summary).await?;
+    let mut c = w.conn().await?;
+    let pid = w.pid("alex");
+    add_obs(
+        &mut c,
+        pid,
+        obs("Private", "43", None, "private", None, "2026-10-27").sensitive("mental_health"),
+        None,
+    )
+    .await?;
+    let after = status(&summary).await?;
+    assert_eq!(before["withheld"], after["withheld"]);
+    assert_eq!(before["limitations"], after["limitations"]);
+    let lab = status(&labs).await?;
+    assert_eq!(lab["withheld"]["sensitive"], 1);
+    let ds = sqlx::query_scalar("select id from genome_dataset where profile_id=$1")
+        .bind(pid)
+        .fetch_one(&mut *c)
+        .await?;
+    let old = status(&genome).await?;
+    add_finding(
+        &mut c,
+        pid,
+        ds,
+        &fact_hex(),
+        "risk_marker",
+        Some("LPA"),
+        Finding {
+            sensitive: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let new = status(&genome).await?;
+    assert_eq!(
+        new["withheld"]["sensitive"].as_i64(),
+        old["withheld"]["sensitive"].as_i64().map(|n| n + 1)
+    );
+    for (client, earlier) in [(&summary, before), (&labs, lab)] {
+        let now = status(client).await?;
+        assert_eq!(earlier["withheld"], now["withheld"]);
+        assert_eq!(earlier["limitations"], now["limitations"]);
+        assert_eq!(new["data"]["state_hash"], now["data"]["state_hash"]);
+    }
+    Ok(())
+}

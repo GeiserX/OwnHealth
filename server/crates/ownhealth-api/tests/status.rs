@@ -318,3 +318,72 @@ async fn a_lab_reader_learns_no_fhir_connection_from_the_dashboard() -> R {
     assert!(!d.to_string().contains("Hospital Norte"), "{d}");
     Ok(())
 }
+
+#[path = "../../ownhealth-rules/tests/common/status_rows.rs"]
+mod status_rows;
+
+impl Env {
+    async fn token(&self, scopes: &[&str]) -> anyhow::Result<Principal> {
+        let mut p = self.session("alex").await?;
+        p.kind = ownhealth_core::access::PrincipalKind::Token;
+        p.scopes = ownhealth_core::access::scope_set(scopes);
+        Ok(p)
+    }
+
+    async fn read_status(&self, scopes: &[&str]) -> anyhow::Result<Value> {
+        status::status(&self.rt, &self.token(scopes).await?, "alex", &Default::default())
+            .await
+            .map_err(|_| anyhow::anyhow!("status refused"))
+    }
+}
+
+#[tokio::test]
+async fn visibility_status_respects_categories_without_changing_the_shared_hash() -> R {
+    let e = env().await?;
+    let ids = status_rows::rows(e.s.pool(), e.s.pid("alex")).await?;
+    let full = e
+        .read_status(&[
+            "read:summary",
+            "read:labs",
+            "read:vitals",
+            "read:wearables",
+            "read:genome",
+            "read:records",
+        ])
+        .await?;
+    let text = full.to_string();
+    for marker in [
+        "survey withdrawn",
+        "lab withdrawn",
+        "2026-11-06",
+        "SLCO1B1",
+        &ids[0],
+        &ids[1],
+    ] {
+        assert!(text.contains(marker), "{marker} missing from {text}");
+    }
+    for extra in [None, Some("read:labs"), Some("read:genome")] {
+        let mut scopes = vec!["read:summary"];
+        scopes.extend(extra);
+        let out = e.read_status(&scopes).await?;
+        assert_eq!(out["state_hash"], full["state_hash"]);
+        let text = out.to_string();
+        status_rows::assert_hidden(&text, &ids);
+        assert_eq!(text.contains("lab withdrawn"), extra == Some("read:labs"));
+        assert!(!text.contains("SLCO1B1"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn visibility_status_calculators_ignore_exam_creatinine() -> R {
+    let e = env().await?;
+    let p = e.token(&["read:labs"]).await?;
+    let read = || ownhealth_api::routes::calculators::calculators(&e.rt, &p, "alex", Some(common::as_of()), Some("en"));
+    let before = read().await.map_err(|_| anyhow::anyhow!("calculators refused"))?;
+    let ids = status_rows::rows(e.s.pool(), e.s.pid("alex")).await?;
+    let after = read().await.map_err(|_| anyhow::anyhow!("calculators refused"))?;
+    assert!(!after.to_string().contains(&ids[2]));
+    assert_eq!(after, before);
+    Ok(())
+}
