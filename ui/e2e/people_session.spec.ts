@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { expect, test, type Page } from '@playwright/test';
 
 const profile = { id: 'remote', slug: 'remote', display_name: 'Remote Demo' };
@@ -60,7 +61,7 @@ test('13 Share keeps later files and reviews the original batch', async ({ page 
 	});
 	await page.goto('/share?lang=en');
 	const input = page.locator('main input[type=file]');
-	const file = (name: string) => ({ name, mimeType: 'application/pdf', buffer: Buffer.from('%PDF-synthetic') });
+	const file = (name: string) => ({ name, mimeType: 'application/pdf', buffer: Buffer.from('%PDF-synthetic', 'utf8') });
 	await input.setInputFiles(file('first.pdf'));
 	const [request] = await Promise.all([page.waitForRequest('**/api/ingest/share'), page.getByRole('button', { name: /Send to Alex/ }).click()]);
 	expect(request.postData()).toContain('alex');
@@ -75,14 +76,30 @@ test('13 Share keeps later files and reviews the original batch', async ({ page 
 	await expect(page.locator('.profiles .on')).toContainText('Alex');
 });
 
-test('16 privacy changes reload the permissions used by document links', async ({ page }) => {
-	await page.route('**/api/profiles/alex/sensitive', r => r.fulfill({ json: { ok: true, ui: true } }));
+for (const initial of [false, true]) test('16 document controls follow privacy edits from ' + initial, async ({ page }) => {
+	let enabled = initial;
+	for (const path of ['me', 'household']) {
+		await page.route('**/api/' + path, async r => {
+			const json = await (await r.fetch()).json();
+			json.profiles.find((p: { slug: string }) => p.slug === 'alex').genome_sensitive_ui = enabled;
+			await r.fulfill({ json });
+		});
+	}
+	await page.route('**/api/profiles/alex/sensitive', r => {
+		enabled = r.request().postDataJSON().ui;
+		return r.fulfill({ json: { ok: true, ui: enabled } });
+	});
+	await page.route('**/api/profiles/alex/documents', r => r.fulfill({ json: { items: [{
+		id: 'document', filename: { text: 'demo.json' }, doc_type: 'genomics', status: 'active',
+		flags: {}, collected_at: '2026-01-01T00:00:00Z', pages: null, open_review: 0
+	}] } }));
 	await page.goto('/settings?lang=en');
 	const action = page.getByRole('switch', { name: /Show in the app.*Alex/ });
-	await expect(action).toBeVisible();
-	const refreshed = page.waitForResponse('**/api/me', { timeout: 5000 });
 	await action.click();
-	await refreshed;
+	await expect(action).toHaveAttribute('aria-checked', String(!initial));
+	await follow(page, '/documents');
+	await expect(page.getByText('demo.json', { exact: true })).toBeVisible();
+	await expect(page.getByRole('button', { name: 'demo.json' })).toHaveCount(initial ? 0 : 1);
 });
 
 test('21 focus catches a late calendar fetch and request navigation clears confirmation', async ({ page }) => {
@@ -124,7 +141,7 @@ test('33 pending and refused imaging imports stay with their sender', async ({ p
 	});
 	await page.goto('/imaging?lang=en');
 	await Promise.all([page.waitForRequest('**/api/imaging/import'), page.locator('input[accept*="zip"]').setInputFiles({
-		name: 'demo.zip', mimeType: 'application/zip', buffer: Buffer.from('synthetic')
+		name: 'demo.zip', mimeType: 'application/zip', buffer: Buffer.from('synthetic', 'utf8')
 	})]);
 	await switchTo(page, 'Sam');
 	hold.release();
@@ -174,4 +191,15 @@ test('43 an unavailable notification never opens another profile’s controls', 
 	await page.goto('/links?profile=former&lang=en');
 	await expect(page.getByRole('alert')).toContainText('unavailable');
 	await expect(page.locator('#shl-new')).toHaveCount(0);
+});
+
+test('43 switching valid profiles resets the entire link draft', async ({ page }) => {
+	await page.goto('/links?lang=en');
+	const days = page.getByLabel('Expires after');
+	const language = page.getByLabel('Language of the summary');
+	await days.selectOption('90');
+	await language.selectOption('es');
+	await switchTo(page, 'Luc');
+	await expect(days).toHaveValue('7');
+	await expect(language).toHaveValue('en');
 });

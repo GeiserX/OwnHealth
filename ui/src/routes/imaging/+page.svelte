@@ -14,7 +14,7 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { IMPORT_POLL, imagingLines, uploadRefusal } from '#lib/logic/imaging';
 	import { poller } from '#lib/logic/poll';
-	import { app, currentProfile } from '#lib/state/app.svelte';
+	import { currentProfile, refreshReviewTotal } from '#lib/state/app.svelte';
 
 	type Err = { text: string; raw: string };
 	const profile = $derived(currentProfile());
@@ -62,14 +62,6 @@
 	let sending = $state<number | null>(null); // files on their way up
 	let upload = $state<{ slug: string; files: number; duplicate: boolean; jobId: number | null; job: JobInfo | null } | null>(null);
 	let upError = $state<Err | null>(null);
-	// the top bar and the sidebar show the household's review total; a finished import can add to it
-	function refreshReviewTotal() {
-		getMe()
-			.then((m) => {
-				if (!destroyed && app.me?.user.id === m.user.id && app.me.household.id === m.household.id) app.me.review_open = m.review_open;
-			})
-			.catch(() => undefined);
-	}
 	const follow = poller({
 		...IMPORT_POLL,
 		tick: async () => {
@@ -83,7 +75,7 @@
 		},
 		ondone: () => {
 			load();
-			refreshReviewTotal();
+			void refreshReviewTotal(getMe);
 		},
 		onfail: (e) => (upError = { text: errText(e), raw: errRaw(e) })
 	});

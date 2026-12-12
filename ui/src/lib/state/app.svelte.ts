@@ -32,7 +32,10 @@ export const patientKey = (item?: string) => profileKey(app.me, currentProfile()
 const snapshot: LoadState<Me> = { data: null, error: null, loading: false };
 const run = latestRunner(snapshot);
 let generation = 0;
+let epoch = 0;
+export const sessionEpoch = () => epoch;
 export function clearSession() {
+	epoch++;
 	generation++;
 	run.reset();
 	if (app.me) saved.removeItem(selectionKey(app.me));
@@ -59,6 +62,7 @@ export async function refreshSession(fetchMe: () => Promise<Me>, permissionsChan
 		throw snapshot.error;
 	}
 	const me = snapshot.data;
+	if (previous && previous !== sessionKey(me)) epoch++;
 	const before = patientKey();
 	const next = previous === sessionKey(me)
 		? me.profiles.find(p => p.id === app.profileId)
@@ -71,6 +75,17 @@ export async function refreshSession(fetchMe: () => Promise<Me>, permissionsChan
 	app.unauthenticated = false;
 	app.error = null;
 	return me;
+}
+
+// The total is session data even when the page that triggered a reload is gone.
+export async function refreshReviewTotal(fetchMe: () => Promise<Me>) {
+	const started = epoch;
+	try {
+		const me = await fetchMe();
+		if (started === epoch && app.me && sessionKey(app.me) === sessionKey(me)) app.me.review_open = me.review_open;
+	} catch {
+		// Keep the last count when the service is temporarily unavailable.
+	}
 }
 
 // Avatar colours from the mockup, in household order.

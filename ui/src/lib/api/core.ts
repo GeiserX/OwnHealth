@@ -1,7 +1,7 @@
 // Typed fetch wrapper and the foundation endpoints. Same-origin; the session cookie rides along.
 import { filenameFromDisposition } from '#lib/logic/download';
 import { validationDetail } from '#lib/logic/errors';
-import { app } from '#lib/state/app.svelte';
+import { app, sessionEpoch } from '#lib/state/app.svelte';
 import type { ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, SourceDetail, Uuid } from './types';
 
 export class ApiError extends Error {
@@ -28,6 +28,7 @@ function withQuery(path: string, query?: Query): string {
 }
 
 async function send(method: string, path: string, opts: { query?: Query; body?: unknown; accept?: string } = {}): Promise<Response> {
+	const epoch = sessionEpoch();
 	const init: RequestInit = { method, credentials: 'same-origin', headers: { Accept: opts.accept ?? 'application/json' } };
 	if (opts.body instanceof FormData) init.body = opts.body;
 	else if (opts.body !== undefined) {
@@ -54,7 +55,7 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 			/* not JSON */
 		}
 		// A session that ended mid-use: the layout shows the sign-in screen instead of a broken page.
-		if (res.status === 401 && !path.startsWith('/auth/')) app.unauthenticated = true;
+		if (epoch === sessionEpoch() && res.status === 401 && !path.startsWith('/auth/')) app.unauthenticated = true;
 		throw new ApiError(res.status, code, message, allowed, fix);
 	}
 	return res;
