@@ -85,11 +85,20 @@ impl Env {
     }
 
     pub fn client_with(&self, base: &str, oidc: Option<OidcConfig>) -> Client {
+        self.client_on(base, oidc, self.rt.pool.clone())
+    }
+
+    /// An anonymous client on this instance served from `pool` (a pool smaller than the default).
+    pub fn anon_on(&self, pool: PgPool) -> Client {
+        self.client_on(&self.settings.base_url.clone(), None, pool)
+    }
+
+    fn client_on(&self, base: &str, oidc: Option<OidcConfig>, pool: PgPool) -> Client {
         let mut settings = self.settings.clone();
         settings.base_url = base.into();
         let rt = Runtime {
             settings: std::sync::Arc::new(settings),
-            pool: self.rt.pool.clone(),
+            pool,
             blobs: self.rt.blobs.clone(),
         };
         let mut app = Router::new().nest("/api", ownhealth_api::router());

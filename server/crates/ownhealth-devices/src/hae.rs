@@ -27,7 +27,7 @@
 //! Their offset is stored as 0: the key already is the local date, and the daily rollup adds the offset
 //! to find the local day, so keeping it would move every day west of UTC to the day before.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use ownhealth_core::blobs::BlobStore;
@@ -101,17 +101,23 @@ pub struct Point {
 }
 
 /// What a push held: mapped points, and what was skipped by reason (`metric:<name>`, `unit:<name>`,
-/// `bad_point:<name>`, `bad_time`).
+/// `bad_point:<name>`, `bad_time`). `lossy` names our metrics that lost a point of this push: their
+/// stored samples are never retired on this push's word (`import_push`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Parsed {
     pub points: Vec<Point>,
     pub skipped: BTreeMap<String, i64>,
+    pub lossy: BTreeSet<&'static str>,
+    /// Points of charted metrics that did not arrive (`lossy`'s points): the push saw them.
+    pub lost: i64,
 }
 
 impl Parsed {
     fn add(&mut self, mut point: Point, latest: DateTime<Utc>) {
         if point.t > latest || point.t_end.is_some_and(|end| end > latest) {
             bump(&mut self.skipped, "bad_time".into());
+            self.lossy.insert(point.metric);
+            self.lost += 1;
             return;
         }
         if DAY_METRICS.contains(&point.metric) {
@@ -146,31 +152,66 @@ fn bump(skipped: &mut BTreeMap<String, i64>, key: String) {
     *skipped.entry(key).or_default() += 1;
 }
 
-/// Sleep, summarized (one row per night: totals in hours with start and end) or per segment.
-fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTime<Utc>) -> bool {
+/// Our metrics an HAE metric maps to.
+fn metrics_of(name: &str) -> Vec<&'static str> {
+    match name {
+        "sleep_analysis" => vec!["sleep_asleep", "sleep_in_bed"],
+        "blood_pressure" => vec!["bp_systolic", "bp_diastolic"],
+        "blood_oxygen_saturation" => vec!["spo2"],
+        _ => SIMPLE.iter().filter(|s| s.0 == name).map(|s| s.1.0).collect(),
+    }
+}
+
+/// A point of HAE metric `name` was lost: count it under `key` and mark its metrics lossy.
+fn lose(out: &mut Parsed, name: &str, key: String) {
+    bump(&mut out.skipped, key);
+    out.lossy.extend(metrics_of(name));
+    out.lost += 1;
+}
+
+/// Hours per unit of a sleep metric's `units`; None for a unit we do not know.
+fn sleep_hours_per(units: &str) -> Option<f64> {
+    match units.trim().to_ascii_lowercase().as_str() {
+        "" | "hr" | "h" | "hrs" | "hour" | "hours" => Some(1.0),
+        "min" | "mins" | "minute" | "minutes" => Some(1.0 / 60.0),
+        _ => None,
+    }
+}
+
+/// Sleep, summarized (one row per night: totals with start and end) or per segment. `per_hour`: hours
+/// per unit of the row's totals. False when the row does not read: a night without its length, a
+/// length of a day or more, a stage we do not know, a segment without a time or a length. Awake and
+/// a night of no sleep at all read, and bring nothing.
+fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTime<Utc>, per_hour: f64) -> bool {
     let mut push = |metric, (t, tz): (DateTime<Utc>, i16), end: Option<DateTime<Utc>>, hours: f64| {
-        if hours > 0.0 && hours < 24.0 {
-            out.add(
-                Point {
-                    device: device.clone(),
-                    metric,
-                    t,
-                    t_end: end,
-                    v: hours * 60.0,
-                    tz,
-                },
-                latest,
-            );
+        if !(hours > 0.0 && hours < 24.0) {
+            return false;
         }
+        out.add(
+            Point {
+                device: device.clone(),
+                metric,
+                t,
+                t_end: end,
+                v: hours * 60.0,
+                tz,
+            },
+            latest,
+        );
+        true
     };
     if let Some(start) = time(item, "sleepStart") {
         let end = time(item, "sleepEnd").map(|e| e.0);
-        let total = num(item, "totalSleep").or_else(|| num(item, "asleep")).unwrap_or(0.0);
-        push("sleep_asleep", start, end, total);
-        if let (Some(bed), Some(start)) = (num(item, "inBed"), time(item, "inBedStart")) {
-            push("sleep_in_bed", start, time(item, "inBedEnd").map(|e| e.0), bed);
+        let Some(total) = num(item, "totalSleep").or_else(|| num(item, "asleep")) else {
+            return false;
+        };
+        let mut read = total == 0.0 || push("sleep_asleep", start, end, total * per_hour);
+        if let (Some(bed), Some(start)) = (num(item, "inBed"), time(item, "inBedStart"))
+            && bed != 0.0
+        {
+            read &= push("sleep_in_bed", start, time(item, "inBedEnd").map(|e| e.0), bed * per_hour);
         }
-        return true;
+        return read;
     }
     let stage = item.get("value").and_then(Value::as_str).unwrap_or_default();
     let metric = match stage {
@@ -188,10 +229,9 @@ fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTim
     let end = time(item, "endDate").or_else(|| time(item, "end")).map(|e| e.0);
     let hours = match end {
         Some(e) if e > start.0 => (e - start.0).num_seconds() as f64 / 3600.0,
-        _ => num(item, "qty").unwrap_or(0.0),
+        _ => num(item, "qty").unwrap_or(0.0) * per_hour,
     };
-    push(metric, start, end, hours);
-    true
+    push(metric, start, end, hours)
 }
 
 /// Map one push body. The caller runs it off the async runtime.
@@ -211,7 +251,16 @@ pub fn parse(body: &[u8]) -> Result<Parsed> {
             }
         }
     }
-    for m in data.get("metrics").and_then(Value::as_array).into_iter().flatten() {
+    let metrics = match data.get("metrics") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(m)) => m.as_slice(),
+        Some(_) => {
+            return Err(Error::Invalid(
+                "not Health Auto Export JSON: \"data.metrics\" must be a list".into(),
+            ));
+        }
+    };
+    for m in metrics {
         let name = m.get("name").and_then(Value::as_str).unwrap_or_default();
         let units = m.get("units").and_then(Value::as_str).unwrap_or_default();
         let items = m.get("data").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
@@ -224,16 +273,26 @@ pub fn parse(body: &[u8]) -> Result<Parsed> {
             }
             continue;
         }
+        if m.get("data").is_some_and(|d| !d.is_array() && !d.is_null()) {
+            // a charted metric whose points are not a list: nothing of it reads
+            lose(&mut out, name, format!("bad_point:{name}"));
+            continue;
+        }
+        let sleep_per_hour = sleep_hours_per(units);
         for item in items {
             let device = device_of(item.get("source").and_then(Value::as_str));
             if name == "sleep_analysis" {
-                if !sleep(item, device, &mut out, latest) {
-                    bump(&mut out.skipped, format!("bad_point:{name}"));
+                match sleep_per_hour {
+                    None => lose(&mut out, name, format!("unit:{name}")),
+                    Some(per_hour) if !sleep(item, device, &mut out, latest, per_hour) => {
+                        lose(&mut out, name, format!("bad_point:{name}"));
+                    }
+                    Some(_) => {}
                 }
                 continue;
             }
             let Some((t, tz)) = time(item, "date") else {
-                bump(&mut out.skipped, format!("bad_point:{name}"));
+                lose(&mut out, name, format!("bad_point:{name}"));
                 continue;
             };
             let t_end = time(item, "end").map(|e| e.0).filter(|e| *e > t);
@@ -256,7 +315,7 @@ pub fn parse(body: &[u8]) -> Result<Parsed> {
                         point("bp_systolic", s);
                         point("bp_diastolic", d);
                     }
-                    _ => bump(&mut out.skipped, format!("bad_point:{name}")),
+                    _ => lose(&mut out, name, format!("bad_point:{name}")),
                 }
                 continue;
             }
@@ -264,7 +323,7 @@ pub fn parse(body: &[u8]) -> Result<Parsed> {
                 match num(item, "qty") {
                     // Apple stores a fraction; the app sends percent, older versions the fraction
                     Some(q) => point("spo2", if q <= 1.0 { q * 100.0 } else { q }),
-                    None => bump(&mut out.skipped, format!("bad_point:{name}")),
+                    None => lose(&mut out, name, format!("bad_point:{name}")),
                 }
                 continue;
             }
@@ -277,12 +336,12 @@ pub fn parse(body: &[u8]) -> Result<Parsed> {
                 unit_table.iter().find(|u| u.0 == units).map(|u| u.1)
             };
             let Some(factor) = factor else {
-                bump(&mut out.skipped, format!("unit:{name}"));
+                lose(&mut out, name, format!("unit:{name}"));
                 continue;
             };
             match num(item, field).or_else(|| num(item, "qty")) {
                 Some(q) => point(metric, q * factor),
-                None => bump(&mut out.skipped, format!("bad_point:{name}")),
+                None => lose(&mut out, name, format!("bad_point:{name}")),
             }
         }
     }
@@ -309,6 +368,17 @@ pub async fn import_push(
     let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
     let (sha, _) = ownhealth_core::arrive::store_bytes(blobs, owner, body.to_vec()).await?;
     let item = format!("push:{sha}");
+    // The same body again for the same profile is a delivery already committed (the phone retries a
+    // push whose answer it lost). Writing it again would put back the values of an older push over the
+    // newer ones that arrived in between, so it only reports what it holds.
+    let replay: bool = sqlx::query_scalar(
+        "select exists (select 1 from source_item where source_id = $1 and external_id = $2 and profile_id = $3)",
+    )
+    .bind(source.id)
+    .bind(&item)
+    .bind(profile_id)
+    .fetch_one(&mut *conn)
+    .await?;
     ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
     prune_pushes(&mut *conn, blobs, owner, source.id, &item).await?;
     let raw = body.to_vec();
@@ -362,10 +432,30 @@ pub async fn import_push(
             source: wsid,
         })
         .collect();
-    let w = store::write(&mut *conn, profile_id, None, samples, Conflict::Refresh).await?;
     let n = |x: i64| i32::try_from(x).unwrap_or(i32::MAX);
+    // Points the push held that did not arrive are seen too: a push that lost every point it held is a
+    // failed sync (`finish_run`), never a success with nothing in it.
+    let lost = parsed.lost;
+    if replay {
+        let seen = store::distinct(&samples);
+        return Ok(RunOutcome {
+            seen: n(seen + lost),
+            duplicate: n(seen),
+            problems,
+            skipped,
+            ..RunOutcome::default()
+        });
+    }
+    // A push holds every bucket of a metric over the range it covers: buckets of that range it no
+    // longer holds were replaced (a revised night, an hour sent as two half hours and then as one).
+    let mut touched = store::Touched::default();
+    for window in store::windows(&samples, &parsed.lossy) {
+        store::retire_superseded(&mut *conn, profile_id, wsid, &window, &mut touched).await?;
+    }
+    let w = store::insert(&mut *conn, profile_id, None, samples, Conflict::Refresh, &mut touched).await?;
+    store::rebuild(&mut *conn, profile_id, touched).await?;
     Ok(RunOutcome {
-        seen: n(w.seen),
+        seen: n(w.seen + lost),
         new: n(w.new),
         duplicate: n(w.duplicate()),
         problems,

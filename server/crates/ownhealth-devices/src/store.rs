@@ -10,6 +10,10 @@
 //! - `Adopt`: the newest file owns the samples it holds (Gadgetbridge exports are cumulative, so each
 //!   holds the previous ones): a stored sample moves to the new document and takes its value, and
 //!   retracting an older export leaves what a newer one still holds.
+//! - `Newer`: account exports (Garmin, Fitbit, Strava) are snapshots, and a later one can correct a
+//!   day an earlier one held unfinished. The export with the later generation owns a key both hold:
+//!   its newest reading, then its upload. Its document's flags keep it (`<flag>.latest`), so an older
+//!   snapshot uploaded again, or imported again after a retraction, never takes a key back.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +44,32 @@ pub enum Conflict {
     Keep,
     Refresh,
     Adopt,
+    /// `flag`: the document flag of the export kind; `latest`: this export's newest reading.
+    Newer {
+        flag: &'static str,
+        latest: DateTime<Utc>,
+    },
+}
+
+/// SQL: the export that owns sample row `{row}` is of an older generation than this one, or there is
+/// no active one. A generation is the export's newest reading, then its upload. `flag`, `latest` and
+/// `doc` name the parameters holding the export flag, this export's newest reading and its document.
+fn older_owner(row: &str, flag: &str, latest: &str, doc: &str) -> String {
+    format!(
+        "not exists (select 1 from document d where d.id = {row}.document_id and d.status = 'active' \
+         and (coalesce(cast(d.flags -> cast({flag} as text) ->> 'latest' as timestamptz), '-infinity'::timestamptz), \
+         d.created_at) >= (cast({latest} as timestamptz), (select created_at from document where id = {doc})))"
+    )
+}
+
+/// The distinct samples of a batch, as `insert` counts them in `Written::seen`.
+pub fn distinct(samples: &[Sample]) -> i64 {
+    samples
+        .iter()
+        .filter(|s| s.v.is_finite())
+        .map(|s| (s.metric, s.source, s.t))
+        .collect::<BTreeSet<_>>()
+        .len() as i64
 }
 
 /// What a write did. `seen` counts distinct samples after merging repeats inside the batch.
@@ -109,6 +139,157 @@ pub async fn write(
     Ok(w)
 }
 
+impl Touched {
+    fn mark(&mut self, metric: String, source: i16, t: DateTime<Utc>) {
+        self.metrics.insert(metric);
+        self.sources.insert(source);
+        let (lo, hi) = self.span.get_or_insert((t, t));
+        *lo = (*lo).min(t);
+        *hi = (*hi).max(t);
+    }
+}
+
+/// One metric of one delivery that holds every bucket of its source in `[lo, hi)`: what the phone
+/// sends for a range replaces what it sent for that range before (`retire_superseded`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    pub metric: &'static str,
+    pub lo: DateTime<Utc>,
+    pub hi: DateTime<Utc>,
+    /// The bucket starts the delivery holds: they stay, refreshed in place.
+    pub keep: Vec<DateTime<Utc>>,
+}
+
+/// The windows of a delivery's samples, one per metric: from the first sample's start to the last
+/// one's end (just past its start when it has none). Metrics in `lossy` lost points of the delivery,
+/// so it does not hold all of their range and they get no window.
+pub fn windows(samples: &[Sample], lossy: &BTreeSet<&'static str>) -> Vec<Window> {
+    let mut out: BTreeMap<&'static str, Window> = BTreeMap::new();
+    for s in samples.iter().filter(|s| s.v.is_finite() && !lossy.contains(s.metric)) {
+        let end = s.t_end.filter(|e| *e > s.t).unwrap_or(s.t + chrono::Duration::microseconds(1));
+        let w = out.entry(s.metric).or_insert_with(|| Window {
+            metric: s.metric,
+            lo: s.t,
+            hi: end,
+            keep: Vec::new(),
+        });
+        w.lo = w.lo.min(s.t);
+        w.hi = w.hi.max(end);
+        w.keep.push(s.t);
+    }
+    out.into_values().collect()
+}
+
+/// Retire the samples of `source` a newer delivery replaced: those of the window's metric that
+/// overlap `[lo, hi)` at a start the delivery no longer holds. A night the watch revised from 23:00 to
+/// 23:15, or an hour the phone sent as two half hours and then as one, is then stored once; a nap or
+/// a bucket outside the window stays. Returns how many went; their rollups rebuild with `touched`.
+pub async fn retire_superseded(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    source: i16,
+    window: &Window,
+    touched: &mut Touched,
+) -> Result<i64> {
+    let gone: Vec<DateTime<Utc>> = sqlx::query_scalar(
+        "delete from wearable_sample where profile_id = $1 and source_id = $2 and metric = $3 \
+         and t < $5 and coalesce(t_end, t + interval '1 microsecond') > $4 and not (t = any($6)) returning t",
+    )
+    .bind(profile_id)
+    .bind(source)
+    .bind(window.metric)
+    .bind(window.lo)
+    .bind(window.hi)
+    .bind(&window.keep)
+    .fetch_all(&mut *conn)
+    .await?;
+    for t in &gone {
+        touched.mark(window.metric.to_string(), source, *t);
+    }
+    Ok(gone.len() as i64)
+}
+
+/// Settle a day an export keys at its local midnight (Garmin's daily summary: steps, calories, resting
+/// heart rate of one calendar day) against the same day stored at another instant, because the other
+/// export saw another UTC offset that day. Of the two, the export of the later generation keeps the
+/// day (`Conflict::Newer`): an older stored day is retired here, and an incoming day older than the
+/// stored one is left out of the returned samples. Without it both instants stay and the day counts
+/// twice.
+pub async fn settle_local_days(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    document_id: Uuid,
+    source: i16,
+    samples: Vec<Sample>,
+    conflict: Conflict,
+    touched: &mut Touched,
+) -> Result<Vec<Sample>> {
+    let Conflict::Newer { flag, latest } = conflict else {
+        return Ok(samples);
+    };
+    if samples.is_empty() {
+        return Ok(samples);
+    }
+    let metrics: Vec<&str> = samples.iter().map(|s| s.metric).collect();
+    let ts: Vec<DateTime<Utc>> = samples.iter().map(|s| s.t).collect();
+    let tzs: Vec<Option<i16>> = samples.iter().map(|s| s.tz).collect();
+    let local = |a: &str| {
+        format!("cast((({a}.t at time zone 'UTC') + make_interval(mins => coalesce({a}.tz, 0))) as date)")
+    };
+    let sql = format!(
+        "select cast(x.i as bigint), w.t, {older} from unnest(cast($3 as text[]), cast($4 as timestamptz[]), \
+         cast($5 as smallint[])) with ordinality as x(m, t, tz, i) join (select s.*, s.tz_offset_min as tz \
+         from wearable_sample s where s.profile_id = $1 and s.source_id = $6 and s.t_end is null) w \
+         on w.metric = x.m and w.t <> x.t and w.t > x.t - interval '2 days' and w.t < x.t + interval '2 days' \
+         and {lw} = {lx}",
+        older = older_owner("w", "$7", "$8", "$2"),
+        lw = local("w"),
+        lx = local("x"),
+    );
+    let found: Vec<(i64, DateTime<Utc>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(document_id)
+        .bind(&metrics)
+        .bind(&ts)
+        .bind(&tzs)
+        .bind(source)
+        .bind(flag)
+        .bind(latest)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut dropped: BTreeSet<usize> = BTreeSet::new();
+    let mut retire: Vec<(&'static str, DateTime<Utc>)> = Vec::new();
+    for (i, stored_t, stored_is_older) in found {
+        let i = usize::try_from(i - 1).unwrap_or(usize::MAX);
+        let Some(s) = samples.get(i) else { continue };
+        if stored_is_older {
+            retire.push((s.metric, stored_t));
+        } else {
+            dropped.insert(i);
+        }
+    }
+    for (metric, t) in retire {
+        let gone = sqlx::query(
+            "delete from wearable_sample where profile_id = $1 and source_id = $2 and metric = $3 and t = $4",
+        )
+        .bind(profile_id)
+        .bind(source)
+        .bind(metric)
+        .bind(t)
+        .execute(&mut *conn)
+        .await?;
+        if gone.rows_affected() > 0 {
+            touched.mark(metric.to_string(), source, t);
+        }
+    }
+    Ok(samples
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !dropped.contains(i))
+        .map(|(_, s)| s)
+        .collect())
+}
+
 /// Rebuild the rollups of what the inserts touched.
 pub async fn rebuild(conn: &mut PgConnection, profile_id: Uuid, touched: Touched) -> Result<()> {
     if !touched.metrics.is_empty() {
@@ -161,18 +342,24 @@ pub async fn insert(
         ..Written::default()
     };
     let on_conflict = match conflict {
-        Conflict::Keep => "on conflict do nothing",
-        Conflict::Refresh => {
-            "on conflict (profile_id, metric, source_id, t) do update set v = excluded.v, t_end = excluded.t_end, \
-             tz_offset_min = excluded.tz_offset_min where wearable_sample.v is distinct from excluded.v \
+        Conflict::Keep => "on conflict do nothing".to_string(),
+        Conflict::Refresh => "on conflict (profile_id, metric, source_id, t) do update set v = excluded.v, \
+             t_end = excluded.t_end, tz_offset_min = excluded.tz_offset_min \
+             where wearable_sample.v is distinct from excluded.v \
              or wearable_sample.t_end is distinct from excluded.t_end \
              or wearable_sample.tz_offset_min is distinct from excluded.tz_offset_min"
-        }
-        Conflict::Adopt => {
-            "on conflict (profile_id, metric, source_id, t) do update set document_id = excluded.document_id, \
-             v = excluded.v where wearable_sample.document_id is distinct from excluded.document_id \
+            .to_string(),
+        Conflict::Adopt => "on conflict (profile_id, metric, source_id, t) do update set \
+             document_id = excluded.document_id, v = excluded.v \
+             where wearable_sample.document_id is distinct from excluded.document_id \
              or wearable_sample.v is distinct from excluded.v"
-        }
+            .to_string(),
+        Conflict::Newer { .. } => format!(
+            "on conflict (profile_id, metric, source_id, t) do update set document_id = excluded.document_id, \
+             v = excluded.v, t_end = excluded.t_end, tz_offset_min = excluded.tz_offset_min \
+             where wearable_sample.document_id is distinct from excluded.document_id and {}",
+            older_owner("wearable_sample", "$9", "$10", "$2")
+        ),
     };
     // `inserted`: the row was not there before this statement (its snapshot does not see the rows the
     // statement itself writes). Not `xmax = 0`: a partitioned wearable_sample (ownhealth-ops
@@ -194,7 +381,7 @@ pub async fn insert(
         let vs: Vec<f32> = chunk.iter().map(|s| s.v as f32).collect();
         let tzs: Vec<Option<i16>> = chunk.iter().map(|s| s.tz).collect();
         let srcs: Vec<i16> = chunk.iter().map(|s| s.source).collect();
-        let changed: Vec<(bool, String, i16, DateTime<Utc>)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(profile_id)
             .bind(document_id)
             .bind(&metrics)
@@ -202,17 +389,15 @@ pub async fn insert(
             .bind(&ends)
             .bind(&vs)
             .bind(&tzs)
-            .bind(&srcs)
-            .fetch_all(&mut *conn)
-            .await?;
+            .bind(&srcs);
+        if let Conflict::Newer { flag, latest } = conflict {
+            query = query.bind(flag).bind(latest);
+        }
+        let changed: Vec<(bool, String, i16, DateTime<Utc>)> = query.fetch_all(&mut *conn).await?;
         for (inserted, metric, source, t) in changed {
             out.new += i64::from(inserted);
             out.refreshed += i64::from(!inserted);
-            touched.metrics.insert(metric);
-            touched.sources.insert(source);
-            let (lo, hi) = touched.span.get_or_insert((t, t));
-            *lo = (*lo).min(t);
-            *hi = (*hi).max(t);
+            touched.mark(metric, source, t);
         }
     }
     Ok(out)

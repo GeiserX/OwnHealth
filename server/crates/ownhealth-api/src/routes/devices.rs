@@ -2,7 +2,7 @@
 //!
 //! | Route | Auth | What |
 //! |---|---|---|
-//! | `POST /ingest/health-auto-export` | `Authorization: Bearer oh_ing_...` (or `X-OwnHealth-Secret`) of a `health_auto_export` source | Health Auto Export JSON v2 -> `{seen, new, duplicate}` |
+//! | `POST /ingest/health-auto-export` | `Authorization: Bearer oh_ing_...` (or `X-OwnHealth-Secret`) of a `health_auto_export` source | Health Auto Export JSON v2 -> `{seen, new, duplicate, skipped, problems}` |
 //! | `GET /profiles/{p}/cgm/summary?days=14&end=` | session, `read:wearables` | the CGM summary (`ownhealth_devices::cgm::CgmSummary`) with its LOINC codes |
 //! | `GET /profiles/{p}/vendor-scores?days=30` | session, `read:wearables` | the vendor's own scores (`ownhealth_devices::scores::Stored`), each tagged with its provider and its connection |
 //!
@@ -40,10 +40,12 @@ async fn health_auto_export(
             "This token belongs to another kind of inbox.",
         ));
     }
+    // One connection for the run and the import: a push never waits on the pool for a second one while
+    // it holds the first, so pushes that fill the pool cannot stall each other.
     let mut conn = rt.pool.acquire().await?;
     let run = begin_run(&mut conn, source.id, "push", None).await?;
     let result = async {
-        let mut tx = rt.pool.begin().await?;
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
         let o = hae::import_push(&mut tx, &rt.blobs, &source, &body).await?;
         tx.commit().await?;
         Ok::<_, Error>(o)
@@ -55,9 +57,15 @@ async fn health_auto_export(
         Err(_) => finish_run(&mut conn, run, Err("internal error")).await?,
     }
     let o = result?;
-    Ok(Json(
-        json!({"seen": o.seen, "new": o.new, "duplicate": o.duplicate, "skipped": o.skipped}),
-    ))
+    // The problems say what of the push did not arrive (a unit we do not convert, a point without its
+    // value or time, a date far ahead), so the phone's log shows it, not only the inbox screen.
+    Ok(Json(json!({
+        "seen": o.seen,
+        "new": o.new,
+        "duplicate": o.duplicate,
+        "skipped": o.skipped,
+        "problems": o.problems,
+    })))
 }
 
 fn bad(msg: &str) -> ApiError {

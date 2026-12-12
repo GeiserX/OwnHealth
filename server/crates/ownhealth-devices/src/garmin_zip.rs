@@ -18,7 +18,7 @@ use ownhealth_core::{Error, Result};
 use ownhealth_ingest_structured::fhir::mark_imported;
 use ownhealth_ingest_structured::jobs::document_of_type;
 use ownhealth_ingest_structured::retract::{lock_export_of, lock_exports};
-use ownhealth_ingest_structured::wearables::METRICS;
+use ownhealth_ingest_structured::wearables::{self, METRICS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -124,6 +124,10 @@ struct Omission {
 struct Readings {
     member: String,
     fit: bool,
+    /// Readings taken through the day or night (Fitbit's HRV details), apart from the vendor's own
+    /// value for the day: `write` keeps those of a daily metric in a source of their own, so a day
+    /// never averages the details with the summary.
+    detail: bool,
     samples: Vec<Sample>,
 }
 
@@ -158,11 +162,12 @@ impl Report {
         }
     }
 
-    pub(crate) fn add_member(&mut self, member: String, samples: Vec<Sample>) {
+    pub(crate) fn add_member(&mut self, member: String, samples: Vec<Sample>, detail: bool) {
         self.files_imported += 1;
         self.readings.push(Readings {
             member,
             fit: false,
+            detail,
             samples,
         });
     }
@@ -188,7 +193,12 @@ impl Report {
             Ok(samples) if !budget.spend_readings(samples.len()) => self.omit(member, OVER_BUDGET),
             Ok(samples) => {
                 self.files_imported += 1;
-                self.readings.push(Readings { member, fit, samples });
+                self.readings.push(Readings {
+                    member,
+                    fit,
+                    detail: false,
+                    samples,
+                });
             }
             Err(reason) => self.omit(member, reason),
         }
@@ -652,6 +662,8 @@ struct Reading<M> {
 struct StoredMember {
     name: String,
     fit: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    detail: bool,
 }
 
 /// Read the readings back from a stored document (the JSON lines `prepare` wrote), grouped by member.
@@ -668,6 +680,7 @@ fn read_stored(reader: impl Read, export: &ExportSettings) -> Result<Vec<Reading
         .map(|m| Readings {
             member: m.name,
             fit: m.fit,
+            detail: m.detail,
             samples: Vec::new(),
         })
         .collect();
@@ -735,6 +748,7 @@ fn prepare(ctx: &JobContext, owner: BlobOwner, sha: &str, export: &ExportSetting
             .map(|group| StoredMember {
                 name: group.member.clone(),
                 fit: group.fit,
+                detail: group.detail,
             })
             .collect();
         serde_json::to_writer(
@@ -784,41 +798,78 @@ async fn write(
     let start = readings.iter().flat_map(|g| g.samples.iter().map(|s| s.t)).min();
     let mut primary = Vec::new();
     let mut fit = Vec::new();
+    let mut detail_readings = Vec::new();
+    let mut local_days = Vec::new();
+    let daily = wearables::daily_metrics();
+    // This export's generation: its newest reading (`Conflict::Newer`).
+    let latest = readings
+        .iter()
+        .flat_map(|g| g.samples.iter().map(|s| s.t_end.unwrap_or(s.t).max(s.t)))
+        .max()
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let conflict = Conflict::Newer {
+        flag: export.flag,
+        latest,
+    };
     for group in readings {
-        let source = if group.fit && export.fit_label.is_some() {
-            &mut fit
+        if group.fit && export.fit_label.is_some() {
+            fit.extend(group.samples);
+        } else if !group.fit && GarminMember::from_name(&group.member) == Some(GarminMember::Daily) {
+            // keyed at the local midnight of its day, so the same day can come at another instant
+            local_days.extend(group.samples);
+        } else if group.detail {
+            let (day, rest): (Vec<Sample>, Vec<Sample>) =
+                group.samples.into_iter().partition(|s| daily.iter().any(|m| m == s.metric));
+            detail_readings.extend(day);
+            primary.extend(rest);
         } else {
-            &mut primary
-        };
-        source.extend(group.samples);
+            primary.extend(group.samples);
+        }
     }
 
     let mut touched = Touched::default();
     let mut written = Written::default();
     // Keep total daily energy and energy per activity in separate sources. The daily series uses
     // one source per day, so a day with both never adds the workout calories to the whole-day total.
-    for (mut readings, label) in [(primary, export.label), (fit, export.fit_label.unwrap_or(export.label))] {
-        if readings.is_empty() {
+    // The details of a daily metric (Fitbit's HRV through the night) are a source of their own too:
+    // a day's value is the vendor's summary or the details, never their average.
+    let detail_label = format!("{} · details", export.label);
+    let mut settled = 0;
+    for (mut readings, mut days, label) in [
+        (primary, local_days, export.label),
+        (fit, Vec::new(), export.fit_label.unwrap_or(export.label)),
+        (detail_readings, Vec::new(), detail_label.as_str()),
+    ] {
+        if readings.is_empty() && days.is_empty() {
             continue;
         }
         let source = store::device_source(&mut *conn, profile, export.provider, Some(label), None, source_id).await?;
-        for reading in &mut readings {
+        for reading in readings.iter_mut().chain(days.iter_mut()) {
             reading.source = source;
         }
-        written.add(store::insert(&mut *conn, profile, Some(doc), readings, Conflict::Keep, &mut touched).await?);
+        let held = days.len();
+        let days = store::settle_local_days(&mut *conn, profile, doc, source, days, conflict, &mut touched).await?;
+        settled += held - days.len();
+        readings.extend(days);
+        written.add(store::insert(&mut *conn, profile, Some(doc), readings, conflict, &mut touched).await?);
     }
     store::rebuild(&mut *conn, profile, touched).await?;
+    let mut details = details.clone();
+    if let Some(d) = details.as_object_mut() {
+        d.insert("latest".into(), json!(latest));
+    }
     sqlx::query(
         "update document set collected_at = $2, flags = flags || jsonb_build_object($4::text, $3::jsonb) where id = $1",
     )
     .bind(doc)
     .bind(start)
-    .bind(details)
+    .bind(&details)
     .bind(export.flag)
     .execute(&mut *conn)
     .await?;
     summary.accepted = written.new;
-    summary.skipped = written.duplicate();
+    // a day a newer export holds at another instant is one this export already has
+    summary.skipped = written.duplicate() + settled as i64;
     if summary.skipped > 0 {
         summary.reasons.insert("duplicate".into(), summary.skipped);
     }

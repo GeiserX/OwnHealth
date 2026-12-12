@@ -618,7 +618,7 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
             report.omit(name, "no_readings");
             continue;
         }
-        imported.push((name, Vec::new()));
+        imported.push((name, Vec::new(), !kind.daily));
         for (minute, incoming) in member_minutes {
             match minutes.entry(minute) {
                 Entry::Vacant(slot) => {
@@ -629,7 +629,8 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
         }
         for (t, sample) in member_points {
             // Keep the existing last-ZIP-member precedence for non-heart-rate metrics.
-            match non_heart_rate.entry((sample.metric, t)) {
+            // A day's summary and a detail reading at the same instant are different readings.
+            match non_heart_rate.entry((sample.metric, kind.daily, t)) {
                 Entry::Vacant(slot) => {
                     slot.insert((index, member, sample));
                 }
@@ -650,8 +651,8 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
     for (_, member, sample) in non_heart_rate.into_values() {
         imported[member].1.push(sample);
     }
-    for (name, samples) in imported {
-        report.add_member(name, samples);
+    for (name, samples, detail) in imported {
+        report.add_member(name, samples, detail);
     }
     Ok(())
 }

@@ -1217,3 +1217,63 @@ async fn a_member_that_does_not_inflate_is_listed_and_the_other_members_import()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_day_of_hrv_is_the_summary_or_the_details_never_their_average() -> R {
+    let env = Env::new().await?;
+    let zone = profile("Europe/Madrid");
+    let (state, error, _) = upload(
+        &env,
+        &[
+            ("Takeout/Fitbit/Your Profile/Profile.csv", &zone),
+            (
+                "Takeout/Fitbit/Heart Rate Variability/Heart Rate Variability Details - 2024-07-04.csv",
+                // the second detail falls at local 02:00, midnight UTC: the instant the summary is keyed on
+                "timestamp,rmssd,coverage,low_frequency,high_frequency\n\
+                 2024-07-04T01:15:00,43.5,0.9,900.1,300.2\n2024-07-04T02:00:00,44.5,0.9,900.1,300.2\n",
+            ),
+            (
+                "Takeout/Fitbit/Heart Rate Variability/Daily Heart Rate Variability Summary - 2024-07-(4).csv",
+                "timestamp,rmssd,nremhr,entropy\n2024-07-04T00:00:00,41.2,55.1,3.1\n",
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(state, "done", "{error}");
+    let lucia = env.fam.profile("lucia");
+    // every reading is kept, the summary in a source apart from the details
+    let by_source: Vec<(String, f32)> = sqlx::query_as(
+        "select w.device, s.v from wearable_sample s join wearable_source w on w.id = s.source_id \
+         where s.profile_id = $1 and s.metric = 'hrv_rmssd' order by w.device, s.v",
+    )
+    .bind(lucia)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(
+        by_source,
+        vec![
+            ("Fitbit".into(), 41.2),
+            ("Fitbit · details".into(), 43.5),
+            ("Fitbit · details".into(), 44.5),
+        ]
+    );
+    // and the day the series shows is one source's value: 41.2 or the details' mean, never a blend
+    let day = "2024-07-04T00:00:00Z".parse::<DateTime<Utc>>()?;
+    let mut db = env.db.pool.acquire().await?;
+    let points = ownhealth_ingest_structured::wearables::points(
+        &mut db,
+        lucia,
+        "hrv_rmssd",
+        day,
+        day,
+        "day",
+        ownhealth_core::providers::Reader::WearablesPage,
+    )
+    .await?;
+    let values: Vec<f64> = points.iter().filter_map(|p| p.value).map(|v| (v * 10.0).round() / 10.0).collect();
+    assert!(
+        values == vec![41.2_f64] || values == vec![44.0],
+        "the day blends the summary and the details: {values:?}"
+    );
+    Ok(())
+}

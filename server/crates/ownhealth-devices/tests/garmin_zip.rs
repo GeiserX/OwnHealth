@@ -427,3 +427,102 @@ async fn an_archive_with_two_members_of_one_name_is_refused() -> R {
     assert!(steps(&env).await?.is_empty());
     Ok(())
 }
+
+/// A daily summary file whose days start at local midnight `offset` hours east of UTC.
+fn uds_at(offset: i64, days: &[(&str, i64)]) -> Vec<u8> {
+    let rows: Vec<String> = days
+        .iter()
+        .map(|(d, s)| {
+            let day = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").expect("fixture date");
+            let gmt = day.and_hms_opt(0, 0, 0).expect("midnight") - chrono::Duration::hours(offset);
+            format!(
+                r#"{{"calendarDate":"{d}","totalSteps":{s},"wellnessStartTimeGmt":"{}","wellnessStartTimeLocal":"{d}T00:00:00.0"}}"#,
+                gmt.format("%Y-%m-%dT%H:%M:%S.0")
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(",")).into_bytes()
+}
+
+/// Each stored day of steps by its local date, with its value, and the day rollup's total for it.
+async fn local_steps(env: &Env) -> anyhow::Result<Vec<(String, f32, Option<f32>)>> {
+    Ok(sqlx::query_as(
+        "select to_char((s.t at time zone 'UTC') + make_interval(mins => coalesce(s.tz_offset_min, 0)), 'YYYY-MM-DD'), \
+         s.v, (select r.v_sum from wearable_rollup r where r.profile_id = s.profile_id and r.metric = 'steps' \
+         and r.bucket = 'day' and r.source_id = s.source_id \
+         and r.t = date_trunc('day', (s.t at time zone 'UTC') + make_interval(mins => coalesce(s.tz_offset_min, 0))) at time zone 'UTC') \
+         from wearable_sample s where s.profile_id = $1 and s.metric = 'steps' order by s.t",
+    )
+    .bind(env.fam.profile("lucia"))
+    .fetch_all(&env.db.pool)
+    .await?)
+}
+
+async fn import(env: &Env, archive: &[u8]) -> anyhow::Result<Uuid> {
+    let (id, _) = upload(env, archive).await?;
+    Ok(result(env, id).await?["document_id"]
+        .as_str()
+        .expect("document")
+        .parse()?)
+}
+
+#[tokio::test]
+async fn a_later_export_corrects_a_day_an_earlier_one_held_unfinished() -> R {
+    let env = Env::new().await?;
+    // a snapshot taken during 4 January, then a full export two days later: the day is 8,000 steps
+    import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 2000)]))])?).await?;
+    let full = import(
+        &env,
+        &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 8000), ("2024-01-05", 7000)]))])?,
+    )
+    .await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0))
+        ]
+    );
+    // a newer export read the day at another UTC offset (the watch was set to another zone): the day
+    // is still one day, with the newer value, not two instants summed
+    let moved = import(
+        &env,
+        &zip(&[(UDS, &uds_at(2, &[("2024-01-04", 8500), ("2024-01-06", 6000)]))])?,
+    )
+    .await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8500.0, Some(8500.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0)),
+            ("2024-01-06".to_string(), 6000.0, Some(6000.0))
+        ]
+    );
+    // an older snapshot uploaded afterwards takes nothing back, at either instant
+    import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 3000)]))])?).await?;
+    assert_eq!(local_steps(&env).await?[0], ("2024-01-04".to_string(), 8500.0, Some(8500.0)));
+    // retracting the newest export brings back the full export's day, the newest left
+    let mut tx = env.db.pool.begin().await?;
+    ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, moved, "test").await?;
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(moved)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0))
+        ]
+    );
+    let owner: Uuid = sqlx::query_scalar(
+        "select document_id from wearable_sample where profile_id = $1 and metric = 'steps' order by t limit 1",
+    )
+    .bind(env.fam.profile("lucia"))
+    .fetch_one(&env.db.pool)
+    .await?;
+    assert_eq!(owner, full);
+    Ok(())
+}

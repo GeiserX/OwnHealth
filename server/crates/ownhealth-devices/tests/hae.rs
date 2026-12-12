@@ -462,11 +462,252 @@ async fn a_push_drops_points_more_than_a_day_ahead() -> R {
     let mut tx = env.db.pool.begin().await?;
     let out = hae::import_push(&mut tx, &env.blobs, &source, &body).await?;
     tx.commit().await?;
-    assert_eq!((out.seen, out.new, out.duplicate), (1, 1, 0));
+    // the three points ahead were seen and lost
+    assert_eq!((out.seen, out.new, out.duplicate), (4, 1, 0));
     assert_eq!(
         out.problems.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(),
         ["points_ahead"]
     );
     assert_eq!(out.problems[0].message, "3 points dated more than a day ahead");
+    Ok(())
+}
+
+/// The stored values of one metric, oldest first: (start, end, value).
+async fn stored(env: &Env, metric: &str) -> anyhow::Result<Vec<(String, Option<String>, f32)>> {
+    let rows: Vec<(DateTime<Utc>, Option<DateTime<Utc>>, f32)> = sqlx::query_as(
+        "select t, t_end, v from wearable_sample where profile_id = $1 and metric = $2 order by t",
+    )
+    .bind(env.fam.profile("alex"))
+    .bind(metric)
+    .fetch_all(&env.db.pool)
+    .await?;
+    let hm = |t: DateTime<Utc>| t.format("%m-%d %H:%M").to_string();
+    Ok(rows.into_iter().map(|(t, e, v)| (hm(t), e.map(hm), v)).collect())
+}
+
+/// The day rollup's total of one metric for its local day 2026-11-02.
+async fn day_total(env: &Env, metric: &str) -> anyhow::Result<Option<f32>> {
+    Ok(sqlx::query_scalar(
+        "select v_sum from wearable_rollup where profile_id = $1 and metric = $2 and bucket = 'day' \
+         and t = '2026-11-02T00:00:00Z'",
+    )
+    .bind(env.fam.profile("alex"))
+    .bind(metric)
+    .fetch_optional(&env.db.pool)
+    .await?)
+}
+
+fn steps(points: &[(&str, f64)]) -> Value {
+    let data: Vec<Value> = points
+        .iter()
+        .map(|(date, qty)| json!({"date": format!("2026-11-02 {date}:00 +0100"), "qty": qty, "source": "iPhone de Alex"}))
+        .collect();
+    json!({"data": {"metrics": [{"name": "step_count", "units": "count", "data": data}]}})
+}
+
+#[tokio::test]
+async fn a_retried_older_push_does_not_put_back_its_values() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    // the hour at 10:00 arrives open (100 steps), then closed (350); the phone then retries the first
+    // push, whose answer it lost
+    let first = steps(&[("10:00", 100.0)]);
+    import(&env, &source, &first).await?;
+    import(&env, &source, &steps(&[("10:00", 350.0)])).await?;
+    let again = import(&env, &source, &first).await?;
+    assert_eq!((again.seen, again.new, again.duplicate), (1, 0, 1), "{again:?}");
+    assert_eq!(stored(&env, "steps").await?, vec![("11-02 09:00".into(), None, 350.0)]);
+    assert_eq!(day_total(&env, "steps").await?, Some(350.0));
+    // a new push that lowers the hour is a correction, and it is taken
+    import(&env, &source, &steps(&[("10:00", 320.0)])).await?;
+    assert_eq!(stored(&env, "steps").await?, vec![("11-02 09:00".into(), None, 320.0)]);
+    assert_eq!(day_total(&env, "steps").await?, Some(320.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_hour_sent_in_halves_and_then_whole_counts_once() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    // half-hour buckets, then the phone goes back to hourly ones: the 10:30 half is part of the hour
+    import(&env, &source, &steps(&[("09:30", 30.0), ("10:00", 40.0), ("10:30", 60.0)])).await?;
+    import(&env, &source, &steps(&[("10:00", 100.0), ("11:00", 70.0)])).await?;
+    assert_eq!(
+        stored(&env, "steps").await?,
+        vec![
+            ("11-02 08:30".into(), None, 30.0),
+            ("11-02 09:00".into(), None, 100.0),
+            ("11-02 10:00".into(), None, 70.0),
+        ]
+    );
+    assert_eq!(day_total(&env, "steps").await?, Some(200.0));
+    // and back to halves: the hour becomes its two halves
+    import(&env, &source, &steps(&[("10:00", 45.0), ("10:30", 55.0)])).await?;
+    assert_eq!(day_total(&env, "steps").await?, Some(200.0));
+    // a push that lost a point of the metric holds only part of its range: nothing of it is retired
+    let lossy = json!({"data": {"metrics": [{"name": "step_count", "units": "count", "data": [
+        {"date": "2026-11-02 10:00:00 +0100", "qty": 100},
+        {"date": "2026-11-02 10:15:00 +0100"},
+        {"date": "2026-11-02 11:00:00 +0100", "qty": 70}]}]}});
+    import(&env, &source, &lossy).await?;
+    assert_eq!(
+        stored(&env, "steps").await?.len(),
+        4,
+        "the 10:30 half stays while a point of the push was lost"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_hour_with_its_end_sent_in_halves_and_then_whole_counts_once() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let energy = |points: &[(&str, &str, f64)]| {
+        let data: Vec<Value> = points
+            .iter()
+            .map(|(from, to, qty)| {
+                json!({"date": format!("2026-11-02 {from}:00 +0100"), "end": format!("2026-11-02 {to}:00 +0100"), "qty": qty})
+            })
+            .collect();
+        json!({"data": {"metrics": [{"name": "active_energy", "units": "kcal", "data": data}]}})
+    };
+    import(&env, &source, &energy(&[("10:00", "10:30", 40.0), ("10:30", "11:00", 60.0)])).await?;
+    import(&env, &source, &energy(&[("10:00", "11:00", 100.0)])).await?;
+    assert_eq!(day_total(&env, "active_energy").await?, Some(100.0));
+    // the next hour, alone, leaves this one as it is
+    import(&env, &source, &energy(&[("11:00", "12:00", 20.0)])).await?;
+    assert_eq!(day_total(&env, "active_energy").await?, Some(120.0));
+    Ok(())
+}
+
+fn night(start: &str, end: &str, hours: f64) -> Value {
+    json!({"date": "2026-11-02 00:00:00 +0100", "totalSleep": hours, "sleepStart": start, "sleepEnd": end,
+        "inBed": 0, "source": "Apple Watch de Alex"})
+}
+
+fn sleep_push(rows: Vec<Value>) -> Value {
+    json!({"data": {"metrics": [{"name": "sleep_analysis", "units": "hr", "data": rows}]}})
+}
+
+#[tokio::test]
+async fn a_night_the_watch_revised_counts_once_and_a_nap_stays() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let first = night("2026-11-01 23:00:00 +0100", "2026-11-02 07:00:00 +0100", 8.0);
+    import(&env, &source, &sleep_push(vec![first])).await?;
+    // a nap the next afternoon, in a push of its own
+    let nap = night("2026-11-02 15:00:00 +0100", "2026-11-02 15:30:00 +0100", 0.5);
+    import(&env, &source, &sleep_push(vec![nap.clone()])).await?;
+    // the watch moves the start of the night to 23:15
+    let revised = night("2026-11-01 23:15:00 +0100", "2026-11-02 07:00:00 +0100", 7.75);
+    import(&env, &source, &sleep_push(vec![revised.clone()])).await?;
+    assert_eq!(
+        stored(&env, "sleep_asleep").await?,
+        vec![
+            ("11-01 22:15".into(), Some("11-02 06:00".into()), 465.0),
+            ("11-02 14:00".into(), Some("11-02 14:30".into()), 30.0),
+        ]
+    );
+    assert_eq!(day_total(&env, "sleep_asleep").await?, Some(495.0));
+    // both edges move, and the push carries the nap too: still one night and the nap
+    let both = night("2026-11-01 23:05:00 +0100", "2026-11-02 06:50:00 +0100", 7.75);
+    import(&env, &source, &sleep_push(vec![both, nap])).await?;
+    assert_eq!(stored(&env, "sleep_asleep").await?.len(), 2);
+    assert_eq!(day_total(&env, "sleep_asleep").await?, Some(495.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sleep_stage_split_in_two_and_joined_again_counts_once() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let stage = |from: &str, to: &str, value: &str| {
+        json!({"startDate": format!("2026-11-02 {from}:00 +0100"), "endDate": format!("2026-11-02 {to}:00 +0100"), "value": value})
+    };
+    import(&env, &source, &sleep_push(vec![stage("01:00", "03:00", "Core")])).await?;
+    import(
+        &env,
+        &source,
+        &sleep_push(vec![stage("01:00", "02:00", "Core"), stage("02:00", "03:00", "Deep")]),
+    )
+    .await?;
+    assert_eq!(day_total(&env, "sleep_asleep").await?, Some(120.0));
+    // joined again: the 02:00 stage is inside the joined one, and goes
+    import(&env, &source, &sleep_push(vec![stage("01:00", "03:00", "Core")])).await?;
+    assert_eq!(
+        stored(&env, "sleep_asleep").await?,
+        vec![("11-02 00:00".into(), Some("11-02 02:00".into()), 120.0)]
+    );
+    assert_eq!(day_total(&env, "sleep_asleep").await?, Some(120.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_push_whose_points_all_fail_is_a_failed_sync_and_says_why() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let night = |extra: Value| {
+        let mut row = json!({"date": "2026-11-02 00:00:00 +0100", "sleepStart": "2026-11-01 23:00:00 +0100",
+            "sleepEnd": "2026-11-02 06:00:00 +0100", "source": "Apple Watch de Alex"});
+        row.as_object_mut()
+            .unwrap_or_else(|| panic!("row"))
+            .extend(extra.as_object().cloned().unwrap_or_default());
+        row
+    };
+    let sleep_in = |units: &str, row: Value| {
+        json!({"data": {"metrics": [{"name": "sleep_analysis", "units": units, "data": [row]}]}})
+    };
+    let run = |body: Value| {
+        let env = &env;
+        let source = &source;
+        async move {
+            let run = ownhealth_core::sources::begin_run(&mut *env.db.pool.acquire().await?, source.id, "push", None)
+                .await?;
+            let o = import(env, source, &body).await?;
+            ownhealth_core::sources::finish_run(&mut *env.db.pool.acquire().await?, run, Ok(&o)).await?;
+            let status: String = sqlx::query_scalar("select status from source_run where id = $1")
+                .bind(run)
+                .fetch_one(&env.db.pool)
+                .await?;
+            anyhow::Ok((o, status))
+        }
+    };
+    // a night without its length, and a night of 420 "hours" (minutes sent as hours): nothing arrives,
+    // and the run is an error, not a sync
+    for row in [night(json!({})), night(json!({"totalSleep": 420}))] {
+        let (o, status) = run(sleep_in("hr", row)).await?;
+        assert_eq!((o.seen, o.new, status.as_str()), (1, 0, "error"), "{o:?}");
+        assert_eq!(o.problems[0].message, "bad_point:sleep_analysis x1");
+    }
+    // the same night in minutes reads: 420 minutes
+    let (o, status) = run(sleep_in("min", night(json!({"totalSleep": 420})))).await?;
+    assert_eq!((o.new, status.as_str()), (1, "ok"), "{o:?}");
+    assert_eq!(stored(&env, "sleep_asleep").await?[0].2, 420.0);
+    // a unit of sleep we do not know
+    let (o, status) = run(sleep_in("fortnights", night(json!({"totalSleep": 1})))).await?;
+    assert_eq!((o.seen, status.as_str()), (1, "error"), "{o:?}");
+    assert_eq!(o.problems[0].message, "unit:sleep_analysis x1");
+    // Awake and a night of no sleep read, and bring nothing: an empty sync, not a failure
+    let awake = json!({"startDate": "2026-11-02 03:00:00 +0100", "endDate": "2026-11-02 03:10:00 +0100", "value": "Awake"});
+    let (o, status) = run(sleep_in("hr", awake)).await?;
+    assert_eq!((o.seen, o.problems.len(), status.as_str()), (0, 0, "ok"), "{o:?}");
+    let (o, status) = run(sleep_in("hr", night(json!({"totalSleep": 0})))).await?;
+    assert_eq!((o.seen, o.problems.len(), status.as_str()), (0, 0, "ok"), "{o:?}");
+    // a metric whose points are not a list loses that metric; the others arrive
+    let mixed = json!({"data": {"metrics": [
+        {"name": "step_count", "units": "count", "data": {"date": "2026-11-02 10:00:00 +0100", "qty": 5}},
+        {"name": "heart_rate", "units": "count/min", "data": [{"date": "2026-11-02 10:00:00 +0100", "Avg": 70}]}]}});
+    let (o, status) = run(mixed).await?;
+    assert_eq!((o.seen, o.new, status.as_str()), (2, 1, "partial"), "{o:?}");
+    // metrics that are not a list: the push does not read at all
+    let e = import(&env, &source, &json!({"data": {"metrics": {"name": "step_count"}}})).await;
+    assert!(
+        e.as_ref()
+            .is_err_and(|e| e.to_string().contains("\"data.metrics\" must be a list")),
+        "{e:?}"
+    );
+    // a valid empty push is an empty sync
+    let (o, status) = run(json!({"data": {"metrics": []}})).await?;
+    assert_eq!((o.seen, status.as_str()), (0, "ok"));
     Ok(())
 }
