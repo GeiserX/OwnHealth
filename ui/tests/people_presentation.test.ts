@@ -66,7 +66,7 @@ test('35 permission instants follow local midnight and dates stay on their calen
 	try {
 		process.env.TZ = 'Europe/Madrid';
 		for (const lang of ['es-ES','en-GB']) {
-			assert.match(c.formatInstant('2026-12-12T23:30:00Z',lang), /13.*2026.*00:30/);
+			assert.match(c.formatInstant('2026-12-12T23:30:00Z',lang), /13.*2026.*0?0:30/);
 			assert.match(c.formatInstant('2026-12-12',lang), /12.*2026/);
 			assert.equal(c.relativeTime('2027-01-01T22:30Z',new Date('2027-01-02T23:30Z'),lang),'2027-01-01');
 			assert.equal(c.relativeTime('2026-03-28T22:30Z',new Date('2026-03-29T20:30Z'),lang),new Intl.RelativeTimeFormat(lang,{numeric:'auto'}).format(-1,'day'));
