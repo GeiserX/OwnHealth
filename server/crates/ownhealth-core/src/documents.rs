@@ -316,15 +316,53 @@ fn archive_header(reader: impl Read) -> Result<bool> {
 pub const ARCHIVE_SIDECAR_TOO_LARGE: &str = "A clinical archive sidecar can hold up to 8 MiB.";
 pub const ARCHIVE_EXISTING_PDF: &str = "This PDF is already in Documents and was not staged for archive review.";
 pub const ARCHIVE_EXISTING_SIDECAR: &str = "These sidecar bytes are already stored as another kind of document.";
+pub const ARCHIVE_INVALID_SIDECAR: &str = "Use Clinical archive to upload a valid archive JSONL file.";
+pub const ARCHIVE_UNSUPPORTED_FILE: &str =
+    "Clinical archive accepts PDF, image, FHIR, C-CDA, JSONL, text, Markdown and HTML files.";
+pub const ARCHIVE_FILE_UNAVAILABLE: &str = "An archive file is unavailable on this profile.";
 
-pub fn check_archive_spool(filename: &str, path: &Path) -> Result<()> {
-    if jsonl_name(filename) {
-        let file = std::fs::File::open(path)?;
-        if file.metadata()?.len() > crate::archive::MAX_BYTES as u64 && archive_header(file)? {
-            return Err(Error::Upload(ARCHIVE_SIDECAR_TOO_LARGE.into()));
+/// Check a spooled upload with the same rules dispatch applies to the stored blob, so a file that
+/// dispatch refuses is refused before its blob is published. Ordinary uploads only need the check
+/// for JSONL names: that is the only refusal by format that applies to them here.
+pub fn check_upload_spool(filename: &str, path: &Path, archive: bool) -> Result<()> {
+    if !archive && !jsonl_name(filename) {
+        return Ok(());
+    }
+    let mut file = std::fs::File::open(path)?;
+    if jsonl_name(filename) && file.metadata()?.len() > crate::archive::MAX_BYTES as u64 && archive_header(&mut file)? {
+        return Err(Error::Upload(ARCHIVE_SIDECAR_TOO_LARGE.into()));
+    }
+    let policy = if archive {
+        IntakePolicy::Archive
+    } else {
+        IntakePolicy::Ordinary
+    };
+    upload_kind(filename, file, policy).map(|_| ())
+}
+
+/// The kind of an upload under an intake policy, or the refusal for it.
+fn upload_kind(name: &str, mut reader: impl Read + Seek, policy: IntakePolicy) -> Result<UploadKind> {
+    let reviewed = !matches!(policy, IntakePolicy::Ordinary);
+    let kind = sniff_reader(name, &mut reader)?;
+    if kind == crate::archive::FORMAT {
+        if !reviewed || !crate::archive::valid_archive(&mut reader)? {
+            return Err(Error::Upload(ARCHIVE_INVALID_SIDECAR.into()));
+        }
+        return Ok(kind);
+    }
+    if matches!(policy, IntakePolicy::Archive) {
+        if kind == "unknown"
+            && [".txt", ".md", ".html", ".htm"]
+                .iter()
+                .any(|ext| name.to_ascii_lowercase().ends_with(ext))
+        {
+            return Ok("archive_support");
+        }
+        if !matches!(kind, "pdf" | "image" | "fhir_json" | "fhir_ndjson" | "ccda") {
+            return Err(Error::Upload(ARCHIVE_UNSUPPORTED_FILE.into()));
         }
     }
-    Ok(())
+    Ok(kind)
 }
 
 pub(crate) fn sniff_reader(filename: &str, mut reader: impl Read + Seek) -> Result<UploadKind> {
@@ -957,7 +995,7 @@ pub async fn dispatch_archive_upload(
     permission: &crate::access::Permission,
     files: &[StoredFile],
 ) -> Result<Value> {
-    if !permission.can("import") || !permission.may_read_sensitive("read:records") {
+    if !crate::archive::may_intake(permission) {
         return Err(Error::access_denied(
             "insufficient_scope",
             "Clinical archive intake needs read:records and read:sensitive.",
@@ -976,7 +1014,7 @@ pub async fn dispatch_archive_upload(
         if let Some(id) = existing
             && !file_opens(conn, permission, id).await?
         {
-            return Err(Error::Upload("An archive file is unavailable on this profile.".into()));
+            return Err(Error::Upload(ARCHIVE_FILE_UNAVAILABLE.into()));
         }
     }
     dispatch_upload_with_policy(
@@ -1015,34 +1053,7 @@ pub(super) async fn dispatch_upload_with_policy(
         );
         // Off the runtime: a plain file of an older install is hashed once when it opens.
         // ZIP classification reads the central directory and the first bytes of a few XML members.
-        let kind = tokio::task::spawn_blocking(move || {
-            let mut reader = store.open_seek(owner, &sha)?;
-            let kind = sniff_reader(&name, &mut reader)?;
-            if kind == crate::archive::FORMAT {
-                if !reviewed || !crate::archive::valid_archive(&mut reader)? {
-                    return Err(Error::Upload(
-                        "Use Clinical archive to upload a valid archive JSONL file.".into(),
-                    ));
-                }
-                return Ok(kind);
-            }
-            if matches!(policy, IntakePolicy::Archive) {
-                if kind == "unknown"
-                    && [".txt", ".md", ".html", ".htm"]
-                        .iter()
-                        .any(|ext| name.to_ascii_lowercase().ends_with(ext))
-                {
-                    return Ok("archive_support");
-                }
-                if !matches!(kind, "pdf" | "image" | "fhir_json" | "fhir_ndjson" | "ccda") {
-                    return Err(Error::Upload(
-                        "Clinical archive accepts PDF, image, FHIR, C-CDA, JSONL, text, Markdown and HTML files."
-                            .into(),
-                    ));
-                }
-            }
-            Ok(kind)
-        })
+        let kind = tokio::task::spawn_blocking(move || upload_kind(&name, store.open_seek(owner, &sha)?, policy))
         .await
         .map_err(std::io::Error::other)??;
         kinds.push((f, kind));

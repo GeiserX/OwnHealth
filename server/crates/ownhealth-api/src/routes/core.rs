@@ -73,6 +73,8 @@ pub fn profile_summary(perm: &Permission, principal: &Principal, on: NaiveDate, 
         "genome_sensitive_ui": p.genome_sensitive_ui,
         "scopes": scopes,
         "break_glass": perm.break_glass,
+        // The upload route checks the same rule on the caller's own grant.
+        "archive_intake": ownhealth_core::archive::may_intake(perm),
     })
 }
 

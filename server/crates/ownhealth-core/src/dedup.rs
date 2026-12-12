@@ -464,6 +464,16 @@ impl DrawTime {
             Self::Timed(at.fixed_offset())
         }
     }
+
+    /// A saved reading's draw, read from its stored precision. A date-only reading stays a date even
+    /// when its storage instant equals a printed midnight; only an exact reading has a clock.
+    pub(crate) fn stored(at: DateTime<Utc>, precision: Option<&str>, date: Option<NaiveDate>) -> Self {
+        match precision {
+            Some("date") => Self::Date(date.unwrap_or(at.date_naive())),
+            Some("exact") => Self::Timed(at.fixed_offset()),
+            _ => Self::legacy(at),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -508,7 +518,8 @@ pub async fn match_observation(
 ) -> Result<ObservationMatch> {
     let rows = sqlx::query(
         "select o.id, o.value_num, o.value_canonical, o.unit_ucum, o.unit_canonical, o.printed_value, o.value_cmp, \
-         o.method, o.effective_at, o.printed_ref_range, o.interpretation, d.provider_name \
+         o.method, o.effective_at, o.effective_precision, o.effective_date, o.printed_ref_range, o.interpretation, \
+         d.provider_name \
          from observation o left join document d on d.id = o.document_id \
          where o.profile_id = $1 and o.alias_group = $2 and o.status in ('current', 'provisional') \
            and abs((o.effective_at at time zone 'UTC')::date - ($3 at time zone 'UTC')::date) <= 1 \
@@ -529,11 +540,7 @@ pub async fn match_observation(
     for r in &rows {
         let their_lab: Option<String> = r.try_get("provider_name")?;
         let at: DateTime<Utc> = r.try_get("effective_at")?;
-        let stored = if time_known && at == obs.effective_at {
-            DrawTime::Timed(at.fixed_offset())
-        } else {
-            DrawTime::legacy(at)
-        };
+        let stored = DrawTime::stored(at, r.try_get("effective_precision")?, r.try_get("effective_date")?);
         let timing = compare_draw(mine, stored, lab, their_lab.as_deref());
         if matches!(timing, DrawMatch::DifferentDayOrTime | DrawMatch::DifferentLab) {
             continue;

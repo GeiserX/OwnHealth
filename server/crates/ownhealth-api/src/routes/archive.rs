@@ -6,7 +6,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, lock_own_permission};
-use ownhealth_core::archive::{self, ComparisonInput, Fact, Lab, Locator, Outcome, Page, PageTarget, RecordKind};
+use std::collections::{BTreeMap, HashSet};
+
+use ownhealth_core::archive::{self, Candidate, ComparisonInput, Fact, Lab, Locator, Outcome, Page, RecordKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::observations::ObservationIn;
@@ -43,7 +45,7 @@ struct Entry {
     page: Option<i32>,
     document_id: Option<Uuid>,
     outcome: Outcome,
-    matches: Vec<Fact>,
+    matches: Vec<Candidate>,
     matches_truncated: bool,
     can_edit: bool,
     #[serde(skip)]
@@ -81,11 +83,21 @@ impl Entry {
         }
     }
 
-    fn can_link(&self, target: Uuid) -> bool {
-        !self.matches_truncated
-            && matches!(self.outcome, Outcome::Exact | Outcome::Identity | Outcome::Ambiguous)
+    /// A saved record this row may cite. A new citation also needs the complete match list.
+    fn may_cite(&self, target: Uuid) -> bool {
+        matches!(self.outcome, Outcome::Exact | Outcome::Identity | Outcome::Ambiguous)
             && self.matches.iter().any(|fact| fact.id == target && fact.exact)
     }
+
+    fn can_link(&self, target: Uuid) -> bool {
+        !self.matches_truncated && self.may_cite(target)
+    }
+}
+
+/// The rows of a preview and one summary of each saved record they show.
+struct Preview {
+    entries: Vec<Entry>,
+    facts: BTreeMap<Uuid, Fact>,
 }
 
 async fn review_document(
@@ -131,40 +143,26 @@ async fn lock_active(
     Err(Error::NotFound("Archive source is unavailable.".into()).into())
 }
 
-async fn mark_linked(conn: &mut PgConnection, entries: &mut [Entry]) -> R<()> {
-    let mut keys = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let (Some(kind), Some(document), Some(page)) = (entry.kind, entry.document_id, entry.page) else {
-            continue;
-        };
-        for fact in &entry.matches {
-            if entry.can_link(fact.id) {
-                keys.push((
-                    index,
-                    PageTarget {
-                        kind,
-                        document,
-                        page,
-                        target: fact.id,
-                    },
-                ));
-            }
-        }
-    }
-    let linked = archive::linked_pages(conn, &keys.iter().map(|(_, key)| *key).collect::<Vec<_>>()).await?;
-    for (index, key) in keys {
-        let entry = &mut entries[index];
-        if entry.outcome != Outcome::Linked && linked.contains(&key) {
-            entry.outcome = Outcome::Linked;
-            entry.matches.retain(|fact| fact.id == key.target);
-        }
-    }
+/// A row whose page already cites one of its exact matches is linked. The citation lookup runs in
+/// the comparison query for every candidate, so it does not depend on the capped match list.
+fn mark_linked(entries: &mut [Entry]) {
     for entry in entries {
+        let cited = entry
+            .matches
+            .iter()
+            .find(|fact| fact.linked && entry.may_cite(fact.id))
+            .map(|fact| fact.id);
+        if entry.outcome != Outcome::Linked
+            && let Some(target) = cited
+        {
+            entry.outcome = Outcome::Linked;
+            entry.matches.retain(|fact| fact.id == target);
+            entry.matches_truncated = false;
+        }
         if entry.outcome == Outcome::Exact && !entry.identity_confirmed {
             entry.outcome = Outcome::Identity;
         }
     }
-    Ok(())
 }
 
 async fn sidecar(
@@ -173,7 +171,7 @@ async fn sidecar(
     doc: &Doc,
     perm: &Permission,
     approving: bool,
-) -> R<Vec<Entry>> {
+) -> R<Preview> {
     let blobs = rt.blobs.clone();
     let owner = BlobOwner::Profile(perm.profile.id);
     let sha = doc.blob_sha256.clone();
@@ -230,6 +228,7 @@ async fn sidecar(
                         provider: page.provider_name.as_deref(),
                         fields: row.fields.as_ref(),
                         record_id: row.record_id,
+                        source: Some((page.id, row.source.page)),
                     });
                     entry.page = Some(row.source.page);
                     entry.document_id = Some(page.id);
@@ -244,15 +243,16 @@ async fn sidecar(
         }
         entries.push(entry);
     }
-    for (index, comparison) in indices
-        .into_iter()
-        .zip(archive::compare_many(conn, perm, &comparisons).await?)
-    {
+    let compared = archive::compare_many(conn, perm, &comparisons).await?;
+    for (index, comparison) in indices.into_iter().zip(compared.rows) {
         entries[index].outcome = comparison.outcome;
         entries[index].matches = comparison.matches;
         entries[index].matches_truncated = comparison.matches_truncated;
     }
-    Ok(entries)
+    Ok(Preview {
+        entries,
+        facts: compared.facts,
+    })
 }
 
 pub(super) fn is_sidecar(doc: &Doc) -> bool {
@@ -263,9 +263,12 @@ pub(super) fn is_sidecar(doc: &Doc) -> bool {
         == Some(true)
 }
 
-async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) -> R<Vec<Entry>> {
+async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) -> R<Preview> {
     if doc.row["flags"]["archive_source"] != true || !perm.has("read:labs") {
-        return Ok(Vec::new());
+        return Ok(Preview {
+            entries: Vec::new(),
+            facts: BTreeMap::new(),
+        });
     }
     let items: Vec<ReviewItem> = sqlx::query_as(
         "select * from review_item where document_id = $1 and profile_id = $2
@@ -310,18 +313,17 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
     }
     let comparisons: Vec<_> = candidates
         .iter()
-        .map(|(_, lab)| ComparisonInput {
+        .map(|(index, lab)| ComparisonInput {
             kind: RecordKind::Observation,
             lab: Some(lab),
             provider,
             fields: None,
             record_id: None,
+            source: entries[*index].page.map(|page| (id, page)),
         })
         .collect();
-    for ((index, _), comparison) in candidates
-        .iter()
-        .zip(archive::compare_many(conn, perm, &comparisons).await?)
-    {
+    let compared = archive::compare_many(conn, perm, &comparisons).await?;
+    for ((index, _), comparison) in candidates.iter().zip(compared.rows) {
         let entry = &mut entries[*index];
         entry.outcome = comparison.outcome;
         entry.matches = comparison.matches;
@@ -338,7 +340,10 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
             }
         }
     }
-    Ok(entries)
+    Ok(Preview {
+        entries,
+        facts: compared.facts,
+    })
 }
 
 async fn entries(
@@ -348,14 +353,20 @@ async fn entries(
     perm: &Permission,
     id: Uuid,
     approving: bool,
-) -> R<Vec<Entry>> {
-    let mut entries = if is_sidecar(doc) {
+) -> R<Preview> {
+    let mut preview = if is_sidecar(doc) {
         sidecar(conn, rt, doc, perm, approving).await?
     } else {
         pdf(conn, doc, perm, id).await?
     };
-    mark_linked(conn, &mut entries).await?;
-    for entry in &mut entries {
+    mark_linked(&mut preview.entries);
+    let shown: HashSet<Uuid> = preview
+        .entries
+        .iter()
+        .flat_map(|entry| entry.matches.iter().map(|fact| fact.id))
+        .collect();
+    preview.facts.retain(|id, _| shown.contains(id));
+    for entry in &mut preview.entries {
         if entry.matches_truncated {
             entry.reasons.push("too_many_matches".into());
         }
@@ -367,12 +378,27 @@ async fn entries(
             )
             && !entry.reasons.iter().any(|r| r == "possible_injection");
     }
-    Ok(entries)
+    Ok(preview)
 }
 
-fn version(entries: &[Entry]) -> R<String> {
-    let digest = Sha256::digest(serde_json::to_vec(entries).map_err(Error::from)?);
-    Ok(super::documents::hex(&digest))
+/// Feeds serialized JSON straight into the digest, so the version needs no second copy of the preview.
+struct DigestWriter(Sha256);
+
+impl std::io::Write for DigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn version(preview: &Preview) -> R<String> {
+    let mut digest = DigestWriter(Sha256::new());
+    serde_json::to_writer(&mut digest, &(&preview.entries, &preview.facts)).map_err(Error::from)?;
+    Ok(super::documents::hex(&digest.0.finalize()))
 }
 
 fn response(value: Value) -> Response {
@@ -402,20 +428,22 @@ async fn audit(
 async fn preview(State(rt): State<Runtime>, Caller(principal): Caller, Path(id): Path<Uuid>) -> R<Response> {
     let mut tx = rt.pool.begin().await?;
     let (doc, perm) = review_document(&mut tx, &principal, id, false).await?;
-    let entries = entries(&mut tx, &rt, &doc, &perm, id, false).await?;
-    let version = version(&entries)?;
+    let preview = entries(&mut tx, &rt, &doc, &perm, id, false).await?;
+    let version = version(&preview)?;
     audit(
         &mut tx,
         &principal,
         id,
         perm.profile.id,
         "archive_preview",
-        entries.len(),
+        preview.entries.len(),
         Vec::new(),
     )
     .await?;
     tx.commit().await?;
-    Ok(response(json!({"version": version, "rows": entries})))
+    Ok(response(
+        json!({"version": version, "rows": preview.entries, "facts": preview.facts}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -487,6 +515,26 @@ async fn edited_measurement(
     } else {
         None
     };
+    // The structured bounds follow the saved unit. The printed range stays as the source printed it.
+    if updated.alias_group != original.alias_group || updated.unit_ucum != original.unit_ucum {
+        // Outer `None`: the bound cannot be expressed in the saved unit, so both bounds are cleared.
+        let bound = |value: Option<rust_decimal::Decimal>| match (
+            value,
+            original.unit_ucum.as_deref(),
+            updated.unit_ucum.as_deref(),
+        ) {
+            (None, _, _) => Some(None),
+            (Some(value), Some(from), Some(to)) if updated.alias_group == original.alias_group => {
+                convert(value, from, to, &updated.alias_group).ok().flatten().map(Some)
+            }
+            _ => None,
+        };
+        let (low, high) = bound(original.ref_low)
+            .zip(bound(original.ref_high))
+            .unwrap_or((None, None));
+        edits.insert("ref_low".into(), json!(low.map(|value| value.to_string())));
+        edits.insert("ref_high".into(), json!(high.map(|value| value.to_string())));
+    }
     edits.insert(
         "value_canonical".into(),
         json!(value_canonical.map(|value| value.to_string())),
@@ -533,14 +581,14 @@ async fn approve(
         .ok_or_else(|| Error::NotFound("Archive review is unavailable.".into()))?;
     let mut tx = rt.pool.begin().await?;
     let (doc, perm) = review_document(&mut tx, &principal, id, true).await?;
-    let entries = entries(&mut tx, &rt, &doc, &perm, id, true).await?;
-    if version(&entries)? != decision.version {
+    let preview = entries(&mut tx, &rt, &doc, &perm, id, true).await?;
+    if version(&preview)? != decision.version {
         return Err(Error::Review("The archive preview changed. Refresh it before approving.".into()).into());
     }
     let mut n = 0;
     let mut citations = Vec::new();
     let mut src_ids = Vec::new();
-    for entry in entries {
+    for entry in preview.entries {
         let is_selected = decision.key.as_deref() == Some(entry.key.as_str());
         if let Some(edits) = &decision.edits {
             if is_selected
@@ -575,6 +623,7 @@ async fn approve(
                         provider: doc.row["provider_name"].as_str(),
                         fields: None,
                         record_id: None,
+                        source: None,
                     };
                     if archive::compare(&mut tx, &perm, input).await?.outcome != Outcome::Unmatched {
                         return Err(Error::Review("The saved records changed. Refresh the preview.".into()).into());

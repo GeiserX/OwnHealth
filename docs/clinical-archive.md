@@ -18,7 +18,7 @@ This synthetic sidecar contains one lab row and one condition. The sample checks
 {"kind":"condition","source":{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","page":2},"fields":{"text":"Dermatitis de contacto","onset":"2026-09-14"}}
 ```
 
-A lab row can also include an RFC 3339 `at` with the printed UTC offset, a `comparator` of `<`, `<=`, `>` or `>=`, and the printed `flag`. Leave `at` out for a date-only report. Use the saved analyte's `alias_group`. Matching compares the units as written. For example, mmol/L and mg/dL appear as different values. A different issuing lab or uncertain collection time needs a separate review. A single row cites one page. Repeat the row for each additional source.
+A lab row can also include an RFC 3339 `at` with the printed UTC offset, a `comparator` of `<`, `<=`, `>` or `>=`, and the printed `flag`. When you include `at`, set `date` to the calendar date in that printed offset, not the UTC date. For example, `"at":"2026-09-14T00:30:00+02:00"` needs `"date":"2026-09-14"`. Leave `at` out for a date-only report. A comparator printed in `value`, such as `<92`, counts as the row's comparator. If it differs from `comparator`, the row needs review. Dates must fall between the years 1 and 9999, and text cannot contain the NUL character. The preview skips other rows and keeps their original lines. Use the saved analyte's `alias_group`. Matching compares the units as written. For example, mmol/L and mg/dL appear as different values. A different issuing lab or uncertain collection time needs a separate review. A single row cites one page. Repeat the row for each additional source.
 
 | Record kind | Required fields | Other matching fields |
 | --- | --- | --- |

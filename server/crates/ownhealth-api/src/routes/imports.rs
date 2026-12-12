@@ -193,7 +193,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
     let archive_permission = if archive {
         let permission = ownhealth_core::access::lock_own_permission(&mut tx, principal, perm.profile.id).await?;
-        if !permission.may_read_sensitive("read:records") {
+        if !ownhealth_core::archive::may_intake(&permission) {
             return Err(Error::access_denied(
                 "insufficient_scope",
                 "Clinical archive intake needs read:records and read:sensitive.",
@@ -206,19 +206,19 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     };
     // never a refusal: a zone Postgres does not know, even by its current name, is no zone
     let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
-    if archive_permission.is_some() {
-        for file in &files {
-            let (filename, path) = (file.filename.clone(), file.path.clone());
-            let result =
-                tokio::task::spawn_blocking(move || ownhealth_core::documents::check_archive_spool(&filename, &path))
-                    .await
-                    .map_err(|error| Error::Other(error.into()))?;
-            match result {
-                Err(Error::Upload(message)) => {
-                    return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_file", message).into());
-                }
-                other => other?,
+    // The format checks dispatch applies run on the spool first, so a refused file never publishes a blob.
+    for file in &files {
+        let (filename, path, archive) = (file.filename.clone(), file.path.clone(), archive_permission.is_some());
+        let result = tokio::task::spawn_blocking(move || {
+            ownhealth_core::documents::check_upload_spool(&filename, &path, archive)
+        })
+        .await
+        .map_err(|error| Error::Other(error.into()))?;
+        match result {
+            Err(Error::Upload(message)) => {
+                return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_file", message).into());
             }
+            other => other?,
         }
     }
     let mut stored = Vec::with_capacity(files.len());

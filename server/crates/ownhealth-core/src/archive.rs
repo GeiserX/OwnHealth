@@ -1,9 +1,9 @@
 //! Review archive evidence against immutable versions of existing clinical facts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
 
-use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -21,7 +21,15 @@ pub const MIME: &str = "application/x-ndjson";
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ROWS: usize = 5000;
 const MAX_MATCH_DETAILS: usize = 10;
+/// A saved record's text in a preview summary. Comparison reads the full record.
+const SUMMARY_CHARS: usize = 200;
 const SCHEMA: &str = "ownhealth.clinical-archive/v1";
+
+/// Clinical archive intake reads the caller's own grant: break-glass access only reads.
+pub fn may_intake(perm: &Permission) -> bool {
+    let own = perm.own_only();
+    perm.has_ordinary_grant && own.can("import") && own.may_read_sensitive("read:records")
+}
 
 pub fn has_header(head: &[u8]) -> bool {
     let first = head.split(|b| *b == b'\n').next().unwrap_or_default();
@@ -209,16 +217,40 @@ pub struct Lab {
     pub numeric_value: Option<Decimal>,
 }
 
+/// Dates PostgreSQL reads back as the same calendar day. Chrono also accepts year 0 and
+/// negative years, which PostgreSQL rejects as `date` input.
+fn storable(date: NaiveDate) -> bool {
+    (1..=9999).contains(&date.year())
+}
+
+/// The comparator written in front of a printed value, such as `<` in `<92`.
+fn printed_comparator(text: &str) -> Option<&'static str> {
+    let text = text.trim_start();
+    ["<=", ">=", "<", ">"]
+        .into_iter()
+        .find(|prefix| text.starts_with(prefix))
+}
+
 impl Lab {
     fn valid(&self) -> bool {
         [&self.alias_group, &self.name, &self.value]
             .iter()
             .all(|s| !s.trim().is_empty())
             && self.at.is_none_or(|at| at.date_naive() == self.date)
+            && storable(self.date)
+            && storable(draw_time(self).utc_day())
             && self
                 .comparator
                 .as_deref()
                 .is_none_or(|cmp| ["<", "<=", ">", ">="].contains(&cmp))
+    }
+
+    /// The explicit comparator, or the one printed in the value. `Err` when the two disagree.
+    fn effective_comparator(&self) -> std::result::Result<Option<&str>, ()> {
+        match (self.comparator.as_deref(), printed_comparator(&self.value)) {
+            (Some(explicit), Some(printed)) if explicit != printed => Err(()),
+            (explicit, printed) => Ok(explicit.or(printed)),
+        }
     }
 
     pub fn from_pdf(obs: &ObservationIn, time_known: bool) -> Self {
@@ -248,8 +280,21 @@ pub struct Row {
     pub record_id: Option<Uuid>,
 }
 
+/// PostgreSQL text and JSONB cannot hold U+0000. Lookup keys reach both.
+fn holds_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(holds_nul),
+        Value::Object(map) => map.iter().any(|(key, value)| key.contains('\0') || holds_nul(value)),
+        _ => false,
+    }
+}
+
 fn parse_row(line: &str) -> std::result::Result<Row, &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "invalid_line")?;
+    if holds_nul(&value) {
+        return Err("invalid_line");
+    }
     let fields = value.as_object().ok_or("invalid_line")?;
     if fields
         .keys()
@@ -329,6 +374,7 @@ pub enum Outcome {
     Skipped,
 }
 
+/// A bounded summary of a saved record. A preview lists each one once, however many rows match it.
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct Fact {
     pub id: Uuid,
@@ -337,15 +383,48 @@ pub struct Fact {
     pub unit: Option<String>,
     pub date: Option<String>,
     pub detail: Option<String>,
-    #[sqlx(default)]
+}
+
+impl Fact {
+    fn bounded(mut self) -> Self {
+        for text in [
+            &mut self.label,
+            &mut self.value,
+            &mut self.unit,
+            &mut self.date,
+            &mut self.detail,
+        ] {
+            if let Some(value) = text
+                && value.chars().count() > SUMMARY_CHARS
+            {
+                *value = value.chars().take(SUMMARY_CHARS).chain(['…']).collect();
+            }
+        }
+        self
+    }
+}
+
+/// One saved record a row matched. `linked` says the row's source page already cites it.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Candidate {
+    pub id: Uuid,
     pub exact: bool,
+    #[serde(skip)]
+    pub linked: bool,
 }
 
 #[derive(Debug)]
 pub struct Match {
     pub outcome: Outcome,
-    pub matches: Vec<Fact>,
+    pub matches: Vec<Candidate>,
     pub matches_truncated: bool,
+}
+
+/// The result of each input, and one summary per saved record they matched.
+#[derive(Debug, Default)]
+pub struct Comparisons {
+    pub rows: Vec<Match>,
+    pub facts: BTreeMap<Uuid, Fact>,
 }
 
 fn fold(s: &str) -> String {
@@ -378,8 +457,11 @@ fn number(text: &str) -> Option<Decimal> {
 
 fn lab_value_matches(lab: &Lab, saved: &Value) -> bool {
     let field = |key: &str| saved[key].as_str();
-    let cmp = field("value_cmp");
     let value = field("printed_value").unwrap_or_default();
+    let Ok(lab_cmp) = lab.effective_comparator() else {
+        return false;
+    };
+    let cmp = field("value_cmp").or_else(|| printed_comparator(value));
     let saved_unit = field("printed_unit").or_else(|| field("unit_ucum"));
     let printed = number(&lab.value);
     if printed
@@ -403,7 +485,7 @@ fn lab_value_matches(lab: &Lab, saved: &Value) -> bool {
             .is_none_or(|(value, stored)| fold(value) == fold(stored))
     };
     same_value
-        && lab.comparator.as_deref() == cmp
+        && lab_cmp == cmp
         && lab.unit.as_deref().map(str::trim) == saved_unit.map(str::trim)
         && optional_same(lab.range.as_deref(), field("printed_ref_range"))
         && optional_same(lab.flag.as_deref(), field("printed_flag"))
@@ -417,16 +499,12 @@ fn draw_time(lab: &Lab) -> DrawTime {
 
 fn saved_draw(fields: &Value) -> Option<DrawTime> {
     let at = DateTime::parse_from_rfc3339(fields["effective_at"].as_str()?).ok()?;
-    Some(match fields["effective_precision"].as_str() {
-        Some("date") => DrawTime::Date(
-            fields["effective_date"]
-                .as_str()
-                .and_then(|date| date.parse().ok())
-                .unwrap_or(at.date_naive()),
-        ),
-        Some("exact") => DrawTime::Timed(at),
-        _ => DrawTime::legacy(at.to_utc()),
-    })
+    let date = fields["effective_date"].as_str().and_then(|date| date.parse().ok());
+    Some(DrawTime::stored(
+        at.to_utc(),
+        fields["effective_precision"].as_str(),
+        date,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -436,21 +514,27 @@ pub struct ComparisonInput<'a> {
     pub provider: Option<&'a str>,
     pub fields: Option<&'a Map<String, Value>>,
     pub record_id: Option<Uuid>,
+    /// The document and page the row cites. Saved records it already cites come first.
+    pub source: Option<(Uuid, i32)>,
 }
 
 fn classify(input: ComparisonInput<'_>, matches: &[IndexedFact]) -> Match {
     let matches_truncated = matches.len() > MAX_MATCH_DETAILS;
     let mut exact_count = 0;
-    let mut needs_decision = false;
+    let mut needs_decision = input.lab.is_some_and(|lab| lab.effective_comparator().is_err());
     let mut results = Vec::new();
     for candidate in matches.iter().take(MAX_MATCH_DETAILS) {
-        let mut fact = candidate.fact.clone();
+        let mut fact = Candidate {
+            id: candidate.fact.id,
+            exact: false,
+            linked: candidate.linked,
+        };
         if let Some(lab) = input.lab {
             let Some(stored) = saved_draw(&candidate.fields) else {
                 continue;
             };
             let draw = compare_draw(draw_time(lab), stored, input.provider, candidate.provider.as_deref());
-            let date = fact.date.as_deref().and_then(|date| date.get(..10));
+            let date = candidate.fact.date.as_deref().and_then(|date| date.get(..10));
             if draw == DrawMatch::DifferentDayOrTime && date != Some(lab.date.to_string().as_str()) {
                 continue;
             }
@@ -498,6 +582,7 @@ struct IndexedFact {
     fact: Fact,
     fields: Value,
     provider: Option<String>,
+    linked: bool,
 }
 
 /// Compare all rows of a preview with one query per record kind. SQL narrows the candidates
@@ -506,15 +591,18 @@ pub async fn compare_many(
     conn: &mut PgConnection,
     perm: &Permission,
     inputs: &[ComparisonInput<'_>],
-) -> Result<Vec<Match>> {
-    let mut results: Vec<_> = inputs
-        .iter()
-        .map(|_| Match {
-            outcome: Outcome::Skipped,
-            matches: Vec::new(),
-            matches_truncated: false,
-        })
-        .collect();
+) -> Result<Comparisons> {
+    let mut out = Comparisons {
+        rows: inputs
+            .iter()
+            .map(|_| Match {
+                outcome: Outcome::Skipped,
+                matches: Vec::new(),
+                matches_truncated: false,
+            })
+            .collect(),
+        facts: BTreeMap::new(),
+    };
     for kind in RECORD_KINDS.iter().copied().filter(|kind| perm.has(kind.scope())) {
         let mut keys = Vec::new();
         let mut key_indices = HashMap::new();
@@ -528,10 +616,13 @@ pub async fn compare_many(
                 .and_then(|fields| fields.get(kind.label_field()))
                 .and_then(Value::as_str)
                 .map(fold);
-            let key_index = *key_indices.entry((input.record_id, alias, day, date, label.clone())).or_insert_with(|| {
+            let (doc, page) = input.source.unzip();
+            let key = (input.record_id, alias, day, date, label.clone(), doc, page);
+            let key_index = *key_indices.entry(key).or_insert_with(|| {
                 let key_index = keys.len();
                 keys.push(serde_json::json!({
-                    "row_index": key_index, "id": input.record_id, "alias": alias, "day": day, "date": date, "label": label,
+                    "row_index": key_index, "id": input.record_id, "alias": alias, "day": day, "date": date,
+                    "label": label, "doc": doc, "page": page,
                 }));
                 key_index
             });
@@ -551,28 +642,44 @@ pub async fn compare_many(
                     .to_string(),
             )
         } else {
+            // Both sides go through the same normalization, so the prefilter cannot drop a label
+            // that the final comparison accepts because of leading or repeated whitespace.
             (
                 "null::text",
                 "",
-                format!(r"k.id is not null or lower(regexp_replace(btrim(c.{label}), '\s+', ' ', 'g')) = k.label"),
+                format!(
+                    r"k.id is not null or lower(btrim(regexp_replace(c.{label}, '\s+', ' ', 'g')))
+                      = lower(btrim(regexp_replace(k.label, '\s+', ' ', 'g')))"
+                ),
             )
         };
-        // Select at most one extra ID to detect overflow before loading full fact details.
+        // Select at most one extra ID to detect overflow before loading full fact details. Records the
+        // row's page already cites come first, so a long match list cannot hide an existing citation.
+        // Summary text is cut in SQL; the full record is only read for comparison.
+        let cut = SUMMARY_CHARS + 1;
         let sql = format!(
-            "select k.row_index, f.id, f.{label} as label, to_jsonb(f)->>'printed_value' as value,
-             to_jsonb(f)->>'printed_unit' as unit,
-             coalesce(to_jsonb(f)->>'effective_date', to_jsonb(f)->>'{date}') as date,
-             to_jsonb(f)->>'{detail}' as detail, to_jsonb(f) - 'fhir' as fields, {provider} as provider
-             from jsonb_to_recordset($3) as k(row_index int, id uuid, alias text, day date, date date, label text)
+            "select k.row_index, f.id, left(f.{label}::text, {cut}) as label,
+             left(to_jsonb(f)->>'printed_value', {cut}) as value,
+             left(to_jsonb(f)->>'printed_unit', {cut}) as unit,
+             left(coalesce(to_jsonb(f)->>'effective_date', to_jsonb(f)->>'{date}'), {cut}) as date,
+             left(to_jsonb(f)->>'{detail}', {cut}) as detail, to_jsonb(f) - 'fhir' as fields,
+             {provider} as provider, candidate.linked
+             from jsonb_to_recordset($3) as k(row_index int, id uuid, alias text, day date, date date, label text,
+                                              doc uuid, page int)
              cross join lateral (
-               select c.id from {table} c where c.profile_id = $1 and (k.id is null or c.id = k.id)
+               select c.id, exists (
+                 select 1 from src s where s.document_id = k.doc and s.page_no = k.page
+                 and (c.src_id = s.id or exists (select 1 from corroborated_fact cf where cf.src_id = s.id
+                   and cf.record_kind = '{table}' and cf.record_id = c.id))
+               ) as linked
+               from {table} c where c.profile_id = $1 and (k.id is null or c.id = k.id)
                  and c.status in ('current', 'provisional') and ($2 or cardinality(c.sensitivity) = 0)
                  and ({filter})
-               order by c.id limit $4
+               order by linked desc, c.id limit $4
              ) candidate
              join {table} f on f.id = candidate.id
              {join}
-             order by k.row_index, f.id",
+             order by k.row_index, candidate.linked desc, f.id",
             date = kind.date_field(),
             detail = kind.detail_field(),
             table = kind.table(),
@@ -589,14 +696,24 @@ pub async fn compare_many(
             candidates[row.row_index as usize].push(row);
         }
         for (input_index, key_index) in rows {
-            results[input_index] = classify(inputs[input_index], &candidates[key_index]);
+            let found = classify(inputs[input_index], &candidates[key_index]);
+            for candidate in &found.matches {
+                if !out.facts.contains_key(&candidate.id)
+                    && let Some(indexed) = candidates[key_index]
+                        .iter()
+                        .find(|indexed| indexed.fact.id == candidate.id)
+                {
+                    out.facts.insert(candidate.id, indexed.fact.clone().bounded());
+                }
+            }
+            out.rows[input_index] = found;
         }
     }
-    Ok(results)
+    Ok(out)
 }
 
 pub async fn compare(conn: &mut PgConnection, perm: &Permission, input: ComparisonInput<'_>) -> Result<Match> {
-    Ok(compare_many(conn, perm, &[input]).await?.remove(0))
+    Ok(compare_many(conn, perm, &[input]).await?.rows.remove(0))
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]

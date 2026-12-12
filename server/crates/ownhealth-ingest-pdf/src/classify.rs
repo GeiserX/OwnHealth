@@ -525,6 +525,10 @@ static DATE_NUM: LazyLock<Regex> =
 static DATE_WORD: LazyLock<Regex> =
     LazyLock::new(|| rx(r"\b(\d{1,2})\.?\s+([a-z]{3,10})\.?\s+(\d{4})\b|\b([a-z]{3,10})\.?\s+(\d{1,2}),\s*(\d{4})\b"));
 static TIME: LazyLock<Regex> = LazyLock::new(|| rx(r"\b([01]?\d|2[0-3])[:h]([0-5]\d)\b"));
+/// A zone printed right after a clock: `UTC+2`, `GMT -05:00`, `+0200`, `-03:00`, or a common abbreviation.
+static ZONE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"^\s*(?:(?:utc|gmt)\s*[+-]\s*(\d{1,2})(?::?(\d{2}))?|[+-](\d{2}):?(\d{2})|(cet|cest|wet|west|eet|eest|bst|est|edt|cst|cdt|mst|mdt|pst|pdt)\b)")
+});
 static AZ_RUN: LazyLock<Regex> = LazyLock::new(|| rx(r"[a-z]+"));
 static TWO_LETTERS: LazyLock<Regex> = LazyLock::new(|| rx(r"[A-Za-zÀ-ÿ]{2}"));
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| rx(r"\d"));
@@ -643,13 +647,27 @@ pub fn parse_datetime(s: &str) -> Option<NaiveDateTime> {
     datetime_with_clock(s).map(|(date, _)| date)
 }
 
+/// The importer stores a printed clock as UTC. A clock printed with another zone keeps its date but
+/// not its clock, so the reading is matched and saved as date-only and needs review.
+fn zone_not_utc(after_clock: &str) -> bool {
+    ZONE.captures(after_clock).is_some_and(|m| {
+        m.get(5).is_some()
+            || (1..=4).any(|i| m.get(i).is_some_and(|digits| digits.as_str().bytes().any(|b| b != b'0')))
+    })
+}
+
 fn datetime_with_clock(s: &str) -> Option<(NaiveDateTime, bool)> {
     let d = parse_date(s)?;
     let rest = DATE_NUM.replace_all(&fold(s), " ").into_owned();
-    let t = TIME
-        .captures(&rest)
-        .and_then(|m| NaiveTime::from_hms_opt(num(&m, 1)? as u32, num(&m, 2)? as u32, 0));
-    Some((d.and_time(t.unwrap_or(NaiveTime::MIN)), t.is_some()))
+    let clock = TIME.captures(&rest);
+    let t = clock
+        .as_ref()
+        .and_then(|m| NaiveTime::from_hms_opt(num(m, 1)? as u32, num(m, 2)? as u32, 0));
+    let zoned = clock
+        .as_ref()
+        .and_then(|m| m.get(0))
+        .is_some_and(|m| zone_not_utc(&rest[m.end()..]));
+    Some((d.and_time(t.unwrap_or(NaiveTime::MIN)), t.is_some() && !zoned))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1210,6 +1228,7 @@ mod tests {
         assert_eq!(c.patient_name.as_deref(), Some("RIVERA, ALEX"));
         assert_eq!(c.birth_date, Some(d(1979, 5, 14)));
         assert_eq!(c.collected_at, d(2026, 9, 14).and_hms_opt(8, 15, 0));
+        assert!(c.collection_clock_printed);
         assert_eq!(c.reported_at, d(2026, 9, 14).and_hms_opt(13, 40, 0));
         assert_eq!(c.sample_id.as_deref(), Some("LN-1"));
     }
@@ -2582,5 +2601,25 @@ mod tests {
     #[test]
     fn fold_strips_accents_and_ordinals() {
         assert_eq!(fold("Nº Análisis"), "no analisis");
+    }
+
+    #[test]
+    fn a_clock_printed_with_another_zone_is_not_kept_as_exact() {
+        for (printed, exact) in [
+            ("14/09/2026 00:00", true),
+            ("14/09/2026 00:00 UTC", true),
+            ("14/09/2026 00:00 +00:00", true),
+            ("14/09/2026 08:15      Nº muestra: LN-1", true),
+            ("14/09/2026 00:00 +02:00", false),
+            ("14/09/2026 00:00 +0200", false),
+            ("14/09/2026 08:15 UTC+2", false),
+            ("14/09/2026 08:15 GMT -05:00", false),
+            ("14/09/2026 08:15 CEST", false),
+        ] {
+            let (at, clock) = datetime_with_clock(printed).expect("a printed date");
+            assert_eq!(at.date(), d(2026, 9, 14), "{printed}");
+            assert_eq!(clock, exact, "{printed}");
+        }
+        assert_eq!(datetime_with_clock("14/09/2026").map(|(_, clock)| clock), Some(false));
     }
 }
