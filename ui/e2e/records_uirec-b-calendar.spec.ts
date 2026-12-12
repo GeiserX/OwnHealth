@@ -85,7 +85,7 @@ test('14, 38 a coded correction, pause and resume replace a single course', asyn
 			const section=state==='active'?page.locator('.hist'):current;
 			await section.getByRole('button',{name:/Correct/}).click();
 			const editor=section.getByRole('form');
-			await editor.getByLabel('Status',{exact:true}).selectOption(state);
+			await editor.getByRole('combobox',{name:'Status',exact:true}).selectOption(state);
 			await editor.getByLabel('Reason for the change').fill('Synthetic course change');
 			await editor.getByRole('button',{name:'Save as new version'}).click();
 			await expect(editor).toHaveCount(0);
