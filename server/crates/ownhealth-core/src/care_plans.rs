@@ -149,11 +149,7 @@ impl AppointmentIn {
             return Err(Error::Invalid("title: must not be blank".into()));
         }
         check_len("title", title, MAX_TEXT_LEN)?;
-        if let Some(ends_at) = self.ends_at
-            && ends_at < self.starts_at
-        {
-            return Err(Error::Invalid("ends_at: before starts_at".into()));
-        }
+        crate::date_range::check("appointment", Some(self.starts_at), self.ends_at)?;
         check_allowed("appointment_status", &self.appointment_status, &APPOINTMENT_STATUSES)?;
         if let Some(provider) = clean_opt_text(self.provider.as_deref()) {
             check_len("provider", &provider, MAX_TEXT_LEN)?;
@@ -209,11 +205,7 @@ impl SupplementPlanIn {
         if let Some(reason) = clean_opt_text(self.reason_text.as_deref()) {
             check_len("reason_text", &reason, MAX_TEXT_LEN)?;
         }
-        if let (Some(starts_on), Some(ends_on)) = (self.starts_on, self.ends_on)
-            && ends_on < starts_on
-        {
-            return Err(Error::Invalid("ends_on: before starts_on".into()));
-        }
+        crate::date_range::check("supplement_plan", self.starts_on, self.ends_on)?;
         clean_sensitivity(&self.sensitivity)?;
         Ok(())
     }
