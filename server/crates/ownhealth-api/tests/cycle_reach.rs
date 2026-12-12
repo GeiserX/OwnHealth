@@ -470,6 +470,29 @@ impl Findings {
     }
 }
 
+/// A body each cycle write route accepts, so its probe passes JSON extraction and reaches the
+/// access checks the oracle compares; None sends `{}` (or nothing on a read).
+fn probe_body(route: &str) -> Option<Value> {
+    let reason = "Synthetic probe reason";
+    if route.ends_with("/cycle/intervals/{interval_id}/correct") {
+        Some(json!({"start_on": "2026-01-05", "end_on": "2026-01-07", "reason": reason}))
+    } else if route.ends_with("/cycle/{entry_id}/correct") {
+        Some(
+            json!({"date": "2026-01-05", "flow": "light", "pain": null, "symptoms": [], "note": null, "reason": reason}),
+        )
+    } else if route.ends_with("/cycle/intervals/{interval_id}/retract") || route.ends_with("/cycle/{entry_id}/retract")
+    {
+        Some(json!({"reason": reason}))
+    } else {
+        None
+    }
+}
+
+/// Whether an answer is the JSON extractor's own refusal: the request never reached the route.
+fn extraction_refused(r: &Resp) -> bool {
+    r.text.contains("Failed to deserialize") || r.text.contains("Failed to parse the request body")
+}
+
 /// One request and its oracle twin: no marker in the answer, and the same answer for a missing id.
 async fn probe_rest(
     a: &App,
@@ -480,7 +503,9 @@ async fn probe_rest(
     query: &str,
     found: &mut Findings,
 ) -> R {
-    let body = (method != Method::GET && method != Method::DELETE).then(|| json!({}));
+    let valid = probe_body(route);
+    let checked = valid.is_some();
+    let body = (method != Method::GET && method != Method::DELETE).then(|| valid.unwrap_or_else(|| json!({})));
     let plain = fill(route, None);
     let r = send(a, user, method.clone(), &format!("{plain}{query}"), body.clone()).await?;
     let leaks = s.leaks(&r.text, &[], false);
@@ -494,6 +519,16 @@ async fn probe_rest(
             let missing = fill(route, Some((kind, &other)));
             let h = send(a, user, method.clone(), &format!("{hidden}{query}"), body.clone()).await?;
             let m = send(a, user, method.clone(), &format!("{missing}{query}"), body.clone()).await?;
+            if checked && (extraction_refused(&h) || extraction_refused(&m)) {
+                found.add(format!(
+                    "{method} {route}: the probe body never reached the route: {} {} / {} {}",
+                    h.status,
+                    tail(&h.text),
+                    m.status,
+                    tail(&m.text)
+                ));
+                continue;
+            }
             let leaks = s.leaks(&h.text, std::slice::from_ref(id), false);
             if !leaks.is_empty() {
                 found.add(format!("{method} {hidden}: {} shows {leaks:?}", h.status));
@@ -726,6 +761,13 @@ async fn counts_match_rows(a: &App, sam: Uuid, found: &mut Findings) -> R {
             None,
         )
         .await?;
+        // a refused page would read as zero rows and match a refused count: both must answer
+        anyhow::ensure!(
+            r.status == 200 && r.json["items"].is_array(),
+            "/audit answered {} {}",
+            r.status,
+            r.text
+        );
         rows += r.json["items"].as_array().map_or(0, Vec::len) as u64;
         match r.json["next_before"].as_i64() {
             Some(id) => before = format!("&before={id}"),
@@ -733,6 +775,12 @@ async fn counts_match_rows(a: &App, sam: Uuid, found: &mut Findings) -> R {
         }
     }
     let r = send(a, sam, Method::GET, "/audit/who?profile=lucia", None).await?;
+    anyhow::ensure!(
+        r.status == 200 && r.json["items"].is_array(),
+        "/audit/who answered {} {}",
+        r.status,
+        r.text
+    );
     let events: u64 = r.json["items"]
         .as_array()
         .into_iter()
@@ -964,4 +1012,146 @@ fn only_the_cycle_reach_reads_the_audit_log_to_show_it() {
         readers.is_empty(),
         "these read audit_event without cycle_reach::audit_rows_sql: {readers:?}"
     );
+}
+
+async fn bare_app() -> anyhow::Result<App> {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let rt = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, &format!("Rivera {}", ownhealth_core::ids::token_hex(3))).await?;
+    drop(c);
+    Ok(App {
+        _db: db,
+        _dir: dir,
+        rt,
+        family,
+    })
+}
+
+/// Take read:sensitive from `user`'s guardian grant on Lucía, keeping every other scope.
+async fn without_sensitive(a: &App, user: Uuid) -> R {
+    let mut c = a.rt.pool.acquire().await?;
+    let all: ownhealth_core::access::Scopes = ownhealth_core::access::all_scopes()
+        .into_iter()
+        .filter(|s| s != "read:sensitive")
+        .collect();
+    ownhealth_core::access::set_grant(
+        &mut c,
+        user,
+        a.family.profile("lucia"),
+        "guardian",
+        Some(&all),
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_records_only_household_owner_sees_no_cycle_call_in_the_session_report() -> R {
+    let a = bare_app().await?;
+    let alex = a.family.user("alex");
+    sqlx::query(
+        "insert into household_setting (household_id, key, value) values ($1, $2, 'true'::jsonb) \
+         on conflict (household_id, key) do update set value = 'true'::jsonb",
+    )
+    .bind(a.family.household_id)
+    .bind(ownhealth_mcp::tools::SESSION_REPORT_SETTING)
+    .execute(&a.rt.pool)
+    .await?;
+    let tok = token(&a, alex, &[a.family.profile("lucia")]).await?;
+    tool(&a, &tok, "list_profiles", json!({})).await?;
+    tool(&a, &tok, "list_cycle_entries", json!({"profile": "lucia"})).await?;
+    let tools_in = |r: &Resp| -> Vec<String> {
+        r.json["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s["tools"].as_array().cloned().unwrap_or_default())
+            .filter_map(|t| t["tool"].as_str().map(str::to_string))
+            .collect()
+    };
+    // control: while Alex reads the history, the report shows both calls
+    let r = send(&a, alex, Method::GET, "/mcp/session-report", None).await?;
+    anyhow::ensure!(r.status == 200 && r.json["enabled"] == json!(true), "{}", r.text);
+    let seen = tools_in(&r);
+    anyhow::ensure!(seen.iter().any(|t| t == "list_cycle_entries"), "{seen:?}");
+    without_sensitive(&a, alex).await?;
+    let r = send(&a, alex, Method::GET, "/mcp/session-report", None).await?;
+    anyhow::ensure!(r.status == 200 && r.json["enabled"] == json!(true), "{}", r.text);
+    let seen = tools_in(&r);
+    anyhow::ensure!(
+        seen.iter().any(|t| t == "list_profiles"),
+        "the ordinary call stays: {seen:?}"
+    );
+    anyhow::ensure!(
+        !seen.iter().any(|t| t == "list_cycle_entries"),
+        "the cycle call shows: {seen:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_an_audit_row_naming_an_item_that_cites_a_cycle_source_hides_with_it() -> R {
+    let a = bare_app().await?;
+    let s = seed(&a).await?;
+    let lucia = a.family.profile("lucia");
+    let cycle_src = s.probes["src"][0].clone();
+    let mut c = a.rt.pool.acquire().await?;
+    // a plain note proposal whose body cites a cycle source, and one whose agent only read it
+    let mut items = Vec::new();
+    for (payload, context) in [
+        (json!({"note": "Synthetic", "based_on": [cycle_src]}), None),
+        (json!({"note": "Synthetic"}), Some(vec![cycle_src.clone()])),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "insert into review_item (household_id, profile_id, kind, payload, context_src_ids) \
+             values ($1, $2, 'agent_proposal', $3, $4) returning id",
+        )
+        .bind(a.family.household_id)
+        .bind(lucia)
+        .bind(&payload)
+        .bind(&context)
+        .fetch_one(&mut *c)
+        .await?;
+        let ev = ownhealth_core::audit::AuditEvent {
+            profile_id: Some(lucia),
+            resource_type: Some("review_item".into()),
+            resource_ids: Some(vec![id.to_string()]),
+            tool: Some("GET /api/review/{id}".into()),
+            ..ownhealth_core::audit::AuditEvent::new("user", "ui", "read")
+        };
+        items.push(ownhealth_core::audit::write_audit(&mut c, &ev).await?);
+    }
+    let shown: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select x.id from {} where x.id = any($1) order by x.id",
+        ownhealth_core::cycle_reach::audit_rows_sql("x", "array[]::uuid[]")
+    )))
+    .bind(&items)
+    .fetch_all(&mut *c)
+    .await?;
+    anyhow::ensure!(shown == vec![items[1]], "{shown:?} of {items:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_the_totals_of_an_archive_with_cycle_content_follow_the_cycle_gate() -> R {
+    let a = bare_app().await?;
+    let _ = seed(&a).await?;
+    let sam = a.family.user("sam");
+    zip_text(&a, sam).await?;
+    without_sensitive(&a, sam).await?;
+    zip_text(&a, sam).await?;
+    let r = send(&a, sam, Method::GET, "/audit?profile=lucia&limit=500", None).await?;
+    anyhow::ensure!(r.status == 200, "{}", r.text);
+    let exports: Vec<&Value> = r.json["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["tool"] == "POST /api/profiles/export")
+        .collect();
+    anyhow::ensure!(exports.len() == 1, "only the cycle-free archive shows: {exports:?}");
+    Ok(())
 }

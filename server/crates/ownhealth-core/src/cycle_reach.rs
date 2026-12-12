@@ -41,6 +41,10 @@ struct IdSource {
 
 /// A proposed change to the cycle history (a review item, aliased `x`).
 const CYCLE_PROPOSAL: &str = "x.payload #>> '{draft,record_kind}' like 'cycle\\_%'";
+/// A review item (aliased `x`) that [`review_item`] hides from a reader without the cycle reach: a
+/// cycle proposal, or an item whose own fields (not the ids its agent read) name an id of the cycle
+/// history, such as a note that cites a cycle source. Rendered by [`when_sql`].
+const HIDDEN_REVIEW_ITEM: &str = "<hidden review item>";
 const UUID_RE: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 /// The shape of a src id, as `src.id`'s check states it (migration 0001).
 const SRC_RE: &str = "^src_[a-z0-9_]+$";
@@ -102,7 +106,7 @@ const ID_SOURCES: [IdSource; 10] = [
         table: "review_item",
         column: "id",
         uuid: true,
-        when: CYCLE_PROPOSAL,
+        when: HIDDEN_REVIEW_ITEM,
     },
     IdSource {
         table: "src",
@@ -136,21 +140,43 @@ pub fn can_be_id(token: &str) -> bool {
     uuid || crate::ids::is_src_id(token)
 }
 
+/// The SQL condition of an [`IdSource`] over its row `x`. A hidden review item's names the item's
+/// fields as [`review_item`] reads them (the row without the ids its agent read) and looks for an
+/// id of the cycle records, files and sources in them: the same rule as the Rust check, so an audit
+/// row that names the item hides exactly when the item does.
+fn when_sql(source: &IdSource) -> String {
+    if source.when != HIDDEN_REVIEW_ITEM {
+        return source.when.to_string();
+    }
+    format!(
+        "({CYCLE_PROPOSAL}) or exists (select 1 from regexp_split_to_table(\
+         (to_jsonb(x) - 'context_documents' - 'context_src_ids')::text, '{TOKEN_SPLIT}') as b(t) where {})",
+        names_sql("b.t", false)
+    )
+}
+
 /// SQL boolean: the token `t` (a text expression) is an id of the cycle history. Each test is an
 /// index lookup; the `case` sends a UUID to the UUID columns, a src id to the text ones, and any
 /// other token nowhere ([`can_be_id`]).
 fn names_cycle_sql(t: &str) -> String {
+    names_sql(t, true)
+}
+
+/// [`names_cycle_sql`]; without `review_items`, only the cycle records, files and sources, which
+/// the test of a review item's own fields looks for (an item never hides through another item).
+fn names_sql(t: &str, review_items: bool) -> String {
     let probe = |uuid: bool| {
         ID_SOURCES
             .iter()
             .filter(|s| s.uuid == uuid)
+            .filter(|s| review_items || s.table != "review_item" && !s.when.contains("review_item"))
             .map(|s| {
                 let value = if uuid { format!("{t}::uuid") } else { t.to_string() };
                 format!(
                     "exists (select 1 from {table} x where x.{column} = {value} and ({when}))",
                     table = s.table,
                     column = s.column,
-                    when = s.when
+                    when = when_sql(s)
                 )
             })
             .collect::<Vec<_>>()
@@ -176,9 +202,14 @@ fn array_names_cycle_sql(arr: &str) -> String {
 /// daily log's own routes (`private_records`, resource type `cycle_entry`), and the MCP cycle tools.
 pub const CYCLE_AUDIT_TOOLS: [&str; 3] = ["cycle", "list_cycle_entries", "get_cycle_history"];
 
+/// The argument an audit row carries when its totals (rows, bytes, files) count cycle content, such as
+/// a profile archive that holds the cycle history: those totals are a trace of it too.
+pub const CYCLE_CONTENT_ARG: &str = "cycle_history=included";
+
 /// SQL boolean: the audit row `e` (a table alias) is a trace of the cycle history. It reads what the
-/// writer stored: a `cycle_*` resource type, a cycle tool, a `record_kind=cycle_*` argument, or an id
-/// of the cycle history anywhere in its resource ids, src ids or arguments. So it holds for rows
+/// writer stored: a `cycle_*` resource type, a cycle tool, a `record_kind=cycle_*` argument, the
+/// [`CYCLE_CONTENT_ARG`] mark, or an id of the cycle history anywhere in its resource ids, src ids or
+/// arguments. So it holds for rows
 /// written before it, by any writer, and the append-only log is never updated. A row with none of
 /// these set is no trace: the test is never NULL.
 fn audit_trace_sql(e: &str) -> String {
@@ -186,6 +217,7 @@ fn audit_trace_sql(e: &str) -> String {
     format!(
         "coalesce(({e}.resource_type like 'cycle\\_%' or {e}.tool in ('{tools}') \
          or {e}.args_summary ~ '(^| )record_kind=cycle_' \
+         or {e}.args_summary ~ '(^|[ ;]){CYCLE_CONTENT_ARG}($|[ ;])' \
          or {ids}), false)",
         ids = array_names_cycle_sql(&format!(
             "array_cat(array_cat({e}.resource_ids, {e}.src_ids), array[{e}.args_summary])"
@@ -201,6 +233,22 @@ pub fn audit_rows_sql(alias: &str, readers: &str) -> String {
         "(select * from audit_event shown where shown.profile_id = any({readers}) or not {}) {alias}",
         audit_trace_sql("shown")
     )
+}
+
+/// Whether an archive of `profile_id` written with the cycle reach holds cycle content: a record, a
+/// file, a source or a proposal of the cycle history, or an audit row that traces it.
+pub async fn profile_has_cycle_content(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
+    let ids = ProfileIds::hidden(&mut *conn, profile_id, false).await?;
+    if !ids.ids.is_empty() {
+        return Ok(true);
+    }
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select exists (select 1 from audit_event e where e.profile_id = $1 and {})",
+        audit_trace_sql("e")
+    )))
+    .bind(profile_id)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// The profiles among `perms` where the caller's own grant reads the cycle history: the ones whose
@@ -383,7 +431,7 @@ impl ProfileIds {
                     "select x.{column}::text from {table} x where x.profile_id = $1 and ({when})",
                     table = s.table,
                     column = s.column,
-                    when = s.when
+                    when = when_sql(s)
                 )
             })
             .collect::<Vec<_>>()

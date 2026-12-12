@@ -8,7 +8,7 @@
 	import { entryBody, entryIsEmpty, painIsValid } from './cycle';
 
 	let {
-		profile, date, row, retracting, catalogue, onsaved, oncancel
+		profile, date, row, retracting, catalogue, onsaved, onstale, oncancel
 	}: {
 		profile: string;
 		date: string;
@@ -16,6 +16,8 @@
 		retracting: boolean;
 		catalogue: readonly string[];
 		onsaved: () => void;
+		/** The entry changed or the day was taken meanwhile (409): the page reloads and closes this editor. */
+		onstale: () => void;
 		oncancel: () => void;
 	} = $props();
 
@@ -67,7 +69,8 @@
 			else await saveEntry(profile, body, row?.id, row ? reason.trim() : undefined);
 			onsaved();
 		} catch (err) {
-			error = err instanceof ApiError && err.status === 409 ? t('cp_stale') : errText(err);
+			if (err instanceof ApiError && err.status === 409) onstale();
+			else error = errText(err);
 		} finally {
 			busy = false;
 		}

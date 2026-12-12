@@ -33,7 +33,8 @@
 		return t(key) !== key ? t(key) : p.message;
 	}
 
-	async function preview(name: string, text: string) {
+	/** Loads a preview of the file; false when it failed (its error is then on screen). */
+	async function preview(name: string, text: string): Promise<boolean> {
 		busy = true;
 		error = null;
 		outcome = null;
@@ -41,8 +42,10 @@
 		choices = {};
 		try {
 			plan = await previewImport(profile, text, name);
+			return true;
 		} catch (err) {
 			error = failText(err);
+			return false;
 		} finally {
 			busy = false;
 		}
@@ -91,9 +94,8 @@
 			onimported();
 		} catch (err) {
 			if (err instanceof ApiError && err.code === 'stale_preview') {
-				error = t('cy_import_stale');
-				await preview(f.name, f.text);
-				error = t('cy_import_stale');
+				// Only a new preview may claim one is shown; a failed one keeps its own error.
+				if (await preview(f.name, f.text)) error = t('cy_import_stale');
 			} else error = failText(err);
 		} finally {
 			busy = false;

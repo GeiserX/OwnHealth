@@ -482,6 +482,44 @@ fn start_cursor_key(row: &Value) -> Value {
     json!([row["fields"]["start_on"], row["id"]])
 }
 
+/// How many derived cycles of each kind (`logged_cycles`, `period_cycles`) one answer names, newest
+/// first: with the page of periods they fit the answer's token budget. The totals are always given;
+/// a narrower `from`..`to` reaches the older cycles.
+pub const CYCLES_SHOWN: usize = 6;
+/// How many daily entries one logged cycle names by handle. Its counts cover every day;
+/// `list_cycle_entries` over the cycle's dates lists them all.
+pub const CYCLE_ENTRIES_SHOWN: usize = 3;
+
+/// The newest `n` of `items` (oldest first), and how many older ones were left out.
+fn newest<T>(mut items: Vec<T>, n: usize) -> (Vec<T>, usize) {
+    let left_out = items.len().saturating_sub(n);
+    items.drain(..left_out);
+    (items, left_out)
+}
+
+/// The stored IDs behind every record handle a history answer returns: its periods and the days and
+/// periods its derived cycles cite, as `handles` maps them. The audit row names these, and no ID
+/// the answer left out.
+pub fn history_returned_ids(data: &Value, handles: &[(String, Uuid)]) -> Vec<String> {
+    let mut shown: Vec<&str> = Vec::new();
+    for row in data["periods"].as_array().into_iter().flatten() {
+        shown.extend(row["id"].as_str());
+    }
+    for (list, field) in [("logged_cycles", "entry_ids"), ("period_cycles", "interval_ids")] {
+        for cycle in data[list].as_array().into_iter().flatten() {
+            shown.extend(cycle[field].as_array().into_iter().flatten().filter_map(Value::as_str));
+        }
+    }
+    let mut ids: Vec<String> = handles
+        .iter()
+        .filter(|(handle, _)| shown.contains(&handle.as_str()))
+        .map(|(_, id)| id.to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     require_read(call.perm()?)?;
     let (from, to) = date_range(call)?;
@@ -555,7 +593,16 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
     let (mut periods, _) = visible_record_rows(call, periods).await?;
     let more = page(call, &mut periods, start_cursor_key)?;
-    let audit = audit_handles(&periods, &backing);
+    let mut audit = audit_handles(&periods, &backing);
+    // Only the periods page with the cursor: the derived cycles are bounded instead, newest first,
+    // with their totals, so the answer fits its budget whatever the history holds.
+    let (period_cycles, period_cycles_left_out) = newest(period_cycles, CYCLES_SHOWN);
+    let (logged_cycles, logged_cycles_left_out) = newest(logged_cycles, CYCLES_SHOWN);
+    let mut handle = |kind: &str, id: Uuid| {
+        let h = v2::record_handle(&secret, call.principal, kind, id);
+        audit.push((h.clone(), id));
+        h
+    };
     // Derived cycles name their periods by handle, never by stored ID.
     let period_cycles: Vec<Value> = period_cycles
         .iter()
@@ -564,13 +611,14 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             v["interval_ids"] = json!(
                 c.interval_ids
                     .iter()
-                    .map(|id| v2::record_handle(&secret, call.principal, INTERVAL, *id))
+                    .map(|id| handle(INTERVAL, *id))
                     .collect::<Vec<_>>()
             );
             v
         })
         .collect();
-    // ... and days by handle too: a pseudonymous token never sees a stored ID.
+    // ... and days by handle too: a pseudonymous token never sees a stored ID. A long cycle names
+    // its first days only; its counts cover all of them.
     let logged_cycles: Vec<Value> = logged_cycles
         .iter()
         .map(|c| {
@@ -578,9 +626,14 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             v["entry_ids"] = json!(
                 c.entry_ids
                     .iter()
-                    .map(|id| v2::record_handle(&secret, call.principal, ENTRY, *id))
+                    .take(CYCLE_ENTRIES_SHOWN)
+                    .map(|id| handle(ENTRY, *id))
                     .collect::<Vec<_>>()
             );
+            let more = c.entry_ids.len().saturating_sub(CYCLE_ENTRIES_SHOWN);
+            if more > 0 {
+                v["entry_ids_more"] = json!(more);
+            }
             v
         })
         .collect();
@@ -589,9 +642,27 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         ("to".into(), json!(to)),
         ("periods".into(), json!(periods)),
         ("period_cycles".into(), json!(period_cycles)),
+        (
+            "period_cycles_total".into(),
+            json!(period_cycles.len() + period_cycles_left_out),
+        ),
         ("logged_cycles".into(), json!(logged_cycles)),
+        (
+            "logged_cycles_total".into(),
+            json!(logged_cycles.len() + logged_cycles_left_out),
+        ),
         ("coverage".into(), json!(coverage)),
     ]));
+    if period_cycles_left_out + logged_cycles_left_out > 0 {
+        answer.limitations.push(json!(format!(
+            "Only the newest {CYCLES_SHOWN} cycles of each kind are listed; narrow from and to for older ones."
+        )));
+    }
+    if logged_cycles.iter().any(|c| c.get("entry_ids_more").is_some()) {
+        answer.limitations.push(json!(format!(
+            "A logged cycle names its first {CYCLE_ENTRIES_SHOWN} days; list_cycle_entries over its dates lists every day."
+        )));
+    }
     answer.pageable = Some("periods");
     answer.keyset = Some(Keyset {
         more,
@@ -624,13 +695,35 @@ fn unknown_target() -> Fail {
     .into()
 }
 
-/// The stored row a draft targets, by handle, if the proposer can see it.
+/// The stored row a draft targets, by handle, if the proposer can see it, current and at the version
+/// the draft names: a new submission and an approval change only what the agent saw.
 async fn target_id(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
     kind: &str,
 ) -> ToolResult<Option<Uuid>> {
+    let Some((id, status)) = visible_target(conn, ctx, draft, kind).await? else {
+        return Ok(None);
+    };
+    let Some(target) = &draft.target else { return Ok(None) };
+    if status != "current"
+        || target.version != v2::record_version(&ctx.runtime.settings.secret_key, ctx.principal, kind, id)
+    {
+        return Err(v2::stale_version().into());
+    }
+    Ok(Some(id))
+}
+
+/// The stored row a draft targets and its status, by handle, if the proposer can see it, in any
+/// lifecycle state. The grant check before a receipt replay stops here: an identical retry after
+/// approval gets its receipt, though the target it changed is no longer current.
+async fn visible_target(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+    kind: &str,
+) -> ToolResult<Option<(Uuid, String)>> {
     let Some(target) = &draft.target else { return Ok(None) };
     let table = if kind == ENTRY { ENTRY } else { INTERVAL };
     let id = if ctx.principal.identity_mode == "full" {
@@ -658,12 +751,7 @@ async fn target_id(
     {
         return Err(unknown_target());
     }
-    if status != "current"
-        || target.version != v2::record_version(&ctx.runtime.settings.secret_key, ctx.principal, kind, id)
-    {
-        return Err(v2::stale_version().into());
-    }
-    Ok(Some(id))
+    Ok(Some((id, status)))
 }
 
 fn no_fields(draft: &ChangeDraft) -> bool {
@@ -751,7 +839,7 @@ pub static ENTRY_DOMAIN: ChangeDomain = ChangeDomain {
     authorize: |conn, ctx, draft| {
         Box::pin(async move {
             authorize(ctx)?;
-            target_id(conn, ctx, draft, ENTRY).await?;
+            visible_target(conn, ctx, draft, ENTRY).await?;
             Ok(())
         })
     },
@@ -880,7 +968,11 @@ async fn prepare_entry(
     };
     let note = match model.get("note") {
         None | Some(Value::Null) => None,
-        Some(Value::String(n)) if n.chars().count() <= CYCLE_NOTE_MAX_CHARS && !n.contains('\0') => Some(n.clone()),
+        // As the writer stores it: trimmed, and no note when only spaces are left, so the review
+        // card shows what approval stores.
+        Some(Value::String(n)) if n.chars().count() <= CYCLE_NOTE_MAX_CHARS && !n.contains('\0') => {
+            Some(n.trim().to_string()).filter(|n| !n.is_empty())
+        }
         _ => {
             return Err(field_error(
                 "note",
@@ -888,7 +980,7 @@ async fn prepare_entry(
             ));
         }
     };
-    if flow.is_none() && pain.is_none() && symptoms.is_empty() && note.as_deref().is_none_or(|n| n.trim().is_empty()) {
+    if flow.is_none() && pain.is_none() && symptoms.is_empty() && note.is_none() {
         return Err(field_error("fields", "at least one of flow, pain, symptoms or note"));
     }
     // One current entry per day: an add or a move onto a logged day is a correction of that day.
@@ -990,7 +1082,7 @@ pub static INTERVAL_DOMAIN: ChangeDomain = ChangeDomain {
     authorize: |conn, ctx, draft| {
         Box::pin(async move {
             authorize(ctx)?;
-            target_id(conn, ctx, draft, INTERVAL).await?;
+            visible_target(conn, ctx, draft, INTERVAL).await?;
             Ok(())
         })
     },

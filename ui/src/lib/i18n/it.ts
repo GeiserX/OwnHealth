@@ -102,6 +102,7 @@ export const it: Table = {
 	cy_pr_extra_cells: "Questa riga ha più celle di quante ne nomini l'intestazione. Metti tra virgolette il valore che contiene il separatore.",
 	cy_pr_bad_quotes: "Una virgoletta in questa riga è fuori posto. Metti l'intera cella tra virgolette e raddoppia le virgolette interne.",
 	cy_pr_item_date_taken: "Questo elemento è salvato in un'altra data e la nuova data ha già un altro giorno. Correggi prima quel giorno.",
+	cy_pr_duplicate_item_id: "Un’altra riga del file ha lo stesso item_id. Ogni elemento può comparire una volta come giorno e una volta come periodo.",
 	cy_pr_item_retracted: "Questa voce è stata ritirata. Una vecchia esportazione non può ripristinarla.",
 	err_cycle_wrong_profile: "Questo file non si può spostare in un altro profilo. In Ciclo, correggi le voci sostituite, poi ritira il file e importalo nel profilo corretto.",
 	err_cycle_replaced_day: "Questo file ha sostituito la voce del giorno {date}. Correggila in Ciclo prima di ritirare il file.",

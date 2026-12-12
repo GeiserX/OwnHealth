@@ -894,6 +894,17 @@ pub async fn execute(
     }
 }
 
+/// The rule a value broke, from the schema alone: its keyword and the schema's value for it, such as
+/// `maximum 10` or `enum ["light", ...]`. Never the refused value.
+fn schema_rule(spec: &ToolSpec, e: &jsonschema::ValidationError<'_>) -> String {
+    let keyword = e.kind().keyword();
+    let schema = (spec.input_schema)();
+    match schema.pointer(e.schema_path().as_str()) {
+        Some(rule) => format!("must satisfy {keyword} {rule}"),
+        None => format!("must satisfy the schema's {keyword} rule"),
+    }
+}
+
 fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
     let v2 = spec.is_v2();
     if let Some(v) = VALIDATORS.get(spec.name) {
@@ -902,7 +913,8 @@ fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
             if v2 {
                 // The field the schema refused (the last named step of its path, e.g. `pain` in
                 // `changes/0/fields/pain`) and the schema's own rule for it (a range, an enum), so
-                // the caller can fix it. The rule names the caller's own value, never stored data.
+                // the caller can fix it. The rule is read from the schema, never from the value the
+                // caller sent: an agent-written string is never echoed back unwrapped.
                 let field = e
                     .instance_path()
                     .as_str()
@@ -916,7 +928,7 @@ fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
                 return Err(ToolError::fix(
                     v2_contract::BAD_INPUT,
                     format!("{field} is invalid."),
-                    format!("{field}: {}", chars(&e.to_string(), 200)),
+                    format!("{field}: {}", chars(&schema_rule(spec, &e), 200)),
                 )
                 .with("field", json!(field))
                 .into());
@@ -1260,8 +1272,9 @@ async fn run(
         e.resource_type = Some("cycle_entry".into());
         e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
     } else if spec.name == cycle::HISTORY_SPEC.name {
-        e.resource_type = Some("cycle_interval".into());
-        e.resource_ids = Some(v2_contract::returned_ids(&data, "periods", "id", &audit_record_handles));
+        // the periods and every day or period a derived cycle cites, as the REST history names them
+        e.resource_type = Some("cycle_history".into());
+        e.resource_ids = Some(cycle::history_returned_ids(&data, &audit_record_handles));
     } else if let Some((kind, ids)) = audit_resources {
         e.resource_type = Some(kind.into());
         e.resource_ids = Some(ids);

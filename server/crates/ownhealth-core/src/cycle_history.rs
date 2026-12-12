@@ -21,7 +21,7 @@ use crate::access::Permission;
 use crate::error::{Error, Result};
 use crate::notes::{validate_reason, validate_sensitivity};
 use crate::private_records::{
-    CycleEntryRow, CycleListFilter, DerivedCycle, derive_cycles, list_cycle_entries, validate_postgres_date,
+    CycleEntryRow, CycleListFilter, DerivedCycle, derive_cycles, list_cycle_entries, validate_cycle_date,
 };
 use crate::provenance::{SrcRef, ensure_src};
 
@@ -134,9 +134,7 @@ pub fn span_end(start_on: NaiveDate, start_precision: &str, end_on: Option<Naive
     }
     let last = match start_precision {
         "year" => NaiveDate::from_ymd_opt(start_on.year(), 12, 31),
-        "month" => NaiveDate::from_ymd_opt(start_on.year(), start_on.month(), 1)
-            .and_then(|first| first.checked_add_months(chrono::Months::new(1)))
-            .and_then(|next| next.pred_opt()),
+        "month" => Some(last_of_month(start_on)),
         _ => None,
     };
     last.unwrap_or(start_on)
@@ -157,15 +155,20 @@ fn one_of(field: &str, value: &str, allowed: &[&str]) -> Result<String> {
     )))
 }
 
+/// The last day of `date`'s month, found within the month: December needs no following January.
+fn last_of_month(date: NaiveDate) -> NaiveDate {
+    (28..=31).rev().find_map(|day| date.with_day(day)).unwrap_or(date)
+}
+
 fn last_day_of_month(date: NaiveDate) -> bool {
-    (date + Duration::days(1)).day() == 1
+    date == last_of_month(date)
 }
 
 /// The checks every writer runs: precisions, the bounds a coarse precision stores, order and span.
 pub fn validate_interval(input: &CycleIntervalIn) -> Result<ValidInterval> {
-    validate_postgres_date("start_on", input.start_on)?;
+    validate_cycle_date("start_on", input.start_on)?;
     if let Some(end) = input.end_on {
-        validate_postgres_date("end_on", end)?;
+        validate_cycle_date("end_on", end)?;
     }
     let start_precision = one_of(
         "start_precision",
@@ -326,6 +329,11 @@ pub async fn list_intervals(
     perm: &Permission,
     filter: &CycleListFilter,
 ) -> Result<Vec<CycleIntervalRow>> {
+    if let (Some(from), Some(to)) = (filter.from, filter.to)
+        && from > to
+    {
+        return Err(Error::Invalid("from must be on or before to.".into()));
+    }
     require_sensitive_read(perm)?;
     let sql = format!(
         "select {INTERVAL_COLS} from cycle_interval \
@@ -703,12 +711,11 @@ pub fn day_coverage(
         let Some((start, end)) = interval.exact_days() else {
             continue;
         };
-        let mut day = start.max(from);
-        while day <= end.min(to) {
+        // `iter_days` stops at the last day of the calendar instead of stepping past it.
+        for day in start.max(from).iter_days().take_while(|d| *d <= end.min(to)) {
             if !logged.contains(&day) {
                 in_period.insert(day);
             }
-            day += Duration::days(1);
         }
     }
     let days = (to - from).num_days() + 1;
@@ -855,6 +862,31 @@ mod tests {
             supersedes: None,
             superseded_at: None,
             sensitivity: vec!["reproductive".into()],
+        }
+    }
+
+    #[test]
+    fn cycle_dates_stay_within_years_1_to_9999() {
+        // The last representable month: the span and the month-end check stay inside it, no panic.
+        assert_eq!(span_end(d("+262142-12-01"), "month", None), NaiveDate::MAX);
+        assert!(last_day_of_month(NaiveDate::MAX));
+        assert!(!last_day_of_month(d("+262142-12-30")));
+        let last = row("+262142-12-31", Some("+262142-12-31"), "day");
+        let c = day_coverage(NaiveDate::MAX, NaiveDate::MAX, &[], std::slice::from_ref(&last));
+        assert_eq!((c.days, c.in_period_only), (1, 1));
+        // A writer stores only what the CSV can carry back: four-digit years from 1.
+        let mut december = input("9999-12-01", Some("9999-12-31"));
+        december.start_precision = Some("month".into());
+        december.end_precision = Some("month".into());
+        assert!(validate_interval(&december).is_ok());
+        for (start, end) in [
+            ("+10000-01-01", None),
+            ("9999-12-31", Some("+10000-01-02")),
+            ("0000-12-31", None),
+            ("+262142-12-01", Some("+262142-12-31")),
+        ] {
+            let err = validate_interval(&input(start, end)).unwrap_err().to_string();
+            assert!(err.contains("0001-01-01 to 9999-12-31"), "{start}: {err}");
         }
     }
 

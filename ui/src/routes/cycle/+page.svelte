@@ -17,10 +17,16 @@
 	const readable = $derived(!!profile && profile.scopes.includes('read:records') && profile.scopes.includes('read:sensitive') && !profile.break_glass);
 	const canWrite = $derived(readable && profile?.role !== 'viewer' && app.me?.auth.kind !== 'token');
 	const locale = $derived(intlLocale(i18n.lang));
-	const today = iso(new Date(Date.now() - new Date().getTimezoneOffset() * 60_000));
+	const localToday = () => iso(new Date(Date.now() - new Date().getTimezoneOffset() * 60_000));
+	const opened = localToday();
+	// The local date moves at midnight and while the tab sleeps: it is read again then (below), so the
+	// calendar, the 'log a day' button and the history's as_of follow it.
+	let today = $state(opened);
 
-	let month = $state(today.slice(0, 7));
-	let selected = $state(today);
+	let month = $state(opened.slice(0, 7));
+	let selected = $state(opened);
+	// Set when a save found the record changed by someone else: the editor closes and the day reloads.
+	let staleNote = $state(false);
 	let entryEditor = $state<{ row: CycleEntry | null; retracting?: boolean } | null>(null);
 	let periodEditor = $state<{ row: CyclePeriod | null; retracting?: boolean } | null>(null);
 
@@ -66,7 +72,32 @@
 	});
 
 	$effect(() => {
+		void today;
 		if (readable) void loadMonth();
+	});
+
+	function refreshToday() {
+		const now = localToday();
+		if (now !== today) today = now;
+	}
+
+	$effect(() => {
+		let timer: ReturnType<typeof setTimeout>;
+		const arm = () => {
+			const next = new Date();
+			next.setHours(24, 0, 1, 0);
+			timer = setTimeout(() => {
+				refreshToday();
+				arm();
+			}, next.getTime() - Date.now());
+		};
+		arm();
+		const visible = () => document.visibilityState === 'visible' && refreshToday();
+		document.addEventListener('visibilitychange', visible);
+		return () => {
+			clearTimeout(timer);
+			document.removeEventListener('visibilitychange', visible);
+		};
 	});
 	$effect(() => {
 		if (readable) void loadPeriods();
@@ -75,18 +106,28 @@
 	function go(by: number) {
 		({ month, selected } = stepMonth(month, by, today));
 		entryEditor = null;
+		staleNote = false;
 	}
 
 	function pick(day: string) {
 		selected = day;
 		entryEditor = null;
+		staleNote = false;
 	}
 
 	function saved() {
 		entryEditor = null;
 		periodEditor = null;
+		staleNote = false;
 		void loadMonth();
 		void loadPeriods();
+	}
+
+	/** A save refused because the entry changed meanwhile: close the editor on the old version and reload. */
+	function staleEntry() {
+		entryEditor = null;
+		staleNote = true;
+		void loadMonth();
 	}
 
 	/** Arrow keys move the selection by a day or a week, across months too. */
@@ -98,6 +139,7 @@
 		if (next.slice(0, 7) !== month) month = next.slice(0, 7);
 		selected = next;
 		entryEditor = null;
+		staleNote = false;
 		requestAnimationFrame(() => document.getElementById('cy-day-' + next)?.focus());
 	}
 
@@ -193,6 +235,7 @@
 			<section class="card" aria-labelledby="cy-day">
 				<h2 id="cy-day">{dayLong.format(parseIso(selected))}</h2>
 				<p class="dim">{stateLabel(selected)}</p>
+				{#if staleNote}<div class="p2err" role="status">{t('cp_stale')}</div>{/if}
 				{#if entryEditor}
 					{#key entryEditor}
 						<EntryForm
@@ -202,6 +245,7 @@
 							retracting={entryEditor.retracting ?? false}
 							{catalogue}
 							onsaved={saved}
+							onstale={staleEntry}
 							oncancel={() => (entryEditor = null)}
 						/>
 					{/key}

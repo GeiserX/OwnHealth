@@ -195,3 +195,31 @@ test('the download link lets the server name the file, so a split export keeps i
 	assert.match(link, /\sdownload(?=[\s>])/, 'it downloads');
 	assert.doesNotMatch(link, /download=/, 'with no fixed file name');
 });
+
+const cycleSource = (file: string) => readFileSync(new URL('../src/routes/cycle/' + file, import.meta.url), 'utf8');
+
+test('a refused import says a new preview is shown only when that preview loaded', () => {
+	const source = cycleSource('CycleImport.svelte');
+	assert.match(source, /async function preview\([^)]*\): Promise<boolean>/, 'the preview reports whether it loaded');
+	assert.match(source, /if \(await preview\(f\.name, f\.text\)\) error = t\('cy_import_stale'\)/);
+	assert.equal(source.match(/cy_import_stale/g)?.length, 1, 'no other path claims a new preview');
+});
+
+test('a day saved over a newer version closes the editor and reloads the month', () => {
+	const form = cycleSource('EntryForm.svelte');
+	assert.match(form, /status === 409\) onstale\(\)/, 'a 409 goes to the page');
+	assert.doesNotMatch(form, /cp_stale/, 'the form never claims a refresh it did not do');
+	const page = cycleSource('+page.svelte');
+	const stale = page.match(/function staleEntry\(\) \{[^}]*\}/)?.[0] ?? '';
+	assert.match(stale, /entryEditor = null/);
+	assert.match(stale, /loadMonth\(\)/);
+	assert.match(page, /onstale=\{staleEntry\}/);
+});
+
+test('the page reads the local date again at midnight and when the tab comes back', () => {
+	const page = cycleSource('+page.svelte');
+	assert.match(page, /let today = \$state\(/, 'today can change');
+	assert.match(page, /setHours\(24, 0, 1, 0\)/, 'a timer for the next local midnight');
+	assert.match(page, /visibilitychange/, 'and on a return to the tab');
+	assert.match(page, /void today;\s*if \(readable\) void loadMonth\(\)/, 'a new date reloads the month with it as as_of');
+});

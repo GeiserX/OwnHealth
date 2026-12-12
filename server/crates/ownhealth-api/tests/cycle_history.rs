@@ -1411,17 +1411,29 @@ async fn mcp_history_derives_nothing_from_a_hidden_period_and_names_days_by_hand
     for id in ids.iter().chain(std::iter::once(&hidden)) {
         assert!(!text.contains(&id.to_string()), "{id} in {text}");
     }
-    // The next page uses the same cutoff and the same gate.
-    if let Some(cursor) = r["structuredContent"]["next_cursor"].as_str() {
-        let next = tool(
-            &a,
-            &tok,
-            "get_cycle_history",
-            json!({"profile": "alex", "cursor": cursor}),
-        )
-        .await?;
-        assert!(!next.to_string().contains("2026-07-06"), "{next}");
-    }
+    // The next page uses the same cutoff and the same gate: it must exist (two periods are visible
+    // and the page holds one), take the same filters, and hold the other visible period.
+    assert_eq!(data["periods"].as_array().map(Vec::len), Some(1), "{text}");
+    let cursor = r["structuredContent"]["next_cursor"]
+        .as_str()
+        .context("a second page")?;
+    let next = tool(
+        &a,
+        &tok,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2026-07-01", "to": "2026-09-30", "limit": 1, "cursor": cursor}),
+    )
+    .await?;
+    assert_eq!(tool_error(&next), None, "{next}");
+    let page = &next["structuredContent"]["data"]["periods"];
+    assert_eq!(page.as_array().map(Vec::len), Some(1), "{next}");
+    assert_ne!(page[0]["id"], data["periods"][0]["id"], "{next}");
+    let starts =
+        [&data["periods"][0], &page[0]].map(|p| p["fields"]["start_on"].as_str().unwrap_or_default().to_string());
+    let mut starts = starts.to_vec();
+    starts.sort();
+    assert_eq!(starts, ["2026-08-04", "2026-09-01"], "{next}");
+    assert!(!next.to_string().contains("2026-07-06"), "{next}");
     Ok(())
 }
 
@@ -1611,5 +1623,455 @@ async fn csv_review_open_periods_cover_the_whole_start_month_or_year() -> R {
         let (_, list) = get(&a, &format!("{base}?from={after}&to={after}")).await?;
         assert_eq!(list["items"], json!([]));
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- review round 3 ----
+
+async fn audit_rows(a: &App, rtype: &str, action: &str) -> anyhow::Result<Vec<Vec<String>>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(resource_ids, '{}') from audit_event where profile_id = $1 and resource_type = $2 \
+         and action = $3 order by id",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(rtype)
+    .bind(action)
+    .fetch_all(&a.rt.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn cr3_a_confirmation_that_writes_nothing_still_audits_what_it_compared() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let plan = preview(&a, TRACKER).await?;
+    assert!(actions(&plan).iter().all(|x| x == "unchanged"), "{plan}");
+    let before = audit_rows(&a, "cycle_import", "read").await?.len();
+    let (s, done) = post(
+        &a,
+        "/profiles/alex/cycle/import",
+        json!({"csv": TRACKER, "fingerprint": plan["fingerprint"], "resolutions": {}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!(done["document_id"], Value::Null, "{done}");
+    let rows = audit_rows(&a, "cycle_import", "read").await?;
+    assert_eq!(rows.len(), before + 1, "the confirmation's comparison is audited");
+    assert_eq!(rows.last().map(Vec::len), Some(6), "{rows:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_refused_confirmation_stores_no_file() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let csv = "date,flow\n2026-09-01,light\n";
+    let sha = csvi::parse_csv(csv.as_bytes())?.sha256;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(a.family.profile("alex"));
+    // a reason past the limit, and a stale fingerprint: both refused before any byte is stored
+    let (s, body) = import(&a, csv, json!({"2": "replace"}), Some(&"r".repeat(501))).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(!a.rt.blobs.exists(owner, &sha), "a refused reason left the file");
+    let (s, body) = post(
+        &a,
+        "/profiles/alex/cycle/import",
+        json!({"csv": csv, "fingerprint": "0".repeat(64), "resolutions": {"2": "replace"}, "reason": "Synthetic"}),
+    )
+    .await?;
+    assert_eq!(body["detail"]["code"], "stale_preview", "{s} {body}");
+    assert!(!a.rt.blobs.exists(owner, &sha), "a stale confirmation left the file");
+    // control: the accepted confirmation stores it
+    let (s, body) = import(&a, csv, json!({"2": "replace"}), Some("Synthetic")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert!(a.rt.blobs.exists(owner, &sha));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_one_item_id_names_one_day_and_one_period() -> R {
+    let a = app().await?;
+    let csv = "record,date,flow,start,end,item_id\n\
+               day,2026-09-10,light,,,tracker-1\n\
+               day,2026-09-12,light,,,tracker-1\n\
+               period,,,2026-09-10,2026-09-12,tracker-1\n";
+    let plan = preview(&a, csv).await?;
+    assert_eq!(actions(&plan), vec!["invalid", "invalid", "new"], "{plan}");
+    for row in 0..2 {
+        assert_eq!(plan["rows"][row]["problems"][0]["code"], "duplicate_item_id", "{plan}");
+    }
+    assert_eq!(
+        plan["rows"][0]["problems"][0]["message"],
+        "This row has the same item_id as line 3."
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_cycle_file_also_read_as_cgm_stays_behind_the_cycle_gate() -> R {
+    let a = app().await?;
+    let (s, done) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc: Uuid = done["document_id"].as_str().context("document")?.parse()?;
+    // The same bytes were also read as a CGM export.
+    sqlx::query("update document set flags = flags || '{\"cgm_csv\": {\"readings\": 1}}' where id = $1")
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let scope = ownhealth_core::documents::document_profile_scope(&mut c, doc)
+        .await?
+        .map(|(_, s)| s);
+    assert_eq!(scope, Some(ownhealth_core::access::CYCLE_DATA));
+    let sql: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select {} from document d where d.id = $1",
+        ownhealth_core::documents::scope_sql()
+    )))
+    .bind(doc)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(sql, ownhealth_core::access::CYCLE_DATA);
+    // control: a CGM file of another type still needs read:wearables
+    assert_eq!(
+        ownhealth_core::documents::scope_for(Some("other"), true),
+        "read:wearables"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_mcp_history_bounds_the_days_a_long_cycle_names_and_audits_them() -> R {
+    let a = app().await?;
+    let mut csv = String::from("date,flow\n");
+    let start = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).context("date")?;
+    for i in 0..400 {
+        let flow = if i == 0 { "heavy" } else { "none" };
+        csv.push_str(&format!("{},{flow}\n", start + chrono::Duration::days(i)));
+    }
+    let (s, body) = import(&a, &csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let r = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2025-01-01", "to": "2026-02-04"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&r), None, "{r}");
+    let env = &r["structuredContent"];
+    let cycle = &env["data"]["logged_cycles"][0];
+    let named: Vec<String> = cycle["entry_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(named.len(), 3, "{cycle}");
+    assert_eq!(cycle["entry_ids_more"], 397, "{cycle}");
+    assert_eq!(env["data"]["logged_cycles_total"], 1, "{env}");
+    assert!(
+        env["budget"]["tokens_est"].as_u64().is_some_and(|t| t <= 4000),
+        "{}",
+        env["budget"]
+    );
+    // The audit row names the days the answer named, and no other.
+    let ids: Vec<String> = sqlx::query_scalar(
+        "select coalesce(resource_ids, '{}') from audit_event where tool = 'get_cycle_history' order by id desc limit 1",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let mut named_sorted = named.clone();
+    named_sorted.sort();
+    assert_eq!(ids, named_sorted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_an_identical_retry_after_approval_gets_its_receipt() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let list = tool(
+        &a,
+        &full,
+        "list_cycle_entries",
+        json!({"profile": "alex", "from": "2026-09-01", "to": "2026-09-01"}),
+    )
+    .await?;
+    let row = &list["structuredContent"]["data"]["records"][0];
+    let args = json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "cycle_entry", "op": "correct",
+                      "target": {"id": row["id"], "version": row["version"]}, "reason": "Synthetic",
+                      "fields": {"pain": 5}});
+    let first = tool(&a, &full, "propose_change", args.clone()).await?;
+    assert_eq!(tool_error(&first), None, "{first}");
+    let proposal = first["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("proposal")?
+        .to_string();
+    let (s, body) = post(&a, &format!("/review/{proposal}/accept"), json!({})).await?;
+    assert!(s.is_success(), "{s} {body}");
+    // the target is no longer current, but the same request is the same proposal
+    let again = tool(&a, &full, "propose_change", args).await?;
+    assert_eq!(tool_error(&again), None, "{again}");
+    assert_eq!(
+        again["structuredContent"]["data"]["proposal_id"],
+        json!(proposal),
+        "{again}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_an_mcp_note_of_spaces_shows_as_no_note() -> R {
+    let a = app().await?;
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let r = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "cycle_entry", "op": "add",
+               "reason": "Synthetic", "fields": {"date": "2026-10-02", "flow": "light", "note": "   "}}),
+    )
+    .await?;
+    assert_eq!(tool_error(&r), None, "{r}");
+    let proposal = r["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("proposal")?;
+    let payload: Value = sqlx::query_scalar("select payload from review_item where id = $1::uuid")
+        .bind(proposal)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(payload["next_fields"].get("note"), None, "{payload}");
+    let (s, body) = post(&a, &format!("/review/{proposal}/accept"), json!({})).await?;
+    assert!(s.is_success(), "{s} {body}");
+    let note: Option<String> =
+        sqlx::query_scalar("select note from cycle_entry where profile_id = $1 and entry_date = '2026-10-02'")
+            .bind(a.family.profile("alex"))
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(note, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_refused_proposal_value_is_never_echoed() -> R {
+    let a = app().await?;
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let marker = "SYNTHETIC-ECHO-7781";
+    let r = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "cycle_entry", "op": "add",
+               "reason": "Synthetic", "fields": {"date": "2026-10-01", "flow": marker}}),
+    )
+    .await?;
+    assert_eq!(tool_error(&r).as_deref(), Some("bad_input"), "{r}");
+    assert_eq!(r["structuredContent"]["field"], "flow", "{r}");
+    assert!(!r.to_string().contains(marker), "{r}");
+    assert!(
+        r["structuredContent"]["fix"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("light"),
+        "{r}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_legacy_emergency_grant_cannot_download_the_cycle_history() -> R {
+    let a = app().await?;
+    let (s, _) = post_as(
+        &a,
+        "sam",
+        "/profiles/lucia/cycle/intervals",
+        json!({"start_on": "2026-09-01"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = req(&a, "sam", Method::GET, "/profiles/lucia/cycle/export", None).await?;
+    assert_eq!(s, StatusCode::OK, "control: Sam's own grant downloads it");
+    sqlx::query(
+        "update profile_grant set break_glass = true, expires_at = now() + interval '14 days' \
+         where user_id = $1 and profile_id = $2",
+    )
+    .bind(a.family.user("sam"))
+    .bind(a.family.profile("lucia"))
+    .execute(&a.rt.pool)
+    .await?;
+    let (s, body) = req(&a, "sam", Method::GET, "/profiles/lucia/cycle/export", None).await?;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_file_of_control_characters_within_the_csv_limit_is_accepted() -> R {
+    let a = app().await?;
+    let note = "\u{1}".repeat(3_800);
+    let mut csv = String::from("date,flow,note\n");
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).context("date")?;
+    for i in 0..150 {
+        csv.push_str(&format!("{},light,{note}\n", start + chrono::Duration::days(i)));
+    }
+    assert!(csv.len() < csvi::CSV_MAX_BYTES);
+    assert!(json!({"csv": csv}).to_string().len() > 3 * csvi::CSV_MAX_BYTES);
+    let (s, body) = post(&a, "/profiles/alex/cycle/import/preview", json!({"csv": csv})).await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_the_history_audit_names_the_periods_its_cycles_cite() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, h) = get(
+        &a,
+        "/profiles/alex/cycle/history?from=2026-09-01&to=2026-09-30&as_of=2026-09-30",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{h}");
+    let cited: Vec<String> = h["period_cycles"][0]["interval_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(cited.len(), 2, "{h}");
+    assert_eq!(
+        h["intervals"].as_array().map(Vec::len),
+        Some(1),
+        "only September is in range: {h}"
+    );
+    let rows = audit_rows(&a, "cycle_history", "read").await?;
+    let audited = rows.last().context("audit row")?;
+    for id in &cited {
+        assert!(audited.contains(id), "{id} not in {audited:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_an_inverted_period_range_is_refused() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, body) = get(&a, "/profiles/alex/cycle/intervals?from=2026-09-03&to=2026-09-02").await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (s, body) = get(&a, "/profiles/alex/cycle/intervals?from=2026-09-02&to=2026-09-03").await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_period_past_year_9999_is_refused() -> R {
+    let a = app().await?;
+    let (s, body) = post(
+        &a,
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "+10000-01-01", "start_precision": "year"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (s, body) = post(
+        &a,
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "9999-01-01", "start_precision": "year"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (_, bytes, _) = raw(&a, "alex", Method::GET, "/profiles/alex/cycle/export", None).await?;
+    let plan = preview(&a, std::str::from_utf8(&bytes)?).await?;
+    assert_eq!(actions(&plan), vec!["unchanged"], "{plan}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_replacement_whose_date_was_taken_meanwhile_is_stale() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    // The tracker moved d-0929 to the 20th, which is free when the plan reads it.
+    let csv = "date,flow,item_id\n2026-09-20,medium,d-0929\n";
+    let mut c = a.rt.pool.acquire().await?;
+    let perm = effective_permission(
+        &mut c,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        a.family.profile("alex"),
+    )
+    .await?;
+    let parsed = csvi::parse_csv(csv.as_bytes())?;
+    let plan = csvi::plan_import(&mut c, &perm, &parsed).await?;
+    assert_eq!(plan.rows[0].action, csvi::Action::Conflict);
+    let (s, body) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-09-20", "flow": "light", "pain": null, "symptoms": [], "note": null}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let mut tx = a.rt.pool.begin().await?;
+    let doc: Uuid = sqlx::query_scalar("select id from document where profile_id = $1 limit 1")
+        .bind(a.family.profile("alex"))
+        .fetch_one(&mut *tx)
+        .await?;
+    let source = csvi::ImportSource {
+        user_id: Some(a.family.user("alex")),
+        document_id: doc,
+        reason: "Synthetic",
+    };
+    let choices: std::collections::BTreeMap<usize, csvi::Resolution> =
+        [(2usize, csvi::Resolution::Replace)].into_iter().collect();
+    let err = csvi::commit_import(&mut tx, &perm, &parsed, &plan, &choices, &source)
+        .await
+        .expect_err("the 20th is taken now");
+    assert_eq!(err.coded_code(), Some("stale_preview"), "{err}");
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_day_with_a_date_alone_exports_and_reads_back_unchanged() -> R {
+    let a = app().await?;
+    let (s, body) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-09-05", "flow": null, "pain": null, "symptoms": [], "note": null}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (_, bytes, _) = raw(&a, "alex", Method::GET, "/profiles/alex/cycle/export", None).await?;
+    let plan = preview(&a, std::str::from_utf8(&bytes)?).await?;
+    assert_eq!(actions(&plan), vec!["unchanged"], "{plan}");
+    // a third-party row with a date alone still says what it lacks
+    let plan = preview(&a, "date,flow\n2026-09-06,\n").await?;
+    assert_eq!(plan["rows"][0]["problems"][0]["code"], "empty_day", "{plan}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr3_a_withdrawal_holds_the_import_lock_until_it_commits() -> R {
+    let a = app().await?;
+    let (s, done) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc: Uuid = done["document_id"].as_str().context("document")?.parse()?;
+    let mut withdrawal = a.rt.pool.begin().await?;
+    ownhealth_ingest_structured::retract::retract_document_facts(&mut withdrawal, doc, "Synthetic").await?;
+    let mut import = a.rt.pool.begin().await?;
+    let free: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "ownhealth.cycle_interval:{}",
+            a.family.profile("alex").simple()
+        ))
+        .fetch_one(&mut *import)
+        .await?;
+    assert!(!free, "an import could plan while the withdrawal is open");
+    withdrawal.rollback().await?;
+    import.rollback().await?;
     Ok(())
 }

@@ -33,9 +33,13 @@ never closes stops the whole file.
 | `start` | period | The first day: `YYYY-MM-DD`, or `YYYY-MM` or `YYYY` when only the month or the year is known. |
 | `end` | period | The last day, in the same forms. Leave it empty when the end is not known. |
 | `date_basis` | period | How the dates are known: `recorded` at the time, `reported` later from memory or another record, or `inferred` by a tool. The default is `reported`. |
-| `item_id` | both | The row's ID in the app it came from, at most 200 characters. Importing the same item again changes nothing. When the item comes back with another date, the preview shows it as a change to the stored record, never as a second record. |
+| `item_id` | both | The row's ID in the app it came from, at most 200 characters. Importing the same item again changes nothing. When the item comes back with another date, the preview shows it as a change to the stored record, never as a second record. One file may use an ID once for a day and once for a period; two day rows or two period rows with the same ID are both refused. |
 
-A day row needs at least one of `flow`, `pain`, `symptoms` or `note`.
+A day row needs at least one of `flow`, `pain`, `symptoms` or `note`. A row in the export's own form
+(`record` set to `day` and an OwnHealth ID as `item_id`) may carry a date alone, as a logged day may.
+
+Every date is between 0001-01-01 and 9999-12-31, so each stored record can be exported and imported
+again unchanged. A symptoms cell with unknown IDs is refused once, naming the first five.
 
 A start known only by its month is stored as the first day of that month, and an end known only by
 its month as the last day. Years work the same way. OwnHealth keeps how precisely each end is known,

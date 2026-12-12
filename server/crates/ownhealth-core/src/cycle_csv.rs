@@ -40,6 +40,13 @@ pub const CSV_MAX_BYTES: usize = 1024 * 1024;
 pub const CSV_MAX_ROWS: usize = 5_000;
 /// The longest item ID kept from another system.
 pub const ITEM_ID_MAX_CHARS: usize = 200;
+/// How many unknown symptom IDs of one cell a problem names before it says only how many more.
+pub const UNKNOWN_SYMPTOMS_SHOWN: usize = 5;
+
+/// At most `max` characters of `text`.
+fn chars(text: &str, max: usize) -> &str {
+    text.char_indices().nth(max).map_or(text, |(i, _)| &text[..i])
+}
 /// The columns of the format, in the order an export writes them.
 pub const CSV_COLUMNS: [&str; 10] = [
     "record",
@@ -208,8 +215,19 @@ fn quoting_problems(text: &str, delimiter: u8) -> std::result::Result<HashSet<us
     }
 }
 
+/// The delimiter the header line uses most, counting only separators outside quoted names.
 fn guess_delimiter(first_line: &str) -> u8 {
-    let count = |c: char| first_line.matches(c).count();
+    let mut quoted = false;
+    let unquoted: String = first_line
+        .chars()
+        .filter(|c| {
+            if *c == '"' {
+                quoted = !quoted;
+            }
+            !quoted
+        })
+        .collect();
+    let count = |c: char| unquoted.matches(c).count();
     [(b',', count(',')), (b';', count(';')), (b'\t', count('\t'))]
         .into_iter()
         .max_by_key(|(_, n)| *n)
@@ -239,8 +257,13 @@ fn parse_day_date(value: &str) -> Option<NaiveDate> {
 }
 
 /// `YYYY-MM-DD`, `YYYY-MM` or `YYYY`, as the bound of a period: the first day of a month or year
-/// for a start, the last day for an end.
+/// for a start, the last day for an end. Only the dates a cycle record may hold
+/// ([`crate::private_records::validate_cycle_date`]).
 fn parse_bound(value: &str, end: bool) -> Option<(NaiveDate, &'static str)> {
+    parse_bound_any(value, end).filter(|(d, _)| crate::private_records::validate_cycle_date("bound", *d).is_ok())
+}
+
+fn parse_bound_any(value: &str, end: bool) -> Option<(NaiveDate, &'static str)> {
     if let Some(date) = parse_day_date(value) {
         return Some((date, "day"));
     }
@@ -281,7 +304,10 @@ impl Cells<'_> {
     }
 }
 
-fn parse_day(cells: &Cells<'_>, problems: &mut Vec<Problem>) -> Option<DayValues> {
+/// A day row. `native`: the row is in the export's own form (`record` set to `day` and a stored
+/// record's ID as `item_id`), which may carry a date alone, as a daily entry may; any other row
+/// needs at least one value.
+fn parse_day(cells: &Cells<'_>, native: bool, problems: &mut Vec<Problem>) -> Option<DayValues> {
     let date = match cells.get("date") {
         None => {
             problems.push(problem(
@@ -292,8 +318,7 @@ fn parse_day(cells: &Cells<'_>, problems: &mut Vec<Problem>) -> Option<DayValues
             None
         }
         Some(v) => {
-            let parsed =
-                parse_day_date(v).filter(|d| crate::private_records::validate_postgres_date("date", *d).is_ok());
+            let parsed = parse_day_date(v).filter(|d| crate::private_records::validate_cycle_date("date", *d).is_ok());
             if parsed.is_none() {
                 problems.push(problem(
                     "bad_date",
@@ -330,20 +355,41 @@ fn parse_day(cells: &Cells<'_>, problems: &mut Vec<Problem>) -> Option<DayValues
     };
     let mut symptoms = Vec::new();
     let mut seen = HashSet::new();
+    // One problem for the whole cell, naming the first few unknown IDs and how many more: a cell
+    // of many short unknown IDs must not grow the preview past the file it came from.
+    let mut unknown: Vec<String> = Vec::new();
+    let mut unknown_more = 0usize;
     for raw in cells.get("symptoms").unwrap_or_default().split([';', '|']) {
         let id = raw.trim().to_lowercase();
         if id.is_empty() {
             continue;
         }
         if !CYCLE_SYMPTOMS.contains(&id.as_str()) {
-            problems.push(problem(
-                "unknown_symptom",
-                Some("symptoms"),
-                format!("{id:?} is not a symptom ID; the IDs are {}.", CYCLE_SYMPTOMS.join(", ")),
-            ));
+            if unknown.len() < UNKNOWN_SYMPTOMS_SHOWN {
+                unknown.push(format!("{:?}", chars(&id, ITEM_ID_MAX_CHARS)));
+            } else {
+                unknown_more += 1;
+            }
         } else if seen.insert(id.clone()) {
             symptoms.push(id);
         }
+    }
+    if !unknown.is_empty() {
+        let more = if unknown_more == 0 {
+            String::new()
+        } else {
+            format!(" and {unknown_more} more")
+        };
+        problems.push(problem(
+            "unknown_symptom",
+            Some("symptoms"),
+            format!(
+                "{}{more} {} not symptom IDs; the IDs are {}.",
+                unknown.join(", "),
+                if unknown.len() + unknown_more == 1 { "is" } else { "are" },
+                CYCLE_SYMPTOMS.join(", ")
+            ),
+        ));
     }
     if symptoms.len() > CYCLE_MAX_SYMPTOMS {
         problems.push(problem(
@@ -366,7 +412,7 @@ fn parse_day(cells: &Cells<'_>, problems: &mut Vec<Problem>) -> Option<DayValues
             format!("note must be at most {CYCLE_NOTE_MAX_CHARS} characters of text."),
         ));
     }
-    if flow.is_none() && pain.is_none() && symptoms.is_empty() && note.is_none() && problems.is_empty() {
+    if !native && flow.is_none() && pain.is_none() && symptoms.is_empty() && note.is_none() && problems.is_empty() {
         problems.push(problem(
             "empty_day",
             None,
@@ -656,7 +702,11 @@ fn parse_row(line: usize, cells: &Cells<'_>) -> ParsedRow {
     let _ = own;
     let ignored: Vec<&'static str> = other.iter().copied().filter(|c| cells.get(c).is_some()).collect();
     let values = match record {
-        "day" => parse_day(cells, &mut problems).map(RowValues::Day),
+        "day" => {
+            let native = cells.get("record").is_some_and(|r| r.eq_ignore_ascii_case("day"))
+                && item_id.as_deref().is_some_and(|i| i.parse::<Uuid>().is_ok());
+            parse_day(cells, native, &mut problems).map(RowValues::Day)
+        }
         "period" => parse_period(cells, &mut problems).map(RowValues::Period),
         _ => None,
     };
@@ -896,6 +946,19 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
     let mut clashes: BTreeMap<usize, Lines> = BTreeMap::new();
     let mut first_by_date: HashMap<NaiveDate, usize> = HashMap::new();
     let mut periods: Vec<(usize, NaiveDate, NaiveDate)> = Vec::new();
+    // One item, one record of each kind: two rows that name the same item would both land as new
+    // records, and the item would no longer say which record it is.
+    let mut item_clashes: BTreeMap<usize, Lines> = BTreeMap::new();
+    let mut first_by_item: HashMap<(&str, &str), usize> = HashMap::new();
+    for row in parsed.rows.iter().filter(|r| r.values.is_some()) {
+        let Some(item) = row.item_id.as_deref() else { continue };
+        if let Some(other) = first_by_item.get(&(row.record, item)) {
+            item_clashes.entry(row.line).or_default().push(*other);
+            item_clashes.entry(*other).or_default().push(row.line);
+        } else {
+            first_by_item.insert((row.record, item), row.line);
+        }
+    }
     for row in &parsed.rows {
         match &row.values {
             Some(RowValues::Day(day)) => {
@@ -933,6 +996,13 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                 _ => ("overlap_in_file", Some("start"), "a period that overlaps line"),
             };
             problems.push(problem(code, field, format!("This row has {what} {}.", others.text())));
+        }
+        if let Some(others) = item_clashes.get(&row.line) {
+            problems.push(problem(
+                "duplicate_item_id",
+                Some("item_id"),
+                format!("This row has the same item_id as line {}.", others.text()),
+            ));
         }
         let item = row
             .item_id
@@ -1297,7 +1367,8 @@ pub async fn commit_import(
                                 "import",
                                 source.reason,
                             )
-                            .await?;
+                            .await
+                            .map_err(stale_if_taken)?;
                             out.days_replaced += 1;
                         }
                         RowValues::Period(p) => {
@@ -1311,7 +1382,8 @@ pub async fn commit_import(
                                 "import",
                                 source.reason,
                             )
-                            .await?;
+                            .await
+                            .map_err(stale_if_taken)?;
                             out.periods_replaced += 1;
                         }
                     }
@@ -1325,7 +1397,9 @@ pub async fn commit_import(
 }
 
 /// A row the plan found free (no day on its date, no period on its days) that is taken now: a
-/// writer outside the import added a record after the plan read.
+/// writer outside the import added a record after the plan read. A replacement reaches here only
+/// after its stored version was locked and found current, so its only lifecycle refusal is the same
+/// taken date.
 fn stale_if_taken(e: Error) -> Error {
     match e {
         Error::Lifecycle(_) => stale_preview(),
@@ -1387,14 +1461,13 @@ pub fn write_csv_parts(entries: &[CycleEntryRow], intervals: &[CycleIntervalRow]
     write_parts(entries, intervals, CSV_MAX_ROWS, CSV_MAX_BYTES)
 }
 
+/// One CSV line. The writer works in memory, so a failure is an I/O fault of the server: a typed
+/// [`Error::Io`] that keeps the writer's own error as its source.
 fn csv_line(cells: &[&str]) -> Result<String> {
-    let io = |e: csv::Error| Error::Other(anyhow::anyhow!("cycle CSV: {e}"));
     let mut out = csv::Writer::from_writer(Vec::new());
-    out.write_record(cells).map_err(io)?;
-    let bytes = out
-        .into_inner()
-        .map_err(|e| Error::Other(anyhow::anyhow!("cycle CSV: {e}")))?;
-    String::from_utf8(bytes).map_err(|e| Error::Other(e.into()))
+    out.write_record(cells).map_err(std::io::Error::from)?;
+    let bytes = out.into_inner().map_err(|e| e.into_error())?;
+    String::from_utf8(bytes).map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
 }
 
 fn write_parts(
@@ -1491,13 +1564,41 @@ mod tests {
                     ("note", raw.into()),
                 ]),
             };
-            let day = parse_day(&cells, &mut Vec::new()).unwrap();
+            let day = parse_day(&cells, false, &mut Vec::new()).unwrap();
             assert_eq!(day.note.as_deref(), expected);
         }
     }
 
     fn d(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn cr3_a_cell_of_unknown_symptoms_gives_one_bounded_problem() {
+        let ids: Vec<String> = (0..1_000).map(|i| format!("x{i}")).collect();
+        let csv = format!("date,symptoms\n2024-03-02,{}\n", ids.join(";"));
+        let parsed = parse_csv(csv.as_bytes()).unwrap();
+        let problems = &parsed.rows[0].problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].code, "unknown_symptom");
+        assert!(
+            problems[0].message.starts_with("\"x0\", \"x1\""),
+            "{}",
+            problems[0].message
+        );
+        assert!(problems[0].message.contains("and 995 more"), "{}", problems[0].message);
+        assert!(parsed.rows[0].values.is_none());
+        assert!(problems[0].message.len() < 1_000, "{}", problems[0].message.len());
+    }
+
+    #[test]
+    fn cr3_separators_inside_a_quoted_column_name_do_not_choose_the_delimiter() {
+        let parsed = parse_csv(b"date;note;\"tag,a,b,c\"\n2024-03-02;Synthetic;x\n").unwrap();
+        assert_eq!(parsed.unknown_columns, vec!["tag,a,b,c".to_string()]);
+        let Some(RowValues::Day(day)) = &parsed.rows[0].values else {
+            panic!("{:?}", parsed.rows[0])
+        };
+        assert_eq!(day.note.as_deref(), Some("Synthetic"));
     }
 
     #[test]

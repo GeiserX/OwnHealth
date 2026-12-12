@@ -1205,12 +1205,17 @@ const DOCUMENT_TYPE_SCOPES: [(&str, &[&str]); 4] = [
     (crate::access::CYCLE_DATA, &[CYCLE_DOC_TYPE]),
 ];
 
-/// The scope a document needs, by its type; a document whose flags hold a CGM import (`cgm`) holds every
-/// reading of the export, so it needs read:wearables whatever its type. A cycle CSV original
-/// ([`CYCLE_DOC_TYPE`]) needs the read key [`crate::access::CYCLE_DATA`], which
-/// `Permission::has` understands, so a reader that checks the scope of a document leaves it out
-/// without read:records and read:sensitive from one grant.
+/// The scope a document needs, by its type. A cycle CSV original ([`CYCLE_DOC_TYPE`]) needs the read
+/// key [`crate::access::CYCLE_DATA`], which `Permission::has` understands, so a reader that checks the
+/// scope of a document leaves it out without read:records and read:sensitive from one grant. That
+/// rule comes first: the same bytes may also have been read as a CGM export, and the cycle data in
+/// them stays behind the cycle gate. Any other document whose flags hold a CGM import (`cgm`) holds
+/// every reading of the export, so it needs read:wearables whatever its type. [`scope_sql`] is the
+/// same rule in SQL.
 pub fn scope_for(doc_type: Option<&str>, cgm: bool) -> &'static str {
+    if doc_type == Some(CYCLE_DOC_TYPE) {
+        return crate::access::CYCLE_DATA;
+    }
     if cgm {
         return "read:wearables";
     }
@@ -1231,7 +1236,9 @@ pub fn hides_existence(scope: &str, perm: &crate::access::Permission) -> bool {
 /// The same scope classification as [`scope_for`], over the document alias `d`.
 pub fn scope_sql() -> String {
     use std::fmt::Write;
-    let mut sql = format!("case when {CGM_SQL} then 'read:wearables'");
+    let cycle = crate::access::CYCLE_DATA;
+    let mut sql =
+        format!("case when d.doc_type = '{CYCLE_DOC_TYPE}' then '{cycle}' when {CGM_SQL} then 'read:wearables'");
     for (scope, types) in DOCUMENT_TYPE_SCOPES {
         let types = types.join("', '");
         let _ = write!(sql, " when d.doc_type in ('{types}') then '{scope}'");

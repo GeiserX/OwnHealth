@@ -98,6 +98,9 @@ async fn export(
     let reach = ExportReach {
         cycle: perm.own_has(CYCLE_DATA),
     };
+    // Totals that count cycle content follow the cycle gate in the audit log.
+    let cycle_content =
+        reach.cycle && ownhealth_core::cycle_reach::profile_has_cycle_content(&mut tx, perm.profile.id).await?;
     let manifest = export_profile_for(&mut tx, &rt.blobs, perm.profile.id, &out, &body.fmt, reach).await?;
     drop(out);
     let size = blocking(|| std::fs::metadata(&path)).map_err(internal)?.len();
@@ -121,7 +124,15 @@ async fn export(
             resource_ids: Some(vec![perm.profile.id.to_string()]),
             rows_out: Some(i32::try_from(rows).unwrap_or(i32::MAX)),
             bytes_out: Some(i32::try_from(size).unwrap_or(i32::MAX)),
-            args_summary: Some(format!("fmt={};files={files}", body.fmt)),
+            args_summary: Some(if cycle_content {
+                format!(
+                    "fmt={};files={files};{}",
+                    body.fmt,
+                    ownhealth_core::cycle_reach::CYCLE_CONTENT_ARG
+                )
+            } else {
+                format!("fmt={};files={files}", body.fmt)
+            }),
             ip: meta.ip.clone(),
             ..AuditEvent::new("user", "export", "export")
         },

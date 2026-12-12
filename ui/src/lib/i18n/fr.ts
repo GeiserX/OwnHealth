@@ -102,6 +102,7 @@ export const fr: Table = {
 	cy_pr_extra_cells: "Cette ligne a plus de cellules que l'en-tête n'en nomme. Mettez entre guillemets la valeur qui contient le séparateur.",
 	cy_pr_bad_quotes: "Un guillemet de cette ligne est mal placé. Mettez toute la cellule entre guillemets et doublez les guillemets à l'intérieur.",
 	cy_pr_item_date_taken: "Cet élément est enregistré à une autre date, et sa nouvelle date a déjà un autre jour. Corrigez d'abord ce jour.",
+	cy_pr_duplicate_item_id: "Une autre ligne du fichier a le même item_id. Chaque élément peut figurer une fois comme jour et une fois comme période.",
 	cy_pr_item_retracted: "Cette entrée a été retirée. Un ancien export ne peut pas la rétablir.",
 	err_cycle_wrong_profile: "Ce fichier ne peut pas changer de profil. Dans Cycle, corrigez les entrées remplacées, puis retirez le fichier et importez-le dans le bon profil.",
 	err_cycle_replaced_day: "Ce fichier a remplacé l’entrée du {date}. Corrigez-la dans Cycle avant de retirer le fichier.",

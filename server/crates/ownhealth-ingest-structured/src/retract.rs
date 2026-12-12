@@ -32,6 +32,17 @@ async fn retract_cycle_rows(
     reason: &str,
     records: &mut Map<String, Value>,
 ) -> Result<()> {
+    // A cycle import holds its profile's period lock from its plan to its commit. Taking it here
+    // first means a withdrawal either lands before an import plans, which then sees the file gone,
+    // or waits until the import commits: an import never writes a plan whose source left meanwhile.
+    let profile: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+    if let Some(profile) = profile {
+        ownhealth_core::cycle_history::lock_profile_periods(&mut *conn, profile).await?;
+    }
     for (table, column, date, kind, code) in [
         (
             "cycle_entry",

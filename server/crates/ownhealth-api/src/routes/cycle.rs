@@ -12,10 +12,10 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::Runtime;
-use ownhealth_core::access::{Permission, Principal, PrincipalKind};
-use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::access::{CYCLE_DATA, Permission, Principal, PrincipalKind};
+use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::cycle_csv::{self as csvi, ImportSource, Resolution};
 use ownhealth_core::cycle_history::{self as ch, CycleIntervalIn, CycleIntervalRow};
 use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document};
@@ -30,8 +30,10 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::extract::Caller;
 
-/// A CSV of [`csvi::CSV_MAX_BYTES`] sent as a JSON string, with room for escapes.
-const IMPORT_BODY_MAX: usize = 3 * csvi::CSV_MAX_BYTES;
+/// A CSV of [`csvi::CSV_MAX_BYTES`] sent as a JSON string: a control character the parser allows
+/// takes six bytes as a `\u00XX` escape, so the body may be six times the file, plus the filename,
+/// fingerprint, reason and choices of one request (a choice per row at most).
+const IMPORT_BODY_MAX: usize = 6 * csvi::CSV_MAX_BYTES + 256 * 1024;
 
 pub fn router() -> Router<Runtime> {
     Router::new()
@@ -109,6 +111,28 @@ async fn audit(
     Ok(())
 }
 
+/// A transaction whose every query reads one snapshot, and the start of that read. A response built
+/// from several queries (the history, the export) then never mixes two committed states, such as a
+/// day without the period that one withdrawal removed with it. Its audit row goes in afterwards with
+/// [`audit_at`]: the audit chain links a row at commit, which a repeatable read cannot do.
+async fn snapshot(rt: &Runtime) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, DateTime<Utc>), ApiError> {
+    let mut tx = rt.pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let read_at: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
+    Ok((tx, read_at))
+}
+
+/// The audit row of a [`snapshot`] read, in its own READ COMMITTED transaction, stamped with the
+/// start of the read, before any byte of the answer is sent.
+async fn audit_at(rt: &Runtime, event: &AuditEvent, read_at: DateTime<Utc>) -> Result<(), ApiError> {
+    let mut tx = rt.pool.begin().await?;
+    write_audit_at(&mut tx, event, Some(read_at)).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn require_reader(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Permission, ApiError> {
     caller.require(conn, p, Some("read:records"), None).await
 }
@@ -171,13 +195,25 @@ async fn history(
     let from = parse_opt_date(q.from.as_deref(), "from")?;
     let to = parse_opt_date(q.to.as_deref(), "to")?;
     let as_of = parse_opt_date(q.as_of.as_deref(), "as_of")?.unwrap_or_else(|| Utc::now().date_naive());
-    let mut tx = rt.pool.begin().await?;
+    let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
     let h = ch::cycle_history(&mut tx, &perm, from, to, as_of).await?;
-    let mut read = ids(&h.entries, |e| e.id);
-    read.extend(ids(&h.intervals, |i| i.id));
-    audit(&mut tx, &caller.0, &perm, "read", "cycle_history", &read).await?;
     tx.commit().await?;
+    // Every record the answer names: the rows in range and those the derived cycles cite, which can
+    // reach past the range (a cycle from an August period into September).
+    let mut read: Vec<Uuid> = h.entries.iter().map(|e| e.id).collect();
+    read.extend(h.intervals.iter().map(|i| i.id));
+    read.extend(h.logged_cycles.iter().flat_map(|c| c.entry_ids.iter().copied()));
+    read.extend(h.period_cycles.iter().flat_map(|c| c.interval_ids));
+    read.sort();
+    read.dedup();
+    let read: Vec<String> = read.iter().map(Uuid::to_string).collect();
+    audit_at(
+        &rt,
+        &audit_event(&caller.0, &perm, "read", "cycle_history", &read),
+        read_at,
+    )
+    .await?;
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -464,6 +500,13 @@ async fn import_commit(
     if replaces && reason.is_empty() {
         return Err(bad_input("reason is required when a row replaces a stored record."));
     }
+    // The writers check the reason too; checking it here refuses a bad one before anything is read.
+    let reason = if replaces {
+        ownhealth_core::notes::validate_reason(reason)?
+    } else {
+        reason.to_string()
+    };
+    let reason = reason.as_str();
     let mut tx = rt.pool.begin().await?;
     let perm = require_writer(&mut tx, &caller, &p).await?;
     // One importer at a time per profile, so the plan cannot change between the check and the writes.
@@ -474,6 +517,13 @@ async fn import_commit(
     }
     plan.check_resolutions(&body.resolutions)?;
     if plan.writes(&body.resolutions) == 0 {
+        // Nothing to write, but the answer still compares the file with the stored records it read.
+        let shown: Vec<String> = plan
+            .rows
+            .iter()
+            .filter_map(|r| r.existing_id.map(|i| i.to_string()))
+            .collect();
+        audit(&mut tx, &caller.0, &perm, "read", "cycle_import", &shown).await?;
         tx.commit().await?;
         return Ok((
             StatusCode::OK,
@@ -486,14 +536,13 @@ async fn import_commit(
             } })),
         ));
     }
+    // The document names the file by its hash before the bytes are stored: every check and write
+    // below runs first, and the file is stored last, just before the commit. A refusal (a reason,
+    // a stale preview, a taken date) leaves no file behind, and no cleanup has to decide whether
+    // another import of the same bytes still needs them.
     let bytes = body.csv.into_bytes();
     let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-    let blobs = rt.blobs.clone();
-    let owner = ownhealth_core::blobs::BlobOwner::Profile(perm.profile.id);
-    let sha = tokio::task::spawn_blocking(move || blobs.put_bytes(owner, &bytes))
-        .await
-        .map_err(|e| ownhealth_core::Error::Other(e.into()))?
-        .map_err(ownhealth_core::Error::from)?;
+    let sha = parsed.sha256.clone();
     let filename = body
         .filename
         .as_deref()
@@ -534,6 +583,15 @@ async fn import_commit(
         &[doc.id.to_string()],
     )
     .await?;
+    let blobs = rt.blobs.clone();
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(perm.profile.id);
+    let stored = tokio::task::spawn_blocking(move || blobs.put_bytes(owner, &bytes))
+        .await
+        .map_err(|e| ownhealth_core::Error::Io(std::io::Error::other(e)))?
+        .map_err(ownhealth_core::Error::from)?;
+    if stored != sha {
+        return Err(ownhealth_core::Error::Io(std::io::Error::other("the stored cycle CSV has another hash")).into());
+    }
     tx.commit().await?;
     Ok((
         StatusCode::CREATED,
@@ -544,15 +602,29 @@ async fn import_commit(
 // -------------------------------------------------------------------- Export ----
 
 async fn export_csv(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) -> Result<Response, ApiError> {
-    let mut tx = rt.pool.begin().await?;
+    let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
+    // A download of the whole history, as the profile archive: only on the caller's own grant, never
+    // through emergency access alone.
+    if !perm.own_has(CYCLE_DATA) {
+        return Err(ownhealth_core::Error::access_denied(
+            "insufficient_scope",
+            "read:records and read:sensitive on your own grant are required to download the cycle history.",
+        )
+        .into());
+    }
     let entries = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
     let intervals = ch::list_intervals(&mut tx, &perm, &CycleListFilter::default()).await?;
+    tx.commit().await?;
     let mut parts = csvi::write_csv_parts(&entries, &intervals)?;
     let mut read = ids(&entries, |e| e.id);
     read.extend(ids(&intervals, |i| i.id));
-    audit(&mut tx, &caller.0, &perm, "export", "cycle_export", &read).await?;
-    tx.commit().await?;
+    audit_at(
+        &rt,
+        &audit_event(&caller.0, &perm, "export", "cycle_export", &read),
+        read_at,
+    )
+    .await?;
     if parts.len() == 1 {
         return Ok((
             StatusCode::OK,
@@ -581,9 +653,8 @@ async fn export_csv(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Str
 /// The parts of a split export as `cycle-1.csv`, `cycle-2.csv`, ... in one zip.
 fn zip_parts(parts: &[String]) -> Result<Vec<u8>, ApiError> {
     use std::io::Write;
-    let fail = |e: &dyn std::fmt::Display| {
-        ownhealth_core::Error::Other(std::io::Error::other(format!("cycle export zip: {e}")).into())
-    };
+    let fail =
+        |e: &dyn std::fmt::Display| ownhealth_core::Error::Io(std::io::Error::other(format!("cycle export zip: {e}")));
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     for (i, part) in parts.iter().enumerate() {

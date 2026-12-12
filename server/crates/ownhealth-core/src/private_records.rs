@@ -72,6 +72,23 @@ pub fn validate_postgres_date(field: &str, date: NaiveDate) -> Result<()> {
     Ok(())
 }
 
+/// The first and last day a cycle record may name: years 1 to 9999, the dates the cycle CSV writes and
+/// reads as `YYYY-MM-DD` (`cycle_csv`). One bound for every cycle writer (a daily entry, a period, an
+/// import row), so every stored cycle record survives an export and a re-import unchanged, and the
+/// day arithmetic of a period or a history never reaches the end of the calendar.
+pub const CYCLE_DATE_MIN: NaiveDate = NaiveDate::from_ymd_opt(1, 1, 1).expect("valid date");
+pub const CYCLE_DATE_MAX: NaiveDate = NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
+
+/// Refuse a cycle date outside [`CYCLE_DATE_MIN`]..=[`CYCLE_DATE_MAX`], naming the field.
+pub fn validate_cycle_date(field: &str, date: NaiveDate) -> Result<()> {
+    if !(CYCLE_DATE_MIN..=CYCLE_DATE_MAX).contains(&date) {
+        return Err(Error::Invalid(format!(
+            "{field} must be a date from 0001-01-01 to 9999-12-31."
+        )));
+    }
+    Ok(())
+}
+
 fn check_no_nul(field: &str, value: &str) -> Result<()> {
     if value.contains('\0') {
         return Err(Error::Invalid(format!("{field} cannot contain NUL characters.")));
@@ -544,7 +561,7 @@ const CYCLE_COLS: &str = "id, profile_id, entry_date, flow, pain, symptoms, note
                           supersedes, superseded_at, sensitivity";
 
 fn validate_cycle_entry(input: &CycleEntryIn) -> Result<(Option<String>, Vec<String>, Vec<String>)> {
-    validate_postgres_date("cycle date", input.date)?;
+    validate_cycle_date("cycle date", input.date)?;
     if let Some(flow) = &input.flow
         && !CYCLE_FLOWS.contains(&flow.as_str())
     {

@@ -102,6 +102,7 @@ export const pt: Table = {
 	cy_pr_extra_cells: "Esta linha tem mais células do que as que o cabeçalho nomeia. Põe entre aspas o valor que contém o separador.",
 	cy_pr_bad_quotes: "Umas aspas desta linha estão mal colocadas. Põe a célula inteira entre aspas e duplica as aspas no interior.",
 	cy_pr_item_date_taken: "Este item está guardado noutra data e a nova data já tem outro dia. Corrige primeiro esse dia.",
+	cy_pr_duplicate_item_id: "Outra linha do ficheiro tem o mesmo item_id. Cada item pode aparecer uma vez como dia e uma vez como período.",
 	cy_pr_item_retracted: "Este registo foi retirado. Uma exportação anterior não o pode voltar a adicionar.",
 	err_cycle_wrong_profile: "Não é possível mover este ficheiro para outro perfil. Em Ciclo, corrige os registos que substituiu, retira o ficheiro e importa-o no perfil certo.",
 	err_cycle_replaced_day: "Este ficheiro substituiu o registo do dia {date}. Corrige-o em Ciclo antes de retirar o ficheiro.",

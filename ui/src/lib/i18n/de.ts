@@ -102,6 +102,7 @@ export const de: Table = {
 	cy_pr_extra_cells: "Diese Zeile hat mehr Zellen, als die Kopfzeile nennt. Ein Wert mit dem Trennzeichen gehört in Anführungszeichen.",
 	cy_pr_bad_quotes: "Ein Anführungszeichen in dieser Zeile steht falsch. Die ganze Zelle gehört in Anführungszeichen, und Anführungszeichen darin werden verdoppelt.",
 	cy_pr_item_date_taken: "Dieser Eintrag ist an einem anderen Datum gespeichert, und sein neues Datum hat schon einen anderen Tag. Korrigiere zuerst diesen Tag.",
+	cy_pr_duplicate_item_id: "Eine andere Zeile der Datei hat dieselbe item_id. Jeder Eintrag darf einmal als Tag und einmal als Periode vorkommen.",
 	cy_pr_item_retracted: "Dieser Eintrag wurde zurückgezogen. Ein älterer Export kann ihn nicht erneut hinzufügen.",
 	err_cycle_wrong_profile: "Diese Datei lässt sich nicht in ein anderes Profil verschieben. Korrigiere unter „Zyklus“ alle ersetzten Einträge. Ziehe dann die Datei zurück und importiere sie im richtigen Profil.",
 	err_cycle_replaced_day: "Diese Datei hat den Tageseintrag vom {date} ersetzt. Korrigiere ihn unter „Zyklus“, bevor du die Datei zurückziehst.",
