@@ -341,7 +341,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<ParsedRow>> {
     let input = std::str::from_utf8(bytes).ok();
     if bytes.len() > MAX_BYTES || input.is_none() || !has_header(bytes) {
         return Err(Error::Upload(
-            "Use UTF-8 JSONL with an ownhealth.clinical-archive/v1 header, up to 8 MiB.".into(),
+            "Expected UTF-8 JSONL with an ownhealth.clinical-archive/v1 header, up to 8 MiB.".into(),
         ));
     }
     let rows: Vec<_> = input
@@ -891,7 +891,7 @@ pub async fn link_many(
     };
     if permission.is_some_and(|perm| perm.profile.id != profile) || citations.iter().any(|cite| cite.profile != profile)
     {
-        return Err(Error::Review("Archive sources must be on the same profile.".into()));
+        return Err(Error::Review("All archive sources need to be on this profile.".into()));
     }
     let mut sensitive_documents = HashSet::new();
     for kind in RECORD_KINDS.iter().copied() {

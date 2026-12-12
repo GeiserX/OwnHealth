@@ -316,7 +316,7 @@ fn archive_header(reader: impl Read) -> Result<bool> {
 pub const ARCHIVE_SIDECAR_TOO_LARGE: &str = "A clinical archive sidecar can hold up to 8 MiB.";
 pub const ARCHIVE_EXISTING_PDF: &str = "This PDF is already in Documents and was not staged for archive review.";
 pub const ARCHIVE_EXISTING_SIDECAR: &str = "These sidecar bytes are already stored as another kind of document.";
-pub const ARCHIVE_INVALID_SIDECAR: &str = "Use Clinical archive to upload a valid archive JSONL file.";
+pub const ARCHIVE_INVALID_SIDECAR: &str = "Archive JSONL files need a valid format and Clinical archive mode.";
 pub const ARCHIVE_UNSUPPORTED_FILE: &str =
     "Clinical archive accepts PDF, image, FHIR, C-CDA, JSONL, text, Markdown and HTML files.";
 pub const ARCHIVE_FILE_UNAVAILABLE: &str = "An archive file is unavailable on this profile.";
@@ -329,8 +329,11 @@ pub fn check_upload_spool(filename: &str, path: &Path, archive: bool) -> Result<
         return Ok(());
     }
     let mut file = std::fs::File::open(path)?;
-    if jsonl_name(filename) && file.metadata()?.len() > crate::archive::MAX_BYTES as u64 && archive_header(&mut file)? {
-        return Err(Error::Upload(ARCHIVE_SIDECAR_TOO_LARGE.into()));
+    if jsonl_name(filename) && file.metadata()?.len() > crate::archive::MAX_BYTES as u64 {
+        if archive_header(&mut file)? {
+            return Err(Error::Upload(ARCHIVE_SIDECAR_TOO_LARGE.into()));
+        }
+        file.rewind()?;
     }
     let policy = if archive {
         IntakePolicy::Archive
@@ -1054,8 +1057,8 @@ pub(super) async fn dispatch_upload_with_policy(
         // Off the runtime: a plain file of an older install is hashed once when it opens.
         // ZIP classification reads the central directory and the first bytes of a few XML members.
         let kind = tokio::task::spawn_blocking(move || upload_kind(&name, store.open_seek(owner, &sha)?, policy))
-        .await
-        .map_err(std::io::Error::other)??;
+            .await
+            .map_err(std::io::Error::other)??;
         kinds.push((f, kind));
     }
     let has_facts = kinds.iter().any(|(_, k)| *k == "genome_facts");
@@ -1926,6 +1929,18 @@ mod tests {
         end.extend(0u32.to_le_bytes());
         end.extend(0u16.to_le_bytes());
         end
+    }
+
+    #[test]
+    fn a_large_ndjson_spool_is_classified_from_its_first_line() -> anyhow::Result<()> {
+        // The size probe reads up to MAX_BYTES. A later resource is not the file header.
+        let mut bytes = br#"{"resourceType":"Patient"}"#.to_vec();
+        bytes.resize(crate::archive::MAX_BYTES - 1, b' ');
+        bytes.extend_from_slice(b"\n{\"resourceType\":\"Basic\",\"schema\":\"ownhealth.clinical-archive/v1\"}\n");
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), bytes)?;
+        check_upload_spool("records.ndjson", file.path(), true)?;
+        Ok(())
     }
 
     #[test]
