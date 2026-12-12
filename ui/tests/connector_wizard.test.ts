@@ -148,3 +148,16 @@ test('every code of the client save and the wizard launch reads in es and en', (
 	const es = dict.es as Record<string, string>;
 	assert.deepEqual([...codes].filter((c) => !en['con_err_' + c] || !es['con_err_' + c] || en['con_err_' + c] === es['con_err_' + c]), []);
 });
+
+test('the directory search sends the vendor, and a failed first open is tried again (devices-29)', () => {
+	const page = readFileSync(new URL('../src/routes/connections/add/+page.svelte', import.meta.url), 'utf8');
+	const api = readFileSync(new URL('../src/lib/api/connections.ts', import.meta.url), 'utf8');
+	assert.match(api, /get<BrandsFound>\("\/brands", \{ q, vendor, limit \}\)/);
+	assert.match(page, /searchBrands\(q\.trim\(\), 50, asked\.key\)/);
+	// opened only after the server answered, and a search opens a directory that is not open yet
+	assert.match(page, /directory = \(await openBrands\(\)\)\.directory;\s*opened = true;/);
+	assert.doesNotMatch(page, /opened = true;\s*try/);
+	assert.match(page, /if \(!\(await openDirectory\(\)\)\) return;/);
+	// a directory still filling never reads as "no match"
+	assert.match(page, /hits && !hits\.length && directory\?\.ready/);
+});

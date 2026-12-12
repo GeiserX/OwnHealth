@@ -189,10 +189,17 @@
 	<div class="card">
 		<div class="empty">
 			{t('h1_w_none')}
-			<div class="p2row" style="justify-content:center;margin-top:10px">
-				<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
-				<a class="btn sm" href="/connections/wearables">{t('h1_w_connect')}</a>
-			</div>
+			<!-- Each way in by name, only for someone who manages this profile: a viewer is told who can. -->
+			{#if profile?.can_manage}
+				{t('h1_w_options')}
+				<div class="p2row" style="justify-content:center;margin-top:10px">
+					<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
+					<a class="btn sm" href="/inbox">{t('h1_w_phone')}</a>
+					<a class="btn sm" href="/connections/wearables">{t('h1_w_connect')}</a>
+				</div>
+			{:else}
+				<div class="note" style="margin-top:10px">{tf('h1_w_ask', { name: profile?.display_name ?? '' })}</div>
+			{/if}
 		</div>
 	</div>
 {:else if w.data}

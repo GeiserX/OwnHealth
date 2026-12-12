@@ -692,13 +692,15 @@ pub fn query_patterns(q: &str) -> Option<Vec<String>> {
     (!words.is_empty()).then_some(words)
 }
 
-/// Entries of the household's directory whose name holds every word of `q`, case-insensitive. Names
-/// that start with the query come first, then shorter names. Empty for a query [`query_patterns`]
-/// refuses, or before the directory exists.
+/// Entries of the household's directory whose name holds every word of `q`, case-insensitive, of
+/// `vendor` only when given (before the limit, so another vendor's names never fill it). Names that
+/// start with the query come first, then shorter names. Empty for a query [`query_patterns`] refuses,
+/// or before the directory exists.
 pub async fn search(
     conn: &mut PgConnection,
     household_id: Uuid,
     q: &str,
+    vendor: Option<&str>,
     limit: i64,
 ) -> ownhealth_core::Result<Vec<Hit>> {
     let Some(patterns) = query_patterns(q) else {
@@ -709,6 +711,7 @@ pub async fn search(
     Ok(sqlx::query_as(
         "select b.name, b.endpoint, b.state, b.vendor from fhir_brand b join source s on s.id = b.source_id \
          where s.household_id = $1 and s.kind = $2 and b.name ilike all($3::text[]) \
+         and ($6::text is null or b.vendor = $6) \
          order by (b.name ilike $4) desc, char_length(b.name), b.name, b.endpoint, b.vendor limit $5",
     )
     .bind(household_id)
@@ -716,6 +719,7 @@ pub async fn search(
     .bind(&patterns)
     .bind(&prefix)
     .bind(limit.clamp(1, LIMIT_MAX))
+    .bind(vendor)
     .fetch_all(conn)
     .await?)
 }

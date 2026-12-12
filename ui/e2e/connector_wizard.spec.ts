@@ -432,3 +432,34 @@ test('deleting a client lets a person hide its switched-off connection and keeps
 		sql(`delete from connector_client where id = '${client.id}'`);
 	}
 });
+
+test('a search retries a failed directory open and waits for a ready directory before reporting no match', async ({ page }) => {
+	let opens = 0;
+	let ready = false;
+	const vendors: (string | null)[] = [];
+	await page.route('**/api/brands*', (route) => {
+		if (route.request().method() === 'POST') {
+			if (++opens === 1) return route.fulfill({ status: 503, json: { detail: { code: 'unavailable' } } });
+			return route.fulfill({ json: { created: false, directory: { ready } } });
+		}
+		vendors.push(new URL(route.request().url()).searchParams.get('vendor'));
+		return route.fulfill({ json: { directory: { ready }, results: [] } });
+	});
+	await page.goto('/connections/add?lang=en');
+	await page.locator('label[data-vendor="healow"]').click();
+	await expect(page.getByRole('alert')).toBeVisible();
+	await page.getByLabel('Hospital or clinic name').fill('North');
+	const search = page.getByRole('button', { name: 'Search', exact: true });
+	const noMatch = page.getByText('No facility of this vendor matches that name.');
+	await search.click();
+	await expect(search).toBeEnabled();
+	expect(opens).toBe(2);
+	expect(vendors).toEqual(['healow']);
+	await expect(page.getByRole('alert')).toHaveCount(0);
+	await expect(page.getByText('The directory is being fetched', { exact: false })).toBeVisible();
+	await expect(noMatch).toHaveCount(0);
+	ready = true;
+	await search.click();
+	await expect(noMatch).toBeVisible();
+	expect(opens).toBe(2);
+});

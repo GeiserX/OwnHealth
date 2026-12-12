@@ -243,3 +243,34 @@ test('on a phone an errored row reads as a sentence, not one letter per line, in
 	const [scroll, client] = await section(page).evaluate((el) => [el.scrollWidth, el.clientWidth]);
 	expect(scroll).toBeLessThanOrEqual(client);
 });
+
+test('only a manager gets links to add data on the empty Wearables page', async ({ page, browser, baseURL }) => {
+	// Other tests import readings into Alex's profile. Keep the real grants and return an empty summary.
+	async function openEmptyWearables(p: Page) {
+		const summary = '**/api/profiles/alex/wearables/summary*';
+		await p.route(summary, async (route) => {
+			const response = await route.fetch();
+			await route.fulfill({ response, json: { ...(await response.json()), metrics: [], devices: [] } });
+		});
+		const [response] = await Promise.all([p.waitForResponse(summary), p.goto('/wearables?lang=en')]);
+		expect(response.ok()).toBe(true);
+		const empty = p.locator('.empty').filter({ hasText: 'No device data for this profile yet.' });
+		await expect(empty).toBeVisible();
+		return empty;
+	}
+
+	const manager = await openEmptyWearables(page);
+	await expect(manager.getByRole('link', { name: 'Upload an export' })).toHaveAttribute('href', '/import-review');
+	await expect(manager.getByRole('link', { name: 'Phone push or Nightscout' })).toHaveAttribute('href', '/inbox');
+	await expect(manager.getByRole('link', { name: 'Connect through Open Wearables' })).toHaveAttribute('href', '/connections/wearables');
+
+	const pat = await invited(browser, baseURL!, [{ profile: 'alex', role: 'viewer', categories: ['read:summary', 'read:wearables'] }]);
+	try {
+		const viewer = await openEmptyWearables(await pat.newPage());
+		await expect(viewer).toContainText("Only someone who manages Alex Rivera's profile can add device data.");
+		await expect(viewer).not.toContainText('Upload an export');
+		await expect(viewer.getByRole('link')).toHaveCount(0);
+	} finally {
+		await pat.close();
+	}
+});

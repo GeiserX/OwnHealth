@@ -101,15 +101,20 @@
 		launchError = null;
 		copied = null;
 		choice = v && serverPick(v) === 'list' && v.servers.length ? 'srv:' + v.servers[0] : '';
-		// the first open makes the household's directory source, so only this wizard contacts US vendors
-		if (v?.directory && !opened) {
+		if (v?.directory) await openDirectory();
+	}
+
+	// The first open makes the household's directory source, so only this wizard contacts US vendors. It
+	// counts as open only once the server said so: after a failed open, the next search tries again.
+	async function openDirectory(): Promise<boolean> {
+		if (opened) return true;
+		try {
+			directory = (await openBrands()).directory;
 			opened = true;
-			try {
-				directory = (await openBrands()).directory;
-			} catch (e) {
-				searchError = failure(e);
-			}
+		} catch (e) {
+			searchError = failure(e);
 		}
+		return opened;
 	}
 
 	async function search(e: SubmitEvent) {
@@ -120,7 +125,9 @@
 		searching = true;
 		searchError = null;
 		try {
-			const found = await searchBrands(q.trim(), 50);
+			if (!(await openDirectory())) return;
+			// the vendor goes to the server, which picks its entries before the limit
+			const found = await searchBrands(q.trim(), 50, asked.key);
 			// the person picked another vendor while this search ran: its answer fills no list
 			if (pick !== picks) return;
 			directory = found.directory;
@@ -309,7 +316,8 @@
 				</form>
 				{#if directory && !directory.ready}<div class="note">{t('cw_dir_wait')}</div>{:else if directory?.stale}<div class="note" style="color:var(--watch)">{t('cw_dir_stale')}</div>{/if}
 				{#if searchError}<div class="p2err" role="alert" title={searchError.raw}>{searchError.text}</div>{/if}
-				{#if hits && !hits.length}<div class="note" role="status">{t('cw_search_none')}</div>{/if}
+				<!-- "No match" only from a directory that is read: one still filling says so above instead. -->
+				{#if hits && !hits.length && directory?.ready}<div class="note" role="status">{t('cw_search_none')}</div>{/if}
 				{#if hits?.length}
 					<fieldset class="list">
 						<legend class="sr">{t('cw_search')}</legend>
