@@ -294,17 +294,26 @@ async fn one_hidden_input_hides_the_whole_flag_and_minor_counts_need_genome() ->
     first["src"] = json!([first["src"], row.src_id]);
     body["flags"] = json!([first, body["flags"][1]]);
     body["stale"][0]["src"] = json!(row.src_id);
-    body["withheld"] = json!({"sensitive": 0, "minor_rule": 3});
+    // No sensitive observations in this evaluation, so the entire count is genomic.
+    body["withheld"] = json!({"sensitive": 2, "minor_rule": 3});
     let labs = scope_set(["read:summary", "read:labs"]);
     let view = common::view(&mut tx, pid, &body, &labs).await?;
     let shown = render(&view, "en", "as_reported", "full")?;
     assert_eq!(shown["withheld"]["minor_rule"], 0);
+    assert_eq!(shown["withheld"]["sensitive"], 0);
+    assert!(!shown["limitations"].to_string().contains("sensitive categories"));
     assert!(!shown.to_string().contains(&row.src_id));
     assert_eq!(shown["data"]["flags"].as_array().map(Vec::len), Some(1));
     assert_eq!(shown["data"]["flags"][0]["rank"], 1);
     let view = common::view(&mut tx, pid, &body, &all_scopes()).await?;
     let full = render(&view, "en", "as_reported", "full")?;
     assert_eq!(full["withheld"]["minor_rule"], 3);
+    assert_eq!(full["withheld"]["sensitive"], 2);
+    assert!(
+        full["limitations"]
+            .to_string()
+            .contains("2 facts in sensitive categories")
+    );
     assert_eq!(full["data"]["flags"][0]["src"][1], row.src_id);
     assert_eq!(full["data"]["stale"][0]["src"], row.src_id);
     Ok(())
