@@ -26,6 +26,7 @@
 		['visit', '#6ea8fe', '<path d="M12 4v16M4 12h16"/>'],
 		['lab', '#3fb68b', '<path d="M9 3v7l-4 9h14l-4-9V3"/>'],
 		['imaging', '#c39bd3', '<circle cx="12" cy="12" r="6"/>'],
+		['symptom_episode', '#eea37c', '<path d="M2 12h5l3-7 4 14 3-7h5"/>'],
 		['diagnosis', '#ef6b73', '<path d="M12 6v7M12 17v1"/>'],
 		['medication', '#e0a84a', '<path d="M6 12h12"/>'],
 		['procedure', '#e88fb4', '<path d="m7 7 10 10M7 17 17 7"/>'],
@@ -34,7 +35,7 @@
 		['genome', '#b7c38c', '<path d="M8 4c0 8 8 8 8 16M16 4c0 8-8 8-8 16"/>']
 	];
 	const TY = Object.fromEntries(TYPES.map(([k, c, g]) => [k, { c, g }])) as Record<Ty, { c: string; g: string }>;
-	const tyName = (k: string) => (k === 'procedure' || k === 'document' ? t('tl_ty_' + k) : t('h1_ty_' + k));
+	const tyName = (k: string) => k === 'symptom_episode' ? t('hl_symptom_episode_title') : (k === 'procedure' || k === 'document' ? t('tl_ty_' + k) : t('h1_ty_' + k));
 
 	const profile = $derived(currentProfile());
 	const tl = new Loader<Timeline>();
@@ -223,6 +224,12 @@
 						<div class="body">
 							<div>
 								<div class="t1">{e.title}</div>
+								{#if e.type === 'symptom_episode'}
+									<div class="t2">
+										{e.started_at ? new Date(e.started_at).toLocaleString(i18n.lang) : e.started_on}
+										{#if e.ended_at || e.ended_on} – {e.ended_at ? new Date(e.ended_at).toLocaleString(i18n.lang) : e.ended_on}{/if}
+									</div>
+								{/if}
 								{#if e.detail}<div class="t2">{e.detail}</div>{/if}
 								{#if e.document_id}<DocumentFileLink id={e.document_id} label={e.filename?.text ?? t('i2_open_doc')} docType={e.doc_type ?? null} {profile} class="t2 fname" title={e.filename?.text} />
 								{:else if e.filename}<div class="t2 fname" title={e.filename.text}>{e.filename.text}</div>{/if}

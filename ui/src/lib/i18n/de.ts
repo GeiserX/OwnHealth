@@ -2,6 +2,27 @@
 import type { Table } from './langs.ts';
 
 export const de: Table = {
+	// ---- Health log: symptom episodes ----
+	hl_symptom_episode_title: "Symptome",
+	hl_symptom_episode_add: "Symptom erfassen",
+	hl_symptom_episode_note: "Jede Episode hat einen eigenen Eintrag. Uhrzeiten sind optional. Das Ende lässt sich später ergänzen.",
+	hl_symptom_episode_empty: "Noch keine Symptome erfasst.",
+	hl_symptom_episode_untitled: "Symptom",
+	hl_symptom_episode_duration: "Dauer",
+	hl_symptom_episode_f_symptom: "Symptom",
+	hl_symptom_episode_f_started_on: "Anfangsdatum",
+	hl_symptom_episode_f_started_at: "Anfangszeit",
+	hl_symptom_episode_f_ended_on: "Enddatum",
+	hl_symptom_episode_f_ended_at: "Endzeit",
+	hl_symptom_episode_f_site: "Körperstelle",
+	hl_symptom_episode_f_intensity: "Stärke (0–10)",
+	hl_symptom_episode_f_scale: "Verwendete Skala",
+	hl_symptom_episode_f_triggers: "Mögliche Auslöser",
+	hl_symptom_episode_f_triggers_hint: "Ein Eintrag pro Zeile, bis zu 20.",
+	hl_symptom_episode_f_condition_id: "Zugehörige Erkrankung",
+	hl_symptom_episode_f_cycle_entry_id: "Zykluseintrag",
+	hl_symptom_episode_f_cycle_entry_id_hint: "Für verknüpfte Episoden gilt der gleiche Schutz wie für den Zykluseintrag.",
+	hl_symptom_episode_f_note: "Notiz",
 	// ---- Health log ----
 	hl_nav: "Gesundheitstagebuch",
 	hl_intro: "Was du mit der Zeit festhältst, jeweils mit Datum. Eine Korrektur behält die frühere Version im Verlauf.",

@@ -2,6 +2,27 @@
 import type { Table } from './langs.ts';
 
 export const fr: Table = {
+	// ---- Health log: symptom episodes ----
+	hl_symptom_episode_title: "Épisodes de symptômes",
+	hl_symptom_episode_add: "Ajouter un symptôme",
+	hl_symptom_episode_note: "Chaque épisode a sa propre entrée. Les heures sont facultatives. La fin peut être ajoutée plus tard.",
+	hl_symptom_episode_empty: "Aucun symptôme enregistré pour le moment.",
+	hl_symptom_episode_untitled: "Symptôme",
+	hl_symptom_episode_duration: "Durée",
+	hl_symptom_episode_f_symptom: "Symptôme",
+	hl_symptom_episode_f_started_on: "Date de début",
+	hl_symptom_episode_f_started_at: "Heure de début",
+	hl_symptom_episode_f_ended_on: "Date de fin",
+	hl_symptom_episode_f_ended_at: "Heure de fin",
+	hl_symptom_episode_f_site: "Zone du corps",
+	hl_symptom_episode_f_intensity: "Intensité (0–10)",
+	hl_symptom_episode_f_scale: "Échelle utilisée",
+	hl_symptom_episode_f_triggers: "Déclencheurs possibles",
+	hl_symptom_episode_f_triggers_hint: "Un par ligne, jusqu’à 20.",
+	hl_symptom_episode_f_condition_id: "Affection associée",
+	hl_symptom_episode_f_cycle_entry_id: "Entrée du cycle",
+	hl_symptom_episode_f_cycle_entry_id_hint: "Un épisode lié bénéficie de la même protection que l’entrée du cycle.",
+	hl_symptom_episode_f_note: "Note",
 	// ---- Health log ----
 	hl_nav: "Journal de santé",
 	hl_intro: "Ce que vous notez au fil du temps, chaque élément avec sa date. Une correction garde la version précédente dans l'historique.",

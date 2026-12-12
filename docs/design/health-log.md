@@ -1,6 +1,6 @@
 # Health log records
 
-A health log record is one thing that happened to a person at a time: a dose taken or skipped, and later a symptom, a device, a goal, a pregnancy, a questionnaire answer or a specimen. Each kind is its own table and its own FHIR resource, but they share one way to store, correct, protect and move them. This page says how that works, then describes each kind.
+A health log record is one thing that happened to a person at a time: a dose taken or skipped, or an episode of a symptom. Each kind is its own table and its own FHIR resource, but they share one way to store, correct, protect and move them. This page says how that works, then describes each kind.
 
 ## How every kind behaves
 
@@ -36,3 +36,20 @@ One dose of a medicine or supplement: taken, skipped on purpose, or not known. A
 A dose needs a course or a medicine name, and a due time or a taken time. Logging a dose never changes the course, the medication list or the drug check.
 
 FHIR: `MedicationAdministration`. `status` is `completed`, `not-done` or `unknown`; `effectiveDateTime` is the taken time (the due time for a dose not taken); the due time also travels in the extension `urn:ownhealth:fhir:scheduled-at`; the skip reason is `statusReason`, the reason for a dose taken is `reasonCode`; `dosage.dose` holds the amount; `supportingInformation` points at the `MedicationStatement` of the course. An imported administration marked `entered-in-error` is not stored.
+
+## Symptom episodes: `symptom_episode`
+
+Each occurrence has its own record under `/profiles/{p}/symptom-episodes`. Two headaches on the same day can have different triggers and durations. A correction can add the end later. The timeline shows each current episode once, on its start day.
+
+| Field | Meaning |
+| --- | --- |
+| `symptom` | Required description, up to 500 characters. |
+| `started_on`, `started_at` | Exactly one start, either a date or an instant with an offset. |
+| `ended_on`, `ended_at` | Optional end with the same precision choices. The end cannot precede the start. Mixed precision uses UTC days. Only two instants give an elapsed duration. |
+| `site`, `intensity`, `scale` | Body area, whole number from 0 through 10, and the scale used. |
+| `triggers`, `note` | Up to 20 distinct possible triggers of up to 200 characters each, and an optional note. |
+| `condition_id`, `cycle_entry_id` | Optional links to specific versions. A cycle link always adds the reproductive label. Only the browser can set or see that link. MCP accepts a condition handle. |
+
+Changing precision in a patch requires clearing the old field with `null`. The app does this when a person adds or removes a time.
+
+FHIR `Observation` carries the category `urn:ownhealth:fhir:record-kind` with code `symptom_episode`. The description goes in `code.text`, the interval in `effectivePeriod`, the intensity in `valueInteger` and the location in `bodySite`. The extensions `urn:ownhealth:fhir:symptom-scale` and `urn:ownhealth:fhir:symptom-trigger` carry the scale and individual triggers. The native archive preserves local links. Imported identifiers never select local conditions or cycle entries.

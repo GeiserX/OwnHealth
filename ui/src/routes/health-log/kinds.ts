@@ -4,13 +4,18 @@ import type { RecordOut } from '../../lib/api/types.ts';
 /** How one field is entered. The server checks every value again and names the field it refuses. */
 export interface FieldUi {
 	name: string;
-	type: 'text' | 'textarea' | 'enum' | 'datetime' | 'date' | 'number' | 'link';
+	type: 'text' | 'textarea' | 'enum' | 'datetime' | 'date' | 'number' | 'int' | 'list' | 'link';
 	required?: boolean;
 	options?: readonly string[];
 	/** For a link: the records it may point to (`/records/<kind>`). */
-	recordKind?: RecordOut['kind'];
+	recordKind?: RecordOut['kind'] | 'cycle_entry';
+	/** A time here turns the paired date into a single timestamp on the wire. */
+	dateField?: string;
+	min?: number;
 	max?: number;
 }
+
+export type LinkOption = Pick<RecordOut, 'id' | 'title'>;
 
 export interface KindUi {
 	kind: string;
@@ -46,6 +51,26 @@ export const KINDS: KindUi[] = [
 			{ name: 'reason', type: 'text', max: 500 },
 			{ name: 'note', type: 'textarea', max: 4000 }
 		]
+	},
+	{
+		kind: 'symptom_episode',
+		collection: 'symptom-episodes',
+		titleField: 'symptom',
+		whenFields: ['started_at', 'started_on'],
+		fields: [
+			{ name: 'symptom', type: 'text', required: true, max: 500 },
+			{ name: 'site', type: 'text', max: 200 },
+			{ name: 'started_on', type: 'date', required: true },
+			{ name: 'started_at', type: 'datetime', dateField: 'started_on' },
+			{ name: 'ended_on', type: 'date' },
+			{ name: 'ended_at', type: 'datetime', dateField: 'ended_on' },
+			{ name: 'intensity', type: 'int', min: 0, max: 10 },
+			{ name: 'scale', type: 'text', max: 100 },
+			{ name: 'triggers', type: 'list' },
+			{ name: 'condition_id', type: 'link', recordKind: 'condition' },
+			{ name: 'cycle_entry_id', type: 'link', recordKind: 'cycle_entry' },
+			{ name: 'note', type: 'textarea', max: 4000 }
+		]
 	}
 ];
 
@@ -79,7 +104,19 @@ export function instant(local: string, original: unknown): string | null {
 export function draftValue(field: FieldUi, value: unknown): string {
 	if (value === null || value === undefined) return '';
 	if (field.type === 'datetime') return localTime(value);
+	if (field.type === 'list' && Array.isArray(value)) return value.join('\n');
 	return String(value);
+}
+
+export function draftOf(spec: KindUi, row: LogRecord | null): Record<string, string> {
+	const draft = Object.fromEntries(spec.fields.map((f) => [f.name, draftValue(f, row?.[f.name])]));
+	for (const field of spec.fields) {
+		if (!field.dateField || !draft[field.name]) continue;
+		const [date, time] = draft[field.name].split('T');
+		draft[field.dateField] = date;
+		draft[field.name] = time;
+	}
+	return draft;
 }
 
 /** The stored value for the form's text (`null` for an empty field). */
@@ -88,6 +125,8 @@ export function wireValue(field: FieldUi, text: string, original: unknown): unkn
 	if (!trimmed) return null;
 	if (field.type === 'datetime') return instant(trimmed, original);
 	if (field.type === 'number') return Number(trimmed.replace(',', '.'));
+	if (field.type === 'int') return Number(trimmed);
+	if (field.type === 'list') return [...new Set(trimmed.split('\n').map((s) => s.trim()).filter(Boolean))];
 	return trimmed;
 }
 
@@ -103,15 +142,24 @@ export function body(
 	canChangeLink: boolean
 ): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
+	const values = { ...draft };
+	for (const field of spec.fields) {
+		if (field.dateField && draft[field.name]) {
+			values[field.name] = draft[field.dateField] + 'T' + draft[field.name];
+			values[field.dateField] = '';
+		}
+	}
 	for (const field of spec.fields) {
 		if (field.type === 'link' && !canChangeLink) continue;
-		const value = wireValue(field, draft[field.name] ?? '', previous?.[field.name]);
+		const value = wireValue(field, values[field.name] ?? '', previous?.[field.name]);
 		if (!previous) {
 			if (value !== null) out[field.name] = value;
 			continue;
 		}
 		const before = previous[field.name] ?? null;
-		const same = field.type === 'number' && before !== null ? Number(before) === value : before === value;
+		const same = field.type === 'list'
+			? JSON.stringify(before ?? []) === JSON.stringify(value ?? [])
+			: field.type === 'number' && before !== null ? Number(before) === value : before === value;
 		if (!same) out[field.name] = value;
 	}
 	return out;
@@ -119,7 +167,11 @@ export function body(
 
 /** The required fields the draft leaves empty. */
 export function missing(spec: KindUi, draft: Record<string, string>): string[] {
-	return spec.fields.filter((f) => f.required && !(draft[f.name] ?? '').trim()).map((f) => f.name);
+	const required = new Set(spec.fields.filter((f) => f.required).map((f) => f.name));
+	for (const f of spec.fields) {
+		if (f.dateField && draft[f.name]) required.add(f.dateField);
+	}
+	return [...required].filter((key) => !(draft[key] ?? '').trim());
 }
 
 /** The field a server error names (`dose: must be at least 0`), when it is one of this kind's. */
@@ -147,4 +199,10 @@ export function reviewFields(payload: Record<string, unknown>) {
 		.filter((field) => field.type !== 'link' && record[field.name] != null)
 		.map(({ name }) => ({ name, value: record[name] }));
 	return { kind: spec.kind, fields };
+}
+
+/** Only two instants give a measured duration. A date alone never implies midnight. */
+export function elapsedMinutes(row: LogRecord): number | null {
+	if (typeof row.started_at !== 'string' || typeof row.ended_at !== 'string') return null;
+	return (Date.parse(row.ended_at) - Date.parse(row.started_at)) / 60_000;
 }

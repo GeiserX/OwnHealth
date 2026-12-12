@@ -29,3 +29,7 @@ export const saveLog = (profile: string, collection: string, body: Record<string
 
 export const retractLog = (profile: string, collection: string, id: Uuid, reason: string) =>
 	post<LogRecord>(path(profile, collection) + '/' + id + '/retract', { reason });
+
+/** Cycle records have their own sensitive browser endpoint. Only dates appear in the picker. */
+export const cycleLinks = (profile: string) =>
+	get<{ items: { id: Uuid; date: string; lifecycle: Lifecycle }[] }>(p(profile) + '/cycle', { lifecycle: 'all' });

@@ -1,4 +1,4 @@
-//! MCP read and propose for health log records: doses taken or skipped (core-data-28).
+//! MCP read and propose for health log records (core-data-28 and core-data-29).
 
 mod common;
 
@@ -188,5 +188,66 @@ async fn a_dose_of_a_private_course_is_hidden_from_a_token_without_read_sensitiv
 
     let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
     assert!(doses(&narrow).await?.is_empty(), "the dose inherits its course's label");
+    Ok(())
+}
+
+#[tokio::test]
+async fn symptom_episodes_use_condition_handles_and_review_each_change() -> R {
+    let w = world().await?;
+    let token = w.token(Tok { identity_mode: "pseudonymous", ..Tok::default() }).await?;
+    let mcp = w.connect(&token).await?;
+    let condition = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": w.pid("alex"), "text": "Synthetic condition", "sensitivity": ["mental_health"]}),
+    )?;
+    let condition_id = add_record(
+        &mut *w.conn().await?,
+        &condition,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        RecordOptions::new("person"),
+    )
+    .await?
+    .id;
+    let conditions = mcp.call("list_records", json!({"profile":"alex", "kind":"condition"})).await?.ok();
+    let handle = conditions["data"]["records"].as_array().context("conditions")?.iter()
+        .find(|row| row["fields"]["text"]["text"] == "Synthetic condition").context("condition")?["id"].clone();
+    assert_ne!(handle, json!(condition_id));
+    let query = json!({"profile":"alex","kind":"symptom_episode"});
+    let add = proposed(&mcp, json!({
+        "profile":"alex", "request_id":Uuid::new_v4(), "record_kind":"symptom_episode", "op":"add",
+        "fields":{"symptom":"Headache", "started_on":"2026-03-02", "condition_id":handle, "triggers":["Light"]}
+    })).await?;
+    let pending = mcp.call("list_records", query.clone()).await?.ok();
+    assert_eq!(pending["data"]["records"], json!([]));
+    accept(&w, add).await?;
+    let listed = mcp.call("list_records", query.clone()).await?.ok();
+    let row = &listed["data"]["records"][0];
+    assert_eq!(row["fields"]["condition_id"], handle);
+    assert_eq!(row["fields"]["symptom"]["text"], "Headache");
+    assert_eq!(row["fields"]["triggers"][0]["text"], "Light");
+    assert_eq!(row["fields"]["sensitivity"], json!(["mental_health"]));
+    assert!(!row.to_string().contains(&condition_id.to_string()));
+    let mut fix = json!({"profile":"alex","request_id":Uuid::new_v4(),"record_kind":"symptom_episode",
+        "op":"correct","target":{"id":row["id"],"version":row["version"]},
+        "reason":"Episode ended", "fields":{"ended_on":"2026-03-03"}});
+    let first = proposed(&mcp, fix.clone()).await?;
+    fix["request_id"] = json!(Uuid::new_v4());
+    let competing = proposed(&mcp, fix).await?;
+    accept(&w, first).await?;
+    let reviewer = Principal::session(w.user("alex"), w.family.household_id);
+    let mut tx = w.db.pool.begin().await?;
+    let stale = change::accept_queued(&mut tx, &w.rt, &reviewer, competing, None)
+        .await
+        .expect_err("stale correction");
+    assert!(matches!(stale, Fail::Tool(ref e) if e.code == "stale_version"));
+    tx.rollback().await?;
+    let timeline = json!({"profile":"alex","kinds":["symptom_episode"]});
+    let events = mcp.call("get_timeline", timeline.clone()).await?.ok();
+    let current = mcp.call("list_records", query.clone()).await?.ok();
+    assert_eq!(events["data"]["events"][0]["record_id"], current["data"]["records"][0]["id"]);
+    assert_eq!(events["data"]["events"][0]["end_date"], "2026-03-03");
+    let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    assert_eq!(narrow.call("list_records", query).await?.ok()["data"]["records"], json!([]));
+    assert_eq!(narrow.call("get_timeline", timeline).await?.ok()["data"]["events"], json!([]));
     Ok(())
 }

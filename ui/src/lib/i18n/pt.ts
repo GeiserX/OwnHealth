@@ -2,6 +2,27 @@
 import type { Table } from './langs.ts';
 
 export const pt: Table = {
+	// ---- Health log: symptom episodes ----
+	hl_symptom_episode_title: "Episódios de sintomas",
+	hl_symptom_episode_add: "Registar um sintoma",
+	hl_symptom_episode_note: "Cada episódio tem o seu próprio registo. As horas são opcionais. O fim pode ser acrescentado mais tarde.",
+	hl_symptom_episode_empty: "Ainda não há sintomas registados.",
+	hl_symptom_episode_untitled: "Sintoma",
+	hl_symptom_episode_duration: "Duração",
+	hl_symptom_episode_f_symptom: "Sintoma",
+	hl_symptom_episode_f_started_on: "Data de início",
+	hl_symptom_episode_f_started_at: "Hora de início",
+	hl_symptom_episode_f_ended_on: "Data de fim",
+	hl_symptom_episode_f_ended_at: "Hora de fim",
+	hl_symptom_episode_f_site: "Zona do corpo",
+	hl_symptom_episode_f_intensity: "Intensidade (0–10)",
+	hl_symptom_episode_f_scale: "Escala utilizada",
+	hl_symptom_episode_f_triggers: "Possíveis fatores desencadeantes",
+	hl_symptom_episode_f_triggers_hint: "Um por linha, até 20.",
+	hl_symptom_episode_f_condition_id: "Condição associada",
+	hl_symptom_episode_f_cycle_entry_id: "Registo do ciclo",
+	hl_symptom_episode_f_cycle_entry_id_hint: "Um episódio associado tem as mesmas definições de privacidade do registo do ciclo.",
+	hl_symptom_episode_f_note: "Nota",
 	// ---- Health log ----
 	hl_nav: "Diário de saúde",
 	hl_intro: "O que registas ao longo do tempo, cada coisa com a sua data. Uma correção guarda a versão anterior no histórico.",

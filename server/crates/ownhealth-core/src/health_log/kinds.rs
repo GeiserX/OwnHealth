@@ -7,7 +7,7 @@ use super::{Field, KindSpec, LinkTarget, Ty};
 use crate::error::{Error, Result};
 
 /// Every health log kind, in the order the app lists them.
-pub static KINDS: &[&KindSpec] = &[DOSE_EVENT];
+pub static KINDS: &[&KindSpec] = &[DOSE_EVENT, SYMPTOM_EPISODE];
 
 /// The text of a FHIR CodeableConcept: its text, else its first coding's display or code.
 pub fn concept_text(concept: &Value) -> Option<String> {
@@ -219,6 +219,146 @@ fn dose_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, String> 
             .and_then(|n| n["text"].as_str())
             .map(|n| json!(n)),
     );
+    Ok(out)
+}
+
+// --------------------------------------------------------- symptom_episode --
+
+pub const SYMPTOM_EPISODE: &KindSpec = &KindSpec {
+    kind: "symptom_episode",
+    table: "symptom_episode",
+    path: "symptom-episodes",
+    fields: &[
+        Field::req("symptom", Ty::Text(500)),
+        Field::opt("started_on", Ty::Date),
+        Field::opt("started_at", Ty::DateTime),
+        Field::opt("ended_on", Ty::Date),
+        Field::opt("ended_at", Ty::DateTime),
+        Field::opt("site", Ty::Text(200)),
+        Field::opt("intensity", Ty::Int { min: 0, max: 10 }),
+        Field::opt("scale", Ty::Text(100)),
+        Field::opt("triggers", Ty::TextList { items: 20, len: 200 }),
+        Field::opt(
+            "condition_id",
+            Ty::Link(LinkTarget {
+                table: "condition",
+                mcp_kind: Some("condition"),
+                copy: None,
+            }),
+        ),
+        // The cycle table requires reproductive sensitivity. Its browser-only view uses
+        // read:records plus read:sensitive on the same grant, just like labelled episodes.
+        Field::opt(
+            "cycle_entry_id",
+            Ty::Link(LinkTarget {
+                table: "cycle_entry",
+                mcp_kind: None,
+                copy: None,
+            }),
+        ),
+        Field::opt("note", Ty::Text(4000)),
+    ],
+    title_field: "symptom",
+    when_fields: &["started_at", "started_on"],
+    forced_labels: &[],
+    check: symptom_check,
+    fhir_type: "Observation",
+    fhir_marker: Some("symptom_episode"),
+    to_fhir: symptom_to_fhir,
+    from_fhir: symptom_from_fhir,
+};
+
+fn symptom_check(f: &Map<String, Value>) -> Result<()> {
+    if f["started_on"].is_null() == f["started_at"].is_null() {
+        return Err(Error::Invalid("started_on: provide exactly one of started_on or started_at".into()));
+    }
+    if !f["ended_on"].is_null() && !f["ended_at"].is_null() {
+        return Err(Error::Invalid("ended_on: provide only one of ended_on or ended_at".into()));
+    }
+    // Compare instants with their offsets. With only a date on either side, compare UTC
+    // calendar days so the decision stays the same after a timestamptz round trip.
+    let instant = |key: &str| f[key].as_str().and_then(|s| crate::pyjson::parse_datetime(s).ok());
+    let day = |key: &str| f[key].as_str().and_then(|s| s.parse::<chrono::NaiveDate>().ok());
+    let start = instant("started_at");
+    let end = instant("ended_at");
+    let backwards = match (start, end) {
+        (Some(a), Some(b)) => b < a,
+        _ => {
+            let a = day("started_on").or_else(|| start.map(|v| v.naive_utc().date()));
+            let b = day("ended_on").or_else(|| end.map(|v| v.naive_utc().date()));
+            a.zip(b).is_some_and(|(a, b)| b < a)
+        }
+    };
+    if backwards {
+        let field = if end.is_some() { "ended_at" } else { "ended_on" };
+        return Err(Error::Invalid(format!("{field}: must not be before the start")));
+    }
+    Ok(())
+}
+
+const SCALE_URL: &str = "urn:ownhealth:fhir:symptom-scale";
+const TRIGGER_URL: &str = "urn:ownhealth:fhir:symptom-trigger";
+
+fn symptom_to_fhir(row: &Map<String, Value>) -> Value {
+    let mut period = Map::new();
+    put(&mut period, "start", some(row, "started_at").or_else(|| some(row, "started_on")));
+    put(&mut period, "end", some(row, "ended_at").or_else(|| some(row, "ended_on")));
+    let mut out = Map::new();
+    out.insert("status".into(), json!("final"));
+    out.insert(
+        "category".into(),
+        json!([{"coding": [{"system": super::RECORD_KIND_SYSTEM, "code": SYMPTOM_EPISODE.kind}]}]),
+    );
+    out.insert("code".into(), text_concept(&row["symptom"]));
+    out.insert("effectivePeriod".into(), Value::Object(period));
+    put(&mut out, "bodySite", some(row, "site").map(|s| text_concept(&s)));
+    put(&mut out, "valueInteger", some(row, "intensity"));
+    put(&mut out, "note", some(row, "note").map(|n| json!([{"text": n}])));
+    let mut extensions = Vec::new();
+    if let Some(scale) = some(row, "scale") {
+        extensions.push(json!({"url": SCALE_URL, "valueString": scale}));
+    }
+    if let Some(triggers) = row.get("triggers").and_then(Value::as_array) {
+        for trigger in triggers {
+            extensions.push(json!({"url": TRIGGER_URL, "valueString": trigger}));
+        }
+    }
+    if !extensions.is_empty() {
+        out.insert("extension".into(), Value::Array(extensions));
+    }
+    Value::Object(out)
+}
+
+fn symptom_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, String> {
+    match r["status"].as_str() {
+        Some("final" | "amended" | "corrected") => {}
+        Some("entered-in-error") => return Err("entered in error".into()),
+        _ => return Err("expected a final, amended or corrected symptom observation".into()),
+    }
+    let mut out = Map::new();
+    put(&mut out, "symptom", concept_text(&r["code"]).map(Value::String));
+    for (key, date, time) in [("start", "started_on", "started_at"), ("end", "ended_on", "ended_at")] {
+        if let Some(value) = r["effectivePeriod"].get(key) {
+            let text = value.as_str().ok_or_else(|| format!("invalid effectivePeriod.{key}"))?;
+            let field = if text.contains('T') { time } else { date };
+            out.insert(field.into(), value.clone());
+        }
+    }
+    put(&mut out, "site", concept_text(&r["bodySite"]).map(Value::String));
+    put(&mut out, "intensity", r.get("valueInteger").cloned());
+    put(&mut out, "note", r["note"][0].get("text").cloned());
+    put(&mut out, "scale", extension_value(r, SCALE_URL, "valueString").cloned());
+    let triggers: Vec<_> = r["extension"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["url"] == TRIGGER_URL)
+        .map(|e| e["valueString"].clone())
+        .collect();
+    if !triggers.is_empty() {
+        out.insert("triggers".into(), Value::Array(triggers));
+    }
+    // Local record versions only travel in the native archive. A foreign id is not a local link.
     Ok(out)
 }
 

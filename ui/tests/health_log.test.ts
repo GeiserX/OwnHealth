@@ -7,7 +7,7 @@ import { dict } from '../src/lib/i18n/dict.ts';
 import { fr } from '../src/lib/i18n/fr.ts';
 import { it } from '../src/lib/i18n/it.ts';
 import { pt } from '../src/lib/i18n/pt.ts';
-import { KINDS, body, errorField, fieldKey, kindUi, localTime, missing, optionKey, reviewFields, when } from '../src/routes/health-log/kinds.ts';
+import { KINDS, body, draftOf as logDraft, elapsedMinutes, errorField, fieldKey, kindUi, localTime, missing, optionKey, reviewFields, when } from '../src/routes/health-log/kinds.ts';
 
 const dose = kindUi('dose_event')!;
 
@@ -77,7 +77,7 @@ test('a dose is placed at when it was taken, else when it was due', () => {
 
 test('every health log label is translated in every language', () => {
 	const tables: Record<string, Record<string, string>> = { en: dict.en, es: dict.es, ca, de, fr, it, pt };
-	const keys: string[] = [];
+	const keys = ['hl_symptom_episode_duration', 'hl_symptom_episode_f_triggers_hint', 'hl_symptom_episode_f_cycle_entry_id_hint'];
 	for (const spec of KINDS) {
 		for (const suffix of ['title', 'add', 'note', 'empty', 'untitled']) keys.push(`hl_${spec.kind}_${suffix}`);
 		for (const field of spec.fields) {
@@ -101,4 +101,32 @@ test('the import review shows the proposed dose without raw source content or lo
 		{ name: 'dose_state', value: 'skipped' }
 	]);
 	assert.equal(reviewFields({ ...payload, projection: 'record' }), null);
+});
+
+test('episode drafts keep date precision, intensity zero and one trigger per line', () => {
+	const spec = kindUi('symptom_episode')!;
+	const fields = { symptom: 'Headache', started_on: '2026-03-02', intensity: '0', triggers: ' Light \nNoise\nLight' };
+	const saved = body(spec, fields, null, true);
+	assert.deepEqual(saved, { symptom: 'Headache', started_on: '2026-03-02', intensity: 0, triggers: ['Light', 'Noise'] });
+	const row = { ...stored, kind: spec.kind, ...saved };
+	const draft = logDraft(spec, row);
+	assert.equal(draft.triggers, 'Light\nNoise');
+	assert.equal(when(spec, row), '2026-03-02');
+	assert.equal(elapsedMinutes(row), null);
+	assert.deepEqual(body(spec, draft, row, true), {});
+	assert.deepEqual(body(spec, { ...draft, triggers: '', intensity: '' }, row, true), { triggers: null, intensity: null });
+	assert.deepEqual(missing(spec, { ...draft, ended_at: '12:00' }), ['ended_on']);
+	assert.deepEqual(body(spec, { ...draft, started_at: '08:15' }, row, true), {
+		started_on: null, started_at: new Date('2026-03-02T08:15').toISOString()
+	});
+});
+
+test('ending a timed episode preserves the exact start instant and its links', () => {
+	const spec = kindUi('symptom_episode')!;
+	const row = { ...stored, kind: spec.kind, symptom: 'Headache', started_at: '2026-03-02T08:15:12Z', cycle_entry_id: 'private' };
+	const draft = logDraft(spec, row);
+	assert.deepEqual(body(spec, draft, row, false), {});
+	assert.deepEqual(body(spec, { ...draft, started_at: '' }, row, false), { started_at: null, started_on: draft.started_on });
+	assert.deepEqual(body(spec, { ...draft, ended_on: '2026-03-03' }, row, false), { ended_on: '2026-03-03' });
+	assert.equal(elapsedMinutes({ ...row, ended_at: '2026-03-02T10:00:12+01:00' }), 45);
 });

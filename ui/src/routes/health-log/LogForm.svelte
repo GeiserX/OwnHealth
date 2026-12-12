@@ -4,11 +4,10 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { retractLog, saveLog, type LogRecord } from '#lib/api/health-log';
 	import { ApiError } from '#lib/api/core';
-	import type { RecordOut } from '#lib/api/types';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import { body, draftValue, errorField, fieldKey, missing, optionKey, type KindUi } from './kinds';
+	import { body, draftOf, errorField, fieldKey, missing, optionKey, type KindUi, type LinkOption } from './kinds';
 
 	let {
 		profile, spec, row, retracting, canChangeLink, targets, loadingLinks, busy = $bindable(),
@@ -20,7 +19,7 @@
 		retracting: boolean;
 		canChangeLink: boolean;
 		/** Linkable records by field name: what this reader can see. */
-		targets: Record<string, RecordOut[]>;
+		targets: Record<string, LinkOption[]>;
 		loadingLinks: boolean;
 		busy: boolean;
 		onstale: () => void;
@@ -30,7 +29,7 @@
 
 	// The form is mounted for one add, correction or retraction.
 	const draft = $state<Record<string, string>>(
-		untrack(() => Object.fromEntries(spec.fields.map((f) => [f.name, draftValue(f, row?.[f.name])])))
+		untrack(() => draftOf(spec, row))
 	);
 	let reason = $state('');
 	let error = $state<string | null>(null);
@@ -89,9 +88,9 @@
 			<label>{t('me_reason')}<input autocomplete="off" class="p2in" bind:value={reason} maxlength={500} required /></label>
 		{:else}
 			<div class="fields">
-				{#each spec.fields as field (field.name)}
+				{#each spec.fields.filter((f) => f.recordKind !== 'cycle_entry' || targets[f.name]) as field (field.name)}
 					{@const label = t(fieldKey(spec.kind, field.name)) + (field.required ? ' *' : '')}
-					<div class:wide={field.type === 'textarea' || field.type === 'link'}>
+					<div class:wide={field.type === 'textarea' || field.type === 'list' || field.type === 'link'}>
 						{#if field.type === 'link' && !canChangeLink}
 							<span>{label}</span>
 							<span class="dim">{t('hl_link_read_only')}</span>
@@ -114,7 +113,7 @@
 									<option value={option}>{t(optionKey(spec.kind, field.name, option))}</option>
 								{/each}
 							</select>
-						{:else if field.type === 'textarea'}
+						{:else if field.type === 'textarea' || field.type === 'list'}
 							<label for={id(field.name)}>{label}</label>
 							<textarea id={id(field.name)} autocomplete="off" class="p2in" rows="3" maxlength={field.max} bind:value={draft[field.name]}></textarea>
 						{:else}
@@ -123,11 +122,12 @@
 								id={id(field.name)}
 								class="p2in"
 								autocomplete="off"
-								type={field.type === 'datetime' ? 'datetime-local' : field.type === 'date' ? 'date' : field.type === 'number' ? 'number' : 'text'}
-								step={field.type === 'number' ? 'any' : undefined}
-								min={field.type === 'number' ? 0 : undefined}
-								inputmode={field.type === 'number' ? 'decimal' : undefined}
-								maxlength={field.max}
+								type={field.dateField ? 'time' : field.type === 'datetime' ? 'datetime-local' : field.type === 'date' ? 'date' : field.type === 'number' || field.type === 'int' ? 'number' : 'text'}
+								step={field.type === 'number' ? 'any' : field.type === 'int' ? 1 : undefined}
+								min={field.type === 'number' ? 0 : field.min}
+								max={field.type === 'int' ? field.max : undefined}
+								inputmode={field.type === 'number' ? 'decimal' : field.type === 'int' ? 'numeric' : undefined}
+								maxlength={field.type === 'text' ? field.max : undefined}
 								required={field.required}
 								value={draft[field.name]}
 								oninput={(e) => draft[field.name] = e.currentTarget.value}

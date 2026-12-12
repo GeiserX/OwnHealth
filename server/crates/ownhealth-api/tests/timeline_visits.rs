@@ -319,6 +319,7 @@ async fn without_records_scope_no_bars_visits_or_documents() -> R {
             "imaging",
             "medication",
             "procedure",
+            "symptom_episode",
             "vaccine",
             "visit"
         ])

@@ -1,19 +1,19 @@
 <script lang="ts">
 	import '#lib/components/pages2/pages2.css';
-	import { listLog, type LogRecord } from '#lib/api/health-log';
+	import { cycleLinks, listLog, type LogRecord } from '#lib/api/health-log';
 	import { listRecords } from '#lib/api/manage';
-	import type { ProfileSummary, RecordOut } from '#lib/api/types';
+	import type { ProfileSummary } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { errText, Loader } from '#lib/components/pages1/util.svelte';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
-	import { fieldKey, optionKey, split, when, type FieldUi, type KindUi } from './kinds';
+	import { elapsedMinutes, fieldKey, optionKey, split, when, type FieldUi, type KindUi, type LinkOption } from './kinds';
 	import LogForm from './LogForm.svelte';
 
 	let { profile, spec, canWrite }: { profile: ProfileSummary; spec: KindUi; canWrite: boolean } = $props();
 
 	const rows = new Loader<LogRecord[]>();
-	const links = new Loader<Record<string, RecordOut[]>>();
+	const links = new Loader<Record<string, LinkOption[]>>();
 	const groups = $derived(split(rows.data ?? []));
 	const linkFields = $derived(spec.fields.filter((f) => f.type === 'link'));
 	const readable = $derived(profile.scopes.includes('read:records'));
@@ -21,6 +21,7 @@
 	const editSensitive = $derived(profile.scopes.includes('read:sensitive') && !profile.break_glass);
 	const dateTime = $derived(new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium', timeStyle: 'short' }));
 	const dateOnly = $derived(new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium', timeZone: 'UTC' }));
+	const duration = $derived(new Intl.NumberFormat(intlLocale(i18n.lang), { style: 'unit', unit: 'minute', maximumFractionDigits: 2 }));
 	const heading = $derived(t(`hl_${spec.kind}_title`));
 	const addLabel = $derived(t(`hl_${spec.kind}_add`));
 
@@ -38,10 +39,20 @@
 
 	function loadLinks() {
 		const slug = profile.slug;
+		const allowCycle = editSensitive;
 		return links.run(async () => {
-			const out: Record<string, RecordOut[]> = {};
+			const out: Record<string, LinkOption[]> = {};
 			for (const field of linkFields) {
 				if (!field.recordKind) continue;
+				if (field.recordKind === 'cycle_entry') {
+					if (allowCycle) {
+						const { items } = await cycleLinks(slug);
+						out[field.name] = items
+							.filter((r) => r.lifecycle === 'current' || r.lifecycle === 'superseded')
+							.map((r) => ({ id: r.id, title: r.lifecycle === 'current' ? r.date : r.date + ' · ' + t('med_st_superseded') }));
+					}
+					continue;
+				}
 				const items = (await listRecords(slug, field.recordKind, true)).items;
 				out[field.name] = items.filter((item) => item.status === 'current' || item.status === 'superseded');
 			}
@@ -83,7 +94,8 @@
 		if (field.type === 'datetime') return dateTime.format(new Date(String(value)));
 		if (field.type === 'date') return dateOnly.format(new Date(String(value)));
 		if (field.type === 'enum') return t(optionKey(spec.kind, field.name, String(value)));
-		if (field.type === 'number') return typeof value === 'number' ? fmtNum(value) : String(value);
+		if (field.type === 'list' && Array.isArray(value)) return value.join(' · ');
+		if (field.type === 'number' || field.type === 'int') return typeof value === 'number' ? fmtNum(value) : String(value);
 		if (field.type === 'link') {
 			const target = (links.data?.[field.name] ?? []).find((r) => r.id === value);
 			return target ? target.title : t('hl_link_unavailable');
@@ -98,6 +110,7 @@
 {#snippet entries(items: LogRecord[])}
 	{#each items as row (row.id)}
 		{@const at = when(spec, row)}
+		{@const minutes = elapsedMinutes(row)}
 		<article class="entry" aria-label={title(row)}>
 			<div class="entry-head">
 				<strong>{title(row)}</strong>
@@ -106,7 +119,7 @@
 				{/if}
 				{#if row.sensitivity.length}<span class="chip">{t('i2_sens_chip')}</span>{/if}
 				{#if row.status !== 'current'}<span class="chip">{t('med_st_' + row.status)}</span>{/if}
-				{#if at}<span class="dim when">{dateTime.format(new Date(at))}</span>{/if}
+				{#if at}<span class="dim when">{(at.length === 10 ? dateOnly : dateTime).format(new Date(at))}</span>{/if}
 			</div>
 			<dl>
 				{#each details as field (field.name)}
@@ -115,6 +128,9 @@
 						<div><dt>{t(fieldKey(spec.kind, field.name))}</dt><dd>{value}</dd></div>
 					{/if}
 				{/each}
+				{#if minutes !== null}
+					<div><dt>{t('hl_symptom_episode_duration')}</dt><dd>{duration.format(minutes)}</dd></div>
+				{/if}
 				{#if row.status !== 'current' && row.status_reason && row.status_reason !== 'corrected'}
 					<div><dt>{t('me_reason')}</dt><dd>{row.status_reason}</dd></div>
 				{/if}

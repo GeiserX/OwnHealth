@@ -181,3 +181,43 @@ test('a caregiver logs a dose without seeing or sending a private course', async
 		await context.close();
 	}
 });
+
+test('phone: log a recurring symptom, link a cycle day and close the timed episode', async ({ page, profile }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const cycle = await create(page, profile + '/cycle', { date: '2026-09-05', pain: 3 });
+	await page.goto('/health-log?lang=en');
+	const card = page.getByRole('region', { name: 'Symptom episodes' });
+	const dialog = page.getByRole('dialog');
+	await expect(card.getByText('No symptoms logged yet.')).toBeVisible();
+	for (const timed of [false, true]) {
+		await card.getByRole('button', { name: 'Log a symptom' }).click();
+		await dialog.getByLabel('Symptom').fill('Headache');
+		await dialog.getByLabel('Start date').fill('2026-09-05');
+		if (timed) {
+			await dialog.getByLabel('Start time').fill('10:30');
+			await dialog.getByLabel('Intensity').fill('4');
+			await dialog.getByLabel('Possible triggers').fill('Heat\nLight');
+			await dialog.getByLabel('Cycle entry').selectOption(cycle.id);
+		}
+		await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+		await expect(dialog).toBeHidden();
+	}
+	const episodes = card.getByRole('article', { name: 'Headache' });
+	await expect(episodes).toHaveCount(2);
+	await episodes.filter({ hasText: 'Heat · Light' }).getByRole('button', { name: 'Correct' }).click();
+	await expect(dialog.getByLabel('Possible triggers')).toHaveValue('Heat\nLight');
+	await dialog.getByLabel('End date').fill('2026-09-05');
+	await dialog.getByLabel('End time').fill('11:15');
+	const sent = page.waitForRequest((r) => r.url().endsWith('/correct') && r.method() === 'POST');
+	await dialog.getByRole('button', { name: 'Save as new version' }).click();
+	expect((await sent).postDataJSON()).toEqual({ ended_at: '2026-09-05T09:15:00.000Z' });
+	await expect(dialog).toBeHidden();
+	await expect(card.getByText('Duration', { exact: true })).toBeVisible();
+	await expect(card.getByText(/45 min/)).toBeVisible();
+	await assertDarkAndFits(page);
+	const { items } = await (await page.request.get(profile + '/symptom-episodes')).json();
+	expect(items[0]).toMatchObject({ cycle_entry_id: cycle.id, sensitivity: ['reproductive'], intensity: 4 });
+	expect(items[1]).toMatchObject({ started_on: '2026-09-05', started_at: null, sensitivity: [] });
+	await page.goto('/timeline?lang=en');
+	await expect(page.getByText('Headache', { exact: true })).toHaveCount(2);
+});

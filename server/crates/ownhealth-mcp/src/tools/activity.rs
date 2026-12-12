@@ -25,7 +25,7 @@ pub static SPEC: ToolSpec = ToolSpec {
     name: "get_timeline",
     title: "Dated history",
     description: "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, \
-visits, imaging studies and documents, each with its source citation and the handle of the record behind \
+symptom episodes, visits, imaging studies and documents, each with its source citation and the handle of the record behind \
 it. Events are derived views: read or correct the record by its handle.",
     input_schema,
     any_scope: &["read:labs", "read:vitals", "read:records", "read:wearables"],
@@ -35,7 +35,7 @@ it. Events are derived views: read or correct the record by its handle.",
 };
 
 /// The event kinds with a domain provider today; the design's other kinds join as lanes land.
-const KINDS: [&str; 8] = [
+const KINDS: [&str; 9] = [
     "condition",
     "document",
     "imaging",
@@ -43,6 +43,7 @@ const KINDS: [&str; 8] = [
     "lab",
     "medication",
     "procedure",
+    "symptom_episode",
     "visit",
 ];
 
@@ -398,6 +399,41 @@ async fn procedures(conn: &mut PgConnection, ctx: &Ctx<'_>, sens: bool) -> ToolR
     Ok(out)
 }
 
+async fn symptom_episodes(conn: &mut PgConnection, ctx: &Ctx<'_>, sens: bool) -> ToolResult<Vec<Event>> {
+    let sql = format!(
+        "select e.id, e.symptom, (e.effective_at at time zone 'UTC')::date as day, \
+         coalesce(e.ended_on, (e.ended_at at time zone 'UTC')::date) as end_day, e.src_id, s.kind as src_kind \
+         from symptom_episode e join src s on s.id = e.src_id \
+         where e.profile_id = $1 and {} and e.recorded_at <= $3",
+        live("e")
+    );
+    let mut out = Vec::new();
+    for r in rows(conn, sql, ctx, sens).await? {
+        let Some(d) = day(&r, "day")? else { continue };
+        let row_id: Uuid = r.try_get("id")?;
+        let origin = source::origin_for_kind(text(&r, "src_kind")?.as_deref());
+        let handle = ctx.handle("symptom_episode", row_id);
+        out.push(Event {
+            json: event(
+                handle.clone(),
+                "symptom_episode",
+                d,
+                untrusted(text(&r, "symptom")?.as_deref(), origin)?,
+                &[
+                    ("record_id", json!(handle)),
+                    ("end_date", json!(day(&r, "end_day")?)),
+                    ("src", json!(text(&r, "src_id")?)),
+                ],
+            ),
+            meta: Meta {
+                backing: Some(row_id),
+                report: None,
+            },
+        });
+    }
+    Ok(out)
+}
+
 async fn visits(conn: &mut PgConnection, ctx: &Ctx<'_>, sens: bool) -> ToolResult<Vec<Event>> {
     let sql = format!(
         "select e.id, e.reason_text, e.provider_name, coalesce(e.period_start, e.effective_at)::date as day, \
@@ -612,6 +648,9 @@ pub async fn get_timeline(call: &mut Call<'_>) -> ToolResult<Answer> {
         }
         if want.contains("procedure") {
             events.extend(procedures(conn, &ctx, sens_records).await?);
+        }
+        if want.contains("symptom_episode") {
+            events.extend(symptom_episodes(conn, &ctx, sens_records).await?);
         }
         if want.contains("visit") {
             events.extend(visits(conn, &ctx, sens_records).await?);

@@ -1,4 +1,4 @@
-//! HTTP API tests for health log records: doses taken or skipped (core-data-28).
+//! HTTP API tests for health log records (core-data-28 and core-data-29).
 
 use axum::body::Body;
 use http::{Request, StatusCode, header};
@@ -284,5 +284,98 @@ async fn a_dose_of_a_private_course_stays_private_and_tokens_cannot_write() -> R
         ))?;
     let (st, _) = send(&a, req).await?;
     assert_eq!(st, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+const EPISODES: &str = "/profiles/alex/symptom-episodes";
+
+#[tokio::test]
+async fn symptom_episodes_can_recur_on_one_day_and_end_later() -> R {
+    let a = app().await?;
+    let (st, first) = post(
+        &a,
+        "alex",
+        EPISODES,
+        json!({"symptom": "Headache", "started_at": "2026-03-02T08:00:00Z",
+               "ended_at": "2026-03-02T08:45:00Z", "intensity": 4, "triggers": ["Noise"]}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{first}");
+    let (st, open) = post(
+        &a,
+        "alex",
+        EPISODES,
+        json!({"symptom": "Headache", "started_at": "2026-03-02T12:00:00+01:00",
+               "intensity": 0, "triggers": [" Sun ", "Sun", "Heat"]}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{open}");
+    assert_ne!(id(&first), id(&open));
+    assert_eq!(open["ended_at"], Value::Null);
+    assert_eq!(open["started_at"], "2026-03-02T11:00:00Z");
+    let url = format!("{EPISODES}/{}/correct", id(&open));
+    let (st, _) = post(&a, "alex", &url, json!({"ended_at": "2026-03-02T10:59:00Z"})).await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let (st, closed) = post(&a, "alex", &url, json!({"ended_at": "2026-03-02T11:30:00Z"})).await?;
+    assert_eq!(st, StatusCode::CREATED, "{closed}");
+    assert_eq!(closed["supersedes"], id(&open));
+    assert_eq!(closed["intensity"], 0);
+    assert_eq!(closed["triggers"], json!(["Sun", "Heat"]));
+    let (st, list) = get(&a, "alex", EPISODES).await?;
+    assert_eq!(st, StatusCode::OK);
+    let rows = list["items"].as_array().expect("episodes");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], id(&closed));
+    assert_eq!(rows[0]["ended_at"], "2026-03-02T11:30:00Z");
+    assert_eq!(rows[1]["id"], id(&first));
+    assert_eq!(rows[1]["ended_at"], "2026-03-02T08:45:00Z");
+    let (st, timeline) = get(&a, "alex", "/profiles/alex/timeline?types=symptom_episode").await?;
+    assert_eq!(st, StatusCode::OK);
+    let events = timeline["events"].as_array().expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["started_at"], closed["started_at"]);
+    assert_eq!(events[0]["ended_at"], closed["ended_at"]);
+    assert_eq!(events[1]["src"], first["src"]);
+    let (_, history) = get(&a, "alex", &format!("{EPISODES}?history=true")).await?;
+    assert!(history["items"].as_array().expect("history").iter().any(|r| {
+        r["id"] == id(&open) && r["status"] == "superseded" && r["ended_at"].is_null()
+    }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn symptom_episodes_inherit_cycle_privacy_even_when_corrected() -> R {
+    let a = app().await?;
+    let (st, cycle) = post(&a, "alex", "/profiles/alex/cycle", json!({"date": "2026-03-02", "pain": 2})).await?;
+    assert_eq!(st, StatusCode::CREATED, "{cycle}");
+    let mut fields = json!({"symptom": "Cramps", "started_on": "2026-03-02"});
+    let (st, plain) = post(&a, "alex", EPISODES, fields.clone()).await?;
+    assert_eq!(st, StatusCode::CREATED, "{plain}");
+    assert!(plain["started_at"].is_null());
+    fields["cycle_entry_id"] = cycle["id"].clone();
+    let (st, linked) = post(&a, "alex", EPISODES, fields.clone()).await?;
+    assert_eq!(st, StatusCode::CREATED, "{linked}");
+    let url = format!("{EPISODES}/{}", id(&linked));
+    let (st, fixed) = post(
+        &a,
+        "alex",
+        &format!("{url}/correct"),
+        json!({"sensitivity": [], "ended_on": "2026-03-03"}),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{fixed}");
+    assert_eq!(fixed["cycle_entry_id"], id(&cycle));
+    assert_eq!(fixed["sensitivity"], json!(["reproductive"]));
+    grant(&a, "sam", "caregiver", &["read:records"]).await?;
+    let (st, list) = get(&a, "sam", &format!("{EPISODES}?history=true")).await?;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["items"].as_array().expect("items").len(), 1);
+    assert_eq!(list["items"][0]["id"], id(&plain));
+    let (_, timeline) = get(&a, "sam", "/profiles/alex/timeline?types=symptom_episode").await?;
+    assert_eq!(timeline["events"].as_array().expect("events").len(), 1);
+    assert_eq!(timeline["events"][0]["started_on"], plain["started_on"]);
+    assert!(timeline["events"][0]["started_at"].is_null());
+    assert_eq!(get(&a, "sam", &url).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(post(&a, "sam", EPISODES, fields).await?.0, StatusCode::UNPROCESSABLE_ENTITY);
     Ok(())
 }

@@ -2,6 +2,27 @@
 import type { Table } from './langs.ts';
 
 export const it: Table = {
+	// ---- Health log: symptom episodes ----
+	hl_symptom_episode_title: "Episodi di sintomi",
+	hl_symptom_episode_add: "Registra un sintomo",
+	hl_symptom_episode_note: "Ogni episodio ha una voce distinta. Gli orari sono facoltativi. La fine si può aggiungere in seguito.",
+	hl_symptom_episode_empty: "Nessun sintomo registrato finora.",
+	hl_symptom_episode_untitled: "Sintomo",
+	hl_symptom_episode_duration: "Durata",
+	hl_symptom_episode_f_symptom: "Sintomo",
+	hl_symptom_episode_f_started_on: "Data di inizio",
+	hl_symptom_episode_f_started_at: "Ora di inizio",
+	hl_symptom_episode_f_ended_on: "Data di fine",
+	hl_symptom_episode_f_ended_at: "Ora di fine",
+	hl_symptom_episode_f_site: "Zona del corpo",
+	hl_symptom_episode_f_intensity: "Intensità (0–10)",
+	hl_symptom_episode_f_scale: "Scala utilizzata",
+	hl_symptom_episode_f_triggers: "Possibili fattori scatenanti",
+	hl_symptom_episode_f_triggers_hint: "Uno per riga, fino a 20.",
+	hl_symptom_episode_f_condition_id: "Patologia associata",
+	hl_symptom_episode_f_cycle_entry_id: "Voce del ciclo",
+	hl_symptom_episode_f_cycle_entry_id_hint: "Un episodio collegato ha le stesse impostazioni di riservatezza della voce del ciclo.",
+	hl_symptom_episode_f_note: "Nota",
 	// ---- Health log ----
 	hl_nav: "Diario della salute",
 	hl_intro: "Ciò che registri nel tempo, ognuno con la sua data. Una correzione conserva la versione precedente nella cronologia.",

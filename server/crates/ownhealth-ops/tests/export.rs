@@ -1255,3 +1255,42 @@ async fn profile_export_writes_doses_as_medication_administration_and_raw_rows()
     assert_eq!(done["effectiveDateTime"], "2026-03-02T08:20:00Z");
     Ok(())
 }
+
+#[tokio::test]
+async fn symptom_episode_export_preserves_the_open_version_and_labelled_observation() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds::SYMPTOM_EPISODE};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (episode export)").await?;
+    let pid = family.profile("alex");
+    let src = SrcRef::New(SrcIn::manual(Some(family.user("alex"))));
+    let opts = WriteOptions::new("person", true);
+    let fields = json!({"symptom":"Cramps", "started_on":"2026-03-02", "intensity":3});
+    let open = log::add(&mut tx, SYMPTOM_EPISODE, pid, fields.as_object().expect("fields"),
+        &["reproductive".into()], &src, &opts).await?;
+    let patch = json!({"ended_on":"2026-03-03"});
+    let closed = log::correct(&mut tx, SYMPTOM_EPISODE, pid, open.id, patch.as_object().expect("patch"),
+        None, &src, &opts, "Ended").await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    let manifest = export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    assert_eq!(manifest["counts"]["ownhealth/symptom_episode"], 2);
+    let raw = ndjson(&read(&mut zip, "ownhealth/symptom_episode.ndjson")?)?;
+    assert!(raw.iter().any(|r| r["supersedes"] == json!(open.id) && r["id"] == json!(closed.id)));
+    let observations = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    let original = observations.iter().find(|r| r["id"] == json!(open.id)).expect("open");
+    assert_eq!(original["meta"]["tag"][0]["code"], "superseded");
+    assert_eq!(original["effectivePeriod"], json!({"start":"2026-03-02"}));
+    let current = observations.iter().find(|r| r["id"] == json!(closed.id)).expect("closed");
+    assert_eq!(current["effectivePeriod"]["end"], "2026-03-03");
+    assert_eq!(current["category"][0]["coding"][0]["code"], "symptom_episode");
+    assert_eq!(current["meta"]["security"][0]["code"], "reproductive");
+    assert_eq!(current["valueInteger"], 3);
+    Ok(())
+}

@@ -5,7 +5,7 @@
 //! GET /api/profiles/{p}/timeline   ?types=lab,visit&from=YYYY-MM-DD&to=YYYY-MM-DD&as_of=YYYY-MM-DD&lang=en
 //! ```
 //!
-//! Lab draws (one event per report, not per value), medication starts and stops, diagnoses, vaccines,
+//! Lab draws (one event per report, not per value), medication starts and stops, diagnoses, symptom episodes, vaccines,
 //! visits, procedures, non-lab documents, imaging studies (one per study, with its linked report and
 //! the path that opens the viewer) and genome imports. Only current facts;
 //! sensitive rows only with `read:sensitive`; each event type only with the scope that guards its
@@ -45,11 +45,12 @@ pub fn router() -> Router<Runtime> {
     Router::new().route("/profiles/{p}/timeline", get(timeline))
 }
 
-const TYPES: [&str; 9] = [
+const TYPES: [&str; 10] = [
     "lab",
     "visit",
     "imaging",
     "diagnosis",
+    "symptom_episode",
     "medication",
     "vaccine",
     "genome",
@@ -481,6 +482,7 @@ fn coded(r: &PgRow) -> R<Option<String>> {
 
 struct Event {
     date: String,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
     kind: &'static str,
     title: String,
     /// Breaks ties between equal (date, type, title), so the same request gives the same bytes.
@@ -538,6 +540,7 @@ fn event(
     });
     Some(Event {
         date,
+        started_at: None,
         kind,
         title,
         tie,
@@ -705,6 +708,32 @@ async fn records(
                 text(&r, "src_id")?,
                 None,
             ));
+        }
+    }
+    if want.contains("symptom_episode") {
+        let sql = format!(
+            "select e.symptom, e.site, e.src_id, e.started_on, e.started_at, e.ended_on, e.ended_at, \
+             (e.effective_at at time zone 'UTC')::date as day from symptom_episode e \
+             where e.profile_id = $1 and {}",
+            live("e", sens)
+        );
+        for r in rows(conn, &sql, pid).await? {
+            if let Some(mut episode) = event(
+                day(&r, "day")?,
+                "symptom_episode",
+                r.try_get("symptom")?,
+                text(&r, "site")?,
+                text(&r, "src_id")?,
+                None,
+            ) {
+                episode.started_at = r.try_get("started_at")?;
+                episode.json["started_at"] = json!(episode.started_at);
+                episode.json["ended_at"] = json!(r.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("ended_at")?);
+                for key in ["started_on", "ended_on"] {
+                    episode.json[key] = json!(day(&r, key)?);
+                }
+                out.push(Some(episode));
+            }
         }
     }
     if want.contains("vaccine") {
@@ -1184,8 +1213,8 @@ async fn timeline(
     show_issuers(&perm, &mut items);
     // newest first, as Python's sort(reverse=True); the src breaks the remaining ties
     items.sort_by(|a, b| {
-        (&b.date, b.kind, &b.title)
-            .cmp(&(&a.date, a.kind, &a.title))
+        (&b.date, b.kind, b.started_at, &b.title)
+            .cmp(&(&a.date, a.kind, a.started_at, &a.title))
             .then(a.tie.cmp(&b.tie))
     });
     let spans = spans(&mut tx, pid, sens, &want, (from_day, to_day), today).await?;

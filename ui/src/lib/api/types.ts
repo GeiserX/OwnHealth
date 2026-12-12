@@ -423,7 +423,11 @@ export interface RecordOut {
 
 export interface TimelineEvent {
 	date: IsoDate;
-	type: 'lab' | 'visit' | 'imaging' | 'diagnosis' | 'medication' | 'vaccine' | 'genome' | 'procedure' | 'document';
+	type: 'lab' | 'visit' | 'imaging' | 'diagnosis' | 'medication' | 'vaccine' | 'genome' | 'procedure' | 'document' | 'symptom_episode';
+	started_on?: IsoDate | null;
+	started_at?: IsoDateTime | null;
+	ended_on?: IsoDate | null;
+	ended_at?: IsoDateTime | null;
 	title: string;
 	detail: string | null;
 	country: string | null;

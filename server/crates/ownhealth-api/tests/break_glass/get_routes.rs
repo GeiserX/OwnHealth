@@ -64,6 +64,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/documents",
     "/profiles/{p}/dose-events",
     "/profiles/{p}/dose-events/{log_id}",
+    "/profiles/{p}/symptom-episodes",
+    "/profiles/{p}/symptom-episodes/{log_id}",
     "/profiles/{p}/drug-check",
     "/profiles/{p}/due",
     "/profiles/{p}/family",
@@ -314,13 +316,26 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
         )
         .await?;
     assert_eq!(dose.status, 201, "{:?}", dose.json);
-    let log_id = dose.json["id"].as_str().expect("dose id").to_string();
+    let dose_id = dose.json["id"].as_str().expect("dose id");
+    let episode = b
+        .alex
+        .post(
+            "/api/profiles/alex/symptom-episodes",
+            &json!({"symptom": "Cramps", "started_on": "2026-11-20", "cycle_entry_id": entry_id}),
+        )
+        .await?;
+    assert_eq!(episode.status, 201, "{:?}", episode.json);
+    let episode_id = episode.json["id"].as_str().expect("episode id");
 
     let unavailable = Uuid::nil().to_string();
     let doc = doc.to_string();
     let item = item.to_string();
     let mut paths = Vec::new();
     for &route in GET_ROUTES {
+        let log_id = match route {
+            "/profiles/{p}/symptom-episodes/{log_id}" => episode_id,
+            _ => dose_id,
+        };
         let path = route
             .replace("{p}", "alex")
             .replace("{document_id}", &doc)
@@ -341,7 +356,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{note_id}", &note_id)
             .replace("{directive_id}", &directive_id)
             .replace("{entry_id}", &entry_id)
-            .replace("{log_id}", &log_id)
+            .replace("{log_id}", log_id)
             .replace("{token_id}", &unavailable)
             .replace("{ticket}", "unavailable")
             .replace("{code}", "unavailable");

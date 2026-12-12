@@ -207,6 +207,7 @@ async fn test_timeline_filters_scopes_and_access() -> R {
             "imaging",
             "medication",
             "procedure",
+            "symptom_episode",
             "vaccine",
             "visit"
         ])
@@ -234,7 +235,7 @@ async fn test_timeline_filters_scopes_and_access() -> R {
     assert_eq!(
         withheld,
         Some(
-            json!({"by_scope": ["diagnosis", "document", "genome", "imaging", "medication", "procedure", "vaccine", "visit"]})
+            json!({"by_scope": ["diagnosis", "document", "genome", "imaging", "medication", "procedure", "symptom_episode", "vaccine", "visit"]})
         )
     );
     Ok(())

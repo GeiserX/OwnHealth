@@ -1,0 +1,1 @@
+- **Symptom episodes.** Health log now records each occurrence separately, even on the same day. You can add the end later, track intensity and possible triggers, and link a condition or cycle entry. Linked episodes keep the same privacy protections. Episodes appear on the timeline, support reviewed MCP changes and travel as marked FHIR observations.

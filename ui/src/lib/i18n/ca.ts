@@ -2,6 +2,27 @@
 import type { Table } from './langs.ts';
 
 export const ca: Table = {
+	// ---- Health log: symptom episodes ----
+	hl_symptom_episode_title: "Episodis de símptomes",
+	hl_symptom_episode_add: "Registra un símptoma",
+	hl_symptom_episode_note: "Cada episodi té una entrada pròpia. Les hores són opcionals. El final es pot afegir més tard.",
+	hl_symptom_episode_empty: "Encara no hi ha símptomes registrats.",
+	hl_symptom_episode_untitled: "Símptoma",
+	hl_symptom_episode_duration: "Durada",
+	hl_symptom_episode_f_symptom: "Símptoma",
+	hl_symptom_episode_f_started_on: "Data d’inici",
+	hl_symptom_episode_f_started_at: "Hora d’inici",
+	hl_symptom_episode_f_ended_on: "Data de fi",
+	hl_symptom_episode_f_ended_at: "Hora de fi",
+	hl_symptom_episode_f_site: "Zona del cos",
+	hl_symptom_episode_f_intensity: "Intensitat (0–10)",
+	hl_symptom_episode_f_scale: "Escala utilitzada",
+	hl_symptom_episode_f_triggers: "Possibles desencadenants",
+	hl_symptom_episode_f_triggers_hint: "Un per línia, fins a 20.",
+	hl_symptom_episode_f_condition_id: "Afecció relacionada",
+	hl_symptom_episode_f_cycle_entry_id: "Registre del cicle",
+	hl_symptom_episode_f_cycle_entry_id_hint: "L’episodi vinculat comparteix la privacitat del registre del cicle.",
+	hl_symptom_episode_f_note: "Nota",
 	// ---- Health log ----
 	hl_nav: "Diari de salut",
 	hl_intro: "El que registres amb el temps, cada cosa amb la seva data. Una correcció desa la versió anterior a l'historial.",
