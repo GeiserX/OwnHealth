@@ -126,8 +126,9 @@
 	const query = $derived(page.url.searchParams.get('q')?.trim() ?? '');
 	const matches = $derived(searchRows(g?.findings ?? [], query, variantCell));
 	$effect(() => {
-		lookupOpen = canRaw && /^rs\d+$/i.test(query);
-		rsid = lookupOpen ? query.toLowerCase() : '';
+		const prefill = canRaw && /^rs\d+$/i.test(query);
+		lookupOpen = prefill;
+		rsid = prefill ? query.toLowerCase() : '';
 	});
 	const catLabel = (c: string) => (t('i2_cat_' + c) === 'i2_cat_' + c ? c : t('i2_cat_' + c));
 	const findingById = (id: string) => g?.findings.find((f) => f.id === id) ?? null;

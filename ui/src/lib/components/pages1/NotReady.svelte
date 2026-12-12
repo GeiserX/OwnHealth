@@ -12,13 +12,13 @@
 	import { errCode, tf } from './util.svelte';
 
 	let { error, onretry }: { error: unknown; onretry?: () => void } = $props();
-	const state = $derived(error instanceof ApiError ? failure(error.status, error.code) : 'failed');
+	const failureKind = $derived(error instanceof ApiError ? failure(error.status, error.code) : 'failed');
 	let choices = $state<typeof app.me>(null);
 	let refreshFailed = $state(false);
 	let retries = $state(0);
 	$effect(() => {
 		void retries;
-		if (state !== 'revoked') return;
+		if (failureKind !== 'revoked') return;
 		let active = true;
 		refreshFailed = false;
 		getMe().then(me => { if (active) choices = me; }).catch(() => { if (active) refreshFailed = true; });
@@ -27,10 +27,10 @@
 </script>
 
 <div class="empty" role="status">
-	{#if state === 'withheld' || state === 'revoked'}
+	{#if failureKind === 'withheld' || failureKind === 'revoked'}
 		<b>🔒 {t('h1_noaccess')}</b><br />
 		<span class="dim">{t('h1_noaccess_d')}</span>
-		{#if state === 'revoked'}
+		{#if failureKind === 'revoked'}
 			{#if refreshFailed}<button class="btn" onclick={() => retries++}>{t('retry')}</button>
 			{:else if choices}
 				{#each choices.profiles as p (p.id)}
@@ -38,7 +38,7 @@
 				{:else}<span class="dim">{t('h1_noprofile')}</span>{/each}
 			{/if}
 		{/if}
-	{:else if state === 'ended'}
+	{:else if failureKind === 'ended'}
 		<b>{t('session_t')}</b><br />
 		<span class="dim">{t('session_d')}</span><br />
 		<button class="btn sm pri" style="margin-top:8px" onclick={() => (app.unauthenticated = true)}>{t('session_btn')}</button>
