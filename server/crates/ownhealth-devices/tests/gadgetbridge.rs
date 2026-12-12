@@ -417,9 +417,7 @@ async fn a_database_naming_two_people_keeps_their_readings_out_of_one_profile() 
         {
             let db = Connection::open(&path)?;
             if device == 3 {
-                db.execute_batch(
-                    "insert into DEVICE values (3, 'Scale', 'Test', 'third', 0, 'SCALE', null, null)",
-                )?;
+                db.execute_batch("insert into DEVICE values (3, 'Scale', 'Test', 'third', 0, 'SCALE', null, null)")?;
             }
             db.execute(
                 "insert into MI_SCALE_WEIGHT_SAMPLE values (?1, ?2, 2, 90.0)",

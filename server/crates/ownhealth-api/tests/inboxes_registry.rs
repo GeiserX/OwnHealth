@@ -542,7 +542,14 @@ async fn a_personal_feed_keeps_its_person_and_its_site() -> R {
         )
         .await?;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
-    assert!(r.json["detail"]["message"].as_str().unwrap_or_default().contains("new connection"), "{}", r.json);
+    assert!(
+        r.json["detail"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("new connection"),
+        "{}",
+        r.json
+    );
     // nor read another site into lucía's sensor history, even with that site's token
     let r = alex
         .send(
@@ -579,7 +586,9 @@ async fn a_personal_feed_keeps_its_person_and_its_site() -> R {
     );
 
     assert_eq!(
-        ownhealth_core::sources::get_source(&mut conn, site_id).await?.and_then(|s| s.cursor),
+        ownhealth_core::sources::get_source(&mut conn, site_id)
+            .await?
+            .and_then(|s| s.cursor),
         Some(cursor)
     );
     let runs = ownhealth_core::sources::list_runs(&mut conn, phone_id, 10).await?;

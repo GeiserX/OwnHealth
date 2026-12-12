@@ -542,8 +542,14 @@ async fn stale_nightscout_poll_cannot_write_samples_or_move_the_cursor() -> R {
     let mut conn = env.db.pool.acquire().await?;
     let advanced = json!({"date_ms": now.timestamp_millis()});
     sources::save_cursor(&mut conn, source.id, &advanced).await?;
-    assert!(nightscout::poll_nightscout(env.ctx.clone(), source.clone()).await.is_err());
-    let latest = sources::get_source(&mut conn, source.id).await?.ok_or_else(|| anyhow::anyhow!("source"))?;
+    assert!(
+        nightscout::poll_nightscout(env.ctx.clone(), source.clone())
+            .await
+            .is_err()
+    );
+    let latest = sources::get_source(&mut conn, source.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("source"))?;
     sqlx::query("update source set enabled = false where id = $1")
         .bind(source.id)
         .execute(&mut *conn)
@@ -556,6 +562,9 @@ async fn stale_nightscout_poll_cannot_write_samples_or_move_the_cursor() -> R {
         .fetch_all(&mut *conn)
         .await?;
     assert_eq!(values, [80.0, 150.0]);
-    assert_eq!(sources::get_source(&mut conn, source.id).await?.and_then(|s| s.cursor), Some(advanced));
+    assert_eq!(
+        sources::get_source(&mut conn, source.id).await?.and_then(|s| s.cursor),
+        Some(advanced)
+    );
     Ok(())
 }

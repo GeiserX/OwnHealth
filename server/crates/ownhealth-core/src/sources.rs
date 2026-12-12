@@ -177,7 +177,10 @@ pub const PERSONAL_FEED_KINDS: [&str; 3] = ["shortcut", "health_auto_export", "n
 
 /// Shared by the secret destination check and the personal feed binding. Older sites use `url`.
 pub fn site_address(config: &Value) -> (&Value, bool) {
-    let url = config.get("base_url").filter(|v| !v.is_null()).unwrap_or(&config["url"]);
+    let url = config
+        .get("base_url")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&config["url"]);
     (url, config["allow_private"].as_bool().unwrap_or(false))
 }
 
@@ -198,7 +201,9 @@ pub async fn lock_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> R
             && s.token_prefix == snapshot.token_prefix
             && (s.kind != "nightscout" || s.cursor == snapshot.cursor)
     }) {
-        return Err(Error::Lifecycle("This delivery is out of date. Check the connection and try again.".into()));
+        return Err(Error::Lifecycle(
+            "This delivery is out of date. Check the connection and try again.".into(),
+        ));
     }
     Ok(())
 }

@@ -1116,7 +1116,12 @@ async fn a_replacement_lands_only_on_the_client_it_names() -> R {
             &replace("https://api.bluebutton.cms.gov/v3/fhir", sandbox),
         )
         .await?;
-    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "replace_target_changed"), "{}", r.json);
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::CONFLICT, "replace_target_changed"),
+        "{}",
+        r.json
+    );
     let kept: Vec<(String, String)> =
         sqlx::query_as("select issuer, client_id from connector_client where vendor = 'bluebutton' order by issuer")
             .fetch_all(env.pool())
