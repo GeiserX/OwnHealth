@@ -179,14 +179,14 @@ test('a non-UTF-8 file clears the previous preview and never submits damaged tex
 	page.on('request', (req) => {
 		if (req.url().endsWith(profile + '/cycle/import/preview')) previews.push(req.postDataJSON().csv);
 	});
-	await input.setInputFiles({ ...file, buffer: Buffer.from(csv) });
+	await input.setInputFiles({ ...file, buffer: Buffer.from(csv, 'utf8') });
 	const confirm = card.getByRole('button', { name: 'Import', exact: true });
 	await expect(confirm).toBeEnabled();
 	await input.setInputFiles({ ...file, buffer: Buffer.from(csv.slice(1), 'latin1') });
 	await expect(card.getByRole('alert')).toHaveText('The file is not UTF-8 text.');
 	await expect(confirm).toHaveCount(0);
 	expect(previews).toEqual([csv]);
-	await input.setInputFiles({ ...file, buffer: Buffer.from(csv) });
+	await input.setInputFiles({ ...file, buffer: Buffer.from(csv, 'utf8') });
 	await expect(confirm).toBeEnabled();
 	await expect(card.getByRole('alert')).toHaveCount(0);
 });
