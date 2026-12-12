@@ -165,6 +165,22 @@ impl Egress {
         )))
     }
 
+    /// The record handles a response shows: each identifier as this mode writes it in an id field
+    /// (`doc_2026-09-14_ab12cd34` reads `doc_redacted_ab12cd34` in minimal mode), so the audit can
+    /// match the rows that were sent.
+    pub(crate) fn shown_handles(&self, handles: Vec<(String, Uuid)>, day: NaiveDate, v2: bool) -> Vec<(String, Uuid)> {
+        if self.full() {
+            return handles;
+        }
+        handles
+            .into_iter()
+            .map(|(handle, id)| {
+                let shown = self.walk(json!({"id": handle}), day, v2);
+                (shown["id"].as_str().map_or(handle, str::to_owned), id)
+            })
+            .collect()
+    }
+
     /// A refusal renders the same fields it sends in structuredContent.
     pub(crate) fn tool_error(&self, err: &ToolError, v2: bool) -> Sealed {
         let body = self.walk(Value::Object(err.body()), access::today(), v2);

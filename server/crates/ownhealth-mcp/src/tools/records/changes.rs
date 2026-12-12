@@ -618,6 +618,8 @@ async fn observation_input(
     // propose_change normalizes supplied codes before queuing. An inherited code belongs to
     // the imported row and must not turn an unrelated correction into a code change.
     let loinc = text("loinc");
+    // the code lookups read it trimmed: an import may have stored the code with padding
+    let loinc_code = loinc.map(str::trim);
     if fields
         .get("note")
         .and_then(Value::as_str)
@@ -652,7 +654,7 @@ async fn observation_input(
     if let Some(code) = explicit_code
         && validate_code
         && (!smoking_code_matches(value, code)
-            || loinc != Some(SMOKING_LOINC)
+            || loinc_code != Some(SMOKING_LOINC)
             || category_scope(&category) != "read:vitals"
             || ordinal.is_some()
             || parsed.as_ref().is_some_and(|p| p.value.is_some()))
@@ -705,7 +707,7 @@ async fn observation_input(
         lang,
         specimen: old.and_then(|row| row.specimen.as_deref()),
         provider: provider.as_deref(),
-        loinc,
+        loinc: loinc_code,
         method: old.and_then(|row| row.method.as_deref()),
         document_id: old.and_then(|row| row.document_id),
     };

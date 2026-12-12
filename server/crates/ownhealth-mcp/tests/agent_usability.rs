@@ -512,6 +512,48 @@ async fn the_timeline_lists_lab_report_files_to_readers_of_lab_reports() -> R {
 }
 
 #[tokio::test]
+async fn a_minimal_timeline_audits_the_documents_it_shows() -> R {
+    let w = world().await?;
+    let tok = token(
+        &w,
+        Tok {
+            identity_mode: "minimal",
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let prefix = w.doc_id.simple().to_string()[..8].to_string();
+    let env = w
+        .connect(&tok)
+        .await?
+        .call("get_timeline", json!({"profile": "me", "kinds": ["document"]}))
+        .await?
+        .ok();
+    // the dated handle reaches the agent with its date taken out
+    let shown = format!("doc_redacted_{prefix}");
+    assert!(
+        env["data"]["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["record_id"] == shown.as_str()),
+        "{env}"
+    );
+    let token_id = w.token_id(&tok).await?;
+    let ids: Option<Vec<String>> = sqlx::query_scalar(
+        "select resource_ids from audit_event where token_id = $1 and tool = 'get_timeline' order by id desc limit 1",
+    )
+    .bind(token_id)
+    .fetch_one(&w.db.pool)
+    .await?;
+    assert!(
+        ids.unwrap_or_default().contains(&w.doc_id.to_string()),
+        "the audit names the document the timeline returned"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_two_write_tools_say_which_is_for_what() -> R {
     let w = world().await?;
     let cl = w.connect(&token(&w, Tok::default()).await?).await?;
@@ -725,6 +767,54 @@ async fn a_document_handle_two_documents_share_names_neither() -> R {
     .await?;
     // the handle no longer names one document, so the proposal names neither
     assert_eq!(context("Synthetic note two.").await?, Vec::<Uuid>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_document_handle_counts_only_documents_the_caller_may_read() -> R {
+    let w = world().await?;
+    let tok = token(
+        &w,
+        Tok {
+            scopes: without(&["read:sensitive"]),
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let cl = w.connect(&tok).await?;
+    let prefix = w.doc_id.simple().to_string()[..8].to_string();
+    // a sensitive document of the same profile whose id starts with the same 8 digits
+    let twin = Uuid::parse_str(&format!("{prefix}-eeee-4eee-beee-eeeeeeeeeeee"))?;
+    sqlx::query(
+        "insert into document select (jsonb_populate_record(null::document, to_jsonb(d) \
+         || jsonb_build_object('id', $2::uuid, 'created_at', now() + interval '1 minute', \
+         'flags', jsonb_build_object('sensitive', true), \
+         'blob_sha256', encode(sha256(convert_to($2::text, 'UTF8')), 'hex')))).* \
+         from document d where id = $1",
+    )
+    .bind(w.doc_id)
+    .bind(twin)
+    .execute(&w.db.pool)
+    .await?;
+    let text = "Synthetic note on the ordinary report.";
+    let r = cl
+        .call(
+            "propose",
+            json!({"profile": "alex", "kind": "note", "based_on": [format!("doc_redacted_{prefix}")],
+                   "payload": {"text": text}}),
+        )
+        .await?;
+    assert!(!r.is_error, "{}", r.raw);
+    let docs: Option<Vec<Uuid>> = sqlx::query_scalar(
+        "select context_documents from review_item where kind = 'agent_proposal' and profile_id = $1 \
+         and payload->'payload'->>'text' = $2",
+    )
+    .bind(w.pid("alex"))
+    .bind(text)
+    .fetch_one(&w.db.pool)
+    .await?;
+    // the only document this token may read behind the handle is the ordinary one
+    assert_eq!(docs.unwrap_or_default(), vec![w.doc_id]);
     Ok(())
 }
 

@@ -383,6 +383,10 @@ fn names_lab(value: &str) -> bool {
 /// its shape with the date replaced by `redacted` (`doc_redacted_ab12cd34` still opens the
 /// document); any other text gets the date relative to as_of.
 fn embedded_dates(value: &str, key: Option<&str>, as_of: NaiveDate) -> String {
+    // an opaque UUID (a transfer_id) is passed back as it is; its first group can read as a date
+    if value.len() == 36 && uuid::Uuid::try_parse(value).is_ok() {
+        return value.to_string();
+    }
     let Ok(patterns) = PATTERNS.as_ref() else {
         return "redacted".into();
     };
@@ -691,6 +695,23 @@ mod tests {
         assert_eq!(out["items"][0]["kind"], "lab");
         // pseudonymous mode names a profile by its slug
         assert_eq!(redact(data.clone(), "pseudonymous", as_of, &[], false, &profiles), data);
+    }
+
+    #[test]
+    fn minimal_mode_keeps_a_uuid_whose_first_group_reads_as_a_date() {
+        let day = NaiveDate::from_ymd_opt(2026, 9, 20).unwrap();
+        let uuid = "20260914-1234-4000-8000-123456789abc";
+        let out = apply(
+            serde_json::json!({"transfer_id": uuid, "id": uuid, "report_id": "rep-20260914", "note": "seen 20260914"}),
+            "minimal",
+            day,
+            &[],
+        );
+        assert_eq!(out["transfer_id"], uuid, "{out}");
+        assert_eq!(out["id"], uuid, "{out}");
+        // a compact date in any other identifier or text is still masked
+        assert_eq!(out["report_id"], "rep-redacted", "{out}");
+        assert_ne!(out["note"], "seen 20260914", "{out}");
     }
 
     #[test]
