@@ -65,6 +65,12 @@ impl From<Error> for ApiError {
             }
             Error::Upload(m) => ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_upload", m),
             Error::Invalid(m) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m),
+            // an end before the start: its own code and both fields, so a form can mark the end date
+            Error::DateRange { start, end } => {
+                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "date_range", e.to_string())
+                    .with("field", json!(end))
+                    .with("start_field", json!(start))
+            }
             Error::WearableIngestDenied { .. } => {
                 ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e.to_string())
             }

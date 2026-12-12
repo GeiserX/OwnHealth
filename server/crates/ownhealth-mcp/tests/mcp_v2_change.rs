@@ -322,3 +322,131 @@ async fn proposal_drafts_with_nul_return_bad_input_before_storage() -> R {
     assert_eq!(count, 0);
     Ok(())
 }
+
+/// An agent's proposal whose end is before its start is refused before it reaches the review queue,
+/// for every record kind with a range, and the error names the two fields so the agent can fix the
+/// one that is wrong.
+#[tokio::test]
+async fn proposals_with_an_end_before_the_start_name_both_fields() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    for (kind, fields, end, start) in [
+        (
+            "condition",
+            json!({"text": "Synthetic asthma", "onset": "2020-02-01", "abatement": "2019-01-01"}),
+            "abatement",
+            "onset",
+        ),
+        (
+            "medication",
+            json!({"name": "Synthetic levothyroxine", "started": "2020-03-01", "stopped": "2020-01-01"}),
+            "stopped",
+            "started",
+        ),
+        (
+            "appointment",
+            json!({"title": "Synthetic check-up", "starts_at": "2027-01-10T09:00:00Z", "ends_at": "2027-01-10T08:00:00Z"}),
+            "ends_at",
+            "starts_at",
+        ),
+        (
+            "supplement_plan",
+            json!({"name": "Synthetic magnesium", "decision": "planned", "starts_on": "2027-01-10", "ends_on": "2027-01-01"}),
+            "ends_on",
+            "starts_on",
+        ),
+    ] {
+        let result = mcp
+            .call_tool(
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind,
+                    "op": "add", "reason": "Synthetic reason", "fields": fields
+                }),
+            )
+            .await?;
+        let e = result.err();
+        assert_eq!(e["code"], "bad_input", "{kind}: {e}");
+        assert_eq!(e["field"], end, "{kind}: {e}");
+        assert_eq!(e["start_field"], start, "{kind}: {e}");
+        assert!(e["fix"].as_str().unwrap_or_default().contains(start), "{kind}: {e}");
+    }
+    let count: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'mcp_change'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+/// A correction that changes one date can reverse the stored range: an end moved before the stored
+/// start, or a start moved after the stored end. Both are refused the same way, naming both fields,
+/// and nothing reaches the review queue.
+#[tokio::test]
+async fn a_correction_of_one_date_that_reverses_the_range_names_both_fields() -> R {
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    let src = SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
+    for (kind, stored) in [
+        (
+            "condition",
+            json!({"profile_id": w.pid("alex"), "text": "Synthetic range condition", "clinical_status": "resolved", "onset": "2020-02-01"}),
+        ),
+        (
+            "medication",
+            json!({"profile_id": w.pid("alex"), "name": "Synthetic range medicine", "med_status": "stopped",
+                   "started": "2020-01-01", "stopped": "2020-03-01"}),
+        ),
+    ] {
+        add_record(
+            &mut conn,
+            &RecordIn::from_json(kind, stored)?,
+            &src,
+            RecordOptions::new("person"),
+        )
+        .await?;
+    }
+    let mcp = w.connect(&w.tok().await?).await?;
+    for (kind, name, fields, end, start) in [
+        (
+            "condition",
+            "Synthetic range condition",
+            json!({"abatement": "2019-01-01"}),
+            "abatement",
+            "onset",
+        ),
+        (
+            "medication",
+            "Synthetic range medicine",
+            json!({"started": "2020-04-01"}),
+            "stopped",
+            "started",
+        ),
+    ] {
+        let answer = mcp
+            .call("list_records", json!({"profile": "alex", "kind": kind}))
+            .await?
+            .ok();
+        let row = answer["data"]["records"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| dumps(r).contains(name)))
+            .with_context(|| format!("{kind}: {answer}"))?;
+        let result = mcp
+            .call_tool(
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind, "op": "correct",
+                    "target": {"id": row["id"], "version": row["version"]}, "reason": "Synthetic reason", "fields": fields
+                }),
+            )
+            .await?;
+        let e = result.err();
+        assert_eq!(e["code"], "bad_input", "{kind}: {e}");
+        assert_eq!(e["field"], end, "{kind}: {e}");
+        assert_eq!(e["start_field"], start, "{kind}: {e}");
+    }
+    let count: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'mcp_change'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(count, 0);
+    Ok(())
+}

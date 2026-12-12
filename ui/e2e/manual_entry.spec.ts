@@ -37,7 +37,7 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	const add = current.getByRole('form', { name: 'Añadir a mano' });
 	await add.getByRole('button', { name: 'Suplemento' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Magnesio sintético');
-	await expect(add.getByLabel('desde')).toHaveValue('');
+	await expect(add.getByLabel('Desde')).toHaveValue('');
 	await expect(add.getByText('Déjalo vacío si no lo sabes.')).toBeVisible();
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 
@@ -47,10 +47,11 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	expect([saved.detail.started, saved.detail.med_status]).toEqual([null, 'active']);
 
 	// "No longer taken" on the current row (said of the medicine, since the profile may be someone else's):
-	// the end date stays empty, the reason is filled in
+	// the end date starts at today and the reason is filled in; cleared, the end stays unknown
 	await row.getByRole('button', { name: 'Ya no se toma' }).click();
 	const stop = row.getByRole('form', { name: 'Ya no se toma' });
-	await expect(stop.getByLabel('Fecha de fin')).toHaveValue('');
+	await expect(stop.getByLabel('Fecha de fin')).toHaveValue(/^\d{4}-\d{2}-\d{2}$/);
+	await stop.getByLabel('Fecha de fin').fill('');
 	await expect(stop.getByLabel('Motivo del cambio')).toHaveValue('Ya no se toma');
 	await stop.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 	await expect(current.locator('.medrow', { hasText: 'Magnesio sintético' })).toHaveCount(0);
@@ -68,17 +69,47 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	await add.getByLabel('Medicamento o suplemento').fill('Hierro sintético');
 	await add.getByLabel('Ya no se toma').check();
 	await expect(add.getByText('Déjala vacía si no la sabes.')).toBeVisible();
+	await add.getByLabel('Hasta').fill('');
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(history.locator('.medrow', { hasText: 'Hierro sintético' }).locator('li')).toContainText('inicio desconocido → fin desconocido');
 	await expect(current.locator('.medrow', { hasText: 'Hierro sintético' })).toHaveCount(0);
 	const iron = (await meds(page)).find((m) => m.detail.name === 'Hierro sintético')!;
 	expect([iron.detail.started, iron.detail.stopped, iron.detail.med_status]).toEqual([null, null, 'stopped']);
 
+	// checked and unchecked again, the box takes back the end date it filled in: the medicine is still taken
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	await add.getByLabel('Medicamento o suplemento').fill('Cobre sintético');
+	await add.getByLabel('Ya no se toma').check();
+	await expect(add.getByLabel('Hasta')).toHaveValue(/^\d{4}-\d{2}-\d{2}$/);
+	await add.getByLabel('Ya no se toma').uncheck();
+	await expect(add.getByLabel('Hasta')).toHaveValue('');
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(current.locator('.medrow', { hasText: 'Cobre sintético' })).toHaveCount(1);
+	const copper = (await meds(page)).find((m) => m.detail.name === 'Cobre sintético')!;
+	expect([copper.detail.stopped, copper.detail.med_status]).toEqual([null, 'active']);
+
+	// an end before the start is refused on the end; moving only the start earlier lets it save
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	await add.getByLabel('Medicamento o suplemento').fill('Selenio sintético');
+	await add.getByLabel('Desde').fill('2020-02-01');
+	await add.getByLabel('Ya no se toma').check();
+	await add.getByLabel('Hasta').fill('2020-01-01');
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(add.getByLabel('Hasta')).toHaveAttribute('aria-invalid', 'true');
+	expect((await meds(page)).some((m) => m.detail.name === 'Selenio sintético')).toBe(false);
+	await add.getByLabel('Desde').fill('2019-01-01');
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect.poll(async () => {
+		const m = (await meds(page)).find((x) => x.detail.name === 'Selenio sintético');
+		return m && [m.detail.started, m.detail.stopped];
+	}).toEqual(['2019-01-01', '2020-01-01']);
+
 	// with a known start and no end date, the timeline shows its start and an unknown end, never one day
 	await current.getByRole('button', { name: 'Añadir a mano' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Zinc sintético');
-	await add.getByLabel('desde').fill('2024-03-01');
+	await add.getByLabel('Desde').fill('2024-03-01');
 	await add.getByLabel('Ya no se toma').check();
+	await add.getByLabel('Hasta').fill('');
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(history.locator('.medrow', { hasText: 'Zinc sintético' }).locator('li')).toContainText('2024-03-01 → fin desconocido');
 	await page.goto('/timeline?lang=es');
@@ -643,7 +674,7 @@ test('correcting a medication in the Spanish Timeline keeps its on-hold status o
 	await card.locator('.p2row', { hasText: before }).getByRole('button', { name: 'Corregir' }).click();
 
 	const dialog = page.getByRole('dialog');
-	await expect(dialog.getByLabel('hasta')).toHaveValue(end);
+	await expect(dialog.getByLabel('Hasta')).toHaveValue(end);
 	await expect(dialog.getByLabel('Ya no se toma')).not.toBeChecked();
 	await dialog.getByLabel('Medicamento o suplemento').fill(after);
 	await dialog.getByLabel('Motivo del cambio').fill('Corrección del nombre');
@@ -658,6 +689,201 @@ test('correcting a medication in the Spanish Timeline keeps its on-hold status o
 	expect(versions.find((med) => med.id === original.id)).toMatchObject({
 		status: 'superseded', detail: { name: before, stopped: end, med_status: 'on_hold' }
 	});
+});
+
+// A diagnosis stored before ends were checked can be active with an end before its start. Correcting
+// it must leave a way out: the end stays editable, and clearing it saves the correction.
+test('a stored active diagnosis with an end before its start can have that end cleared', async ({ page }) => {
+	const before = 'Rinitis sintética invertida';
+	const after = 'Rinitis sintética corregida';
+	const created = await page.request.post('/api/profiles/lucia/records/condition', {
+		data: { text: before, clinical_status: 'active', onset: '2020-02-01' }
+	});
+	expect(created.ok()).toBe(true);
+	const original = (await created.json()) as { id: string };
+	// the row as an older release stored it: the record rules refuse it now, so it is planted with psql
+	const db = process.env.OWNHEALTH_E2E_DB ?? '';
+	execFileSync('docker', [
+		'exec', 'ownhealth-testpg', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', db, '-qAtc',
+		`set session_replication_role = replica; update condition set abatement = '2019-01-01' where id = '${original.id}'`
+	], { encoding: 'utf8' });
+	await page.goto('/timeline?lang=es');
+	const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
+	await card.getByRole('group', { name: 'Qué añadir' }).getByRole('button', { name: 'Diagnóstico' }).click();
+	await card.locator('.p2row', { hasText: before }).getByRole('button', { name: 'Corregir' }).click();
+
+	const dialog = page.getByRole('dialog');
+	const end = dialog.getByLabel('Finalizó el');
+	await expect(end).toHaveValue('2019-01-01');
+	await expect(end).toBeEditable();
+	await dialog.getByLabel('Diagnóstico').fill(after);
+	await dialog.getByLabel('Motivo del cambio').fill('Corrección del nombre');
+	// kept as it is, the end is refused on the field, in the page's language
+	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(dialog.locator('.fv-tip')).toHaveText('Usa una fecha a partir del 2020-02-01.');
+	await expect(end).toHaveAttribute('aria-invalid', 'true');
+	await expect(dialog).toBeVisible();
+	await end.fill('');
+	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(dialog).toBeHidden();
+	await expect(card.getByText(after, { exact: true })).toBeVisible();
+	const res = await page.request.get('/api/profiles/lucia/records/condition');
+	const current = ((await res.json()) as { items: { supersedes: string | null; detail: { text: string; onset: string | null; abatement: string | null } }[] }).items;
+	expect(current.find((c) => c.detail.text === after)).toMatchObject({ supersedes: original.id, detail: { onset: '2020-02-01', abatement: null } });
+});
+
+// A lab value is corrected or withdrawn from its biomarker table. A correction keeps the time of day
+// the value was drawn (the form names only the day), and a withdrawal needs a reason that says something.
+test('a lab value corrected from its table keeps its draw time, and a reason of spaces withdraws nothing', async ({ page }) => {
+	const db = process.env.OWNHEALTH_E2E_DB ?? '';
+	const sql = (statement: string) => execFileSync('docker', [
+		'exec', 'ownhealth-testpg', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', db, '-qAtc', statement
+	], { encoding: 'utf8' }).trim();
+	const created = await page.request.post('/api/profiles/lucia/manual-observations', {
+		data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value: '105', effective_at: '2025-03-04T08:00:00+01:00' }
+	});
+	expect(created.ok()).toBe(true);
+	const first = (await created.json()) as { id: string; alias_group: string };
+	await page.goto(`/biomarkers?code=${encodeURIComponent(first.alias_group)}&lang=es`);
+	const row = page.locator('tr', { hasText: '2025-03-04' });
+	await row.getByRole('button', { name: 'Corregir' }).click();
+	const form = page.locator('form.p2row');
+	await expect(form.getByLabel('Valor')).toHaveValue('105');
+	await form.getByLabel('Valor').fill('95');
+	// a correction's reason of spaces says nothing either: asked for, and nothing is saved
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('   ');
+	await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(form.getByRole('alert')).toHaveText('Hace falta un motivo para corregir este valor.');
+	expect(sql(`select count(*) from observation where supersedes = '${first.id}'`)).toBe('0');
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
+	await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
+	// the corrected value keeps 08:00 in Madrid, not the day alone
+	expect(sql(`select effective_precision || ' ' || to_char(effective_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI') from observation where supersedes = '${first.id}'`)).toBe('exact 2025-03-04T07:00');
+
+	// the row is withdrawn once the table shows the new version: before the reload it is still the one replaced
+	await expect(page.locator('tr', { hasText: '2025-03-04' }).locator('td').nth(1)).toContainText('95');
+	await page.locator('tr', { hasText: '2025-03-04' }).getByRole('button', { name: 'Retirar' }).click();
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('   ');
+	await form.getByRole('button', { name: 'Retirar' }).click();
+	await expect(form.getByRole('alert')).toHaveText('Hace falta un motivo para retirar este registro.');
+	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('current');
+	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Muestra equivocada');
+	await form.getByRole('button', { name: 'Retirar' }).click();
+	// that was the marker's last value: once the reload leaves no table, the confirmation still shows
+	await expect(page.getByText('No hay valores para este biomarcador.')).toBeVisible();
+	await expect(page.getByRole('status').filter({ hasText: 'Retirado.' })).toBeVisible();
+	expect(sql(`select status from observation where supersedes = '${first.id}'`)).toBe('retracted');
+});
+
+test.describe('lab saves in flight', () => {
+	// The page route must see the request even when the share target worker would claim the tab.
+	test.use({ serviceWorkers: 'block' });
+	const endpoint = '**/api/profiles/lucia/manual-observations';
+
+	async function submitAndHold(page: Page, form: Locator) {
+		let release = () => {};
+		const held = new Promise<void>((r) => (release = r));
+		await page.route(endpoint, async (route) => {
+			await held;
+			await route.continue();
+		}, { times: 1 });
+		const sent = page.waitForRequest(endpoint);
+		await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+		await sent;
+		return release;
+	}
+
+	// A save answers only the editor it came from: an editor cancelled while its save was on the way
+	// leaves the newer editor open with what is typed in it. The confirmation belongs to the profile it
+	// was made on: the same marker on another profile (the picker keeps ?code) opens without it.
+	test('a late lab correction leaves a newer editor open, and its confirmation stays on its profile', async ({ page }) => {
+		const add = async (slug: string, value: string, at: string) => {
+			const res = await page.request.post(`/api/profiles/${slug}/manual-observations`, {
+				data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value, effective_at: at }
+			});
+			expect(res.ok()).toBe(true);
+			return (await res.json()) as { id: string; alias_group: string };
+		};
+		const first = await add('lucia', '101', '2025-05-01T08:00:00+02:00');
+		await add('lucia', '102', '2025-05-02T08:00:00+02:00');
+		await add('alex', '99', '2025-05-03T08:00:00+02:00');
+		await page.goto(`/biomarkers?code=${encodeURIComponent(first.alias_group)}&lang=es`);
+		const form = page.locator('form.p2row');
+		await page.locator('tr', { hasText: '2025-05-01' }).getByRole('button', { name: 'Corregir' }).click();
+		await expect(form.getByLabel('Valor')).toHaveValue('101');
+		await form.getByLabel('Valor').fill('100');
+		await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
+		const release = await submitAndHold(page, form);
+		await form.getByRole('button', { name: 'Cancelar' }).click();
+		await page.locator('tr', { hasText: '2025-05-02' }).getByRole('button', { name: 'Corregir' }).click();
+		await expect(form.getByLabel('Valor')).toHaveValue('102');
+		await form.getByLabel('Valor').fill('103');
+		release();
+		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
+		// the first correction is in the table, and the editor of the second is still open with 103
+		await expect(page.locator('tr', { hasText: '2025-05-01' }).locator('td').nth(1)).toContainText('100');
+		await expect(form.getByLabel('Valor')).toHaveValue('103');
+
+		await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
+		await expect(page.locator('tr', { hasText: '2025-05-03' })).toBeVisible();
+		expect(new URL(page.url()).searchParams.get('code')).toBe(first.alias_group);
+		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toHaveCount(0);
+	});
+
+	test('a correction answered after switching profiles keeps its confirmation on the original profile', async ({ page }) => {
+		const created = await page.request.post('/api/profiles/lucia/manual-observations', {
+			data: { name: 'Glucose', loinc: '2345-7', unit: 'mg/dL', value: '104', effective_at: '2025-05-04T08:00:00+02:00' }
+		});
+		expect(created.ok()).toBe(true);
+		const { alias_group } = await created.json();
+		await page.goto(`/biomarkers?code=${encodeURIComponent(alias_group)}&lang=es`);
+		await page.locator('tr', { hasText: '2025-05-04' }).getByRole('button', { name: 'Corregir' }).click();
+		const form = page.locator('form.p2row');
+		await expect(form.getByLabel('Valor')).toHaveValue('104');
+		await form.getByLabel('Valor').fill('105');
+		await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('Error al teclear');
+		const release = await submitAndHold(page, form);
+		const loaded = page.waitForResponse('**/api/profiles/alex/trend?*');
+		await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
+		await (await loaded).finished();
+		const saved = page.waitForResponse(endpoint);
+		release();
+		const response = await saved;
+		expect(response.ok()).toBe(true);
+		await response.finished();
+		await page.waitForLoadState('networkidle');
+		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toHaveCount(0);
+	});
+});
+
+// The drug check on the medicines screen asks again after each change to the medicines, so a medicine
+// just added or stopped shows there at once, without a reload.
+test('the drug check asks again when a medicine is added or stopped', async ({ page }) => {
+	const checks: string[] = [];
+	page.on('request', (r) => {
+		// only the card's own check: the page also asks for other drugs while it loads
+		if (r.url().includes('/api/') && r.url().includes('/drug-check') && r.url().includes('drug=clopidogrel')) checks.push(r.url());
+	});
+	await page.goto('/drug-check?drug=clopidogrel&lang=es');
+	await expect(page.getByRole('heading', { name: 'Consultar un fármaco' })).toBeVisible();
+	await expect.poll(() => checks.length).toBeGreaterThan(0);
+	await page.waitForLoadState('networkidle');
+	let before = checks.length;
+	const current = page.locator('section[aria-labelledby="med-current"]');
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	const add = current.getByRole('form', { name: 'Añadir a mano' });
+	await add.getByLabel('Medicamento o suplemento').fill('Omeprazol sintético');
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	const row = current.locator('.medrow', { hasText: 'Omeprazol sintético' });
+	await expect(row).toBeVisible();
+	await expect.poll(() => checks.length).toBeGreaterThan(before);
+	await page.waitForLoadState('networkidle');
+	before = checks.length;
+	await row.getByRole('button', { name: 'Ya no se toma' }).click();
+	await row.getByRole('form', { name: 'Ya no se toma' }).getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(row).toHaveCount(0);
+	await expect.poll(() => checks.length).toBeGreaterThan(before);
 });
 
 test('a manual observation sends an exact timestamp when Time is filled and a date-only value when left empty', async ({ page }) => {

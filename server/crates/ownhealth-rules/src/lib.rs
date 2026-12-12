@@ -311,6 +311,12 @@ pub async fn resolve_drug(_conn: &mut PgConnection, name: &str) -> Result<Option
     Ok(drugs::resolve(&*load_pack()?, cpic_snapshot()?, name))
 }
 
+/// For a drug name the table does not know: how many drugs it covers and up to three close names
+/// (`drugs::unknown_drug_help`), so a person or an agent sees what to type instead.
+pub fn unknown_drug_help(name: &str) -> Result<(usize, Vec<String>)> {
+    Ok(drugs::unknown_drug_help(&*load_pack()?, name))
+}
+
 /// The installed pack for `GET /api/rules`: version, hash and every rule with its citation.
 pub fn rules_summary() -> Result<Value> {
     const KEEP: [&str; 10] = [

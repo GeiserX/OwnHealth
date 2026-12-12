@@ -1360,6 +1360,9 @@ async fn prepare_member(
         sensitivity: sensitivity.clone(),
         fhir: None,
         queued_before_dates: false,
+        queued_before_onset_limit: false,
+        drop_late_onsets: false,
+        late_onsets: Vec::new(),
         from_file: false,
     }
     // Nothing of a version the caller may not read decides the new one.

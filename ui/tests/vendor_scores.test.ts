@@ -20,6 +20,7 @@ import {
 	scoreSpanDays,
 	windowChoices,
 	windowEntry,
+	historyEntry,
 	windowWordKey,
 	type VendorScore
 } from '../src/routes/wearables/scores.ts';
@@ -154,7 +155,7 @@ test('vendor scores: a year picked for the scores never labels 90 days of measur
 	const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
 	assert.match(page, /const mDays = \$derived\(measurementDays\(days, span\)\);/);
 	// the charts, their averages, their labels and the subtitle use the measurement days; the card gets the window
-	assert.match(page, /m\.series\.slice\(-mDays\)/);
+	assert.match(page, /chartDays\(m\.series, mDays, older\)/);
 	assert.match(page, /avg: mDays === 30 && m\.avg_30d != null/);
 	assert.match(page, /w: windowWord\(mDays\)/);
 	assert.match(page, /n: mDays \}\)\}/);
@@ -219,6 +220,16 @@ test('an HRV chart of fewer days than the summary read draws the read of those d
 	assert.equal(windowEntry(long, 90, read).data, long);
 	const steps = { metric: 'steps', series: days(90) };
 	assert.equal(windowEntry(steps, 7, { ...read, data: [{ metric: 'steps', series: days(7) }] }).data, steps);
+	// a read with no HRV samples in the 7 days leaves the metric out: the chart stays empty, and the
+	// summary entry says when the latest value was and offers the days up to it
+	assert.equal(windowEntry(long, 7, { data: [], error: null, loading: false }).data, null);
+	assert.equal(historyEntry(long, 7, { data: [], error: null, loading: false }), long);
+	assert.equal(historyEntry(long, 7, { data: [{ ...long, metric: 'hr_resting' }], error: null, loading: false }), long);
+	// not while the read runs or after it fails, not when the read holds the metric, not for a full-length chart
+	assert.equal(historyEntry(long, 7, { data: [], error: null, loading: true }), null);
+	assert.equal(historyEntry(long, 7, { data: null, error: new Error('x'), loading: false }), null);
+	assert.equal(historyEntry(long, 7, read), null);
+	assert.equal(historyEntry(long, 90, { data: [], error: null, loading: false }), null);
 });
 
 test('a failed HRV window read exposes its error on that card and can be retried', async () => {

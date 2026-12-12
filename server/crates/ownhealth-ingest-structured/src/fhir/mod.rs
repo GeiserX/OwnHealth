@@ -1426,6 +1426,8 @@ impl Run<'_> {
         if !member.queued_before_dates {
             payload[VITAL_DATES] = json!(true);
         }
+        // every relative this release maps has had its onsets weighed (a late one is dropped and flagged)
+        payload[ONSET_LIMIT] = json!(true);
         create_item(
             conn,
             &ReviewItemIn {
@@ -1623,7 +1625,21 @@ async fn accept_fhir_item(
         );
     }
     let edited = data != received;
-    let mut record = RecordIn::from_json(kind, Value::Object(data))?;
+    let mut record = RecordIn::parse_json(kind, Value::Object(data))?;
+    // An item held before imports dropped an end before the start still holds it: approved, it loses
+    // that end and is flagged as a new import is (mapping::reversed_end_check). An end the reviewer
+    // typed is theirs, and the date-range check below names it.
+    let typed_end = ownhealth_core::date_range::fields(kind).is_some_and(|(_, end)| {
+        edits
+            .and_then(|e| e.get(end))
+            .is_some_and(|v| Some(v) != received.get(end))
+    });
+    let dropped = if typed_end {
+        None
+    } else {
+        mapping::reversed_end_check(&mut record)
+    };
+    record.validate()?;
     // a visit whose period was edited: the stored resource carries the edited period, so the export
     // never says a date the visit's columns do not
     if let RecordIn::Visit(v) = &mut record
@@ -1655,6 +1671,16 @@ async fn accept_fhir_item(
         Version::Changed(old) => supersede_record(conn, old, &record, &src, "person", "updated at the source").await?,
         Version::New => add_record(conn, &record, &src, RecordOptions::new("person")).await?,
     };
+    if let Some(check) = dropped {
+        sqlx::query(
+            "update review_item set payload = jsonb_set(payload, '{checks}', \
+             coalesce(payload->'checks', '[]'::jsonb) || $1::jsonb) where id = $2",
+        )
+        .bind(serde_json::to_value([check])?)
+        .bind(item.id)
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(vec![committed.id])
 }
 
@@ -1675,6 +1701,10 @@ fn held_src(payload: &Value, user_id: Uuid) -> Result<SrcIn> {
 /// of an item without it applies the checks of the release that queued it, or, for a relative the
 /// mapper read under 1.0.4's checks, those checks.
 const VITAL_DATES: &str = "vital_dates";
+
+/// Marks a held relative queued by a release that weighs each age at onset against the relative's
+/// age. 1.0.5 wrote `vital_dates` without this check, so its items keep their onsets as they came.
+const ONSET_LIMIT: &str = "onset_limit";
 
 /// A held relative becomes a family_member version (a correction when it changed upstream).
 async fn accept_family_item(
@@ -1749,6 +1779,7 @@ async fn accept_family_item(
     let mut member: MemberIn =
         serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;
     member.queued_before_dates = queued_before_dates;
+    member.queued_before_onset_limit = payload.get(ONSET_LIMIT).is_none();
     member.from_file = true;
     let member = if recorded_death_age.is_some() {
         member.normalized_with_recorded_death_age(recorded_death_age)?

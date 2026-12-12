@@ -263,6 +263,8 @@ export interface ObservationOut {
 }
 
 export interface TrendPoint {
+	/** The observation the point draws, for its Correct and Withdraw. */
+	id: Uuid;
 	date: IsoDate;
 	value: number | null;
 	comparator?: '<' | '<=' | '>' | '>=' | null;

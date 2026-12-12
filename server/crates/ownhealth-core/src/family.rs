@@ -473,6 +473,19 @@ pub struct MemberIn {
     /// compared an age at death with the years since birth.
     #[serde(skip)]
     pub queued_before_dates: bool,
+    /// A relative a release before 1.1 held for review: its condition ages are not weighed against
+    /// the relative's age, which that release never did, so the item stays approvable as it came.
+    /// Kept apart from `queued_before_dates`, which every correction that keeps the dates also sets.
+    #[serde(skip)]
+    pub queued_before_onset_limit: bool,
+    /// A relative read from an imported file: a condition whose age at onset is above the relative's
+    /// age loses that age instead of ruling the relative out, so the dates the file holds stay. The
+    /// dropped ages land in `late_onsets` for the importer to flag; the received resource keeps them.
+    #[serde(skip)]
+    pub drop_late_onsets: bool,
+    /// The ages at onset `drop_late_onsets` dropped, each with the relative's age.
+    #[serde(skip)]
+    pub late_onsets: Vec<(i32, i32)>,
     /// A relative read from an imported file, or a correction of one that kept the file's flag
     /// ([`Member::keeps_stated_deceased`]): its deceased flag is what the file states, as in 1.0.4,
     /// so a condition that contributed to death does not set it.
@@ -501,6 +514,9 @@ impl MemberIn {
             notes: None,
             fhir: None,
             queued_before_dates: false,
+            queued_before_onset_limit: false,
+            drop_late_onsets: false,
+            late_onsets: Vec::new(),
             from_file: false,
         }
     }
@@ -604,6 +620,13 @@ impl MemberIn {
             }
         }
         self.death_age = self.death_age.or(recorded);
+        // The oldest a relative is or was: the age at death, else the years from birth to death or to
+        // today. A condition cannot start later in life than that (onset 99 for a father of 68).
+        let age_limit = self.death_age.or_else(|| {
+            let (first_birth, _) = born?;
+            let until = death.map_or(today, |(_, last_death)| last_death);
+            until.years_since(first_birth).and_then(|y| i32::try_from(y).ok())
+        });
         trim_text("born_place", &mut self.born_place, MAX_PLACE_CHARS)?;
         trim_text("death_place", &mut self.death_place, MAX_PLACE_CHARS)?;
         trim_text("notes", &mut self.notes, MAX_NOTES_CHARS)?;
@@ -636,6 +659,18 @@ impl MemberIn {
             trim_text("conditions.source_note", &mut c.source_note, MAX_NOTES_CHARS)?;
             if c.onset_age.is_some_and(|a| !(0..=130).contains(&a)) {
                 return invalid("conditions: onset_age between 0 and 130".into());
+            }
+            if let (Some(onset), Some(limit)) = (c.onset_age, age_limit)
+                && onset > limit
+                && !self.queued_before_onset_limit
+            {
+                if !self.drop_late_onsets {
+                    return invalid(format!(
+                        "conditions: onset_age {onset} is above the relative's age ({limit})"
+                    ));
+                }
+                self.late_onsets.push((onset, limit));
+                c.onset_age = None;
             }
             if c.onset_age.is_none() {
                 c.onset_approx = false;
@@ -2025,6 +2060,54 @@ mod tests {
         assert!(load(&row("https://a.example", "padre"), cond).is_ok());
         assert!(matches!(load(&row("http://a.example", "padre"), cond), Err(e) if e.contains("https")));
         assert!(matches!(load(&row("https://a.example", " "), cond), Err(e) if e.contains("es name")));
+    }
+
+    /// A condition cannot start later in life than the relative has lived: a living father born 68
+    /// years ago with an onset at 99, or a mother who died at 60 with an onset at 75, is refused with
+    /// both ages named. An onset at the current age, or with no birth or death known, is fine.
+    #[test]
+    fn an_onset_older_than_the_relative_is_refused() {
+        let pid = Uuid::nil();
+        let year = Utc::now().date_naive().year();
+        let with_onset = |rel: &str, onset: i32| {
+            let mut m = MemberIn::new(pid, rel);
+            m.conditions = vec![FamilyCondition {
+                kind: "mi".into(),
+                onset_age: Some(onset),
+                ..FamilyCondition::default()
+            }];
+            m
+        };
+        let mut father = with_onset("FTH", 99);
+        father.born_year = Some(year - 68);
+        let err = father.clone().normalized().expect_err("refused");
+        assert!(
+            err.to_string()
+                .contains("onset_age 99 is above the relative's age (68)"),
+            "{err}"
+        );
+        father.conditions[0].onset_age = Some(68);
+        assert!(father.normalized().is_ok());
+
+        let mut mother = with_onset("MTH", 75);
+        mother.death_age = Some(60);
+        assert!(matches!(mother.clone().normalized(), Err(e) if e.to_string().contains("(60)")));
+        mother.conditions[0].onset_age = Some(59);
+        assert!(mother.normalized().is_ok());
+
+        // no birth and no death: nothing to compare with
+        assert!(with_onset("FTH", 99).normalized().is_ok());
+
+        // an item a release before this one held is approved as it came
+        let mut held = with_onset("FTH", 99);
+        held.born_year = Some(year - 68);
+        held.queued_before_onset_limit = true;
+        assert!(held.normalized().is_ok());
+        // a correction that keeps the dates is still checked: only the held item is spared
+        let mut kept = with_onset("FTH", 99);
+        kept.born_year = Some(year - 68);
+        kept.queued_before_dates = true;
+        assert!(kept.normalized().is_err());
     }
 
     #[test]

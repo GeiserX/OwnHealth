@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
@@ -425,4 +425,28 @@ test('allergy status agrees with the feminine noun in each applicable language',
 		const label = (status: string) => table[statusParts('allergy', { clinical_status: status })[0].k];
 		assert.deepEqual([label('inactive'), label('resolved')], [inactive, resolved], lang);
 	}
+});
+
+// Checking "no longer taken" on a medicine with no end fills in today; unchecking it takes that day
+// back, so the medicine saves as still taken. A day the person typed stays either way.
+test('the no-longer-taken box takes back only the end date it filled in', () => {
+	const today = '2026-12-11';
+	const f: Record<string, string> = { name: 'Synthetic zinc', stopped: '' };
+	let filled = toggleNoLonger(f, true, today, null);
+	assert.deepEqual([f.no_longer, f.stopped, filled], ['1', today, today]);
+	filled = toggleNoLonger(f, false, today, filled);
+	assert.deepEqual([f.no_longer, f.stopped, filled], ['', '', null]);
+	assert.equal(medStatus(f, today), 'active');
+	// a typed end is not the box's: it stays when the box is unchecked
+	const typed: Record<string, string> = { stopped: '2026-12-20' };
+	filled = toggleNoLonger(typed, true, today, null);
+	assert.equal(filled, null);
+	toggleNoLonger(typed, false, today, filled);
+	assert.equal(typed.stopped, '2026-12-20');
+	// the filled-in day, changed by the person afterwards, is theirs too
+	const changed: Record<string, string> = { stopped: '' };
+	filled = toggleNoLonger(changed, true, today, null);
+	changed.stopped = '2026-12-01';
+	toggleNoLonger(changed, false, today, filled);
+	assert.equal(changed.stopped, '2026-12-01');
 });

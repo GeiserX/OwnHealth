@@ -441,7 +441,7 @@ fn clinical_input(
     }
     Ok(
         prepare_record_patch(&draft.record_kind, ctx.permission.profile.id, previous, &patch)
-            .map_err(|_| v2::bad_input())?,
+            .map_err(v2::invalid_model)?,
     )
 }
 

@@ -146,6 +146,12 @@ async fn drug_check_owner_and_unknown_drug() -> R {
         code == StatusCode::NOT_FOUND && u["detail"]["code"] == "drug_unknown",
         "{code} {u}"
     );
+    // what the table covers, and the names one letter away for the page to offer
+    assert!(u["detail"]["drug_count"].as_u64().is_some_and(|n| n > 30), "{u}");
+    assert_eq!(u["detail"]["suggestions"], serde_json::json!([]));
+    let (code, u) = e.get("/api/profiles/alex/drug-check?drug=omeprasol").await?;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{u}");
+    assert_eq!(u["detail"]["suggestions"][0], "omeprazol", "{u}");
     Ok(())
 }
 

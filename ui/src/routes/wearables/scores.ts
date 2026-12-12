@@ -117,6 +117,14 @@ export function windowEntry<M extends Entry>(m: M, mDays: number, win: LoadState
 	};
 }
 
+/** The summary entry of an HRV card whose successful window read left the metric out: the window has no
+ * samples, so the chart stays empty, but the card can still say when the latest value was and offer the
+ * days up to it. Null while the read runs, after it fails, or when the read holds the metric. */
+export function historyEntry<M extends Entry>(m: M, mDays: number, win: LoadState<M[]> | null): M | null {
+	if (!needsWindowRead(m, mDays) || !win || win.loading || win.error || !win.data) return null;
+	return win.data.some((x) => x.metric === m.metric) ? null : m;
+}
+
 /**
  * The empty-window day of what the charts really draw: each card's resolved entry (an HRV card can take
  * another source from its shorter window read, with its own newest day), else null. While a window read
@@ -205,4 +213,29 @@ export function scoreDecimals(v: number): number {
  * same page, so a score keyed at midnight UTC keeps its day in a browser west of UTC. */
 export function fmtScoreDay(iso: string, lang: Lang): string {
 	return new Intl.DateTimeFormat(intlLocale(lang), { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(iso));
+}
+
+type Day = { date: string; value: number | null };
+
+/** The index of the last day with a value, or -1 when no day has one. */
+function lastValue(series: readonly Day[]): number {
+	for (let i = series.length - 1; i >= 0; i--) if (series[i].value != null) return i;
+	return -1;
+}
+
+/**
+ * The day of the latest value when the last `n` days hold none but older days do (the device stopped
+ * syncing): the chart then says so and offers those days instead of a bare "no values". Null when the
+ * window has a value, or no day has one.
+ */
+export function staleLatest(series: readonly Day[], n: number): string | null {
+	if (series.slice(-n).some((p) => p.value != null)) return null;
+	const i = lastValue(series);
+	return i < 0 ? null : series[i].date;
+}
+
+/** The days a chart draws: the last `n`, or with `upToLatest` the `n` days that end on the latest value. */
+export function chartDays<T extends Day>(series: readonly T[], n: number, upToLatest: boolean): T[] {
+	const i = upToLatest ? lastValue(series) : -1;
+	return i < 0 ? series.slice(-n) : series.slice(Math.max(0, i + 1 - n), i + 1);
 }

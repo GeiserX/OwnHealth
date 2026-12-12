@@ -453,6 +453,21 @@ async fn check_drug() -> R {
     assert_eq!(e["code"], "drug_unknown");
     assert!(e["message"].as_str().unwrap_or_default().contains("zzzzmab"));
     assert!(e["fix"].as_str().unwrap_or_default().contains("generic name"));
+    // the error says what the table covers and offers the names one letter away; the count is every
+    // drug the table knows, CPIC-guided or not, so the message never calls them all CPIC drugs
+    let message = e["message"].as_str().unwrap_or_default();
+    let n = e["drug_count"].as_u64().unwrap_or_default();
+    assert!(n > 30, "{e}");
+    assert!(message.contains(&format!("knows {n} drugs")), "{message}");
+    assert!(!message.contains("drugs with CPIC"), "{message}");
+    assert_eq!(e["suggestions"], json!([]));
+    let e = c
+        .call("check_drug", json!({"profile": "alex", "drug": "omeprasol"}))
+        .await?
+        .err();
+    assert_eq!(e["code"], "drug_unknown");
+    assert_eq!(e["suggestions"][0], "omeprazol");
+    assert!(e["fix"].as_str().unwrap_or_default().contains("omeprazol"), "{e}");
     Ok(())
 }
 

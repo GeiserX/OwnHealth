@@ -205,6 +205,363 @@ async fn record_validation_and_permissions() -> R {
     Ok(())
 }
 
+/// A diagnosis that ends before it began, a medicine stopped before it started, or a correction that
+/// moves either date past the other is refused with `date_range`, naming the end field and the start.
+/// The same day is a range, and an unknown end is fine.
+#[tokio::test]
+async fn an_end_before_the_start_is_refused_for_every_record_kind() -> R {
+    let a = app().await?;
+    for (kind, body, end, start) in [
+        (
+            "condition",
+            json!({"text": "Synthetic asthma", "clinical_status": "resolved", "onset": "2020-02-01", "abatement": "2019-01-01"}),
+            "abatement",
+            "onset",
+        ),
+        (
+            "medication",
+            json!({"name": "Synthetic levothyroxine", "med_status": "stopped", "started": "2020-03-01", "stopped": "2020-02-28"}),
+            "stopped",
+            "started",
+        ),
+        (
+            "visit",
+            json!({"period_start": "2026-05-12T10:00:00+00:00", "period_end": "2026-05-11T10:00:00+00:00"}),
+            "period_end",
+            "period_start",
+        ),
+    ] {
+        let uri = format!("/profiles/alex/records/{kind}");
+        let (s, refused) = post(&a, "alex", &uri, body.clone()).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {refused}");
+        assert_eq!(refused["detail"]["code"], "date_range", "{kind}: {refused}");
+        assert_eq!(refused["detail"]["field"], end, "{kind}");
+        assert_eq!(refused["detail"]["start_field"], start, "{kind}");
+    }
+    // the same day saves; a correction that moves the end before the start is refused the same way
+    let (s, saved) = post(
+        &a,
+        "alex",
+        "/profiles/alex/records/condition",
+        json!({"text": "Synthetic asthma", "clinical_status": "resolved", "onset": "2020-02-01", "abatement": "2020-02-01"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    let id = saved["id"].as_str().unwrap_or_default();
+    let (s, refused) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/records/condition/{id}/correct"),
+        json!({"text": "Synthetic asthma", "clinical_status": "resolved", "onset": "2020-02-01", "abatement": "2019-01-01", "reason": "typo"}),
+    )
+    .await?;
+    assert_eq!(
+        (s, &refused["detail"]["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("date_range")),
+        "{refused}"
+    );
+    let (s, saved) = post(
+        &a,
+        "alex",
+        "/profiles/alex/records/medication",
+        json!({"name": "Synthetic levothyroxine", "started": "2020-03-01", "stopped": null}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{saved}");
+    Ok(())
+}
+
+/// A value typed in error is withdrawn from the biomarker screen: the row turns retracted with its
+/// reason and leaves the trend; nothing is deleted. A reason is required, another profile's value or
+/// one the writer may not read is unknown, and a viewer cannot withdraw.
+#[tokio::test]
+async fn a_lab_value_can_be_withdrawn_with_a_reason() -> R {
+    let a = app().await?;
+    let body = json!({"name": "Glucosa", "value": "105", "unit": "mg/dL", "effective_at": "2026-11-06T08:00:00+01:00"});
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let id = first["id"].as_str().unwrap_or_default().to_string();
+    let group = first["alias_group"].as_str().unwrap_or_default().to_string();
+    let (s, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    // each point names its observation, so the screen can correct or withdraw that row
+    assert_eq!(trend["points"][0]["id"], json!(id), "{trend}");
+    let uri = format!("/profiles/alex/observations/{id}/retract");
+    let (s, refused) = post(&a, "alex", &uri, json!({})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    // a reason of spaces says nothing: refused as too short, before any change
+    let (s, refused) = post(&a, "alex", &uri, json!({"reason": "   "})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["detail"][0]["loc"], json!(["body", "reason"]), "{refused}");
+    let (s, refused) = post(
+        &a,
+        "alex",
+        &format!("/profiles/lucia/observations/{id}/retract"),
+        json!({"reason": "x"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{refused}");
+    let (s, refused) = post(&a, "sam", &uri, json!({"reason": "x"})).await?;
+    assert!(
+        s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+        "{s} {refused}"
+    );
+    let (s, out) = post(&a, "alex", &uri, json!({"reason": "typed 105 instead of 95"})).await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(
+        (out["status"].as_str(), out["status_reason"].as_str()),
+        (Some("retracted"), Some("typed 105 instead of 95"))
+    );
+    let row = get_observation(&mut *a.rt.pool.acquire().await?, Uuid::parse_str(&id)?)
+        .await?
+        .expect("kept");
+    assert_eq!(row.status, "retracted");
+    let (_, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
+    assert!(trend["points"].as_array().is_none_or(Vec::is_empty), "{trend}");
+    // a second withdrawal of the same row is a conflict, not a second change
+    let (s, _) = post(&a, "alex", &uri, json!({"reason": "again"})).await?;
+    assert_eq!(s, StatusCode::CONFLICT);
+    // one audit row says who withdrew which value
+    let audited: Vec<(String, Option<String>, Option<Vec<String>>)> = sqlx::query_as(
+        "select action, resource_type, resource_ids from audit_event where profile_id = $1 and tool = 'records' \
+         and action = 'retract'",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        audited,
+        vec![(
+            "retract".to_string(),
+            Some("observation".to_string()),
+            Some(vec![id.clone()])
+        )]
+    );
+
+    // a sensitive value is unknown to a writer without read:sensitive (Alex on Carmen), and stays
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let hidden = commit_observation(
+        &mut *a.rt.pool.acquire().await?,
+        &ObservationIn::from_json(json!({
+            "profile_id": a.family.profile("carmen"), "category": "vital-signs", "printed_name": "Synthetic weight",
+            "printed_value": "65", "alias_group": "synthetic_weight", "derivation_version": "test",
+            "effective_at": "2024-01-01T14:00:00Z", "sensitivity": ["reproductive"]
+        }))?,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    let (s, refused) = post(
+        &a,
+        "alex",
+        &format!("/profiles/carmen/observations/{}/retract", hidden.id),
+        json!({"reason": "Synthetic reason"}),
+    )
+    .await?;
+    assert_eq!(
+        (s, &refused["detail"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("unknown")),
+        "{refused}"
+    );
+    let row = get_observation(&mut *a.rt.pool.acquire().await?, hidden.id)
+        .await?
+        .expect("kept");
+    assert_eq!(row.status, "current");
+    Ok(())
+}
+
+/// One category-to-scope table for reading and withdrawing an observation: a survey answer reads
+/// with `read:vitals`, as over MCP and in the export. A caregiver granted only `read:records` can
+/// neither read it nor withdraw it; one granted `read:vitals` can do both.
+#[tokio::test]
+async fn a_survey_answer_reads_and_withdraws_with_the_same_scope() -> R {
+    let a = app().await?;
+    let body = json!({"name": "Tabaquismo", "value": "Nunca ha fumado", "loinc": "72166-2",
+                      "value_code": "266919005", "category": "survey", "effective_at": "2026-11-06T12:00:00Z"});
+    let (s, made) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap_or_default().to_string();
+    let grant = async |a: &App, scope: &str| -> anyhow::Result<()> {
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories, granted_by) \
+             values ($1, $2, 'caregiver', array[$4], $3) \
+             on conflict (user_id, profile_id) do update set role = 'caregiver', categories = array[$4]",
+        )
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(a.family.user("alex"))
+        .bind(scope)
+        .execute(&a.rt.pool)
+        .await?;
+        Ok(())
+    };
+    let listed = |v: &Value| {
+        v["items"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|o| o["id"] == json!(id)))
+    };
+    let read = "/profiles/alex/observations?category=survey";
+    let uri = format!("/profiles/alex/observations/{id}/retract");
+
+    grant(&a, "read:records").await?;
+    let (s, v) = get(&a, "sam", read).await?;
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("insufficient_scope")),
+        "{v}"
+    );
+    let (s, v) = get(&a, "sam", "/profiles/alex/observations").await?;
+    assert!(s != StatusCode::OK || !listed(&v), "{s} {v}");
+    let (s, v) = post(&a, "sam", &uri, json!({"reason": "Synthetic reason"})).await?;
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("unknown")),
+        "{v}"
+    );
+
+    grant(&a, "read:vitals").await?;
+    let (s, v) = get(&a, "sam", read).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(listed(&v), "{v}");
+    let (s, v) = post(&a, "sam", &uri, json!({"reason": "Synthetic reason"})).await?;
+    assert_eq!((s, &v["status"]), (StatusCode::OK, &json!("retracted")), "{v}");
+    Ok(())
+}
+
+/// A withdrawn value leaves every reader, not only the trend: the rules no longer weigh it, the
+/// International Patient Summary leaves it out, and an agent's trend over MCP no longer lists it.
+#[tokio::test]
+async fn a_withdrawn_lab_value_leaves_the_rules_the_export_and_mcp() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let today = chrono::Utc::now().date_naive();
+    let body = json!({"name": "Glucose", "loinc": "2345-7", "value": "141.7", "unit": "mg/dL",
+                      "effective_at": "2026-11-06T08:00:00+01:00"});
+    let (s, made) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap_or_default().to_string();
+    let group = made["alias_group"].as_str().unwrap_or_default().to_string();
+
+    ownhealth_mcp::register();
+    let token = ownhealth_auth::tokens::create_token(
+        &mut *a.rt.pool.acquire().await?,
+        &ownhealth_auth::tokens::TokenIn {
+            user_id: a.family.user("alex"),
+            label: "synthetic labs reader",
+            profile_ids: vec![alex],
+            scopes: vec!["read:summary".into(), "read:labs".into()],
+            default_profile: None,
+            days: 30,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?
+    .plaintext;
+    let mcp_points = async |a: &App| -> anyhow::Result<Value> {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_trend", "arguments": {"profile": "alex", "code": group, "window": "all"},
+                       "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                 "io.modelcontextprotocol/clientCapabilities": {}}}});
+        let req = Request::post("/mcp")
+            .header("host", "127.0.0.1:8080")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "get_trend")
+            .body(Body::from(call.to_string()))?;
+        let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await?;
+        let answer: Value = serde_json::from_slice(&bytes)?;
+        Ok(answer["result"]["structuredContent"]["data"]["points"].clone())
+    };
+    let ips = async |a: &App| -> anyhow::Result<String> {
+        let mut tx = a.rt.pool.begin().await?;
+        let out = ownhealth_ops::ips::build(&mut tx, alex, &ownhealth_core::access::all_scopes(), "en", today).await?;
+        tx.rollback().await?;
+        Ok(out.bundle.to_string())
+    };
+    let rules = async |a: &App| -> anyhow::Result<&'static str> {
+        Ok(ownhealth_rules::status_word(&mut *a.rt.pool.acquire().await?, alex, &group, today).await?)
+    };
+
+    // each reader sees the value before it is withdrawn
+    let points = mcp_points(&a).await?;
+    assert_eq!(points.as_array().map(Vec::len), Some(1), "{points}");
+    assert!(ips(&a).await?.contains("141.7"));
+    assert_ne!(rules(&a).await?, "nodata");
+
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/profiles/alex/observations/{id}/retract"),
+        json!({"reason": "Synthetic wrong sample"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let points = mcp_points(&a).await?;
+    assert!(points.as_array().is_none_or(Vec::is_empty), "{points}");
+    assert!(!ips(&a).await?.contains("141.7"));
+    assert_eq!(rules(&a).await?, "nodata");
+    Ok(())
+}
+
+/// A correction from the biomarker screen names only the day it shows: the corrected value keeps the
+/// time it was drawn, so two draws on one day keep their order. A correction to another day is dated
+/// that day.
+#[tokio::test]
+async fn a_same_day_correction_keeps_the_time_it_was_drawn() -> R {
+    let a = app().await?;
+    let body = json!({"name": "Glucosa", "value": "105", "unit": "mg/dL", "effective_at": "2026-11-06T08:00:00+01:00"});
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let (s, fixed) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Glucosa", "value": "95", "unit": "mg/dL", "effective_at": "2026-11-06",
+               "corrects": first["id"], "reason": "typo"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{fixed}");
+    let row = get_observation(
+        &mut *a.rt.pool.acquire().await?,
+        Uuid::parse_str(fixed["id"].as_str().unwrap_or_default())?,
+    )
+    .await?
+    .expect("the correction");
+    assert_eq!(
+        (row.effective_precision.as_str(), row.effective_at.to_rfc3339()),
+        ("exact", "2026-11-06T07:00:00+00:00".to_string())
+    );
+    assert_eq!(row.effective_offset_minutes, Some(60));
+
+    let (s, moved) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Glucosa", "value": "95", "unit": "mg/dL", "effective_at": "2026-11-07",
+               "corrects": fixed["id"], "reason": "wrong day"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{moved}");
+    let row = get_observation(
+        &mut *a.rt.pool.acquire().await?,
+        Uuid::parse_str(moved["id"].as_str().unwrap_or_default())?,
+    )
+    .await?
+    .expect("the correction");
+    assert_eq!(
+        (row.effective_precision.as_str(), row.effective_at.date_naive()),
+        ("date", chrono::NaiveDate::from_ymd_opt(2026, 11, 7).expect("a day"))
+    );
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     status: String,
