@@ -22,7 +22,7 @@ use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::lifecycle::VersionView;
 use ownhealth_core::observations::{
     CommitOptions, EffectivePrecision, category_scope, commit_observation, correct_observation, get_observation,
-    get_observation_for_profile,
+    get_observation_for_profile, retract_observation,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
@@ -49,6 +49,10 @@ pub fn router() -> Router<Runtime> {
         .route("/profiles/{p}/records/{kind}/{record_id}/correct", post(correct))
         .route("/profiles/{p}/records/{kind}/{record_id}/retract", post(retract))
         .route("/profiles/{p}/manual-observations", post(manual_observation))
+        .route(
+            "/profiles/{p}/observations/{obs_id}/retract",
+            post(retract_observation_route),
+        )
         .route(
             "/profiles/{p}/records/medication/{record_id}/label",
             post(add_label).layer(DefaultBodyLimit::max(LABEL_MAX_BYTES + 64 * 1024)),
@@ -251,7 +255,11 @@ fn model(
     }
     let refused = |errors: Vec<Value>| Failure::Api(bad_input("Invalid record.").with("errors", json!(errors)));
     lax_record(kind, &mut data, previous).map_err(refused)?;
-    RecordIn::from_json(kind, Value::Object(data)).map_err(|e| refused(vec![json!({"msg": e.to_string()})]))
+    RecordIn::from_json(kind, Value::Object(data)).map_err(|e| match e {
+        // an end before the start keeps its own code and names both dates
+        e @ ownhealth_core::Error::DateRange { .. } => Failure::Api(e.into()),
+        e => refused(vec![json!({"msg": e.to_string()})]),
+    })
 }
 
 /// A field of a record model as pydantic types it.
@@ -786,7 +794,8 @@ async fn correct(
     Ok((StatusCode::CREATED, Json(row)))
 }
 
-/// `RetractIn.reason`: a string of 1 to 500 characters.
+/// `RetractIn.reason`: a string of 1 to 500 characters, and not only spaces (a reason of spaces says
+/// nothing, so it is refused here as too short, never later as a conflict).
 fn retract_reason(body: &Map<String, Value>) -> Result<String, Failure> {
     match body.get("reason") {
         None => Err(invalid(
@@ -795,7 +804,7 @@ fn retract_reason(body: &Map<String, Value>) -> Result<String, Failure> {
             "Field required",
             Value::Object(body.clone()),
         )),
-        Some(Value::String(s)) if s.chars().count() < 1 => Err(invalid(
+        Some(Value::String(s)) if s.trim().is_empty() => Err(invalid(
             "string_too_short",
             &["body", "reason"],
             "String should have at least 1 character",
@@ -834,6 +843,48 @@ async fn retract(
     let row = one_out(&mut tx, &caller.0, &perm, kind, record_id).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(row)))
+}
+
+/// `POST /profiles/{p}/observations/{id}/retract` `{"reason": "..."}`: withdraw a value (typed in
+/// error, or read wrongly from a report). Nothing is deleted: the row turns `retracted` with the
+/// reason, and the trend, the dashboard and the export leave it out. The same reader rules as a
+/// correction through `manual-observations` (`corrects`): the write role, the value's category scope,
+/// and `read:sensitive` for a sensitive value; anything else is unknown.
+async fn retract_observation_route(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, obs_id)): Path<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Answer {
+    let obs_id = uuid_param(&["path", "obs_id"], &obs_id)?;
+    let reason = retract_reason(&body_object(body)?)?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = writer(&mut tx, &caller, &p).await?;
+    get_observation_for_profile(&mut tx, perm.profile.id, obs_id)
+        .await?
+        .filter(|row| {
+            let scope = category_scope(&row.category);
+            perm.has(scope) && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
+        })
+        .ok_or_else(|| unknown("No such observation."))?;
+    retract_observation(&mut tx, obs_id, reason.trim()).await?;
+    audit(
+        &mut tx,
+        &caller.0,
+        &perm,
+        "retract",
+        "observation",
+        &[obs_id.to_string()],
+    )
+    .await?;
+    let row = get_observation(&mut tx, obs_id)
+        .await?
+        .ok_or_else(|| unknown("No such observation."))?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({"id": row.id, "status": row.status, "status_reason": row.status_reason})),
+    ))
 }
 
 // ------------------------------------------------------------ label photos ----
@@ -1346,6 +1397,18 @@ async fn manual_observation(
     } else {
         None
     };
+    // A correction that names only the stored value's day keeps the stored time and precision: the
+    // biomarker screen corrects what was measured, never when, and sends only the day it shows.
+    let kept_time = previous.as_ref().and_then(|prev| {
+        let same_day = [prev.local_date(), prev.effective_at.date_naive()].contains(&effective_at.date_naive());
+        // only an exact stored time has one to keep
+        prev.effective_at_with_offset()
+            .filter(|_| body.effective_precision == EffectivePrecision::Date && same_day)
+    });
+    let (effective_at, precision) = match kept_time {
+        Some(at) => (at, EffectivePrecision::Exact),
+        None => (effective_at, body.effective_precision),
+    };
     let obs = match prepare_manual_observation(
         &mut tx,
         &ManualBuildIn {
@@ -1386,7 +1449,7 @@ async fn manual_observation(
                 );
             }
             let reason = body.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("corrected");
-            correct_observation(&mut tx, &previous, obs, &src, reason, user_id, body.effective_precision).await?
+            correct_observation(&mut tx, &previous, obs, &src, reason, user_id, precision).await?
         }
         None => {
             // the same entry already stored exactly as typed (a result saved twice): cite this entry as
