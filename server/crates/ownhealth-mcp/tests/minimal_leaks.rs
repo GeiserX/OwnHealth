@@ -16,6 +16,11 @@ use std::sync::LazyLock;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::*;
+use ownhealth_core::access::{Principal, effective_permission};
+use ownhealth_core::notes::{NoteCorrection, NoteIn, add_note, correct_note};
+use ownhealth_core::private_records::{DirectiveIn, add_directive};
+use ownhealth_core::provenance::{SrcIn, SrcRef};
+use ownhealth_core::testing::OpensEverySource;
 use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -268,6 +273,7 @@ async fn fixture() -> anyhow::Result<Fixture> {
     )
     .await?;
     drop(c);
+    seed_note_and_directive(&w, &template_src).await?;
     let tok = minimal_token(&w, vec!["alex", "lucia", "sam"], all()).await?;
     let (alex, sam) = (w.handle(&tok, "alex").await?, w.handle(&tok, "sam").await?);
     Ok(Fixture {
@@ -278,6 +284,68 @@ async fn fixture() -> anyhow::Result<Fixture> {
         template_src,
         today: today().format("%Y-%m-%d").to_string(),
     })
+}
+
+/// A note in two versions and a care directive on alex, each naming the household, a lab and a day
+/// in its title, its text and its dates, the note citing the source a template read.
+async fn seed_note_and_directive(w: &World, cited: &str) -> anyhow::Result<()> {
+    let alex = w.pid("alex");
+    let mut tx = w.db.pool.begin().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let perm = effective_permission(&mut tx, &owner, alex).await?;
+    let src = || {
+        SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(w.user("alex")))
+        })
+    };
+    let note: NoteIn = serde_json::from_value(json!({
+        "profile_id": alex,
+        "kind": "doctor_brief",
+        "title": "Alex Rivera, LabNorte 2026-09-14",
+        "body": "Alex Rivera saw Dr Carmen Ortega on 2026-09-14.\nLabNorte report LN-20260914-AL9 follows.",
+        "effective_at": "2026-09-14T09:30:00+02:00",
+        "sources": [cited],
+    }))?;
+    let first = add_note(
+        &mut tx,
+        &w.rt.blobs,
+        &perm,
+        &OpensEverySource,
+        &note,
+        &src(),
+        None,
+        true,
+    )
+    .await?;
+    let mut fix = note.clone();
+    fix.body = format!("{}\nLucia Rivera came along on 2026-09-15.", note.body);
+    correct_note(
+        &mut tx,
+        &w.rt.blobs,
+        &perm,
+        &OpensEverySource,
+        first.note.id,
+        NoteCorrection {
+            input: &fix,
+            sensitivity_override: None,
+            reason: "Alex Rivera added Lucia on 2026-09-15",
+            keep_quotes: true,
+            sources: None,
+        },
+        &src(),
+        true,
+    )
+    .await?;
+    let directive: DirectiveIn = serde_json::from_value(json!({
+        "profile_id": alex,
+        "title": "Alex Rivera: no transfusion after 2026-09-14",
+        "body": "Agreed with Dr Carmen Ortega at LabNorte on 2026-09-14.",
+        "effective_on": "2026-09-14",
+    }))?;
+    add_directive(&mut tx, &perm, &directive, &src(), "person").await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// A minimal token with no rate or egress limit in the way of a long walk.
@@ -375,6 +443,8 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
         ("list_documents", json!({"profile": p, "doc_type": "lab_report"})),
         ("list_genome_comparisons", json!({"profile": p})),
         ("list_genome_comparisons", json!({"profile": p, "view": "events"})),
+        ("list_notes", json!({"profile": p, "lifecycle": "all"})),
+        ("list_care_directives", json!({"profile": p, "lifecycle": "all"})),
         (
             "propose",
             json!({"profile": p, "kind": "note", "payload": {"text": "Synthetic reminder"}}),
@@ -404,6 +474,19 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
     calls.push(("get_source", json!({"src_id": f.template_src})));
     let doc = report_handle(cl, &f.alex).await?;
     calls.push(("get_document_page", json!({"doc_id": doc, "page": 1})));
+    // every note version, the seeded brief's current one listing its earlier one
+    let notes = cl
+        .call("list_notes", json!({"profile": p, "lifecycle": "all"}))
+        .await?
+        .ok();
+    let versions: Vec<Value> = notes["data"]["notes"].as_array().cloned().unwrap_or_default();
+    assert!(
+        versions.iter().any(|v| v["lifecycle"] == "superseded"),
+        "the corrected brief is listed: {notes}"
+    );
+    for v in versions {
+        calls.push(("get_note", json!({"profile": p, "id": v["id"]})));
+    }
 
     let mut called: BTreeSet<String> = BTreeSet::new();
     let mut payloads: Vec<(String, Value)> = Vec::new();
