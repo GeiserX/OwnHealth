@@ -104,6 +104,22 @@ test('a run that failed shows as Out while the grant only ends soon, and the gra
 	assert.equal(grantSoon(conn({ grant_expires_at: inDays(-1) }), NOW), false);
 });
 
+test('a failed run does not take a grant that ends soon out of the sign-in count', async () => {
+	const { needsReconnect } = await import('../src/lib/logic/connections.ts');
+	const failed = { consecutive_failures: 1, last_run_status: 'error' as const, last_success_at: inDays(-1), last_error_at: inDays(-0.1), last_error: 'vendor_unreachable' };
+	// the same grant, before and after its runs fail: it needs a new sign-in either way
+	assert.equal(needsReconnect(conn({ grant_expires_at: inDays(6) }), NOW), true);
+	assert.equal(needsReconnect(conn({ ...failed, grant_expires_at: inDays(6) }), NOW), true);
+	assert.equal(needsReconnect(conn({ ...failed, reconsent_needed_at: inDays(-0.1) }), NOW), true);
+	assert.equal(needsReconnect(conn({ ...failed, grant_expires_at: inDays(-1) }), NOW), true);
+	// a failed run alone, or a grant far from its end, needs none
+	assert.equal(needsReconnect(conn(failed), NOW), false);
+	assert.equal(needsReconnect(conn({ ...failed, grant_expires_at: inDays(30) }), NOW), false);
+	// the screen counts the rows that need a sign-in, not their shown states
+	const page = readFileSync(new URL('../src/routes/connections/+page.svelte', import.meta.url), 'utf8');
+	assert.match(page, /attention = \$derived\(\(rows\.data \?\? \[\]\)\.filter\(\(r\) => needsReconnect\(r, now\)\)/);
+});
+
 test('the ended-vendor text says when the other Open Wearables vendors failed too', () => {
 	for (const { code, table } of LANGS) {
 		assert.ok(table.con_st_ow_ended_others_failed, code);

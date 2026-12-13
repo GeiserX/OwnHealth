@@ -109,6 +109,11 @@ export function statusWord(s: ConnectionState): StatusWord {
 /** A state that only a new sign-in at the vendor fixes. */
 export const wantsReconnect = (s: ConnectionState): boolean => s === 'reconsent' || s === 'expired' || s === 'grant_soon';
 
+/** The connection needs a new sign-in, read from its consent and grant alone: a failed run shows the
+ * connection as Out, and its grant still ends soon. */
+export const needsReconnect = (r: ConnectionRow, now = new Date()): boolean =>
+	wantsReconnect(connectionState(r, now)) || grantSoon(r, now);
+
 /** The access token is renewed by itself only while the vendor still accepts the connection. */
 export const renewsItself = (s: ConnectionState): boolean => s !== 'reconsent' && s !== 'expired' && s !== 'off';
 

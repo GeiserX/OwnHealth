@@ -37,7 +37,7 @@
 		runWords,
 		shownConnections,
 		statusWord,
-		wantsReconnect,
+		needsReconnect,
 		type ConnectionRow,
 		type ConnectionState
 	} from '#lib/logic/connections';
@@ -104,7 +104,7 @@
 	const connectedLabel = $derived(connectedId ? (rows.data?.find((r) => r.id === connectedId)?.label ?? null) : null);
 
 	const states = $derived(new Map((rows.data ?? []).map((r) => [r.id, connectionState(r, now)] as const)));
-	const attention = $derived([...states.values()].filter(wantsReconnect).length);
+	const attention = $derived((rows.data ?? []).filter((r) => needsReconnect(r, now)).length);
 	const lastSync = $derived(
 		(rows.data ?? [])
 			.map((r) => r.last_success_at)
@@ -317,7 +317,7 @@
 				{#if canReconnect(r) || (r.enabled && OAUTH_KINDS.includes(r.kind))}
 					<div class="acts">
 						{#if canReconnect(r)}
-							<button class="btn sm" class:pri={wantsReconnect(s) || s === 'off'} disabled={busy != null} onclick={() => reconnect(r)}>{t('con_reconnect')}</button>
+							<button class="btn sm" class:pri={needsReconnect(r, now) || s === 'off'} disabled={busy != null} onclick={() => reconnect(r)}>{t('con_reconnect')}</button>
 						{/if}
 						{#if r.enabled}
 							<button class="btn sm no del" disabled={busy != null} aria-expanded={confirming === r.id} onclick={() => (confirming = confirming === r.id ? null : r.id)}>{t('con_disconnect')}</button>
