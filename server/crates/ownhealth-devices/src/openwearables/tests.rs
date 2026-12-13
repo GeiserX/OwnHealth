@@ -1125,12 +1125,13 @@ async fn an_overlap_that_keeps_failing_holds_no_newer_day_back() -> anyhow::Resu
     assert_eq!(env.count(hr).await?, 2, "the newer day is stored");
     let moved = env.mark(id, "polar").await?.expect("Polar's cursor");
     assert!(moved > mark, "{moved} after {mark}");
-    // The next poll tries the failed days again, from the oldest one the vendor still owes.
+    // The next poll tries the failed days again, from the oldest UTC day the vendor still owes.
     let asked = env.fake().asked.len();
     poll(&env.ctx, &env.base, id).await?;
+    let oldest = mark - Duration::days(OVERLAP_DAYS);
     assert_eq!(
         env.first_start(asked, "polar"),
-        Some(mark - Duration::days(OVERLAP_DAYS))
+        Some(oldest.date_naive().and_time(chrono::NaiveTime::MIN).and_utc())
     );
     Ok(())
 }
@@ -1197,6 +1198,81 @@ async fn a_re_read_day_that_failed_is_read_again_after_the_cursor_moves_past_it(
     poll(&env.ctx, &env.base, id).await?;
     assert_eq!(env.count(hr).await?, 3);
     // the day read, so the vendor owes nothing more
+    let cursor: Value = sqlx::query_scalar("select cursor from source where id = $1")
+        .bind(id)
+        .fetch_one(&env.ctx.pool)
+        .await?;
+    assert!(cursor["holes"].get("polar").is_none(), "{cursor}");
+    Ok(())
+}
+
+/// The re-read window starts at the mark, which moves with every poll, so the failed re-reads of polls
+/// minutes apart overlap. They are owed as whole UTC days: a day that failed is still read once the
+/// vendor recovers, after more failing polls than MAX_HOLES has room for as overlapping reads.
+#[tokio::test]
+async fn overlapping_failed_re_reads_keep_their_day_owed_past_the_hole_limit() -> anyhow::Result<()> {
+    let env = Env::new().await?;
+    let id = env.seed_source().await?;
+    let t = env.fake().t;
+    {
+        let mut fake = env.fake();
+        fake.connections = json!([["polar", "active"]]);
+        fake.rows = vec![sample("raw", "polar", "heart_rate", 61., "bpm", t)];
+        fake.scores.clear();
+    }
+    poll(&env.ctx, &env.base, id).await?;
+    // Every read that starts before `m` fails from now on, while the newer days read.
+    let m = env.mark(id, "polar").await?.expect("Polar's cursor") - Duration::days(1);
+    env.fake().fail_before = Some(m);
+    let set_mark = "update source set cursor = jsonb_set(cursor, '{providers,polar}', to_jsonb($2::timestamptz)) \
+                    where id = $1";
+    // Six polls 15 minutes apart: each fails the seven re-read days before its mark.
+    for k in 0..6 {
+        sqlx::query(set_mark)
+            .bind(id)
+            .bind(m + Duration::minutes(15 * k))
+            .execute(&env.ctx.pool)
+            .await?;
+        poll(&env.ctx, &env.base, id).await?;
+    }
+    let cursor: Value = sqlx::query_scalar("select cursor from source where id = $1")
+        .bind(id)
+        .fetch_one(&env.ctx.pool)
+        .await?;
+    let owed = cursor["holes"]["polar"].clone();
+    // The vendor recovers, with a reading it sent late for the oldest failed read, which the re-read
+    // window no longer reaches.
+    let hr = "select count(*) from wearable_sample where profile_id = $1 and metric = 'hr'";
+    let before = env.count(hr).await?;
+    {
+        let mut fake = env.fake();
+        fake.fail_before = None;
+        fake.rows.push(sample(
+            "raw",
+            "polar",
+            "heart_rate",
+            64.,
+            "bpm",
+            m - Duration::days(OVERLAP_DAYS) + Duration::minutes(5),
+        ));
+    }
+    sqlx::query(set_mark)
+        .bind(id)
+        .bind(m + Duration::minutes(90))
+        .execute(&env.ctx.pool)
+        .await?;
+    let out = poll(&env.ctx, &env.base, id).await?;
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+    assert_eq!(
+        env.count(hr).await?,
+        before + 1,
+        "the late reading of the oldest failed day is stored"
+    );
+    let days = owed.as_array().map_or(0, Vec::len);
+    assert!(
+        days > 0 && days <= 9,
+        "whole days, not one entry per failed read: {owed}"
+    );
     let cursor: Value = sqlx::query_scalar("select cursor from source where id = $1")
         .bind(id)
         .fetch_one(&env.ctx.pool)

@@ -671,9 +671,20 @@ fn mark(cursor: Option<&Value>, provider: &str) -> Option<DateTime<Utc>> {
     cursor?.get("providers")?.get(provider)?.as_str()?.parse().ok()
 }
 
-/// Failed re-reads a vendor still owes: the starts of the days that did not read, oldest first, at
+/// Failed re-reads a vendor still owes: the starts of the UTC days that did not read, oldest first, at
 /// most this many (the oldest go first).
 const MAX_HOLES: usize = 31;
+
+/// The starts of the UTC days that [from, to) touches.
+fn utc_days(from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<DateTime<Utc>> {
+    let mut day = from.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
+    let mut days = Vec::new();
+    while day < to {
+        days.push(day);
+        day += Duration::days(1);
+    }
+    days
+}
 
 /// The days of a vendor's re-read window that failed and have not read since (`holes`).
 fn holes(cursor: Option<&Value>, provider: &str) -> Vec<DateTime<Utc>> {
@@ -817,8 +828,15 @@ async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> 
                     // Days the vendor already stored: named, kept as owed in the cursor until they read,
                     // and the other days go on.
                     if owed_day || stored_until.is_some_and(|until| to <= until) {
-                        if !owed_day && !still_owed.contains(&from) {
-                            still_owed.push(from);
+                        // Owed as the whole UTC days the read touched. The window starts at the mark,
+                        // which moves with every poll, so the failed reads of polls minutes apart
+                        // overlap; as whole days they share their entries, and MAX_HOLES holds that
+                        // many distinct days.
+                        still_owed.retain(|d| *d != from);
+                        for day in utc_days(from, to) {
+                            if !still_owed.contains(&day) {
+                                still_owed.push(day);
+                            }
                         }
                         if !skipped.iter().any(|(p, _)| *p == provider) {
                             skipped.push((provider, err));
