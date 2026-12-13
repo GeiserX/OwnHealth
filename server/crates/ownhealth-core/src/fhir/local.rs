@@ -159,8 +159,8 @@ pub fn exported_medication(resource: &Value) -> Option<LocalMedication> {
 /// Put every local fact of a stored row of `table` on its exported resource. `row` is the row's
 /// columns (without `fhir`). Call it before the lifecycle tag is appended, which stays last.
 pub fn annotate(table: &str, row: &Map<String, Value>, res: &mut Map<String, Value>) {
-    // gate: labels, a stored row's own labels written as they are; a shared relative's restriction
-    // is the family export's
+    // A stored row's own labels, written as they are; a shared relative's restriction is the
+    // family export's. gate: labels
     let sensitivity: Vec<String> = row
         .get("sensitivity")
         .and_then(Value::as_array)
