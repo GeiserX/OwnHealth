@@ -1244,7 +1244,7 @@ async fn mcp_cycle_tools_and_proposals_need_both_read_scopes_on_one_grant() -> R
             assert!(tool_error(&r).is_some(), "{missing} {kind}: {r}");
         }
     }
-    // A malformed proposal names its field and the range the schema allows.
+    // A malformed proposal names its field path and the range the schema allows.
     let r = tool(
         &a,
         &full,
@@ -1254,9 +1254,9 @@ async fn mcp_cycle_tools_and_proposals_need_both_read_scopes_on_one_grant() -> R
     )
     .await?;
     assert_eq!(tool_error(&r).as_deref(), Some("bad_input"), "{r}");
-    assert_eq!(r["structuredContent"]["field"], "pain", "{r}");
+    assert_eq!(r["structuredContent"]["field"], "fields.pain", "{r}");
     assert!(
-        r["structuredContent"]["fix"]
+        r["structuredContent"]["message"]
             .as_str()
             .unwrap_or_default()
             .contains("10"),
@@ -1872,7 +1872,7 @@ async fn cr3_a_refused_proposal_value_is_never_echoed() -> R {
     )
     .await?;
     assert_eq!(tool_error(&r).as_deref(), Some("bad_input"), "{r}");
-    assert_eq!(r["structuredContent"]["field"], "flow", "{r}");
+    assert_eq!(r["structuredContent"]["field"], "fields.flow", "{r}");
     assert!(!r.to_string().contains(marker), "{r}");
     assert!(
         r["structuredContent"]["fix"]

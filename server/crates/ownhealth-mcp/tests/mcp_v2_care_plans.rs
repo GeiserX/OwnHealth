@@ -680,16 +680,18 @@ fn unrelated_patch(kind: &str) -> Value {
     }
 }
 
+// Every token here is alex's own, so `me` names alex's profile in every identity mode (minimal
+// mode takes no slug).
 fn care_add(kind: &str, fields: serde_json::Value) -> serde_json::Value {
     json!({
-        "profile": "alex", "request_id": Uuid::new_v4(),
+        "profile": "me", "request_id": Uuid::new_v4(),
         "record_kind": kind, "op": "add", "fields": fields
     })
 }
 
 fn care_correct(kind: &str, target: &serde_json::Value, fields: serde_json::Value) -> serde_json::Value {
     json!({
-        "profile": "alex", "request_id": Uuid::new_v4(),
+        "profile": "me", "request_id": Uuid::new_v4(),
         "record_kind": kind, "op": "correct", "target": target,
         "reason": "Synthetic correction", "fields": fields
     })
@@ -806,7 +808,7 @@ fn normalize_change_reply(reply: &ToolRes) -> String {
 
 fn care_retract(kind: &str, target: &Value) -> Value {
     json!({
-        "profile": "alex", "request_id": Uuid::new_v4(),
+        "profile": "me", "request_id": Uuid::new_v4(),
         "record_kind": kind, "op": "retract", "target": target, "reason": "Synthetic retraction",
     })
 }
@@ -936,7 +938,7 @@ async fn correcting_hidden_care_links_is_indistinguishable_from_a_missing_link()
                     let listed = mcp
                         .call(
                             "list_records",
-                            json!({"profile": "alex", "kind": kind, "id": handle(kind, id)}),
+                            json!({"profile": "me", "kind": kind, "id": handle(kind, id)}),
                         )
                         .await?
                         .ok();
@@ -2081,7 +2083,7 @@ async fn care_plan_links_round_trip_as_token_bound_handles_in_private_identity_m
                 )
                 .await?;
             let listed = mcp
-                .call("list_records", json!({"profile": "alex", "kind": kind}))
+                .call("list_records", json!({"profile": "me", "kind": kind}))
                 .await?
                 .ok();
             let row = &listed["data"]["records"][0];
