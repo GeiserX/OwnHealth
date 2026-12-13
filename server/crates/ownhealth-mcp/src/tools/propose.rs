@@ -32,7 +32,7 @@ use crate::gate::{self, READ_SCOPES};
 use crate::limits::MAX_PROPOSAL_ROWS;
 use crate::services::ProposedRow;
 
-const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
+pub(super) const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
 
 #[allow(clippy::unwrap_used)]
 // These validation patterns are source literals.
@@ -178,11 +178,14 @@ fn medication_schema() -> Value {
 pub static SPEC: ToolSpec = ToolSpec {
     name: "propose",
     title: "Propose a change for review",
-    description: "Propose observations read from a document (with doc_id, page and value), a \
-note, or a medication start, stop or change. OwnHealth checks each \
-row (code, unit, plausibility, the value grounded on the page) and puts the proposal in the review \
-queue; nothing is saved until a person confirms it. Rows that fail a check are still queued and marked. \
-List in based_on the src or doc ids you read. Never propose a value that is not on the page.",
+    description: "Propose, for a person to review, one of three things: observations read off a stored document \
+(kind observations, with doc_id, page, bbox and value), a note (kind note), or a medication start, stop or \
+change (kind medication). OwnHealth checks each row (code, unit, plausibility, the value grounded on the page) \
+and queues the proposal; rows that fail a check are still queued and marked. To add, correct or retract any \
+other record (conditions, allergies, immunizations, procedures, visits, appointments, supplement plans, family \
+history, or one observation by its record id), use propose_change. Nothing is saved until a person confirms it \
+in the review queue. The answer's proposal_id is prop_ and 8 hex digits; review_url opens the item. List in \
+based_on the src or doc ids you read. Never propose a value that is not on the page.",
     input_schema: schema,
     any_scope: &["write:propose"],
     all_scopes: &[],
@@ -615,16 +618,30 @@ struct Doc {
     reported_at: Option<DateTime<Utc>>,
 }
 
-async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<Doc>> {
+/// The active documents of this profile a reference names. A sensitive document the caller cannot
+/// read never makes a reference ambiguous.
+async fn readable_documents(call: &mut Call<'_>, raw: &str) -> ToolResult<Vec<Uuid>> {
     let pid = call.profile_id()?;
-    let ids = super::doc_ref::candidates(
+    let found = super::doc_ref::candidates(
         &mut *call.conn,
         &call.rt.settings.secret_key,
         call.principal,
-        doc_id,
+        raw,
         super::doc_ref::Within::Profile(pid),
     )
     .await?;
+    let sensitive_ok = call.perm()?.may_read_sensitive("read:documents_text");
+    let mut ids = Vec::new();
+    for id in found {
+        if sensitive_ok || !document_is_sensitive(&mut *call.conn, id).await? {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<Doc>> {
+    let ids = readable_documents(call, doc_id).await?;
     if ids.len() > 1 {
         // never pick one of several reports: the evidence would silently be another document
         return Err(ToolError::fix(
@@ -1057,12 +1074,7 @@ async fn agent_context(
 
 pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     if !READ_SCOPES.iter().any(|s| call.has(s)) {
-        return Err(ToolError::fix(
-            "scope_missing",
-            "Proposing needs read access to the profile.",
-            "Add a read scope.",
-        )
-        .into());
+        return Err(crate::v2_contract::scope_missing_for(&READ_SCOPES, &READ_SCOPES, true).into());
     }
     let kind = call.arg_str("kind").unwrap_or_default().to_string();
     let based_on: Vec<String> = call
@@ -1180,15 +1192,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             let mut kept: Vec<String> = Vec::new();
             for b in &based_on {
                 if super::doc_ref::is_reference(b) && !SRC_RE.is_match(b) {
-                    let ids = super::doc_ref::candidates(
-                        &mut *call.conn,
-                        &call.rt.settings.secret_key,
-                        call.principal,
-                        b,
-                        super::doc_ref::Within::Profile(pid),
-                    )
-                    .await?;
-                    if let [id] = ids.as_slice() {
+                    if let [id] = readable_documents(call, b).await?.as_slice() {
                         docs.push(*id);
                         kept.push(b.clone());
                     }

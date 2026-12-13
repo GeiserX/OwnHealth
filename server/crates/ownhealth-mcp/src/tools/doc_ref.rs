@@ -1,6 +1,6 @@
 //! One document reference for every tool that takes one (get_document_page, propose, a medication
 //! label in propose_change). Each accepts every form another answer hands out: the catalogue's
-//! `doc_<day|undated>_<8 hex>`, a record's `record_document_<digest>` (minimal and pseudonymous
+//! `doc_<day|undated|redacted>_<8 hex>`, a record's `record_document_<digest>` (minimal and pseudonymous
 //! modes), and a full document id. A reference names a document only when exactly one active
 //! document matches; the caller then applies its own visibility rules.
 
@@ -14,11 +14,11 @@ use uuid::Uuid;
 
 #[allow(clippy::unwrap_used)] // a source literal
 static CATALOGUE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^doc_(\d{4}-\d{2}-\d{2}|undated)_([0-9a-f]{8})$").unwrap());
+    LazyLock::new(|| Regex::new(r"^doc_(\d{4}-\d{2}-\d{2}|undated|redacted)_([0-9a-f]{8})$").unwrap());
 
 enum Wanted<'a> {
     Id(Uuid),
-    /// The day is the handle's collection day; `undated` matches any (pseudonymous handles carry no day).
+    /// The day is the handle's collection day; `undated` and `redacted` (minimal mode) match any day.
     Catalogue {
         day: Option<NaiveDate>,
         hex: &'a str,
@@ -32,7 +32,7 @@ fn parse(raw: &str) -> Option<Wanted<'_>> {
     }
     if let Some(m) = CATALOGUE_RE.captures(raw) {
         let day = m.get(1)?.as_str();
-        let day = if day == "undated" {
+        let day = if day == "undated" || day == "redacted" {
             None
         } else {
             Some(NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?)
