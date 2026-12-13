@@ -341,8 +341,7 @@ mod tests {
                 "read:genome",
             ],
         ];
-        let mut audiences: Vec<(String, Audience)> =
-            readers.iter().map(|s| (format!("{s:?}"), audience(s))).collect();
+        let mut audiences: Vec<(String, Audience)> = readers.iter().map(|s| (format!("{s:?}"), audience(s))).collect();
         // emergency access can grant read:sensitive for some held domains and not others
         for (name, domains, sensitive) in [
             (

@@ -17,7 +17,10 @@ const KNOWN_UNSCANNED: [(&str, &str); 3] = [
     // the web UI's static files: no profile data
     ("ownhealth/src/app.rs", ".fallback(move |uri: Uri|"),
     // a unit test of the device routes
-    ("ownhealth-api/src/routes/devices.rs", ".nest(\"/api\", crate::router())"),
+    (
+        "ownhealth-api/src/routes/devices.rs",
+        ".nest(\"/api\", crate::router())",
+    ),
 ];
 
 /// Every `METHOD path` one Rust source registers. Panics on a `.route` whose path is not a string
@@ -26,8 +29,7 @@ const KNOWN_UNSCANNED: [(&str, &str); 3] = [
 fn routes_in(file: &str, source: &str) -> BTreeSet<String> {
     let start = regex::Regex::new(r#"\.route(_service)?\(\s*"([^"]+)"\s*,"#).expect("route pattern");
     let any_route = regex::Regex::new(r"\.route(_service)?\(").expect("any route pattern");
-    let unscanned =
-        regex::Regex::new(r"\.(nest|nest_service|fallback|fallback_service)\(").expect("unscanned pattern");
+    let unscanned = regex::Regex::new(r"\.(nest|nest_service|fallback|fallback_service)\(").expect("unscanned pattern");
     let method = regex::Regex::new(r"(?:^|[^A-Za-z0-9_])(get|post|put|delete|patch|any|head|options)\s*\(")
         .expect("method pattern");
     let literal: BTreeSet<usize> = start.find_iter(source).map(|m| m.start()).collect();
@@ -88,7 +90,10 @@ fn routes_under(dir: &Path, found: &mut BTreeSet<String>) {
             routes_under(&path, found);
         } else if path.extension().is_some_and(|e| e == "rs") {
             let file = path.display().to_string();
-            found.extend(routes_in(&file, &std::fs::read_to_string(&path).expect("router source")));
+            found.extend(routes_in(
+                &file,
+                &std::fs::read_to_string(&path).expect("router source"),
+            ));
         }
     }
 }
