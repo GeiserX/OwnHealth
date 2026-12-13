@@ -8,7 +8,7 @@ use chrono::NaiveDate;
 use ownhealth_core::issuer::{self, GroupsShown, Reader};
 use ownhealth_core::observations::CATEGORIES;
 use ownhealth_core::text::untrusted;
-use ownhealth_core::visibility::{Audience, Domain};
+use ownhealth_core::visibility::{Audience, Domain, Fact};
 use ownhealth_core::{Error, Result};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -205,6 +205,28 @@ pub async fn state_view<'a>(
         sensitive,
         minor,
     })
+}
+
+/// What a never-measured or stale gap of `rule_id` depends on: the lab series it names, the
+/// medicines a `when: {taking}` condition or a gene_lab rule's `drugs` read, and the genome findings
+/// a gene_lab rule reads. The engine reads only non-sensitive medicines and findings. None for a
+/// rule the pack does not hold: an unclassified gap is never shown.
+fn gap_facts(pack: &Pack, rule_id: &str) -> Option<Vec<Fact>> {
+    let rule = pack.rule(rule_id)?;
+    let gene_lab = rule.get("kind").and_then(Value::as_str) == Some("gene_lab");
+    let taking = rule
+        .get("when")
+        .and_then(Value::as_object)
+        .is_some_and(|when| when.contains_key("taking"));
+    let drugs = gene_lab && rule.get("drugs").is_some_and(truthy);
+    let mut facts = vec![Fact::new(Domain::Labs, false)];
+    if gene_lab {
+        facts.push(Fact::new(Domain::Genome, false));
+    }
+    if taking || drugs {
+        facts.push(Fact::new(Domain::Records, false));
+    }
+    Some(facts)
 }
 
 /// Only resolve labs for rows the reader will see. Showing a lab records a read.
@@ -440,37 +462,37 @@ pub fn render_shown(
     }
 
     let labs_ok = allowed(Domain::Labs);
+    // a gap names its rule, and a rule that reads medicines or genome findings tells what they hold
+    let gap_shown = |gap: &Map<String, Value>| {
+        gap_facts(pack, s(gap, "rule").unwrap_or_default()).is_some_and(|facts| view.audience.sees_all(facts))
+    };
     let mut stale = Vec::new();
-    if labs_ok {
-        for st in list(own, "stale") {
-            let rule = s(st, "rule").unwrap_or_default();
-            let months = window_months(pack, rule);
-            let name = pack.name(s(st, "group").unwrap_or_default(), lang);
-            let last = when(s(st, "last"))?;
-            stale.push(json!({
-                "name": name,
-                "last": last,
-                "window_months": months,
-                "rule": st.get("rule"),
-                "text": pack.text("STALE", lang, &[
-                    ("name", P::from(&name)),
-                    ("last", P::from(last.as_str())),
-                    ("window_months", P::I(months)),
-                ])?,
-                "src": st.get("src"),
-            }));
-        }
+    for st in list(own, "stale").filter(|gap| gap_shown(gap)) {
+        let rule = s(st, "rule").unwrap_or_default();
+        let months = window_months(pack, rule);
+        let name = pack.name(s(st, "group").unwrap_or_default(), lang);
+        let last = when(s(st, "last"))?;
+        stale.push(json!({
+            "name": name,
+            "last": last,
+            "window_months": months,
+            "rule": st.get("rule"),
+            "text": pack.text("STALE", lang, &[
+                ("name", P::from(&name)),
+                ("last", P::from(last.as_str())),
+                ("window_months", P::I(months)),
+            ])?,
+            "src": st.get("src"),
+        }));
     }
     let mut never = Vec::new();
-    if labs_ok {
-        for n in list(own, "never_measured") {
-            let name = pack.name(s(n, "group").unwrap_or_default(), lang);
-            never.push(json!({
-                "name": name,
-                "rule": n.get("rule"),
-                "text": pack.text("NEVER_MEASURED", lang, &[("name", P::from(&name)), ("rule", P::from(s(n, "rule")))])?,
-            }));
-        }
+    for n in list(own, "never_measured").filter(|gap| gap_shown(gap)) {
+        let name = pack.name(s(n, "group").unwrap_or_default(), lang);
+        never.push(json!({
+            "name": name,
+            "rule": n.get("rule"),
+            "text": pack.text("NEVER_MEASURED", lang, &[("name", P::from(&name)), ("rule", P::from(s(n, "rule")))])?,
+        }));
     }
     let records_ok = allowed(Domain::Records);
     let meds = |key: &str| -> Result<Vec<Value>> {
