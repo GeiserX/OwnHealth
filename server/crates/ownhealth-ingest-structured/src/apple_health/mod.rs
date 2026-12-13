@@ -519,8 +519,13 @@ pub async fn confirm_birth_date(
     let (Ok(export), Ok(profile)) = (dates.0.parse::<NaiveDate>(), dates.1.parse::<NaiveDate>()) else {
         return Err(Error::Review("this item names no birth dates".into()));
     };
+    // An accepted review item already holds this row FOR UPDATE through its move plan; taking it again
+    // in the same mode keeps the review lock order.
+    if !lock_document(&mut *conn, document_id, RowMode::Update).await?.taken() {
+        return Err(Error::Review("this export is no longer on a profile".into()));
+    }
     let row: Option<(Option<Uuid>, Uuid, String)> =
-        sqlx::query_as("select profile_id, household_id, status from document where id = $1 for update")
+        sqlx::query_as("select profile_id, household_id, status from document where id = $1")
             .bind(document_id)
             .fetch_optional(&mut *conn)
             .await?;
