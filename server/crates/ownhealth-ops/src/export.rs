@@ -399,6 +399,7 @@ pub async fn export_profile<W: Write + Seek>(
         Option<Json<Vec<FamilyCondition>>>,
         Option<Uuid>,
         Option<Value>,
+        Option<Value>,
     );
     for table in &fhir_tables {
         let q = if table == family::TABLE {
@@ -411,7 +412,8 @@ pub async fn export_profile<W: Write + Seek>(
                  and ri.kind = 'fhir_unmapped' and ri.payload->>'projection' = 'family_member' \
                  and m.id = any(ri.result_ids) and ri.payload #> '{member,fhir}' is distinct from m.fhir \
                ) \
-             ) then m.conditions end, m.ancestor_id, null::jsonb
+             ) then m.conditions end, m.ancestor_id, null::jsonb,
+             jsonb_build_object('sensitivity', m.sensitivity)
              from family_member m join src s on s.id = m.src_id
              left join family_ancestor a on a.id = m.ancestor_id and a.household_id = (select household_id from profile where id = $1)
              where m.profile_id = $1 and (m.ancestor_id is null or (a.id is not null and m.status = 'current'
@@ -429,8 +431,17 @@ pub async fn export_profile<W: Write + Seek>(
             } else {
                 "null::text"
             };
+            let local = if table == "medication_statement" {
+                "jsonb_build_object('sensitivity', sensitivity, 'kind', kind, 'name', name, \
+                 'strength', strength, 'ingredient', ingredient)"
+            } else if cols.contains("sensitivity") {
+                "jsonb_build_object('sensitivity', sensitivity)"
+            } else {
+                "null::jsonb"
+            };
             format!(
-                "select id::text, fhir, {status}, {src}, null::jsonb, null::uuid, null::jsonb from {} where profile_id = $1 order by id",
+                "select id::text, fhir, {status}, {src}, null::jsonb, null::uuid, null::jsonb, {local} \
+                 from {} where profile_id = $1 order by id",
                 quote(table)
             )
         };
@@ -457,7 +468,7 @@ pub async fn export_profile<W: Write + Seek>(
         let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
-        while let Some((id, fhir, status, src_id, family_conditions, ancestor, _)) = rows.try_next().await? {
+        while let Some((id, fhir, status, src_id, family_conditions, ancestor, _, row_columns)) = rows.try_next().await? {
             let (fhir, src_id) = match ancestor.and(shared.get(&id)) {
                 Some((value, citation)) => (Some(value.clone()), citation.clone()),
                 None if ancestor.is_some() => continue,
@@ -482,6 +493,11 @@ pub async fn export_profile<W: Write + Seek>(
             res.insert("resourceType".into(), json!(rtype));
             if !res.contains_key("id") {
                 res.insert("id".into(), json!(id));
+            }
+            // the typed columns the resource does not say (privacy labels, a medicine's own fields),
+            // written the way the import reads them back
+            if let Some(Value::Object(row_columns)) = &row_columns {
+                ownhealth_core::fhir::local::annotate(table, row_columns, &mut res);
             }
             let mut meta = match res.get("meta") {
                 Some(Value::Object(m)) => m.clone(),
