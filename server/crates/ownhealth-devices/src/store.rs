@@ -38,6 +38,11 @@ pub struct Sample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Conflict {
     Keep,
+    /// `Keep`, except that a closed total (`t_end` set) takes over a stored open one (`t_end` null):
+    /// a day first imported while it was still going on is finished by a later export. The later
+    /// export then owns the row; retracting it queues the profile's other active exports for import
+    /// again (`retract::reimport_kind`), so the earlier export's total comes back.
+    KeepOrClose,
     Refresh,
     Adopt,
 }
@@ -171,6 +176,11 @@ pub async fn insert(
     };
     let on_conflict = match conflict {
         Conflict::Keep => "on conflict do nothing",
+        Conflict::KeepOrClose => {
+            "on conflict (profile_id, metric, source_id, t) do update set document_id = excluded.document_id, \
+             v = excluded.v, t_end = excluded.t_end, tz_offset_min = coalesce(excluded.tz_offset_min, \
+             wearable_sample.tz_offset_min) where wearable_sample.t_end is null and excluded.t_end is not null"
+        }
         Conflict::Refresh => {
             "on conflict (profile_id, metric, source_id, t) do update set v = excluded.v, t_end = excluded.t_end, \
              tz_offset_min = excluded.tz_offset_min where wearable_sample.v is distinct from excluded.v \
