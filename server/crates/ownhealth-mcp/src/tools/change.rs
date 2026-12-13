@@ -610,11 +610,12 @@ pub async fn accept_queued(
     }
     // A change may write shared family history, whose head every shared writer locks first, before
     // the profile and proposal locks below.
-    let hint: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from review_item where id = $1 and kind = $2")
-        .bind(item_id)
-        .bind(ownhealth_core::review::MCP_CHANGE_KIND)
-        .fetch_optional(&mut *conn)
-        .await?;
+    let hint: Option<Option<Uuid>> =
+        sqlx::query_scalar("select profile_id from review_item where id = $1 and kind = $2")
+            .bind(item_id)
+            .bind(ownhealth_core::review::MCP_CHANGE_KIND)
+            .fetch_optional(&mut *conn)
+            .await?;
     if let Some(Some(profile_id)) = hint {
         ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     }

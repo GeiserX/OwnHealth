@@ -758,10 +758,11 @@ pub async fn lock_profile_with_grant(
     if !held.granted(profile_id, user) {
         return Ok(false);
     }
-    let enabled: Option<i32> = sqlx::query_scalar("select 1 from app_user where id = $1 and disabled_at is null for share")
-        .bind(user)
-        .fetch_optional(conn)
-        .await?;
+    let enabled: Option<i32> =
+        sqlx::query_scalar("select 1 from app_user where id = $1 and disabled_at is null for share")
+            .bind(user)
+            .fetch_optional(conn)
+            .await?;
     Ok(enabled.is_some())
 }
 
