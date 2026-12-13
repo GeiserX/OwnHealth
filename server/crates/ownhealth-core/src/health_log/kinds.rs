@@ -58,6 +58,7 @@ const OCCURRED_AT_URL: &str = "urn:ownhealth:fhir:occurred-at";
 pub const DOSE_EVENT: &KindSpec = &KindSpec {
     kind: "dose_event",
     table: "dose_event",
+    lock_row: "select id from dose_event where id = $1 for update",
     path: "dose-events",
     fields: &[
         Field::opt(
@@ -238,6 +239,7 @@ fn dose_from_fhir(r: &Value) -> std::result::Result<Map<String, Value>, String> 
 pub const SYMPTOM_EPISODE: &KindSpec = &KindSpec {
     kind: "symptom_episode",
     table: "symptom_episode",
+    lock_row: "select id from symptom_episode where id = $1 for update",
     path: "symptom-episodes",
     fields: &[
         Field::req("symptom", Ty::Text(500)),

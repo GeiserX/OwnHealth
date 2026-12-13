@@ -110,6 +110,9 @@ pub struct KindSpec {
     /// The record kind (`dose_event`), also the MCP `record_kind` and the audit resource type.
     pub kind: &'static str,
     pub table: &'static str,
+    /// Lock one row of `table` by id (`$1`) before a reviewed change rewrites it. A fixed statement
+    /// per kind, so the review lock guard reads its whole text; `select id from <table> where id = $1 for update`.
+    pub lock_row: &'static str,
     /// The REST collection under `/profiles/{p}/` (`dose-events`).
     pub path: &'static str,
     pub fields: &'static [Field],

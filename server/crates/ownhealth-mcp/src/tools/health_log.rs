@@ -729,13 +729,7 @@ async fn apply(
     change: &McpChange,
 ) -> ToolResult<AppliedChange> {
     if let Some((id, _)) = target(&mut *conn, &ctx.proposer, spec, &change.draft).await? {
-        sqlx::query(AssertSqlSafe(format!(
-            "select id from {} where id = $1 for update",
-            spec.table
-        )))
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
+        sqlx::query(spec.lock_row).bind(id).execute(&mut *conn).await?;
     }
     let candidate = prepare(&mut *conn, &ctx.proposer, spec, &change.draft).await?;
     let reviewer_sensitive = ctx.reviewer_permission.may_read_sensitive("read:records");
