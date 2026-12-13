@@ -2073,9 +2073,15 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
             .map(|(name, body)| format!("{name}\n{}\n", String::from_utf8_lossy(&body)))
             .collect();
         paths.push(("ZIP export", zip.contains(&doc.to_string())));
-        for (path, shown) in paths {
-            assert_eq!(shown, opens, "{path} with {categories:?}");
-        }
+        let wrong: Vec<&str> = paths
+            .iter()
+            .filter(|(_, shown)| *shown != opens)
+            .map(|(p, _)| *p)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "with {categories:?}, these paths do not follow the file's gates: {wrong:?}"
+        );
     }
     Ok(())
 }
