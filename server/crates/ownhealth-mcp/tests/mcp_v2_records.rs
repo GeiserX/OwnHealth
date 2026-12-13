@@ -2156,17 +2156,11 @@ async fn printed_range_replacement_uses_the_report_language() -> R {
     Ok(())
 }
 
-#[tokio::test]
-async fn clearing_printed_ref_range_clears_numeric_bounds() -> R {
+/// A lab candidate with a printed range and the bounds read from it, held for review.
+async fn held_candidate_with_a_range(w: &World, conn: &mut sqlx::PgConnection) -> anyhow::Result<Uuid> {
     use ownhealth_core::acceptance::Check;
-    use ownhealth_core::observations::{ObservationIn, get_observation};
     use ownhealth_core::review::{self, RouteFact};
 
-    let w = world().await?;
-    let mcp = w.connect(&w.tok().await?).await?;
-    let mut conn = w.conn().await?;
-
-    // Review accept path: clearing printed_ref_range on a candidate clears derived bounds.
     let candidate = ObservationIn::from_json(json!({
         "profile_id": w.pid("alex"),
         "category": "laboratory",
@@ -2185,7 +2179,7 @@ async fn clearing_printed_ref_range_clears_numeric_bounds() -> R {
     }))?;
     let src = SrcIn::manual(Some(w.user("alex")));
     let held = review::route_fact(
-        &mut conn,
+        conn,
         RouteFact::new(
             &candidate,
             &src,
@@ -2196,8 +2190,15 @@ async fn clearing_printed_ref_range_clears_numeric_bounds() -> R {
         ),
     )
     .await?;
-    let item_id = held.review_item_id.ok_or_else(|| anyhow::anyhow!("held item"))?;
-    let refused = review::accept(
+    held.review_item_id.ok_or_else(|| anyhow::anyhow!("held item"))
+}
+
+#[tokio::test]
+async fn review_refuses_bounds_with_a_cleared_printed_range() -> R {
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    let item_id = held_candidate_with_a_range(&w, &mut conn).await?;
+    let refused = ownhealth_core::review::accept(
         &mut conn,
         item_id,
         w.user("alex"),
@@ -2207,9 +2208,18 @@ async fn clearing_printed_ref_range_clears_numeric_bounds() -> R {
     let refusal = refused.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(
         refusal.contains("cleared printed range"),
-        "accepting printed_ref_range: null with numeric ref_high must be refused: {refusal:?}"
+        "a cleared printed range with a numeric bound must be refused: {refusal:?}"
     );
-    let created = review::accept(
+    Ok(())
+}
+
+#[tokio::test]
+async fn clearing_a_printed_range_in_review_clears_its_bounds() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    let item_id = held_candidate_with_a_range(&w, &mut conn).await?;
+    let created = ownhealth_core::review::accept(
         &mut conn,
         item_id,
         w.user("alex"),
@@ -2222,8 +2232,16 @@ async fn clearing_printed_ref_range_clears_numeric_bounds() -> R {
     assert_eq!(accepted.printed_ref_range, None);
     assert_eq!((accepted.ref_low, accepted.ref_high), (None, None));
     assert_eq!(accepted.ref_applies, None);
+    Ok(())
+}
 
-    // MCP correction path: a row with stale numeric bounds and no printed range clears them on range: null.
+#[tokio::test]
+async fn a_null_range_correction_clears_stale_bounds() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    // a row holding numeric bounds without the printed range they came from
     let stale = observation(
         &w,
         json!({
