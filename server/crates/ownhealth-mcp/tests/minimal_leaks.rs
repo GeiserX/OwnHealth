@@ -1504,10 +1504,10 @@ async fn the_cycle_history_reads_in_minimal_mode_without_a_name_or_a_date() -> R
     let f = fixture().await?;
     let cl = f.w.connect(&f.tok).await?;
     let p = json!(f.alex);
-    let log = cl
+    let log_call = cl
         .call("list_cycle_entries", json!({"profile": p, "lifecycle": "all"}))
-        .await?
-        .ok();
+        .await?;
+    let log = log_call.ok();
     let rows = log["data"]["records"].as_array().cloned().unwrap_or_default();
     assert_eq!(rows.len(), 3, "{log}");
     for row in &rows {
@@ -1517,13 +1517,13 @@ async fn the_cycle_history_reads_in_minimal_mode_without_a_name_or_a_date() -> R
             "the day reads relative to as_of: {row}"
         );
     }
-    let history = cl
+    let history_call = cl
         .call(
             "get_cycle_history",
             json!({"profile": p, "from": "2026-08-01", "to": "2026-10-31"}),
         )
-        .await?
-        .ok();
+        .await?;
+    let history = history_call.ok();
     assert_eq!(
         history["data"]["periods"].as_array().map(Vec::len),
         Some(2),
@@ -1544,7 +1544,12 @@ async fn the_cycle_history_reads_in_minimal_mode_without_a_name_or_a_date() -> R
     assert_eq!(e["code"], "bad_input", "{e}");
     assert_eq!(e["field"], "fields.pain", "{e}");
     let mut found = Vec::new();
-    for (label, raw) in [("log", &log), ("history", &history), ("refused", &refused.raw)] {
+    // scan the whole answers, so the envelope's own clock (as_of, generated_at) reads as such
+    for (label, raw) in [
+        ("log", &log_call.raw),
+        ("history", &history_call.raw),
+        ("refused", &refused.raw),
+    ] {
         leaks(raw, &f.today, label, &mut found);
     }
     assert!(found.is_empty(), "minimal mode leaks:\n{}", found.join("\n"));
