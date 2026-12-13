@@ -607,7 +607,7 @@ async fn two_devices_of_one_model_stay_apart_through_removal_and_replacement() -
             .iter()
             .any(|r| r["status"] == "superseded" && r["removed_on"].is_null())
     );
-    assert_eq!(log::history(&mut c, spec, removed.id).await?.len(), 2);
+    assert_eq!(log::history(&mut c, spec, alex, removed.id, false).await?.len(), 2);
     Ok(())
 }
 
