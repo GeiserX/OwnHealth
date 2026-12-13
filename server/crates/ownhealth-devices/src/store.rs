@@ -44,7 +44,11 @@ pub enum Conflict {
     Keep,
     Refresh,
     Adopt,
-    /// `flag`: the document flag of the export kind; `latest`: this export's newest reading.
+    /// `flag`: the document flag of the export kind; `latest`: this export's newest reading. A closed
+    /// day total (`t_end` set) also takes over a stored open one (`t_end` null) that was its export's
+    /// last day: a day first imported while it was still going on is finished by a later export. The
+    /// export that takes a row owns it; retracting it queues the profile's other active exports for
+    /// import again (`retract::reimport_kind`).
     Newer {
         flag: &'static str,
         latest: DateTime<Utc>,
@@ -59,6 +63,21 @@ fn older_owner(row: &str, flag: &str, latest: &str, doc: &str) -> String {
         "not exists (select 1 from document d where d.id = {row}.document_id and d.status = 'active' \
          and (coalesce(cast(d.flags -> cast({flag} as text) ->> 'latest' as timestamptz), '-infinity'::timestamptz), \
          d.created_at) >= (cast({latest} as timestamptz), (select created_at from document where id = {doc})))"
+    )
+}
+
+/// SQL: an incoming sample whose end is `{end}` takes stored row `{row}` over: a closed total takes an
+/// open one that is still its export's last day (the day was going on when that export was taken),
+/// and otherwise the export of the later generation owns the row ([`older_owner`]). A day before its
+/// export's newest reading was finished when the export was taken, even when it is stored without its
+/// end (an export imported before day totals kept one), so a closed total of an older export never
+/// takes it.
+fn takes_over(row: &str, end: &str, flag: &str, latest: &str, doc: &str) -> String {
+    format!(
+        "(({row}.t_end is null and {end} is not null and not exists (select 1 from document d \
+         where d.id = {row}.document_id and d.status = 'active' \
+         and cast(d.flags -> cast({flag} as text) ->> 'latest' as timestamptz) > {row}.t)) or {older})",
+        older = older_owner(row, flag, latest, doc)
     )
 }
 
@@ -263,15 +282,17 @@ pub async fn settle_local_days(
     let metrics: Vec<&str> = samples.iter().map(|s| s.metric).collect();
     let ts: Vec<DateTime<Utc>> = samples.iter().map(|s| s.t).collect();
     let tzs: Vec<Option<i16>> = samples.iter().map(|s| s.tz).collect();
+    let ends: Vec<Option<DateTime<Utc>>> = samples.iter().map(|s| s.t_end).collect();
     let local =
         |a: &str| format!("cast((({a}.t at time zone 'UTC') + make_interval(mins => coalesce({a}.tz, 0))) as date)");
     let sql = format!(
         "select cast(x.i as bigint), w.t, {older} from unnest(cast($3 as text[]), cast($4 as timestamptz[]), \
-         cast($5 as smallint[])) with ordinality as x(m, t, tz, i) join (select s.*, s.tz_offset_min as tz \
-         from wearable_sample s where s.profile_id = $1 and s.source_id = $6 and s.t_end is null) w \
+         cast($5 as smallint[]), cast($9 as timestamptz[])) with ordinality as x(m, t, tz, te, i) \
+         join (select s.*, s.tz_offset_min as tz from wearable_sample s where s.profile_id = $1 \
+         and s.source_id = $6 and (s.t_end is null or s.t_end = s.t + interval '1 day')) w \
          on w.metric = x.m and w.t <> x.t and w.t > x.t - interval '2 days' and w.t < x.t + interval '2 days' \
          and {lw} = {lx}",
-        older = older_owner("w", "$7", "$8", "$2"),
+        older = takes_over("w", "x.te", "$7", "$8", "$2"),
         lw = local("w"),
         lx = local("x"),
     );
@@ -284,6 +305,7 @@ pub async fn settle_local_days(
         .bind(source)
         .bind(flag)
         .bind(latest)
+        .bind(&ends)
         .fetch_all(&mut *conn)
         .await?;
     let mut dropped: BTreeSet<usize> = BTreeSet::new();
@@ -444,7 +466,7 @@ pub async fn insert(
             "on conflict (profile_id, metric, source_id, t) do update set document_id = excluded.document_id, \
              v = excluded.v, t_end = excluded.t_end, tz_offset_min = excluded.tz_offset_min \
              where wearable_sample.document_id is distinct from excluded.document_id and {}",
-            older_owner("wearable_sample", "$9", "$10", "$2")
+            takes_over("wearable_sample", "excluded.t_end", "$9", "$10", "$2")
         ),
     };
     // `inserted`: the row was not there before this statement (its snapshot does not see the rows the
