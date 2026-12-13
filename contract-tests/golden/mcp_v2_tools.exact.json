@@ -217,7 +217,8 @@
                 "days",
                 "logged",
                 "in_period_only",
-                "unknown"
+                "unknown",
+                "through"
               ],
               "properties": {
                 "days": {
@@ -231,6 +232,10 @@
                 },
                 "unknown": {
                   "type": "integer"
+                },
+                "through": {
+                  "type": "string",
+                  "format": "date"
                 }
               }
             }

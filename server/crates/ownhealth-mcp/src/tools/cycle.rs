@@ -125,6 +125,13 @@ const LIFECYCLE_AT: &str =
 /// same commit; one statement reads one snapshot, so the answer sees a commit whole or not at all.
 async fn rows_at(call: &mut Call<'_>) -> ToolResult<(Rows<CycleEntryRow>, Rows<CycleIntervalRow>)> {
     let profile = call.perm()?.profile.id;
+    // A first page pins a cutoff no write in flight falls before; the cursor carries it to the
+    // pages that follow, so a correction committed between pages never shows both its versions.
+    if call.inner_cursor.is_none()
+        && let Some(at) = call.as_of.at
+    {
+        call.as_of.at = Some(super::committed_cutoff(&mut *call.conn, at).await?);
+    }
     let sql = format!(
         "with e as (select id, profile_id, entry_date, flow, pain, symptoms, note, recorded_at, src_id, \
            accepted_by, {LIFECYCLE_AT} as status, status_reason, supersedes, superseded_at, sensitivity \
@@ -496,12 +503,14 @@ pub fn history_data_schema() -> Value {
             "logged_cycles_total": {"type": "integer", "minimum": 0},
             "coverage": {
                 "type": "object",
-                "required": ["days", "logged", "in_period_only", "unknown"],
+                "required": ["days", "logged", "in_period_only", "unknown", "through"],
                 "properties": {
                     "days": {"type": "integer"},
                     "logged": {"type": "integer"},
                     "in_period_only": {"type": "integer"},
                     "unknown": {"type": "integer"},
+                    // the last day counted: `to`, or the read's day when `to` is later
+                    "through": {"type": "string", "format": "date"},
                 },
             },
         },
@@ -586,9 +595,7 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     srcs.dedup();
     let perm = call.perm()?.clone();
     let hidden = crate::gate::hidden_record_sources(&mut *call.conn, &perm, &srcs).await?;
-    let shown = |src: &str, links: Option<&Vec<String>>| {
-        !hidden.contains_key(src) && links.is_none_or(|l| l.iter().all(|s| !hidden.contains_key(s)))
-    };
+    let shown = |src: &str, links: Option<&Vec<String>>| record_shown(&hidden, src, links.map(Vec::as_slice));
     let current_entries: Vec<CycleEntryRow> = entries
         .rows
         .iter()
@@ -608,7 +615,7 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         .collect();
     let period_cycles: Vec<_> = ch::derive_period_cycles(&current_intervals)
         .into_iter()
-        .filter(|c| reaches(c.start_on, Some(c.next_start_on)))
+        .filter(|c| ch::period_cycle_reaches(c.start_on, c.next_start_on, from, to))
         .collect();
     let in_range: Vec<CycleIntervalRow> = current_intervals
         .into_iter()
@@ -618,7 +625,8 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         .into_iter()
         .filter(|e| e.entry_date >= from && e.entry_date <= to)
         .collect();
-    let coverage = ch::day_coverage(from, to.min(as_of), &entries_in_range, &in_range);
+    let through = to.min(as_of);
+    let coverage = ch::day_coverage(from, through, &entries_in_range, &in_range);
 
     let secret = call.rt.settings.secret_key.clone();
     let mut periods = Vec::with_capacity(in_range.len());
@@ -688,7 +696,11 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             "logged_cycles_total".into(),
             json!(logged_cycles.len() + logged_cycles_left_out),
         ),
-        ("coverage".into(), json!(coverage)),
+        ("coverage".into(), {
+            let mut c = json!(coverage);
+            c["through"] = json!(through.to_string());
+            c
+        }),
     ]));
     if period_cycles_left_out + logged_cycles_left_out > 0 {
         answer.limitations.push(json!(format!(
@@ -752,6 +764,27 @@ async fn target_id(
     Ok(Some(id))
 }
 
+/// Whether a cycle record shows to a caller the source gate (`gate::hidden_record_sources`) hides
+/// `hidden` from: its own source and every live source that corroborates it must show. Every cycle
+/// read (the history, a target a change names) applies this one rule, so a record a reader cannot
+/// see is not found by a proposal either.
+fn record_shown(hidden: &HashMap<String, crate::gate::Why>, src: &str, links: Option<&[String]>) -> bool {
+    !hidden.contains_key(src) && links.is_none_or(|l| l.iter().all(|s| !hidden.contains_key(s)))
+}
+
+/// The live sources corroborating one stored cycle record (`ch::live_link_sql`).
+async fn live_links(conn: &mut PgConnection, profile: Uuid, kind: &str, id: Uuid) -> ToolResult<Vec<String>> {
+    let column = if kind == ENTRY { "entry_id" } else { "interval_id" };
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        "select l.src_id from cycle_source_link l where l.{column} = $1 and l.profile_id = $2 and {}",
+        ch::live_link_sql("l")
+    )))
+    .bind(id)
+    .bind(profile)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
 /// The stored row a draft targets and its status, by handle, if the proposer can see it, in any
 /// lifecycle state. The grant check before a receipt replay stops here: an identical retry after
 /// approval gets its receipt, though the target it changed is no longer current.
@@ -782,10 +815,11 @@ async fn visible_target(
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(unknown_target)?;
-    if !crate::gate::hidden_record_sources(conn, ctx.permission, std::slice::from_ref(&src))
-        .await?
-        .is_empty()
-    {
+    // the read rule: the record's own source and its live corroborating sources
+    let links = live_links(&mut *conn, ctx.permission.profile.id, kind, id).await?;
+    let sources: Vec<String> = std::iter::once(src.clone()).chain(links.iter().cloned()).collect();
+    let hidden = crate::gate::hidden_record_sources(conn, ctx.permission, &sources).await?;
+    if !record_shown(&hidden, &src, Some(&links)) {
         return Err(unknown_target());
     }
     Ok(Some((id, status)))
@@ -1191,6 +1225,18 @@ fn opt_text(model: &Map<String, Value>, field: &str, allowed: &[&str]) -> ToolRe
     }
 }
 
+/// The end precision after a change that moves the end and names no precision: a moved end keeps
+/// how precisely the end was known; a first end is known to the day; clearing the end clears its
+/// precision. A kept precision the new date does not fit (a month end on another day) is the
+/// validator's to refuse, unless the change names a precision.
+fn end_precision_after(before: Option<&Value>, end_on: Option<&Value>) -> Value {
+    match (end_on.filter(|v| !v.is_null()), before.filter(|v| !v.is_null())) {
+        (None, _) => Value::Null,
+        (Some(_), Some(kept)) => kept.clone(),
+        (Some(_), None) => json!("day"),
+    }
+}
+
 async fn prepare_interval(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
@@ -1220,13 +1266,8 @@ async fn prepare_interval(
     let patch = patch_of(draft, INTERVAL_FIELDS)?;
     let mut model = before.clone();
     model.extend(patch.clone());
-    // A new end without a precision is known to the day; clearing the end clears its precision.
     if patch.contains_key("end_on") && !patch.contains_key("end_precision") {
-        let end_precision = if model.get("end_on").is_some_and(|v| !v.is_null()) {
-            json!("day")
-        } else {
-            Value::Null
-        };
+        let end_precision = end_precision_after(before.get("end_precision"), model.get("end_on"));
         model.insert("end_precision".into(), end_precision);
     }
     let start_on = opt_date(&model, "start_on")?.ok_or_else(|| field_error("start_on", "a date as YYYY-MM-DD"))?;
@@ -1355,6 +1396,18 @@ mod tests {
         // a note of accented text up to the limit stays whole
         let accented = "ñ".repeat(NOTE_SHOWN_ESCAPED / 6);
         assert_eq!(bounded_note(&accented), (accented.as_str(), false));
+    }
+
+    #[test]
+    fn a_moved_end_keeps_its_precision_and_a_first_end_is_known_to_the_day() {
+        let end = json!("2026-09-30");
+        assert_eq!(end_precision_after(Some(&json!("month")), Some(&end)), json!("month"));
+        assert_eq!(end_precision_after(Some(&Value::Null), Some(&end)), json!("day"));
+        assert_eq!(end_precision_after(None, Some(&end)), json!("day"));
+        assert_eq!(
+            end_precision_after(Some(&json!("month")), Some(&Value::Null)),
+            Value::Null
+        );
     }
 
     #[test]
