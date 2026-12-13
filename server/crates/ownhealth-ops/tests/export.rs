@@ -1225,7 +1225,29 @@ async fn a_document_left_out_for_a_hidden_id_leaves_its_file_and_count_out_too()
         pdf.len() as i64,
     );
     named.filename = Some(&filename);
-    create_document(&mut tx, &named).await?;
+    let doc = create_document(&mut tx, &named).await?;
+    // the PDF is also attached to a relative
+    let member_src = ownhealth_core::provenance::create_src(
+        &mut tx,
+        &SrcIn {
+            profile_id: Some(profile_id),
+            ..SrcIn::manual(Some(user))
+        },
+    )
+    .await?;
+    let member: uuid::Uuid = sqlx::query_scalar(
+        "insert into family_member (profile_id, relationship, display_name, src_id) \
+         values ($1, 'MTH', 'Synthetic mother', $2) returning id",
+    )
+    .bind(profile_id)
+    .bind(&member_src)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("insert into family_member_document (family_member_id, document_id) values ($1, $2)")
+        .bind(member)
+        .bind(doc.id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
 
     let mut out = Cursor::new(Vec::new());
@@ -1236,7 +1258,10 @@ async fn a_document_left_out_for_a_hidden_id_leaves_its_file_and_count_out_too()
         profile_id,
         &mut out,
         "zip",
-        ExportReach { cycle: false },
+        ExportReach {
+            cycle: false,
+            cycle_cgm: false,
+        },
     )
     .await?;
     let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
@@ -1252,5 +1277,22 @@ async fn a_document_left_out_for_a_hidden_id_leaves_its_file_and_count_out_too()
     );
     assert_eq!(manifest["counts"]["DocumentReference"], json!(docs.len()), "{manifest}");
     assert!(!manifest.to_string().contains(&entry.id.to_string()), "{manifest}");
+    // the document itself is out, by its own id, and so is the relative's link to it
+    let doc_id = doc.id.to_string();
+    assert!(docs.iter().all(|d| d["id"] != json!(doc_id)), "{docs:?}");
+    let links = if names.iter().any(|n| n == "ownhealth/family_member_document.ndjson") {
+        String::from_utf8(read(&mut zip, "ownhealth/family_member_document.ndjson")?)?
+    } else {
+        String::new()
+    };
+    assert!(
+        !links.contains(&doc_id),
+        "a link to a file the archive left out: {links}"
+    );
+    assert_eq!(
+        manifest["counts"]["ownhealth/family_member_document"],
+        json!(0),
+        "{manifest}"
+    );
     Ok(())
 }

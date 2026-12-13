@@ -381,6 +381,33 @@ pub(crate) async fn hidden_v2_reasons(
     Ok(hidden)
 }
 
+/// The record tables whose agent corrections inherit the fields they do not change: the source of
+/// each earlier version still decides who may read those fields ([`hidden_v2_record_sources`]).
+pub(crate) const INHERITING_TABLES: [&str; 4] = ["appointment", "supplement_plan", "cycle_entry", "cycle_interval"];
+
+/// `(root, ancestor)` source pairs: for each cited source `$1` of a corrected row in
+/// [`INHERITING_TABLES`], the sources of the versions it inherits from through agent proposals.
+fn inherited_sources_sql() -> String {
+    let chains: Vec<String> = INHERITING_TABLES
+        .iter()
+        .map(|t| {
+            format!(
+                "{t}_chain(root, src_id, previous) as ( \
+                   select src_id, src_id, supersedes from {t} where src_id = any($1) and supersedes is not null \
+                   union \
+                   select a.root, p.src_id, p.supersedes from {t}_chain a \
+                   join src s on s.id = a.src_id and s.kind = 'agent_proposal' \
+                   join {t} p on p.id = a.previous)"
+            )
+        })
+        .collect();
+    let pairs: Vec<String> = INHERITING_TABLES
+        .iter()
+        .map(|t| format!("select root, src_id from {t}_chain where root <> src_id"))
+        .collect();
+    format!("with recursive {} {}", chains.join(", "), pairs.join(" union "))
+}
+
 /// Record sources must also point only to documents the caller can open. An unreadable
 /// document contributes no withheld count, so it cannot reveal the existence of a record.
 pub(crate) async fn hidden_v2_record_sources(
@@ -394,30 +421,10 @@ pub(crate) async fn hidden_v2_record_sources(
     }
     // A proposal correction inherits fields from the previous version. Its own citation identifies
     // the proposal, and the earlier citations still govern access to those inherited fields.
-    let inherited: Vec<(String, String)> = sqlx::query_as(
-        "with recursive
-         appointments(root, src_id, previous) as (
-             select src_id, src_id, supersedes from appointment
-             where src_id = any($1) and supersedes is not null
-             union
-             select a.root, p.src_id, p.supersedes from appointments a
-             join src s on s.id = a.src_id and s.kind = 'agent_proposal'
-             join appointment p on p.id = a.previous
-         ),
-         plans(root, src_id, previous) as (
-             select src_id, src_id, supersedes from supplement_plan
-             where src_id = any($1) and supersedes is not null
-             union
-             select a.root, p.src_id, p.supersedes from plans a
-             join src s on s.id = a.src_id and s.kind = 'agent_proposal'
-             join supplement_plan p on p.id = a.previous
-         )
-         select root, src_id from appointments where root <> src_id
-         union select root, src_id from plans where root <> src_id",
-    )
-    .bind(src_ids)
-    .fetch_all(&mut *conn)
-    .await?;
+    let inherited: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(inherited_sources_sql()))
+        .bind(src_ids)
+        .fetch_all(&mut *conn)
+        .await?;
     let sources: BTreeSet<_> = src_ids
         .iter()
         .chain(inherited.iter().map(|(_, ancestor)| ancestor))

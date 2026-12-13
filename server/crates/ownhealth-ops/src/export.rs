@@ -291,6 +291,15 @@ fn py_float(v: f32) -> String {
 }
 
 /// `json.dumps({"document_id": ..., "page": ..., "bbox": ...})` with Python's default separators.
+/// Whether a linked row names, as its `document_id`, a document the archive did not write: such a
+/// row would point at nothing, so the archive leaves it out.
+fn names_unexported(row: &Value, exported_docs: &HashSet<Uuid>) -> bool {
+    row.get("document_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .is_some_and(|doc_id| !exported_docs.contains(&doc_id))
+}
+
 fn location(document_id: Uuid, page: Option<i32>, bbox: Option<&[f32]>) -> String {
     let page = page.map_or_else(|| "null".into(), |p| p.to_string());
     let bbox = bbox.map_or_else(
@@ -350,11 +359,37 @@ pub struct ExportReach {
     /// tables' files are left out, and no line of any other file names an id of the history
     /// (`cycle_reach::ProfileIds`, applied by the writer to every line).
     pub cycle: bool,
+    /// A cycle CSV original whose bytes were also read as a CGM export
+    /// (`access::CYCLE_CGM_DATA`): only for a caller whose own grant also reads wearables, the rule
+    /// the file route applies (`documents::scope_for`). Without it the file and every line naming
+    /// it are left out; a cycle original of the cycle data alone still follows `cycle`.
+    pub cycle_cgm: bool,
 }
 
 impl ExportReach {
     /// Every row of the profile.
-    pub const FULL: ExportReach = ExportReach { cycle: true };
+    pub const FULL: ExportReach = ExportReach {
+        cycle: true,
+        cycle_cgm: true,
+    };
+
+    /// What the caller's own grant reads (`Permission::own_has`, as a change needs it).
+    pub fn of(perm: &ownhealth_core::access::Permission) -> ExportReach {
+        ExportReach {
+            cycle: perm.own_has(ownhealth_core::access::CYCLE_DATA),
+            cycle_cgm: perm.own_has(ownhealth_core::access::CYCLE_CGM_DATA),
+        }
+    }
+
+    /// Whether the archive holds a document that needs `scope` (`documents::scope_for`): the cycle
+    /// keys follow the reach; every other document goes to every manager of the profile.
+    pub fn opens(self, scope: &str) -> bool {
+        match scope {
+            s if s == ownhealth_core::access::CYCLE_DATA => self.cycle,
+            s if s == ownhealth_core::access::CYCLE_CGM_DATA => self.cycle_cgm,
+            _ => true,
+        }
+    }
 }
 
 /// The tables of the cycle history.
@@ -403,7 +438,21 @@ pub async fn export_profile_for<W: Write + Seek>(
     let Some((pid, slug, display_name, birth, sex, deceased, country)) = prof else {
         return Err(Error::NotFound("profile not found".into()));
     };
-    let hidden = ProfileIds::hidden(&mut *conn, profile_id, reach.cycle).await?;
+    let mut hidden = ProfileIds::hidden(&mut *conn, profile_id, reach.cycle).await?;
+    // A document the reach does not open, by the file route's own rule: the file and every line
+    // naming it stay out.
+    let classified: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select d.id, d.doc_type, {} from document d where d.profile_id = $1",
+        ownhealth_core::documents::CGM_SQL
+    )))
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, doc_type, cgm) in classified {
+        if !reach.opens(ownhealth_core::documents::scope_for(doc_type.as_deref(), cgm)) {
+            hidden.hide(id.to_string());
+        }
+    }
     let mut w = Writer::new(out, hidden.clone());
     let mut patient = Map::new();
     patient.insert("resourceType".into(), json!("Patient"));
@@ -854,13 +903,7 @@ pub async fn export_profile_for<W: Write + Seek>(
         let mut rows = sqlx::query_scalar::<_, Value>(query).bind(profile_id).fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
-            if table == "medication_label"
-                && row
-                    .get("document_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id))
-            {
+            if matches!(table, "medication_label" | "note_quote") && names_unexported(&row, &exported_docs) {
                 continue;
             }
             if w.line(&path, &row)? {
@@ -884,6 +927,10 @@ pub async fn export_profile_for<W: Write + Seek>(
         .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
+            // a link to a file the archive left out would point at nothing
+            if names_unexported(&row, &exported_docs) {
+                continue;
+            }
             if w.line(path, &row)? {
                 n += 1;
             }

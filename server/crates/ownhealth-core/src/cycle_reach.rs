@@ -445,6 +445,11 @@ impl ProfileIds {
         })
     }
 
+    /// Hide one more id (a document the reader may not open).
+    pub fn hide(&mut self, id: String) {
+        self.ids.insert(id);
+    }
+
     /// Whether `id` is hidden.
     pub fn contains(&self, id: &str) -> bool {
         self.ids.contains(id)

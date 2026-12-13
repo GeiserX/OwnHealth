@@ -24,7 +24,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use ownhealth_auth::household::require_manage;
 use ownhealth_core::Runtime;
-use ownhealth_core::access::{CYCLE_DATA, today_utc};
+use ownhealth_core::access::today_utc;
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
 use ownhealth_ops::export::{ExportReach, blocking, export_profile_for};
 use ownhealth_rules::summary::LANGS;
@@ -95,9 +95,7 @@ async fn export(
     })
     .map_err(internal)?;
     // The cycle history goes into the archive only for a caller whose own grant reads it.
-    let reach = ExportReach {
-        cycle: perm.own_has(CYCLE_DATA),
-    };
+    let reach = ExportReach::of(&perm);
     // Totals that count cycle content follow the cycle gate in the audit log.
     let cycle_content =
         reach.cycle && ownhealth_core::cycle_reach::profile_has_cycle_content(&mut tx, perm.profile.id).await?;
