@@ -903,7 +903,8 @@
             "observation",
             "appointment",
             "supplement_plan",
-            "dose_event"
+            "dose_event",
+            "pregnancy_episode"
           ]
         },
         "id": {
@@ -998,7 +999,8 @@
                 "observation",
                 "appointment",
                 "supplement_plan",
-                "dose_event"
+                "dose_event",
+                "pregnancy_episode"
               ]
             },
             "records": {
@@ -1166,6 +1168,7 @@
             "medication",
             "note",
             "observation",
+            "pregnancy_episode",
             "procedure",
             "supplement_plan",
             "visit"
@@ -2407,6 +2410,107 @@
           "if": {
             "properties": {
               "record_kind": {
+                "const": "pregnancy_episode"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "start_on": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date"
+                  },
+                  "start_precision": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "day",
+                      "month",
+                      "year",
+                      null
+                    ]
+                  },
+                  "estimated_due_on": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date"
+                  },
+                  "ended_on": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date"
+                  },
+                  "outcome": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "live_birth",
+                      "miscarriage",
+                      "termination",
+                      "stillbirth",
+                      "ectopic",
+                      "other",
+                      "unknown",
+                      null
+                    ]
+                  },
+                  "dating_source": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "lmp",
+                      "ultrasound",
+                      "assisted_reproduction",
+                      "clinician",
+                      "other",
+                      null
+                    ]
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 4000
+                  },
+                  "sensitivity": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "mental_health",
+                        "reproductive",
+                        "sexual_health"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
                 "const": "procedure"
               }
             }
@@ -2798,6 +2902,25 @@
                 "required": [
                   "dose_state"
                 ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "pregnancy_episode"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": []
               }
             }
           }
