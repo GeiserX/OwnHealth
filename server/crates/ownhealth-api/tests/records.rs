@@ -2935,12 +2935,16 @@ async fn a_measurement_comment_moves_only_to_a_measurement_the_writer_can_see() 
 
     // Leaving the measurement, a hidden one and a missing one all answer alike and name the field.
     let correct = |id: Uuid, attach_to: Value| {
-        post(
-            &a,
-            "sam",
-            &format!("/profiles/alex/notes/{id}/correct"),
-            json!({"kind":"journal", "body":"Fasting sample", "reason":"Wrong result", "attach_to": attach_to}),
-        )
+        let (a, path) = (&a, format!("/profiles/alex/notes/{id}/correct"));
+        async move {
+            post(
+                a,
+                "sam",
+                &path,
+                json!({"kind":"journal", "body":"Fasting sample", "reason":"Wrong result", "attach_to": attach_to}),
+            )
+            .await
+        }
     };
     let mut answers = Vec::new();
     for target in [json!("status"), json!(hidden_src), json!(missing)] {
