@@ -500,8 +500,9 @@ enum Link {
 }
 
 impl Link {
-    fn select(self) -> &'static str {
-        match self {
+    /// The query of a visit or an appointment link; a relative is read through `family::gate`.
+    fn select(self) -> Option<&'static str> {
+        Some(match self {
             Link::Visit => {
                 "select t.id, t.supersedes, t.profile_id, t.status, cardinality(t.sensitivity) > 0 as sensitive, \
                  false as shared, false as unavailable, t.src_id from encounter t"
@@ -510,22 +511,16 @@ impl Link {
                 "select t.id, t.supersedes, t.profile_id, t.status, cardinality(t.sensitivity) > 0 as sensitive, \
                  false as shared, false as unavailable, t.src_id from appointment t"
             }
-            // A shared relative's sensitivity is its ancestor's, which `family_member_access` reads; a
-            // shared row whose link is not visible (its last file left, or its ancestor is gone) is
-            // unavailable, as `family::gate` reads it.
-            Link::Relative => {
-                "select t.id, t.supersedes, t.profile_id, t.status, access.sensitive, \
-                 t.ancestor_id is not null as shared, access.unavailable, t.src_id \
-                 from family_member t join family_member_access access on access.id = t.id"
-            }
-        }
+            Link::Relative => return None,
+        })
     }
 
-    fn table(self) -> &'static str {
+    /// The table of a visit or an appointment link; a relative's versions come from `family::gate`.
+    fn table(self) -> Option<&'static str> {
         match self {
-            Link::Visit => "encounter",
-            Link::Appointment => "appointment",
-            Link::Relative => "family_member",
+            Link::Visit => Some("encounter"),
+            Link::Appointment => Some("appointment"),
+            Link::Relative => None,
         }
     }
 
@@ -574,11 +569,28 @@ async fn link_rows(conn: &mut PgConnection, link: Link, ids: &[Uuid]) -> Result<
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let sql = format!("{} where t.id = any($1)", link.select());
-    let rows: Vec<LinkRow> = sqlx::query_as(AssertSqlSafe(sql))
-        .bind(ids)
-        .fetch_all(&mut *conn)
-        .await?;
+    let rows: Vec<LinkRow> = match link.select() {
+        Some(select) => {
+            let sql = format!("{select} where t.id = any($1)");
+            sqlx::query_as(AssertSqlSafe(sql)).bind(ids).fetch_all(&mut *conn).await?
+        }
+        // a shared relative's sensitivity is its ancestor's, and its link may be unavailable: the
+        // family gate reads both
+        None => crate::family::gate::linked(&mut *conn, ids)
+            .await?
+            .into_iter()
+            .map(|r| LinkRow {
+                id: r.id,
+                supersedes: r.supersedes,
+                profile_id: r.profile_id,
+                status: r.status,
+                sensitive: r.sensitive,
+                shared: r.shared,
+                unavailable: r.unavailable,
+                src_id: r.src_id,
+            })
+            .collect(),
+    };
     Ok(rows.into_iter().map(|row| (row.id, row)).collect())
 }
 
@@ -628,18 +640,19 @@ async fn check_new_link(conn: &mut PgConnection, own: &Permission, link: Link, i
 /// writer sees them, so a corrected visit or relative is not an error, and a version they cannot see
 /// is never named.
 async fn newest_visible(conn: &mut PgConnection, own: &Permission, link: Link, id: Uuid) -> Result<Uuid> {
-    let sql = format!(
-        "with recursive chain(id, depth) as ( \
-           select $1::uuid, 0 \
-           union all select t.id, chain.depth + 1 from {} t join chain on t.supersedes = chain.id \
-           where chain.depth < 1000) \
-         select id from chain order by depth, id",
-        link.table()
-    );
-    let chain: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
-        .bind(id)
-        .fetch_all(&mut *conn)
-        .await?;
+    let chain: Vec<Uuid> = match link.table() {
+        Some(table) => {
+            let sql = format!(
+                "with recursive chain(id, depth) as ( \
+                   select $1::uuid, 0 \
+                   union all select t.id, chain.depth + 1 from {table} t join chain on t.supersedes = chain.id \
+                   where chain.depth < 1000) \
+                 select id from chain order by depth, id"
+            );
+            sqlx::query_scalar(AssertSqlSafe(sql)).bind(id).fetch_all(&mut *conn).await?
+        }
+        None => crate::family::gate::version_chain(&mut *conn, id).await?,
+    };
     let rows = link_rows(conn, link, &chain).await?;
     let mut newest = id;
     for next in chain.iter().skip(1) {

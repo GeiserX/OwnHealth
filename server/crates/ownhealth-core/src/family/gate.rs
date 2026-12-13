@@ -144,6 +144,50 @@ pub async fn hidden_among(
     Ok(ids.iter().copied().filter(|id| !seen.contains(id)).collect())
 }
 
+/// A relative as a note's link reads it: its version, its profile, and the facts [`visible`] takes
+/// (`sensitive` is the full sensitivity from `family_member_access`). `unavailable`: a shared row whose
+/// link is not visible (its last file left, or its ancestor is gone).
+#[derive(Debug, sqlx::FromRow)]
+pub struct LinkedRelative {
+    pub id: Uuid,
+    pub supersedes: Option<Uuid>,
+    pub profile_id: Uuid,
+    pub status: String,
+    pub sensitive: bool,
+    pub shared: bool,
+    pub unavailable: bool,
+    pub src_id: String,
+}
+
+/// Relatives `ids` as linked records, whatever their profile or status: the caller decides with
+/// [`visible`], the profile and `unavailable`. Missing ids are left out.
+pub async fn linked(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<LinkedRelative>> {
+    Ok(sqlx::query_as(
+        "select m.id, m.supersedes, m.profile_id, m.status, access.sensitive, \
+         m.ancestor_id is not null as shared, access.unavailable, m.src_id \
+         from family_member m join family_member_access access on access.id = m.id \
+         where m.id = any($1)",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Relative `id` and the versions that supersede it, nearest first (at most 1000 steps). Ids only:
+/// a caller reads each with [`linked`] and stops at the first it may not see.
+pub async fn version_chain(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "with recursive chain(id, depth) as ( \
+           select $1::uuid, 0 \
+           union all select m.id, chain.depth + 1 from family_member m join chain on m.supersedes = chain.id \
+           where chain.depth < 1000) \
+         select id from chain order by depth, id",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await?)
+}
+
 /// Whether `user` sees shared relative `ancestor` on some profile of `household`: a profile with a
 /// visible link to it where the user's own grant reads it (`sensitive`: the ancestor's full
 /// sensitivity). A review shows a relative a person wrote only to someone who sees it this way.
