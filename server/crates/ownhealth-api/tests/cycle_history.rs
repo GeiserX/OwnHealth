@@ -212,7 +212,13 @@ async fn the_history_keeps_logged_days_and_periods_apart_and_counts_unknown_days
         let (s, body) = post(&a, "/profiles/alex/cycle", json!({"date": date, "flow": flow})).await?;
         assert_eq!(s, StatusCode::CREATED, "{body}");
     }
-    for (start, end) in [("2026-09-01", "2026-09-05"), ("2026-08-04", "2026-08-08")] {
+    // The cycle from the August period ends on August 31, before the window. The one that starts on
+    // September 1 runs to the day before the September 29 period, inside the window.
+    for (start, end) in [
+        ("2026-09-01", "2026-09-05"),
+        ("2026-08-04", "2026-08-08"),
+        ("2026-09-29", "2026-10-03"),
+    ] {
         let (s, body) = post(
             &a,
             "/profiles/alex/cycle/intervals",
@@ -233,6 +239,8 @@ async fn the_history_keeps_logged_days_and_periods_apart_and_counts_unknown_days
     );
     assert_eq!(h["entries"].as_array().map(Vec::len), Some(2));
     assert_eq!(h["intervals"].as_array().map(Vec::len), Some(1));
+    assert_eq!(h["period_cycles"].as_array().map(Vec::len), Some(1), "{h}");
+    assert_eq!(h["period_cycles"][0]["start_on"], "2026-09-01", "{h}");
     assert_eq!(h["period_cycles"][0]["length_days"], 28);
     assert_eq!(h["period_cycles"][0]["gap"], false);
     // The period added no daily rows.
@@ -1427,7 +1435,8 @@ async fn an_mcp_period_change_shows_every_field_approval_stores_and_only_cycle_r
     let (s, period) = post(
         &a,
         "/profiles/alex/cycle/intervals",
-        json!({"start_on": "2025-11-01", "end_on": "2025-11-30", "start_precision": "month", "end_precision": "month"}),
+        // known to the month, with no end yet: a first end is known to the day
+        json!({"start_on": "2025-11-01", "start_precision": "month"}),
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{period}");
@@ -1460,8 +1469,8 @@ async fn an_mcp_period_change_shows_every_field_approval_stores_and_only_cycle_r
         .await?;
     // Approval also changes the end's precision to the day: the card must show it.
     assert_eq!(payload["next_fields"], json!({"end_precision": "day"}), "{payload}");
-    assert_eq!(payload["previous_fields"]["end_precision"], "month", "{payload}");
-    assert_eq!(payload["previous_fields"]["end_on"], "2025-11-30", "{payload}");
+    assert_eq!(payload["previous_fields"]["end_precision"], Value::Null, "{payload}");
+    assert_eq!(payload["previous_fields"]["end_on"], Value::Null, "{payload}");
     assert_eq!(payload["sensitive"], true, "{payload}");
 
     // Sam reviews Alex's queue with read:records only: no list row, no count, no detail, no approval.
@@ -1958,10 +1967,15 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
         .fetch_one(&a.rt.pool)
         .await?;
     let member = format!("files/{sha}/cycle.csv");
-    sqlx::query("update document set flags = flags || '{\"cgm_csv\": {\"readings\": 1}}' where id = $1")
-        .bind(doc)
-        .execute(&a.rt.pool)
-        .await?;
+    // A CGM import records its vendor. MCP serves a wearable file only from a provider it serves, so
+    // a file with no vendor would be hidden from every reader and the open case would prove nothing.
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' \
+         where id = $1",
+    )
+    .bind(doc)
+    .execute(&a.rt.pool)
+    .await?;
     // An agent's reviewed correction of one day changes its pain and keeps the rest of the version
     // the file brought in.
     let (old_id, date): (Uuid, chrono::NaiveDate) = sqlx::query_as(
@@ -2239,7 +2253,7 @@ async fn a_reimported_row_finds_the_day_it_brought_after_that_day_moved() -> R {
     tx.commit().await?;
     let plan = preview(&a, csv).await?;
     assert_eq!(actions(&plan), vec!["conflict"], "{plan}");
-    assert_eq!(plan["rows"][0]["existing_id"], json!(moved.id.to_string()), "{plan}");
+    assert_eq!(plan["rows"][0]["existing"]["id"], json!(moved.id.to_string()), "{plan}");
     // control: a file with one more line adds that line's day
     let plan = preview(&a, "date,flow\n2026-09-02,light\n2026-09-10,heavy\n").await?;
     assert_eq!(
@@ -2495,7 +2509,8 @@ async fn cr3_the_history_audit_names_the_periods_its_cycles_cite() -> R {
     assert_eq!(s, StatusCode::CREATED);
     let (s, h) = get(
         &a,
-        "/profiles/alex/cycle/history?from=2026-09-01&to=2026-09-30&as_of=2026-09-30",
+        // the August cycle ends on August 31, the day before the September period starts
+        "/profiles/alex/cycle/history?from=2026-08-31&to=2026-09-30&as_of=2026-09-30",
     )
     .await?;
     assert_eq!(s, StatusCode::OK, "{h}");
@@ -2737,5 +2752,47 @@ async fn cr6_an_as_of_outside_the_cycle_calendar_is_refused_with_an_explicit_win
     .await?;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["as_of"], "0001-01-01", "{body}");
+    Ok(())
+}
+
+// A correction that names only a new end keeps the end's precision. A month-precision end moved to
+// the middle of a month is refused, and the refusal names the field and the rule.
+#[tokio::test]
+async fn an_mcp_end_inside_a_month_known_end_is_refused() -> R {
+    let a = app().await?;
+    let (s, period) = post(
+        &a,
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "2025-11-01", "end_on": "2025-11-30", "start_precision": "month", "end_precision": "month"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{period}");
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let h = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2025-11-01", "to": "2025-11-30"}),
+    )
+    .await?;
+    let row = &h["structuredContent"]["data"]["periods"][0];
+    let target = json!({"id": row["id"], "version": row["version"]});
+    let propose = |fields: Value| {
+        json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "cycle_interval", "op": "correct",
+               "target": target, "reason": "Synthetic", "fields": fields})
+    };
+    let r = tool(&a, &full, "propose_change", propose(json!({"end_on": "2025-11-20"}))).await?;
+    assert_eq!(tool_error(&r).as_deref(), Some("bad_input"), "{r}");
+    assert_eq!(r["structuredContent"]["field"], "fields.end_on", "{r}");
+    assert!(r.to_string().contains("last day of its month"), "{r}");
+    // control: the same end with a new precision is a proposal
+    let r = tool(
+        &a,
+        &full,
+        "propose_change",
+        propose(json!({"end_on": "2025-11-20", "end_precision": "day"})),
+    )
+    .await?;
+    assert_eq!(tool_error(&r), None, "{r}");
     Ok(())
 }
