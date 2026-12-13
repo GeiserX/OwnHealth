@@ -5,6 +5,7 @@ import type { CycleEntry, CyclePeriod, ImportPlan } from '../src/lib/api/cycle.t
 import {
 	addDays,
 	bound,
+	closeIfCurrent,
 	codedText,
 	conflictLines,
 	dayState,
@@ -17,6 +18,7 @@ import {
 	periodCycles,
 	replaceClashes,
 	rowValues,
+	sameView,
 	shiftMonth,
 	stepMonth,
 	storedBound,
@@ -213,10 +215,10 @@ test('a day saved over a newer version closes the editor and reloads the month',
 	assert.match(form, /status === 409\) onstale\(\)/, 'a 409 goes to the page');
 	assert.doesNotMatch(form, /cp_stale/, 'the form never claims a refresh it did not do');
 	const page = cycleSource('+page.svelte');
-	const stale = page.match(/function staleEntry\(\) \{[^}]*\}/)?.[0] ?? '';
-	assert.match(stale, /entryEditor = null/);
+	const stale = page.match(/function staleEntry\(id: number\) \{[\s\S]*?\n\t\}/)?.[0] ?? '';
+	assert.match(stale, /entryEditor = closeIfCurrent\(entryEditor, id\)/);
 	assert.match(stale, /loadMonth\(\)/);
-	assert.match(page, /onstale=\{staleEntry\}/);
+	assert.match(page, /onstale=\{\(\) => staleEntry\(ed\.id\)\}/);
 });
 
 test('the page reads the local date again at midnight and when the tab comes back', () => {
@@ -225,4 +227,22 @@ test('the page reads the local date again at midnight and when the tab comes bac
 	assert.match(page, /setHours\(24, 0, 1, 0\)/, 'a timer for the next local midnight');
 	assert.match(page, /visibilitychange/, 'and on a return to the tab');
 	assert.match(page, /void today;\s*if \(readable\) void loadMonth\(\)/, 'a new date reloads the month with it as as_of');
+});
+
+test('a finished save closes only the editor it came from', () => {
+	const older = { id: 1 };
+	const newer = { id: 2 };
+	// the editor that saved is still open: it closes
+	assert.equal(closeIfCurrent(older, 1), null);
+	// another editor opened since (or the other kind of editor): it stays, with its draft
+	assert.equal(closeIfCurrent(newer, 1), newer);
+	assert.equal(closeIfCurrent(null, 1), null);
+});
+
+test('a reload says how it went only on the view it started on', () => {
+	const view = { profile: 'alex', month: '2026-09', selected: '2026-09-02' };
+	assert.equal(sameView(view, { ...view }), true);
+	assert.equal(sameView(view, { ...view, month: '2026-10' }), false);
+	assert.equal(sameView(view, { ...view, selected: '2026-09-03' }), false);
+	assert.equal(sameView(view, { ...view, profile: 'sam' }), false);
 });

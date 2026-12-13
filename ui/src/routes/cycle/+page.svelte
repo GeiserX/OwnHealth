@@ -6,7 +6,7 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { app, currentProfile } from '#lib/state/app.svelte';
-	import { bound, dayState, entriesByDay, iso, monthGrid, monthOf, parseIso, periodCycles, stepMonth } from './cycle';
+	import { bound, closeIfCurrent, dayState, entriesByDay, iso, monthGrid, monthOf, parseIso, periodCycles, sameView, stepMonth } from './cycle';
 	import CycleImport from './CycleImport.svelte';
 	import EntryForm from './EntryForm.svelte';
 	import PeriodForm from './PeriodForm.svelte';
@@ -29,8 +29,14 @@
 	let staleNote = $state(false);
 	/** A stale entry's reload is running: its old version takes no action until the reload is in. */
 	let recovering = $state(false);
-	let entryEditor = $state<{ row: CycleEntry | null; retracting?: boolean } | null>(null);
-	let periodEditor = $state<{ row: CyclePeriod | null; retracting?: boolean } | null>(null);
+	let entryEditor = $state<{ id: number; row: CycleEntry | null; retracting?: boolean } | null>(null);
+	let periodEditor = $state<{ id: number; row: CyclePeriod | null; retracting?: boolean } | null>(null);
+	// Each editor opened gets its own id: a save that finishes closes only the editor it came from.
+	let editorsOpened = 0;
+	const openEntry = (e: { row: CycleEntry | null; retracting?: boolean }) => (entryEditor = { ...e, id: ++editorsOpened });
+	const openPeriod = (e: { row: CyclePeriod | null; retracting?: boolean }) => (periodEditor = { ...e, id: ++editorsOpened });
+	// Each stale-entry recovery: only the latest, on the view it started on, may say the list was refreshed.
+	let recoveries = 0;
 
 	const history = new Loader<CycleHistory>();
 	const periods = new Loader<CyclePeriod[]>();
@@ -117,28 +123,47 @@
 		staleNote = false;
 	}
 
-	function saved() {
-		entryEditor = null;
-		periodEditor = null;
+	function refresh() {
 		staleNote = false;
 		void loadMonth();
 		void loadPeriods();
+	}
+
+	/** An import landed: the stored records changed under any open editor, so both close. */
+	function imported() {
+		entryEditor = null;
+		periodEditor = null;
+		refresh();
+	}
+
+	/** A save finished: both lists reload; only the editor it came from closes, if it is still open. */
+	function entrySaved(id: number) {
+		entryEditor = closeIfCurrent(entryEditor, id);
+		refresh();
+	}
+
+	function periodSaved(id: number) {
+		periodEditor = closeIfCurrent(periodEditor, id);
+		refresh();
 	}
 
 	/**
 	 * A save refused because the entry changed meanwhile: close the editor on the old version and reload.
 	 * The note that the list was refreshed shows only once the reload is in; a failed reload shows its error.
 	 */
-	async function staleEntry() {
-		entryEditor = null;
+	async function staleEntry(id: number) {
+		entryEditor = closeIfCurrent(entryEditor, id);
 		staleNote = false;
 		recovering = true;
+		const run = ++recoveries;
+		const view = { profile: profile?.slug, month, selected };
 		try {
 			await loadMonth();
 		} finally {
-			recovering = false;
+			if (run === recoveries) recovering = false;
 		}
-		staleNote = !history.error;
+		// another recovery, another month, day or profile since: that view's own load says how it went
+		if (run === recoveries && sameView(view, { profile: profile?.slug, month, selected })) staleNote = !history.error;
 	}
 
 	/** Arrow keys move the selection by a day or a week, across months too. */
@@ -248,30 +273,30 @@
 				<p class="dim">{stateLabel(selected)}</p>
 				{#if staleNote}<div class="p2err" role="status">{t('cp_stale')}</div>{/if}
 				{#if entryEditor}
-					{#key entryEditor}
+					{#each [entryEditor] as ed (ed.id)}
 						<EntryForm
 							profile={profile.slug}
 							date={selected}
-							row={entryEditor.row}
-							retracting={entryEditor.retracting ?? false}
+							row={ed.row}
+							retracting={ed.retracting ?? false}
 							{catalogue}
-							onsaved={saved}
-							onstale={staleEntry}
-							oncancel={() => (entryEditor = null)}
+							onsaved={() => entrySaved(ed.id)}
+							onstale={() => staleEntry(ed.id)}
+							oncancel={() => (entryEditor = closeIfCurrent(entryEditor, ed.id))}
 						/>
-					{/key}
+					{/each}
 				{:else if selectedEntry}
 					<p>{entryText(selectedEntry) || t('i2_mc_empty')}</p>
 					{#if selectedEntry.note}<p class="note">{selectedEntry.note}</p>{/if}
 					{#if canWrite}
 						<div class="p2row">
-							<button type="button" class="btn sm" disabled={recovering} onclick={() => (entryEditor = { row: selectedEntry })}>{t('me_correct')}</button>
-							<button type="button" class="btn sm no" disabled={recovering} onclick={() => (entryEditor = { row: selectedEntry, retracting: true })}>{t('me_retract')}</button>
+							<button type="button" class="btn sm" disabled={recovering} onclick={() => openEntry({ row: selectedEntry })}>{t('me_correct')}</button>
+							<button type="button" class="btn sm no" disabled={recovering} onclick={() => openEntry({ row: selectedEntry, retracting: true })}>{t('me_retract')}</button>
 						</div>
 					{/if}
 					{#key selectedEntry.id}<Versions profile={profile.slug} id={selectedEntry.id} kind="entry" {describe} />{/key}
 				{:else if canWrite && selected <= today && history.data}
-					<button type="button" class="btn sm pri" onclick={() => (entryEditor = { row: null })}>{t('cy_log_day')}</button>
+					<button type="button" class="btn sm pri" onclick={() => openEntry({ row: null })}>{t('cy_log_day')}</button>
 				{/if}
 			</section>
 
@@ -279,20 +304,20 @@
 				<div class="p2row head">
 					<h2 id="cy-periods">{t('cy_periods')}</h2>
 					{#if canWrite && !periodEditor}
-						<button type="button" class="btn sm" onclick={() => (periodEditor = { row: null })}>{t('cy_new_period')}</button>
+						<button type="button" class="btn sm" onclick={() => openPeriod({ row: null })}>{t('cy_new_period')}</button>
 					{/if}
 				</div>
 				<p class="dim">{t('cy_periods_intro')}</p>
 				{#if periodEditor}
-					{#key periodEditor}
+					{#each [periodEditor] as ed (ed.id)}
 						<PeriodForm
 							profile={profile.slug}
-							row={periodEditor.row}
-							retracting={periodEditor.retracting ?? false}
-							onsaved={saved}
-							oncancel={() => (periodEditor = null)}
+							row={ed.row}
+							retracting={ed.retracting ?? false}
+							onsaved={() => periodSaved(ed.id)}
+							oncancel={() => (periodEditor = closeIfCurrent(periodEditor, ed.id))}
 						/>
-					{/key}
+					{/each}
 				{/if}
 				{#if periods.error}
 					<NotReady error={periods.error} onretry={loadPeriods} />
@@ -307,8 +332,8 @@
 							</div>
 							{#if canWrite}
 								<div class="p2row">
-									<button type="button" class="btn sm" onclick={() => (periodEditor = { row: p })}>{t('me_correct')}</button>
-									<button type="button" class="btn sm no" onclick={() => (periodEditor = { row: p, retracting: true })}>{t('me_retract')}</button>
+									<button type="button" class="btn sm" onclick={() => openPeriod({ row: p })}>{t('me_correct')}</button>
+									<button type="button" class="btn sm no" onclick={() => openPeriod({ row: p, retracting: true })}>{t('me_retract')}</button>
 								</div>
 							{/if}
 							<Versions profile={profile.slug} id={p.id} kind="period" {describe} />
@@ -344,7 +369,7 @@
 			</section>
 
 			{#key profile.slug}
-				<CycleImport profile={profile.slug} {canWrite} onimported={saved} />
+				<CycleImport profile={profile.slug} {canWrite} onimported={imported} />
 			{/key}
 		</div>
 	{/if}

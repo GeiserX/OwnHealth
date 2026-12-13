@@ -236,3 +236,18 @@ export function periodCycles(periods: CyclePeriod[]): PeriodCycle[] {
 	}
 	return out.reverse();
 }
+
+/** An editor, by the id it was opened with. */
+export type Opened = { id: number };
+
+/** The open editor after the one opened as `id` finished: closed if it is still that one, else kept. */
+export function closeIfCurrent<T extends Opened>(editor: T | null, id: number): T | null {
+	return editor?.id === id ? null : editor;
+}
+
+/** What the page shows: a reload's outcome belongs to the view it started on. */
+export type View = { profile: string | undefined; month: string; selected: string };
+
+export function sameView(a: View, b: View): boolean {
+	return a.profile === b.profile && a.month === b.month && a.selected === b.selected;
+}
