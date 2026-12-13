@@ -156,12 +156,14 @@ fn observation_schema() -> Value {
             "value_code": text_schema(40, true),
             "range": {
                 "type": ["string", "null"],
+                "pattern": r"\S",
                 "minLength": 1,
                 "maxLength": 80,
                 "description": "The lab's printed reference range, as printed (e.g. '70 - 100' or '< 200'). Left out: the stored range stays. null: the range is cleared.",
             },
             "flag": {
                 "type": ["string", "null"],
+                "pattern": r"\S",
                 "minLength": 1,
                 "maxLength": 10,
                 "description": "The lab's printed flag beside the value (e.g. 'H', 'L', '*'). Left out: the stored flag stays. null: the flag is cleared.",
