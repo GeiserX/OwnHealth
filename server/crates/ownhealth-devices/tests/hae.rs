@@ -1346,15 +1346,17 @@ async fn an_unreadable_in_bed_time_marks_in_bed_lossy_and_keeps_asleep() -> R {
             "inBed": bed, "inBedStart": format!("2026-11-02 {from}:00 +0100"),
             "inBedEnd": format!("2026-11-02 {to}:00 +0100"), "source": "Apple Watch de Alex"})
     };
-    let night = |middle: Value| {
+    let night = |asleep: f64, middle: Value| {
         sleep_push(vec![
             row("00:00", "01:00", 1.0, json!(1.0)),
-            row("02:00", "03:00", 0.75, middle),
+            row("02:00", "03:00", asleep, middle),
             row("04:00", "05:00", 1.0, json!(1.0)),
         ])
     };
-    import(&env, &source, &night(json!(1.0))).await?;
-    let o = import(&env, &source, &night(json!("unknown"))).await?;
+    // the middle night is an hour asleep, then revised to 45 minutes beside an unreadable time in bed
+    import(&env, &source, &night(1.0, json!(1.0))).await?;
+    assert_eq!(stored(&env, "sleep_asleep").await?[1].2, 60.0);
+    let o = import(&env, &source, &night(0.75, json!("unknown"))).await?;
     assert_eq!(
         o.problems,
         vec![RunProblem {
@@ -1504,5 +1506,106 @@ async fn concurrent_pushes_for_the_same_inbox_serialize_retirement_and_insertion
         vec![("11-02 00:30".into(), Some("11-02 02:00".into()), 90.0)]
     );
     assert_eq!(day_total(&env, "sleep_asleep").await?, Some(90.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_in_bed_end_marks_in_bed_lossy_and_keeps_asleep() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let night = |asleep: f64, bed: f64, bed_start: &str, bed_end: &str| {
+        sleep_push(vec![json!({"date": "2026-11-02 00:00:00 +0100", "totalSleep": asleep,
+            "sleepStart": "2026-11-02 01:00:00 +0100", "sleepEnd": "2026-11-02 03:00:00 +0100",
+            "inBed": bed, "inBedStart": format!("2026-11-02 {bed_start}:00 +0100"), "inBedEnd": bed_end,
+            "source": "Apple Watch de Alex"})])
+    };
+    import(&env, &source, &night(1.5, 2.0, "01:00", "2026-11-02 03:00:00 +0100")).await?;
+    // the time in bed comes back with a start of its own and an end that does not read
+    let o = import(&env, &source, &night(1.75, 1.5, "01:30", "unknown")).await?;
+    assert_eq!(
+        o.problems,
+        vec![RunProblem {
+            code: "points_skipped".into(),
+            message: "bad_point:sleep_analysis x1".into(),
+        }]
+    );
+    // the stored time in bed is not retired by a reading whose length is not known; asleep arrived
+    assert_eq!(
+        stored(&env, "sleep_in_bed").await?,
+        vec![("11-02 00:00".into(), Some("11-02 02:00".into()), 120.0)]
+    );
+    assert_eq!(
+        stored(&env, "sleep_asleep").await?,
+        vec![("11-02 00:00".into(), Some("11-02 02:00".into()), 105.0)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sleep_stage_with_its_start_and_end_reads_whatever_the_unit() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = json!({"data": {"metrics": [{"name": "sleep_analysis", "units": "s", "data": [
+        {"startDate": "2026-11-02 01:00:00 +0100", "endDate": "2026-11-02 01:30:00 +0100", "qty": 1800, "value": "Core"}]}]}});
+    let o = import(&env, &source, &body).await?;
+    assert_eq!((o.seen, o.new), (1, 1), "{o:?}");
+    assert!(o.problems.is_empty(), "{o:?}");
+    assert_eq!(
+        stored(&env, "sleep_asleep").await?,
+        vec![("11-02 00:00".into(), Some("11-02 00:30".into()), 30.0)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_point_a_retry_left_out_is_decided_again_at_the_next_retry() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let t0 = Utc::now().duration_trunc(Duration::minutes(1))?;
+    let at = |h: i64, m: i64| t0 + Duration::hours(h) + Duration::minutes(m);
+    let stages = |spans: &[(DateTime<Utc>, DateTime<Utc>)]| {
+        let rows: Vec<Value> = spans
+            .iter()
+            .map(|(from, to)| json!({"startDate": fmt(*from), "endDate": fmt(*to), "value": "Core"}))
+            .collect();
+        serde_json::to_vec(&sleep_push(rows))
+    };
+    let mut c = env.db.pool.acquire().await?;
+    // an older push stores a stage from 24:00 to 25:00
+    hae::import_push_at(
+        &mut c,
+        &env.blobs,
+        &source,
+        &stages(&[(at(24, 0), at(25, 0))])?,
+        at(1, 0),
+    )
+    .await?;
+    // push A, with its clock behind: a stage over that one and a later one, both refused as ahead
+    let a = stages(&[(at(24, 30), at(25, 30)), (at(26, 0), at(26, 30))])?;
+    hae::import_push_at(&mut c, &env.blobs, &source, &a, t0).await?;
+    // A again: the later stage is written; the first is left out, a stored stage overlaps it
+    let first = hae::import_push_at(&mut c, &env.blobs, &source, &a, at(3, 0)).await?;
+    assert_eq!((first.seen, first.new, first.duplicate), (2, 1, 0), "{first:?}");
+    // a regular push revises the older stage to 23:30-24:15: it no longer overlaps A's first stage
+    hae::import_push_at(
+        &mut c,
+        &env.blobs,
+        &source,
+        &stages(&[(at(23, 30), at(24, 15))])?,
+        at(3, 0),
+    )
+    .await?;
+    // A once more: the stage it left out fills the gap; the one it wrote is a duplicate
+    let second = hae::import_push_at(&mut c, &env.blobs, &source, &a, at(4, 0)).await?;
+    assert_eq!((second.seen, second.new, second.duplicate), (2, 1, 1), "{second:?}");
+    let hm = |t: DateTime<Utc>| t.format("%m-%d %H:%M").to_string();
+    assert_eq!(
+        stored(&env, "sleep_asleep").await?,
+        vec![
+            (hm(at(23, 30)), Some(hm(at(24, 15))), 45.0),
+            (hm(at(24, 30)), Some(hm(at(25, 30))), 60.0),
+            (hm(at(26, 0)), Some(hm(at(26, 30))), 30.0),
+        ]
+    );
     Ok(())
 }

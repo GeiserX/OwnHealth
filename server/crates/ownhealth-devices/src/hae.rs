@@ -100,6 +100,9 @@ pub struct Point {
     pub t_end: Option<DateTime<Utc>>,
     pub v: f64,
     pub tz: i16,
+    /// The time the guard against points dated ahead reads: the point's end, or its start without
+    /// one, as sent. A delivery with the clock at `c` takes the point when `due <= c + 1 day`.
+    pub due: DateTime<Utc>,
 }
 
 /// What a push held: mapped points, and what was skipped by reason (`metric:<name>`, `unit:<name>`,
@@ -116,7 +119,8 @@ pub struct Parsed {
 
 impl Parsed {
     fn add(&mut self, mut point: Point, latest: DateTime<Utc>) {
-        if point.t > latest || point.t_end.is_some_and(|end| end > latest) {
+        point.due = point.t_end.map_or(point.t, |end| end.max(point.t));
+        if point.due > latest {
             bump(&mut self.skipped, "bad_time".into());
             self.lossy.insert(point.metric);
             self.lost += 1;
@@ -150,6 +154,16 @@ fn time(item: &Value, key: &str) -> Option<(DateTime<Utc>, i16)> {
     item.get(key).and_then(Value::as_str).and_then(parse_time)
 }
 
+/// A time a point may leave out (its end): None when it is not sent, Err when it is sent and does not
+/// read. A point whose end does not read is lost, never kept as a point without its end: a reading
+/// placed at the wrong length would retire stored readings it does not replace.
+fn optional_time(item: &Value, keys: &[&str]) -> std::result::Result<Option<DateTime<Utc>>, ()> {
+    match keys.iter().find_map(|key| item.get(*key).filter(|v| !v.is_null())) {
+        None => Ok(None),
+        Some(v) => v.as_str().and_then(parse_time).map(|t| Some(t.0)).ok_or(()),
+    }
+}
+
 fn bump(skipped: &mut BTreeMap<String, i64>, key: String) {
     *skipped.entry(key).or_default() += 1;
 }
@@ -171,6 +185,22 @@ fn lose(out: &mut Parsed, name: &str, key: String) {
     out.lost += 1;
 }
 
+/// One of our metrics lost the point a sleep row held for it; the row's other points still read.
+fn lose_sleep(out: &mut Parsed, metric: &'static str) {
+    bump(&mut out.skipped, "bad_point:sleep_analysis".into());
+    out.lossy.insert(metric);
+    out.lost += 1;
+}
+
+/// How a sleep row read: every point it holds arrived or was lost on its own (`Read`), or the whole
+/// row is lost to a value that does not read (`Bad`) or to a unit we do not know that it needed to
+/// convert (`Unit`).
+enum SleepRow {
+    Read,
+    Bad,
+    Unit,
+}
+
 /// Hours per unit of a sleep metric's `units`; None for a unit we do not know.
 fn sleep_hours_per(units: &str) -> Option<f64> {
     match units.trim().to_ascii_lowercase().as_str() {
@@ -181,11 +211,20 @@ fn sleep_hours_per(units: &str) -> Option<f64> {
 }
 
 /// Sleep, summarized (one row per night: totals with start and end) or per segment. `per_hour`: hours
-/// per unit of the row's totals. False when the row does not read: a night without its length, a
-/// length of a day or more, a stage we do not know, a segment without a time or a length. Awake and
-/// a night of no sleep at all read, and bring nothing.
-fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTime<Utc>, per_hour: f64) -> bool {
-    let mut push = |metric, (t, tz): (DateTime<Utc>, i16), end: Option<DateTime<Utc>>, hours: f64| {
+/// per unit of the row's totals, None for a unit we do not know; a row needs it only when it converts
+/// a quantity (a stage with its start and end reads from them). A row does not read without its length,
+/// with a length of a day or more, with a stage we do not know, or as a segment without a time or a
+/// length. Awake and a night of no sleep at all read, and bring nothing. A point of the row whose end
+/// or time in bed is sent and does not read is lost alone: its metric is lossy, the row's other point
+/// stays.
+fn sleep(
+    item: &Value,
+    device: Option<String>,
+    out: &mut Parsed,
+    latest: DateTime<Utc>,
+    per_hour: Option<f64>,
+) -> SleepRow {
+    let put = |out: &mut Parsed, metric, (t, tz): (DateTime<Utc>, i16), end: Option<DateTime<Utc>>, hours: f64| {
         if !(hours > 0.0 && hours < 24.0) {
             return false;
         }
@@ -197,59 +236,64 @@ fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTim
                 t_end: end,
                 v: hours * 60.0,
                 tz,
+                due: t,
             },
             latest,
         );
         true
     };
     if let Some(start) = time(item, "sleepStart") {
-        let end = time(item, "sleepEnd").map(|e| e.0);
-        let Some(total) = num(item, "totalSleep").or_else(|| num(item, "asleep")) else {
-            return false;
+        let Some(per_hour) = per_hour else {
+            return SleepRow::Unit;
         };
-        let mut read = total == 0.0 || push("sleep_asleep", start, end, total * per_hour);
-        // a time in bed that is there but does not read is lost, as one without its start is
+        let Some(total) = num(item, "totalSleep").or_else(|| num(item, "asleep")) else {
+            return SleepRow::Bad;
+        };
+        let mut read = true;
+        match optional_time(item, &["sleepEnd"]) {
+            Ok(end) => read &= total == 0.0 || put(out, "sleep_asleep", start, end, total * per_hour),
+            Err(()) => lose_sleep(out, "sleep_asleep"),
+        }
+        // A time in bed that is sent and does not read, or a positive one without a start or with an
+        // end that does not read: the night's asleep point still reads, but the push no longer holds
+        // every in-bed point of its range, so its in-bed readings retire nothing.
         let bed_sent = item.get("inBed").is_some_and(|v| !v.is_null());
-        let bed = num(item, "inBed").filter(|bed| *bed != 0.0);
-        let bed_start = time(item, "inBedStart");
-        if let (Some(bed), Some(start)) = (bed, bed_start) {
-            read &= push(
-                "sleep_in_bed",
-                start,
-                time(item, "inBedEnd").map(|e| e.0),
-                bed * per_hour,
-            );
+        match num(item, "inBed") {
+            None if bed_sent => lose_sleep(out, "sleep_in_bed"),
+            Some(bed) if bed != 0.0 => match (time(item, "inBedStart"), optional_time(item, &["inBedEnd"])) {
+                (Some(bed_start), Ok(end)) => read &= put(out, "sleep_in_bed", bed_start, end, bed * per_hour),
+                _ => lose_sleep(out, "sleep_in_bed"),
+            },
+            _ => {}
         }
-        let bed_unread = bed_sent && num(item, "inBed").is_none();
-        if bed_unread || (bed.is_some() && bed_start.is_none()) {
-            // A time in bed that does not read, or without its start: the night's asleep point still
-            // reads, but the push no longer holds every in-bed point of its range, so its in-bed
-            // readings retire nothing.
-            bump(&mut out.skipped, "bad_point:sleep_analysis".into());
-            out.lossy.insert("sleep_in_bed");
-            out.lost += 1;
-        }
-        return read;
+        return if read { SleepRow::Read } else { SleepRow::Bad };
     }
     let stage = item.get("value").and_then(Value::as_str).unwrap_or_default();
     let metric = match stage {
         "In Bed" => "sleep_in_bed",
         "Asleep" | "Core" | "Deep" | "REM" | "Unspecified" => "sleep_asleep",
-        "Awake" => return true,
-        _ => return false,
+        "Awake" => return SleepRow::Read,
+        _ => return SleepRow::Bad,
     };
     let Some(start) = time(item, "startDate")
         .or_else(|| time(item, "start"))
         .or_else(|| time(item, "date"))
     else {
-        return false;
+        return SleepRow::Bad;
     };
-    let end = time(item, "endDate").or_else(|| time(item, "end")).map(|e| e.0);
-    let hours = match end {
-        Some(e) if e > start.0 => (e - start.0).num_seconds() as f64 / 3600.0,
-        _ => num(item, "qty").unwrap_or(0.0) * per_hour,
+    let Ok(end) = optional_time(item, &["endDate", "end"]) else {
+        return SleepRow::Bad;
     };
-    push(metric, start, end, hours)
+    let hours = match (end, per_hour) {
+        (Some(e), _) if e > start.0 => (e - start.0).num_seconds() as f64 / 3600.0,
+        (_, Some(per_hour)) => num(item, "qty").unwrap_or(0.0) * per_hour,
+        (_, None) => return SleepRow::Unit,
+    };
+    if put(out, metric, start, end, hours) {
+        SleepRow::Read
+    } else {
+        SleepRow::Bad
+    }
 }
 
 /// Map one push body. The caller runs it off the async runtime.
@@ -305,20 +349,18 @@ pub fn parse_at(body: &[u8], now: DateTime<Utc>) -> Result<Parsed> {
         for item in items {
             let device = device_of(item.get("source").and_then(Value::as_str));
             if name == "sleep_analysis" {
-                match sleep_per_hour {
-                    None => lose(&mut out, name, format!("unit:{name}")),
-                    Some(per_hour) if !sleep(item, device, &mut out, latest, per_hour) => {
-                        lose(&mut out, name, format!("bad_point:{name}"));
-                    }
-                    Some(_) => {}
+                match sleep(item, device, &mut out, latest, sleep_per_hour) {
+                    SleepRow::Read => {}
+                    SleepRow::Bad => lose(&mut out, name, format!("bad_point:{name}")),
+                    SleepRow::Unit => lose(&mut out, name, format!("unit:{name}")),
                 }
                 continue;
             }
-            let Some((t, tz)) = time(item, "date") else {
+            let (Some((t, tz)), Ok(t_end)) = (time(item, "date"), optional_time(item, &["end"])) else {
                 lose(&mut out, name, format!("bad_point:{name}"));
                 continue;
             };
-            let t_end = time(item, "end").map(|e| e.0).filter(|e| *e > t);
+            let t_end = t_end.filter(|e| *e > t);
             let mut point = |metric: &'static str, v: f64| {
                 out.add(
                     Point {
@@ -328,6 +370,7 @@ pub fn parse_at(body: &[u8], now: DateTime<Utc>) -> Result<Parsed> {
                         t_end,
                         v,
                         tz,
+                        due: t,
                     },
                     latest,
                 );
@@ -494,6 +537,7 @@ async fn import_push_in(
         Some(source.id),
     )
     .await?;
+    let dues: Vec<DateTime<Utc>> = parsed.points.iter().map(|p| p.due).collect();
     let samples: Vec<Sample> = parsed
         .points
         .into_iter()
@@ -511,33 +555,49 @@ async fn import_push_in(
     // failed sync (`finish_run`), never a success with nothing in it.
     let lost = parsed.lost;
     if let Some(before) = replay {
-        let raw = body.to_vec();
-        let earlier = tokio::task::spawn_blocking(move || parse_at(&raw, before))
-            .await
-            .map_err(|e| Error::Other(anyhow::anyhow!("push parse task failed: {e}")))??;
-        let held: BTreeSet<(&str, DateTime<Utc>)> = earlier.points.iter().map(|p| (p.metric, p.t)).collect();
-        let late: Vec<Sample> = samples
+        // The points the earlier deliveries refused as dated ahead (`due` past their clock and a day)
+        // and the clock now takes. Each is decided once: written, or left out because a later delivery
+        // revised its range (`store::covered`). `seen_at` then moves only as far as every point left
+        // out stays refused at it, so a later delivery of the body decides those again; a point
+        // written here and offered again is a duplicate (`Conflict::Keep`).
+        let cutoff = before + Duration::days(1);
+        let late: Vec<(Sample, DateTime<Utc>)> = samples
             .iter()
-            .filter(|s| !held.contains(&(s.metric, s.t)))
-            .cloned()
+            .zip(&dues)
+            .filter(|(_, due)| **due > cutoff)
+            .map(|(s, due)| (s.clone(), *due))
             .collect();
-        // a later delivery may have revised the range a late point covers: it is not put back
-        let late = store::uncovered(&mut *conn, profile_id, late).await?;
         let mut new = 0;
+        let mut revised = 0;
         if !late.is_empty() {
-            // a newer push may hold the same bucket by now: it keeps its value, and nothing retires
-            new = store::write(&mut *conn, profile_id, None, late, Conflict::Keep)
-                .await?
-                .new;
-            if now > before {
-                seen_at(&mut *conn, source.id, &item, now).await?;
+            let candidates: Vec<Sample> = late.iter().map(|(s, _)| s.clone()).collect();
+            let covered = store::covered(&mut *conn, profile_id, &candidates).await?;
+            let mut write = Vec::new();
+            let mut next = now;
+            for (i, (sample, due)) in late.into_iter().enumerate() {
+                if covered.contains(&i) {
+                    next = next.min(due - Duration::days(1) - Duration::microseconds(1));
+                } else {
+                    write.push(sample);
+                }
+            }
+            revised = store::distinct(&candidates) - store::distinct(&write);
+            if !write.is_empty() {
+                // a newer push may hold the same bucket by now: it keeps its value, and nothing retires
+                new = store::write(&mut *conn, profile_id, None, write, Conflict::Keep)
+                    .await?
+                    .new;
+            }
+            if next > before {
+                seen_at(&mut *conn, source.id, &item, next).await?;
             }
         }
         let seen = store::distinct(&samples);
         return Ok(RunOutcome {
             seen: n(seen + lost),
             new: n(new),
-            duplicate: n(seen - new),
+            // a point left out as revised was neither stored now nor before
+            duplicate: n(seen - new - revised),
             problems,
             skipped,
             ..RunOutcome::default()

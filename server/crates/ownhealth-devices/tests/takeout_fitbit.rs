@@ -1364,3 +1364,27 @@ async fn legacy_hrv_details_stay_readable_with_post_upgrade_details() -> R {
     assert!(series.left_out.is_empty(), "{:?}", series.left_out);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_daily_spo2_later_in_the_zip_wins_over_a_reading_at_its_midnight() -> R {
+    let env = Env::new().await?;
+    let data = "Takeout/Fitbit/Physical Activity_GoogleData";
+    // SpO2 is no daily metric: its details and its daily value share one source, so the key holds one,
+    // and the later ZIP member wins, as it always did
+    let (state, error, result) = upload(
+        &env,
+        &[
+            (
+                &format!("{data}/Oxygen Saturation/2024-07.csv"),
+                "timestamp,oxygen saturation percentage,data source\n2024-07-04T00:00:00Z,95.0,watch\n",
+            ),
+            (
+                &format!("{data}/Daily Oxygen Saturation/2024-07.csv"),
+                "date,average oxygen saturation percentage,data source\n2024-07-04,97.5,watch\n",
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(state, "done", "{error}");
+    assert_readings(&env, result, &[("spo2", 97.5, "2024-07-04T00:00:00Z", 0)]).await
+}

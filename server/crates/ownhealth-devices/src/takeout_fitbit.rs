@@ -637,9 +637,11 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
             }
         }
         for (t, sample) in member_points {
-            // Keep the existing last-ZIP-member precedence for non-heart-rate metrics.
-            // A day's summary and a detail reading at the same instant are different readings.
-            match non_heart_rate.entry((sample.metric, kind.daily, t)) {
+            // Keep the existing last-ZIP-member precedence for non-heart-rate metrics. A day's summary
+            // and a detail reading at the same instant are different readings only when they go to
+            // different sources (`detail_source`); sharing one, the later member wins, as before.
+            let own_source = garmin_zip::detail_source(!kind.daily, sample.metric);
+            match non_heart_rate.entry((sample.metric, own_source, t)) {
                 Entry::Vacant(slot) => {
                     slot.insert((index, member, sample));
                 }

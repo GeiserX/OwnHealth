@@ -55,14 +55,23 @@ pub enum Conflict {
     },
 }
 
+/// SQL: the generation of the export document `d`: its newest reading. An export whose generation is
+/// not known (imported before exports kept one, and whose stored readings could not be read to find
+/// it, `garmin_zip::resolve_legacy_exports`) counts as the newest: what cannot be ordered is never
+/// replaced.
+fn generation_sql(flag: &str) -> String {
+    format!("coalesce(cast(d.flags -> cast({flag} as text) ->> 'latest' as timestamptz), 'infinity'::timestamptz)")
+}
+
 /// SQL: the export that owns sample row `{row}` is of an older generation than this one, or there is
 /// no active one. A generation is the export's newest reading, then its upload. `flag`, `latest` and
 /// `doc` name the parameters holding the export flag, this export's newest reading and its document.
 fn older_owner(row: &str, flag: &str, latest: &str, doc: &str) -> String {
     format!(
         "not exists (select 1 from document d where d.id = {row}.document_id and d.status = 'active' \
-         and (coalesce(cast(d.flags -> cast({flag} as text) ->> 'latest' as timestamptz), '-infinity'::timestamptz), \
-         d.created_at) >= (cast({latest} as timestamptz), (select created_at from document where id = {doc})))"
+         and ({generation}, d.created_at) >= (cast({latest} as timestamptz), \
+         (select created_at from document where id = {doc})))",
+        generation = generation_sql(flag)
     )
 }
 
@@ -75,9 +84,9 @@ fn older_owner(row: &str, flag: &str, latest: &str, doc: &str) -> String {
 fn takes_over(row: &str, end: &str, flag: &str, latest: &str, doc: &str) -> String {
     format!(
         "(({row}.t_end is null and {end} is not null and not exists (select 1 from document d \
-         where d.id = {row}.document_id and d.status = 'active' \
-         and cast(d.flags -> cast({flag} as text) ->> 'latest' as timestamptz) >= {row}.t + interval '1 day')) \
+         where d.id = {row}.document_id and d.status = 'active' and {generation} >= {row}.t + interval '1 day')) \
          or {older})",
+        generation = generation_sql(flag),
         older = older_owner(row, flag, latest, doc)
     )
 }
@@ -280,7 +289,10 @@ pub async fn retire_superseded(
 ///   takes is retired here, and an incoming one it does not take is left out;
 /// - against a stored total of another local day at the same instant (a day at -10:00 and the next at
 ///   +14:00 share their UTC midnight), the incoming one is left out and counted as a collision: the
-///   key cannot hold both, and it is never an update of the same day.
+///   key cannot hold both, and it is never an update of the same day. Two such days inside the batch
+///   are a collision too: the later day stays.
+///
+/// An incoming total retires a stored one only when no other stored total leaves it out.
 ///
 /// Returns the samples to insert and how many were left out as the same day or as a collision.
 pub async fn settle_local_days(
@@ -311,7 +323,14 @@ pub async fn settle_local_days(
             }
         }
     }
-    let samples: Vec<Sample> = by_day.into_values().collect();
+    // two local days at one storage key (a day at -10:00 and the next at +14:00): the key holds one
+    let mut by_key: BTreeMap<(&'static str, DateTime<Utc>), Sample> = BTreeMap::new();
+    for s in by_day.into_values() {
+        if by_key.insert((s.metric, s.t), s).is_some() {
+            out.collisions += 1;
+        }
+    }
+    let samples: Vec<Sample> = by_key.into_values().collect();
     if samples.is_empty() {
         return Ok(out);
     }
@@ -342,25 +361,42 @@ pub async fn settle_local_days(
         .bind(&ends)
         .fetch_all(&mut *conn)
         .await?;
-    let mut dropped: BTreeSet<usize> = BTreeSet::new();
-    let mut retire: Vec<(&'static str, DateTime<Utc>)> = Vec::new();
+    // Each incoming total is decided on every stored total it meets first; only one that passes all of
+    // them retires anything, so a total left out never takes a stored one with it.
+    let mut verdicts: BTreeMap<usize, Verdict> = BTreeMap::new();
+    let mut retire: Vec<(usize, DateTime<Utc>)> = Vec::new();
     for (i, stored_t, same_instant, same_day, takes) in found {
         let i = usize::try_from(i - 1).unwrap_or(usize::MAX);
-        let Some(s) = samples.get(i) else { continue };
+        if i >= samples.len() {
+            continue;
+        }
+        let verdict = verdicts.entry(i).or_insert(Verdict::Kept);
         match (same_instant, same_day) {
             // the same key and day: the insert settles it
             (true, true) => {}
-            (true, false) => {
-                out.collisions += 1;
-                dropped.insert(i);
-            }
-            (false, _) if takes => retire.push((s.metric, stored_t)),
+            (true, false) => *verdict = Verdict::Collision,
+            (false, _) if takes => retire.push((i, stored_t)),
             (false, _) => {
-                out.same_day += 1;
-                dropped.insert(i);
+                if *verdict == Verdict::Kept {
+                    *verdict = Verdict::SameDay;
+                }
             }
         }
     }
+    let mut dropped: BTreeSet<usize> = BTreeSet::new();
+    for (i, verdict) in verdicts {
+        match verdict {
+            Verdict::Kept => continue,
+            Verdict::SameDay => out.same_day += 1,
+            Verdict::Collision => out.collisions += 1,
+        }
+        dropped.insert(i);
+    }
+    let retire: Vec<(&'static str, DateTime<Utc>)> = retire
+        .into_iter()
+        .filter(|(i, _)| !dropped.contains(i))
+        .map(|(i, t)| (samples[i].metric, t))
+        .collect();
     for (metric, t) in retire {
         let gone = sqlx::query(
             "delete from wearable_sample where profile_id = $1 and source_id = $2 and metric = $3 and t = $4",
@@ -382,6 +418,16 @@ pub async fn settle_local_days(
         .map(|(_, s)| s)
         .collect();
     Ok(out)
+}
+
+/// What [`settle_local_days`] decides for one incoming total, on all the stored totals it meets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Kept,
+    /// A stored export holds its day at another instant and is not taken over.
+    SameDay,
+    /// Another local day is stored at its instant.
+    Collision,
 }
 
 /// What [`settle_local_days`] kept, and what it left out.
@@ -447,13 +493,13 @@ pub async fn move_legacy_details(
     Ok((gone.len() + moved.len()) as i64)
 }
 
-/// The `samples` no stored reading of their metric and source overlaps at another start: a delivery
-/// that came later revised that range (a night moved from 01:00 to 01:30), so a retried older push
-/// must not put its interval back. A sample at the very start a stored one holds stays (the insert's
-/// conflict rule settles it).
-pub async fn uncovered(conn: &mut PgConnection, profile_id: Uuid, samples: Vec<Sample>) -> Result<Vec<Sample>> {
+/// The indexes of the `samples` a stored reading of their metric and source overlaps at another start:
+/// a delivery that came later revised that range (a night moved from 01:00 to 01:30), so a retried
+/// older push must not put its interval back. A sample at the very start a stored one holds is not
+/// covered (the insert's conflict rule settles it).
+pub async fn covered(conn: &mut PgConnection, profile_id: Uuid, samples: &[Sample]) -> Result<BTreeSet<usize>> {
     if samples.is_empty() {
-        return Ok(samples);
+        return Ok(BTreeSet::new());
     }
     let metrics: Vec<&str> = samples.iter().map(|s| s.metric).collect();
     let ts: Vec<DateTime<Utc>> = samples.iter().map(|s| s.t).collect();
@@ -473,15 +519,9 @@ pub async fn uncovered(conn: &mut PgConnection, profile_id: Uuid, samples: Vec<S
     .bind(&srcs)
     .fetch_all(&mut *conn)
     .await?;
-    let covered: BTreeSet<usize> = covered
+    Ok(covered
         .into_iter()
         .filter_map(|i| usize::try_from(i - 1).ok())
-        .collect();
-    Ok(samples
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| !covered.contains(i))
-        .map(|(_, s)| s)
         .collect())
 }
 

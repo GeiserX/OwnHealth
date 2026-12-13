@@ -617,15 +617,18 @@ async fn a_legacy_export_without_latest_keeps_its_day_against_an_older_upload() 
         .bind(full)
         .execute(&env.db.pool)
         .await?;
+    // Its Jan-5 total is no longer among its rows (another export took it since), so only its stored
+    // readings file still says how new it is.
+    sqlx::query("delete from wearable_sample where document_id = $1 and t > '2024-01-04T00:00:00Z'")
+        .bind(full)
+        .execute(&env.db.pool)
+        .await?;
     // An older Jan-4-only snapshot uploaded after the upgrade must not overwrite the full export's Jan 4.
     // The next import gives the legacy export its generation from its own stored readings, once.
     import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 2000)]))])?).await?;
     assert_eq!(
         local_steps(&env).await?,
-        [
-            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
-            ("2024-01-05".to_string(), 7000.0, Some(7000.0))
-        ]
+        [("2024-01-04".to_string(), 8000.0, Some(8000.0))]
     );
     let latest: Option<String> =
         sqlx::query_scalar("select flags -> 'garmin' ->> 'latest' from document where id = $1")
@@ -726,6 +729,144 @@ async fn one_archive_holding_a_day_at_two_offsets_counts_it_once() -> R {
     assert_eq!(
         local_steps(&env).await?,
         [("2024-01-04".to_string(), 6500.0, Some(6500.0))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_daily_member_whose_name_holds_an_email_still_settles_its_day_by_local_date() -> R {
+    let env = Env::new().await?;
+    // The stored name of this member is redacted to `<email>`, which no longer says it is the daily
+    // summary; the import still files it as day totals.
+    let named = "DI_CONNECT/DI-Connect-Aggregator/UDSFile_2024 synthetic@example.org.json";
+    import(&env, &zip(&[(named, &uds_at(1, &[("2024-01-04", 2000)]))])?).await?;
+    // a later export saw that day at another offset: the same day, at another instant
+    import(
+        &env,
+        &zip(&[(named, &uds_at(2, &[("2024-01-04", 8000), ("2024-01-05", 7000)]))])?,
+    )
+    .await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0))
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_legacy_export_whose_readings_file_is_gone_does_not_block_another_import() -> R {
+    let env = Env::new().await?;
+    let profile = env.fam.profile("lucia");
+    let full = import(
+        &env,
+        &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 8000), ("2024-01-05", 7000)]))])?,
+    )
+    .await?;
+    // imported before exports kept a generation, and its stored readings file has since been lost
+    sqlx::query("update document set flags = flags #- '{garmin,latest}' where id = $1")
+        .bind(full)
+        .execute(&env.db.pool)
+        .await?;
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(full)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert!(env.blobs.delete(BlobOwner::Profile(profile), &sha)?);
+    // another export: an older Jan 4 and a new Jan 6
+    let (id, _) = upload(
+        &env,
+        &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 2000), ("2024-01-06", 6000)]))])?,
+    )
+    .await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["legacy_export_unreadable"], 1, "{out}");
+    let doc: Uuid = out["document_id"].as_str().expect("document").parse()?;
+    let flagged: Value =
+        sqlx::query_scalar("select flags -> 'garmin' -> 'legacy_unreadable' from document where id = $1")
+            .bind(doc)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(flagged, json!([full]));
+    // the export whose generation is unknown keeps its days; the new day arrives
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0)),
+            ("2024-01-06".to_string(), 6000.0, Some(6000.0))
+        ]
+    );
+    // it still has no generation, so a later import tries again once its file reads
+    let latest: Option<String> =
+        sqlx::query_scalar("select flags -> 'garmin' ->> 'latest' from document where id = $1")
+            .bind(full)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(latest, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_local_days_at_one_instant_inside_one_archive_are_a_collision() -> R {
+    let env = Env::new().await?;
+    // January 4 at -10:00 and January 5 at +14:00 both start at 2024-01-04 10:00 UTC
+    let (id, _) = upload(
+        &env,
+        &zip(&[
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_1.json",
+                &uds_at(-10, &[("2024-01-04", 8000)]),
+            ),
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_2.json",
+                &uds_at(14, &[("2024-01-05", 5000)]),
+            ),
+        ])?,
+    )
+    .await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["local_day_collision"], 1, "{out}");
+    assert_eq!(local_steps(&env).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_total_left_out_as_a_collision_retires_no_stored_day() -> R {
+    let env = Env::new().await?;
+    // January 3 at -10:00 (10:00Z) and January 4 at +01:00 (Jan 3, 23:00Z)
+    import(
+        &env,
+        &zip(&[
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_1.json",
+                &uds_at(-10, &[("2024-01-03", 3000)]),
+            ),
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_2.json",
+                &uds_at(1, &[("2024-01-04", 4000)]),
+            ),
+        ])?,
+    )
+    .await?;
+    // a newer export: January 4 at +14:00 starts at January 3, 10:00Z, where January 3 is stored
+    let (id, _) = upload(
+        &env,
+        &zip(&[(UDS, &uds_at(14, &[("2024-01-04", 4500), ("2024-01-05", 5000)]))])?,
+    )
+    .await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["local_day_collision"], 1, "{out}");
+    // both stored days stay; the new day arrives
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-03".to_string(), 3000.0, Some(3000.0)),
+            ("2024-01-04".to_string(), 4000.0, Some(4000.0)),
+            ("2024-01-05".to_string(), 5000.0, Some(5000.0))
+        ]
     );
     Ok(())
 }

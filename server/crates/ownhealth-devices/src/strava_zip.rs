@@ -236,7 +236,7 @@ pub(crate) fn scan<R: Read + Seek>(
             report.gps_left_out |= gps;
             samples
         });
-        report.add(budget, member, format == Format::Fit, samples);
+        report.add(budget, member, format == Format::Fit, false, samples);
     }
     Ok(counts)
 }

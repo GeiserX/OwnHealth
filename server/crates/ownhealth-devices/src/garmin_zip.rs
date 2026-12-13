@@ -19,7 +19,7 @@ use ownhealth_core::{Error, Result};
 use ownhealth_ingest_structured::fhir::mark_imported;
 use ownhealth_ingest_structured::jobs::document_of_type;
 use ownhealth_ingest_structured::retract::{lock_export_of, lock_exports};
-use ownhealth_ingest_structured::wearables::{self, METRICS};
+use ownhealth_ingest_structured::wearables::METRICS;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -129,7 +129,19 @@ struct Readings {
     /// value for the day: `write` keeps those of a daily metric in a source of their own, so a day
     /// never averages the details with the summary.
     detail: bool,
+    /// Garmin's daily summary: totals keyed at the local midnight of their day. Read from the member's
+    /// name before the name is redacted, and kept in the stored record, since a redacted name may no
+    /// longer say it.
+    day_totals: bool,
     samples: Vec<Sample>,
+}
+
+/// Whether readings of `metric` from a detail file go to the export's details source: those of a daily
+/// metric do, so a day's value is the vendor's summary or the details, never their average; any other
+/// metric shares the export's own source with its summary. `write` routes by it, and a scan that
+/// settles readings at one instant keys by it, so the two never disagree on what shares a key.
+pub(crate) fn detail_source(detail: bool, metric: &str) -> bool {
+    detail && METRICS.iter().any(|m| m.0 == metric && m.3)
 }
 
 #[derive(Default)]
@@ -169,6 +181,7 @@ impl Report {
             member,
             fit: false,
             detail,
+            day_totals: false,
             samples,
         });
     }
@@ -187,6 +200,7 @@ impl Report {
         budget: &mut Budget,
         member: String,
         fit: bool,
+        day_totals: bool,
         samples: std::result::Result<Vec<Sample>, &'static str>,
     ) {
         match samples {
@@ -198,6 +212,7 @@ impl Report {
                     member,
                     fit,
                     detail: false,
+                    day_totals,
                     samples,
                 });
             }
@@ -440,7 +455,8 @@ fn scan<R: Read + Seek>(
             },
             MemberKind::FitArchive => unreachable!(),
         };
-        report.add(budget, member, matches!(kind, MemberKind::Fit), samples);
+        let day_totals = matches!(kind, MemberKind::Json(GarminMember::Daily));
+        report.add(budget, member, matches!(kind, MemberKind::Fit), day_totals, samples);
     }
     Ok(())
 }
@@ -668,6 +684,8 @@ struct StoredMember {
     fit: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     detail: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    day_totals: bool,
 }
 
 /// Read the readings back from a stored document (the JSON lines `prepare` wrote), grouped by member.
@@ -681,11 +699,16 @@ fn read_stored(reader: impl Read, export: &ExportSettings) -> Result<Vec<Reading
     let members: Vec<StoredMember> = serde_json::from_value(header["members"].clone()).map_err(|_| bad("members"))?;
     // A Fitbit export stored before its record named detail files is read by its member names, which
     // is how `scan` files them now: replaying it never puts its details back beside the day's value.
+    // A Garmin export stored before its record named day totals is read by the stored name, the only
+    // record of it left.
     let fitbit = export.flag == takeout_fitbit::EXPORT.flag;
+    let garmin = export.flag == GARMIN.flag;
     let mut groups: Vec<Readings> = members
         .into_iter()
         .map(|m| Readings {
             detail: m.detail || (fitbit && takeout_fitbit::is_detail_member(&m.name)),
+            day_totals: m.day_totals
+                || (garmin && !m.fit && GarminMember::from_name(&m.name) == Some(GarminMember::Daily)),
             member: m.name,
             fit: m.fit,
             samples: Vec::new(),
@@ -715,11 +738,6 @@ fn read_stored(reader: impl Read, export: &ExportSettings) -> Result<Vec<Reading
     Ok(groups)
 }
 
-/// Whether `group` holds Garmin's daily summary: totals keyed at the local midnight of their day.
-fn is_day_totals(group: &Readings) -> bool {
-    !group.fit && GarminMember::from_name(&group.member) == Some(GarminMember::Daily)
-}
-
 /// An export's generation (`Conflict::Newer`): the newest time it observed, a reading's start or the
 /// end it reports. A day total's end is not observed: the import sets it to the next midnight once the
 /// day is over, only so the day counts as fully covered, so a total counts at its day's start.
@@ -727,7 +745,7 @@ fn generation(groups: &[Readings]) -> DateTime<Utc> {
     groups
         .iter()
         .flat_map(|g| {
-            let day = is_day_totals(g);
+            let day = g.day_totals;
             g.samples
                 .iter()
                 .map(move |s| if day { s.t } else { s.t_end.unwrap_or(s.t).max(s.t) })
@@ -741,13 +759,19 @@ fn generation(groups: &[Readings]) -> DateTime<Utc> {
 /// then compares exports by their flags. A Fitbit export among them also gets the detail readings it
 /// filed beside the day's values moved to its details source, by the file each reading came from.
 /// Runs under the export lock of the kind, which every import, retraction and move of it takes.
+///
+/// Each export resolves on its own. One whose stored readings are missing or do not read keeps no
+/// generation and is returned, so the import can say which export needs repair: its readings count as
+/// the newest generation (`store::older_owner`), so nothing replaces them, while the import still
+/// writes every other key. A later import resolves it once its file reads again. A storage error that
+/// may pass (the disk) still fails the import, so its job runs again.
 async fn resolve_legacy_exports(
     conn: &mut PgConnection,
     blobs: &ownhealth_core::blobs::BlobStore,
     profile: Uuid,
     export: &ExportSettings,
     touched: &mut Touched,
-) -> Result<()> {
+) -> Result<Vec<Uuid>> {
     let legacy: Vec<(Uuid, String)> = sqlx::query_as(
         "select id, encode(blob_sha256, 'hex') from document where profile_id = $1 and mime = $2 \
          and status = 'active' and jsonb_typeof(flags -> cast($3 as text)) = 'object' \
@@ -758,20 +782,28 @@ async fn resolve_legacy_exports(
     .bind(export.flag)
     .fetch_all(&mut *conn)
     .await?;
-    let daily = wearables::daily_metrics();
+    let mut unresolved = Vec::new();
     for (doc, sha) in legacy {
         let (reader, settings) = (blobs.clone(), *export);
-        let groups = tokio::task::spawn_blocking(move || {
+        let read = tokio::task::spawn_blocking(move || {
             read_stored(reader.open_seek(BlobOwner::Profile(profile), &sha)?, &settings)
         })
         .await
-        .map_err(|e| Error::Other(e.into()))??;
+        .map_err(|e| Error::Other(e.into()))?;
+        let groups = match read {
+            Ok(groups) => groups,
+            Err(Error::NotFound(_) | Error::Invalid(_)) => {
+                tracing::warn!(document = %doc, kind = export.flag, "an export's stored readings do not read: it keeps its readings until repaired");
+                unresolved.push(doc);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let latest = generation(&groups);
         let details: Vec<(&'static str, DateTime<Utc>)> = groups
             .iter()
-            .filter(|g| g.detail && !g.fit)
-            .flat_map(|g| g.samples.iter())
-            .filter(|s| daily.iter().any(|m| m == s.metric))
+            .filter(|g| !g.fit)
+            .flat_map(|g| g.samples.iter().filter(|s| detail_source(g.detail, s.metric)))
             .map(|s| (s.metric, s.t))
             .collect();
         if !details.is_empty() {
@@ -791,7 +823,7 @@ async fn resolve_legacy_exports(
         .execute(&mut *conn)
         .await?;
     }
-    Ok(())
+    Ok(unresolved)
 }
 
 struct Prepared {
@@ -835,6 +867,7 @@ fn prepare(ctx: &JobContext, owner: BlobOwner, sha: &str, export: &ExportSetting
                 name: group.member.clone(),
                 fit: group.fit,
                 detail: group.detail,
+                day_totals: group.day_totals,
             })
             .collect();
         serde_json::to_writer(
@@ -888,9 +921,8 @@ async fn write(
     let mut fit = Vec::new();
     let mut detail_readings = Vec::new();
     let mut local_days = Vec::new();
-    let daily = wearables::daily_metrics();
     let mut touched = Touched::default();
-    resolve_legacy_exports(&mut *conn, blobs, profile, export, &mut touched).await?;
+    let unresolved = resolve_legacy_exports(&mut *conn, blobs, profile, export, &mut touched).await?;
     let latest = generation(&readings);
     let conflict = Conflict::Newer {
         flag: export.flag,
@@ -899,14 +931,12 @@ async fn write(
     for group in readings {
         if group.fit && export.fit_label.is_some() {
             fit.extend(group.samples);
-        } else if is_day_totals(&group) {
+        } else if group.day_totals {
             // keyed at the local midnight of its day, so the same day can come at another instant
             local_days.extend(group.samples);
         } else if group.detail {
-            let (day, rest): (Vec<Sample>, Vec<Sample>) = group
-                .samples
-                .into_iter()
-                .partition(|s| daily.iter().any(|m| m == s.metric));
+            let (day, rest): (Vec<Sample>, Vec<Sample>) =
+                group.samples.into_iter().partition(|s| detail_source(true, s.metric));
             detail_readings.extend(day);
             primary.extend(rest);
         } else {
@@ -943,6 +973,12 @@ async fn write(
     let mut details = details.clone();
     if let Some(d) = details.as_object_mut() {
         d.insert("latest".into(), json!(latest));
+        // the exports of this kind whose stored readings did not read: they need repair
+        if unresolved.is_empty() {
+            d.shift_remove("legacy_unreadable");
+        } else {
+            d.insert("legacy_unreadable".into(), json!(unresolved));
+        }
     }
     sqlx::query(
         "update document set collected_at = $2, flags = flags || jsonb_build_object($4::text, $3::jsonb) where id = $1",
@@ -963,6 +999,12 @@ async fn write(
     if collisions > 0 {
         // another local day already holds this instant: the key cannot hold both days
         summary.reasons.insert("local_day_collision".into(), collisions);
+    }
+    if !unresolved.is_empty() {
+        // not readings of this export: other exports whose readings it could not order against
+        summary
+            .reasons
+            .insert("legacy_export_unreadable".into(), unresolved.len() as i64);
     }
     // the summary marks the document imported: a retraction of another export clears it to run again
     mark_imported(conn, doc, &summary, None).await?;
@@ -1426,9 +1468,9 @@ mod tests {
 
         let mut report = Report::default();
         budget.readings = MAX_READINGS - 2;
-        report.add(&mut budget, "a.json".into(), false, Ok(steps(3)));
-        report.add(&mut budget, "b.json".into(), false, Ok(steps(2)));
-        report.add(&mut budget, "c.json".into(), false, Ok(steps(1)));
+        report.add(&mut budget, "a.json".into(), false, false, Ok(steps(3)));
+        report.add(&mut budget, "b.json".into(), false, false, Ok(steps(2)));
+        report.add(&mut budget, "c.json".into(), false, false, Ok(steps(1)));
         assert_eq!(report.files_imported, 1);
         assert_eq!(report.readings[0].member, "b.json");
         let left: Vec<_> = report
