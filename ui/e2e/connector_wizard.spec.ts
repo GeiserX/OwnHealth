@@ -75,10 +75,10 @@ test('a person adds a SMART vendor from the directory, saves the client and conn
 	await page.getByRole('link', { name: 'Add connection' }).click();
 	await expect(page).toHaveURL(`${app}/connections/add`);
 	await expect(page.getByRole('heading', { name: 'Add a connection', level: 1 })).toBeVisible();
-	// every vendor of the file, none verified live
+	// every vendor of the file, none tried with a real account yet
 	const vendors = page.locator('.vd');
 	await expect(vendors).toHaveCount(8);
-	await expect(vendors.filter({ hasText: 'not verified live' })).toHaveCount(8);
+	await expect(vendors.filter({ hasText: 'not yet tried with a real account' })).toHaveCount(8);
 
 	// a public vendor asks for no secret
 	await page.locator('label[data-vendor="oracle"]').click();
@@ -162,7 +162,7 @@ test('Medicare through the wizard, in Spanish, with the client saved once and re
 	await page.addInitScript(() => localStorage.setItem('oh.lang', 'es'));
 	await page.goto('/connections/add');
 	await expect(page.getByRole('heading', { name: 'Añadir una conexión', level: 1 })).toBeVisible();
-	await expect(page.locator('.vd').filter({ hasText: 'sin verificar en real' })).toHaveCount(8);
+	await expect(page.locator('.vd').filter({ hasText: 'aún sin probar con una cuenta real' })).toHaveCount(8);
 
 	// the SMART client saved in English is found again for the same server
 	await page.locator('label[data-vendor="healow"]').click();

@@ -14,6 +14,7 @@
 	import { ApiError } from '#lib/api/core';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
+	import ObservationFix from '#lib/components/ObservationFix.svelte';
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
@@ -42,6 +43,34 @@
 	const calcs = new Loader<Calculators>();
 	let unitIdx = $state(0);
 	let adding = $state(false);
+	// the value being corrected or withdrawn from the table, and what the last change did
+	let fixing = $state<{ id: string; mode: 'correct' | 'retract' } | null>(null);
+	let fixed = $state('');
+	const canWrite = $derived(!!profile && profile.role !== 'viewer');
+	function openFix(id: string, mode: 'correct' | 'retract') {
+		fixing = fixing?.id === id && fixing.mode === mode ? null : { id, mode };
+		fixed = '';
+	}
+	// what the last change did belongs to this marker of this profile: another marker's page, or the
+	// same marker of another profile (the profile picker keeps ?code), opens without it
+	$effect.pre(() => {
+		void code;
+		void profile?.slug;
+		fixing = null;
+		fixed = '';
+	});
+	// A save answers the editor it came from: one cancelled while its save was on the way reloads the
+	// values but leaves a newer editor open, with what is typed in it.
+	function savedFor(session: typeof fixing) {
+		const slug = profile?.slug;
+		const marker = code;
+		return (what: string) => {
+			if (profile?.slug !== slug || code !== marker) return;
+			if (fixing === session) fixing = null;
+			fixed = what;
+			load();
+		};
+	}
 	// the calculators card's smoking status form, opened from a risk result that waits for it
 	let smoking = $state(false);
 
@@ -235,6 +264,12 @@
 	};
 </script>
 
+<!-- What the last change did stays until the next change, also when it took the marker's last value and
+	 the reload leaves no chart or table to show it beside. -->
+{#snippet fixedNote()}
+	{#if fixed}<div class="note" role="status" style="margin-top:12px">{fixed}</div>{/if}
+{/snippet}
+
 {#if !code}
 	<div class="ph">
 		<div>
@@ -269,7 +304,7 @@
 						<tr>
 							<td><a href="/biomarkers?code={encodeURIComponent(g.latest.alias_group)}">{g.latest.name}</a></td>
 							<td class="num" style="font-weight:600" title={g.latest.printed.value + (g.latest.printed.unit ? ' ' + g.latest.printed.unit : '')}>
-								{fmtObsVal(g.latest)}{#if g.latest.value != null && (g.latest.unit ?? g.latest.printed.unit)} <span class="muted" style="font-weight:400">{unitLabel(g.latest.unit ?? g.latest.printed.unit)}</span>{:else if g.latest.value == null && g.latest.printed.unit} <span class="muted" style="font-weight:400">{unitLabel(g.latest.printed.unit)}</span>{/if}
+								{fmtObsVal(g.latest)}{#if g.latest.value != null && (g.latest.unit ?? g.latest.printed.unit)}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.unit ?? g.latest.printed.unit)}</span>{:else if g.latest.value == null && g.latest.printed.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(g.latest.printed.unit)}</span>{/if}
 							</td>
 							<td>
 								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} />
@@ -309,10 +344,12 @@
 	{#if trends.loading && !trends.data}
 		<div class="card"><div class="empty">{t('loading')}</div></div>
 	{:else if unknown}
+		{@render fixedNote()}
 		<div class="card"><div class="empty">{tf('h1_code_unknown', { code: code ?? '' })}</div></div>
 	{:else if trends.error}
 		<div class="card"><NotReady error={trends.error} onretry={load} /></div>
 	{:else if tr && !pts.length}
+		{@render fixedNote()}
 		<div class="card"><div class="empty">{t('h1_trend_none')}</div></div>
 	{:else if tr && last}
 		<div class="bm">
@@ -431,16 +468,17 @@
 					{/if}
 				</div>
 
+				{@render fixedNote()}
 				<div class="card" style="margin-top:12px;padding:6px 6px 2px;overflow-x:auto">
 					<table class="t nw">
 						<thead>
-							<tr><th>{t('h1_th_date')}</th><th>{t('h1_th_value')}</th><th>{t('h1_th_printed')}</th><th>{t('h1_th_range')}</th><th>{t('h1_th_loinc')}</th><th>{t('h1_th_lab')}</th><th>{t('h1_th_status')}</th><th>{t('h1_th_source')}</th></tr>
+							<tr><th>{t('h1_th_date')}</th><th>{t('h1_th_value')}</th><th>{t('h1_th_printed')}</th><th>{t('h1_th_range')}</th><th>{t('h1_th_loinc')}</th><th>{t('h1_th_lab')}</th><th>{t('h1_th_status')}</th><th>{t('h1_th_source')}</th>{#if canWrite}<th>{t('bio_th_change')}</th>{/if}</tr>
 						</thead>
 						<tbody>
-							{#each pts.slice().reverse() as p, i (p.src + "|" + i)}
+							{#each pts.slice().reverse() as p (p.id)}
 								<tr>
 									<td class="num">{p.date}</td>
-									<td class="num" style="font-weight:600;color:{p.status && p.status !== 'ok' && p.status !== 'nodata' ? C[p.status] : p.flag && ABN.has(p.flag) ? C.out : 'inherit'}">{fmtPtVal(p)}{#if p.unit} <span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span>{/if}</td>
+									<td class="num" style="font-weight:600;color:{p.status && p.status !== 'ok' && p.status !== 'nodata' ? C[p.status] : p.flag && ABN.has(p.flag) ? C.out : 'inherit'}">{fmtPtVal(p)}{#if p.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span>{/if}</td>
 									<td class="mono muted">{p.printed}</td>
 									<td class="num">{rangeOf(p)}</td>
 									<td class="mono">{p.loinc ?? '—'}</td>
@@ -451,7 +489,22 @@
 										{:else}<span class="dim">—</span>{/if}
 									</td>
 									<td><SourceChip label={p.src_label ?? p.src} src={p.src} onopen={openSource} /></td>
+									{#if canWrite}
+										<td style="white-space:nowrap">
+											<button class="btn sm" onclick={() => openFix(p.id, 'correct')} aria-expanded={fixing?.id === p.id && fixing.mode === 'correct'}>{t('me_correct')}</button>
+											<button class="btn sm no" onclick={() => openFix(p.id, 'retract')} aria-expanded={fixing?.id === p.id && fixing.mode === 'retract'}>{t('me_retract')}</button>
+										</td>
+									{/if}
 								</tr>
+								{#if fixing?.id === p.id && profile && tr}
+									<tr>
+										<td colspan="9" style="white-space:normal">
+											{#key fixing}
+												<ObservationFix profile={profile.slug} point={p} alias_group={tr.alias_group} mode={fixing.mode} oncancel={() => (fixing = null)} onsaved={savedFor(fixing)} />
+											{/key}
+										</td>
+									</tr>
+								{/if}
 							{/each}
 						</tbody>
 					</table>
@@ -592,7 +645,7 @@
 {#if tip && numPts[tip.i]}
 	{@const p = numPts[tip.i]}
 	<Tip x={tip.x} y={tip.y}>
-		<b>{fmtPtVal(p)}{#if p.unit} {unitLabel(p.unit)}{/if}</b>{#if p.status && p.status !== 'nodata'}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<span class="flag">{p.flag}</span>{/if}<br />
+		<b>{fmtPtVal(p)}{#if p.unit}&nbsp;{unitLabel(p.unit)}{/if}</b>{#if p.status && p.status !== 'nodata'}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<span class="flag">{p.flag}</span>{/if}<br />
 		<span class="mono">{p.printed}</span><br />
 		<span class="num" style="white-space:nowrap">{p.date}</span> · {p.lab ?? '—'}{p.method ? ' · ' + methodLabel(p.method) : ''}<br />
 		<span class="dim">{t('h1_printed_range')} {rangeOf(p)}{p.loinc ? ' · LOINC ' + p.loinc : ''}</span><br />

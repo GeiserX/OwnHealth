@@ -253,6 +253,7 @@ pub async fn get_health_status(call: &mut Call<'_>) -> ToolResult<Answer> {
     a.budget = 2000;
     a.max_bytes = Some(MAX_STATE_BYTES);
     a.limitations = list_of(&extra, "limitations");
+    a.limitations.extend(call.day_precision_limitation());
     a.not_assessed = list_of(&extra, "not_assessed");
     a.evidence = list_of(&extra, "evidence");
     a.db_versions = match extra.get("db_versions") {

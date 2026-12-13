@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// The pedigree card of the Family screen (v0.3 family history): our own SVG drawing of this profile's
 	// relatives (logic in #lib/logic/pedigree), a name toggle that is on by default so a screenshot or a
 	// printout shows no names, and the add/edit drawer. Data: GET /profiles/{p}/pedigree and /family.
@@ -23,7 +24,7 @@
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { ApiError, del, p as profilePath, post, put } from '#lib/api/core';
-	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, pickParentLink, reconcileParentLinks, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
+	import { abbreviations, onsetLimit, onsetTooOld, serverToday, ONSET_MAX, addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, pickParentLink, reconcileParentLinks, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -207,6 +208,13 @@
 			(e.currentTarget as HTMLFormElement).querySelectorAll<HTMLInputElement>('.cond input.detail')[bad]?.focus();
 			return;
 		}
+		// no condition starts later in life than the relative has lived (the server says the same)
+		const old = onsetTooOld(d.conditions, ageLimit);
+		if (old) {
+			error = { text: tf('fam_onset_too_old', { onset: old.onset, age: old.age }), raw: '' };
+			(e.currentTarget as HTMLFormElement).querySelectorAll<HTMLInputElement>('.cond input.onset')[old.index]?.focus();
+			return;
+		}
 		const body: MemberIn = {
 			relationship: d.relationship,
 			display_name: d.display_name.trim() || null,
@@ -281,6 +289,10 @@
 		const k = catalog?.conditions.find((x) => x.kind === kind);
 		return k ? k[lang] : kind;
 	};
+	// Hidden dates belong to the latest saved member, even when its parent link still needs a retry.
+	const ageLimit = $derived(draft ? onsetLimit(draft, serverToday(), editing) : null);
+	// the drawing's short names with their full names, for the legend
+	const abbrs = $derived(ped.data && ped.data.profile.slug === profile.slug ? abbreviations(ped.data.nodes, lang) : []);
 	const condNames = (kind: string) => kindNames(catalog?.conditions.find((x) => x.kind === kind));
 	// a condition with its detail, unless the detail only repeats the kind's name (an imported "Breast cancer")
 	const condLabel = (c: { kind: string; text?: string | null }) => conditionLabel(condName(c.kind), c.kind, c.text, condNames(c.kind));
@@ -338,7 +350,7 @@
 		<path d="M{b.x} {b.y - 21} L{b.x + 21} {b.y} L{b.x} {b.y + 21} L{b.x - 21} {b.y} Z" class="sym" />
 	{/if}
 	{#if b.deceased}<line x1={b.x - 24} y1={b.y + 24} x2={b.x + 24} y2={b.y - 24} class="dead" />{/if}
-	{#if b.proband}<path d="M{b.x - 46} {b.y + 34} L{b.x - 25} {b.y + 15} M{b.x - 25} {b.y + 15} l-9 1 M{b.x - 25} {b.y + 15} l-1 9" class="arrow" />{/if}
+	{#if b.proband && (drawing?.nodes.length ?? 0) > 1}<path d="M{b.x - 46} {b.y + 34} L{b.x - 25} {b.y + 15} M{b.x - 25} {b.y + 15} l-9 1 M{b.x - 25} {b.y + 15} l-1 9" class="arrow" />{/if}
 	{#each b.lines as line, i (i)}<text x={b.x} y={b.y + 36 + i * 14} class={i === 0 ? 'l1' : 'l2'}>{line}</text>{/each}
 {/snippet}
 
@@ -372,6 +384,7 @@
 						</g>
 					{:else}
 						<g class="node" class:link={b.linked} class:masked={b.masked} class:aff={b.affected} class:pat={!!b.id && shade.has(b.id)} role="img" aria-label={b.title} data-id={b.id}>
+							<title>{b.title}</title>
 							{@render symbol(b)}
 						</g>
 					{/if}
@@ -385,7 +398,8 @@
 			<span><svg width="14" height="14" aria-hidden="true"><path d="M1 13 L11 3 M11 3 l-5 0.5 M11 3 l-0.5 5" class="arrow" /></svg>{t('fam_proband')}</span>
 			<span><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5.5" class="sym link" /></svg>{t('fam_lg_linked')}</span>
 			{#if shade.size}<span><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5.5" class="sym patsym" /></svg>{t('fam_lg_pattern')}</span>{/if}
-		</div>{:else}<div class="empty">{t('fam_empty')}</div>{/if}
+		</div>
+		{#if abbrs.length}<div class="legend dim abbr">{t('fam_abbr')}: {abbrs.map(([s, f]) => `${s} = ${f}`).join(' · ')}</div>{/if}{:else}<div class="empty">{t('fam_empty')}</div>{/if}
 	{/if}
 
 	{#if items.length}
@@ -404,7 +418,7 @@
 	{#if fam.error && !fam.data && !ped.error}<NotReady error={fam.error} onretry={load} />{/if}
 
 	{#if draft && catalog}
-		<form class="p2form drawer" onsubmit={save} aria-labelledby="fam-h" use:focusOnOpen={{ oncancel: close }}>
+		<form use:appForm class="p2form drawer" onsubmit={save} aria-labelledby="fam-h" use:focusOnOpen={{ oncancel: close }}>
 			<h3 id="fam-h">{editing ? tf('fam_edit', { rel: relLabel(editing.relationship) }) : t('fam_new')}</h3>
 			<fieldset class="p2fields" disabled={busy}>
 			<div class="p2row">
@@ -421,9 +435,9 @@
 				</label>{/if}
 			</div>
 			<div class="p2row">
-				<label>{t('fam_born')}<input class="p2in num" type="number" min="1800" max={new Date().getFullYear()} bind:value={draft.born_year} /></label>
+				<label>{t('fam_born')}<input autocomplete="off" class="p2in num" type="number" min="1800" max={new Date().getFullYear()} bind:value={draft.born_year} /></label>
 				<label class="check"><input type="checkbox" bind:checked={draft.deceased} /> {t('fam_deceased')}</label>
-				{#if draft.deceased}<label>{t('fam_death_age')}<input class="p2in num" type="number" min="0" max="130" bind:value={draft.death_age} /></label>{/if}
+				{#if draft.deceased}<label>{t('fam_death_age')}<input autocomplete="off" class="p2in num" type="number" min="0" max="130" bind:value={draft.death_age} /></label>{/if}
 				<label>{t('fam_link')}
 					<select class="p2in" bind:value={draft.linked_profile}>
 						<option value="">{t('fam_link_none')}</option>
@@ -432,14 +446,14 @@
 				</label>
 				{#if canEditEdges}
 					{#if draft.memberEdges.length > 1 || draft.addingLink}
-						<label>Parent link
+						<label>{t('fam_parent_link')}
 							<select class="p2in" value={draft.selectedEdgeId} disabled={busy} onchange={(e) => draft && pickParentLink(draft, editing?.id ?? null, e.currentTarget.value)}>
 								{#each draft.memberEdges as edge (edge.id)}<option value={edge.id}>→ {edgeTargetLabel(edge)}</option>{/each}
-								<option value="">+ New link</option>
+								<option value="">+ {t('fam_new_link')}</option>
 							</select>
 						</label>
 					{/if}
-					<label>→ {t('fam_proband')}
+					<label>{t('fam_parent_of')}
 						<select class="p2in" bind:value={draft.parent_of} disabled={busy}>
 							<option value="">—</option>
 							<option value="__self__">{hideNames ? t('fam_proband') : profile.display_name}</option>
@@ -447,7 +461,7 @@
 						</select>
 					</label>
 					{#if draft.memberEdges.length === 1 && !draft.addingLink}
-						<button class="btn" type="button" disabled={busy} aria-label="Add parent link" title="Add parent link" onclick={() => draft && pickParentLink(draft, editing?.id ?? null, '')}>+</button>
+						<button class="btn" type="button" disabled={busy} aria-label={t('fam_add_link')} title={t('fam_add_link')} onclick={() => draft && pickParentLink(draft, editing?.id ?? null, '')}>+</button>
 					{/if}
 				{/if}
 			</div>
@@ -458,10 +472,10 @@
 						<select class="p2in" aria-label={t('fam_conds')} value={c.kind} onchange={(e) => setKind(c, e.currentTarget.value)}>
 							{#each catalog.conditions as k (k.kind)}<option value={k.kind}>{cap(k[lang])}</option>{/each}
 						</select>
-						<input class="p2in detail" aria-label={t(detailHint(c.kind))} placeholder={t(detailHint(c.kind))} bind:value={c.text} maxlength="200" required={needsDetail(c.kind)} />
+						<input autocomplete="off" class="p2in detail" aria-label={t(detailHint(c.kind))} placeholder={t(detailHint(c.kind))} bind:value={c.text} maxlength="200" required={needsDetail(c.kind)} />
 						<!-- onset, approximate and remove wrap as one, so the ✕ never sits alone under the next row -->
 						<span class="tail">
-							<label class="inline">{t('fam_onset')}<input class="p2in num" type="number" min="0" max="130" bind:value={c.onset_age} /></label>
+							<label class="inline">{t('fam_onset')}<input autocomplete="off" class="p2in num onset" type="number" min="0" max={ageLimit ?? ONSET_MAX} bind:value={c.onset_age} /></label>
 							<label class="check"><input type="checkbox" bind:checked={c.onset_approx} disabled={c.onset_age == null} /> {t('fam_approx')}</label>
 							<button class="btn" type="button" aria-label={t('fam_cond_remove')} title={t('fam_cond_remove')} onclick={() => draft?.conditions.splice(i, 1)}>✕</button>
 						</span>

@@ -140,6 +140,44 @@ async fn an_upload_refused_for_a_file_no_importer_takes_lands_nothing() -> R {
     Ok(())
 }
 
+/// A keyring folder others may write (a Docker bind mount left 0777 when the VM could not chown it)
+/// keeps no key: the upload says the administrator must act, never "the server failed", and stores
+/// nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_upload_with_an_unusable_keyring_names_who_must_act() -> R {
+    use std::os::unix::fs::PermissionsExt;
+    let a = app().await?;
+    let keyring = a.rt.settings.keyring_path();
+    std::fs::create_dir_all(&keyring)?;
+    std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o777))?;
+    let (s, v) = a
+        .upload(
+            "alex",
+            &[("profile", "alex")],
+            &[("labnorte.pdf", &glucose_pdf("LN-KR"))],
+        )
+        .await?;
+    assert_eq!(
+        (s, v["detail"]["code"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("keys_unavailable")),
+        "{v}"
+    );
+    assert!(v.to_string().contains("administrator"), "{v}");
+    // the fixed folder takes the same file, and it is new: the refused upload stored nothing
+    std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o700))?;
+    let (s, v) = a
+        .upload(
+            "alex",
+            &[("profile", "alex")],
+            &[("labnorte.pdf", &glucose_pdf("LN-KR"))],
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["duplicate"], json!(false), "{v}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_upload_needs_both_fields() -> R {
     let a = app().await?;
@@ -3533,6 +3571,65 @@ async fn reviewed_approval_that_lands_no_file_settles_under_the_blob_locks() -> 
     assert_eq!(
         settles?, 1,
         "the approval settled its upload without the blob locks while a backup copied"
+    );
+    Ok(())
+}
+
+/// An approval that lands its own file settles it under the blob locks too: by then the file may be
+/// gone (a FIT worker stores another digest) and another approval may be publishing the same name.
+/// While a backup copies the files, it leaves the settle to its job, which then keeps the file the new
+/// document names.
+#[tokio::test]
+async fn reviewed_approval_that_lands_its_file_settles_under_the_blob_locks() -> R {
+    use ownhealth_core::blobs::{BlobOwner, end_copy, hold_for_copy};
+    use ownhealth_core::jobs::{JobContext, run_one};
+
+    ownhealth_core::documents::import_transfer::register_cleanup();
+    let a = app().await?;
+    let queued = stage_document(
+        &a,
+        transfer_token(&a).await?,
+        "synthetic.pdf",
+        &glucose_pdf("LN-LANDED-SETTLE"),
+    )
+    .await?;
+    let mut backup = a.rt.pool.acquire().await?;
+    hold_for_copy(&mut backup).await?;
+    let accept = format!("/review/{}/accept", queued.proposal_id);
+    let accepted = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        a.post("alex", &accept, Some(json!({}))),
+    )
+    .await;
+    let settles = a
+        .count("select count(*) from job where kind = 'blobs.settle_reviewed' and state = 'queued'")
+        .await;
+    end_copy(&mut backup).await?;
+    let (code, result) = accepted.map_err(|_| anyhow::anyhow!("the approval waited for the backup"))??;
+    assert_eq!(code, StatusCode::OK, "{result}");
+    assert_eq!(
+        settles?, 1,
+        "the approval settled its landed upload without the blob locks while a backup copied"
+    );
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let kind = "blobs.settle_reviewed";
+    let job: i64 = sqlx::query_scalar("update job set run_after = now() where kind = $1 returning id")
+        .bind(kind)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let ctx = JobContext::new(a.rt.pool.clone(), a.rt.settings.clone(), a.rt.blobs.clone());
+    let kinds = [kind.to_owned()];
+    assert_eq!(run_one(&ctx, "core", Some(&kinds)).await?.map(|ran| ran.id), Some(job));
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(job)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done");
+    assert!(
+        a.rt.blobs.exists(BlobOwner::Profile(a.family.profile("alex")), &sha),
+        "the settle removed the file the approved document names"
     );
     Ok(())
 }

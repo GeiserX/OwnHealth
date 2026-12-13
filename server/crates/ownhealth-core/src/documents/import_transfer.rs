@@ -1230,48 +1230,31 @@ pub async fn approve(
     let mut tx = conn.begin().await?;
     let decision = approve_locked(&mut tx, blobs, reviewer, prepared).await;
     let result = match decision {
-        Ok(landed) => tx.commit().await.map(|()| landed),
+        Ok(()) => tx.commit().await,
         Err(error) => {
             tx.rollback().await?;
             if let Some((job, publication)) = cleanup {
-                settle_after_decision(conn, blobs, job, publication, false).await;
+                settle_after_decision(conn, blobs, job, publication).await;
             }
             return Err(error);
         }
     };
     if let Some((job, publication)) = cleanup {
-        settle_after_decision(
-            conn,
-            blobs,
-            job,
-            publication,
-            result.as_ref().is_ok_and(|landed| *landed),
-        )
-        .await;
+        settle_after_decision(conn, blobs, job, publication).await;
     }
     result.map(|_| Vec::new()).map_err(Into::into)
 }
 
-/// Settle the upload after the decision. Only an approval that committed and landed its own file keeps
-/// it without the locks: the file is its, and its marker goes. Any other end (a rollback, a lost COMMIT
-/// response, a replay of an approval that committed meanwhile, a duplicate hidden from a side) settles
-/// under the blob locks, as the cleanup job does, so it never clears a marker that another approval's
-/// publication of the same name just made.
-async fn settle_after_decision(
-    conn: &mut PgConnection,
-    blobs: &BlobStore,
-    job: i64,
-    publication: Publication,
-    landed: bool,
-) {
+/// Settle the upload after the decision, however it ended (a commit that landed the file, a rollback, a
+/// lost COMMIT response, a replay of an approval that committed meanwhile, a duplicate hidden from a
+/// side), under the blob locks, as the cleanup job does. A file this approval landed may since have
+/// gone (a FIT worker stores another digest and removes the upload) and another approval may be
+/// publishing the same name: the lock keeps this settle from clearing that publication's marker, and the
+/// holder check keeps any file a committed row names. While a backup copies or another publication
+/// holds the lock, the job settles it later.
+async fn settle_after_decision(conn: &mut PgConnection, blobs: &BlobStore, job: i64, publication: Publication) {
     let result = async {
-        let settled = if landed {
-            publication.finish(blobs, true)?;
-            true
-        } else {
-            publication.settle(conn, blobs).await?
-        };
-        if settled {
+        if publication.settle(conn, blobs).await? {
             sqlx::query("delete from job where id = $1 and state = 'queued'")
                 .bind(job)
                 .execute(conn)
@@ -1285,13 +1268,13 @@ async fn settle_after_decision(
     }
 }
 
-/// Decide the approval under its locks. True when it landed its own file.
+/// Decide the approval under its locks.
 async fn approve_locked(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     reviewer: &Principal,
     prepared: PreparedApproval,
-) -> Result<bool> {
+) -> Result<()> {
     use crate::review::mark_mcp_change_accepted;
     use crate::review_locks::{
         lock_mcp_change_after_dependencies, lock_mcp_import_after_dependencies, lock_upload_duplicate,
@@ -1318,7 +1301,7 @@ async fn approve_locked(
         Ok(None) => {
             lock_mcp_change_after_dependencies(conn, &item).await?;
             write_audit(conn, &event("mcp_change_accept_replay")).await?;
-            return Ok(false);
+            return Ok(());
         }
         Ok(Some(verified)) => Ok(verified),
         Err(error) => Err(error),
@@ -1346,7 +1329,7 @@ async fn approve_locked(
     // A concurrent acceptance may already have cleared the transfer or its chunks.
     if item.status == "accepted" {
         write_audit(conn, &event("mcp_change_accept_replay")).await?;
-        return Ok(false);
+        return Ok(());
     }
     let (verified, proposer_permission, sha, existing, claim) = prepared?;
     let VerifiedTransfer {
@@ -1421,7 +1404,7 @@ async fn approve_locked(
         // Publish only after every decision write. The job for this exact spool is already durable.
         blobs.land_reviewed(&claim, &upload.path.0, Slot::Profile(profile_id), &key, &upload.sha)?;
     }
-    Ok(visible)
+    Ok(())
 }
 
 async fn audit(

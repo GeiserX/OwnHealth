@@ -140,7 +140,7 @@ async fn a_moved_documents_cleanup_that_finds_the_plain_copy_claimed_says_so() -
     let mut writer = db.pool.begin().await?;
     LockSet::new()
         .plain(&sha, BlobMode::Shared)
-        .acquire(&mut writer)
+        .acquire_unplanned(&mut writer)
         .await?;
     let ran = run_one(&ctx, "core", Some(&[DROP_MOVED_JOB.to_string()])).await?;
     writer.rollback().await?;

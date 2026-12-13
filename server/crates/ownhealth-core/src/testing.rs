@@ -188,3 +188,17 @@ impl crate::blobs::BlobStore {
         )
     }
 }
+
+/// A notes source gate that opens every source, for tests that write as a profile's owner.
+pub struct OpensEverySource;
+
+impl crate::notes::SourceGate for OpensEverySource {
+    fn openable<'a>(
+        &'a self,
+        _: &'a mut PgConnection,
+        ids: &'a [String],
+        _: crate::notes::SourceUse,
+    ) -> futures::future::BoxFuture<'a, crate::Result<std::collections::HashSet<String>>> {
+        Box::pin(async move { Ok(ids.iter().cloned().collect()) })
+    }
+}

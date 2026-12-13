@@ -24,6 +24,15 @@ use crate::{Error, Result};
 pub const MAX_REASSIGN_RETRIES: usize = MAX_LOCK_ATTEMPTS;
 pub const SOURCE_CHANGED: &str = "the review item's source changed repeatedly during the decision";
 
+/// The documents profile `$1` holds for the files of digests `$2` (lower-case hex), as an upload and an
+/// export import read them: the predicates match `document_profile_blob` (owner, digest), so the read
+/// is one index lookup per file, never a pass over every document of the profile. Public for the plan
+/// test in `ownhealth/tests/review_lock_order.rs`.
+#[doc(hidden)]
+pub const DOCUMENTS_FOR_FILES: &str = "select id from document where coalesce(profile_id, household_id) = $1 \
+    and profile_id = $1 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) \
+    order by id";
+
 /// Profile deletion must fence off every decision before following its foreign keys.
 pub(crate) async fn lock_profile_for_delete(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
     lock_profile(conn, id, RowMode::Update).await
@@ -92,6 +101,7 @@ pub async fn lock_document_for_profile(conn: &mut PgConnection, id: Uuid, profil
 
 #[derive(PartialEq, sqlx::FromRow)]
 struct ExportDocument {
+    id: Uuid,
     profile_id: Option<Uuid>,
     export_kind: Option<String>,
     mime: String,
@@ -101,14 +111,19 @@ struct ExportDocument {
 }
 
 async fn export_document(conn: &mut PgConnection, id: Uuid) -> Result<Option<ExportDocument>> {
+    Ok(export_documents(conn, &[id]).await?.pop())
+}
+
+/// What a change takes for each of `ids` that exists, in one statement, in id order.
+async fn export_documents(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<ExportDocument>> {
     Ok(sqlx::query_as(
-        "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
+        "select id, profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
          when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
          mime, flags ? 'shc' as shc, coalesce(doc_type = 'genomics', false) as genomics,
-         encode(blob_sha256, 'hex') as sha from document where id = $1",
+         encode(blob_sha256, 'hex') as sha from document where id = any($1) order by id",
     )
-    .bind(id)
-    .fetch_optional(conn)
+    .bind(ids)
+    .fetch_all(conn)
     .await?)
 }
 
@@ -169,6 +184,12 @@ impl DocumentState {
         self.set.studies()
     }
 
+    /// The open review items of the document the plan locked with their decision locks, by id: what a
+    /// move or a retraction dismisses. An item filed after the locks waits for the document row.
+    pub fn dismissals(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.set.review_items()
+    }
+
     /// Whether these are the locks of a change of `document` with `destination`: the document is the
     /// root of the tree and the destination's profile is locked, or the plan found no document.
     pub fn is_move_of(&self, document: Uuid, destination: Option<Uuid>) -> bool {
@@ -211,23 +232,25 @@ impl DocumentChange {
         for sha in &self.writes {
             set.blob(owner_key, sha, BlobMode::Shared);
         }
-        if let Some(destination) = self.destination
-            && row.profile_id != Some(destination)
-        {
+        let moving = self
+            .destination
+            .is_some_and(|destination| row.profile_id != Some(destination));
+        if moving {
             // The move's copies for the destination (the file, its page images and OCR layers, inbox
             // raw files) and the mail-move locks, before any document row.
-            crate::documents::add_move_locks(conn, self.id, row.profile_id, Some(destination), &mut set).await?;
-            // The move dismisses the document's open review items: their decision locks (a family
-            // candidate writes its profile) come with the plan, not after the document row.
-            let open: Vec<Uuid> =
-                sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open' order by id")
+            crate::documents::add_move_locks(conn, self.id, row.profile_id, self.destination, &mut set).await?;
+        }
+        if moving || self.with_studies {
+            // A move and a retraction dismiss the document's open review items: their decision locks (a
+            // family candidate writes its profile; a failed job names the profile it ran for, which can
+            // be another one than the document's now) come with the plan, not after the document row.
+            let open: Vec<ReviewItem> =
+                sqlx::query_as("select * from review_item where document_id = $1 and status = 'open' order by id")
                     .bind(self.id)
                     .fetch_all(&mut *conn)
                     .await?;
-            for id in open {
-                if let Some(item) = get_item(&mut *conn, id).await? {
-                    add_decision(&mut *conn, &mut set, &item, Decision::Change, Some(row.profile_id)).await?;
-                }
+            for item in &open {
+                add_decision(&mut *conn, &mut set, item, Decision::Change, Some(row.profile_id)).await?;
             }
         }
         if self.with_studies {
@@ -246,20 +269,28 @@ impl DocumentChange {
                 set.study(study);
             }
         }
-        let mut tree = BTreeMap::new();
-        let mut frontier = vec![self.id];
-        while let Some(parent) = frontier.pop() {
-            if tree.contains_key(&parent) {
-                continue;
+        // The active documents it brought in, at any depth, one level of the tree per query: no index
+        // serves the parent flag, so a query per node would scan `document` once per child.
+        let mut tree: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+        let mut level = vec![self.id];
+        loop {
+            let parents: BTreeSet<Uuid> = level.drain(..).filter(|id| !tree.contains_key(id)).collect();
+            if parents.is_empty() {
+                break;
             }
-            let children = active_children(conn, parent).await?;
-            for &child in &children {
-                if let Some(row) = export_document(conn, child).await? {
-                    row.add_to(&mut set, child);
-                }
+            for &parent in &parents {
+                tree.insert(parent, Vec::new());
             }
-            frontier.extend(children.iter().copied());
-            tree.insert(parent, children);
+            let children = active_children(conn, &parents).await?;
+            let ids: Vec<Uuid> = children.iter().map(|(_, child)| *child).collect();
+            // the children's owners and export keys in one more statement for the level
+            for row in export_documents(conn, &ids).await? {
+                row.add_to(&mut set, row.id);
+            }
+            for (parent, child) in children {
+                tree.entry(parent).or_default().push(child);
+                level.push(child);
+            }
         }
         // A retraction that removes samples imports the profile's other exports of the kind again,
         // which writes their rows: they are locked with the tree, in the same id order.
@@ -297,13 +328,21 @@ impl LockPlan for DocumentChange {
     }
 }
 
-async fn active_children(conn: &mut PgConnection, document: Uuid) -> Result<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "select id from document where flags->>'parent_document' = $1 and status = 'active' order by id",
+/// The active children of `parents`, as (parent, child) pairs, each parent's children in id order: one
+/// statement, so one pass over `document` for the whole level.
+async fn active_children(conn: &mut PgConnection, parents: &BTreeSet<Uuid>) -> Result<Vec<(Uuid, Uuid)>> {
+    let keys: Vec<String> = parents.iter().map(Uuid::to_string).collect();
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        "select flags->>'parent_document', id from document \
+         where flags->>'parent_document' = any($1) and status = 'active' order by 1, id",
     )
-    .bind(document.to_string())
+    .bind(&keys)
     .fetch_all(conn)
-    .await?)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(parent, child)| Some((Uuid::parse_str(&parent).ok()?, child)))
+        .collect())
 }
 
 async fn lock_document_change(
@@ -670,15 +709,11 @@ impl LockPlan for ExportWithFiles<'_> {
             for sha in self.files {
                 set.blob(self.profile, sha, BlobMode::Shared);
             }
-            let filed: Vec<Uuid> = sqlx::query_scalar(
-                // matches `document_profile_blob` (owner, digest), so the read is an index lookup per file
-                "select id from document where coalesce(profile_id, household_id) = $1 and profile_id = $1 \
-                 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) order by id",
-            )
-            .bind(self.profile)
-            .bind(self.files)
-            .fetch_all(&mut *conn)
-            .await?;
+            let filed: Vec<Uuid> = sqlx::query_scalar(DOCUMENTS_FOR_FILES)
+                .bind(self.profile)
+                .bind(self.files)
+                .fetch_all(&mut *conn)
+                .await?;
             for document in filed {
                 set.document(document, RowMode::NoKeyUpdate);
             }
@@ -1095,15 +1130,11 @@ impl LockPlan for UploadFiles<'_> {
         held: Option<&'a Held>,
     ) -> Gathered<'a, (BTreeSet<Uuid>, LockSet)> {
         Box::pin(async move {
-            let documents: Vec<Uuid> = sqlx::query_scalar(
-                // matches `document_profile_blob` (owner, digest), so the read is an index lookup per file
-                "select id from document where coalesce(profile_id, household_id) = $1 and profile_id = $1 \
-                 and blob_sha256 = any(array(select decode(sha, 'hex') from unnest($2::text[]) sha)) order by id",
-            )
-            .bind(self.owner)
-            .bind(self.hashes)
-            .fetch_all(&mut *conn)
-            .await?;
+            let documents: Vec<Uuid> = sqlx::query_scalar(DOCUMENTS_FOR_FILES)
+                .bind(self.owner)
+                .bind(self.hashes)
+                .fetch_all(&mut *conn)
+                .await?;
             let studies: Vec<Uuid> =
                 sqlx::query_scalar("select distinct profile_id from imaging_study where report_document_id = any($1)")
                     .bind(&documents)

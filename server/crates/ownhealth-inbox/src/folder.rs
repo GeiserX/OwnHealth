@@ -705,7 +705,7 @@ async fn profile_for(pool: &PgPool, source: &Source, slug: Option<&str>) -> Resu
 
 /// Our own failure (database, disk, blob store), not the file's: leave the file for the next poll.
 fn transient(e: &Error) -> bool {
-    matches!(e, Error::Db(_) | Error::Io(_) | Error::Other(_))
+    matches!(e, Error::Db(_) | Error::Io(_) | Error::Lock(_) | Error::Other(_))
 }
 
 /// What became of one file.

@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::future::BoxFuture;
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue as enqueue_job};
-use ownhealth_core::lock_set::{LockSet, RowMode};
+use ownhealth_core::lock_set::{RowMode, lock_imaging_upload};
 use ownhealth_core::orthanc::lock_study;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -293,11 +293,14 @@ pub(crate) async fn complete_links(ctx: &JobContext) -> Result<usize, JobError> 
         for uid in &uids {
             lock_study(&mut tx, uid).await?;
         }
-        // a removal (`for update`) waits, then sees the links
-        LockSet::new()
-            .imaging_import(import_id, RowMode::NoKeyUpdate)
-            .acquire(&mut tx)
-            .await?;
+        // a removal (`for update`) waits, then sees the links; an upload it deleted is skipped
+        if !lock_imaging_upload(&mut tx, import_id, RowMode::NoKeyUpdate)
+            .await?
+            .taken()
+        {
+            tx.commit().await?;
+            continue;
+        }
         let open: Option<bool> = sqlx::query_scalar("select not links_complete from imaging_import where id = $1")
             .bind(import_id)
             .fetch_optional(&mut *tx)
@@ -399,15 +402,10 @@ async fn replay(
         let mut tx = ctx.pool.begin().await?;
         lock_study(&mut tx, uid).await?;
         // the upload row, as the link insert below would take it: a removal (`for update`) waits
-        LockSet::new()
-            .imaging_import(import_id, RowMode::KeyShare)
-            .acquire(&mut tx)
-            .await?;
-        let here: Option<Uuid> = sqlx::query_scalar("select id from imaging_import where id = $1")
-            .bind(import_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if here.is_none() {
+        if !lock_imaging_upload(&mut tx, import_id, RowMode::KeyShare)
+            .await?
+            .taken()
+        {
             tx.commit().await?;
             return Ok(());
         }

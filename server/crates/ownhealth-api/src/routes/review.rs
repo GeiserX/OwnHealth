@@ -481,7 +481,7 @@ async fn accept(
         let destination = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref())
             .ok()
             .flatten();
-        use ownhealth_core::lock_set::{LockSet, RowMode};
+        use ownhealth_core::lock_set::{RowMode, lock_profiles};
         use ownhealth_core::review_locks::{
             document_change_needs_profile_write, document_change_profiles, try_lock_document_change,
         };
@@ -514,15 +514,8 @@ async fn accept(
             {
                 modes.insert(owner, RowMode::NoKeyUpdate);
             }
-            let mut set = LockSet::new();
-            for (&pid, &mode) in &modes {
-                match principal.user_id {
-                    Some(uid) => set.profile_with_grant(pid, mode, uid),
-                    None => set.profile(pid, mode),
-                };
-            }
             let mut sp = tx.begin().await?;
-            let held = set.acquire(&mut sp).await?;
+            let held = lock_profiles(&mut sp, &modes, principal.user_id).await?;
             if item_profile.is_some_and(|pid| !held.has_profile(pid)) {
                 sp.rollback().await?;
                 found = None;

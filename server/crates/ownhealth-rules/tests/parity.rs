@@ -1,12 +1,13 @@
 //! Byte parity with the Python backend 0.1.1: on the rows its demo seed wrote, the Rust state code
 //! gives the same bodies and state_hash, the same rendered status, dashboards, check_drug answers and
-//! status words (fixtures/expected.json, written by the Python backend). Four deliberate changes since:
+//! status words (fixtures/expected.json, written by the Python backend). Five deliberate changes since:
 //! the Spanish dashboards and flag texts print numbers with a decimal comma ("pasó de 1,1 a 2,4"), the
 //! pack carries the beta languages (de, fr, ca, it, pt), so its hash and the system names moved, the
 //! dashboards' Due words say what a rule asks for instead of naming its id ("nunca medido · una
 //! vez a partir de los 18 años"; the id stays in `rule`), which moved the hash again, and the Spanish
 //! texts name a gene result in Spanish ("SLCO1B1 Función disminuida", never "DF"; the `phenotype`
-//! field keeps the CPIC term), with a German flag wording that moved the hash once more.
+//! field keeps the CPIC term), with a German flag wording that moved the hash once more, and a sync
+//! on the day itself reads "today", never "0 days ago" ("wearables synced today"), which moved it again.
 
 mod common;
 

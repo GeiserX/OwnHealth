@@ -1,5 +1,7 @@
 const browser = typeof window !== 'undefined';
 import type { Me, ProfileSummary } from '#lib/api/types';
+import { featureOn, type Feature } from '#lib/logic/features';
+import { saved } from '#lib/storage';
 
 /** App-wide state: who is logged in, which profile is on screen. */
 export const app = $state<{
@@ -8,11 +10,11 @@ export const app = $state<{
 	loading: boolean;
 	error: string | null;
 	unauthenticated: boolean;
-}>({ me: null, profile: browser ? localStorage.getItem('oh.profile') : null, loading: true, error: null, unauthenticated: false });
+}>({ me: null, profile: browser ? saved.getItem('oh.profile') : null, loading: true, error: null, unauthenticated: false });
 
 export function setProfile(slug: string): void {
 	app.profile = slug;
-	if (browser) localStorage.setItem('oh.profile', slug);
+	if (browser) saved.setItem('oh.profile', slug);
 }
 
 export function currentProfile(): ProfileSummary | null {
@@ -22,3 +24,8 @@ export function currentProfile(): ProfileSummary | null {
 
 // Avatar colours from the mockup, in household order.
 export const AVATAR_COLORS = ['#6ea8fe', '#3fb68b', '#e0a84a', '#c39bd3', '#ef6b73', '#8fd3b8'];
+
+/** Whether this install has an optional feature on (`GET /api/me` features): read before a form shows. */
+export function isOn(f: Feature): boolean {
+	return featureOn(app.me?.features, f);
+}

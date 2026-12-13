@@ -31,7 +31,7 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
-	import { isGenomeDocument } from '#lib/logic/documents';
+	import { isGenomeDocument, uploadStartsOpen } from '#lib/logic/documents';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
@@ -59,7 +59,7 @@
 	};
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
-	const queue = new Loader<{ items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
+	const queue = new Loader<{ slug: string; items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
@@ -74,6 +74,12 @@
 		void transfer.run(() => getImportReview(id), id);
 	}
 	let showUpload = $state(false);
+	// With nothing waiting for review, the page is where a file goes in: the upload panel starts open,
+	// once per profile, and the person can still close it (uploadStartsOpen).
+	const uploadDecided = new Set<string>();
+	$effect(() => {
+		if (uploadStartsOpen(uploadDecided, prof?.slug ?? '', queue.data, queue.loading, !!page.url.searchParams.get('doc'))) showUpload = true;
+	});
 	let showShc = $state(false);
 	let busy = $state(false);
 	let actionError = $state<{ text: string; raw: string } | null>(null);
@@ -120,8 +126,9 @@
 				listInboxes().catch((e) => (e instanceof ApiError && e.status === 403 ? { items: [] as InboxSource[] } : { items: null })),
 				linkedId ? getReviewItem(linkedId).catch(() => null) : null
 			]);
-			const linkedChange = linked?.kind === 'mcp_change' && linked.status === 'open' ? linked : null;
-			return { items: r.items, linkedChange, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
+			// an agent's change or proposal the link names, which may sit beyond the first queue page
+			const linkedChange = (linked?.kind === 'mcp_change' || linked?.kind === 'agent_proposal') && linked.status === 'open' ? linked : null;
+			return { slug, items: r.items, linkedChange, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
 		}, `${slug}:${linkedId ?? ''}`);
 	}
 	$effect(() => {
@@ -577,7 +584,7 @@
 					{#if doc.data.pages_info.length}<button class="btn sm" style="margin-left:auto" onclick={() => (zoom = zoom >= 2 ? 1 : zoom + 0.5)} title={t('i2_zoom')} aria-label="{t('i2_zoom')} {zoom}×">{zoom}×</button>
 					<span class="seg" role="group" aria-label={t('i2_page')}>
 						{#each doc.data.pages_info as p (p.page_no)}
-							<button class:on={p.page_no === pageNo} aria-pressed={p.page_no === pageNo} onclick={() => (pageNo = p.page_no)}>p{p.page_no}{#if flagged.includes(p.page_no)} <span aria-label={t('i2_flag_possible_injection')}>⚠</span>{/if}</button>
+							<button class:on={p.page_no === pageNo} aria-pressed={p.page_no === pageNo} onclick={() => (pageNo = p.page_no)}>p{p.page_no}{#if flagged.includes(p.page_no)}{' '}<span aria-label={t('i2_flag_possible_injection')}>⚠</span>{/if}</button>
 						{/each}
 					</span>{/if}
 				{/if}
@@ -627,14 +634,14 @@
 					{#if picked.length}<button class="btn sm ok" onclick={acceptPicked} disabled={busy}>{tf('i2_accept_sel', { n: picked.length })}</button>{/if}
 					<!-- A document with nothing left to decide offers neither: there is nothing to accept or withdraw here. -->
 					{#if rows.length}
-						<button class="btn sm" onclick={() => docId && act(() => bulkAccept(docId, THRESHOLD))} disabled={busy || !bulkable} title={t('i2_bulk_d')}>{t('i2_bulk')} ≥ {fmtNum(THRESHOLD, 2)}</button>
+						<button class="btn sm" onclick={() => docId && act(() => bulkAccept(docId, THRESHOLD))} disabled={busy || !bulkable} title="{t('i2_bulk_d')} (≥ {fmtNum(THRESHOLD, 2)})">{tf('i2_bulk', { n: bulkable })}</button>
 						<button class="btn sm no" onclick={() => (rejectingDoc = !rejectingDoc)} aria-expanded={rejectingDoc}>{t('i2_reject_doc')}</button>
 					{/if}
 				</span>
 			</div>
 			{#if rejectingDoc && rows.length}
 				<div class="rejdoc">
-					<input class="p2in" bind:value={docReason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
+					<input autocomplete="off" class="p2in" bind:value={docReason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
 					<ConfirmRow
 						text={tf('i2_reject_doc_confirm', { name: docName(docId) || '—' })}
 						confirmLabel={t('i2_reject_doc')}
@@ -676,7 +683,12 @@
 					{busy}
 					docName={docNameOf}
 					onselect={() => pick(it.id)}
-					onaccept={(edits) => rowAct(() => acceptReview(it.id, edits))}
+					onaccept={(edits) =>
+						rowAct(async () => {
+							await acceptReview(it.id, edits);
+							// the row leaves the list: say where its value went
+							notice = tf('i2_row_saved', { name: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? '') });
+						})}
 					onreject={(reason) => rowAct(() => rejectReview(it.id, reason))}
 					ondiscard={() => rowAct(() => dismissReview(it.id, 'untrusted text'))}
 					onalias={(b) => rowAct(async () => prof && addAlias({ profile: prof.slug, alias: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? ''), alias_group: b.alias_group, loinc: b.loinc, lang: i18n.lang }))}
@@ -685,7 +697,7 @@
 				{#if !docProposals.length}<div class="empty">{docFailed ? t('i2_doc_failed_rows') : cgm ? t('i2_doc_cgm_rows') : t('i2_doc_done')}</div>{/if}
 			{/each}
 			{#each docProposals as p (p.item.id)}
-				<div class="prop" data-row={p.item.id}>
+				<div class="prop" data-row={p.item.id} tabindex="-1">
 					<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
 					<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
 					<AgentContext item={p.item} docName={docNameOf} />
@@ -719,7 +731,7 @@
 					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
 					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
-					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change ? -1 : undefined}>
+					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change || it.kind === 'agent_proposal' ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
 							{#if line.rows}
@@ -828,7 +840,7 @@
 							<div class="entry">
 								{#if it.document_id && summary && !isGenomeDocument(summary.doc_type)}<img class="scan" src={documentFileUrl(it.document_id)} alt={tf('i2_scan_alt', { doc: docName(it.document_id) || '—' })} />{/if}
 								<div style="min-width:0">
-									<div class="note" style="margin-bottom:6px">{t('i2_scan_d')}{#if enteredIds.length} <b class="p2ok">{tp('i2_scan_saved', enteredIds.length)}</b>{/if}</div>
+									<div class="note" style="margin-bottom:6px">{t('i2_scan_d')}{#if enteredIds.length}{' '}<b class="p2ok">{tp('i2_scan_saved', enteredIds.length)}</b>{/if}</div>
 									<ManualEntry
 										profile={prof.slug}
 										kinds={['observation', 'medication', 'immunization']}

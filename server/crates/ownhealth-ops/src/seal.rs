@@ -291,7 +291,9 @@ async fn lock_owner_rows(conn: &mut PgConnection, rows: &OwnerRows) -> Result<()
     for &item in &rows.held {
         set.quarantine_item(item);
     }
-    set.acquire(&mut *conn).await?;
+    // Rows only, after the profiles and the copy lock the caller holds. A row that went meanwhile is
+    // left alone: the copy below reads the rows again under these locks.
+    ownhealth_core::lock_set::lock_rows(&mut *conn, &set).await?;
     let evidence: Vec<Uuid> = rows.evidence.iter().copied().collect();
     sqlx::query("select id from family_ancestor_document where id = any($1) order by id for update")
         .bind(&evidence)
@@ -749,7 +751,10 @@ mod tests {
             .split_once("\n}\n")
             .expect("the row lock helper ends")
             .0;
-        assert!(lock.contains("set.acquire("), "sealing locks through the primitive");
+        assert!(
+            lock.contains("lock_set::lock_rows("),
+            "sealing locks through the primitive"
+        );
         let clinvar = include_str!("../../ownhealth-genome/src/clinvar.rs")
             .split_once("async fn diff_dataset(")
             .expect("the ClinVar dataset comparison exists")

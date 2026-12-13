@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// Asks for the password when a change needs a fresh login and this install has no passkeys (plain-HTTP LAN).
 	// A wrong password stays here: the reason shows inside the dialog and the field is cleared for another try.
 	import './pages2.css';
@@ -28,7 +29,7 @@
 
 <dialog bind:this={dialog} class="p2dlg" aria-labelledby="su-h" oncancel={(e) => stepUp.busy && e.preventDefault()} onclose={() => stepUp.asking && answer(null)}>
 	{#if stepUp.asking}
-		<form
+		<form use:appForm
 			class="card"
 			onsubmit={(e) => {
 				e.preventDefault();

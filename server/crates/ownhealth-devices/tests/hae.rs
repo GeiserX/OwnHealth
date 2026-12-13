@@ -456,6 +456,91 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     Ok(())
 }
 
+/// An expired push filed before its inbox moved to another person names the old person: the prune
+/// removes that person's copy, not a copy of the person the inbox names now.
+#[tokio::test]
+async fn a_prune_removes_the_copy_of_the_person_the_expired_push_was_filed_to() -> R {
+    let env = Env::new().await?;
+    let (alex, sam) = (env.fam.profile("alex"), env.fam.profile("sam"));
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let old = serde_json::to_vec(&push(start() + Duration::hours(3)))?;
+    let sha = body_sha(&env, &old).await?;
+    let mut conn = env.db.pool.acquire().await?;
+    hae::import_push(&mut conn, &env.blobs, &source, &old).await?;
+    sqlx::query("update source_item set seen_at = now() - make_interval(days => $2) where source_id = $1")
+        .bind(source.id)
+        .bind(i32::try_from(hae::PUSH_KEEP_DAYS)? + 1)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("update source set profile_id = $2 where id = $1")
+        .bind(source.id)
+        .bind(sam)
+        .execute(&mut *conn)
+        .await?;
+    drop(conn);
+    import(&env, &source, &push(start() + Duration::hours(4))).await?;
+    let queued: Vec<String> = sqlx::query_scalar(
+        "select payload->>'profile_id' from job where kind = $1 and payload->>'blob' = $2 order by id",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(&sha)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(
+        queued,
+        [alex.to_string()],
+        "the prune queued the removal for the wrong person"
+    );
+    removals(&env).await?;
+    assert!(
+        !env.blobs.exists(ownhealth_core::blobs::BlobOwner::Profile(alex), &sha),
+        "Alex's copy of the expired push stayed"
+    );
+    Ok(())
+}
+
+/// A body the inbox sent before it moved to another person, sent again after the move, is filed to the
+/// new person: the old person's copy goes, since no row of theirs names it any more.
+#[tokio::test]
+async fn a_push_sent_again_after_its_inbox_moved_removes_the_old_persons_copy() -> R {
+    let env = Env::new().await?;
+    let (alex, sam) = (env.fam.profile("alex"), env.fam.profile("sam"));
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(3)))?;
+    let sha = body_sha(&env, &body).await?;
+    let mut conn = env.db.pool.acquire().await?;
+    hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
+    sqlx::query("update source set profile_id = $2 where id = $1")
+        .bind(source.id)
+        .bind(sam)
+        .execute(&mut *conn)
+        .await?;
+    hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
+    // the same body once more: the item names Sam already, so nothing more is queued
+    hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
+    drop(conn);
+    let queued: Vec<String> = sqlx::query_scalar(
+        "select payload->>'profile_id' from job where kind = $1 and payload->>'blob' = $2 order by id",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(&sha)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(
+        queued,
+        [alex.to_string()],
+        "the move of the item queued no removal of Alex's copy"
+    );
+    removals(&env).await?;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile;
+    assert!(
+        !env.blobs.exists(owner(alex), &sha),
+        "Alex's copy stayed after the item moved to Sam"
+    );
+    assert!(env.blobs.exists(owner(sam), &sha), "Sam's copy went with Alex's");
+    Ok(())
+}
+
 /// A push that fails after its prune leaves the pruned bodies in place: the rollback restores their
 /// rows, so their files must stay too.
 #[tokio::test]
@@ -473,10 +558,46 @@ async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
         .bind(i32::try_from(hae::PUSH_KEEP_DAYS)? + 1)
         .execute(&env.db.pool)
         .await?;
-    // a bare connection: the push is a transaction of its own, and its body does not parse
+    // The first sample write fails, after the prune: its error says what the prune had done by then.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create function fail_after_prune() returns trigger language plpgsql as $f$ begin \
+         raise exception 'injected after prune: % expired rows, % removals', \
+         (select count(*) from source_item where source_id = '{source}' and blob_sha256 = decode('{old_sha}', 'hex')), \
+         (select count(*) from job where kind = '{kind}' and payload->>'blob' = '{old_sha}'); \
+         end $f$",
+        source = source.id,
+        kind = ownhealth_core::blobs::REMOVE_UPLOAD_JOB,
+    )))
+    .execute(&env.db.pool)
+    .await?;
+    // one statement per query: a prepared statement takes no second command
+    sqlx::query(
+        "create trigger fail_after_prune before insert on wearable_sample \
+         for each statement execute function fail_after_prune()",
+    )
+    .execute(&env.db.pool)
+    .await?;
+    // a bare connection: the push is a transaction of its own
     let mut conn = env.db.pool.acquire().await?;
-    let failed = hae::import_push(&mut conn, &env.blobs, &source, b"{").await;
-    assert!(failed.is_err(), "a body that does not parse imported");
+    let body = serde_json::to_vec(&push(start() + Duration::hours(4)))?;
+    let failed = hae::import_push(&mut conn, &env.blobs, &source, &body).await;
+    let error = failed.expect_err("a push whose sample write fails imported");
+    assert!(
+        error
+            .to_string()
+            .contains("injected after prune: 0 expired rows, 1 removals"),
+        "the push did not fail after its prune: {error:?}"
+    );
+    // The rollback took the removal its prune queued with it: no job is left to remove the file.
+    let queued: i64 = sqlx::query_scalar(
+        "select count(*) from job where kind = $1 and payload->>'profile_id' = $2 and payload->>'blob' = $3",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(env.fam.profile("alex").to_string())
+    .bind(&old_sha)
+    .fetch_one(&env.db.pool)
+    .await?;
+    assert_eq!(queued, 0, "a removal of the pruned file outlived the rollback");
     removals(&env).await?;
     let rows: i64 =
         sqlx::query_scalar("select count(*) from source_item where source_id = $1 and blob_sha256 = decode($2, 'hex')")
@@ -488,6 +609,212 @@ async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
     assert!(
         env.blobs.exists(owner, &old_sha),
         "the pruned file went though its row came back"
+    );
+    Ok(())
+}
+
+/// The hex SHA-256 of a push body, as the push names its file.
+async fn body_sha(env: &Env, body: &[u8]) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar("select encode(sha256($1), 'hex')")
+        .bind(body)
+        .fetch_one(&env.db.pool)
+        .await?)
+}
+
+/// A transaction that holds `profile`'s file lock of `sha` exclusively, as an upload of the same bytes
+/// does, and its backend.
+async fn blob_gate(
+    env: &Env,
+    profile: uuid::Uuid,
+    sha: &str,
+) -> anyhow::Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    let mut gate = env.db.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    ownhealth_core::lock_set::lock_blob(&mut gate, profile, sha, ownhealth_core::lock_set::BlobMode::Exclusive).await?;
+    Ok((gate, pid))
+}
+
+/// Wait until a backend waits for `profile`'s file lock of `sha` behind `blocker`.
+async fn wait_for_blob(env: &Env, blocker: i32, profile: uuid::Uuid, sha: &str) -> anyhow::Result<()> {
+    let key = ownhealth_core::lock_set::blob_lock_key(profile, sha);
+    for _ in 0..1000 {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks l
+             where l.database = (select oid from pg_database where datname = current_database())
+             and l.locktype = 'advisory' and not l.granted and l.objsubid = 1
+             and ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended($2, 0)
+             and $1 = any(pg_blocking_pids(l.pid)))",
+        )
+        .bind(blocker)
+        .bind(&key)
+        .fetch_one(&env.db.pool)
+        .await?;
+        if waiting {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    anyhow::bail!("no push waited for the file lock {key}")
+}
+
+/// Run `change` once a push waits for the file lock the gate holds, then let the push go. The gate goes
+/// whatever `change` answers, so a failed step never leaves the push waiting.
+async fn while_the_push_waits(
+    env: &Env,
+    gate: sqlx::Transaction<'static, sqlx::Postgres>,
+    gate_pid: i32,
+    profile: uuid::Uuid,
+    sha: &str,
+    change: &'static str,
+    binds: &[uuid::Uuid],
+) -> anyhow::Result<()> {
+    let changed = async {
+        wait_for_blob(env, gate_pid, profile, sha).await?;
+        let mut tx = env.db.pool.begin().await?;
+        sqlx::query("set local lock_timeout = '5s'").execute(&mut *tx).await?;
+        let query = binds.iter().fold(sqlx::query(change), |query, id| query.bind(*id));
+        query.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    gate.rollback().await?;
+    changed
+}
+
+/// An inbox that moves to another person while its push waits for a lock is read again under the push's
+/// locks: the push files its body and its item under the person the inbox names now, never under the
+/// one the request found.
+#[tokio::test]
+async fn a_push_files_under_the_profile_its_inbox_names_after_the_wait() -> R {
+    let env = Env::new().await?;
+    let (alex, sam) = (env.fam.profile("alex"), env.fam.profile("sam"));
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(3)))?;
+    let sha = body_sha(&env, &body).await?;
+    let (gate, gate_pid) = blob_gate(&env, alex, &sha).await?;
+    let pushing = async {
+        let mut conn = env.db.pool.acquire().await?;
+        Ok::<_, anyhow::Error>(hae::import_push(&mut conn, &env.blobs, &source, &body).await?)
+    };
+    let ids = [source.id, sam];
+    let moving = while_the_push_waits(
+        &env,
+        gate,
+        gate_pid,
+        alex,
+        &sha,
+        "update source set profile_id = $2 where id = $1",
+        &ids,
+    );
+    let (pushed, moved) = tokio::join!(pushing, moving);
+    moved?;
+    pushed?;
+    let filed: Option<uuid::Uuid> =
+        sqlx::query_scalar("select profile_id from source_item where source_id = $1 and external_id = 'push:' || $2")
+            .bind(source.id)
+            .bind(&sha)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(
+        filed,
+        Some(sam),
+        "the push filed its item under the inbox's old profile"
+    );
+    let owner = ownhealth_core::blobs::BlobOwner::Profile;
+    assert!(
+        env.blobs.exists(owner(sam), &sha),
+        "the push did not store its body for Sam"
+    );
+    assert!(
+        !env.blobs.exists(owner(alex), &sha),
+        "the push stored its body under the inbox's old profile"
+    );
+    Ok(())
+}
+
+/// An inbox deleted while its push waits for a lock answers not found, before the push stores anything.
+#[tokio::test]
+async fn a_push_whose_inbox_goes_while_it_waits_stores_nothing() -> R {
+    let env = Env::new().await?;
+    let alex = env.fam.profile("alex");
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(3)))?;
+    let sha = body_sha(&env, &body).await?;
+    let (gate, gate_pid) = blob_gate(&env, alex, &sha).await?;
+    let pushing = async {
+        let mut conn = env.db.pool.acquire().await?;
+        Ok::<_, anyhow::Error>(hae::import_push(&mut conn, &env.blobs, &source, &body).await)
+    };
+    let ids = [source.id];
+    let deleting = while_the_push_waits(
+        &env,
+        gate,
+        gate_pid,
+        alex,
+        &sha,
+        "delete from source where id = $1",
+        &ids,
+    );
+    let (pushed, deleted) = tokio::join!(pushing, deleting);
+    deleted?;
+    let error = pushed?.expect_err("a push of a deleted inbox imported");
+    assert!(matches!(&error, ownhealth_core::Error::NotFound(_)), "{error:?}");
+    assert!(
+        !env.blobs.exists(ownhealth_core::blobs::BlobOwner::Profile(alex), &sha),
+        "the push stored its body for an inbox that is gone"
+    );
+    Ok(())
+}
+
+/// A removal whose unlink kept failing ends dead, and its job row is then the only record of a file no
+/// row names. A later push of the profile puts it back in the queue, once a day at most.
+#[tokio::test]
+async fn a_later_push_puts_a_dead_removal_back_in_the_queue() -> R {
+    let env = Env::new().await?;
+    let alex = env.fam.profile("alex");
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let mut conn = env.db.pool.acquire().await?;
+    let mut dead = Vec::new();
+    for (blob, hours) in [("ab", 48), ("cd", 2)] {
+        let payload = json!({"household_id": env.fam.household_id, "profile_id": alex, "blob": blob.repeat(32)});
+        let id = ownhealth_core::jobs::enqueue(
+            &mut conn,
+            ownhealth_core::blobs::REMOVE_UPLOAD_JOB,
+            &payload,
+            ownhealth_core::jobs::EnqueueOptions::default(),
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the removal was not queued"))?;
+        sqlx::query(
+            "update job set state = 'dead', attempts = max_attempts, \
+             finished_at = now() - make_interval(hours => $2) where id = $1",
+        )
+        .bind(id)
+        .bind(hours)
+        .execute(&mut *conn)
+        .await?;
+        dead.push(id);
+    }
+    drop(conn);
+    import(&env, &source, &push(start() + Duration::hours(3))).await?;
+    let state = |id: i64| {
+        sqlx::query_as::<_, (String, i32)>("select state, attempts from job where id = $1")
+            .bind(id)
+            .fetch_one(&env.db.pool)
+    };
+    let (requeued, attempts) = state(dead[0]).await?;
+    assert_eq!(
+        (requeued.as_str(), attempts),
+        ("queued", 0),
+        "a removal dead for two days stayed dead, or went back without its retries"
+    );
+    assert_eq!(
+        state(dead[1]).await?.0,
+        "dead",
+        "a removal dead for two hours went back already"
     );
     Ok(())
 }
@@ -521,13 +848,68 @@ async fn a_queued_removal_waits_for_a_running_push_of_the_same_body() -> R {
         .await?;
     hae::import_push(&mut pushing, &env.blobs, &other, &serde_json::to_vec(&body)?).await?;
     let commit = async {
+        // the removal waits on the file lock of these bytes, not on any other lock the push holds
+        let waited = wait_for_blob(&env, pushing_pid, env.fam.profile("alex"), &sha).await;
+        pushing.commit().await?;
+        waited
+    };
+    let (removed, committed) = tokio::join!(removals(&env), commit);
+    removed?;
+    committed?;
+    // the removal ran to its end and found the bytes held, rather than failing on the way
+    let job: Option<(String, Option<Value>)> = sqlx::query_as(
+        "select state, result from job where kind = $1 and payload->>'profile_id' = $2 and payload->>'blob' = $3",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(env.fam.profile("alex").to_string())
+    .bind(&sha)
+    .fetch_optional(&env.db.pool)
+    .await?;
+    let (state, result) = job.ok_or_else(|| anyhow::anyhow!("no removal was queued for the old body"))?;
+    assert_eq!(state, "done", "{result:?}");
+    assert_eq!(result, Some(json!({"removed": false})));
+    assert!(
+        env.blobs.exists(owner, &sha),
+        "the removal took the file of a push that was still running"
+    );
+    Ok(())
+}
+
+/// A push locks its profile before the expired rows it prunes, so a profile deletion that holds the
+/// profile and then deletes the profile's inbox rows waits for nothing the push holds: neither fails
+/// on a deadlock, and the push goes on once the deletion ends.
+#[tokio::test]
+async fn a_push_and_a_profile_deletion_never_wait_on_each_other() -> R {
+    let env = Env::new().await?;
+    let alex = env.fam.profile("alex");
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    import(&env, &source, &push(start() + Duration::hours(3))).await?;
+    sqlx::query("update source_item set seen_at = now() - make_interval(days => $2) where source_id = $1")
+        .bind(source.id)
+        .bind(i32::try_from(hae::PUSH_KEEP_DAYS)? + 1)
+        .execute(&env.db.pool)
+        .await?;
+    // the deletion's first step: the profile row, exclusively
+    let mut deleting = env.db.pool.begin().await?;
+    let deleting_pid: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
+        .bind(alex)
+        .fetch_one(&mut *deleting)
+        .await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(4)))?;
+    let pushed = async {
+        let mut tx = env.db.pool.begin().await?;
+        let out = hae::import_push(&mut tx, &env.blobs, &source, &body).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(out)
+    };
+    let deleted = async {
         let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
                     "select exists (select 1 from pg_stat_activity where datname = current_database()
                      and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
                 )
-                .bind(pushing_pid)
+                .bind(deleting_pid)
                 .fetch_one(&env.db.pool)
                 .await?;
                 if waiting {
@@ -537,18 +919,24 @@ async fn a_queued_removal_waits_for_a_running_push_of_the_same_body() -> R {
             }
         })
         .await;
-        pushing.commit().await?;
-        waited
-            .map_err(|_| anyhow::anyhow!("the removal did not wait for the running push of its bytes"))?
-            .map_err(anyhow::Error::from)
+        // then the rows that hang off the profile, here its inbox's items
+        let removed = match waited {
+            Ok(Ok(())) => sqlx::query("delete from source_item where source_id = $1")
+                .bind(source.id)
+                .execute(&mut *deleting)
+                .await
+                .map(|_| ())
+                .map_err(anyhow::Error::from),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err(anyhow::anyhow!("the push never waited for the profile")),
+        };
+        // rolled back, so the push goes on with its profile in place
+        deleting.rollback().await?;
+        removed
     };
-    let (removed, committed) = tokio::join!(removals(&env), commit);
-    removed?;
-    committed?;
-    assert!(
-        env.blobs.exists(owner, &sha),
-        "the removal took the file of a push that was still running"
-    );
+    let (pushed, deleted) = tokio::join!(pushed, deleted);
+    deleted.map_err(|error| anyhow::anyhow!("the deletion failed beside the push: {error:#}"))?;
+    pushed.map_err(|error| anyhow::anyhow!("the push failed beside the deletion: {error:#}"))?;
     Ok(())
 }
 

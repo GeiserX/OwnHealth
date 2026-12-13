@@ -109,7 +109,11 @@ pub struct FindingsQuery<'a> {
     pub gene: Option<&'a str>,
     /// Default E2.
     pub min_evidence: Option<&'a str>,
+    /// The day rules and evidence are judged on.
     pub as_of: Option<NaiveDate>,
+    /// The instant the store is read as of: a dataset imported after it is not yet on file. None reads
+    /// it as of the end of the `as_of` day.
+    pub known_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Gated findings with evidence, confidence, call_state and src; coverage first for a gene query.
@@ -119,16 +123,7 @@ pub async fn list_findings_typed(
     gate: &Gate,
     q: &FindingsQuery<'_>,
 ) -> Result<Findings> {
-    findings::collect_findings(
-        conn,
-        profile_id,
-        gate,
-        q.category,
-        q.gene,
-        q.min_evidence.unwrap_or("E2"),
-        q.as_of,
-    )
-    .await
+    findings::collect_findings(conn, profile_id, gate, q).await
 }
 
 /// The `Findings` JSON: findings, not_assessed, withheld_sensitive, withheld_minor, db_versions,

@@ -2,7 +2,7 @@
 // joined, and the name toggle that leaves no name anywhere in the drawing's text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, parentLinksFor,
+import { abbreviations, onsetLimit, onsetTooOld, serverToday, addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, parentLinksFor,
 	pickParentLink, reconcileParentLinks, saveMemberAndParentLink,
 	selectParentLink, sexOnRelChange, type ParentLinkDraft, type PedigreeEdge, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
@@ -866,4 +866,67 @@ test('overlapping explicit parent links route onto separate horizontal lanes whi
 	assert.ok(l.segs.some((seg) => seg.y1 === lane1Y && seg.y2 === lane1Y && seg.x1 === Math.min(p2.x, c2.x) && seg.x2 === Math.max(p2.x, c2.x)));
 	assert.ok(l.segs.some((seg) => seg.y1 === lane0Y && seg.y2 === lane0Y && seg.x1 === Math.min(p3.x, c3.x) && seg.x2 === Math.max(p3.x, c3.x)));
 	assert.notEqual(lane0Y, lane1Y);
+});
+
+// An onset age cannot be above the relative's age: a living father born 68 years ago has no onset at 99,
+// a mother who died at 60 none at 75. With no birth year and no death age there is nothing to compare.
+test('an onset age above the relative\'s age is caught before saving', () => {
+	const today = '2026-12-11';
+	assert.equal(onsetLimit({ born_year: 1958 }, today), 68);
+	assert.equal(onsetLimit({ born_year: 1958, deceased: true, death_age: 60 }, today), 60);
+	assert.equal(onsetLimit({ born_year: null }, today), null);
+	// a stored birth date counts whole years as the server does: 67 until the birthday on 20 December
+	assert.equal(onsetLimit({ born_year: 1958, born_date: '1958-12-20' }, today), 67);
+	assert.equal(onsetLimit({ born_year: 1958, born_date: '1958-12-20' }, '2026-12-20'), 68);
+	assert.equal(onsetLimit({ born_year: 1958, born_date: '1958-12' }, today), 68);
+	// a birth year typed over the stored date replaces it, as on the server
+	assert.equal(onsetLimit({ born_year: 1960, born_date: '1958-12-20' }, today), 66);
+	// a death date ends the count at its last possible day
+	assert.equal(onsetLimit({ born_year: 1930, born_date: '1930-06-15', deceased: true, death_date: '2000-06' }, today), 70);
+	assert.equal(onsetLimit({ born_year: 1930, born_date: '1930-06-15', deceased: true, death_date: '2000-06-14' }, today), 69);
+	assert.deepEqual(onsetTooOld([{ onset_age: 40 }, { onset_age: 99 }], 68), { index: 1, onset: 99, age: 68 });
+	assert.equal(onsetTooOld([{ onset_age: 68 }, { onset_age: null }], 68), null);
+	assert.equal(onsetTooOld([{ onset_age: 99 }], null), null);
+});
+
+test('a link retry uses both hidden dates from the latest saved member', () => {
+	const today = '2026-12-11';
+	const draft = { born_year: 1958, deceased: true };
+	assert.equal(onsetLimit(draft, today, { born_date: '1958-12-20', death_date: '2020-01-10' }), 61);
+	assert.equal(onsetLimit(draft, today, { born_date: '1960', death_date: null }), 68);
+	assert.equal(onsetLimit(draft, today, { born_date: '1958', death_date: '2022' }), 64);
+});
+
+// The form counts the relative's age on the server's calendar day (UTC): at 02:00 UTC on 11 December a
+// browser in UTC-8 still has the 10th, yet a father born on 11 December 1958 is 68 on the server.
+// A relative born long ago still has the server's absolute onset bound of 130.
+test('the onset limit follows the server: its UTC day and its 130 bound', () => {
+	const late = new Date('2026-12-11T02:00:00Z');
+	assert.equal(serverToday(late), '2026-12-11');
+	assert.equal(serverToday(new Date('2026-12-10T23:30:00-08:00')), '2026-12-11');
+	assert.equal(onsetLimit({ born_year: 1958, born_date: '1958-12-11' }, serverToday(late)), 68);
+	assert.equal(onsetLimit({ born_year: 1800 }, '2026-12-11'), 130);
+	assert.equal(onsetLimit({ born_year: 1800, deceased: true, death_age: 140 }, '2026-12-11'), 130);
+	assert.deepEqual(onsetTooOld([{ onset_age: 131 }], onsetLimit({ born_year: 1800 }, '2026-12-11')), { index: 0, onset: 131, age: 130 });
+});
+
+// Walkthrough W54: a pedigree with only the profile showed a lone generation mark "I" beside it.
+test('generation numbers show only once there are two generations', () => {
+	const alone: Pedigree = { ...rivera, nodes: [] };
+	assert.deepEqual(layout(alone, 'en', false, words).gens, []);
+	const siblings: Pedigree = { ...rivera, nodes: rivera.nodes.filter((n) => n.generation === 0) };
+	assert.deepEqual(layout(siblings, 'en', false, words).gens, []);
+	assert.deepEqual(layout(rivera, 'en', false, words).gens.map((g) => g.label), ['I', 'II', 'III']);
+});
+
+// Walkthrough W52, W71: the drawing shows "IAM 99" and "MI 52"; the legend spells each short name out.
+test('the legend spells out every short condition name the drawing shows, once', () => {
+	const two = [mi, { ...mi, onset_age: 60 }];
+	const nodes = [node({ id: 'a', relationship: 'FTH', generation: -1, slot: 1, conditions: two as PedigreeNode['conditions'] }), node({ id: 'b', relationship: 'MTH', generation: -1, slot: 2, conditions: [mi] as PedigreeNode['conditions'] })];
+	assert.deepEqual(abbreviations(nodes, 'es'), [['IAM', 'infarto de miocardio']]);
+	assert.deepEqual(abbreviations(nodes, 'en'), [['MI', 'heart attack']]);
+	// a short name that is the full name, or a masked relative, adds nothing
+	const same = { ...mi, short_en: 'Heart attack' };
+	assert.deepEqual(abbreviations([node({ id: 'c', relationship: 'SIS', generation: 0, slot: 3, conditions: [same] as PedigreeNode['conditions'] })], 'en'), []);
+	assert.deepEqual(abbreviations([node({ id: 'd', relationship: 'SIS', generation: 0, slot: 3, masked: true, conditions: [mi] as PedigreeNode['conditions'] })], 'en'), []);
 });

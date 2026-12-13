@@ -2,7 +2,7 @@
 // picker and the timeline show.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { documentYears } from '../src/lib/logic/documents.ts';
+import { documentYears, uploadStartsOpen } from '../src/lib/logic/documents.ts';
 
 const doc = (id: string, collected_at: string | null, evidence_day: string | null) => ({ id, collected_at, evidence_day });
 
@@ -23,4 +23,22 @@ test('a report dated only by its report date sits under its year, and the undate
 			['Undated', ['D_sin_fecha', 'scan']]
 		]
 	);
+});
+
+test('the upload panel opens once per profile, from that profile\'s own empty queue', () => {
+	const shown = new Set<string>();
+	const empty = (slug: string) => ({ slug, items: [] });
+	const full = (slug: string) => ({ slug, items: [{ id: 'r1' }] });
+	// A has nothing waiting: its panel opens once
+	assert.equal(uploadStartsOpen(shown, 'robin', empty('robin'), false, false), true);
+	assert.equal(uploadStartsOpen(shown, 'robin', empty('robin'), false, false), false, 'closed by the person: stays closed');
+	// the switch to B runs while A's queue is still on screen: nothing is decided for B yet
+	assert.equal(uploadStartsOpen(shown, 'sam', full('robin'), false, false), false);
+	assert.equal(uploadStartsOpen(shown, 'sam', null, true, false), false, 'B is still loading');
+	assert.equal(uploadStartsOpen(shown, 'sam', empty('sam'), false, false), true, "B's own empty queue opens B's panel");
+	// back to A: decided before, so its panel does not open again
+	assert.equal(uploadStartsOpen(shown, 'robin', empty('robin'), false, false), false);
+	// a profile with work waiting, or a link that opens one document, keeps the panel closed
+	assert.equal(uploadStartsOpen(new Set(), 'kim', full('kim'), false, false), false);
+	assert.equal(uploadStartsOpen(new Set(), 'kim', empty('kim'), false, true), false);
 });

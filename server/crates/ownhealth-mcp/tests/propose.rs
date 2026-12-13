@@ -519,5 +519,8 @@ async fn a_retry_whose_original_is_settled_meanwhile_queues_nothing_new() -> R {
     assert_eq!(answer["data"]["status"], "already_reviewed", "{answer}");
     assert_eq!(answer["data"]["review_status"], "rejected", "{answer}");
     assert!(answer["data"].get("duplicate_of_open_proposal").is_none(), "{answer}");
+    // the rows this retry computed are no part of the proposal the reviewer decided
+    assert!(answer["data"].get("rows").is_none(), "{answer}");
+    assert!(answer["data"].get("checks").is_none(), "{answer}");
     Ok(())
 }

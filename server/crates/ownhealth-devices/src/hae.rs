@@ -32,9 +32,11 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::error::{Error, Result};
+use ownhealth_core::lock_set::{BlobMode, Gathered, Held, LockPlan, LockSet, RowMode, lock_planned};
 use ownhealth_core::sources::{RunOutcome, RunProblem, Source};
 use ownhealth_ingest_structured::apple_health::parse::parse_time;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
 use crate::store::{self, Conflict, Sample};
@@ -321,16 +323,37 @@ async fn import_push_in(
     if source.kind != "health_auto_export" {
         return Err(Error::Invalid("this source is not a Health Auto Export inbox".into()));
     }
-    let profile_id = source
-        .profile_id
-        .ok_or_else(|| Error::Invalid("this Health Auto Export inbox has no profile: pick one first".into()))?;
     if body.len() > MAX_BODY_BYTES {
         return Err(Error::Invalid("the push is larger than 50 MB".into()));
     }
-    let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
-    let (sha, _) = ownhealth_core::arrive::store_bytes(&mut *conn, blobs, owner, body.to_vec()).await?;
+    let data = body.to_vec();
+    let (sha, data) = tokio::task::spawn_blocking(move || (hex::encode(Sha256::digest(&data)), data))
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))?;
     let item = format!("push:{sha}");
+    // The profile the inbox names under the push's locks, not the one `source` held when the request
+    // came in: the push files its body, its item and its samples there.
+    let mut plan = PushLocks {
+        source: source.id,
+        sha: &sha,
+    };
+    let (profile_id, _) = lock_planned(&mut *conn, &mut plan)
+        .await?
+        .ok_or_else(|| Error::NotFound("this Health Auto Export inbox is gone".into()))?;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
+    ownhealth_core::arrive::store_bytes(&mut *conn, blobs, owner, data).await?;
+    // A body the inbox sent before it moved names its old profile until now: once the item names this
+    // one, the old profile's copy goes, unless another of its rows still holds the bytes.
+    let before: Option<Option<uuid::Uuid>> =
+        sqlx::query_scalar("select profile_id from source_item where source_id = $1 and external_id = $2")
+            .bind(source.id)
+            .bind(&item)
+            .fetch_optional(&mut *conn)
+            .await?;
     ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
+    if let Some(Some(old)) = before.filter(|old| *old != Some(profile_id)) {
+        ownhealth_core::blobs::queue_removal(&mut *conn, source.household_id, old, &sha).await?;
+    }
     prune_pushes(&mut *conn, source, profile_id, &item).await?;
     let raw = body.to_vec();
     let parsed = tokio::task::spawn_blocking(move || parse(&raw))
@@ -395,17 +418,71 @@ async fn import_push_in(
     })
 }
 
-/// Forget this source's push bodies older than `PUSH_KEEP_DAYS`, and queue the removal of each body's
-/// file (`blobs::queue_removal`). The removal job keeps the profile's copy while any row of the profile
-/// still names the same bytes (another of its inboxes, a document of it), and the shared plain copy
-/// while any row at all does (another person's inbox, a held mail). It runs after this push commits,
-/// in a transaction of its own: this push holds a write claim of its own body, which may be the same
-/// bytes as an old one, and a backup that copies the files meanwhile only delays it.
+const NO_PROFILE: &str = "this Health Auto Export inbox has no profile: pick one first";
+
+/// A push's locks, in the lock order, before it touches any row, and the profile its inbox names under
+/// them. The profile `FOR SHARE`, as every upload holds it (`blobs::claim_writes`), and its deletion
+/// waits for it. The body's write claim, shared and held until the push commits: the body lands under
+/// it, and a removal of the same bytes that an earlier prune queued waits for this push's row and then
+/// keeps the file. The inbox `FOR SHARE`: a reassignment (`FOR NO KEY UPDATE`) or a deletion waits for
+/// the push, so the profile read under it stays the inbox's until the push commits, while other pushes
+/// of the inbox run beside it. Because the profile comes first, the prune never holds an expired row
+/// that a profile deletion waits for while the push waits for the profile. An inbox that moved to
+/// another profile while the push waited is read again, and the next attempt locks that profile
+/// instead; an inbox that is gone answers None.
+struct PushLocks<'s> {
+    source: uuid::Uuid,
+    sha: &'s str,
+}
+
+impl LockPlan for PushLocks<'_> {
+    type Out = uuid::Uuid;
+
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, uuid::Uuid> {
+        Box::pin(async move {
+            let owner: Option<Option<uuid::Uuid>> = sqlx::query_scalar("select profile_id from source where id = $1")
+                .bind(self.source)
+                .fetch_optional(&mut *conn)
+                .await?;
+            let Some(owner) = owner else {
+                return Ok(None);
+            };
+            let profile = owner.ok_or_else(|| Error::Invalid(NO_PROFILE.into()))?;
+            if held.is_some_and(|held| !held.has_profile(profile)) {
+                return Ok(None);
+            }
+            let mut set = LockSet::new();
+            set.profile(profile, RowMode::Share)
+                .blob(profile, self.sha, BlobMode::Shared)
+                .source(self.source, RowMode::Share);
+            Ok(Some((set, profile)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle("this Health Auto Export inbox changed profiles repeatedly during a push".into())
+    }
+}
+
+/// Remove this source's push bodies older than `PUSH_KEEP_DAYS`, under the push's locks
+/// ([`PushLocks`]). The rows go now; each file goes in a removal job (`blobs::queue_removal`) that runs
+/// once the push commits, in a transaction of its own: a rollback restores the rows, and must find
+/// their files, and this push holds a write claim of its own body, which may be the same bytes as an
+/// old one. A backup that copies the files meanwhile only delays the job. The job removes the copy of
+/// the profile the row was filed to (a row from before its inbox moved names the old profile; one with
+/// no profile, the inbox's now) once no row of that profile names the same bytes (another of its
+/// inboxes, a document of it), and the shared plain copy once no row at all does (another person's
+/// inbox, a held mail).
+///
+/// A removal whose unlink kept failing ends `dead`, and its job row is then the only record of a file
+/// no row names. Each push puts the profile's dead removals back in the queue, at most once a day each
+/// (`blobs::requeue_dead_upload_removals`), so the files go once the disk works again.
 async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, current: &str) -> Result<()> {
-    let gone: Vec<Option<String>> = sqlx::query_scalar(
+    let gone: Vec<(Option<uuid::Uuid>, Option<String>)> = sqlx::query_as(
         "delete from source_item where (source_id, external_id) in (select source_id, external_id \
          from source_item where source_id = $1 and external_id like 'push:%' and external_id <> $2 \
-         and seen_at < now() - make_interval(days => $3) limit $4) returning encode(blob_sha256, 'hex')",
+         and seen_at < now() - make_interval(days => $3) limit $4) \
+         returning profile_id, encode(blob_sha256, 'hex')",
     )
     .bind(source.id)
     .bind(current)
@@ -413,9 +490,12 @@ async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::U
     .bind(PRUNE_BATCH)
     .fetch_all(&mut *conn)
     .await?;
-    for sha in gone.into_iter().flatten() {
-        ownhealth_core::blobs::queue_removal(&mut *conn, source.household_id, profile, &sha).await?;
+    for (filed, sha) in gone {
+        let Some(sha) = sha else { continue };
+        let owner = filed.unwrap_or(profile);
+        ownhealth_core::blobs::queue_removal(&mut *conn, source.household_id, owner, &sha).await?;
     }
+    ownhealth_core::blobs::requeue_dead_upload_removals(&mut *conn, profile).await?;
     Ok(())
 }
 

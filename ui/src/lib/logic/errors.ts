@@ -48,6 +48,8 @@ const PATTERNS: [RegExp, string][] = [
 	[/^reference low is not lower/i, 'err_ref_order'],
 	[/^reference range could not be understood/i, 'err_ref_text'],
 	[/^the date is in the future/i, 'err_future_date'],
+	// a relative's condition that starts later in life than the relative has lived (core family.rs)
+	[/^conditions: onset_age \d+ is above the relative's age/i, 'err_onset_after_age'],
 	[/^the birth date is in the future/i, 'err_birth_future'],
 	[/^the birth date is before 1900/i, 'err_birth_old'],
 	[/^the country is two letters/i, 'err_country'],

@@ -1072,11 +1072,16 @@ pub async fn retract_document(
     // A ClinVar alert of this file moves to another current file of the person that shows the same
     // change; only an alert no other file stands for is dismissed below.
     ownhealth_genome::clinvar::hand_over_alerts(&mut *conn, document_id).await?;
-    let open: Vec<Uuid> =
-        sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open' order by id")
-            .bind(document_id)
-            .fetch_all(&mut *conn)
-            .await?;
+    // Only the items the plan locked with their decision locks (a failed job's item can name another
+    // profile than the document's). An item filed for the document after the locks waits for its row.
+    let planned: Vec<Uuid> = locked.dismissals().collect();
+    let open: Vec<Uuid> = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and status = 'open' and id = any($2) order by id",
+    )
+    .bind(document_id)
+    .bind(&planned)
+    .fetch_all(&mut *conn)
+    .await?;
     for item_id in open {
         ownhealth_core::review::dismiss(
             &mut *conn,

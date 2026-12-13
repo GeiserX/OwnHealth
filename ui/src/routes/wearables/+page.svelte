@@ -18,7 +18,7 @@
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
-	import { DEFAULT_DAYS, keepWindow, measurementDays, needsWindowRead, windowChoices, windowEntry, windowWordKey } from './scores';
+	import { chartDays, staleLatest, DEFAULT_DAYS, historyEntry, keepWindow, measurementDays, needsWindowRead, shownDayBeforeWindow, windowChoices, windowEntry, windowWordKey } from './scores';
 
 	// How each known metric draws, as in the mockup. Unknown metrics get a plain line.
 	// `max` and `minSpan` keep an axis honest: SpO2 never passes 100 %, and a 1 bpm change is not a cliff.
@@ -44,10 +44,13 @@
 	const w = new Loader<WearablesSummary>();
 	const cgm = new Loader<CgmSummary>();
 	let days = $state(DEFAULT_DAYS);
+	// the metrics whose chart shows the days up to their latest value, because the window has none
+	let upTo = $state<Record<string, boolean>>({});
 
 	function load() {
 		const slug = profile?.slug;
 		const lang = i18n.lang;
+		upTo = {};
 		if (slug) w.run(() => getWearables(slug, lang), slug);
 		if (slug) cgm.run(() => getCgmSummary(slug), slug);
 	}
@@ -88,6 +91,7 @@
 	});
 	// The days the measurement charts really show: a year opened by the scores is cut to the longest series.
 	const mDays = $derived(measurementDays(days, span));
+	const dayText = (day: string) => new Intl.DateTimeFormat(intlLocale(i18n.lang), { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(day));
 	// An HRV chart of fewer days than the summary read may have another best source (scores.ts
 	// needsWindowRead): one more summary read of those days, keyed so an older answer is never drawn.
 	const wv = new Loader<WearableMetric[]>();
@@ -118,12 +122,18 @@
 	}
 	$effect(loadWindow);
 	const win = $derived(winKey != null && requestedWinKey === winKey ? wv : null);
+	// The charts' newest measurement day when it is before the window on screen: then every chart is
+	// empty although the devices have data, and the page says where the data is. Read from the entries
+	// the charts draw (an HRV card may take another source from its window read), never while that read
+	// runs or failed. A day is a calendar date (YYYY-MM-DD), so it is formatted in UTC.
+	const oldDay = $derived(shownDayBeforeWindow(metrics, mDays, win));
 	const fmtDay = (d: string) => new Intl.DateTimeFormat(intlLocale(i18n.lang), { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(d));
 
 	function chart(m: WearableMetric) {
 		const look = LOOK[m.metric] ?? { color: C.accent };
 		const k = look.scale ?? 1;
-		const ser = m.series.slice(-mDays);
+		const older = !!upTo[m.metric];
+		const ser = chartDays(m.series, mDays, older);
 		const vals = ser.map((p) => (p.value == null ? null : +(p.value * k).toFixed(2)));
 		const nums = vals.filter((v): v is number => v != null);
 		if (!nums.length) return null;
@@ -136,7 +146,9 @@
 		// The average and the coverage of the days on screen; the server's 30-day average only for 30 days.
 		const st = sliceStats(ser.map((p) => p.value));
 		return {
-			avg: mDays === 30 && m.avg_30d != null ? m.avg_30d : st.avg,
+			avg: mDays === 30 && m.avg_30d != null && !older ? m.avg_30d : st.avg,
+			older,
+			last: ser.length ? ser[ser.length - 1].date : '',
 			coverage: st.coverage,
 			series: [{ vals, color: look.color, dots: !look.bars, sw: look.sw }],
 			yMin: lo,
@@ -180,8 +192,17 @@
 {:else if w.error}
 	<div class="card"><NotReady error={w.error} onretry={load} /></div>
 {:else if w.data && !w.data.metrics.length}
-	<div class="card"><div class="empty">{t('h1_w_none')}</div></div>
+	<div class="card">
+		<div class="empty">
+			{t('h1_w_none')}
+			<div class="p2row" style="justify-content:center;margin-top:10px">
+				<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
+				<a class="btn sm" href="/connections/wearables">{t('h1_w_connect')}</a>
+			</div>
+		</div>
+	</div>
 {:else if w.data}
+	{#if oldDay}<div class="banner" role="status">{tf('h1_w_old', { n: mDays, d: dayText(oldDay) })}</div>{/if}
 	<div class="devs">
 		{#each devices as d (d.source_id)}
 			<div class="dev">
@@ -202,7 +223,8 @@
 	<div class="wg">
 		{#each metrics as m0 (m0.metric)}
 			{@const card = windowEntry(m0, mDays, win)}
-			{@const m = card.data}
+			{@const hist = historyEntry(m0, mDays, win)}
+			{@const m = card.data ?? (hist && upTo[m0.metric] ? hist : null)}
 			{@const c = m && chart(m)}
 			<div class="card">
 				<h3>
@@ -217,6 +239,12 @@
 				{:else if card.loading}
 					<div class="empty">{t('loading')}</div>
 				{:else if c && m}
+					{#if c.older}
+						<div class="note" role="status" style="margin-bottom:6px">
+							{tf('h1_w_up_to', { n: mDays, date: c.last })}
+							<button class="btn sm" onclick={() => (upTo = { ...upTo, [m0.metric]: false })}>{t('h1_w_back_now')}</button>
+						</div>
+					{/if}
 					<TrendChart
 						series={c.series}
 						yMin={c.yMin}
@@ -228,7 +256,19 @@
 						label={tf('h1_chart_w', { label: m.label, avg: fmtVal(m, c.avg, c.k, c.unit), n: mDays })}
 					/>
 				{:else}
-					<div class="empty">{t('h1_nomark')}</div>
+					<!-- an empty window with older values says when the latest one was, and offers those days -->
+					{@const shown = m ?? hist}
+					{@const stale = shown ? staleLatest(shown.series, mDays) : null}
+					<div class="empty" role="status">
+						{#if stale}
+							{tf('h1_w_stale', { n: mDays, date: stale })}<br />
+							<button class="btn sm" style="margin-top:8px" onclick={() => (upTo = { ...upTo, [m0.metric]: true })}>{tf('h1_w_show_last', { n: mDays })}</button>
+						{:else if shown?.latest_date}
+							{tf('h1_w_stale_old', { n: mDays, date: shown.latest_date })}
+						{:else}
+							{t('h1_nomark')}
+						{/if}
+					</div>
 				{/if}
 				{#if m}
 					<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-top:2px">

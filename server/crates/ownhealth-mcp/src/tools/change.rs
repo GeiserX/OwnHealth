@@ -87,8 +87,10 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
         .map(|domain| (domain.kind, *domain))
         .collect();
     domains.insert("appointment", &super::care_plans::APPOINTMENT);
+    domains.insert("care_directive", &super::notes::CARE_DIRECTIVE);
     domains.insert("family_edge", &super::family_records::EDGE_DOMAIN);
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
+    domains.insert("note", &super::notes::NOTE);
     domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);
     RwLock::new(domains)
 });
@@ -139,7 +141,10 @@ fn input_schema() -> Value {
             "then": {"required": ["target", "reason"], "not": {"required": ["fields"]}}
         }),
     ]);
-    branches.extend(super::care_plans::ADD_REQUIRED.iter().map(|(kind, required)| {
+    let add_required = super::care_plans::ADD_REQUIRED
+        .iter()
+        .chain(&super::notes::ADD_REQUIRED);
+    branches.extend(add_required.map(|(kind, required)| {
         json!({
             "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
             "then": {"properties": {"fields": {"required": required}}}
@@ -185,7 +190,15 @@ fn input_schema() -> Value {
 pub static SPEC: super::ToolSpec = super::ToolSpec {
     name: "propose_change",
     title: "Propose a record change",
-    description: "Queue a new record, correction, or retraction for a person to review in OwnHealth.",
+    description: "Propose, for a person to review, a new record (op add), a correction (op correct) or a \
+retraction (op retract) of a condition, medication, allergy, immunization, procedure, visit, observation, \
+appointment, supplement plan or family history entry. A correction or retraction names the target's id \
+and version from list_records (or, for an observation, from search_observations; for a family_member, \
+from get_family_history view members; for a family_edge, from get_family_history view pedigree). fields follow the \
+record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a \
+repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it \
+in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off \
+a document page, notes and genome finding statuses go through propose.",
     input_schema,
     any_scope: &[
         "read:summary",
@@ -255,6 +268,14 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     if let Some(reason) = &mut draft.reason {
         *reason = reason.trim().to_string();
     }
+    // one LOINC form in the receipt, the review card and the record: `8480-6`
+    if draft.record_kind == "observation"
+        && let Some(fields) = draft.fields.as_mut()
+        && let Some(given) = fields.get("loinc").and_then(Value::as_str)
+    {
+        let code = v2::loinc(given).ok_or_else(|| v2::bad_input_at("fields.loinc", "is not a LOINC code", None))?;
+        fields.insert("loinc".into(), Value::String(code));
+    }
     draft.based_on.sort_unstable();
     let domain = domain(&draft.record_kind).ok_or_else(v2::bad_input)?;
     let token_id = call.principal.token_id.ok_or_else(v2::scope_missing)?;
@@ -266,7 +287,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         .await
         .map_err(changed_grant)?;
     if !permission.has("write:propose") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(&permission, &["write:propose"]).into());
     }
     let context = ChangeContext {
         principal: &principal,
@@ -313,7 +334,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     } = (domain.prepare)(&mut *call.conn, &context, draft).await?;
     let based_on = change.draft.based_on.clone();
     let mut payload = serde_json::to_value(&change).map_err(ownhealth_core::Error::from)?;
-    if care_plan_link_recheck(&change) && !permission.may_read_sensitive(&change.category) {
+    if hidden_link_recheck(&change) && !permission.may_read_sensitive(&change.category) {
         payload["allow_hidden_link_review"] = json!(true);
     }
     if !sources.is_empty() {
@@ -392,6 +413,8 @@ fn answer(data: Value, queued: bool) -> ToolResult<super::Answer> {
     };
     let id = map.get("proposal_id").and_then(Value::as_str).map(str::to_owned);
     let mut answer = super::Answer::new(map);
+    // the same words propose answers with: a change waits for a person in the review queue
+    answer.limitations = vec![json!(super::propose::LIMITATION)];
     answer.prune = false;
     answer.counters.proposals = i64::from(queued);
     answer.audit_resources = id.map(|id| ("proposal", vec![id]));
@@ -503,8 +526,14 @@ pub(super) async fn sources_require_sensitive_review(
         .is_empty())
 }
 
-fn care_plan_link_recheck(change: &McpChange) -> bool {
-    matches!(change.draft.record_kind.as_str(), "appointment" | "supplement_plan") && change.sensitive && !change.manage
+/// A change made sensitive by a link or citation its proposer cannot see: a care plan's linked
+/// record, or a note's kept citations and appointment. Its proposer keeps the right to have it applied.
+fn hidden_link_recheck(change: &McpChange) -> bool {
+    matches!(
+        change.draft.record_kind.as_str(),
+        "appointment" | "supplement_plan" | "note"
+    ) && change.sensitive
+        && !change.manage
 }
 
 async fn required_document_opens(
@@ -626,11 +655,11 @@ pub async fn accept_queued(
         .map_err(changed_grant)?;
     // The domain rechecks the target and any supplied link. A previously hidden link can
     // require sensitive review even when the proposer had no sensitive access to lose.
-    let recheck_care_plan = care_plan_link_recheck(&change)
+    let recheck_hidden_link = hidden_link_recheck(&change)
         && item.payload["allow_hidden_link_review"].as_bool() == Some(true)
         && proposer_permission.has(&change.category);
     if !proposer_permission.has("write:propose")
-        || (!recheck_care_plan && !shows_mcp_change(&item, &proposer_permission))
+        || (!recheck_hidden_link && !shows_mcp_change(&item, &proposer_permission))
     {
         return Err(v2::scope_missing().into());
     }

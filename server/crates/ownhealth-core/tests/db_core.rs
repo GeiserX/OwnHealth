@@ -678,14 +678,20 @@ fn a_reviewed_patch_validates_the_merge_and_preserves_legacy_fields() -> R {
         "profile_id": p, "vaccine": "Synthetic vaccine", "dose_number": 0,
         "lot": "sample-A", "sensitivity": ["reproductive"],
     }));
-    let patch = object(json!({"lot": null, "occurred": "2024-02-29"}));
+    // A corrected version cannot carry the invalid legacy number, even by omission.
+    for patch in [json!({"lot": null}), json!({"dose_number": 0})] {
+        assert!(prepare_record_patch("immunization", p, Some(&old), &object(patch)).is_err());
+    }
+    let patch = object(json!({"lot": null, "occurred": "2024-02-29", "dose_number": null}));
     let RecordIn::Immunization(corrected) = prepare_record_patch("immunization", p, Some(&old), &patch)? else {
         panic!("expected immunization");
     };
     assert_eq!(corrected.vaccine, "Synthetic vaccine");
-    assert_eq!(corrected.dose_number, Some(0));
+    assert_eq!(corrected.dose_number, None);
     assert_eq!(corrected.lot, None);
     assert_eq!(corrected.common.sensitivity, ["reproductive"]);
+    let mut old = old;
+    old.insert("dose_number".into(), json!(1));
     for patch in [
         json!({"dose_number": 100}),
         json!({"status": "current"}),
@@ -1250,7 +1256,6 @@ async fn observation_timing_distinguishes_date_only_exact_and_unspecified() -> R
 async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() -> R {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};
-    use ownhealth_core::notes::{NoteIn, add_note};
     use ownhealth_core::provenance::create_src;
 
     let db = TestDb::empty().await?;
@@ -1298,20 +1303,32 @@ async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() 
     )
     .await?;
     let unlinked_id = create_src(&mut tx, &unlinked).await?;
-    let perm = effective_permission(&mut tx, &session(&f, "alex"), profile).await?;
-    let input: NoteIn = serde_json::from_value(json!({
-        "profile_id": profile, "kind": "note", "body": "Synthetic note",
-        "quotes": [{"src_id": linked_id, "page_no": 1, "quoted_text": "Synthetic excerpt"}]
-    }))?;
-    add_note(
+    // The note is written as the 1380 schema stores it: today's note code writes later columns.
+    let note_src = create_src(
         &mut tx,
-        &blobs,
-        &perm,
-        &input,
-        &SrcRef::New(SrcIn::manual(Some(user))),
-        None,
-        false,
+        &SrcIn {
+            profile_id: Some(profile),
+            ..SrcIn::manual(Some(user))
+        },
     )
+    .await?;
+    let note_id: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, author_id, body, src_id) \
+         values ($1, 'note', 'person', $2, 'Synthetic note', $3) returning id",
+    )
+    .bind(profile)
+    .bind(user)
+    .bind(&note_src)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, document_id, page_no, quoted_text) \
+         values ($1, 0, $2, $3, 1, 'Synthetic excerpt')",
+    )
+    .bind(note_id)
+    .bind(&linked_id)
+    .bind(doc.id)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("delete from document where id = $1")
         .bind(doc.id)
@@ -1471,7 +1488,16 @@ async fn a_note_locks_the_documents_it_quotes_in_id_order() -> R {
         ]
     }))?;
     let src = SrcRef::New(SrcIn::manual(Some(user)));
-    let adding = add_note(&mut note, &blobs, &perm, &input, &src, None, false);
+    let adding = add_note(
+        &mut note,
+        &blobs,
+        &perm,
+        &ownhealth_core::testing::OpensEverySource,
+        &input,
+        &src,
+        None,
+        false,
+    );
     let probe = async {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -1503,8 +1529,20 @@ async fn a_note_locks_the_documents_it_quotes_in_id_order() -> R {
     let (added, probed) = tokio::join!(adding, probe);
     let second_free = probed?;
     added?;
+    // once the note holds the first document, it takes the second too, before it commits
+    let mut writer = db.pool.begin().await?;
+    let second_held = sqlx::query("select 1 from document where id = $1 for no key update nowait")
+        .bind(*second)
+        .execute(&mut *writer)
+        .await;
+    writer.rollback().await?;
     note.rollback().await?;
     second_free.map_err(|e| anyhow::anyhow!("the note held the second document while it waited for the first: {e}"))?;
+    let error = second_held
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the note did not lock the second document"))?;
+    let code = error.as_database_error().and_then(|e| e.code()).map(|c| c.into_owned());
+    assert_eq!(code.as_deref(), Some("55P03"), "{error:?}");
     Ok(())
 }
 
@@ -1596,7 +1634,7 @@ async fn a_report_filed_after_its_study_row_never_waits_for_its_file() -> R {
     let mut upload = db.pool.begin().await?;
     LockSet::new()
         .blob(profile, &sha, BlobMode::Exclusive)
-        .acquire(&mut upload)
+        .acquire_unplanned(&mut upload)
         .await?;
     let mut filing = db.pool.begin().await?;
     let doc = NewDocument::upload(f.household_id, Some(profile), &sha, "application/pdf", 10);

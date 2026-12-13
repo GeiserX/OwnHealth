@@ -1211,6 +1211,24 @@ pub async fn queue_removal_at(
     Ok(())
 }
 
+/// Put `profile`'s dead [`REMOVE_UPLOAD_JOB`]s back in the queue, each at most once a day. A removal
+/// whose unlink kept failing (a disk fault) ends `dead` with a `job_failed` review item, and its job row
+/// is then the only record of a file no row names any more: without this the file would stay once the
+/// disk works again. The removal reads the holders again before it unlinks, so a file that a row holds
+/// by then stays. Answers how many went back.
+pub async fn requeue_dead_upload_removals(conn: &mut sqlx::PgConnection, profile: Uuid) -> crate::Result<u64> {
+    Ok(sqlx::query(
+        "update job set state = 'queued', attempts = 0, run_after = now(), finished_at = null, \
+         locked_by = null, locked_until = null where kind = $1 and state = 'dead' \
+         and payload->>'profile_id' = $2 and finished_at < now() - interval '1 day'",
+    )
+    .bind(REMOVE_UPLOAD_JOB)
+    .bind(profile.to_string())
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Queue the removal of each of `profile`'s copies that a request landed under its claim when the
 /// request's transaction did not commit: a file rejected after it landed (an upload refused as a whole),
 /// a rollback, a failed commit. No row names them, so nothing else would remove them before the profile

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { appForm } from '#lib/actions/appForm';
 	// The check-a-drug box of the Medications screen (mockup #drug-check): gene × drug from OwnGenome
 	// findings, phenoconversion by current medicines, relevant labs and allergies, with CPIC guidance
 	// quoted verbatim, and DPWG text from the genome file beside it. Quotes, never advice. The drug
@@ -20,6 +21,8 @@
 	import { statusParts } from '#lib/logic/manual_entry';
 	import { currentProfile } from '#lib/state/app.svelte';
 
+	// `refresh` counts the changes to the medicines on the page: each one asks the check again.
+	let { refresh = 0 }: { refresh?: number } = $props();
 	const prof = $derived(currentProfile());
 	const drug = $derived(page.url.searchParams.get('drug') ?? '');
 	let query = $state('');
@@ -32,9 +35,10 @@
 	$effect(() => {
 		const slug = prof?.slug;
 		const d = drug.trim();
+		const n = refresh;
 		void i18n.lang;
 		if (!slug || !d) return;
-		check.run(() => getDrugCheckView(slug, d, i18n.lang), `${slug}/${d}`);
+		check.run(() => getDrugCheckView(slug, d, i18n.lang), `${slug}/${d}/${n}`);
 	});
 	$effect(() => {
 		const slug = prof?.slug;
@@ -49,6 +53,13 @@
 	}
 	const c = $derived(drug ? check.data : null);
 	const unknown = $derived(check.error instanceof ApiError && check.error.code === 'drug_unknown');
+	// what the table covers and the close names it knows, from the answer's detail
+	const unknownHelp = $derived.by(() => {
+		const d = unknown ? (check.error as ApiError).detail : {};
+		const n = typeof d.drug_count === 'number' ? d.drug_count : null;
+		const near = Array.isArray(d.suggestions) ? d.suggestions.filter((x): x is string => typeof x === 'string') : [];
+		return { n, near };
+	});
 	const relTone = (r: string): 'watch' | 'info' | 'stale' => (r.startsWith('inhibitor') || r.startsWith('inducer') ? 'watch' : r === 'same_drug' ? 'info' : 'stale');
 	const EXAMPLES = ['clopidogrel', 'codeine', 'warfarin', 'simvastatin'];
 	// The answer names a lab value by its date; the chip opens the source, which shows the lab and page.
@@ -67,7 +78,7 @@
 </script>
 
 <h2 class="medh" id="check">{t('med_check')}</h2>
-<form class="search big" role="search" onsubmit={submit}>
+<form use:appForm class="search big" role="search" onsubmit={submit}>
 	<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9aa3b2" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
 	<input bind:value={query} placeholder={t('i2_drug_ph_in')} aria-label={t('i2_drug_ph_in')} autocomplete="off" />
 	{#if c}
@@ -81,12 +92,24 @@
 		<div class="empty">
 			{t('i2_drug_empty')}
 			<div class="p2row" style="justify-content:center;margin-top:8px">
-				{#each EXAMPLES as ex (ex)}<a class="chip" href="?drug={ex}">{ex}</a>{/each}
+				<!-- the drug's name in the reader's language; the link asks for the table's own name -->
+				{#each EXAMPLES as ex (ex)}<a class="chip" href="?drug={ex}">{t('dc_ex_' + ex)}</a>{/each}
 			</div>
 		</div>
 	</div>
 {:else if unknown}
-	<div class="card"><div class="empty">{tf('i2_drug_unknown', { drug })}</div></div>
+	<div class="card">
+		<div class="empty">
+			<div>{tf('i2_drug_unknown', { drug })}</div>
+			{#if unknownHelp.n != null}<div class="muted" style="margin-top:6px;font-size:12.5px">{tf('i2_drug_covers', { n: unknownHelp.n })}</div>{/if}
+			{#if unknownHelp.near.length}
+				<div class="p2row" style="justify-content:center;margin-top:8px">
+					<span class="muted" style="font-size:12.5px">{t('i2_drug_near')}</span>
+					{#each unknownHelp.near as ex (ex)}<a class="chip" href="?drug={encodeURIComponent(ex)}">{ex}</a>{/each}
+				</div>
+			{/if}
+		</div>
+	</div>
 {:else if check.error}
 	<div class="card"><NotReady error={check.error} /></div>
 {:else if check.loading && !c}
@@ -227,7 +250,8 @@
 <div class="disc">
 	<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#3cbadd" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 8v.5M12 11v5" /></svg>
 	<div style="flex:1 1 300px"><b>{t('i2_disc_b')}</b> {t('i2_disc')}</div>
-	{#if drug && prof}<span class="mono mcp-snip" style="margin-left:auto;font-size:11px;color:var(--muted)">MCP: check_drug(profile="{prof.slug}", drug="{drug}")</span>{/if}
+	<!-- The same check for an agent, folded: most readers have no use for it. -->
+	{#if drug && prof}<details class="mcp-snip"><summary>{t('dc_for_agents')}</summary><span class="mono">MCP: check_drug(profile="{prof.slug}", drug="{drug}")</span></details>{/if}
 </div>
 
 <style>
@@ -257,7 +281,16 @@
 		border-top: 0;
 	}
 	.mcp-snip {
-		white-space: nowrap;
+		margin-left: auto;
+		font-size: 11px;
+		color: var(--muted);
+	}
+	.mcp-snip summary {
+		cursor: pointer;
+	}
+	.mcp-snip .mono {
+		font-size: 11px;
+		overflow-wrap: anywhere;
 	}
 	.dpwg {
 		margin-top: 10px;
@@ -277,7 +310,7 @@
 		}
 		.mcp-snip {
 			flex-basis: 100%;
-			margin-left: 0 !important;
+			margin-left: 0;
 		}
 	}
 	@media (max-width: 760px) {
@@ -292,10 +325,6 @@
 		.search.big input {
 			flex: 1 1 60%;
 			min-width: 0;
-		}
-		.mcp-snip {
-			white-space: normal;
-			overflow-wrap: anywhere;
 		}
 	}
 </style>

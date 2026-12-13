@@ -32,7 +32,7 @@ use ownhealth_core::access::get_profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::lock_set::{LockSet, RowMode};
+use ownhealth_core::lock_set::{RowMode, lock_document};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
 use ownhealth_core::review_locks;
 use ownhealth_core::{Error, Result};
@@ -214,8 +214,9 @@ pub(crate) struct ParsedExport {
     metrics: BTreeSet<String>,
     info: ReadInfo,
     entries: Vec<Entry>,
-    /// ECG members spooled to `ecg_file` as (name, offset, length), read back one at a time after the
-    /// clinical entries are dropped, so both never sit in memory together.
+    /// ECG members spooled to `ecg_file` as (name, offset, length, SHA-256 hex taken while staging, as
+    /// the blob store names the file), read back one at a time after the clinical entries are dropped,
+    /// so both never sit in memory together.
     ecgs: Vec<SpooledEcg>,
     ecg_file: TempFile,
     clinical_count: usize,
@@ -265,12 +266,13 @@ fn spool_io(error: std::io::Error) -> Error {
     }
 }
 
-/// An ECG member's name, offset and length in the spool.
-type SpooledEcg = (String, u64, usize);
+/// An ECG member's name, offset and length in the spool, and its SHA-256 hex.
+type SpooledEcg = (String, u64, usize, String);
 
 /// Copy the ECG members into a locked private spool, one member in memory at a time, under the same
 /// size caps as [`read_members`].
 fn spool_ecgs(path: &Path, names: &[String], spool: &TempFile) -> Result<(Vec<SpooledEcg>, File)> {
+    use sha2::Digest as _;
     let mut out = ownhealth_core::blobs::create_locked_private(spool.path())?;
     let dir = File::open(
         spool
@@ -296,7 +298,12 @@ fn spool_ecgs(path: &Path, names: &[String], spool: &TempFile) -> Result<(Vec<Sp
         }
         left -= n;
         write_sample_batch(&mut out, &dir, &data)?;
-        spooled.push((name.clone(), offset, data.len()));
+        spooled.push((
+            name.clone(),
+            offset,
+            data.len(),
+            hex::encode(sha2::Sha256::digest(&data)),
+        ));
         offset += n;
     }
     Ok((spooled, out))
@@ -439,10 +446,9 @@ pub(crate) async fn import_apple_health_for_profile(
     if let Some(done) = flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
         if queued_profile.is_some() {
             ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
-            LockSet::new()
-                .document(document_id, RowMode::Update)
-                .acquire(&mut *conn)
-                .await?;
+            if !lock_document(&mut *conn, document_id, RowMode::Update).await?.taken() {
+                return Ok(not_assigned_or_retracted(document_id));
+            }
             let current: Option<Value> = sqlx::query_scalar(
                 "select flags from document where id = $1 and profile_id = $2 and status = 'active'",
             )
@@ -490,7 +496,8 @@ pub(crate) async fn import_apple_health_parsed(
     locked_profile_id: Uuid,
     mut parsed: ParsedExport,
 ) -> Result<ImportSummary> {
-    let ecg_files = ecg_hashes(&parsed).await?;
+    // the digests taken while staging: no read of the spool while the profile is locked
+    let ecg_files: Vec<String> = parsed.ecgs.iter().map(|(_, _, _, sha)| sha.clone()).collect();
     if !review_locks::lock_export_with_files(&mut *conn, document_id, locked_profile_id, &ecg_files).await? {
         return Ok(not_assigned_or_retracted(document_id));
     }
@@ -577,7 +584,7 @@ pub(crate) async fn import_apple_health_parsed(
     if !parsed.ecgs.is_empty() {
         use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
         let mut spool = tokio::fs::File::open(parsed.ecg_file.path()).await?;
-        for (name, offset, len) in &parsed.ecgs {
+        for (name, offset, len, _) in &parsed.ecgs {
             let mut data = vec![0; *len];
             spool.seek(std::io::SeekFrom::Start(*offset)).await?;
             spool.read_exact(&mut data).await?;
@@ -705,24 +712,6 @@ async fn commit_samples(conn: &mut PgConnection, profile_id: Uuid, document_id: 
 }
 
 // ---------------------------------------------------------- clinical, ECG ----
-
-/// The SHA-256 of each spooled ECG CSV, as the blob store names the file `store_ecg` puts.
-async fn ecg_hashes(parsed: &ParsedExport) -> Result<Vec<String>> {
-    use sha2::Digest as _;
-    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
-    if parsed.ecgs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut spool = tokio::fs::File::open(parsed.ecg_file.path()).await?;
-    let mut hashes = Vec::with_capacity(parsed.ecgs.len());
-    for (_, offset, len) in &parsed.ecgs {
-        let mut data = vec![0; *len];
-        spool.seek(std::io::SeekFrom::Start(*offset)).await?;
-        spool.read_exact(&mut data).await?;
-        hashes.push(hex::encode(sha2::Sha256::digest(&data)));
-    }
-    Ok(hashes)
-}
 
 /// One ECG CSV as its own document, owned by the export that brought it (`flags.parent_document`),
 /// so retracting or moving the export takes it along. An ECG document that already existed on its
