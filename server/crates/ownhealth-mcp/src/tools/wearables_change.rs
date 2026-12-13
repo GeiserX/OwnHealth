@@ -133,8 +133,13 @@ fn apply<'a>(
     Box::pin(async move {
         let draft = &change.draft;
         let (day, derivation) = available(conn, ctx.reviewer_permission, draft, Reader::WearablesPage).await?;
+        // The review locked the change's documents before its item (`lock_mcp_change_documents`), so
+        // the series' file must be one of them; it is read again under that lock.
+        if !change.required_documents.contains(&derivation.document_id) {
+            return Err(dw::unavailable().into());
+        }
         let active: Option<Uuid> = sqlx::query_scalar(
-            "select id from document where id = $1 and profile_id = $2 and status = 'active' for share",
+            "select id from document where id = $1 and profile_id = $2 and status = 'active'",
         )
         .bind(derivation.document_id)
         .bind(ctx.reviewer_permission.profile.id)

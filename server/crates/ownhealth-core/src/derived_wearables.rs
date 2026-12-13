@@ -393,7 +393,7 @@ pub async fn save(
                  and d.blob_sha256 = decode($8, 'hex')
          from wearable_derivation w join document d on d.id = w.document_id
          where w.profile_id = $1 and w.source_id = $2 and w.method_key = $3 and w.method_version = $4
-         and w.config_digest is not distinct from $5 and w.timezone = $6 and w.boundary = $7 for share of d",
+         and w.config_digest is not distinct from $5 and w.timezone = $6 and w.boundary = $7",
     )
     .bind(pid)
     .bind(source_id)
@@ -406,8 +406,21 @@ pub async fn save(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some((id, document, same)) = prior {
-        if same && crate::documents::file_opens(conn, perm, document).await? {
-            return Ok(id);
+        // The same file again: lock its document in the review lock order (an approval already holds
+        // it as the upload's duplicate) and read it again under that lock before answering the series.
+        if same && crate::lock_set::lock_document(conn, document, crate::lock_set::RowMode::Share).await?.taken() {
+            let still: Option<bool> = sqlx::query_scalar(
+                "select profile_id is not distinct from $1 and status = 'active' and blob_sha256 = decode($2, 'hex')
+                 from document where id = $3",
+            )
+            .bind(pid)
+            .bind(&preview.checksum)
+            .bind(document)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if still == Some(true) && crate::documents::file_opens(conn, perm, document).await? {
+                return Ok(id);
+            }
         }
         return Err(Error::Review(
             "This source and method already identify a series. Correct a day or use a distinct series identifier."
