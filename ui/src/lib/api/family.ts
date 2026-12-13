@@ -24,8 +24,11 @@ export interface FamilyMember {
 	name: string | null;
 	sex_at_birth: Sex | null;
 	born_year: number | null;
+	/** YYYY, YYYY-MM or YYYY-MM-DD, as stored (an imported file may give a full date). */
+	born_date?: string | null;
 	deceased: boolean;
 	death_age: number | null;
+	death_date?: string | null;
 	conditions: FamilyCondition[];
 	sensitivity: string[];
 	linked: boolean;

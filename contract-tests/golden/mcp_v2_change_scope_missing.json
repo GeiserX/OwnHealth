@@ -1,5 +1,11 @@
 {
   "code": "string",
   "fix": "string",
-  "message": "string"
+  "message": "string",
+  "missing": {
+    "[]": "string"
+  },
+  "needs": {
+    "[]": "string"
+  }
 }

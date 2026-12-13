@@ -181,16 +181,16 @@ async fn catalogue_excludes_genome_originals_and_facets_with_genome_scopes() -> 
 #[tokio::test]
 async fn minimal_catalogue_cursor_hides_the_row_key() -> R {
     let w = world().await?;
-    let mcp = w
-        .connect(
-            &w.token(Tok {
-                scopes: scopes(&["read:records"]),
-                identity_mode: "minimal",
-                ..Tok::default()
-            })
-            .await?,
-        )
+    let token = w
+        .token(Tok {
+            scopes: scopes(&["read:records"]),
+            identity_mode: "minimal",
+            ..Tok::default()
+        })
         .await?;
+    let mcp = w.connect(&token).await?;
+    // minimal mode names a profile by its handle only
+    let alex = w.handle(&token, "alex").await?;
     let mut ids = Vec::new();
     for name in ["Synthetic cursor one", "Synthetic cursor two"] {
         ids.push(document(&w, "alex", name, "other", json!({})).await?);
@@ -199,7 +199,7 @@ async fn minimal_catalogue_cursor_hides_the_row_key() -> R {
         .bind(&ids)
         .execute(&w.db.pool)
         .await?;
-    let args = json!({"profile": "alex", "doc_type": "other", "limit": 1});
+    let args = json!({"profile": alex, "doc_type": "other", "limit": 1});
     let first = mcp.call_tool("list_documents", args.clone()).await?.ok();
     let cursor = first["next_cursor"].as_str().context("minimal catalogue cursor")?;
     let decoded = URL_SAFE_NO_PAD.decode(cursor)?;

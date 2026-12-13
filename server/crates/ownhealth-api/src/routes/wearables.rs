@@ -228,7 +228,18 @@ fn sub_days(d: NaiveDate, n: u64) -> Option<NaiveDate> {
     d.checked_sub_days(Days::new(n)).filter(|x| *x >= year_one)
 }
 
+/// The summary's mean always ends on the as-of day, independent of the chart window.
+const MEAN_DAYS: u64 = 30;
+
 /// Every metric of the profile: a daily series over `days`, the newest value and the 30-day mean.
+///
+/// - `avg_30d` is the mean of the days with a value among the 30 days ending on the as-of day, whatever
+///   `days` is; `avg_30d_days` says how many days it averages.
+/// - Each series day names the source it comes from (`source_id`, `device`); `sources` lists the sources
+///   of the days on screen with their day counts, and `source` is the one device when every shown day
+///   comes from one, else null. A source without a device name (a phone inbox) is named by its provider.
+/// - A metric with values only before the window is still listed, with an empty series and its
+///   `latest`/`latest_date`, so the page can say when the last value was instead of "no data".
 async fn summary(
     State(rt): State<Runtime>,
     caller: Caller,
@@ -242,66 +253,104 @@ async fn summary(
     let perm = caller.require(&mut tx, &p, Some("read:wearables"), None).await?;
     let end = as_of.unwrap_or_else(|| Utc::now().date_naive());
     let start = sub_days(end, days - 1).ok_or_else(|| bad_input("The window reaches before year 1."))?;
+    let mean_start = sub_days(end, MEAN_DAYS - 1).unwrap_or_else(|| NaiveDate::from_ymd_opt(1, 1, 1).unwrap_or(start));
     let (since, until) = (w::day_start(start), w::day_start(end));
     let mut present = w::metrics_present(&mut tx, perm.profile.id).await?;
     present.sort_by_key(|m| order_key(m));
+    let names = source_names(&mut tx, perm.profile.id).await?;
     let mut out: Vec<Value> = Vec::new();
     for metric in &present {
         let info = w::metric(metric);
+        // A per-day choice can serve both reads. HRV chooses one source for the entire range, so
+        // widening its chart to compute the mean could hide the only device with data this week.
+        let separate_mean = w::one_source(metric) && start != mean_start;
+        let read_from = if separate_mean { start } else { start.min(mean_start) };
         let found = w::points_and_left_out(
             &mut tx,
             perm.profile.id,
             metric,
-            since,
+            w::day_start(read_from),
             until,
             "day",
             Reader::WearablesPage,
         )
         .await?;
         let note = w::left_out_note(&found, lang);
-        let pts: Vec<Point> = found.points;
-        // dict keyed by date: a later point of the same day replaces the earlier one in place
-        let mut points: BTreeMap<NaiveDate, Point> = BTreeMap::new();
-        let mut order: Vec<NaiveDate> = Vec::new();
-        for pt in pts {
-            let d = pt.t.date_naive();
-            if points.insert(d, pt).is_none() {
-                order.push(d);
-            }
-        }
-        let Some(newest_date) = points.keys().max().copied() else {
+        let last30: Vec<f64> = if separate_mean {
+            w::points_and_left_out(
+                &mut tx,
+                perm.profile.id,
+                metric,
+                w::day_start(mean_start),
+                until,
+                "day",
+                Reader::WearablesPage,
+            )
+            .await?
+            .points
+            .into_iter()
+            .filter_map(|p| p.value)
+            .collect()
+        } else {
+            found
+                .points
+                .iter()
+                .filter(|p| p.t.date_naive() >= mean_start)
+                .filter_map(|p| p.value)
+                .collect()
+        };
+        let shown: BTreeMap<NaiveDate, Point> = found
+            .points
+            .into_iter()
+            .filter(|p| p.t >= since)
+            .map(|p| (p.t.date_naive(), p))
+            .collect();
+        let newest = match shown.last_key_value() {
+            Some((_, p)) => Some(p.clone()),
+            None => latest_before(&mut tx, perm.profile.id, metric, start).await?,
+        };
+        let Some(newest) = newest else {
             continue;
         };
         let mut series = Vec::with_capacity(usize::try_from(days).unwrap_or_default());
         for i in 0..days {
             let d = start.checked_add_days(Days::new(i)).unwrap_or(start);
-            let pt = points.get(&d);
+            let pt = shown.get(&d);
             series.push(json!({
                 "date": py_date(&d),
                 "value": pt.map_or(Value::Null, |p| r(p.value, metric)),
                 "min": pt.map_or(Value::Null, |p| r(p.min, metric)),
                 "max": pt.map_or(Value::Null, |p| r(p.max, metric)),
+                "source_id": pt.map_or(Value::Null, |p| json!(p.source_id)),
+                "device": pt.map_or(Value::Null, |p| json!(names.get(&p.source_id).cloned().or_else(|| p.device.clone()))),
             }));
         }
-        let cutoff = sub_days(end, 30);
-        let last30: Vec<f64> = order
+        let coverage: f64 = shown.values().map(|p| p.coverage).sum();
+        let mut by_source: BTreeMap<i16, i64> = BTreeMap::new();
+        for p in shown.values() {
+            *by_source.entry(p.source_id).or_default() += 1;
+        }
+        let name = |id: i16| names.get(&id).cloned();
+        let sources: Vec<Value> = by_source
             .iter()
-            .filter(|d| cutoff.is_none_or(|c| **d > c))
-            .filter_map(|d| points.get(d).and_then(|p| p.value))
+            .map(|(id, n)| json!({"source_id": id, "device": name(*id), "days": n}))
             .collect();
-        let newest = points.get(&newest_date);
-        let coverage: f64 = order.iter().filter_map(|d| points.get(d)).map(|p| p.coverage).sum();
+        let one = (by_source.len() == 1)
+            .then(|| by_source.keys().next().copied())
+            .flatten();
         let mut entry = json!({
             "metric": metric,
             "label": label(&info, lang),
             "unit": info.unit,
             "agg": info.agg,
-            "latest": r(newest.and_then(|p| p.value), metric),
-            "latest_date": py_date(&newest_date),
+            "latest": r(newest.value, metric),
+            "latest_date": py_date(&newest.t.date_naive()),
             "avg_30d": if last30.is_empty() { Value::Null } else { r(Some(last30.iter().sum::<f64>() / last30.len() as f64), metric) },
+            "avg_30d_days": last30.len(),
             "series": series,
             "coverage_pct": py_round(100.0 * coverage / days as f64, 1),
-            "source": newest.and_then(|p| p.device.clone()),
+            "source": one.and_then(name),
+            "sources": sources,
         });
         // only when an HRV vendor was left out, as on the one-metric series
         if let Some(note) = note {
@@ -317,6 +366,42 @@ async fn summary(
     let devices = w::devices(&mut tx, perm.profile.id, since, until).await?;
     tx.commit().await?;
     Ok(Json(json!({"metrics": out, "devices": devices})))
+}
+
+/// What the page calls each source of the profile: its device name, or for a source without one (a
+/// phone inbox brings every device of the phone through one source) its provider.
+async fn source_names(conn: &mut PgConnection, profile_id: uuid::Uuid) -> Result<BTreeMap<i16, String>, ApiError> {
+    let rows: Vec<(i16, String, Option<String>)> =
+        sqlx::query_as("select id, provider, device from wearable_source where profile_id = $1")
+            .bind(profile_id)
+            .fetch_all(conn)
+            .await
+            .map_err(ownhealth_core::Error::from)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, provider, device)| (id, device.filter(|d| !d.trim().is_empty()).unwrap_or(provider)))
+        .collect())
+}
+
+/// The newest day value of `metric` before `start`, with the page's source rule, or None.
+async fn latest_before(
+    conn: &mut PgConnection,
+    profile_id: uuid::Uuid,
+    metric: &str,
+    start: NaiveDate,
+) -> Result<Option<Point>, ApiError> {
+    let day: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+        "select max(t) from wearable_rollup where profile_id = $1 and metric = $2 and bucket = 'day' and t < $3",
+    )
+    .bind(profile_id)
+    .bind(metric)
+    .bind(w::day_start(start))
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(ownhealth_core::Error::from)?;
+    let Some(day) = day else { return Ok(None) };
+    let found = w::points_and_left_out(conn, profile_id, metric, day, day, "day", Reader::WearablesPage).await?;
+    Ok(found.points.into_iter().last())
 }
 
 /// One metric: every bucket with data from the best source for it (hour buckets up to 14 days). An
