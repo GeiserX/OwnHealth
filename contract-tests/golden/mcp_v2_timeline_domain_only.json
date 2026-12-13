@@ -8,10 +8,31 @@
     "events": {
       "[]": {
         "date": "date",
-        "id": "uuid",
-        "kind": "=lab",
+        "id": {
+          "|": [
+            "string",
+            "uuid"
+          ]
+        },
+        "kind": {
+          "|": [
+            "=document",
+            "=lab"
+          ]
+        },
         "label": "string",
-        "src": "src_id"
+        "record_id": {
+          "|": [
+            "absent",
+            "string"
+          ]
+        },
+        "src": {
+          "|": [
+            "absent",
+            "src_id"
+          ]
+        }
       }
     }
   },
