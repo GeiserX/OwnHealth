@@ -1906,7 +1906,11 @@ async fn cr3_a_legacy_emergency_grant_cannot_download_the_cycle_history() -> R {
     .bind(a.family.profile("lucia"))
     .execute(&a.rt.pool)
     .await?;
-    assert_eq!(changed.rows_affected(), 1, "Sam's guardian grant on Lucía is now an emergency grant");
+    assert_eq!(
+        changed.rows_affected(),
+        1,
+        "Sam's guardian grant on Lucía is now an emergency grant"
+    );
     let (s, bytes, _) = raw(&a, "sam", Method::GET, "/profiles/lucia/cycle/export", None).await?;
     assert_eq!(s, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&bytes));
     Ok(())
