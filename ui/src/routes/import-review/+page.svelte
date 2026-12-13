@@ -4,7 +4,7 @@
 	import '#lib/components/pages2/pages2.css';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import {
 		acceptReview,
 		getImportReview,
@@ -46,6 +46,7 @@
 	import { changeRows, storedValuesUnknown } from '#lib/logic/mcp_change';
 	import { proposalTitle, type FamilyProposal } from '#lib/logic/gedcom';
 	import { focusOrder } from '#lib/logic/imaging';
+	import { lookupLinked, openingPage, revealRow } from '#lib/logic/review_link';
 	import FitResult from '#lib/components/pages2/FitResult.svelte';
 	import GarminResult from '#lib/components/pages2/GarminResult.svelte';
 	import { exportSummary } from '#lib/logic/garmin_import';
@@ -60,7 +61,7 @@
 	};
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
-	const queue = new Loader<{ slug: string; items: ReviewItem[]; linked: ReviewItem | null; linkGone: boolean; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
+	const queue = new Loader<{ slug: string; items: ReviewItem[]; linked: ReviewItem | null; linkGone: boolean; linkError: unknown; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
@@ -133,12 +134,12 @@
 				// The inbox tile; a viewer who cannot manage sources (403) just sees the setup tile. Any other
 				// failure leaves the tile at '—' rather than claiming there is no inbox.
 				listInboxes().catch((e) => (e instanceof ApiError && e.status === 403 ? { items: [] as InboxSource[] } : { items: null })),
-				linkedId ? getReviewItem(linkedId).catch(() => null) : null
+				// a failed lookup (a 500, no network) is shown with a retry, never as a settled item
+				lookupLinked(linkedId, getReviewItem)
 			]);
 			// any open item a link names (an agent's proposal, a record change, an import row) opens here;
 			// a settled or unavailable one says so instead of showing an unrelated queue
-			const open = linked?.status === 'open' ? linked : null;
-			return { slug, items: r.items, linked: open, linkGone: !!linkedId && !open, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
+			return { slug, items: r.items, ...linked, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
 		}, `${slug}:${linkedId ?? ''}`);
 	}
 	$effect(() => {
@@ -148,6 +149,7 @@
 
 	const linkedItem = $derived(queue.data?.linked?.id === itemParam ? queue.data?.linked : null);
 	const linkGone = $derived(!!itemParam && !!queue.data?.linkGone && !queue.loading);
+	const linkError = $derived(itemParam && !queue.loading ? queue.data?.linkError : null);
 	const items = $derived.by(() => {
 		const rows = queue.data?.items ?? [];
 		const linked = linkedItem;
@@ -181,9 +183,7 @@
 		revealedChange = item.id;
 		void tick().then(() => {
 			if (item.id !== itemParam) return;
-			const row = document.querySelector<HTMLElement>(`[data-row="${CSS.escape(item.id)}"]`);
-			row?.scrollIntoView({ block: 'center' });
-			row?.focus({ preventScroll: true });
+			revealRow(document, item.id);
 		});
 	});
 
@@ -230,7 +230,8 @@
 		if (!id) return;
 		selected = itemParam ?? citedSel;
 		checked = {};
-		pageNo = Number(page.url.searchParams.get('page')) || 1;
+		// a citation link on the same document with no page keeps the cited page, not page 1
+		pageNo = openingPage(page.url.searchParams.get('page'), untrack(() => citedAt));
 		doc.run(() => getDocument(id), id);
 	});
 	function reloadDoc() {
@@ -586,6 +587,7 @@
 {#if actionError}<div class="p2err" role="alert" style="margin-bottom:8px" title={actionError.raw}>{actionError.text}</div>{/if}
 {#if notice}<div class="p2ok" role="status" style="margin-bottom:8px;font-size:12px">{notice}</div>{/if}
 {#if linkGone}<p class="note" role="status" data-testid="link-gone">{t('i2_link_gone')}</p>{/if}
+{#if linkError}<div data-testid="link-error"><NotReady error={linkError} onretry={load} /></div>{/if}
 
 {#if queue.error}
 	<NotReady error={queue.error} onretry={load} />
