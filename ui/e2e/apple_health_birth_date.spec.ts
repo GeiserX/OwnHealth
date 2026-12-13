@@ -101,9 +101,11 @@ test('an Apple Health export one day off waits for its owner, and imports once c
 		await row.getByRole('button', { name: 'Sí, es mi exportación' }).click();
 		await expect(row).toHaveCount(0);
 
-		// the same stored export imports: its reading is on the wearables screen, under its device
+		// the same stored export imports: its device is a tile on the wearables screen (the name also
+		// shows as a chart's source and in its table, so look only at the device tiles)
 		await page.goto('/wearables?lang=es');
-		await eventually(page, () => expect(page.getByText(DEVICE, { exact: true })).toBeVisible({ timeout: 2_000 }));
+		const tile = page.locator('div.devs').getByText(DEVICE, { exact: true });
+		await eventually(page, () => expect(tile).toBeVisible({ timeout: 2_000 }));
 		// and the profile's birth date stays as it was
 		expect(sql(`select birth_date from profile where slug = 'alex'`)).toBe('1979-05-14');
 		expect(errors).toEqual([]);
