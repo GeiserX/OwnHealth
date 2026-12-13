@@ -64,6 +64,11 @@ pub type Scopes = BTreeSet<String>;
 /// reader that does not know the key leaves the data out.
 pub const CYCLE_DATA: &str = "read:records+read:sensitive";
 
+/// The read key of a cycle CSV original whose bytes were also read as a CGM export: [`CYCLE_DATA`]
+/// and read:wearables, both. The cycle data stays behind the cycle gate and the CGM readings behind
+/// the wearables gate (`documents::scope_for`).
+pub const CYCLE_CGM_DATA: &str = "read:records+read:sensitive+read:wearables";
+
 pub fn scope_set<I: IntoIterator<Item = S>, S: AsRef<str>>(items: I) -> Scopes {
     items.into_iter().map(|s| s.as_ref().to_string()).collect()
 }
@@ -249,6 +254,9 @@ impl Permission {
         if scope == CYCLE_DATA {
             return self.scopes.contains("read:records") && self.may_read_sensitive("read:records");
         }
+        if scope == CYCLE_CGM_DATA {
+            return self.has(CYCLE_DATA) && self.scopes.contains("read:wearables");
+        }
         self.scopes.contains(scope)
     }
 
@@ -260,7 +268,7 @@ impl Permission {
 
     /// A sensitive fact needs both scopes from one permission source.
     pub fn may_read_sensitive(&self, category_scope: &str) -> bool {
-        let category_scope = if category_scope == CYCLE_DATA {
+        let category_scope = if category_scope == CYCLE_DATA || category_scope == CYCLE_CGM_DATA {
             "read:records"
         } else {
             category_scope
@@ -288,6 +296,10 @@ impl Permission {
         let added = |s: &str| {
             if s == CYCLE_DATA {
                 ["read:records", "read:sensitive"]
+                    .iter()
+                    .any(|s| self.emergency_added(s))
+            } else if s == CYCLE_CGM_DATA {
+                ["read:records", "read:sensitive", "read:wearables"]
                     .iter()
                     .any(|s| self.emergency_added(s))
             } else {
