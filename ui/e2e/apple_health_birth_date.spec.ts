@@ -74,6 +74,8 @@ async function eventually(page: Page, check: () => Promise<void>) {
 }
 
 test('an Apple Health export one day off waits for its owner, and imports once confirmed', async ({ page }) => {
+	// two background imports, each waited for up to 90 s
+	test.setTimeout(240_000);
 	const errors: string[] = [];
 	page.on('pageerror', (e) => errors.push(e.message));
 	expect(db, 'the config names the database').not.toBe('');
@@ -84,7 +86,10 @@ test('an Apple Health export one day off waits for its owner, and imports once c
 		await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
 		const open = page.getByRole('button', { name: 'Subir', exact: true });
 		if ((await open.getAttribute('aria-expanded')) !== 'true') await open.click();
+		// wait for the upload itself: a reload while it is in flight would cancel it
+		const uploaded = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/imports' && r.request().method() === 'POST');
 		await page.locator('section.up input[type=file]').first().setInputFiles({ name: FILE, mimeType: 'application/zip', buffer: exportOneDayOff() });
+		expect((await uploaded).ok(), 'the upload is accepted').toBeTruthy();
 
 		// not refused: held as a question, with both dates in words
 		const row = page.locator('table.others tr').filter({ hasText: '¿Es tuya esta exportación de Apple Health?' });
