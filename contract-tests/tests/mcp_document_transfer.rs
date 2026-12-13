@@ -327,7 +327,7 @@ async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::R
     assert_eq!(staged["data"]["status"], "staging");
     assert_eq!(staged["data"]["next_offset"], bytes.len());
 
-    let mut bad_hash = declare;
+    let mut bad_hash = declare.clone();
     bad_hash["request_id"] = json!("1cda8b4d-f67c-4ecf-a384-bba5d3fccf73");
     bad_hash["sha256"] = json!("0".repeat(64));
     let transfer = mcp.ok("begin_import", bad_hash).await?;
