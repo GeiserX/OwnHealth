@@ -125,8 +125,13 @@ async fn v2_timeline_domain_only_withholds_the_rest() -> anyhow::Result<()> {
     assert_envelope(&reply.sc)?;
     assert_shape("mcp_v2_timeline_domain_only", &reply.sc)?;
     let rows = events(&reply.sc)?;
-    assert!(!rows.is_empty());
-    assert!(rows.iter().all(|row| row["kind"] == "lab"), "{rows:?}");
+    assert!(rows.iter().any(|row| row["kind"] == "lab"), "{rows:?}");
+    // the lab report files a lab reader may open come with the labs
+    assert!(
+        rows.iter().all(|row| row["kind"] == "lab"
+            || (row["kind"] == "document" && row["label"] == "Archivo de analítica")),
+        "{rows:?}"
+    );
     assert_eq!(strings(&reply.sc["withheld"]["by_scope"]), vec!["records"]);
 
     // a scope with no timeline kind of its own sees an empty timeline, and why
