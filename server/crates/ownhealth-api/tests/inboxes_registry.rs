@@ -19,8 +19,72 @@ const KEY: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
 async fn env() -> anyhow::Result<Env> {
     let mut env = Env::new(true).await?;
     env.settings.secrets_key = Some(KEY.into());
+    // the watched folder is on, as Compose sets it
+    env.settings.inbox_dir = Some(env.dir.path().join("inbox"));
     env.rt = Runtime::with_pool(env.settings.clone(), env.db.pool.clone())?;
     Ok(env)
+}
+
+/// With the watched folder off (no OWNHEALTH_INBOX_DIR), a new folder source is refused before it
+/// is stored, by name, as the UI says before the form: it would never read a file. A folder source
+/// made while the folder was on stays editable, so a manager can rename it or turn it off.
+#[tokio::test]
+async fn a_folder_source_needs_the_watched_folder_on() -> R {
+    let mut env = env().await?;
+    let mut on = env.as_user(env.user("alex")).await?;
+    let r = on
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "folder", "label": "Escáner", "config": {"subdir": "scanner"}}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let id = r.json["id"].as_str().unwrap_or_default().to_string();
+
+    env.settings.inbox_dir = None;
+    let mut off = env.as_user(env.user("alex")).await?;
+    let r = off
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "folder", "label": "Otro escáner", "config": {"subdir": "otro"}}),
+        )
+        .await?;
+    assert_eq!(
+        (r.status, r.json["detail"]["code"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("inbox_folder_off")),
+        "{}",
+        r.json
+    );
+    assert!(
+        r.json["detail"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("OWNHEALTH_INBOX_DIR")),
+        "{}",
+        r.json
+    );
+    assert_eq!(
+        env.scalar_i64("select count(*) from source where kind = 'folder'")
+            .await?,
+        1
+    );
+    // other kinds still add
+    let r = off.post("/api/inboxes", &mailbox()).await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    // the existing folder source still changes and turns off
+    let r = off
+        .send(
+            Method::PATCH,
+            &format!("/api/inboxes/{id}"),
+            Some(&json!({"label": "Escáner viejo", "enabled": false})),
+            &[],
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        (r.json["label"].as_str(), r.json["enabled"].as_bool()),
+        (Some("Escáner viejo"), Some(false))
+    );
+    Ok(())
 }
 
 fn mailbox() -> Value {
@@ -495,5 +559,64 @@ async fn two_folder_sources_never_read_the_same_folder() -> R {
         .await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     assert_eq!(env.scalar_i64("select count(*) from source").await?, 2);
+    Ok(())
+}
+
+/// A new secret for a source waits for a deletion of the source's profile, which removes the source
+/// and its secret: the change then finds no source.
+#[tokio::test]
+async fn a_new_secret_waits_for_the_deletion_of_its_profile() -> R {
+    let env = env().await?;
+    let mut c = env.as_user(env.user("alex")).await?;
+    let lucia = env.profile("lucia");
+    let r = c
+        .post(
+            "/api/inboxes",
+            &json!({"kind": "nightscout", "label": "Sensor de Lucía", "profile_id": lucia,
+                    "secret": "ns-token", "config": {"base_url": "https://ns.rivera.example"}}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let id = r.json["id"].as_str().unwrap_or_default().to_string();
+    let mut deleting = env.pool().begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
+        .bind(lucia)
+        .fetch_one(&mut *deleting)
+        .await?;
+    let delete = async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                     and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(env.pool())
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the secret change did not wait for the profile deletion"))??;
+        // The change has written nothing the deletion needs.
+        sqlx::query("select id from secret for update nowait")
+            .execute(&mut *deleting)
+            .await?;
+        ownhealth_auth::household::delete_profile(&mut deleting, lucia)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        deleting.commit().await?;
+        anyhow::Ok(())
+    };
+    let (path, body) = (format!("/api/inboxes/{id}"), json!({"secret": "ns-token-2"}));
+    let patch = c.send(Method::PATCH, &path, Some(&body), &[]);
+    let (patched, deleted) = tokio::join!(patch, delete);
+    deleted?;
+    let r = patched?;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+    assert_eq!(env.scalar_i64("select count(*) from secret").await?, 0);
     Ok(())
 }
