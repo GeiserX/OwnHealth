@@ -266,8 +266,9 @@ pub fn render_shown(
         "pseudonymous"
     };
     let allowed = |domain| view.audience.has(domain);
-    // every domain the reader lacks, whatever the body holds: a name that appeared with the first lab
-    // or genome row would tell the reader that row exists
+    // each of the status's four domains the reader lacks, whatever the body holds: a name that
+    // appeared with the first lab or genome row would tell the reader that row exists. Vitals is not
+    // one of them: the status names no vitals section, and the contract goldens hold these four.
     let by_scope: BTreeSet<&str> = [
         ("genome", Domain::Genome),
         ("labs", Domain::Labs),
