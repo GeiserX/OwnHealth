@@ -479,7 +479,9 @@ async fn a_prune_removes_the_copy_of_the_person_the_expired_push_was_filed_to() 
         .bind(sam)
         .execute(&mut *conn)
         .await?;
-    let source = ownhealth_core::sources::get_source(&mut conn, source.id).await?.expect("inbox");
+    let source = ownhealth_core::sources::get_source(&mut conn, source.id)
+        .await?
+        .expect("inbox");
     drop(conn);
     import(&env, &source, &push(start() + Duration::hours(4))).await?;
     let queued: Vec<String> = sqlx::query_scalar(
@@ -519,7 +521,9 @@ async fn a_push_sent_again_after_its_inbox_moved_removes_the_old_persons_copy() 
         .bind(sam)
         .execute(&mut *conn)
         .await?;
-    let source = ownhealth_core::sources::get_source(&mut conn, source.id).await?.expect("inbox");
+    let source = ownhealth_core::sources::get_source(&mut conn, source.id)
+        .await?
+        .expect("inbox");
     hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
     // the same body once more: the item names Sam already, so nothing more is queued
     hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
