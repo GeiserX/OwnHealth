@@ -2965,3 +2965,125 @@ async fn a_measurement_comment_moves_only_to_a_measurement_the_writer_can_see() 
     assert_eq!(moved["attach_to"], right_src);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_new_or_standalone_note_attaches_only_to_a_measurement_the_writer_can_see() -> R {
+    use ownhealth_core::access::{scope_set, set_grant};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let (s, seen) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic marker", "value": "4.2", "unit": "mg/dL",
+               "effective_at": "2026-04-03T08:30:00+02:00"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{seen}");
+    let seen_src = seen["src"].as_str().expect("observation source").to_string();
+    // A sensitive lab and an exam row, each on its own source: the writer below sees neither.
+    let mut hidden = Vec::new();
+    for (category, sensitivity) in [("laboratory", json!(["mental_health"])), ("exam", json!([]))] {
+        let row = ObservationIn::from_json(json!({
+            "profile_id": profile, "category": category, "source_kind": "self_reported",
+            "printed_name": "Synthetic hidden marker", "printed_value": "3", "alias_group": "synthetic_hidden",
+            "derivation_version": "test", "effective_at": "2026-04-03T08:30:00+02:00",
+            "sensitivity": sensitivity
+        }))?;
+        let src = commit_observation(
+            &mut conn,
+            &row,
+            &SrcRef::New(SrcIn::manual(Some(a.family.user("alex")))),
+            CommitOptions::new("person"),
+        )
+        .await?
+        .src_id;
+        hidden.push(src);
+    }
+    set_grant(
+        &mut conn,
+        a.family.user("sam"),
+        profile,
+        "caregiver",
+        Some(&scope_set(["read:summary", "read:labs"])),
+        None,
+        None,
+    )
+    .await?;
+    let pool = &a.rt.pool;
+    let notes = || async move {
+        sqlx::query_scalar::<_, i64>("select count(*) from note where profile_id = $1")
+            .bind(profile)
+            .fetch_one(pool)
+            .await
+    };
+    let (s, standalone) = post(
+        &a,
+        "sam",
+        "/profiles/alex/notes",
+        json!({"kind": "note", "body": "Standalone"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{standalone}");
+    let standalone_id = standalone["id"].as_str().expect("note id").to_string();
+    let before = notes().await?;
+
+    // A hidden measurement and a missing source answer alike, on a new note and on a correction,
+    // and nothing is written.
+    let mut answers = Vec::new();
+    let targets = [json!(hidden[0]), json!(hidden[1]), json!(format!("{seen_src}-missing"))];
+    for target in &targets {
+        let (s, refused) = post(
+            &a,
+            "sam",
+            "/profiles/alex/notes",
+            json!({"kind": "note", "body": "Probe", "attach_to": target}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::NOT_FOUND, "add {target} {refused}");
+        answers.push(refused);
+        let (s, refused) = post(
+            &a,
+            "sam",
+            &format!("/profiles/alex/notes/{standalone_id}/correct"),
+            json!({"kind": "note", "body": "Probe", "reason": "Probe", "attach_to": target}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::NOT_FOUND, "correct {target} {refused}");
+        answers.push(refused);
+    }
+    assert!(answers[0].to_string().contains("attach_to"), "{}", answers[0]);
+    assert!(answers.windows(2).all(|w| w[0] == w[1]), "{answers:?}");
+    assert_eq!(notes().await?, before, "a refused attachment writes nothing");
+    let (s, unchanged) = get(&a, "sam", &format!("/profiles/alex/notes/{standalone_id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{unchanged}");
+    assert_eq!(unchanged["status"], "current", "{unchanged}");
+    assert!(unchanged["attach_to"].is_null(), "{unchanged}");
+
+    // A measurement the writer can see, and the status anchor, are honoured.
+    for target in [json!(seen_src), json!("status")] {
+        let (s, added) = post(
+            &a,
+            "sam",
+            "/profiles/alex/notes",
+            json!({"kind": "note", "body": "Kept", "attach_to": target}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{added}");
+        assert_eq!(added["attach_to"], target);
+    }
+    let (s, moved) = post(
+        &a,
+        "sam",
+        &format!("/profiles/alex/notes/{standalone_id}/correct"),
+        json!({"kind": "note", "body": "Standalone", "reason": "Belongs to the result", "attach_to": seen_src}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{moved}");
+    assert_eq!(moved["attach_to"], json!(seen_src));
+    Ok(())
+}
