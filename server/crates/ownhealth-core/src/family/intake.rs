@@ -414,30 +414,34 @@ pub async fn close(conn: &mut PgConnection, document: Uuid, reason: &str) -> Res
         > 0)
 }
 
-/// Whether `document` has ever had a placement: a document that never fed the shared path needs
-/// no history lock to move or retract.
+/// A document `d` that fed the shared path: it has had a placement, or a relative linked to a shared
+/// ancestor cites it. A move or a retraction of such a document writes history (a retraction ends its
+/// links), so it takes the history head first.
+const FEEDS_SHARED: &str = "(exists (select 1 from family_document_placement p where p.document_id = d.id)
+     or exists (select 1 from family_member m join src s on s.id = m.src_id
+                where s.document_id = d.id and m.ancestor_id is not null))";
+
+/// Whether `document` fed the shared path ([`FEEDS_SHARED`]): a document that never did needs no
+/// history lock to move or retract.
 pub async fn tracked(conn: &mut PgConnection, document: Uuid) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("select exists (select 1 from family_document_placement where document_id = $1)")
-            .bind(document)
-            .fetch_one(conn)
-            .await?,
-    )
+    let sql = format!("select exists (select 1 from document d where d.id = $1 and {FEEDS_SHARED})");
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(document)
+        .fetch_one(conn)
+        .await?)
 }
 
-/// Lock the history head of `document`'s household when the document has placements, before a
-/// move or a retraction locks anything else. Returns whether it holds placements. A first family
-/// import can commit placements after this check: a caller that took no head checks [`tracked`]
+/// Lock the history head of `document`'s household when the document fed the shared path
+/// ([`tracked`]), before a move or a retraction locks anything else. Returns whether it did. A first
+/// family import can commit placements after this check: a caller that took no head checks [`tracked`]
 /// again once it holds the profile, and starts over with the head first when the answer changed
 /// (#305 review round 2, finding 6).
 pub async fn lock_for_document_event(conn: &mut PgConnection, document: Uuid) -> Result<bool> {
-    let household: Option<Uuid> = sqlx::query_scalar(
-        "select d.household_id from document d
-         where d.id = $1 and exists (select 1 from family_document_placement p where p.document_id = d.id)",
-    )
-    .bind(document)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let sql = format!("select d.household_id from document d where d.id = $1 and {FEEDS_SHARED}");
+    let household: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(document)
+        .fetch_optional(&mut *conn)
+        .await?;
     match household {
         Some(h) => {
             shared::lock_history(conn, h).await?;
