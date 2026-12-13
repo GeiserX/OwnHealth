@@ -22,7 +22,7 @@
   "identity_mode": "=full",
   "lang": "=en",
   "limitations": {
-    "[]": "empty"
+    "[]": "string"
   },
   "next_cursor": "null",
   "not_assessed": {

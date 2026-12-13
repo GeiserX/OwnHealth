@@ -152,6 +152,125 @@ impl Env {
 }
 
 #[tokio::test]
+async fn study_import_allows_profile_writes_but_fences_profile_deletion() -> R {
+    let e = env().await?;
+    let profile = e.fam.profile("alex");
+    let study = Study {
+        series: 1,
+        per_series: 1,
+        ..Study::new(U1, ALEX)
+    };
+    let upload = e.upload("alex", &study_files(&study, "DICOM")).await?;
+    let (entered, resume) = e.orthanc.pause_next_store();
+    let writing_and_deleting = async {
+        tokio::time::timeout(Duration::from_secs(15), entered).await??;
+        let writer = sqlx::query("select id from profile where id = $1 for no key update nowait")
+            .bind(profile)
+            .execute(&e.rt.pool)
+            .await;
+
+        let mut deleting = e.rt.pool.begin().await?;
+        let delete_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *deleting)
+            .await?;
+        let delete_and_commit = async {
+            ownhealth_auth::household::delete_profile(&mut deleting, profile).await?;
+            deleting.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let blocked_on_profile = async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "select query = 'select id from profile where id = $1 for update'
+                     and cardinality(pg_blocking_pids(pid)) > 0
+                     from pg_stat_activity where pid = $1",
+                )
+                .bind(delete_pid)
+                .fetch_one(&e.rt.pool)
+                .await?;
+                if blocked {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        };
+        tokio::pin!(delete_and_commit);
+        let blocked = tokio::select! {
+            result = &mut delete_and_commit => {
+                result?;
+                false
+            }
+            result = tokio::time::timeout(Duration::from_secs(15), blocked_on_profile) => {
+                result??;
+                true
+            }
+        };
+        resume.send(()).expect("Orthanc is waiting to store the instance");
+        if blocked {
+            delete_and_commit.await?;
+        }
+        Ok::<_, anyhow::Error>((writer, blocked))
+    };
+    let (ran, checked) = tokio::join!(e.run(), writing_and_deleting);
+    let (writer, blocked) = checked?;
+    assert!(blocked, "profile deletion finished during the Orthanc store");
+    assert_eq!(ran?, 1);
+    assert_eq!(e.job(upload.job_id).await?.0, "done");
+    assert!(e.recorded(U1).await?.is_none(), "deletion removed the imported study");
+    anyhow::ensure!(
+        writer.is_ok(),
+        "profile writer waited during the Orthanc store: {writer:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn study_import_with_a_pdf_report_needs_no_profile_lock_upgrade() -> R {
+    let e = env().await?;
+    let profile = e.fam.profile("alex");
+    let study = Study {
+        report: true,
+        series: 1,
+        per_series: 1,
+        ..Study::new(U1, ALEX)
+    };
+    let upload = e.upload("alex", &study_files(&study, "DICOM")).await?;
+    let (entered, resume) = e.orthanc.pause_next_store();
+    let (done, imported) = tokio::sync::oneshot::channel();
+    let import = async {
+        let result = e.run().await;
+        let _ = done.send(());
+        result
+    };
+    let writer = async {
+        tokio::time::timeout(Duration::from_secs(15), entered).await??;
+        let mut writer = e.rt.pool.begin().await?;
+        sqlx::query("select id from profile where id = $1 for no key update nowait")
+            .bind(profile)
+            .execute(&mut *writer)
+            .await?;
+        resume.send(()).expect("Orthanc is waiting to store the instance");
+        // Keep the writer active while import files its report.
+        tokio::time::timeout(Duration::from_secs(15), imported)
+            .await
+            .map_err(|_| anyhow::anyhow!("report filing waited for the profile writer"))??;
+        writer.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (ran, writer) = tokio::join!(import, writer);
+    writer?;
+    assert_eq!(ran?, 1);
+    assert_eq!(e.job(upload.job_id).await?.0, "done");
+    let report: Option<Uuid> =
+        sqlx::query_scalar("select report_document_id from imaging_study where study_instance_uid = $1")
+            .bind(U1)
+            .fetch_one(&e.rt.pool)
+            .await?;
+    assert!(report.is_some(), "the embedded report was filed");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_hospital_cd_becomes_one_study_and_a_second_import_sends_nothing() -> R {
     let e = env().await?;
     let alex = Study {

@@ -2354,9 +2354,11 @@ mod tests {
                 .expect("a runtime for the delete")
                 .block_on(async {
                     let mut conn = PgConnection::connect(&url).await.expect("connect for the delete");
-                    ownhealth_auth::household::delete_profile(&mut conn, profile)
+                    let mut tx = conn.begin().await.expect("a transaction for the delete");
+                    ownhealth_auth::household::delete_profile(&mut tx, profile)
                         .await
                         .expect("delete the profile");
+                    tx.commit().await.expect("commit the delete");
                     conn.close().await.expect("close the delete's connection");
                 });
         })

@@ -226,10 +226,7 @@ pub async fn drop_pushed(pool: &PgPool, opts: &Options, from: NaiveDate) -> Resu
         return Ok(pushed_date_refusal(since));
     }
     let mut conn = pool.acquire().await?.detach();
-    let mine: bool = sqlx::query_scalar("select pg_try_advisory_lock($1)")
-        .bind(RUN_LOCK)
-        .fetch_one(&mut conn)
-        .await?;
+    let mine = take_run_lock(&mut conn).await?;
     let out = if mine {
         drop_pushed_locked(&mut conn, since).await
     } else {
@@ -239,7 +236,7 @@ pub async fn drop_pushed(pool: &PgPool, opts: &Options, from: NaiveDate) -> Resu
             "another run is partitioning the table",
         )))
     };
-    let _ = conn.close().await;
+    let_go(conn, mine).await;
     out.map(|r| {
         r.unwrap_or_else(|| {
             pushed_refusal(
@@ -364,12 +361,8 @@ async fn drop_pushed_locked(conn: &mut PgConnection, since: DateTime<Utc>) -> Re
 }
 
 async fn locked(pool: &PgPool, opts: &Options, only_prepare: bool, clock: impl Fn() -> DateTime<Utc>) -> Result<Value> {
-    // A session of its own: closing it drops the advisory lock, also when a step fails.
     let mut conn = pool.acquire().await?.detach();
-    let mine: bool = sqlx::query_scalar("select pg_try_advisory_lock($1)")
-        .bind(RUN_LOCK)
-        .fetch_one(&mut conn)
-        .await?;
+    let mine = take_run_lock(&mut conn).await?;
     let out = if mine {
         steps(&mut conn, opts, only_prepare, clock).await
     } else {
@@ -378,8 +371,31 @@ async fn locked(pool: &PgPool, opts: &Options, only_prepare: bool, clock: impl F
             ..Report::of("busy")
         })
     };
-    let _ = conn.close().await;
+    let_go(conn, mine).await;
     out.map(|r| r.json(opts))
+}
+
+/// Try the run lock on a session of its own, so a step that fails cannot leave it with a pooled
+/// connection.
+async fn take_run_lock(conn: &mut PgConnection) -> Result<bool> {
+    Ok(sqlx::query_scalar("select pg_try_advisory_lock($1)")
+        .bind(RUN_LOCK)
+        .fetch_one(conn)
+        .await?)
+}
+
+/// Release the run lock, then close the session. The unlock comes first because a close returns
+/// before the server has ended the session and dropped its locks: a run started right after would
+/// find the lock still held and report `busy`. When the unlock fails (the session broke), the close
+/// still ends it.
+async fn let_go(mut conn: PgConnection, mine: bool) {
+    if mine {
+        let _ = sqlx::query("select pg_advisory_unlock($1)")
+            .bind(RUN_LOCK)
+            .execute(&mut conn)
+            .await;
+    }
+    let _ = conn.close().await;
 }
 
 async fn steps(

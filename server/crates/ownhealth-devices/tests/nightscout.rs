@@ -29,6 +29,7 @@ struct Fake {
     /// (date ms, sgv, device)
     entries: Vec<(i64, f64, &'static str)>,
     requests: Vec<String>,
+    repeat_page: bool,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -49,8 +50,14 @@ async fn v1(State(s): State<Shared>, Query(q): Query<Vec<(String, String)>>) -> 
     }
     let gt = param(&q, "find[date][$gt]").unwrap_or(i64::MIN);
     let lt = param(&q, "find[date][$lt]").unwrap_or(i64::MAX);
+    let lte = param(&q, "find[date][$lte]").unwrap_or(i64::MAX);
     let count = param(&q, "count").unwrap_or(10) as usize;
-    let mut out: Vec<_> = f.entries.iter().filter(|e| e.0 > gt && e.0 < lt).cloned().collect();
+    let mut out: Vec<_> = f
+        .entries
+        .iter()
+        .filter(|e| f.repeat_page || (e.0 > gt && e.0 < lt && e.0 <= lte))
+        .cloned()
+        .collect();
     out.sort_by_key(|e| std::cmp::Reverse(e.0));
     out.truncate(count);
     // a calibration and a status code among the readings, as real sites have
@@ -80,8 +87,14 @@ async fn v3(State(s): State<Shared>, headers: HeaderMap, Query(q): Query<Vec<(St
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let gt = param(&q, "date$gt").unwrap_or(i64::MIN);
+    let gte = param(&q, "date$gte").unwrap_or(i64::MIN);
     let limit = param(&q, "limit").unwrap_or(10) as usize;
-    let mut out: Vec<_> = f.entries.iter().filter(|e| e.0 > gt).cloned().collect();
+    let mut out: Vec<_> = f
+        .entries
+        .iter()
+        .filter(|e| f.repeat_page || (e.0 > gt && e.0 >= gte))
+        .cloned()
+        .collect();
     out.sort_by_key(|e| e.0);
     out.truncate(limit);
     Json(json!({"status": 200, "result": out.iter().map(entry).collect::<Vec<_>>()})).into_response()
@@ -108,6 +121,7 @@ fn fake_with(readings: &[(DateTime<Utc>, f64)], device: &'static str) -> Shared 
             .map(|(t, v)| (t.timestamp_millis(), *v, device))
             .collect(),
         requests: Vec::new(),
+        repeat_page: false,
     }))
 }
 
@@ -527,5 +541,100 @@ async fn a_future_dated_entry_does_not_stop_later_imports() -> R {
         )
         .await?;
     assert_eq!(future, 0);
+    Ok(())
+}
+
+/// Readings every minute from `from`, `n` of them, with value `v` (below 39: a sensor status code).
+fn minutes(from: DateTime<Utc>, n: i64, v: f64) -> Vec<(DateTime<Utc>, f64)> {
+    (0..n).map(|i| (from + Duration::minutes(i), v)).collect()
+}
+
+#[tokio::test]
+async fn a_full_page_of_status_codes_does_not_end_the_backfill() -> R {
+    backfill_across_status_codes("v1").await
+}
+
+#[tokio::test]
+async fn a_full_page_of_status_codes_does_not_end_the_backfill_v3() -> R {
+    backfill_across_status_codes("v3").await
+}
+
+async fn backfill_across_status_codes(api: &str) -> R {
+    let env = Env::new().await?;
+    let lucia = env.fam.profile("lucia");
+    let start = Utc::now().duration_trunc(Duration::minutes(1))? - Duration::days(3);
+    // The first page in each direction is full. The second contains only status codes.
+    let page = nightscout::PAGE as i64;
+    let (older, newer) = if api == "v1" { (10, page) } else { (page, 10) };
+    let mut entries = minutes(start, older, 120.0);
+    entries.extend(minutes(start + Duration::days(1), page, 5.0));
+    entries.extend(minutes(start + Duration::days(2), newer, 110.0));
+    let base = serve(fake_with(&entries, "xDrip-DexcomG6")).await?;
+    let source = ns_source(&env, &base, api, Some(TOKEN), true).await?;
+    let run = poll(&env, source.id).await?;
+    assert_eq!(run["status"], "ok", "{api}: {run}");
+    assert_eq!(run["items_new"], json!(older + newer), "{api}: {run}");
+    let rows = env
+        .count("select count(*) from wearable_sample where profile_id = $1", lucia)
+        .await?;
+    assert_eq!(rows, older + newer, "{api}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_full_page_fails_the_run_and_keeps_the_cursor() -> R {
+    for api in ["v1", "v3"] {
+        let env = Env::new().await?;
+        let start = Utc::now() - Duration::days(2);
+        let fake = fake_with(&minutes(start, nightscout::PAGE as i64, 5.0), "xDrip");
+        fake.lock().unwrap_or_else(|e| e.into_inner()).repeat_page = true;
+        let base = serve(fake).await?;
+        let source = ns_source(&env, &base, api, Some(TOKEN), true).await?;
+        let before = json!({"date_ms": start.timestamp_millis()});
+        sqlx::query("update source set cursor = $2 where id = $1")
+            .bind(source.id)
+            .bind(&before)
+            .execute(&env.db.pool)
+            .await?;
+        let run = poll(&env, source.id).await?;
+        assert_eq!(run["status"], "error", "{api}: {run}");
+        let after: Value = sqlx::query_scalar("select cursor from source where id = $1")
+            .bind(source.id)
+            .fetch_one(&env.db.pool)
+            .await?;
+        assert_eq!(after, before, "{api}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reading_that_shares_a_page_boundary_date_with_a_status_code_is_kept() -> R {
+    for api in ["v1", "v3"] {
+        let env = Env::new().await?;
+        let lucia = env.fam.profile("lucia");
+        let page = nightscout::PAGE as i64;
+        let t = Utc::now().duration_trunc(Duration::minutes(1))? - Duration::days(2);
+        // A full first page: PAGE - 1 readings, then a status code at `t`. A reading at the same `t`
+        // falls onto the next page (the site sorts ties as it likes; this fake puts the status first).
+        let mut entries = if api == "v1" {
+            minutes(t + Duration::minutes(1), page - 1, 120.0)
+        } else {
+            minutes(t - Duration::minutes(page - 1), page - 1, 120.0)
+        };
+        entries.push((t, 5.0));
+        entries.push((t, 131.0));
+        let base = serve(fake_with(&entries, "xDrip-DexcomG6")).await?;
+        let source = ns_source(&env, &base, api, Some(TOKEN), true).await?;
+        let run = poll(&env, source.id).await?;
+        assert_eq!(run["status"], "ok", "{api}: {run}");
+        assert_eq!(run["items_new"], json!(page), "{api}: {run}");
+        let at_t: i64 =
+            sqlx::query_scalar("select count(*) from wearable_sample where profile_id = $1 and t = $2 and v = 131")
+                .bind(lucia)
+                .bind(t)
+                .fetch_one(&env.db.pool)
+                .await?;
+        assert_eq!(at_t, 1, "{api}: the reading at the boundary date is stored");
+    }
     Ok(())
 }
