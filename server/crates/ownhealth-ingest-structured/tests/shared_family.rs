@@ -2061,6 +2061,7 @@ async fn a_relative_names_its_patient_only_by_exact_reference_even_after_a_move(
     no_patient["entry"][0]["resource"]["patient"]["reference"] = json!("Patient/absent");
     let (doc, _) = upload_file(&mut tx, &env, &fam, "alex", no_patient).await?;
     shared::lock_history(&mut tx, fam.household_id).await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, Some(lucia)).await?;
     intake::close(&mut tx, doc, "moved").await?;
     retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
@@ -2068,7 +2069,7 @@ async fn a_relative_names_its_patient_only_by_exact_reference_even_after_a_move(
         .bind(doc)
         .execute(&mut *tx)
         .await?;
-    ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, doc, Some(alex), Some(lucia)).await?;
+    ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, &locked, doc, Some(alex), Some(lucia)).await?;
     intake::mark_placed(&mut tx, doc, lucia).await?;
     let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
     assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
@@ -2120,6 +2121,7 @@ async fn a_composition_subject_the_file_does_not_hold_vouches_for_no_relative_af
         let (doc, _) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
         // moved to Lucía by a person: the file's Patient is not Lucía
         shared::lock_history(&mut tx, fam.household_id).await?;
+        let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, Some(lucia)).await?;
         intake::close(&mut tx, doc, "moved").await?;
         retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
         sqlx::query(
@@ -2129,7 +2131,7 @@ async fn a_composition_subject_the_file_does_not_hold_vouches_for_no_relative_af
         .bind(doc)
         .execute(&mut *tx)
         .await?;
-        ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, doc, Some(alex), Some(lucia)).await?;
+        ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, &locked, doc, Some(alex), Some(lucia)).await?;
         intake::mark_placed(&mut tx, doc, lucia).await?;
         import_fhir(&mut tx, &env.blobs, doc).await?;
         let published: i64 =
@@ -2307,6 +2309,7 @@ async fn a_relative_of_another_patient_never_takes_the_files_identity() -> R {
     ]});
     let (doc, _) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
     shared::lock_history(&mut tx, fam.household_id).await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, Some(lucia)).await?;
     intake::close(&mut tx, doc, "moved").await?;
     retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
@@ -2314,7 +2317,7 @@ async fn a_relative_of_another_patient_never_takes_the_files_identity() -> R {
         .bind(doc)
         .execute(&mut *tx)
         .await?;
-    ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, doc, Some(alex), Some(lucia)).await?;
+    ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, &locked, doc, Some(alex), Some(lucia)).await?;
     intake::mark_placed(&mut tx, doc, lucia).await?;
     import_fhir(&mut tx, &env.blobs, doc).await?;
     if routed(&mut tx, doc, lucia, "alex-no-summary").await?
@@ -2567,6 +2570,7 @@ async fn a_moved_fhir_file_routes_its_relatives_on_the_new_profile() -> R {
     let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     // the move as `assign_document` makes it, then the re-import its job runs
     shared::lock_history(&mut tx, fam.household_id).await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, Some(lucia)).await?;
     intake::close(&mut tx, doc, "moved").await?;
     retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
@@ -2574,7 +2578,15 @@ async fn a_moved_fhir_file_routes_its_relatives_on_the_new_profile() -> R {
         .bind(doc)
         .execute(&mut *tx)
         .await?;
-    ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, doc, Some(fam.profile("alex")), Some(lucia)).await?;
+    ownhealth_core::documents::rekey_document(
+        &mut tx,
+        &env.blobs,
+        &locked,
+        doc,
+        Some(fam.profile("alex")),
+        Some(lucia),
+    )
+    .await?;
     intake::mark_placed(&mut tx, doc, lucia).await?;
     let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
     // the relative publishes on Lucía, or a link decision asks for it there: never held for identity
@@ -2972,6 +2984,7 @@ async fn routed_on(conn: &mut PgConnection, doc: Uuid, profile: Uuid, rel: &str)
 /// A person moves the file `doc` from `from` to `to`, and the import runs again there.
 async fn move_by_person(conn: &mut PgConnection, env: &Env, fam: &Family, doc: Uuid, from: Uuid, to: Uuid) -> R {
     shared::lock_history(conn, fam.household_id).await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut *conn, doc, Some(to)).await?;
     intake::close(conn, doc, "moved").await?;
     retract_document_facts(conn, doc, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
@@ -2979,7 +2992,7 @@ async fn move_by_person(conn: &mut PgConnection, env: &Env, fam: &Family, doc: U
         .bind(doc)
         .execute(&mut *conn)
         .await?;
-    ownhealth_core::documents::rekey_document(conn, &env.blobs, doc, Some(from), Some(to)).await?;
+    ownhealth_core::documents::rekey_document(conn, &env.blobs, &locked, doc, Some(from), Some(to)).await?;
     intake::mark_placed(conn, doc, to).await?;
     import_fhir(conn, &env.blobs, doc).await?;
     Ok(())
