@@ -255,7 +255,8 @@ async fn a_gap_is_a_due_item_that_a_snooze_or_done_hides() -> R {
     Ok(())
 }
 
-/// A report with a sensitive source can only clear the visit for someone who may read it.
+/// A report with a sensitive source clears no visit gap, for any reader: a sensitive record proves
+/// nothing either.
 #[tokio::test]
 async fn a_sensitive_report_from_the_provider_does_not_clear_the_visit_gap() -> R {
     let d = demo().await?;
@@ -288,11 +289,8 @@ async fn a_sensitive_report_from_the_provider_does_not_clear_the_visit_gap() -> 
         &Audience::of_scopes(&ownhealth_core::access::all_scopes()),
     )
     .await?;
-    assert!(
-        full["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().all(|i| i["rule"] != "visit_without_report"))
-    );
+    // read:sensitive opens the report but does not make it evidence, as with a sensitive record
+    assert_eq!(full["items"][0]["rule"], "visit_without_report", "{full:#}");
     Ok(())
 }
 

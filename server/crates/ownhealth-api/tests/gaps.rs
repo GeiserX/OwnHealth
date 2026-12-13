@@ -210,7 +210,8 @@ async fn a_minors_letter_is_the_representatives_and_a_deceased_record_has_none()
 }
 
 /// A hole whose edge is a lab value needs read:labs: a caregiver whose grant leaves it out gets the
-/// hole counted in `withheld`, never listed, and still gets the hash.
+/// document of a profile without those values, so no hole and no count of one, only the notice that
+/// names read:labs whatever the profile holds, and still the hash.
 #[tokio::test]
 async fn a_hole_at_a_lab_value_needs_read_labs() -> R {
     use ownhealth_core::access::{Scopes, all_scopes, set_grant};
@@ -250,7 +251,7 @@ async fn a_hole_at_a_lab_value_needs_read_labs() -> R {
     let (s, doc) = a.get("alex", uri).await?;
     assert_eq!(s, StatusCode::OK, "{doc}");
     assert_eq!(doc["items"], json!([]), "{doc}");
-    assert_eq!(doc["withheld"], 1, "{doc}");
+    assert_eq!(doc["withheld"], 0, "{doc}");
     assert_eq!(doc["withheld_scopes"], json!(["read:labs"]), "{doc}");
     assert!(
         doc["gaps_hash"].as_str().is_some_and(|h| h.starts_with("sha256:")),
@@ -449,7 +450,12 @@ async fn document_visibility_rebuilds_done_for_each_reader() -> R {
         assert_eq!(records_status(&a).await?, status, "{scope}");
         grant_reader(&a, &[scope]).await?;
         let (_, restored) = a.get("sam", DUE).await?;
-        assert_eq!(screening(&restored), screening(&done), "{scope}");
+        if scope == "read:sensitive" {
+            // a sensitive document proves nothing for anyone, as a record tagged sensitive does not
+            assert_eq!(restored, control, "{scope}");
+        } else {
+            assert_eq!(screening(&restored), screening(&done), "{scope}");
+        }
     }
     Ok(())
 }
@@ -471,6 +477,11 @@ async fn document_visibility_blocks_unreadable_new_evidence() -> R {
         assert_eq!(v["detail"]["code"], "evidence_refused");
         assert!(v["detail"]["message"].as_str().is_some_and(|m| m.contains("evidence")));
     }
+    // read:sensitive opens the document, but a sensitive one is no evidence, as a sensitive record
+    grant_reader(&a, &["read:sensitive"]).await?;
+    let (s, v) = a.post("sam", SCREENING, Some(body)).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["detail"]["code"], "evidence_refused");
     Ok(())
 }
 
@@ -538,8 +549,121 @@ async fn document_visibility_reopens_visit_and_lab_decisions_for_the_reader() ->
     classify(&a, id, "other", &json!({"sensitive": true})).await?;
     assert_eq!(a.get("sam", GAPS).await?.1, gaps);
     assert_eq!(a.get("sam", draw).await?.1, plan);
+    // read:sensitive changes nothing: a sensitive document is no evidence for any reader
     grant_reader(&a, &["read:labs", "read:sensitive"]).await?;
+    assert_eq!(a.get("sam", GAPS).await?.1, gaps);
+    assert_eq!(a.get("sam", draw).await?.1, plan);
+    // once the document is no longer sensitive, the same decisions hold again without a new write
+    grant_reader(&a, &["read:labs"]).await?;
+    classify(&a, id, "other", &json!({})).await?;
     assert_eq!(a.get("sam", GAPS).await?.1, done);
     assert_eq!(a.get("sam", draw).await?.1, closed);
+    Ok(())
+}
+
+/// What a records reader without read:labs gets from /gaps, /due and the status Due section.
+async fn lists_without_labs(a: &App) -> anyhow::Result<(Value, Value, Option<Value>)> {
+    grant_reader(a, &[]).await?;
+    Ok((
+        a.get("sam", GAPS).await?.1,
+        a.get("sam", DUE).await?.1,
+        records_status(a).await?,
+    ))
+}
+
+/// /gaps, /due and the Due section of get_health_status give a reader without read:labs exactly
+/// what a database without the lab values gives: a lab value inside a hole neither splits it nor
+/// moves a count, and a lab value that counts for a screening neither hides nor withholds it.
+#[tokio::test]
+async fn a_reader_without_labs_gets_the_lists_of_a_profile_without_lab_values() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    visit_of(&a, "carmen").await?;
+    report(&a, "2020-01-15").await?;
+    let mut c = a.conn().await?;
+    for (value, day) in [("120", "2022-03-10"), ("118", "2024-06-01")] {
+        let o = lane_i::obs(carmen, value, json!({"day": day}));
+        commit_observation(
+            &mut c,
+            &o,
+            &SrcRef::New(lane_i::manual_src()),
+            CommitOptions::new("person"),
+        )
+        .await?;
+    }
+    drop(c);
+    grant_reader(&a, &["read:labs"]).await?;
+    let (_, labs_gaps) = a.get("sam", GAPS).await?;
+    let (_, labs_due) = a.get("sam", DUE).await?;
+    let hidden = lists_without_labs(&a).await?;
+
+    sqlx::query("delete from observation where profile_id = $1")
+        .bind(carmen)
+        .execute(&a.rt.pool)
+        .await?;
+    // a reader with read:labs sees the difference, so the deleted rows did shape the lists
+    grant_reader(&a, &["read:labs"]).await?;
+    assert_ne!(a.get("sam", GAPS).await?.1, labs_gaps);
+    assert_ne!(a.get("sam", DUE).await?.1, labs_due);
+    let control = lists_without_labs(&a).await?;
+    assert_eq!(hidden.0, control.0, "/gaps");
+    assert_eq!(hidden.1, control.1, "/due");
+    assert_eq!(hidden.2, control.2, "status due section");
+    assert_eq!(hidden.0["withheld"], 0, "{}", hidden.0);
+    assert_eq!(hidden.0["withheld_scopes"], json!(["read:labs"]));
+    assert_eq!(hidden.1["withheld_scopes"], json!(["read:labs"]));
+    Ok(())
+}
+
+/// A decision whose evidence the writer may not read stays as it is: a new decision and an undo get
+/// the answers an unknown item and a missing decision get, word for word, and the readers who see the
+/// evidence still see the decision.
+#[tokio::test]
+async fn a_decision_on_hidden_evidence_is_neither_replaced_nor_revealed() -> R {
+    let a = app().await?;
+    grant_reader(&a, &["read:labs"]).await?;
+    let id = report(&a, "2025-11-01").await?;
+    classify(&a, id, "lab_report", &json!({})).await?;
+    let body = json!({"kind": "done", "evidence": {"table": "document", "id": id}});
+    let (s, v) = a.post("sam", SCREENING, Some(body)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (_, done) = a.get("sam", DUE).await?;
+    assert_eq!(screening(&done)["decision"]["evidence"]["id"], json!(id));
+
+    // without read:labs the item reads as open, and every write about it reads as unknown
+    grant_reader(&a, &[]).await?;
+    let (_, open) = a.get("sam", DUE).await?;
+    assert!(screening(&open).get("decision").is_none(), "{open}");
+    let until = (ownhealth_core::access::today_utc() + chrono::Duration::days(30)).to_string();
+    let snooze = json!({"kind": "snooze", "until": until});
+    let unknown = a
+        .post(
+            "sam",
+            "/profiles/carmen/due/no.such.item/decision",
+            Some(snooze.clone()),
+        )
+        .await?;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
+    assert_eq!(a.post("sam", SCREENING, Some(snooze)).await?, unknown);
+    let dismiss = json!({"kind": "dismiss", "reason": "Done elsewhere"});
+    assert_eq!(a.post("sam", SCREENING, Some(dismiss)).await?, unknown);
+    let cookie = a.cookie("sam").await?;
+    let delete = |uri: &str| -> anyhow::Result<Request<Body>> {
+        Ok(Request::delete(uri)
+            .header(header::COOKIE, cookie.as_str())
+            .body(Body::empty())?)
+    };
+    let missing = a.send(delete("/profiles/carmen/due/no.such.item/decision")?).await?;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND, "{}", missing.1);
+    assert_eq!(a.send(delete(SCREENING)?).await?, missing);
+
+    let n = a
+        .count("select count(*) from prevention_decision where item_key = 'es.cancer.breast' and status = 'current' and kind = 'done'")
+        .await?;
+    assert_eq!(n, 1, "the decision stays in force");
+    grant_reader(&a, &["read:labs"]).await?;
+    assert_eq!(screening(&a.get("sam", DUE).await?.1), screening(&done));
     Ok(())
 }
