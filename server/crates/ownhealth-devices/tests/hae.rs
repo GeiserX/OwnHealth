@@ -589,6 +589,7 @@ async fn a_push_files_under_the_profile_its_inbox_names_after_the_wait() -> R {
         let mut conn = env.db.pool.acquire().await?;
         Ok::<_, anyhow::Error>(hae::import_push(&mut conn, &env.blobs, &source, &body).await?)
     };
+    let ids = [source.id, sam];
     let moving = while_the_push_waits(
         &env,
         gate,
@@ -596,7 +597,7 @@ async fn a_push_files_under_the_profile_its_inbox_names_after_the_wait() -> R {
         alex,
         &sha,
         "update source set profile_id = $2 where id = $1",
-        &[source.id, sam],
+        &ids,
     );
     let (pushed, moved) = tokio::join!(pushing, moving);
     moved?;
@@ -637,6 +638,7 @@ async fn a_push_whose_inbox_goes_while_it_waits_stores_nothing() -> R {
         let mut conn = env.db.pool.acquire().await?;
         Ok::<_, anyhow::Error>(hae::import_push(&mut conn, &env.blobs, &source, &body).await)
     };
+    let ids = [source.id];
     let deleting = while_the_push_waits(
         &env,
         gate,
@@ -644,7 +646,7 @@ async fn a_push_whose_inbox_goes_while_it_waits_stores_nothing() -> R {
         alex,
         &sha,
         "delete from source where id = $1",
-        &[source.id],
+        &ids,
     );
     let (pushed, deleted) = tokio::join!(pushing, deleting);
     deleted?;
