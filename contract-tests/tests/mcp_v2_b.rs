@@ -185,6 +185,8 @@ async fn lane_b_clinical_pages_exclude_hidden_rows_and_keep_the_original_cutoff(
         }))
         .await?;
     let minimal = Mcp::new(&plain)?.modern();
+    // minimal mode takes no slug: it names the profile by its handle
+    let handle = minimal.only_handle().await?;
 
     let mut args =
         json!({"profile": slug, "kind": "condition", "from": EARLIER, "to": DATE, "limit": 1});
@@ -200,8 +202,10 @@ async fn lane_b_clinical_pages_exclude_hidden_rows_and_keep_the_original_cutoff(
     let next = full.ok("list_records", args.clone()).await?;
     assert_eq!(next["data"]["records"][0]["id"], first["id"]);
     assert!(next["next_cursor"].is_null());
+    let mut minimal_args = args.clone();
+    minimal_args["profile"] = json!(handle);
     assert_eq!(
-        minimal.call("list_records", args.clone()).await?.code(),
+        minimal.call("list_records", minimal_args).await?.code(),
         Some("bad_input")
     );
     args["from"] = json!("2024-02-01");
@@ -223,7 +227,7 @@ async fn lane_b_clinical_pages_exclude_hidden_rows_and_keep_the_original_cutoff(
     let private = minimal
         .call(
             "list_records",
-            json!({"profile": slug, "kind": "condition"}),
+            json!({"profile": handle, "kind": "condition"}),
         )
         .await?;
     assert!(!private.is_error, "{}", private.sc);
@@ -238,7 +242,7 @@ async fn lane_b_clinical_pages_exclude_hidden_rows_and_keep_the_original_cutoff(
             .as_str()
             .is_some_and(|id| id.starts_with("record_condition_"))
     );
-    let correction = json!({
+    let mut correction = json!({
         "profile": slug, "request_id": request_id(21), "record_kind": "condition", "op": "correct",
         "target": private_target, "reason": "Synthetic revision", "fields": {"abatement": "2024-02-04"}
     });
@@ -248,6 +252,7 @@ async fn lane_b_clinical_pages_exclude_hidden_rows_and_keep_the_original_cutoff(
             .code(),
         Some("unknown")
     );
+    correction["profile"] = json!(handle);
     let approved = minimal.ok("propose_change", correction.clone()).await?;
     accept(&c, &approved).await?;
     assert_eq!(
@@ -367,10 +372,13 @@ async fn lane_b_observation_categories_timing_and_history_remain_scoped() -> any
     let mut history = list;
     history["lifecycle"] = json!("history");
     let result = mcp.ok("list_records", history.clone()).await?;
+    let mut minimal_history = history.clone();
+    // minimal mode takes no slug: it names the profile by its handle
+    minimal_history["profile"] = json!(minimal.only_handle().await?);
     assert_shape("mcp_v2_records_history", &result)?;
     assert_eq!(result["data"]["records"][0]["id"], original_id);
     assert_eq!(result["data"]["records"][0]["lifecycle"], "superseded");
-    let private = minimal.call("list_records", history).await?;
+    let private = minimal.call("list_records", minimal_history).await?;
     assert!(!private.is_error, "{}", private.sc);
     assert!(!private.text.contains(EXACT));
     assert!(!private.sc.to_string().contains(DATE));
