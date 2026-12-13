@@ -763,12 +763,13 @@ async fn accept_in(
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
 ) -> Result<Vec<Uuid>> {
-    // the household history head comes before the decision's profile, document and item locks
+    let mut decision = conn.begin().await?;
+    let conn = &mut *decision;
+    // the household history head comes before the decision's profile, document and item locks, in the
+    // decision's own transaction: on a bare connection a head taken before it would end at once
     if let Some(existing) = get_item(&mut *conn, item_id).await? {
         lock_history_for(&mut *conn, &existing).await?;
     }
-    let mut decision = conn.begin().await?;
-    let conn = &mut *decision;
     let LockedDecision { item, change } =
         lock_item_with(&mut *conn, item_id, "open", Decision::Accept(edits), prelocked).await?;
     let moving = MOVING_HANDLERS.read().ok().and_then(|m| m.get(&item.kind).copied());
