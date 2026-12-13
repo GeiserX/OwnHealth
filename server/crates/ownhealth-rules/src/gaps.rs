@@ -17,13 +17,15 @@
 //!   a procedure, a visit or a dated document.
 //!
 //! Only current, non-sensitive clinical rows and documents the reader may cite count, through
-//! `as_of`. Filter documents before picking a day's representative or matching a visit.
+//! `as_of`: a lab value only for a reader with read:labs, and nothing for a reader without
+//! read:records. They are filtered before a day's representative is picked or a visit is matched, so
+//! the document, its `gaps_hash` included, is the one a database without the hidden rows gives. Two
+//! readers with different scopes may therefore get different hashes for the same profile and day.
 //! `letter` names the access request letter of the profile's country (`spain`, `eu`); a country in no
 //! list, or a deceased person's record, gets no letter. Each gap is also a reminder: `due_items` gives
 //! the prevention document its items `gap:<key>` (kind `document_request`), so a person can snooze,
 //! mark done or dismiss it on the Due list.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -40,7 +42,7 @@ use uuid::Uuid;
 use crate::cited::{self, CitedError};
 use crate::engine::iso;
 use crate::pack::{int, text};
-use crate::prevention::{evidence_document_sql, needs, words};
+use crate::prevention::{evidence_document_sql, lacking, needs, words};
 
 pub const SCHEMA: &str = "ownhealth.gaps/v1";
 pub const RULES: [&str; 2] = ["visit_without_report", "records_hole"];
@@ -268,14 +270,28 @@ fn live(a: &str) -> String {
     format!("{a}.status = 'current' and {a}.superseded_at is null and cardinality({a}.sensitivity) = 0")
 }
 
-/// Dated clinical rows and the documents this reader may cite.
+/// Dated clinical rows and the documents this reader may cite. Every fact is a record or sits on
+/// one, so a reader without read:records has none; a lab value counts only for a reader with
+/// read:labs, or one lab value between two records would split their hole for a reader who may not
+/// see it.
 async fn facts(conn: &mut PgConnection, pid: Uuid, as_of: NaiveDate, audience: &Audience) -> Result<Vec<Fact>> {
+    if !audience.has(Domain::Records) {
+        return Ok(Vec::new());
+    }
+    let labs = if audience.has(Domain::Labs) {
+        format!(
+            "select o.effective_at::date as day, o.src_id as src, true as lab from observation o \
+             where o.profile_id = $1 and o.category = 'laboratory' and {} and {} union all ",
+            live("o"),
+            audience.observation_sql("o")
+        )
+    } else {
+        String::new()
+    };
     let sql = format!(
         "select day, src, null::uuid as doc, lab from ( \
-           select o.effective_at::date as day, o.src_id as src, true as lab from observation o \
-             where o.profile_id = $1 and o.category = 'laboratory' and {o} \
-           union all select coalesce(c.onset, c.effective_at::date), c.src_id, false from condition c \
-             where c.profile_id = $1 and {c} \
+           {labs}select coalesce(c.onset, c.effective_at::date) as day, c.src_id as src, false as lab \
+             from condition c where c.profile_id = $1 and {c} \
            union all select m.started, m.src_id, false from medication_statement m where m.profile_id = $1 and {m} \
            union all select m.stopped, m.src_id, false from medication_statement m where m.profile_id = $1 and {m} \
            union all select coalesce(i.occurred, i.effective_at::date), i.src_id, false from immunization i \
@@ -289,7 +305,6 @@ async fn facts(conn: &mut PgConnection, pid: Uuid, as_of: NaiveDate, audience: &
          select coalesce(d.collected_at, d.reported_at)::date, null, d.id, false from document d \
            where d.profile_id = $1 and d.status = 'active' and coalesce(d.collected_at, d.reported_at)::date <= $2 \
            and {record}",
-        o = live("o"),
         c = live("c"),
         m = live("m"),
         i = live("i"),
@@ -382,7 +397,13 @@ pub async fn document(
 
     let (source, cite) = g.row("visit_without_report");
     let docs = provider_documents(&mut *conn, profile.id, as_of, audience).await?;
-    for (day, provider, src) in visits(&mut *conn, profile.id, as_of).await? {
+    // a visit is a record: a reader without read:records gets no visit gap, not a count of them
+    let visits = if audience.has(Domain::Records) {
+        visits(&mut *conn, profile.id, as_of).await?
+    } else {
+        Vec::new()
+    };
+    for (day, provider, src) in visits {
         let end = day + chrono::Duration::days(g.window_days);
         // while the window is open the report may still come: not a gap yet
         if end >= as_of {
@@ -513,25 +534,24 @@ fn template(g: &Gaps, kind: &str, rule: &str, lang: &str) -> String {
 }
 
 /// The document in one language for one caller: each item, open or `hidden`, gains `title` and `why`. Items the scopes
-/// do not cover are left out and counted in `withheld`, with the scopes they need in
-/// `withheld_scopes`; without read:records `gaps_hash` is left out too.
+/// do not cover are left out and counted in `withheld`. A document built for this reader
+/// ([`document`]) holds none, so the count moves only with rows the reader may see.
+/// `withheld_scopes` names the scopes the gaps can draw on that the reader lacks, whatever the
+/// profile holds ([`crate::prevention::lacking`]); without read:records `gaps_hash` is left out too.
 pub fn render(doc: &Value, lang: &str, scopes: &Scopes) -> Result<Value> {
     let audience = Audience::of_scopes(scopes);
     let g = load()?;
     let lang = ownhealth_core::langs::lang_or_default(lang);
     let mut whole = doc.as_object().cloned().unwrap_or_default();
     let mut withheld = 0;
-    let mut lacking = BTreeSet::new();
     for list in ["items", "hidden"] {
         let Some(all) = doc[list].as_array() else {
             continue;
         };
         let mut items = Vec::new();
         for it in all {
-            let need = needs(it, &audience);
-            if !need.is_empty() {
+            if !needs(it, &audience).is_empty() {
                 withheld += 1;
-                lacking.extend(need);
                 continue;
             }
             let rule = it["rule"].as_str().unwrap_or_default();
@@ -548,7 +568,7 @@ pub fn render(doc: &Value, lang: &str, scopes: &Scopes) -> Result<Value> {
         whole.shift_remove("gaps_hash");
     }
     whole.insert("withheld".into(), json!(withheld));
-    whole.insert("withheld_scopes".into(), json!(lacking));
+    whole.insert("withheld_scopes".into(), json!(lacking(&audience)));
     Ok(Value::Object(whole))
 }
 

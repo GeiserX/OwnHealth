@@ -21,8 +21,12 @@
 //!   evidence the pack already checks;
 //! - the record's document gaps (`crate::gaps`): key = `gap:<gap key>`, kind `document_request`.
 //!
-//! The document holds codes, dates and ids only. Document evidence and gaps are computed for this
-//! reader before hashing. `render` adds the words in one language and applies the item scopes.
+//! The document holds codes, dates and ids only. It is built for one reader ([`build_for`]): only
+//! the rows and documents that reader may see are facts, evidence or gap edges, so a reader without
+//! read:labs gets the document of a profile without lab values. `prevention_hash` covers that
+//! document, so two readers with different scopes may get different hashes for the same profile on
+//! the same day; one reader gets the same hash in every language. `render` adds the words in one
+//! language and applies the item scopes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -596,29 +600,36 @@ fn add_months(d: NaiveDate, months: u32) -> NaiveDate {
 /// (text, code system, code, date, src id) of an immunization or a procedure.
 type CodedRow = (String, Option<String>, Option<String>, NaiveDate, String);
 
-/// The facts that may count as done. A record tagged sensitive is left out, as the state engine
-/// leaves it out: the document is the same for every caller, so it never holds what only
-/// read:sensitive may see.
+/// The facts that may count as done, from the rows this reader may see. A record tagged sensitive
+/// is left out for every reader, as the state engine leaves it out. A row of a domain the reader
+/// lacks is left out before matching, so the document is the one a database without that row
+/// gives: neither an item nor a count tells the reader it exists.
 async fn facts(
     conn: &mut PgConnection,
     profile_id: uuid::Uuid,
     as_of: NaiveDate,
     prev: &Prevention,
+    audience: &Audience,
 ) -> Result<(Vec<Fact>, Vec<Value>)> {
     let mut out = Vec::new();
     let mut unmatched = Vec::new();
     let vaccines: Vec<&Group> = prev.groups.values().filter(|g| g.vaccine).collect();
     let others: Vec<&Group> = prev.groups.values().filter(|g| !g.vaccine).collect();
-    let imms: Vec<CodedRow> = sqlx::query_as(
-        "select vaccine, code_system, code, coalesce(occurred, effective_at::date), src_id from immunization \
+    let records = audience.has(Domain::Records);
+    let imms: Vec<CodedRow> = if !records {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "select vaccine, code_system, code, coalesce(occurred, effective_at::date), src_id from immunization \
          where profile_id = $1 and status = 'current' and cardinality(sensitivity) = 0 \
          and coalesce(occurred, effective_at::date) <= $2 \
          order by 4, src_id",
-    )
-    .bind(profile_id)
-    .bind(as_of)
-    .fetch_all(&mut *conn)
-    .await?;
+        )
+        .bind(profile_id)
+        .bind(as_of)
+        .fetch_all(&mut *conn)
+        .await?
+    };
     for (name, system, code, date, src) in imms {
         let w = words(&name);
         let cvx = system
@@ -649,16 +660,20 @@ async fn facts(
             });
         }
     }
-    let procs: Vec<CodedRow> = sqlx::query_as(
-        "select text, code_system, code, coalesce(performed, effective_at::date), src_id from procedure \
-         where profile_id = $1 and status = 'current' and cardinality(sensitivity) = 0 \
-         and coalesce(performed, effective_at::date) <= $2 \
-         order by 4, src_id",
-    )
-    .bind(profile_id)
-    .bind(as_of)
-    .fetch_all(&mut *conn)
-    .await?;
+    let procs: Vec<CodedRow> = if !records {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "select text, code_system, code, coalesce(performed, effective_at::date), src_id from procedure \
+             where profile_id = $1 and status = 'current' and cardinality(sensitivity) = 0 \
+             and coalesce(performed, effective_at::date) <= $2 \
+             order by 4, src_id",
+        )
+        .bind(profile_id)
+        .bind(as_of)
+        .fetch_all(&mut *conn)
+        .await?
+    };
     for (name, system, code, date, src) in procs {
         let w = words(&name);
         let snomed = system.as_deref().is_some_and(|s| s.to_lowercase().contains("snomed"));
@@ -676,12 +691,13 @@ async fn facts(
     }
     let loincs: Vec<String> = others.iter().flat_map(|g| g.loinc.clone()).collect();
     let alias_groups: Vec<String> = others.iter().flat_map(|g| g.alias_groups.clone()).collect();
-    let obs: Vec<(Option<String>, String, NaiveDate, String)> = sqlx::query_as(
-        "select loinc, alias_group, effective_at::date, src_id from observation where profile_id = $1 \
-         and status = 'current' and cardinality(sensitivity) = 0 and effective_at < $2 \
-         and (loinc = any($3) or alias_group = any($4)) \
-         order by 3, src_id",
-    )
+    let obs: Vec<(Option<String>, String, NaiveDate, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select o.loinc, o.alias_group, o.effective_at::date, o.src_id from observation o where o.profile_id = $1 \
+         and o.status = 'current' and cardinality(o.sensitivity) = 0 and o.effective_at < $2 \
+         and (o.loinc = any($3) or o.alias_group = any($4)) and {} \
+         order by 3, 4",
+        audience.observation_sql("o")
+    )))
     .bind(profile_id)
     .bind(engine::day_end(as_of))
     .bind(&loincs)
@@ -876,23 +892,32 @@ impl Evidence {
     }
 }
 
-/// One document rule for Done, dated gap boundaries and reports that close visits. A raw
-/// activity export is never a medical record, even for someone who can read wearables.
+/// One document rule for Done, dated gap boundaries and reports that close visits: an active
+/// document of a domain this reader holds, never a sensitive one, as a record tagged sensitive never
+/// counts either (read:sensitive changes nothing here). A raw activity export is never a medical
+/// record, even for someone who can read wearables.
 pub(crate) fn evidence_document_sql(audience: &Audience) -> String {
     if !audience.has(Domain::Records) {
         return "false".into();
     }
+    let held: Vec<String> = Domain::ALL
+        .into_iter()
+        .filter(|d| audience.has(*d))
+        .map(|d| format!("'{}'", d.scope()))
+        .collect();
     format!(
-        "({} and {})",
+        "({} and {} in ({}) and not {})",
         ownhealth_core::documents::record_document_sql("d"),
-        audience.document_sql("d")
+        ownhealth_core::documents::scope_sql_for("d"),
+        held.join(", "),
+        ownhealth_core::documents::sensitive_document_sql("d.id")
     )
 }
 
 /// The evidence a `done` decision points at, when it still holds: a record of this profile that is
 /// current now (following its corrections to the version that replaced it) and not tagged sensitive,
-/// or an active document of this profile that this reader can cite. A hidden document behaves
-/// like missing evidence, without changing the decision for other readers.
+/// or an active, non-sensitive document of this profile that this reader can cite. Evidence this
+/// reader may not see behaves like missing evidence, without changing the decision for other readers.
 pub async fn evidence(
     conn: &mut PgConnection,
     profile_id: uuid::Uuid,
@@ -914,6 +939,9 @@ pub async fn evidence(
         let Some(t) = EVIDENCE_TABLES.iter().find(|t| **t == table) else {
             return Ok(None);
         };
+        if !audience.has(Domain::Records) {
+            return Ok(None);
+        }
         let day = |a: &str| match *t {
             "immunization" => format!("coalesce({a}.occurred, {a}.effective_at::date)"),
             "procedure" => format!("coalesce({a}.performed, {a}.effective_at::date)"),
@@ -1227,7 +1255,7 @@ pub async fn document(
     let mut unmatched = Vec::new();
     let (answers, decisions) = person_inputs(&mut *conn, profile.id, audience).await?;
     if let Some(rules) = rules {
-        let (facts, unknown) = facts(&mut *conn, profile.id, as_of, prev).await?;
+        let (facts, unknown) = facts(&mut *conn, profile.id, as_of, prev, audience).await?;
         unmatched = unknown;
         let sex = profile
             .sex_at_birth
@@ -1296,8 +1324,14 @@ pub async fn document(
         }
     }
     // a pack rule the country's file names keeps the pack as its evaluator and cites the country's
-    // guideline
-    for mut it in pack_items(body, pack) {
+    // guideline. Every one of them is a lab gap: a reader without read:labs gets none, not a count of
+    // them, so neither the list nor `withheld` moves when a lab value arrives.
+    let lab_gaps = if audience.has(Domain::Labs) {
+        pack_items(body, pack)
+    } else {
+        Vec::new()
+    };
+    for mut it in lab_gaps {
         if let Some((source, cite)) = rules.and_then(|r| r.pack_cites.get(&text(&it["rule"])))
             && let Some(m) = it.as_object_mut()
         {
@@ -1382,6 +1416,16 @@ pub fn visible(item: &Value, audience: &Audience) -> bool {
     needs(item, audience).is_empty()
 }
 
+/// The scopes a Due or gaps list can draw on that the reader lacks, sorted: a notice that is the same
+/// for every profile, so it says nothing about what the profile holds.
+pub fn lacking(audience: &Audience) -> Vec<&'static str> {
+    [Domain::Labs, Domain::Records]
+        .into_iter()
+        .filter(|d| !audience.has(*d))
+        .map(Domain::scope)
+        .collect()
+}
+
 /// The scopes the caller lacks to see one item.
 pub fn needs(item: &Value, audience: &Audience) -> Vec<&'static str> {
     let mut out = Vec::new();
@@ -1407,8 +1451,11 @@ fn pick(v: Option<&Value>, lang: &str) -> Option<String> {
 
 /// The document in one language for one caller: every item (shown or `hidden`) gains `title` and
 /// `why` (or `reason` for not_assessed), and a guideline row `record` {kind, text} for a form that
-/// records it. Items the scopes do not cover are left out, counted in `withheld`, and the scopes they
-/// need are named in `withheld_scopes`. Without read:records `prevention_hash` is left out too.
+/// records it. Items the scopes do not cover are left out and counted in `withheld`. A document built
+/// for this reader ([`build_for`]) holds no item of a domain the reader lacks, so the count moves
+/// only with rows the reader may see. `withheld_scopes` names every scope the list can draw on that
+/// the reader lacks ([`lacking`]), whatever the profile holds. Without read:records
+/// `prevention_hash` is left out too.
 pub fn render(doc: &Value, pack: &Pack, lang: &str, scopes: &Scopes) -> Result<Value> {
     let audience = Audience::of_scopes(scopes);
     let prev = load(pack)?;
@@ -1428,19 +1475,12 @@ pub fn render(doc: &Value, pack: &Pack, lang: &str, scopes: &Scopes) -> Result<V
         pick(Some(v), lang)
     };
     let mut withheld = 0;
-    let mut lacking: Vec<&str> = Vec::new();
     let mut whole = doc.as_object().cloned().unwrap_or_default();
     for list in ["items", "hidden"] {
         let mut items = Vec::new();
         for it in doc.get(list).and_then(Value::as_array).into_iter().flatten() {
-            let missing = needs(it, &audience);
-            if !missing.is_empty() {
+            if !visible(it, &audience) {
                 withheld += 1;
-                for s in missing {
-                    if !lacking.contains(&s) {
-                        lacking.push(s);
-                    }
-                }
                 continue;
             }
             let mut out = it.as_object().cloned().unwrap_or_default();
@@ -1523,8 +1563,7 @@ pub fn render(doc: &Value, pack: &Pack, lang: &str, scopes: &Scopes) -> Result<V
         whole.shift_remove("prevention_hash");
     }
     whole.insert("withheld".into(), json!(withheld));
-    lacking.sort_unstable();
-    whole.insert("withheld_scopes".into(), json!(lacking));
+    whole.insert("withheld_scopes".into(), json!(lacking(&audience)));
     Ok(Value::Object(whole))
 }
 

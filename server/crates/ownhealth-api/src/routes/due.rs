@@ -10,14 +10,20 @@
 //! ```
 //!
 //! Every item is a record, so a caller without read:records gets an empty list, and an item a lab
-//! value shows also needs read:labs. What the scopes leave out is counted in `withheld`. The
-//! `prevention_hash` covers the document built with this reader's evidence, in any language. A
-//! caller without read:records gets none (the audit row keeps it).
+//! value shows also needs read:labs. The document is built from the rows and documents this reader
+//! may see, so a reader without read:labs gets the list of a profile without lab values; what the
+//! scopes still leave out is counted in `withheld`, and `withheld_scopes` names the scopes the reader
+//! lacks whatever the profile holds. The `prevention_hash` covers that document: it is the same in
+//! every language, but two readers with different scopes may get different hashes. A caller without
+//! read:records gets none (the audit row keeps it).
 //!
 //! A decision is `snooze` (until a date, shown again the day after), `dismiss` (a reason is required)
-//! or `done` (evidence: a current record or an active document of the same profile, dated today or
+//! or `done` (evidence: a current record or an active document of the same profile, neither one
+//! sensitive, dated today or
 //! earlier; for a document gap `gap:<key>`, an undated document counts from its upload day). A lab gap needs read:labs to act on, as to see it. A new decision
-//! supersedes the current one; undo retracts it. A never-measured analyte is `never:<rule>:<group>`;
+//! supersedes the current one; undo retracts it. A decision whose evidence the writer may not read
+//! (a document of a domain they lack) stays as it is: a new decision or an undo gets the answer an
+//! unknown item gets, so the writer neither learns of it nor replaces it. A never-measured analyte is `never:<rule>:<group>`;
 //! a decision stored before, on the bare rule id, still covers each analyte of that rule without its
 //! own decision, and undo on any of them retracts it. Answers are "yes" or "no" to the closed list of
 //! `data/prevention/pack.yaml`; null retracts one. The audit rows carry ids and codes only: never a
@@ -246,6 +252,33 @@ async fn current_decision(conn: &mut PgConnection, profile_id: Uuid, key: &str) 
     .await?)
 }
 
+/// Whether the decision `id` cites evidence that holds for a reader with every scope but not for
+/// this writer. Such a decision is in force only for readers who see its evidence: the writer sees the
+/// item as open and must neither learn that the decision exists nor replace or retract it, so the
+/// caller answers as for an item or decision that does not exist.
+async fn hides_evidence(conn: &mut PgConnection, pid: Uuid, id: Uuid, writer: &Audience) -> Result<bool, ApiError> {
+    let (table, record, document): (Option<String>, Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("select evidence_table, evidence_id, document_id from prevention_decision where id = $1")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let (table, evidence) = match (table, record, document) {
+        (Some(t), Some(e), _) => (t, e),
+        (_, _, Some(e)) => ("document".to_string(), e),
+        _ => return Ok(false),
+    };
+    if prevention::evidence(&mut *conn, pid, &table, evidence, writer)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let everyone = Audience::of_scopes(&ownhealth_core::access::all_scopes());
+    Ok(prevention::evidence(conn, pid, &table, evidence, &everyone)
+        .await?
+        .is_some())
+}
+
 async fn decide(
     State(rt): State<Runtime>,
     caller: Caller,
@@ -279,11 +312,22 @@ async fn decide(
     if !known_item(&mut tx, pid, &key, &audience).await? {
         return Err(unknown_item());
     }
+    let old = current_decision(&mut tx, pid, &key).await?;
+    // a decision stored on a never-measured analyte's bare rule id still covers this analyte
+    let in_force = match (old, prevention::never_rule(&key)) {
+        (None, Some(rule)) => current_decision(&mut tx, pid, rule).await?,
+        (found, _) => found,
+    };
+    if let Some(id) = in_force
+        && hides_evidence(&mut tx, pid, id, &audience).await?
+    {
+        return Err(unknown_item());
+    }
     if let Some((table, id)) = &evidence {
         let Some(found) = prevention::evidence(&mut tx, pid, table, *id, &audience).await? else {
             return Err(bad_input(
                 "evidence_refused",
-                "For evidence.id, choose a current non-sensitive record or an active medical document you can read on this profile.",
+                "For evidence.id, choose a current non-sensitive record or an active, non-sensitive medical document you can read on this profile.",
             ));
         };
         // an undated record proves nothing on any day, and a later one not yet (a document gap takes
@@ -295,7 +339,6 @@ async fn decide(
             ));
         }
     }
-    let old = current_decision(&mut tx, pid, &key).await?;
     if let Some(old) = old {
         sqlx::query(
             "update prevention_decision set status = 'superseded', superseded_at = clock_timestamp() where id = $1",
@@ -344,6 +387,7 @@ async fn decide(
 async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(String, String)>) -> Answer {
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), Some("write")).await?;
+    let audience = Audience::of(&perm.own_only());
     // a lab gap the caller's scopes withhold has no decision they can see
     let hidden = lab_key(&key)? && !perm.own_scopes.contains("read:labs");
     let id = if hidden {
@@ -355,13 +399,18 @@ async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(S
             // never-measured item the profile really has reaches it, so a made-up `never:` key
             // cannot retract the decision of another row.
             None => match prevention::never_rule(&key) {
-                Some(rule) if known_item(&mut tx, perm.profile.id, &key, &Audience::of(&perm.own_only())).await? => {
+                Some(rule) if known_item(&mut tx, perm.profile.id, &key, &audience).await? => {
                     current_decision(&mut tx, perm.profile.id, rule).await?
                 }
                 _ => None,
             },
             found => found,
         }
+    };
+    // a decision whose evidence this writer may not see is not theirs to see or to retract
+    let id = match id {
+        Some(id) if hides_evidence(&mut tx, perm.profile.id, id, &audience).await? => None,
+        found => found,
     }
     .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown", "No decision about this item."))?;
     sqlx::query(
