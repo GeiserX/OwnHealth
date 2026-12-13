@@ -558,3 +558,102 @@ async fn withheld_scopes_do_not_depend_on_what_the_profile_holds() -> R {
     }
     Ok(())
 }
+
+/// Lucia's status as `scopes` read it, on a seeded database that holds her medicines (an iron
+/// supplement and azathioprine) when `records` and her genome findings (a TPMT intermediate
+/// metaboliser and an LPA risk marker) when `genome`. Lucia is a minor, so no adult screening rule
+/// claims the Lp(a) gap before the genome rule. The medicines' src ids (random per database) and
+/// the shared hash are taken out.
+async fn lucia_status(records: bool, genome: bool, scopes: &ownhealth_core::access::Scopes) -> anyhow::Result<Value> {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+    let s = seeded().await?;
+    let pid = s.pid("lucia");
+    if genome {
+        s.set_findings(
+            "lucia",
+            vec![
+                json!({"category": "pgx", "gene": "TPMT", "diplotype": "*1/*3A", "phenotype": "Intermediate Metabolizer",
+                       "evidence": "E1", "confidence": "high", "call_state": "alt", "src": "src_g71"}),
+                json!({"category": "risk_marker", "gene": "LPA", "rsid": "rs10455872", "evidence": "E2",
+                       "confidence": "medium", "call_state": "alt", "src": "src_g72"}),
+            ],
+        );
+    }
+    let mut srcs = Vec::new();
+    if records {
+        let mut c = s.pool().acquire().await?;
+        for (kind, name) in [
+            ("supplement", "Ferrous sulfate 325 mg"),
+            ("medication", "Azathioprine 50 mg"),
+        ] {
+            let rec = RecordIn::from_json(
+                "medication",
+                json!({"profile_id": pid, "kind": kind, "name": name, "started": "2026-09-01"}),
+            )?;
+            let mut source = SrcIn::new("manual");
+            source.profile_id = Some(pid);
+            let stored = add_record(&mut c, &rec, &SrcRef::New(source), RecordOptions::new("person")).await?;
+            srcs.push(stored.src_id);
+        }
+    }
+    let mut tx = s.pool().begin().await?;
+    let body = build_state(&mut tx, pid, as_of(), None).await?;
+    let view = common::view(&mut tx, pid, &body, scopes).await?;
+    let mut out = render(&view, "en", "as_reported", "full")?;
+    out["state_hash"] = Value::Null;
+    let mut text = out.to_string();
+    for (i, src) in srcs.iter().enumerate() {
+        text = text.replace(src.as_str(), &format!("src_med_{i}"));
+    }
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Re-review finding 1 (2026-12-13): a never-measured or stale gap is shown only to a reader that
+/// sees every fact its rule reads. `iron.ferritin.on_iron` reads the medicines,
+/// `genelab.lpa.lpa` the genome and `genelab.thiopurine.blood_count` both. Each reader's status
+/// equals its status on a database without the facts it may not read, on the reader's own
+/// evaluation and on the body a reader of every observation category and the genome reads as is.
+#[tokio::test]
+async fn a_gap_needs_every_fact_its_rule_reads() -> R {
+    // the control: a reader of everything sees the three gaps
+    let full = lucia_status(true, true, &all_scopes()).await?;
+    let rules: BTreeSet<String> = ["never_measured", "stale"]
+        .into_iter()
+        .flat_map(|key| full["data"][key].as_array().cloned().unwrap_or_default())
+        .filter_map(|gap| gap["rule"].as_str().map(str::to_string))
+        .collect();
+    for rule in [
+        "iron.ferritin.on_iron",
+        "genelab.lpa.lpa",
+        "genelab.thiopurine.blood_count",
+    ] {
+        assert!(rules.contains(rule), "{rule}: {full}");
+    }
+    for scopes in [
+        ["read:summary", "read:labs"].as_slice(),
+        &["read:summary", "read:labs", "read:records"],
+        &["read:summary", "read:labs", "read:genome"],
+        &[
+            "read:summary",
+            "read:labs",
+            "read:vitals",
+            "read:wearables",
+            "read:records",
+        ],
+        &[
+            "read:summary",
+            "read:labs",
+            "read:vitals",
+            "read:wearables",
+            "read:genome",
+        ],
+    ] {
+        let set = scope_set(scopes.iter().copied());
+        let (records, genome) = (scopes.contains(&"read:records"), scopes.contains(&"read:genome"));
+        let shown = lucia_status(true, true, &set).await?;
+        let control = lucia_status(records, genome, &set).await?;
+        assert_eq!(shown, control, "{scopes:?}");
+    }
+    Ok(())
+}

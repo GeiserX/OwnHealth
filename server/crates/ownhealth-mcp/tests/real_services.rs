@@ -182,6 +182,75 @@ async fn visibility_status_gene_drug_needs_records_too() -> R {
     Ok(())
 }
 
+/// Re-review finding 1 (2026-12-13) over MCP: a never-measured or stale gap is shown only to a
+/// token that sees every fact its rule reads, in the tool and in both status resources.
+/// `iron.ferritin.on_iron` reads the medicines, `genelab.thiopurine.blood_count` the medicines and
+/// the genome. The last token reads every observation category and the genome, so the renderer
+/// reads the shared body as it is.
+#[tokio::test]
+async fn visibility_status_gaps_need_every_fact_their_rule_reads() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let pid = w.pid("alex");
+    let mut c = w.conn().await?;
+    for (kind, name) in [
+        ("supplement", "Ferrous sulfate 325 mg"),
+        ("medication", "Azathioprine 50 mg"),
+    ] {
+        let med = json!({"profile_id": pid, "kind": kind, "name": name, "started": "2026-09-01"});
+        add_record_json(&mut c, "medication", med, pid).await?;
+    }
+    let ds = sqlx::query_scalar("select id from genome_dataset where profile_id=$1")
+        .bind(pid)
+        .fetch_one(&mut *c)
+        .await?;
+    let f = Finding {
+        phenotype: Some("Intermediate Metabolizer"),
+        diplotype: Some("*1/*3A"),
+        ..Finding::default()
+    };
+    add_finding(&mut c, pid, ds, &fact_hex(), "pgx", Some("TPMT"), f).await?;
+    const IRON: &str = "iron.ferritin.on_iron";
+    const THIOPURINE: &str = "genelab.thiopurine.blood_count";
+    for (s, want) in [
+        (all(), [IRON, THIOPURINE].as_slice()),
+        (scopes(&["read:summary", "read:labs"]), &[]),
+        (scopes(&["read:summary", "read:labs", "read:records"]), &[IRON]),
+        (scopes(&["read:summary", "read:labs", "read:genome"]), &[]),
+        (
+            scopes(&[
+                "read:summary",
+                "read:labs",
+                "read:vitals",
+                "read:wearables",
+                "read:genome",
+            ]),
+            &[],
+        ),
+    ] {
+        let name = format!("{s:?}");
+        let client = w.connect_real(&w.tok_scopes(s).await?).await?;
+        for text in [
+            status(&client).await?.to_string(),
+            client
+                .read_resource("ownhealth://profile/alex/status")
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .to_string(),
+            client
+                .read_resource("ownhealth://profile/alex/status.md")
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .to_string(),
+        ] {
+            for rule in [IRON, THIOPURINE] {
+                assert_eq!(text.contains(rule), want.contains(&rule), "{rule}, {name}: {text}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What a status answer tells a token about withheld content: the envelope's `withheld` and the
 /// text body's `withheld:` line.
 async fn withheld_of(c: &Client) -> anyhow::Result<(Value, Vec<String>)> {
