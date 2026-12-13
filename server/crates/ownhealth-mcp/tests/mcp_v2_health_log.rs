@@ -205,7 +205,16 @@ async fn pregnancies(mcp: &Client) -> anyhow::Result<Vec<Value>> {
 #[tokio::test]
 async fn an_agent_proposes_a_pregnancy_only_with_read_sensitive_and_never_sees_one_without() -> R {
     let w = world().await?;
-    let full = w.connect(&w.token(Tok::default()).await?).await?;
+    // Pseudonymous, so record ids come back as handles.
+    let full = w
+        .connect(
+            &w.token(Tok {
+                identity_mode: "pseudonymous",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
     let narrow = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
 
     // A token that cannot read sensitive records can neither list nor propose a pregnancy, and is
