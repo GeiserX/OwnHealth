@@ -1630,7 +1630,10 @@ async fn a_minimal_reader_without_the_cycle_gate_sees_no_cycle_source() -> R {
         ),
         ("list_notes", json!({"profile": p, "lifecycle": "all"})),
     ] {
-        seen.push(cl.call_tool(tool, args).await?.raw);
+        // a refusal names nothing, so each surface must answer before its silence counts
+        let r = cl.call_tool(tool, args).await?;
+        assert!(!r.is_error, "{tool}: {}", r.raw);
+        seen.push(r.raw);
     }
     for raw in &seen {
         let text = raw.to_string();

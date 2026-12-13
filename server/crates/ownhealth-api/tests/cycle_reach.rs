@@ -150,7 +150,11 @@ async fn mcp_once(a: &App, token: &str, method: &str, params: Value) -> anyhow::
 
 async fn tool(a: &App, token: &str, name: &str, args: Value) -> anyhow::Result<Value> {
     let r = mcp(a, token, "tools/call", json!({"name": name, "arguments": args})).await?;
-    anyhow::ensure!(r["result"]["isError"] != json!(true), "{name}: {r}");
+    // a positive control: a tool result that is no error, never a JSON-RPC error or a refusal as text
+    anyhow::ensure!(
+        r["error"].is_null() && r["result"].is_object() && r["result"]["isError"] != json!(true),
+        "{name}: {r}"
+    );
     Ok(r)
 }
 
@@ -640,6 +644,21 @@ async fn walk_mcp(a: &App, s: &Seeded, token: &str, found: &mut Findings) -> R {
         let leaks = s.leaks(&r.to_string(), &[], true);
         if !leaks.is_empty() {
             found.add(format!("MCP {method} shows {leaks:?}"));
+        }
+        // The word scan is off for the catalogue (other tools' descriptions name cycle words on
+        // purpose), so the cycle tools' own names are checked here.
+        if method == "tools/list" {
+            for tool in r["result"]["tools"].as_array().into_iter().flatten() {
+                let name = tool["name"].as_str().unwrap_or_default();
+                if [
+                    ownhealth_mcp::tools::cycle::LIST_SPEC.name,
+                    ownhealth_mcp::tools::cycle::HISTORY_SPEC.name,
+                ]
+                .contains(&name)
+                {
+                    found.add(format!("MCP tools/list offers {name}"));
+                }
+            }
         }
     }
     for spec in ownhealth_mcp::tools::REGISTRY {
