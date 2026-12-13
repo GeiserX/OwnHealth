@@ -7,7 +7,7 @@ async function trend(page: Page, noRange = false, failDefault = false) {
 		const si = units === 'si';
 		const unit = si ? 'mmol/L' : 'mg/dL';
 		const points = [-2, 0.004, 0.0041, si ? 3.4 : 131.5].map((value, i) => ({
-			date: '2025-0' + (i + 1) + '-01', src: 'point-' + i, unit, value, lab: i ? 'LabNorte' : null,
+			id: '00000000-0000-4000-8000-00000000000' + i, date: '2025-0' + (i + 1) + '-01', src: 'point-' + i, unit, value, lab: i ? 'LabNorte' : null,
 			printed: i === 3 ? '3.4 mmol/L' : String(value), flag: i === 3 ? 'H' : null,
 			comparator: i === 0 ? '<' : null, range: noRange || i !== 3 ? null : '< 3,36',
 			ref_high: noRange || i !== 3 ? null : si ? 3.36 : 130, ref_low: null
