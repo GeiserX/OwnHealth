@@ -1494,7 +1494,11 @@ async fn finish_envelope(
     let profile = match call.perm.as_ref() {
         // a slug is a first name: minimal mode names the profile by its opaque handle on every tool;
         // a legacy tool with a keyset (list_pending_documents) otherwise keeps naming it by slug
-        Some(p) if v2 || call.mode == "minimal" || (answer.keyset.is_some() && spec(&call.tool).is_some_and(ToolSpec::is_v2)) => {
+        Some(p)
+            if v2
+                || call.mode == "minimal"
+                || (answer.keyset.is_some() && spec(&call.tool).is_some_and(ToolSpec::is_v2)) =>
+        {
             if call.mode == "minimal" {
                 json!(v2_contract::minimal_profile_handle(secret, call.principal, p))
             } else {
