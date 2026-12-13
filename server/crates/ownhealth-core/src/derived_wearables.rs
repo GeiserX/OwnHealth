@@ -408,7 +408,11 @@ pub async fn save(
     if let Some((id, document, same)) = prior {
         // The same file again: lock its document in the review lock order (an approval already holds
         // it as the upload's duplicate) and read it again under that lock before answering the series.
-        if same && crate::lock_set::lock_document(conn, document, crate::lock_set::RowMode::Share).await?.taken() {
+        if same
+            && crate::lock_set::lock_document(conn, document, crate::lock_set::RowMode::Share)
+                .await?
+                .taken()
+        {
             let still: Option<bool> = sqlx::query_scalar(
                 "select profile_id is not distinct from $1 and status = 'active' and blob_sha256 = decode($2, 'hex')
                  from document where id = $3",

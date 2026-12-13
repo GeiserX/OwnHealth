@@ -138,13 +138,12 @@ fn apply<'a>(
         if !change.required_documents.contains(&derivation.document_id) {
             return Err(dw::unavailable().into());
         }
-        let active: Option<Uuid> = sqlx::query_scalar(
-            "select id from document where id = $1 and profile_id = $2 and status = 'active'",
-        )
-        .bind(derivation.document_id)
-        .bind(ctx.reviewer_permission.profile.id)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let active: Option<Uuid> =
+            sqlx::query_scalar("select id from document where id = $1 and profile_id = $2 and status = 'active'")
+                .bind(derivation.document_id)
+                .bind(ctx.reviewer_permission.profile.id)
+                .fetch_optional(&mut *conn)
+                .await?;
         if active.is_none() {
             return Err(dw::unavailable().into());
         }
