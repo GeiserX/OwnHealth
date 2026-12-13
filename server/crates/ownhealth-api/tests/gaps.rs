@@ -667,3 +667,120 @@ async fn a_decision_on_hidden_evidence_is_neither_replaced_nor_revealed() -> R {
     assert_eq!(screening(&a.get("sam", DUE).await?.1), screening(&done));
     Ok(())
 }
+
+/// Alex's grant on Sam's profile, with exactly these scopes (alex is a viewer there).
+async fn alex_on_sam(a: &App, scopes: &[&str]) -> R {
+    let mut c = a.conn().await?;
+    ownhealth_core::access::set_grant(
+        &mut c,
+        a.family.user("alex"),
+        a.family.profile("sam"),
+        "viewer",
+        Some(&ownhealth_core::access::scope_set(scopes.iter().copied())),
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+/// GET /due for a reader without read:records draws on nothing that needs it: neither an answer
+/// (hysterectomy) nor a lab value moves the list or `withheld`, while a records reader sees both.
+#[tokio::test]
+async fn a_reader_without_records_learns_nothing_from_answers_or_labs_on_due() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+    let a = app().await?;
+    let due = "/profiles/sam/due?lang=en";
+    let readers: [&[&str]; 3] = [
+        &["read:summary"],
+        &["read:summary", "read:labs"],
+        &["read:summary", "read:records", "read:labs"],
+    ];
+    let mut before = Vec::new();
+    for scopes in readers {
+        alex_on_sam(&a, scopes).await?;
+        before.push(a.get("alex", due).await?.1);
+    }
+    let req = Request::put("/profiles/sam/prevention-answers?lang=en")
+        .header(header::COOKIE, a.cookie("sam").await?)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"hysterectomy": "yes"}).to_string()))?;
+    let (s, v) = a.send(req).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // a recent value: the analyte's never-measured gap closes rather than turning stale
+    let day = (ownhealth_core::access::today_utc() - chrono::Duration::days(10)).to_string();
+    let mut c = a.conn().await?;
+    let o = lane_i::obs(a.family.profile("sam"), "120", json!({"day": day}));
+    commit_observation(
+        &mut c,
+        &o,
+        &SrcRef::New(lane_i::manual_src()),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    drop(c);
+    for (scopes, before) in readers.into_iter().zip(&before) {
+        alex_on_sam(&a, scopes).await?;
+        let (s, after) = a.get("alex", due).await?;
+        assert_eq!(s, StatusCode::OK, "{after}");
+        if scopes.contains(&"read:records") {
+            // the control: the answer and the lab value did change the list
+            assert_ne!(&after, before, "{scopes:?}");
+        } else {
+            assert_eq!(&after, before, "{scopes:?}");
+            assert_eq!(after["items"], json!([]), "{scopes:?} {after}");
+            assert_eq!(after["withheld"], 0, "{scopes:?} {after}");
+        }
+    }
+    Ok(())
+}
+
+/// An undo on a gap the writer cannot see (a hole a lab value bounds, for a writer without
+/// read:labs) gets the answer a missing decision gets, and the owner's snooze stays; with read:labs
+/// the same writer may undo it.
+#[tokio::test]
+async fn an_undo_on_a_hole_a_hidden_lab_bounds_reads_as_no_decision() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    for (value, day) in [("120", "2023-01-10"), ("118", "2024-06-01")] {
+        let o = lane_i::obs(carmen, value, json!({"day": day}));
+        commit_observation(
+            &mut c,
+            &o,
+            &SrcRef::New(lane_i::manual_src()),
+            CommitOptions::new("person"),
+        )
+        .await?;
+    }
+    drop(c);
+    let hole = "/profiles/carmen/due/gap:hole:2023-01-10:2024-06-01/decision";
+    let until = (ownhealth_core::access::today_utc() + chrono::Duration::days(30)).to_string();
+    let (s, v) = a
+        .post("alex", hole, Some(json!({"kind": "snooze", "until": until})))
+        .await?;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+
+    grant_reader(&a, &[]).await?;
+    let cookie = a.cookie("sam").await?;
+    let delete = |uri: &str| -> anyhow::Result<Request<Body>> {
+        Ok(Request::delete(uri)
+            .header(header::COOKIE, cookie.as_str())
+            .body(Body::empty())?)
+    };
+    let missing = a.send(delete("/profiles/carmen/due/gap:no-such-gap/decision")?).await?;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND, "{}", missing.1);
+    assert_eq!(a.send(delete(hole)?).await?, missing);
+    let current = "select count(*) from prevention_decision where item_key = 'gap:hole:2023-01-10:2024-06-01' \
+                   and status = 'current'";
+    assert_eq!(a.count(current).await?, 1, "the snooze stays in force");
+
+    grant_reader(&a, &["read:labs"]).await?;
+    let (s, v) = a.send(delete(hole)?).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(a.count(current).await?, 0);
+    Ok(())
+}
