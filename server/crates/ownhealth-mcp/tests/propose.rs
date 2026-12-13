@@ -515,6 +515,14 @@ async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
     let w = world().await?;
     let token = w.tok().await?;
     w.set_limit(&token, "rate_per_min", 1000).await?;
+    // the pages come back to back; refill the call bucket so its burst of 20 never ends the walk
+    let refill = || {
+        sqlx::query(
+            "update mcp_rate set tokens = 20 from api_token t where mcp_rate.token_id = t.id and t.prefix = $1",
+        )
+        .bind(&token[..15])
+        .execute(&w.db.pool)
+    };
     let c = w.connect(&token).await?;
     let doc = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
     let rows: Vec<Value> = (0..100)
@@ -522,6 +530,7 @@ async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
         .collect();
     let mut call = json!({"profile": "alex", "kind": "observations", "request_id": Uuid::new_v4(),
                           "payload": {"doc_id": doc, "rows": rows}});
+    refill().await?;
     let first = c.call_tool("propose", call.clone()).await?.ok();
     assert_eq!(first["data"]["summary"]["rows"], 100, "{}", first["data"]["summary"]);
     assert_eq!(first["budget"]["truncated"], true, "{}", first["budget"]);
@@ -534,6 +543,7 @@ async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
     let mut cursor = first["next_cursor"].clone();
     while let Some(next) = cursor.as_str() {
         call["cursor"] = json!(next);
+        refill().await?;
         let page = c.call_tool("propose", call.clone()).await?.ok();
         assert_eq!(page["data"]["proposal_id"], proposal);
         assert!(page["budget"]["tokens_est"].as_u64().is_some_and(|n| n <= 1000));
@@ -550,14 +560,17 @@ async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
 
     // Without a request id, the cursor must still never create another write.
     let mut legacy = json!({"profile": "alex", "kind": "observations", "payload": call["payload"]});
+    refill().await?;
     let pending = c.call_tool("propose", legacy.clone()).await?.ok();
     assert_eq!(pending["data"]["proposal_id"], proposal);
     legacy["cursor"] = pending["next_cursor"].clone();
+    refill().await?;
     let second = c.call_tool("propose", legacy.clone()).await?.ok();
     assert_eq!(second["data"]["proposal_id"], proposal);
     let it = item(&w, proposal.as_str().unwrap_or_default()).await?;
     let mut conn = w.conn().await?;
     review::dismiss(&mut conn, item_id(&it)?, w.user("alex"), None).await?;
+    refill().await?;
     let refused = c.call_tool("propose", legacy).await?.err();
     assert_eq!(refused["code"], "bad_input");
     let remaining: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")

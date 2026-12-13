@@ -1385,7 +1385,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     a.counters = counters;
     a.prune = false;
     // a batch of rows pages like a read; the cursor repeats the call, which finds this proposal
-    a.pageable = (kind == "observations").then_some("rows");
+    a.pageable = (kind == "observations" && reviewed.is_none()).then_some("rows");
     Ok(a)
 }
 
