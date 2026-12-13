@@ -22,6 +22,8 @@
 	import { statusParts } from '#lib/logic/manual_entry';
 	import { currentProfile } from '#lib/state/app.svelte';
 
+	// `refresh` counts the changes to the medicines on the page: each one asks the check again.
+	let { refresh = 0 }: { refresh?: number } = $props();
 	const prof = $derived(currentProfile());
 	const drug = $derived(page.url.searchParams.get('drug') ?? '');
 	let query = $state('');
@@ -34,9 +36,11 @@
 	$effect(() => {
 		const slug = prof?.slug;
 		const d = drug.trim();
+		const n = refresh;
 		const asOf = $localDay;
+		void i18n.lang;
 		if (!slug || !d) return;
-		check.run(() => getDrugCheckView(slug, d, i18n.lang, asOf), `${slug}/${d}/${asOf}`);
+		check.run(() => getDrugCheckView(slug, d, i18n.lang, asOf), `${slug}/${d}/${asOf}/${n}`);
 	});
 	$effect(() => {
 		const slug = prof?.slug;
@@ -51,6 +55,13 @@
 	}
 	const c = $derived(drug ? check.data : null);
 	const unknown = $derived(check.error instanceof ApiError && check.error.code === 'drug_unknown');
+	// what the table covers and the close names it knows, from the answer's detail
+	const unknownHelp = $derived.by(() => {
+		const d = unknown ? (check.error as ApiError).detail : {};
+		const n = typeof d.drug_count === 'number' ? d.drug_count : null;
+		const near = Array.isArray(d.suggestions) ? d.suggestions.filter((x): x is string => typeof x === 'string') : [];
+		return { n, near };
+	});
 	const relTone = (r: string): 'watch' | 'info' | 'stale' => (r.startsWith('inhibitor') || r.startsWith('inducer') ? 'watch' : r === 'same_drug' ? 'info' : 'stale');
 	const EXAMPLES = ['clopidogrel', 'codeine', 'warfarin', 'simvastatin'];
 	// The answer names a lab value by its date; the chip opens the source, which shows the lab and page.
@@ -89,7 +100,18 @@
 		</div>
 	</div>
 {:else if unknown}
-	<div class="card"><div class="empty">{tf('i2_drug_unknown', { drug })}</div></div>
+	<div class="card">
+		<div class="empty">
+			<div>{tf('i2_drug_unknown', { drug })}</div>
+			{#if unknownHelp.n != null}<div class="muted" style="margin-top:6px;font-size:12.5px">{tf('i2_drug_covers', { n: unknownHelp.n })}</div>{/if}
+			{#if unknownHelp.near.length}
+				<div class="p2row" style="justify-content:center;margin-top:8px">
+					<span class="muted" style="font-size:12.5px">{t('i2_drug_near')}</span>
+					{#each unknownHelp.near as ex (ex)}<a class="chip" href="?drug={encodeURIComponent(ex)}">{ex}</a>{/each}
+				</div>
+			{/if}
+		</div>
+	</div>
 {:else if check.error}
 	<div class="card"><NotReady error={check.error} /></div>
 {:else if check.loading && !c}

@@ -12,9 +12,10 @@
 	import { addManualObservation, correctRecord, createRecord } from '#lib/api';
 	import type { RecordOut } from '#lib/api/types';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { errText } from '#lib/components/pages1/util.svelte';
+	import { cap, errText } from '#lib/components/pages1/util.svelte';
+	import { endMin, rangeError, rangeFields } from '#lib/logic/date_range';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleNoLonger, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { localDay } from '#lib/state/calendar';
 	import { localTime, occurrences } from '#lib/logic/calendar';
 	import { visitDate } from '#lib/logic/visit';
@@ -75,7 +76,9 @@
 	const first = untrack(() => {
 		if (correcting) {
 			const k = correcting.kind as EntryKind;
-			return { kind: k, f: { ...fieldsOf(k, correcting.detail), ...(stopping ? { no_longer: '1' } : {}) } };
+			const stored = fieldsOf(k, correcting.detail);
+			// a medicine stopped now ends today unless the person says another day or clears it
+			return { kind: k, f: { ...stored, ...(stopping ? { no_longer: '1', stopped: fieldText(stored.stopped) ?? today } : {}) } };
 		}
 		const k = startKind && kinds.includes(startKind) ? startKind : kinds[0];
 		return { kind: k, f: baseline(k) };
@@ -87,6 +90,8 @@
 	const drafts: Partial<Record<EntryKind, Fields>> = {};
 	let reason = $state(untrack(() => (stopping ? t('me_no_longer') : '')));
 	let busy = $state(false);
+	// the end date the "no longer taken" box filled in, so unchecking it takes back only that day
+	let autoStopped: string | null = null;
 	let error = $state<string | null>(null);
 	let saved = $state(0);
 
@@ -116,7 +121,8 @@
 	let occurrence = $state('');
 	const body = () => recordBody(kind, { ...f, medicine_identity: identityFor === val('name') ? f.medicine_identity : '', occurrence, verification_choice: verificationChoice }, today, correcting?.detail);
 	// Marking a medicine as no longer taken asks only for the day it ended, which may stay empty; alone,
-	// that field is named as an end date, not as the "until" that pairs with "since".
+	// that field is named as an end date, not as the "until" that pairs with "since". An active diagnosis
+	// shows an end only when one is stored, and that end stays editable, so a wrong one can be cleared.
 	const shown = $derived(
 		stopping
 			? FIELDS[kind].filter(([k]) => k === 'stopped').map(([k, , ty, req]): typeof FIELDS[EntryKind][number] => [k, 'me_f_end', ty, req])
@@ -141,6 +147,11 @@
 		if (((kind === 'observation' || kind === 'smoking') && k === 'date') ||
 			(kind === 'visit' && k === 'period_start') ||
 			(kind === 'medication' && k === 'stopped' && f.no_longer === '1')) return today;
+	};
+	// The end of a range starts at its start day: the browser's picker opens there and an earlier day is refused.
+	const minDate = (k: string) => {
+		const r = rangeFields(kind);
+		return r && k === r.end ? endMin(f[r.start]) : undefined;
 	};
 	// A dose number is held to 1 to 99, except a stored dose that a correction leaves as it is (saved before
 	// the bounds, or imported as it came), so a correction of the name or the day still saves.
@@ -213,6 +224,11 @@
 		}
 		if (moved && occurrences(moved).length !== 1 && !occurrences(moved).includes(occurrence)) {
 			error = t(occurrences(moved).length ? 'clock_repeat' : 'err_local_time');
+			return;
+		}
+		// an end before the start, said beside the form before the server refuses it
+		if (rangeFields(kind) && rangeError(kind, correcting ? { ...correcting.detail, ...body() } : body())) {
+			error = t('err_date_range');
 			return;
 		}
 		let obsParsed: ReturnType<typeof parseManualValue> = null;
@@ -315,7 +331,7 @@
 			{@const timeInvalid = k === 'time' && observationTime === null}
 			<div>
 				<label
-					>{t(key)}{#if isValue(k)}<input autocomplete="off"
+					>{cap(t(key))}{#if isValue(k)}<input autocomplete="off"
 							bind:this={valueInput}
 							class="p2in"
 							type="text"
@@ -324,7 +340,7 @@
 							maxlength={MANUAL_RESULT_MAX_LENGTH}
 							oninput={checkValue}
 							aria-describedby="{uid}-val-hint"
-						/>{:else}<input autocomplete="off" class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+						/>{:else}<input autocomplete="off" class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} min={type === 'number' ? (bounded(k) ? 1 : undefined) : minDate(k)} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
 				{#if isValue(k)}
 					<div class="dim mehint" id="{uid}-val-hint">{t('me_val_hint')}</div>
@@ -341,7 +357,9 @@
 			<select class="p2in" disabled={busy} value={f.course ?? (f.no_longer ? 'stopped' : f.held ? 'on_hold' : 'active')}
 				onchange={e => {
 					f.course = e.currentTarget.value;
-					f.no_longer = f.course === 'stopped' ? '1' : '';
+					// ended fills in today when no end is given; leaving ended removes that filled-in day,
+					// and resuming clears an end that has passed
+					autoStopped = toggleNoLonger(f, f.course === 'stopped', today, autoStopped);
 					if (!f.no_longer && f.stopped && String(f.stopped) <= today) f.stopped = '';
 				}}>
 				{#each ['active','on_hold','stopped'] as state (state)}<option value={state}>{t('med_st_' + state)}</option>{/each}
