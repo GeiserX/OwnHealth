@@ -283,10 +283,14 @@ pub const SYMPTOM_EPISODE: &KindSpec = &KindSpec {
 
 fn symptom_check(f: &Map<String, Value>) -> Result<()> {
     if f["started_on"].is_null() == f["started_at"].is_null() {
-        return Err(Error::Invalid("started_on: provide exactly one of started_on or started_at".into()));
+        return Err(Error::Invalid(
+            "started_on: provide exactly one of started_on or started_at".into(),
+        ));
     }
     if !f["ended_on"].is_null() && !f["ended_at"].is_null() {
-        return Err(Error::Invalid("ended_on: provide only one of ended_on or ended_at".into()));
+        return Err(Error::Invalid(
+            "ended_on: provide only one of ended_on or ended_at".into(),
+        ));
     }
     // Compare instants with their offsets. With only a date on either side, compare UTC
     // calendar days so the decision stays the same after a timestamptz round trip.
@@ -314,8 +318,16 @@ const TRIGGER_URL: &str = "urn:ownhealth:fhir:symptom-trigger";
 
 fn symptom_to_fhir(row: &Map<String, Value>) -> Value {
     let mut period = Map::new();
-    put(&mut period, "start", some(row, "started_at").or_else(|| some(row, "started_on")));
-    put(&mut period, "end", some(row, "ended_at").or_else(|| some(row, "ended_on")));
+    put(
+        &mut period,
+        "start",
+        some(row, "started_at").or_else(|| some(row, "started_on")),
+    );
+    put(
+        &mut period,
+        "end",
+        some(row, "ended_at").or_else(|| some(row, "ended_on")),
+    );
     let mut out = Map::new();
     out.insert("status".into(), json!("final"));
     out.insert(

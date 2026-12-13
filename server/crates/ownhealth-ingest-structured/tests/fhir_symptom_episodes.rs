@@ -38,10 +38,18 @@ async fn marked_observations_keep_precision_and_changed_episodes_wait_for_review
         json!({"symptom":"Headache","started_at":"2026-03-02T14:15:00Z","ended_at":"2026-03-02T14:30:00Z"}),
     ] {
         let written = log::add(
-            &mut tx, spec, fam.profile("alex"), raw.as_object().expect("fields"),
-            &["reproductive".into()], &src, &opts,
-        ).await?;
-        let row = log::get(&mut tx, spec, fam.profile("alex"), written.id, true).await?.expect("episode");
+            &mut tx,
+            spec,
+            fam.profile("alex"),
+            raw.as_object().expect("fields"),
+            &["reproductive".into()],
+            &src,
+            &opts,
+        )
+        .await?;
+        let row = log::get(&mut tx, spec, fam.profile("alex"), written.id, true)
+            .await?
+            .expect("episode");
         exported.push(log::fhir_resource(spec, &row));
     }
     assert_eq!(exported[0]["effectivePeriod"], json!({"start":"2026-03-02"}));
@@ -61,8 +69,12 @@ async fn marked_observations_keep_precision_and_changed_episodes_wait_for_review
     assert_eq!(rows[1]["scale"], "0–10");
     assert_eq!(rows[1]["intensity"], 0);
     assert_eq!(rows[1]["note"], "After lunch");
-    assert_eq!(rows[1]["triggers"], json!(["Light","Noise"]));
-    assert!(log::list(&mut tx, spec, pid, None, false, VersionView::All).await?.is_empty());
+    assert_eq!(rows[1]["triggers"], json!(["Light", "Noise"]));
+    assert!(
+        log::list(&mut tx, spec, pid, None, false, VersionView::All)
+            .await?
+            .is_empty()
+    );
 
     // The second item is unchanged. The first has an end date and no longer includes labels.
     exported[0]["effectivePeriod"]["end"] = json!("2026-03-03");
@@ -71,9 +83,18 @@ async fn marked_observations_keep_precision_and_changed_episodes_wait_for_review
     let doc = store_doc(&mut tx, &env.blobs, &fam, "carmen", &data, "updated.json", JSON).await?;
     let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
     assert_eq!(summary.reasons.get("conflict"), Some(&1), "{summary:?}");
-    let held = review::list_items(&mut tx, &ItemQuery {
-        document_id: Some(doc), status: Some("open".into()), ..ItemQuery::default()
-    }).await?.into_iter().find(|i| i.payload["record_kind"] == spec.kind).expect("held change");
+    let held = review::list_items(
+        &mut tx,
+        &ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        },
+    )
+    .await?
+    .into_iter()
+    .find(|i| i.payload["record_kind"] == spec.kind)
+    .expect("held change");
     assert_eq!(held.payload["supersedes"], rows[1]["id"]);
     assert_eq!(held.payload["record"]["sensitivity"], json!(["reproductive"]));
     review::accept(&mut tx, held.id, fam.user("alex"), None).await?;
@@ -81,6 +102,9 @@ async fn marked_observations_keep_precision_and_changed_episodes_wait_for_review
     assert_eq!(current.len(), 2);
     assert_eq!(current[1]["ended_on"], "2026-03-03");
     assert_eq!(current[1]["sensitivity"], json!(["reproductive"]));
-    assert_eq!(log::list(&mut tx, spec, pid, None, true, VersionView::All).await?.len(), 3);
+    assert_eq!(
+        log::list(&mut tx, spec, pid, None, true, VersionView::All).await?.len(),
+        3
+    );
     Ok(())
 }
