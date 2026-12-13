@@ -14,6 +14,7 @@
 	import { ApiError } from '#lib/api/core';
 	import type { ShlAccess, ShlCreateIn, ShlCreated, ShlLink, ShlList } from '#lib/api/types';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
+	import FeatureOff from '#lib/components/FeatureOff.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
@@ -22,7 +23,7 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS, type Lang } from '#lib/i18n/langs';
 	import { copyText } from '#lib/logic/inbox';
-	import { app, currentProfile, setProfile } from '#lib/state/app.svelte';
+	import { app, currentProfile, isOn, setProfile } from '#lib/state/app.svelte';
 	import { createLink, linkAccess, listLinks, revokeLink } from './api';
 	import { DAYS, DEFAULT_DAYS, PICKS, accessKey, canShare, categoriesFor, expiryKey, mayShare, pinProblem, profileForLinks, revocable, shownCategories, stateOf } from './logic';
 	import { qrOf } from './qr';
@@ -212,7 +213,10 @@
 	<div class="sl-wrap">
 		<!-- in the page from the start, so a screen reader announces the new link when it appears -->
 		<div class="sr-only" aria-live="polite">{fresh ? madeTitle(fresh) : ''}</div>
-		{#if links.data && !canShare(open)}
+		{#if !isOn('sharing')}
+			<!-- off on this install: said before any field is filled, never after Create -->
+			<FeatureOff feature="sharing" />
+		{:else if links.data && !canShare(open)}
 			<div class="card"><div class="empty" role="status">{tf('shl_summary_closed', { name })}</div></div>
 		{:else if links.data}
 		<section class="card p2form" aria-labelledby="shl-new">

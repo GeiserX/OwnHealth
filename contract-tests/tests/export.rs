@@ -83,6 +83,7 @@ async fn the_demo_export_of_alex() -> anyhow::Result<()> {
         "ownhealth/genome_finding.ndjson",
         "ownhealth/note.ndjson",
         "ownhealth/note_quote.ndjson",
+        "ownhealth/note_source.ndjson",
         "ownhealth/review_item.ndjson",
         "ownhealth/src.ndjson",
         "ownhealth/wearable_sample.ndjson",
