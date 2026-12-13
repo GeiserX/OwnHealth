@@ -277,9 +277,11 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             matches!(
                 tool["name"].as_str(),
                 Some(
-                    "get_family_history"
+                    "get_cycle_history"
+                        | "get_family_history"
                         | "get_timeline"
                         | "get_wearables"
+                        | "list_cycle_entries"
                         | "list_profiles"
                         | "list_records"
                         | "propose_change"
