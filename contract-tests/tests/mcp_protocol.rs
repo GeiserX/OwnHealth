@@ -227,12 +227,15 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             "get_genome_findings",
             "get_health_status",
             "get_import_status",
+            "get_note",
             "get_source",
             "get_timeline",
             "get_trend",
             "get_wearables",
+            "list_care_directives",
             "list_documents",
             "list_genome_comparisons",
+            "list_notes",
             "list_pending_documents",
             "list_profiles",
             "list_records",
@@ -326,17 +329,25 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
     let cases: [(&[&str], &[&str]); 7] = [
         (
             &["read:summary"],
-            &["get_health_status", "get_source", "list_profiles"],
+            &[
+                "get_health_status",
+                "get_note",
+                "get_source",
+                "list_notes",
+                "list_profiles",
+            ],
         ),
         (
             &["read:summary", "read:labs", "read:vitals"],
             &[
                 "check_drug",
                 "get_health_status",
+                "get_note",
                 "get_source",
                 "get_timeline",
                 "get_trend",
                 "list_documents",
+                "list_notes",
                 "list_profiles",
                 "list_records",
                 "search_observations",
@@ -361,9 +372,12 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
                 "check_drug",
                 "get_family_history",
                 "get_import_status",
+                "get_note",
                 "get_source",
                 "get_timeline",
+                "list_care_directives",
                 "list_documents",
+                "list_notes",
                 "list_pending_documents",
                 "list_records",
                 "propose",
@@ -433,7 +447,13 @@ async fn tools_list_follows_the_grant_not_only_the_token() -> anyhow::Result<()>
     got.sort();
     assert_eq!(
         got,
-        ["get_health_status", "get_source", "list_profiles"],
+        [
+            "get_health_status",
+            "get_note",
+            "get_source",
+            "list_notes",
+            "list_profiles",
+        ],
         "a viewer's grant is read:summary"
     );
     let r = mcp
