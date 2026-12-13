@@ -1328,10 +1328,6 @@ pub async fn assign_document(
     // connection, so the locks hold until the move's writes are done.
     use sqlx::Connection as _;
     let mut tx = conn.begin().await?;
-    // The household's history head first when the document has shared-relative placements: the
-    // move closes and opens them. A caller that locked profiles or the document holds the head
-    // already, as the assign route and the review accept do (#305 review, finding 9).
-    ownhealth_core::family::intake::lock_for_document_event(&mut tx, document_id).await?;
     let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, document_id, Some(profile_id)).await?;
     match assign_locked_document(&mut tx, blobs, &locked, document_id, profile_id, user_id, skip_item).await {
         Ok(moved) => {

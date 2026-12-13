@@ -712,7 +712,7 @@ pub use crate::lock_set::RowMode as ProfileLock;
 /// and the family history head then refuses to come after it. A key-share lock blocks only a
 /// deletion, never a move or an import that waits on the head, so it leaves no mark.
 pub async fn lock_profile(conn: &mut PgConnection, profile_id: Uuid, mode: ProfileLock) -> Result<Option<Uuid>> {
-    if !crate::lock_set::lock_profile(&mut *conn, profile_id, mode).await? {
+    if !lock_profile_row(&mut *conn, profile_id, mode).await? {
         return Ok(None);
     }
     Ok(sqlx::query_scalar("select household_id from profile where id = $1")
@@ -721,25 +721,43 @@ pub async fn lock_profile(conn: &mut PgConnection, profile_id: Uuid, mode: Profi
         .await?)
 }
 
+/// A profile row lock in `mode`: through the lock primitive inside a transaction, where it lives until
+/// the transaction ends. Outside one the primitive holds nothing, so the statement runs alone as it always
+/// did: it waits for a transaction that holds the row, and ends with itself. False when no such profile.
+async fn lock_profile_row(conn: &mut PgConnection, profile_id: Uuid, mode: ProfileLock) -> Result<bool> {
+    use sqlx::Connection as _;
+    if conn.is_in_transaction() {
+        return crate::lock_set::lock_profile(conn, profile_id, mode).await;
+    }
+    let sql = match mode {
+        ProfileLock::Update => "select id from profile where id = $1 for update",
+        ProfileLock::NoKeyUpdate => "select id from profile where id = $1 for no key update",
+        ProfileLock::Share => "select id from profile where id = $1 for share",
+        ProfileLock::KeyShare => "select id from profile where id = $1 for key share",
+    };
+    let found: Option<Uuid> = sqlx::query_scalar(sql).bind(profile_id).fetch_optional(conn).await?;
+    Ok(found.is_some())
+}
+
 /// See [`crate::review_locks`] for the lock order across review and document mutations.
 /// The profile also precedes grant locks for moves, FHIR version locks, and import transfers.
 /// Use `FOR UPDATE` for deletion and `FOR NO KEY UPDATE` for writes such as family mutations.
 /// The exclusive deletion lock fences off its FK-driven passes over dependent rows.
 pub async fn lock_profile_for_update(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
-    crate::lock_set::lock_profile(conn, profile_id, crate::lock_set::RowMode::NoKeyUpdate).await
+    lock_profile_row(conn, profile_id, ProfileLock::NoKeyUpdate).await
 }
 
 /// Lock a `profile` row `FOR SHARE` first in transactions that only need a shared profile lock
 /// (for example non-family review approvals that call `lock_versions` / `reviewed_version`)
 /// and will never upgrade the lock to `FOR NO KEY UPDATE`.
 pub async fn lock_profile_for_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
-    crate::lock_set::lock_profile(conn, profile_id, crate::lock_set::RowMode::Share).await
+    lock_profile_row(conn, profile_id, ProfileLock::Share).await
 }
 
 /// Protect the profile key before locking dependent rows. This conflicts with profile deletion
 /// (`FOR UPDATE`) and permits `FOR NO KEY UPDATE` and other non-key updates.
 pub async fn lock_profile_for_key_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
-    crate::lock_set::lock_profile(conn, profile_id, crate::lock_set::RowMode::KeyShare).await
+    lock_profile_row(conn, profile_id, ProfileLock::KeyShare).await
 }
 
 /// Lock profile `profile_id` in `mode`, then hold `user`'s grant on it and the user's account

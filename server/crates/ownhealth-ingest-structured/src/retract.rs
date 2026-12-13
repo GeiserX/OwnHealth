@@ -258,21 +258,7 @@ pub use ownhealth_core::review_locks::imports_family_members;
 
 /// Lock the owner, any export advisory key, and the document before retracting its facts.
 pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
-    for _ in 0..crate::jobs::MAX_REASSIGN_RETRIES {
-        let mut sp = conn.begin().await?;
-        // a document that fed shared relatives moves or leaves under the history head, taken first
-        let head = ownhealth_core::family::intake::lock_for_document_event(&mut sp, document_id).await?;
-        ownhealth_core::review_locks::lock_document_for_change(&mut sp, document_id, None).await?;
-        // a first family import may have added placements before this held the profile: then the
-        // head comes first, so start over (#305 review round 2, finding 6)
-        if !head && ownhealth_core::family::intake::tracked(&mut sp, document_id).await? {
-            sp.rollback().await?;
-            continue;
-        }
-        sp.commit().await?;
-        return Ok(());
-    }
-    Err(ownhealth_core::Error::Lifecycle(format!(
-        "document {document_id} changed repeatedly while locking its export"
-    )))
+    // the plan takes the household history head first when the document fed shared relatives
+    ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await?;
+    Ok(())
 }

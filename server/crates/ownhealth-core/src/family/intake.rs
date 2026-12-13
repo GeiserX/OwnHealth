@@ -1136,11 +1136,16 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
 /// so a choice of the original follows its copies. The caller checked read access to `from` and
 /// write access to `to`. Each copy routes on `to`'s profile as a new placement.
 pub async fn copy_document(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<Vec<Routed>> {
-    let target: Option<(Uuid, Option<Uuid>)> =
-        sqlx::query_as("select household_id, profile_id from document where id = $1 for no key update")
-            .bind(to)
-            .fetch_optional(&mut *conn)
-            .await?;
+    let locked = crate::lock_set::lock_document(&mut *conn, to, NO_KEY_UPDATE).await?;
+    let target: Option<(Uuid, Option<Uuid>)> = match locked {
+        crate::lock_set::RowLock::Taken => {
+            sqlx::query_as("select household_id, profile_id from document where id = $1")
+                .bind(to)
+                .fetch_optional(&mut *conn)
+                .await?
+        }
+        crate::lock_set::RowLock::Gone => None,
+    };
     let source: Option<Uuid> = sqlx::query_scalar("select household_id from document where id = $1")
         .bind(from)
         .fetch_optional(&mut *conn)
@@ -2148,11 +2153,7 @@ pub async fn accept(
 ) -> Result<Vec<Uuid>> {
     let ctx = Context::load(&mut *conn, item, user).await?;
     // 1. the history head is held (review::accept_in); then the document, then the ancestor
-    let doc: Option<(String, Option<Uuid>)> =
-        sqlx::query_as("select status, profile_id from document where id = $1 for no key update")
-            .bind(ctx.obs.document)
-            .fetch_optional(&mut *conn)
-            .await?;
+    let doc = locked_document(&mut *conn, ctx.obs.document).await?;
     // 2. the placement, the document and the observation still line up
     let open: bool = sqlx::query_scalar(
         "select exists (select 1 from family_document_placement
@@ -2471,11 +2472,7 @@ pub async fn accept_adopt(
         return Err(Error::Invalid("only a deceased relative can be shared".into()));
     }
     // the history head is held (review::accept_in); then the document, then the ancestor
-    let doc: Option<(String, Option<Uuid>)> =
-        sqlx::query_as("select status, profile_id from document where id = $1 for no key update")
-            .bind(ctx.obs.document)
-            .fetch_optional(&mut *conn)
-            .await?;
+    let doc = locked_document(&mut *conn, ctx.obs.document).await?;
     if doc != Some(("active".into(), Some(ctx.profile))) {
         return Err(Error::Review(FILE_MOVED.into()));
     }
@@ -2800,6 +2797,21 @@ pub fn accept_adopt_boxed<'c>(
     edits: Option<&'c Value>,
 ) -> futures::future::BoxFuture<'c, Result<Vec<Uuid>>> {
     Box::pin(accept_adopt(conn, item, user, edits))
+}
+
+const NO_KEY_UPDATE: crate::lock_set::RowMode = crate::lock_set::RowMode::NoKeyUpdate;
+
+/// A placement's document `FOR NO KEY UPDATE`, through the lock primitive, with its status and owner;
+/// None when the row is gone.
+async fn locked_document(conn: &mut PgConnection, id: Uuid) -> Result<Option<(String, Option<Uuid>)>> {
+    let locked = crate::lock_set::lock_document(&mut *conn, id, NO_KEY_UPDATE).await?;
+    if matches!(locked, crate::lock_set::RowLock::Gone) {
+        return Ok(None);
+    }
+    Ok(sqlx::query_as("select status, profile_id from document where id = $1")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?)
 }
 
 #[cfg(test)]
