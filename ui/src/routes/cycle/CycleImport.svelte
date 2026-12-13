@@ -28,9 +28,11 @@
 		return (err instanceof ApiError && codedText(err.code, err.detail, words)) || errText(err);
 	}
 
-	function problemText(p: { code: string; message: string }) {
+	function problemText(p: { code: string; message: string; values?: string[]; more?: number }) {
 		const key = 'cy_pr_' + p.code;
-		return t(key) !== key ? t(key) : p.message;
+		if (t(key) === key) return p.message;
+		// The refused values (unknown symptom IDs) are named after the localized text.
+		return p.values?.length ? `${t(key)} ${p.values.join(', ')}${p.more ? ` (+${p.more})` : ''}` : t(key);
 	}
 
 	/** Loads a preview of the file; false when it failed (its error is then on screen). */

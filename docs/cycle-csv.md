@@ -39,7 +39,8 @@ A day row needs at least one of `flow`, `pain`, `symptoms` or `note`. A row in t
 (`record` set to `day` and an OwnHealth ID as `item_id`) may carry a date alone, as a logged day may.
 
 Every date is between 0001-01-01 and 9999-12-31, so each stored record can be exported and imported
-again unchanged. A symptoms cell with unknown IDs is refused once, naming the first five.
+again unchanged. A symptoms cell with unknown IDs is refused once. The preview names the first five
+and counts the rest.
 
 A start known only by its month is stored as the first day of that month, and an end known only by
 its month as the last day. Years work the same way. OwnHealth keeps how precisely each end is known,
@@ -62,7 +63,9 @@ Each row gets one of these results:
 | Cannot be imported | The row names the field that is wrong and the values the field takes. |
 
 Columns the format does not name are listed and not stored. A value a row cannot carry, such as a flow
-on a period row, is listed as ignored and not stored.
+on a period row, is listed as ignored and not stored. An import that writes records also keeps the
+file itself, whole, as its source, ignored columns and values included. Remove any column you do not
+want kept before you upload the file.
 
 A file cannot hold the same date twice or two periods that overlap. A period that overlaps more than
 one stored period cannot be imported: correct the stored periods first. When several rows differ from

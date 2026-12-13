@@ -78,6 +78,9 @@ test('a coarse bound shows as precisely as it is known and stores its widest day
 	assert.equal(storedBound('2025-11', 'month', false), '2025-11-01');
 	assert.equal(storedBound('2025-11', 'month', true), '2025-11-30');
 	assert.equal(storedBound('2019', 'year', true), '2019-12-31');
+	// an early year keeps its four digits, so a year start compares with a day end of that year
+	assert.equal(storedBound('0099', 'year', false), '0099-01-01');
+	assert.ok(storedBound('0099-12-31', 'day', true) >= storedBound('0099', 'year', false));
 	assert.equal(storedBound('2025-11-14', 'day', true), '2025-11-14');
 });
 

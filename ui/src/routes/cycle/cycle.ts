@@ -93,7 +93,8 @@ export function bound(date: string, precision: Precision, locale: string): strin
 /** The bounds a precision stores: the first day of a month or year for a start, the last day for an end. */
 export function storedBound(value: string, precision: Precision, end: boolean): string {
 	if (precision === 'day') return value;
-	const year = Number(value.slice(0, 4));
+	// the year as written, four digits: `0099` stays `0099`, so the bound compares and sends as a date
+	const year = value.slice(0, 4);
 	if (precision === 'year') return end ? `${year}-12-31` : `${year}-01-01`;
 	const { first, last } = monthOf(value.slice(0, 7) + '-01');
 	return end ? last : first;

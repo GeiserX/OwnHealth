@@ -88,7 +88,7 @@ export interface ImportRow {
 	action: ImportAction;
 	values: Record<string, unknown> | null;
 	existing: Record<string, unknown> | null;
-	problems: { code: string; field: string | null; message: string }[];
+	problems: { code: string; field: string | null; message: string; values?: string[]; more?: number }[];
 	ignored: string[];
 	/** Other lines that would write to the same stored record (the first few), and how many more. */
 	same_record?: number[];

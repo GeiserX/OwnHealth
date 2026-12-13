@@ -27,6 +27,8 @@
 	let selected = $state(opened);
 	// Set when a save found the record changed by someone else: the editor closes and the day reloads.
 	let staleNote = $state(false);
+	/** A stale entry's reload is running: its old version takes no action until the reload is in. */
+	let recovering = $state(false);
 	let entryEditor = $state<{ row: CycleEntry | null; retracting?: boolean } | null>(null);
 	let periodEditor = $state<{ row: CyclePeriod | null; retracting?: boolean } | null>(null);
 
@@ -123,11 +125,20 @@
 		void loadPeriods();
 	}
 
-	/** A save refused because the entry changed meanwhile: close the editor on the old version and reload. */
-	function staleEntry() {
+	/**
+	 * A save refused because the entry changed meanwhile: close the editor on the old version and reload.
+	 * The note that the list was refreshed shows only once the reload is in; a failed reload shows its error.
+	 */
+	async function staleEntry() {
 		entryEditor = null;
-		staleNote = true;
-		void loadMonth();
+		staleNote = false;
+		recovering = true;
+		try {
+			await loadMonth();
+		} finally {
+			recovering = false;
+		}
+		staleNote = !history.error;
 	}
 
 	/** Arrow keys move the selection by a day or a week, across months too. */
@@ -254,8 +265,8 @@
 					{#if selectedEntry.note}<p class="note">{selectedEntry.note}</p>{/if}
 					{#if canWrite}
 						<div class="p2row">
-							<button type="button" class="btn sm" onclick={() => (entryEditor = { row: selectedEntry })}>{t('me_correct')}</button>
-							<button type="button" class="btn sm no" onclick={() => (entryEditor = { row: selectedEntry, retracting: true })}>{t('me_retract')}</button>
+							<button type="button" class="btn sm" disabled={recovering} onclick={() => (entryEditor = { row: selectedEntry })}>{t('me_correct')}</button>
+							<button type="button" class="btn sm no" disabled={recovering} onclick={() => (entryEditor = { row: selectedEntry, retracting: true })}>{t('me_retract')}</button>
 						</div>
 					{/if}
 					{#key selectedEntry.id}<Versions profile={profile.slug} id={selectedEntry.id} kind="entry" {describe} />{/key}
