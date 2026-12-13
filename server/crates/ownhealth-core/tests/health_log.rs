@@ -505,3 +505,17 @@ async fn copied_course_names_use_the_medicine_length_limit() -> R {
     );
     Ok(())
 }
+
+/// A reviewed change locks the row it rewrites with the kind's own fixed statement, which the review
+/// lock guard can read in full. Each kind's statement locks a row of that kind's own table.
+#[test]
+fn each_kind_locks_its_own_table_with_a_fixed_statement() {
+    for spec in log::KINDS {
+        assert_eq!(
+            spec.lock_row,
+            format!("select id from {} where id = $1 for update", spec.table),
+            "{}",
+            spec.kind
+        );
+    }
+}

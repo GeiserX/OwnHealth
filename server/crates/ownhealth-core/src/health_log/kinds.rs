@@ -58,6 +58,7 @@ const OCCURRED_AT_URL: &str = "urn:ownhealth:fhir:occurred-at";
 pub const DOSE_EVENT: &KindSpec = &KindSpec {
     kind: "dose_event",
     table: "dose_event",
+    lock_row: "select id from dose_event where id = $1 for update",
     path: "dose-events",
     fields: &[
         Field::opt(
