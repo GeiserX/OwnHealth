@@ -332,6 +332,37 @@ fn concat_call(line: usize, group: &proc_macro2::Group, source: &mut Source) -> 
     Literal { line, text, literals }
 }
 
+/// `sql` without its `/* */` comments (nested, as PostgreSQL nests them) and `--` comments, each one
+/// read as a space. Quotes are not followed: this only says which words come before a piece, and a
+/// comment opener inside a constant at worst makes a piece read as a lock strength, which fails.
+fn without_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    let mut depth = 0usize;
+    while !rest.is_empty() {
+        if rest.starts_with("/*") {
+            depth += 1;
+            rest = &rest[2..];
+        } else if depth > 0 && rest.starts_with("*/") {
+            depth -= 1;
+            rest = &rest[2..];
+            if depth == 0 {
+                out.push(' ');
+            }
+        } else if depth == 0 && rest.starts_with("--") {
+            rest = rest.find('\n').map_or("", |end| &rest[end..]);
+            out.push(' ');
+        } else {
+            let c = rest.chars().next().unwrap_or_default();
+            if depth == 0 {
+                out.push(c);
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
 struct Scan {
     /// A `format!` piece: `{name}`, `{0}`, `{}`, with a format spec; `{{` and `}}` are literal braces.
     piece: Regex,
@@ -361,7 +392,9 @@ impl Scan {
                 "{{" => out.push('{'),
                 "}}" => out.push('}'),
                 _ => {
-                    let lower = out.to_ascii_lowercase();
+                    // The words before the piece as PostgreSQL reads them: `for /* row lock */ {mode}`
+                    // puts the piece where a lock strength goes.
+                    let lower = without_comments(&out.to_ascii_lowercase());
                     let before: Vec<&str> = lower.split_whitespace().rev().take(2).collect();
                     match before.as_slice() {
                         ["for", ..] | ["key", "no"] if strengths => out.push_str("update"),
@@ -1157,6 +1190,11 @@ fn the_shapes_the_hand_tokenizer_missed_fail() -> anyhow::Result<()> {
         // a lock strength `format!` fills in after NO KEY or KEY
         "select id from document for no key {mode}",
         "select id from document for key {mode}",
+        // the same, with a comment before the piece
+        "select id from document for /* row lock */ {mode}",
+        "select id from document for /* a /* nested */ note */ {mode}",
+        "select id from document for -- row lock\n {mode}",
+        "select id from document for no /* c */ key {mode}",
         // a locking subquery under DELETE ... USING and UPDATE ... FROM
         "delete from job using (select id from document for update) d where d.id = job.id",
         "update job set state = 'done' from (select id from document for share) d where d.id = job.id",
