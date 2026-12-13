@@ -156,6 +156,63 @@ async fn remove_released_upload(c: &mut sqlx::PgConnection, blobs: &BlobStore, p
     Ok(())
 }
 
+/// Removing a released upload waits for an upload of the same bytes that holds the profile's blob
+/// lock, and then sees the document it committed: the file stays.
+#[tokio::test]
+async fn removing_a_released_upload_waits_for_an_upload_of_the_same_bytes() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use sqlx::Connection;
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, alex) = (f.household_id, f.profile("alex"));
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), b"%PDF synthetic LabNorte report")?;
+    // A second upload of the bytes files its document; filing holds the blob lock until it commits.
+    let mut u = db.pool.acquire().await?;
+    let mut upload = u.begin().await?;
+    create_document(
+        &mut upload,
+        &NewDocument::upload(hh, Some(alex), &sha, "application/pdf", 30),
+    )
+    .await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *upload)
+        .await?;
+    let removal = remove_released_upload(&mut c, &blobs, alex, &sha);
+    let commit = async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                     and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(&db.pool)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the removal did not wait for the upload"))??;
+        upload.commit().await?;
+        anyhow::Ok(())
+    };
+    let (removed, committed) = tokio::join!(removal, commit);
+    committed?;
+    removed?;
+    assert!(
+        blobs.exists(BlobOwner::Profile(alex), &sha),
+        "the removal deleted the file an upload had just filed"
+    );
+    Ok(())
+}
+
 /// A document row of `profile` naming bytes of its own, for a page to hang from.
 async fn bare_document(
     c: &mut sqlx::PgConnection,
@@ -446,6 +503,21 @@ async fn released_legacy_mail_holds_the_upload_for_its_documents_profile() -> R 
     a_legacy_mail_upload_keeps_only_its_released_profile_copy(true).await
 }
 
+/// Lock a document for a move as `assign_document` does, and return the locks and the owner it had: the
+/// owner a move passes to `rekey_document`, `None` for a document that was never filed.
+async fn lock_for_move(
+    tx: &mut sqlx::PgConnection,
+    document: uuid::Uuid,
+    to: uuid::Uuid,
+) -> anyhow::Result<(ownhealth_core::review_locks::DocumentState, Option<uuid::Uuid>)> {
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut *tx, document, Some(to)).await?;
+    let owner = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(document)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok((locked, owner))
+}
+
 /// How a legacy inbox item reaches the document that moves.
 #[derive(Clone, Copy, PartialEq)]
 enum LegacyLink {
@@ -551,13 +623,13 @@ async fn a_moved_document_keeps_its_legacy_inbox_file(link: LegacyLink) -> R {
 
     // the move, as assign_document runs it
     let mut tx = c.begin().await?;
-    let from = ownhealth_core::documents::lock_owner(&mut tx, document).await?;
+    let (locked, from) = lock_for_move(&mut tx, document, sam).await?;
     sqlx::query("update document set profile_id = $1 where id = $2")
         .bind(sam)
         .bind(document)
         .execute(&mut *tx)
         .await?;
-    ownhealth_core::documents::rekey_document(&mut tx, &blobs, document, from, Some(sam)).await?;
+    ownhealth_core::documents::rekey_document(&mut tx, &blobs, &locked, document, from, Some(sam)).await?;
     tx.commit().await?;
     // the removal the move queues lists the raw file too, so its copy under the old owner goes once no
     // row of that owner names it
@@ -614,7 +686,7 @@ async fn a_filed_document_keeps_its_legacy_inbox_file_readable() -> R {
 #[tokio::test]
 async fn concurrent_moves_of_one_released_mail_keep_its_raw_file_readable() -> R {
     use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{lock_owner, rekey_document};
+    use ownhealth_core::documents::rekey_document;
     use sqlx::Connection;
 
     let db = TestDb::new().await?;
@@ -659,13 +731,13 @@ async fn concurrent_moves_of_one_released_mail_keep_its_raw_file_readable() -> R
     // the first move re-keys and stays open
     let mut first = db.pool.acquire().await?;
     let mut tx = first.begin().await?;
-    let from = lock_owner(&mut tx, documents[0]).await?;
+    let (locked, from) = lock_for_move(&mut tx, documents[0], sam).await?;
     sqlx::query("update document set profile_id = $1 where id = $2")
         .bind(sam)
         .bind(documents[0])
         .execute(&mut *tx)
         .await?;
-    rekey_document(&mut tx, &blobs, documents[0], from, Some(sam)).await?;
+    rekey_document(&mut tx, &blobs, &locked, documents[0], from, Some(sam)).await?;
     // the second move of the other document runs meanwhile
     let (pool, store, other) = (db.pool.clone(), blobs.clone(), documents[1]);
     let (send_pid, second_pid) = tokio::sync::oneshot::channel::<i32>();
@@ -676,13 +748,13 @@ async fn concurrent_moves_of_one_released_mail_keep_its_raw_file_readable() -> R
             .fetch_one(&mut *tx)
             .await?;
         let _ = send_pid.send(pid);
-        let from = lock_owner(&mut tx, other).await?;
+        let (locked, from) = lock_for_move(&mut tx, other, sam).await?;
         sqlx::query("update document set profile_id = $1 where id = $2")
             .bind(sam)
             .bind(other)
             .execute(&mut *tx)
             .await?;
-        rekey_document(&mut tx, &store, other, from, Some(sam)).await?;
+        rekey_document(&mut tx, &store, &locked, other, from, Some(sam)).await?;
         tx.commit().await?;
         anyhow::Ok(())
     });

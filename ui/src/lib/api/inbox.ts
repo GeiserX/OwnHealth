@@ -191,4 +191,6 @@ export interface CgmSummary {
 	very_high_pct: number | null;
 }
 
-export const getCgmSummary = (profile: string, days = 14) => get<CgmSummary>(`/profiles/${encodeURIComponent(profile)}/cgm/summary`, { days });
+/** `end`: the last day of the window (YYYY-MM-DD), now when absent. */
+export const getCgmSummary = (profile: string, days = 14, end?: string) =>
+	get<CgmSummary>(`/profiles/${encodeURIComponent(profile)}/cgm/summary`, { days, end });

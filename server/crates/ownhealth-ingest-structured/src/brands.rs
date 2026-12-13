@@ -421,7 +421,8 @@ pub async fn replace(
     vendor: &str,
     brands: &[Brand],
 ) -> ownhealth_core::Result<()> {
-    let exists: Option<Uuid> = sqlx::query_scalar("select id from source where id = $1 for update")
+    ownhealth_core::lock_set::lock_source(&mut *conn, source_id, ownhealth_core::lock_set::RowMode::Update).await?;
+    let exists: Option<Uuid> = sqlx::query_scalar("select id from source where id = $1")
         .bind(source_id)
         .fetch_optional(&mut *conn)
         .await?;
