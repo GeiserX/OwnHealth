@@ -601,8 +601,8 @@ pub async fn committed_cutoff(conn: &mut PgConnection, at: DateTime<FixedOffset>
     )
     .fetch_one(conn)
     .await?;
-    Ok(match writer.map(|w| w - chrono::Duration::microseconds(1)) {
-        Some(before) if before < at => before.fixed_offset(),
+    Ok(match writer.map(|w| (w - chrono::Duration::microseconds(1)).fixed_offset()) {
+        Some(before) if before < at => before,
         _ => at,
     })
 }
