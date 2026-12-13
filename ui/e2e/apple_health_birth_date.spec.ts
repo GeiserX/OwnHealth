@@ -3,6 +3,7 @@
 // there imports the same stored file, and its readings reach the wearables screen. Synthetic export,
 // built here, for the demo's Alex Rivera; it is retracted again at the end.
 import { expect, test, type Page } from '@playwright/test';
+import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 
 const db = process.env.OWNHEALTH_E2E_DB ?? '';
@@ -14,7 +15,7 @@ function sql(q: string): string {
 	return execFileSync('docker', ['exec', 'ownhealth-testpg', 'psql', '-U', 'postgres', '-d', db, '-qAtc', q], { encoding: 'utf8' }).trim();
 }
 
-function crc32(data: Buffer): number {
+function crc32(data: Uint8Array): number {
 	let crc = 0xffffffff;
 	for (const byte of data) {
 		crc ^= byte;
@@ -23,47 +24,35 @@ function crc32(data: Buffer): number {
 	return (crc ^ 0xffffffff) >>> 0;
 }
 
-/** A stored (uncompressed) zip of one member. */
-function zipOf(name: string, body: string): Buffer {
-	const data = Buffer.from(body, 'utf8');
-	const file = Buffer.from(name, 'utf8');
+/** Little-endian header fields, written in order from offset 0: [bytes, value] pairs. */
+function header(size: number, fields: [2 | 4, number][]): Uint8Array {
+	const out = new Uint8Array(size);
+	const view = new DataView(out.buffer);
+	let at = 0;
+	for (const [bytes, value] of fields) {
+		if (bytes === 2) view.setUint16(at, value, true);
+		else view.setUint32(at, value, true);
+		at += bytes;
+	}
+	return out;
+}
+
+/** A stored (uncompressed) zip of one member, with a UTF-8 name and a 1980-01-01 date. */
+function zipOf(name: string, body: string): Uint8Array {
+	const data = new TextEncoder().encode(body);
+	const file = new TextEncoder().encode(name);
 	const crc = crc32(data);
-	const local = Buffer.alloc(30);
-	local.writeUInt32LE(0x04034b50, 0);
-	local.writeUInt16LE(20, 4);
-	local.writeUInt16LE(0x0800, 6); // UTF-8 names
-	local.writeUInt16LE(0, 8); // stored
-	local.writeUInt16LE(0, 10);
-	local.writeUInt16LE(0x21, 12); // 1980-01-01
-	local.writeUInt32LE(crc, 14);
-	local.writeUInt32LE(data.length, 18);
-	local.writeUInt32LE(data.length, 22);
-	local.writeUInt16LE(file.length, 26);
-	local.writeUInt16LE(0, 28);
-	const central = Buffer.alloc(46);
-	central.writeUInt32LE(0x02014b50, 0);
-	central.writeUInt16LE(20, 4);
-	central.writeUInt16LE(20, 6);
-	central.writeUInt16LE(0x0800, 8);
-	central.writeUInt16LE(0, 10);
-	central.writeUInt16LE(0, 12);
-	central.writeUInt16LE(0x21, 14);
-	central.writeUInt32LE(crc, 16);
-	central.writeUInt32LE(data.length, 20);
-	central.writeUInt32LE(data.length, 24);
-	central.writeUInt16LE(file.length, 28);
-	// extra, comment, disk, internal and external attributes, offset: all zero
-	const end = Buffer.alloc(22);
-	end.writeUInt32LE(0x06054b50, 0);
-	end.writeUInt16LE(1, 8);
-	end.writeUInt16LE(1, 10);
-	end.writeUInt32LE(central.length + file.length, 12);
-	end.writeUInt32LE(local.length + file.length + data.length, 16);
+	// version, UTF-8 flag, stored, time, date, crc, sizes, name length, extra length
+	const entry: [2 | 4, number][] = [[2, 0x0800], [2, 0], [2, 0], [2, 0x21], [4, crc], [4, data.length], [4, data.length], [2, file.length], [2, 0]];
+	const local = header(30, [[4, 0x04034b50], [2, 20], ...entry]);
+	// comment length, disk, internal and external attributes, and the local header's offset are all zero
+	const central = header(46, [[4, 0x02014b50], [2, 20], [2, 20], ...entry]);
+	const end = header(22, [[4, 0x06054b50], [2, 0], [2, 0], [2, 1], [2, 1], [4, central.length + file.length], [4, local.length + file.length + data.length]]);
 	return Buffer.concat([local, file, data, central, file, end]);
 }
 
 /** An export for Alex (born 1979-05-14 in the demo) that says 1979-05-13, with one step reading yesterday. */
-function exportOneDayOff(): Buffer {
+function exportOneDayOff(): Uint8Array {
 	const day = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
 	const device = `&lt;&lt;HKDevice: 0x1&gt;, name:${DEVICE}, model:${DEVICE}&gt;`;
 	const xml =
