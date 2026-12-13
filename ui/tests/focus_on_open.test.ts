@@ -10,7 +10,7 @@ function box(el: Element, top: number, height = 30) {
 }
 
 /** Open the form with the panel and its field where the test says; returns which elements were scrolled. */
-async function open(panelTop: number, fieldTop: number) {
+async function open(panelTop: number, fieldTop: number, chooseReason = false) {
 	const win = new Window({ width: 1024, height: 768 });
 	const g = globalThis as Record<string, unknown>;
 	const before = { document: g.document, window: g.window, requestAnimationFrame: g.requestAnimationFrame, cancelAnimationFrame: g.cancelAnimationFrame, HTMLElement: g.HTMLElement };
@@ -22,7 +22,7 @@ async function open(panelTop: number, fieldTop: number) {
 		cancelAnimationFrame: (h: ReturnType<typeof setTimeout>) => clearTimeout(h)
 	});
 	try {
-		win.document.body.innerHTML = '<form id="f"><p class="warn">warning</p><ul><li>a</li><li>b</li></ul><input id="name"></form>';
+		win.document.body.innerHTML = '<form id="f"><p class="warn">warning</p><ul><li>a</li><li>b</li></ul><input id="name"><input id="reason"></form>';
 		const form = win.document.getElementById('f') as unknown as HTMLElement;
 		const field = win.document.getElementById('name') as unknown as HTMLElement;
 		box(form, panelTop, 400);
@@ -31,10 +31,12 @@ async function open(panelTop: number, fieldTop: number) {
 		form.scrollIntoView = () => scrolled.push('panel');
 		field.scrollIntoView = () => scrolled.push('field');
 		const action = (focusOnOpen as unknown as (n: HTMLElement) => { destroy(): void })(form);
+		if (chooseReason) win.document.getElementById('reason')!.focus();
 		await new Promise((r) => setTimeout(r, 5));
 		const focused = win.document.activeElement === (field as unknown);
+		const reasonFocused = win.document.activeElement?.id === 'reason';
 		action.destroy();
-		return { scrolled, focused };
+		return { scrolled, focused, reasonFocused };
 	} finally {
 		Object.assign(g, before);
 	}
@@ -70,4 +72,10 @@ test('a field on screen keeps the page still even when the panel top is above th
 	const r = await open(-50, 100);
 	assert.deepEqual(r.scrolled, []);
 	assert.ok(r.focused);
+});
+
+test('opening a correction leaves focus on a reason chosen before the first frame', async () => {
+	const r = await open(300, 400, true);
+	assert.ok(r.reasonFocused);
+	assert.deepEqual(r.scrolled, []);
 });
