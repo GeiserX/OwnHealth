@@ -457,6 +457,91 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     Ok(())
 }
 
+/// An expired push filed before its inbox moved to another person names the old person: the prune
+/// removes that person's copy, not a copy of the person the inbox names now.
+#[tokio::test]
+async fn a_prune_removes_the_copy_of_the_person_the_expired_push_was_filed_to() -> R {
+    let env = Env::new().await?;
+    let (alex, sam) = (env.fam.profile("alex"), env.fam.profile("sam"));
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let old = serde_json::to_vec(&push(start() + Duration::hours(3)))?;
+    let sha = body_sha(&env, &old).await?;
+    let mut conn = env.db.pool.acquire().await?;
+    hae::import_push(&mut conn, &env.blobs, &source, &old).await?;
+    sqlx::query("update source_item set seen_at = now() - make_interval(days => $2) where source_id = $1")
+        .bind(source.id)
+        .bind(i32::try_from(hae::PUSH_KEEP_DAYS)? + 1)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("update source set profile_id = $2 where id = $1")
+        .bind(source.id)
+        .bind(sam)
+        .execute(&mut *conn)
+        .await?;
+    drop(conn);
+    import(&env, &source, &push(start() + Duration::hours(4))).await?;
+    let queued: Vec<String> = sqlx::query_scalar(
+        "select payload->>'profile_id' from job where kind = $1 and payload->>'blob' = $2 order by id",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(&sha)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(
+        queued,
+        [alex.to_string()],
+        "the prune queued the removal for the wrong person"
+    );
+    run_removals(&env).await?;
+    assert!(
+        !env.blobs.exists(ownhealth_core::blobs::BlobOwner::Profile(alex), &sha),
+        "Alex's copy of the expired push stayed"
+    );
+    Ok(())
+}
+
+/// A body the inbox sent before it moved to another person, sent again after the move, is filed to the
+/// new person: the old person's copy goes, since no row of theirs names it any more.
+#[tokio::test]
+async fn a_push_sent_again_after_its_inbox_moved_removes_the_old_persons_copy() -> R {
+    let env = Env::new().await?;
+    let (alex, sam) = (env.fam.profile("alex"), env.fam.profile("sam"));
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(3)))?;
+    let sha = body_sha(&env, &body).await?;
+    let mut conn = env.db.pool.acquire().await?;
+    hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
+    sqlx::query("update source set profile_id = $2 where id = $1")
+        .bind(source.id)
+        .bind(sam)
+        .execute(&mut *conn)
+        .await?;
+    hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
+    // the same body once more: the item names Sam already, so nothing more is queued
+    hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
+    drop(conn);
+    let queued: Vec<String> = sqlx::query_scalar(
+        "select payload->>'profile_id' from job where kind = $1 and payload->>'blob' = $2 order by id",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(&sha)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(
+        queued,
+        [alex.to_string()],
+        "the move of the item queued no removal of Alex's copy"
+    );
+    run_removals(&env).await?;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile;
+    assert!(
+        !env.blobs.exists(owner(alex), &sha),
+        "Alex's copy stayed after the item moved to Sam"
+    );
+    assert!(env.blobs.exists(owner(sam), &sha), "Sam's copy went with Alex's");
+    Ok(())
+}
+
 /// A push that fails after its prune leaves the pruned bodies in place: the rollback restores their
 /// rows, so their files must stay too.
 #[tokio::test]
@@ -474,10 +559,31 @@ async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
         .bind(i32::try_from(hae::PUSH_KEEP_DAYS)? + 1)
         .execute(&env.db.pool)
         .await?;
-    // a bare connection: the push is a transaction of its own, and its body does not parse
+    // The first sample write fails, after the prune: its error says what the prune had done by then.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create function fail_after_prune() returns trigger language plpgsql as $f$ begin \
+         raise exception 'injected after prune: % expired rows, % removals', \
+         (select count(*) from source_item where source_id = '{source}' and blob_sha256 = decode('{old_sha}', 'hex')), \
+         (select count(*) from job where kind = '{kind}' and payload->>'blob' = '{old_sha}'); \
+         end $f$; \
+         create trigger fail_after_prune before insert on wearable_sample \
+         for each statement execute function fail_after_prune()",
+        source = source.id,
+        kind = ownhealth_core::blobs::REMOVE_UPLOAD_JOB,
+    )))
+    .execute(&env.db.pool)
+    .await?;
+    // a bare connection: the push is a transaction of its own
     let mut conn = env.db.pool.acquire().await?;
-    let failed = hae::import_push(&mut conn, &env.blobs, &source, b"{").await;
-    assert!(failed.is_err(), "a body that does not parse imported");
+    let body = serde_json::to_vec(&push(start() + Duration::hours(4)))?;
+    let failed = hae::import_push(&mut conn, &env.blobs, &source, &body).await;
+    let error = failed.expect_err("a push whose sample write fails imported");
+    assert!(
+        error
+            .to_string()
+            .contains("injected after prune: 0 expired rows, 1 removals"),
+        "the push did not fail after its prune: {error:?}"
+    );
     // The rollback took the removal its prune queued with it: no job is left to remove the file.
     let queued: i64 = sqlx::query_scalar(
         "select count(*) from job where kind = $1 and payload->>'profile_id' = $2 and payload->>'blob' = $3",
@@ -691,17 +797,18 @@ async fn a_later_push_puts_a_dead_removal_back_in_the_queue() -> R {
     drop(conn);
     import(&env, &source, &push(start() + Duration::hours(3))).await?;
     let state = |id: i64| {
-        sqlx::query_scalar::<_, String>("select state from job where id = $1")
+        sqlx::query_as::<_, (String, i32)>("select state, attempts from job where id = $1")
             .bind(id)
             .fetch_one(&env.db.pool)
     };
+    let (requeued, attempts) = state(dead[0]).await?;
     assert_eq!(
-        state(dead[0]).await?,
-        "queued",
-        "a removal dead for two days stayed dead"
+        (requeued.as_str(), attempts),
+        ("queued", 0),
+        "a removal dead for two days stayed dead, or went back without its retries"
     );
     assert_eq!(
-        state(dead[1]).await?,
+        state(dead[1]).await?.0,
         "dead",
         "a removal dead for two hours went back already"
     );

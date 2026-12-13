@@ -342,7 +342,18 @@ async fn import_push_in(
         .ok_or_else(|| Error::NotFound("this Health Auto Export inbox is gone".into()))?;
     let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
     ownhealth_core::arrive::store_bytes(blobs, owner, data).await?;
+    // A body the inbox sent before it moved names its old profile until now: once the item names this
+    // one, the old profile's copy goes, unless another of its rows still holds the bytes.
+    let before: Option<Option<uuid::Uuid>> =
+        sqlx::query_scalar("select profile_id from source_item where source_id = $1 and external_id = $2")
+            .bind(source.id)
+            .bind(&item)
+            .fetch_optional(&mut *conn)
+            .await?;
     ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
+    if let Some(Some(old)) = before.filter(|old| *old != Some(profile_id)) {
+        ownhealth_core::blobs::queue_upload_removal(&mut *conn, source.household_id, old, &sha).await?;
+    }
     prune_pushes(&mut *conn, source, profile_id, &item).await?;
     let raw = body.to_vec();
     let parsed = tokio::task::spawn_blocking(move || parse(&raw))
@@ -455,18 +466,20 @@ impl LockPlan for PushLocks<'_> {
 /// Remove this source's push bodies older than `PUSH_KEEP_DAYS`, under the push's locks
 /// ([`PushLocks`]). The rows go now; each file goes in a removal job that runs once the push commits
 /// (a rollback restores the rows, and must find their files) and takes the copy lock first, so a file
-/// stays while a backup's snapshot still names it. The job removes the profile's own copy once no row of
-/// that profile names the same bytes (another of its inboxes, a document of it), and the shared plain
-/// copy once no row at all does (another person's inbox, a held mail).
+/// stays while a backup's snapshot still names it. The job removes the copy of the profile the row was
+/// filed to (a row from before its inbox moved names the old profile; one with no profile, the inbox's
+/// now) once no row of that profile names the same bytes (another of its inboxes, a document of it), and
+/// the shared plain copy once no row at all does (another person's inbox, a held mail).
 ///
 /// A removal whose unlink kept failing ends `dead`, and its job row is then the only record of a file
 /// no row names. Each push puts the profile's dead removals back in the queue, at most once a day each
 /// (`blobs::requeue_dead_upload_removals`), so the files go once the disk works again.
 async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, current: &str) -> Result<()> {
-    let gone: Vec<Option<String>> = sqlx::query_scalar(
+    let gone: Vec<(Option<uuid::Uuid>, Option<String>)> = sqlx::query_as(
         "delete from source_item where (source_id, external_id) in (select source_id, external_id \
          from source_item where source_id = $1 and external_id like 'push:%' and external_id <> $2 \
-         and seen_at < now() - make_interval(days => $3) limit $4) returning encode(blob_sha256, 'hex')",
+         and seen_at < now() - make_interval(days => $3) limit $4) \
+         returning profile_id, encode(blob_sha256, 'hex')",
     )
     .bind(source.id)
     .bind(current)
@@ -474,8 +487,10 @@ async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::U
     .bind(PRUNE_BATCH)
     .fetch_all(&mut *conn)
     .await?;
-    for sha in gone.into_iter().flatten() {
-        ownhealth_core::blobs::queue_upload_removal(&mut *conn, source.household_id, profile, &sha).await?;
+    for (filed, sha) in gone {
+        let Some(sha) = sha else { continue };
+        let owner = filed.unwrap_or(profile);
+        ownhealth_core::blobs::queue_upload_removal(&mut *conn, source.household_id, owner, &sha).await?;
     }
     ownhealth_core::blobs::requeue_dead_upload_removals(&mut *conn, profile).await?;
     Ok(())
