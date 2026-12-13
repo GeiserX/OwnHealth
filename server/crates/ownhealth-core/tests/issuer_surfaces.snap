@@ -236,8 +236,8 @@ let lab = r.document_id.and_then(|d| docs.get(&d)).and_then(|d| d.issuer.raw());
 _ => "lab",
 "category": {"enum": ["lab", "vital", "wearable", "any"], "default": "any"},
 vec!["lab", "vital", "wearable"]
-if !visible_rows(call, &groups, since_dt, None, &["lab", "vital"])
-let (mut rows, mut w) = visible_rows(call, &groups, since_dt, None, &["lab", "vital"]).await?;
+if !visible_rows(call, &groups, window, &["lab", "vital"])
+let (mut rows, mut w) = visible_rows(call, &groups, window, &["lab", "vital"]).await?;
 
 == ownhealth-mcp/src/tools/pending.rs
 -- the provider name goes through DocIssuer::shown before it is listed
