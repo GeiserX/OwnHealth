@@ -601,10 +601,12 @@ pub async fn committed_cutoff(conn: &mut PgConnection, at: DateTime<FixedOffset>
     )
     .fetch_one(conn)
     .await?;
-    Ok(match writer.map(|w| (w - chrono::Duration::microseconds(1)).fixed_offset()) {
-        Some(before) if before < at => before,
-        _ => at,
-    })
+    Ok(
+        match writer.map(|w| (w - chrono::Duration::microseconds(1)).fixed_offset()) {
+            Some(before) if before < at => before,
+            _ => at,
+        },
+    )
 }
 
 /// What this token can reach on at least one of its profiles; tools/list is filtered by it.
