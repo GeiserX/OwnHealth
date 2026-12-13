@@ -2444,6 +2444,8 @@ async fn document_retraction_never_waits_on_or_withdraws_a_shared_relative() -> 
     use ownhealth_core::provenance::ensure_src;
 
     let mut setup = a.db.pool.begin().await?;
+    // the upload locks the profile and the relatives below write history: the head comes first
+    ownhealth_core::family::shared::lock_history(&mut setup, a.family.household_id).await?;
     let doc = create_document(
         &mut setup,
         &NewDocument::upload(
@@ -3577,6 +3579,8 @@ async fn approving_family_item_and_held_fhir_condition_on_same_profile_does_not_
     let bytes = serde_json::to_vec(&bundle)?;
     let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
     let mut tx_setup = a.db.pool.begin().await?;
+    // the upload locks the profile and the import of a relative takes the history head: head first
+    ownhealth_core::family::shared::lock_history(&mut tx_setup, household).await?;
     let doc = create_document(
         &mut tx_setup,
         &NewDocument {

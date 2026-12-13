@@ -111,6 +111,16 @@ async fn bundle(
     Ok(json!({"resourceType": "Bundle", "type": "collection", "entry": entries}))
 }
 
+/// The test's household in its own uncommitted transaction, where the test then runs what the app runs
+/// in several (an upload, its import, an approval, a move and the re-import): every row the test locks
+/// is one this transaction created, so no other transaction can wait on it, and the review order check
+/// stops refusing for the rest of the transaction (as for the demo seed, `lock_set::own_rows_only`).
+async fn own_family(tx: &mut PgConnection) -> anyhow::Result<Family> {
+    let fam = family(&mut *tx).await?;
+    ownhealth_core::lock_set::own_rows_only(&mut *tx).await?;
+    Ok(fam)
+}
+
 async fn upload(
     conn: &mut PgConnection,
     env: &Env,
@@ -224,7 +234,7 @@ async fn a_tagged_relative_from_a_file_becomes_one_shared_ancestor() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     intake::install_sql_mutants(&mut tx).await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
     let untagged = Rel {
         id: "uncle",
@@ -398,7 +408,7 @@ async fn a_moved_file_stops_feeding_its_old_profile() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     intake::install_sql_mutants(&mut tx).await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, sam, user) = (fam.profile("alex"), fam.profile("sam"), fam.user("alex"));
     let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let ancestor = the_shared(&mut tx, alex).await?.ancestor_id.expect("shared");
@@ -451,7 +461,7 @@ async fn a_stale_target_never_makes_a_second_ancestor() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     intake::install_sql_mutants(&mut tx).await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, user) = (fam.profile("alex"), fam.user("alex"));
     upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
     let differs = Rel { died: "1950", ..TOMAS };
@@ -483,7 +493,7 @@ async fn a_stale_target_never_makes_a_second_ancestor() -> R {
 async fn a_restricted_relative_kept_local_stays_restricted() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, user) = (fam.profile("alex"), fam.user("alex"));
     upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
     let differs = Rel { died: "1950", ..TOMAS };
@@ -605,7 +615,7 @@ async fn a_rank_change_alone_puts_a_field_on_offer() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     intake::install_sql_mutants(&mut tx).await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, user) = (fam.profile("alex"), fam.user("alex"));
     let x1 = Rel {
         version: Some("1"),
@@ -870,7 +880,7 @@ async fn asked_on(conn: &mut PgConnection, doc: Uuid, profile: Uuid) -> anyhow::
 async fn an_unlink_after_the_preview_sends_the_approval_back() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, user) = (fam.profile("alex"), fam.user("alex"));
     let v1 = Rel {
         version: Some("1"),
@@ -967,7 +977,7 @@ async fn keeping_a_bound_stream_local_keeps_its_next_file_local() -> R {
 async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let user = fam.user("alex");
     // Alex's file makes the relative (1951); two more streams each give another death year, and the
     // reviewer takes each one, so the last one taken decides
@@ -1017,7 +1027,7 @@ async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
 async fn a_conflict_asks_on_every_profile_that_shows_the_relative() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let mut docs = Vec::new();
@@ -1085,7 +1095,7 @@ async fn a_conflict_item_closes_when_its_profile_stops_showing_the_relative() ->
     use ownhealth_core::access::{Principal, effective_permission};
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let mut docs = Vec::new();
@@ -1244,7 +1254,7 @@ async fn adopting_into_a_shared_relative_needs_its_editor() -> R {
 async fn a_moved_file_asks_again_about_its_shared_relatives() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, sam, user) = (fam.profile("alex"), fam.profile("sam"), fam.user("alex"));
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
 
@@ -1432,7 +1442,7 @@ async fn an_adoption_never_closes_a_cycle_in_the_pedigree() -> R {
 async fn a_dormant_relative_takes_no_change_from_a_non_editor() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (sam, alex) = (fam.profile("sam"), fam.user("alex"));
     let (first, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
     let ancestor = the_shared(&mut tx, sam).await?.ancestor_id.expect("shared");
@@ -1802,7 +1812,7 @@ async fn a_link_that_comes_back_sensitive_mid_read_stays_hidden() -> R {
 async fn a_file_that_makes_a_shared_relative_sensitive_needs_its_editor() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (lucia, alex, sam) = (fam.profile("lucia"), fam.user("alex"), fam.user("sam"));
     // Sam, a guardian of Lucía, reads Alex's records too, so every file behind the relative opens
     // to Sam: Sam sees the relative and is no editor of it
@@ -1841,7 +1851,7 @@ async fn a_file_that_makes_a_shared_relative_sensitive_needs_its_editor() -> R {
 async fn an_adoption_never_brings_back_an_unlink_it_never_saw() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (lucia, alex) = (fam.profile("lucia"), fam.user("alex"));
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
@@ -2022,7 +2032,7 @@ async fn a_relative_of_a_patient_the_file_left_out_waits_for_review() -> R {
 async fn a_relative_names_its_patient_only_by_exact_reference_even_after_a_move() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
 
     // another server's Patient with the profile Patient's id
@@ -2099,7 +2109,7 @@ async fn a_relative_names_its_patient_only_by_exact_reference_even_after_a_move(
 async fn a_composition_subject_the_file_does_not_hold_vouches_for_no_relative_after_a_move() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
     let other = "https://fhir.other.example/r4/Patient/subject";
     for (exact, rel) in [(false, "tomas-composed"), (true, "tomas-composed-exact")] {
@@ -2209,7 +2219,7 @@ async fn patient_of(
 async fn a_relative_of_another_patient_never_takes_the_files_identity() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
     let one = "https://one.example/fhir";
     let two = "https://two.example/fhir";
@@ -2500,7 +2510,7 @@ async fn with_condition(
 async fn a_moved_file_brings_every_field_of_its_relative() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (sam, lucia, user) = (fam.profile("sam"), fam.profile("lucia"), fam.user("alex"));
     let local_rows = async |conn: &mut PgConnection, profile: Uuid| -> anyhow::Result<Vec<Member>> {
         Ok(family::list(conn, profile, true)
@@ -2564,7 +2574,7 @@ async fn a_moved_file_brings_every_field_of_its_relative() -> R {
 async fn a_moved_fhir_file_routes_its_relatives_on_the_new_profile() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let lucia = fam.profile("lucia");
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
@@ -2746,7 +2756,7 @@ async fn a_manual_link_wakes_a_dormant_file_endpoint() -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
@@ -3014,7 +3024,7 @@ async fn move_by_person(conn: &mut PgConnection, env: &Env, fam: &Family, doc: U
 async fn a_moved_file_vouches_only_for_the_subject_it_resolves() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
+    let fam = own_family(&mut tx).await?;
     let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
     let two = "https://two.example/fhir";
     let tagged = |id: &str, patient: Option<&str>, url: Option<String>| {
