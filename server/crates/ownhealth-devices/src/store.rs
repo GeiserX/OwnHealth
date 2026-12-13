@@ -40,7 +40,8 @@ pub enum Conflict {
     Keep,
     /// `Keep`, except that a closed total (`t_end` set) takes over a stored open one (`t_end` null):
     /// a day first imported while it was still going on is finished by a later export. The later
-    /// export then owns the row, so retracting it brings the open total back from the earlier one.
+    /// export then owns the row; retracting it queues the profile's other active exports for import
+    /// again (`retract::reimport_kind`), so the earlier export's total comes back.
     KeepOrClose,
     Refresh,
     Adopt,

@@ -438,22 +438,24 @@ async fn a_finished_export_closes_a_day_first_imported_while_open() -> R {
     let open = jan4_steps_coverage(&env).await?.expect("open day rollup");
     assert!(open < 1.0, "{open}");
 
-    // a later export holds the same day, finished, with the same total
-    let (b, _) = upload(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+    // a later export holds the same day, finished, with its final total. It is another file: the same
+    // bytes again would be the same document, and retracting it would retract the first export too.
+    let (b, _) = upload(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 8100)]))])?).await?;
     let new_doc: Uuid = result(&env, b).await?["document_id"]
         .as_str()
         .expect("document")
         .parse()?;
-    let ended: Vec<(bool, Uuid)> = sqlx::query_as(
-        "select t_end is not null, document_id from wearable_sample where profile_id = $1 and metric = 'steps'",
+    assert_ne!(new_doc, old_doc);
+    let ended: Vec<(bool, f32, Uuid)> = sqlx::query_as(
+        "select t_end is not null, v, document_id from wearable_sample where profile_id = $1 and metric = 'steps'",
     )
     .bind(profile)
     .fetch_all(&env.db.pool)
     .await?;
-    assert_eq!(ended, [(true, new_doc)]);
+    assert_eq!(ended, [(true, 8100.0, new_doc)]);
     assert_eq!(jan4_steps_coverage(&env).await?, Some(1.0));
 
-    // retracting the export that finished the day brings the open total back from the earlier one
+    // retracting the export that finished the day imports the earlier export again: its total comes back
     let mut tx = env.db.pool.begin().await?;
     ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, new_doc, "test").await?;
     sqlx::query("update document set status = 'retracted' where id = $1")
