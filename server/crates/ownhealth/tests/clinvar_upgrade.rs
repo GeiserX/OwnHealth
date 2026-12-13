@@ -22,8 +22,11 @@ const CLINVAR: i32 = 1120;
 /// share logs its consent change; 1250 also starts the audit chain, which links that event), and
 /// 1310 the `effective_precision`, `effective_date` and `effective_offset_minutes` that
 /// `observations::insert` writes for every seeded observation. The family seed needs the fields in 1381, and
-/// the FHIR demo import needs the bundle key column in 1392 and signer table in 1393.
-const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1381, 1392, 1393];
+/// the FHIR demo import needs the bundle key column in 1392 and signer table in 1393. The state_hash
+/// read before 1120 runs today's state code too: its gap list leaves sensitive documents out
+/// (`documents::sensitive_document_sql`), and a document is sensitive when its sources back a cycle
+/// record, so that read needs the `cycle_entry` table of 1320 and the `cycle_interval` table of 1520.
+const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1320, 1381, 1392, 1393, 1520];
 
 async fn hashes(
     conn: &mut PgConnection,
