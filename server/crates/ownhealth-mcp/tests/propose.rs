@@ -517,11 +517,9 @@ async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
     w.set_limit(&token, "rate_per_min", 1000).await?;
     // the pages come back to back; refill the call bucket so its burst of 20 never ends the walk
     let refill = || {
-        sqlx::query(
-            "update mcp_rate set tokens = 20 from api_token t where mcp_rate.token_id = t.id and t.prefix = $1",
-        )
-        .bind(&token[..15])
-        .execute(&w.db.pool)
+        sqlx::query("update mcp_rate set tokens = 20 from api_token t where mcp_rate.token_id = t.id and t.prefix = $1")
+            .bind(&token[..15])
+            .execute(&w.db.pool)
     };
     let c = w.connect(&token).await?;
     let doc = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
