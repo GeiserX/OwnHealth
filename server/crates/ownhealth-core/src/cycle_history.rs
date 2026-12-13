@@ -263,13 +263,15 @@ fn require_sensitive_write(perm: &Permission) -> Result<()> {
     Ok(())
 }
 
-/// Serialize the period writers of one profile, so two overlapping periods never both land.
+/// The export-key kind of a profile's period lock ([`lock_profile_periods`]).
+pub const PERIOD_LOCK_KIND: &str = "cycle_periods";
+
+/// Serialize the period writers of one profile, so two overlapping periods never both land. The lock is
+/// the profile's export key of [`PERIOD_LOCK_KIND`] (step 2 of the review lock order, `lock_set.rs`): a
+/// path takes it after its profile and before any file or row lock. A change of a document with cycle
+/// data takes it in its plan (`review_locks`), before the document row.
 pub async fn lock_profile_periods(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("ownhealth.cycle_interval:{}", profile_id.simple()))
-        .execute(conn)
-        .await?;
-    Ok(())
+    crate::lock_set::lock_exports(conn, profile_id, PERIOD_LOCK_KIND).await
 }
 
 /// The current periods of a profile that share a day with `period` ([`span_end`], the rule of the

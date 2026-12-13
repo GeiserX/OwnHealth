@@ -194,6 +194,11 @@ impl LockSet {
         self
     }
 
+    /// Whether the set takes `profile`'s export key of `kind`.
+    pub fn has_export(&self, profile: Uuid, kind: &str) -> bool {
+        self.exports.contains(&(profile, kind.to_owned()))
+    }
+
     /// The mail-move lock of a released mail: moves of documents that share the mail run one at a time,
     /// and each reads where the others left the mail's documents (`documents::rekey_document`).
     pub fn mail(&mut self, quarantine_item: Uuid) -> &mut Self {

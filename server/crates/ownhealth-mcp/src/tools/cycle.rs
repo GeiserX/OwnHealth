@@ -31,7 +31,7 @@ use crate::v2_contract as v2;
 
 const SCOPE: &str = "read:records";
 const ENTRY: &str = "cycle_entry";
-const INTERVAL: &str = "cycle_interval";
+pub(crate) const INTERVAL: &str = "cycle_interval";
 
 fn readable(perm: &Permission) -> bool {
     perm.has(SCOPE) && perm.may_read_sensitive(SCOPE)

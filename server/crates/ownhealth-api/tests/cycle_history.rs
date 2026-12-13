@@ -2062,6 +2062,55 @@ async fn cr3_a_day_with_a_date_alone_exports_and_reads_back_unchanged() -> R {
     Ok(())
 }
 
+// The lock order of `lock_set.rs`: a withdrawal takes the period lock before the document row, as an
+// import does before it files its document. One that took it after the row would hold the row while it
+// waits for an import that files the same bytes, and that import would wait for the row.
+#[tokio::test]
+async fn withdrawal_waits_for_the_period_lock_before_it_locks_the_file() -> R {
+    let a = app().await?;
+    let (s, done) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc: Uuid = done["document_id"].as_str().context("document")?.parse()?;
+    let profile = a.family.profile("alex");
+    let mut import = a.rt.pool.begin().await?;
+    ownhealth_core::cycle_history::lock_profile_periods(&mut import, profile).await?;
+    let pool = a.rt.pool.clone();
+    let withdrawal = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, doc, "Synthetic").await?;
+        tx.rollback().await?;
+        anyhow::Ok(())
+    });
+    let key = format!(
+        "ownhealth:exports:{}:{profile}",
+        ownhealth_core::cycle_history::PERIOD_LOCK_KIND
+    );
+    let mut waiting = false;
+    for _ in 0..200 {
+        waiting = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid \
+             where l.locktype = 'advisory' and not l.granted and a.datname = current_database() \
+             and l.objid = (hashtextextended($1, 0) & 4294967295)::oid)",
+        )
+        .bind(&key)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(waiting, "the withdrawal never waited for the period lock");
+    let free: Option<Uuid> = sqlx::query_scalar("select id from document where id = $1 for update skip locked")
+        .bind(doc)
+        .fetch_optional(&a.rt.pool)
+        .await?;
+    assert_eq!(free, Some(doc), "the withdrawal locked the file before the period lock");
+    import.rollback().await?;
+    withdrawal.await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn cr3_a_withdrawal_holds_the_import_lock_until_it_commits() -> R {
     let a = app().await?;
@@ -2073,8 +2122,9 @@ async fn cr3_a_withdrawal_holds_the_import_lock_until_it_commits() -> R {
     let mut import = a.rt.pool.begin().await?;
     let free: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!(
-            "ownhealth.cycle_interval:{}",
-            a.family.profile("alex").simple()
+            "ownhealth:exports:{}:{}",
+            ownhealth_core::cycle_history::PERIOD_LOCK_KIND,
+            a.family.profile("alex")
         ))
         .fetch_one(&mut *import)
         .await?;

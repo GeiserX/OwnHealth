@@ -33,17 +33,21 @@ async fn retract_cycle_rows(
     doc: Uuid,
     reason: &str,
     records: &mut Map<String, Value>,
+    state: &DocumentState,
 ) -> Result<()> {
-    // A cycle import holds its profile's period lock from its plan to its commit. Taking it here
-    // first means a withdrawal either lands before an import plans, which then sees the file gone,
-    // or waits until the import commits: an import never writes a plan whose source left meanwhile.
+    // A cycle import holds its profile's period lock from its plan to its commit. The withdrawal's plan
+    // took that lock before the document row when the file held cycle data (`review_locks`), so a
+    // withdrawal either lands before an import plans, which then sees the file gone, or waits until
+    // the import commits: an import never writes a plan whose source left meanwhile. It is never taken
+    // here, after the document row: an import that files the same bytes holds it and then waits for
+    // that row. A file without cycle data under the locks has no rows for an import to plan on.
     let profile: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
         .bind(doc)
         .fetch_optional(&mut *conn)
         .await?
         .flatten();
-    if let Some(profile) = profile {
-        ownhealth_core::cycle_history::lock_profile_periods(&mut *conn, profile).await?;
+    if !profile.is_some_and(|profile| state.holds_cycle_periods(profile)) {
+        return Ok(());
     }
     for (table, column, date, kind, code) in [
         (
@@ -168,7 +172,7 @@ pub fn retract_locked_document_facts<'c>(
         for child in &children {
             retract_locked_document_facts(&mut *conn, *child, reason, state).await?;
         }
-        retract_cycle_rows(&mut *conn, document_id, reason, &mut records).await?;
+        retract_cycle_rows(&mut *conn, document_id, reason, &mut records, state).await?;
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
         tables.sort_unstable();
         for table in tables {

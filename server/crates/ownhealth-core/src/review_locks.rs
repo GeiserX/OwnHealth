@@ -107,6 +107,9 @@ struct ExportDocument {
     mime: String,
     shc: bool,
     genomics: bool,
+    /// A cycle CSV original, or a file whose sources back cycle records: its change takes the profile's
+    /// period lock (`cycle_history::lock_profile_periods`) before the document row.
+    cycle: bool,
     sha: String,
 }
 
@@ -120,6 +123,10 @@ async fn export_documents(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<E
         "select id, profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
          when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
          mime, flags ? 'shc' as shc, coalesce(doc_type = 'genomics', false) as genomics,
+         coalesce(doc_type = 'cycle', false) or exists (select 1 from src s where s.document_id = document.id \
+           and (exists (select 1 from cycle_entry e where e.src_id = s.id) \
+             or exists (select 1 from cycle_interval i where i.src_id = s.id) \
+             or exists (select 1 from cycle_source_link l where l.src_id = s.id))) as cycle,
          encode(blob_sha256, 'hex') as sha from document where id = any($1) order by id",
     )
     .bind(ids)
@@ -152,6 +159,9 @@ impl ExportDocument {
             set.profile(owner, owner_mode(self.needs_profile_write()));
             if let Some(kind) = &self.export_kind {
                 set.export(owner, kind);
+            }
+            if self.cycle {
+                set.export(owner, crate::cycle_history::PERIOD_LOCK_KIND);
             }
         }
         set.document(id, RowMode::Update);
@@ -188,6 +198,12 @@ impl DocumentState {
     /// move or a retraction dismisses. An item filed after the locks waits for the document row.
     pub fn dismissals(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.set.review_items()
+    }
+
+    /// Whether the plan took `profile`'s cycle period lock (`cycle_history::lock_profile_periods`) with
+    /// the document: it did when a document of the tree held cycle data as the locks were taken.
+    pub fn holds_cycle_periods(&self, profile: Uuid) -> bool {
+        self.set.has_export(profile, crate::cycle_history::PERIOD_LOCK_KIND)
     }
 
     /// Whether these are the locks of a change of `document` with `destination`: the document is the
