@@ -1565,3 +1565,15 @@ async fn ordinary_pdf_midnight_only_auto_links_a_saved_exact_midnight() -> R {
     }
     Ok(())
 }
+
+/// A citation locks the rows it cites with its kind's own fixed statement, which the review lock guard
+/// reads in full; each statement reads that kind's own table.
+#[test]
+fn each_record_kind_locks_its_own_table_with_a_fixed_statement() {
+    for kind in ownhealth_core::archive::RECORD_KINDS.iter().copied() {
+        let sql = kind.lock_current_sql();
+        let from = format!(" from {} where profile_id = $1", kind.table());
+        assert!(sql.contains(&from), "{kind:?}: {sql}");
+        assert_eq!(sql.matches(" from ").count(), 1, "{kind:?}: {sql}");
+    }
+}

@@ -126,9 +126,15 @@ async fn lock_active(
     permission: &Permission,
     id: Uuid,
 ) -> R<(Value, Option<String>, Option<String>)> {
+    // The document row through the lock primitive (step 3), after the profile and the archive turn; the
+    // read under it then decides.
+    use ownhealth_core::lock_set::{RowMode, lock_document};
+    if !lock_document(&mut *conn, id, RowMode::Share).await?.taken() {
+        return Err(Error::NotFound("Archive source is unavailable.".into()).into());
+    }
     let active: Option<(Value, Option<String>, Option<String>)> = sqlx::query_as(
         "select flags, identity_match, provider_name from document
-         where id = $1 and profile_id = $2 and status = 'active' for share",
+         where id = $1 and profile_id = $2 and status = 'active'",
     )
     .bind(id)
     .bind(permission.profile.id)

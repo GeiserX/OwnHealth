@@ -73,6 +73,49 @@ impl RecordKind {
         }
     }
 
+    /// Lock the current rows of this kind among `$2` on profile `$1`, in id order, before a citation is
+    /// added: a fixed statement per kind, so the review lock guard reads its whole text.
+    pub fn lock_current_sql(self) -> &'static str {
+        match self {
+            Self::Observation => {
+                "select id, cardinality(sensitivity) > 0 from observation where profile_id = $1 and id = any($2) \
+                 and status in ('current', 'provisional') order by id for share"
+            }
+            Self::Condition => {
+                "select id, cardinality(sensitivity) > 0 from condition where profile_id = $1 and id = any($2) \
+                 and status in ('current', 'provisional') order by id for share"
+            }
+            Self::MedicationStatement => {
+                "select id, cardinality(sensitivity) > 0 from medication_statement where profile_id = $1 \
+                 and id = any($2) and status in ('current', 'provisional') order by id for share"
+            }
+            Self::Allergy => {
+                "select id, cardinality(sensitivity) > 0 from allergy where profile_id = $1 and id = any($2) \
+                 and status in ('current', 'provisional') order by id for share"
+            }
+            Self::Immunization => {
+                "select id, cardinality(sensitivity) > 0 from immunization where profile_id = $1 and id = any($2) \
+                 and status in ('current', 'provisional') order by id for share"
+            }
+            Self::Procedure => {
+                "select id, cardinality(sensitivity) > 0 from procedure where profile_id = $1 and id = any($2) \
+                 and status in ('current', 'provisional') order by id for share"
+            }
+            Self::Encounter => {
+                "select id, cardinality(sensitivity) > 0 from encounter where profile_id = $1 and id = any($2) \
+                 and status in ('current', 'provisional') order by id for share"
+            }
+            Self::Appointment => {
+                "select id, cardinality(sensitivity) > 0 from appointment where profile_id = $1 and id = any($2) \
+                 and status in ('current', 'provisional') order by id for share"
+            }
+            Self::SupplementPlan => {
+                "select id, cardinality(sensitivity) > 0 from supplement_plan where profile_id = $1 \
+                 and id = any($2) and status in ('current', 'provisional') order by id for share"
+            }
+        }
+    }
+
     pub fn scope(self) -> &'static str {
         match self {
             Self::Observation => "read:labs",
@@ -753,22 +796,47 @@ pub async fn resolve_pages<'a>(
         return Ok(Pages::default());
     }
     let (shas, numbers): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
-    let lock = if approving { " for share of d, p" } else { "" };
-    let sql = format!(
-        "select d.id, d.identity_match, d.provider_name, p.width_pt, p.height_pt,
-                k.sha, k.page
-         from unnest($2::text[], $3::int[]) k(sha, page)
-         join document d on d.blob_sha256 = decode(k.sha, 'hex')
-         join document_page p on p.document_id = d.id and p.page_no = k.page
-         where d.profile_id = $1 and d.status = 'active' and d.identity_match is distinct from 'mismatch'
-         order by d.id, p.page_no{lock}"
-    );
-    let pages: Vec<Page> = sqlx::query_as(AssertSqlSafe(sql))
-        .bind(perm.profile.id)
-        .bind(&shas)
-        .bind(&numbers)
-        .fetch_all(&mut *conn)
-        .await?;
+    let (shas, numbers, profile) = (&shas, &numbers, perm.profile.id);
+    let read = move || {
+        sqlx::query_as::<_, Page>(
+            "select d.id, d.identity_match, d.provider_name, p.width_pt, p.height_pt,
+                    k.sha, k.page
+             from unnest($2::text[], $3::int[]) k(sha, page)
+             join document d on d.blob_sha256 = decode(k.sha, 'hex')
+             join document_page p on p.document_id = d.id and p.page_no = k.page
+             where d.profile_id = $1 and d.status = 'active' and d.identity_match is distinct from 'mismatch'
+             order by d.id, p.page_no",
+        )
+        .bind(profile)
+        .bind(shas)
+        .bind(numbers)
+    };
+    let mut pages: Vec<Page> = read().fetch_all(&mut *conn).await?;
+    if approving {
+        // Hold the source documents through the lock primitive (step 3), then read again under the
+        // locks: a document that became a source meanwhile is locked on the next attempt.
+        let mut held = HashSet::new();
+        let mut attempts = 0;
+        loop {
+            let wanted: HashSet<Uuid> = pages.iter().map(|page| page.id).collect();
+            if wanted.is_subset(&held) {
+                break;
+            }
+            attempts += 1;
+            if attempts > crate::lock_set::MAX_LOCK_ATTEMPTS {
+                return Err(Error::Review(
+                    "The archive sources changed. Refresh the preview.".into(),
+                ));
+            }
+            let mut set = crate::lock_set::LockSet::new();
+            for id in wanted.difference(&held) {
+                set.document(*id, crate::lock_set::RowMode::Share);
+            }
+            let taken = crate::lock_set::lock_rows(&mut *conn, &set).await?;
+            held.extend(set.documents().filter(|id| taken.has_row(*id)));
+            pages = read().fetch_all(&mut *conn).await?;
+        }
+    }
     let ids: Vec<_> = pages
         .iter()
         .map(|page| page.id)
@@ -833,6 +901,10 @@ pub async fn linked_pages(conn: &mut PgConnection, keys: &[PageTarget]) -> Resul
     Ok(linked)
 }
 
+/// The profile's archive turn: one intake or approval of its clinical archive at a time. A path takes
+/// it right after the profile and grant locks of step 1 of the review lock order (`lock_set.rs`) and
+/// before any lock of a later step, so archive intake and archive review wait for each other in one
+/// order. No other path takes it.
 pub async fn lock_profile(conn: &mut PgConnection, profile: Uuid) -> Result<()> {
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('ownhealth.archive:' || $1::uuid::text, 0))")
         .bind(profile)
@@ -903,12 +975,7 @@ pub async fn link_many(
         if ids.is_empty() {
             continue;
         }
-        let sql = format!(
-            "select id, cardinality(sensitivity) > 0 from {}
-             where profile_id = $1 and id = any($2) and status in ('current', 'provisional') order by id for share",
-            kind.table(),
-        );
-        let rows: Vec<(Uuid, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(kind.lock_current_sql())
             .bind(profile)
             .bind(ids.iter().copied().collect::<Vec<_>>())
             .fetch_all(&mut *conn)
