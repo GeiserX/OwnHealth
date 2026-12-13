@@ -1,2 +1,3 @@
-- **Lab review privacy.** Alias counts and review items now show only changes the reader can see. Proposal checks only report readable matches, and reviewers need access to all changes to dismiss a group.
+- **Lab review privacy.** Alias counts and review items now show only changes the reader can see. Proposal checks only report readable matches. Each list of lab changes holds ordinary or sensitive changes, never both. On an older mixed list, a reviewer dismisses the changes they can see, and the rest stay open for the people who can see them.
+- **Emergency access log.** Review lists, counts and items record an emergency read only when emergency access shows something the reader's own access does not.
 - **Extracted rows.** Rejecting a row keeps its review status in sync. Previously dismissed rows without a result can be reopened.

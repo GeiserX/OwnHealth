@@ -11,11 +11,21 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Coverage {
     Hidden,
     Partial,
     Complete,
+}
+
+/// How much of a projected item the caller's own grant, without emergency access, shows. The
+/// projection itself records no emergency read: the caller records one only where the own grant
+/// shows less of what it returns ([`Permission::read_scopes`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnShows {
+    Same,
+    Less,
+    Nothing,
 }
 
 fn id(v: &Value) -> Option<Uuid> {
@@ -92,7 +102,44 @@ impl Dependencies {
         ))
     }
 
-    /// Filter a disposable copy only. Approval still uses the original stored item.
+    /// [`Dependencies::project`] for `perm`, and what the own grant shows of that view.
+    pub fn project_own(&self, item: &mut ReviewItem, perm: &Permission) -> (Coverage, OwnShows) {
+        let depends = observation_proposal(item) || item.kind == "rederive_diff";
+        let own = (depends && perm.emergency.is_some()).then(|| item.clone());
+        let coverage = self.project(item, perm);
+        let shows = match own {
+            None => OwnShows::Same,
+            Some(mut own) => match self.project(&mut own, &perm.own_only()) {
+                Coverage::Hidden => OwnShows::Nothing,
+                _ if own.payload == item.payload && own.reasons == item.reasons => OwnShows::Same,
+                _ => OwnShows::Less,
+            },
+        };
+        (coverage, shows)
+    }
+
+    /// The stored rows of a change list `perm` sees only part of, as (kept, moved): `moved` holds the
+    /// rows whose versions resolve and that `perm` does not see. A row that resolves for nobody stays
+    /// kept, so no copy is made that nobody sees. None for any other item, or with nothing to move.
+    pub fn split(&self, item: &ReviewItem, perm: &Permission) -> Option<(Vec<Value>, Vec<Value>)> {
+        let mut shown = item.clone();
+        if item.kind != "rederive_diff" || self.project(&mut shown, perm) != Coverage::Partial {
+            return None;
+        }
+        let profile = perm.profile.id;
+        let audience = Audience::peek(perm);
+        let fact = |id| self.0.get(&(profile, id)).copied();
+        let rows = item.payload.get("rows")?.as_array()?.iter().cloned();
+        let (moved, kept): (Vec<Value>, Vec<Value>) = rows.partition(|row| {
+            versions(row)
+                .and_then(|[old, new]| Some([fact(old)?, fact(new)?]))
+                .is_some_and(|facts| !audience.sees_all(facts))
+        });
+        (!moved.is_empty()).then_some((kept, moved))
+    }
+
+    /// Filter a disposable copy only. Approval still uses the original stored item. It records no
+    /// emergency read; see [`OwnShows`].
     pub fn project(&self, item: &mut ReviewItem, perm: &Permission) -> Coverage {
         let proposal = observation_proposal(item);
         if !proposal && item.kind != "rederive_diff" {
@@ -105,7 +152,7 @@ impl Dependencies {
         if item.profile_id != Some(profile) || rows.is_empty() {
             return Coverage::Hidden;
         }
-        let audience = Audience::of(perm);
+        let audience = Audience::peek(perm);
         let fact = |id| self.0.get(&(profile, id)).copied();
         if !proposal {
             let before = rows.len();
@@ -149,18 +196,25 @@ impl Dependencies {
 }
 
 /// Project before offset, limit and all open counts. A malformed profile-less diff or proposal
-/// cannot fall through to the household notification policy.
+/// cannot fall through to the household notification policy. Returns, for the kept items whose
+/// view the own grant shows less of, what it shows ([`Dependencies::project_own`]).
 pub async fn project_batch(
     conn: &mut PgConnection,
     items: &mut Vec<ReviewItem>,
     permissions: &HashMap<Uuid, &Permission>,
-) -> Result<()> {
+) -> Result<HashMap<Uuid, OwnShows>> {
     let dependencies = Dependencies::load(conn, items).await?;
+    let mut less = HashMap::new();
     items.retain_mut(|item| match item.profile_id {
-        Some(profile) => permissions
-            .get(&profile)
-            .is_some_and(|perm| dependencies.project(item, perm) != Coverage::Hidden),
+        Some(profile) => permissions.get(&profile).is_some_and(|perm| {
+            let (coverage, own) = dependencies.project_own(item, perm);
+            let kept = coverage != Coverage::Hidden;
+            if kept && own != OwnShows::Same {
+                less.insert(item.id, own);
+            }
+            kept
+        }),
         None => item.kind != "rederive_diff" && !observation_proposal(item),
     });
-    Ok(())
+    Ok(less)
 }

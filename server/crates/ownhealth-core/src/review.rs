@@ -801,6 +801,36 @@ pub async fn reopen(conn: &mut PgConnection, item_id: Uuid, _user_id: Uuid) -> R
     Ok(())
 }
 
+/// Keep `kept` of a change list's rows on the item and move `moved` to a copy of it in its current
+/// state, so a reviewer who sees only `kept` decides those rows and the rest stay as they were for
+/// whoever sees them. The caller holds the item lock. Returns the copy's id.
+pub async fn set_aside_rows(
+    conn: &mut PgConnection,
+    item_id: Uuid,
+    kept: Vec<Value>,
+    moved: Vec<Value>,
+) -> Result<Uuid> {
+    let copy = sqlx::query_scalar(
+        "insert into review_item (household_id, profile_id, kind, reasons, document_id, candidate_row_id, \
+         observation_id, ref_table, ref_id, payload, row_conf, proposed_by_token, context_documents, \
+         context_src_ids, status, decided_by, decided_at, decision_reason, result_ids, created_at) \
+         select household_id, profile_id, kind, reasons, document_id, candidate_row_id, observation_id, ref_table, \
+         ref_id, jsonb_set(payload, '{rows}', $2), row_conf, proposed_by_token, context_documents, context_src_ids, \
+         status, decided_by, decided_at, decision_reason, result_ids, created_at from review_item where id = $1 \
+         returning id",
+    )
+    .bind(item_id)
+    .bind(Value::Array(moved))
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query("update review_item set payload = jsonb_set(payload, '{rows}', $2) where id = $1")
+        .bind(item_id)
+        .bind(Value::Array(kept))
+        .execute(&mut *conn)
+        .await?;
+    Ok(copy)
+}
+
 /// For informational items (job_failed, restore_check_failed, rederive_diff).
 pub async fn dismiss(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reason: Option<&str>) -> Result<()> {
     close_item(conn, item_id, user_id, reason, None).await

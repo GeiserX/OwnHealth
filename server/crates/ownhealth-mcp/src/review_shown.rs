@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::envelope::truthy;
 
 mod dependencies;
-pub use dependencies::{Coverage, Dependencies, project_batch};
+pub use dependencies::{Coverage, Dependencies, OwnShows, project_batch};
 
 /// A sync-gap alert's kind.
 pub const SOURCE_GAP: &str = "source_gap";
@@ -240,14 +240,21 @@ async fn opens_document_once(
 
 /// Whether item `i` of the profile of `perm` counts for the caller, as the list shows it. A count that
 /// holds an item only emergency access shows reads through that access, so it records the use as the
-/// list does; an item the caller's own grant shows records none.
-async fn shown_on(conn: &mut PgConnection, i: &ReviewItem, perm: &Permission, decided: &mut Opens) -> Result<bool> {
+/// list does; an item the caller's own grant shows records none. `own` is what the own grant shows of
+/// the item's rows ([`project_batch`]).
+async fn shown_on(
+    conn: &mut PgConnection,
+    i: &ReviewItem,
+    perm: &Permission,
+    own: Option<OwnShows>,
+    decided: &mut Opens,
+) -> Result<bool> {
     let show = visible(i, perm) && opens_document_once(&mut *conn, i, perm, decided).await?;
     if show {
         if i.kind == ownhealth_imaging::import::REVIEW_KIND {
             perm.record_read(&["read:records"]);
         }
-        if !visible(i, &perm.own_only()) {
+        if !visible(i, &perm.own_only()) || own == Some(OwnShows::Nothing) {
             perm.read_scopes();
         }
     }
@@ -287,12 +294,12 @@ pub async fn shown_per_document(
     .bind(perm.profile.id)
     .fetch_all(&mut *conn)
     .await?;
-    project_batch(conn, &mut items, &HashMap::from([(perm.profile.id, perm)])).await?;
+    let own = project_batch(conn, &mut items, &HashMap::from([(perm.profile.id, perm)])).await?;
     for i in &items {
         let show = match i.profile_id {
             // the list takes a held study or a sync alert only on a profile it names
             None => i.kind != ownhealth_imaging::import::REVIEW_KIND && i.kind != SOURCE_GAP,
-            Some(_) => shown_on(&mut *conn, i, perm, &mut decided).await?,
+            Some(_) => shown_on(&mut *conn, i, perm, own.get(&i.id).copied(), &mut decided).await?,
         };
         if let (true, Some(doc)) = (show, i.document_id) {
             *shown.entry(doc).or_insert(0) += 1;
@@ -387,11 +394,11 @@ pub async fn count_shown_by_kind(
         if batch.is_empty() {
             break;
         }
-        project_batch(conn, &mut batch, &by_profile).await?;
+        let own = project_batch(conn, &mut batch, &by_profile).await?;
         for i in batch {
             let show = match i.profile_id.map(|pid| by_profile.get(&pid)) {
                 None => household_items,
-                Some(Some(p)) => shown_on(&mut *conn, &i, p, &mut decided).await?,
+                Some(Some(p)) => shown_on(&mut *conn, &i, p, own.get(&i.id).copied(), &mut decided).await?,
                 Some(None) => false,
             };
             if show {

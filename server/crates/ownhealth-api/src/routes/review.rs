@@ -28,8 +28,8 @@ use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::visibility::{Audience, Domain};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
-    Coverage, Dependencies, SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles,
-    opens_document, opens_review_documents, project_batch, shows_household_items, visible,
+    Coverage, Dependencies, OwnShows, SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles,
+    imaging_review_profiles, opens_document, opens_review_documents, project_batch, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -209,28 +209,43 @@ async fn check(
         return Err(no_item());
     }
     let own = perm.own_only();
-    if !matches!(access, ReviewAccess::Read) {
-        if !visible(&item, &own) || !opens_review_documents(conn, &item, &own, allow_detach_receipt).await? {
-            return Err(Error::access_denied(
-                "break_glass",
-                "Emergency access only reads; this item needs your own grant.",
-            )
-            .into());
+    if matches!(access, ReviewAccess::Read) {
+        let own_hides = !visible(&item, &own);
+        let dependencies = Dependencies::load(conn, std::slice::from_ref(&item)).await?;
+        let (coverage, own_shows) = dependencies.project_own(&mut item, &perm);
+        if coverage == Coverage::Hidden {
+            return Err(no_item());
         }
-    } else if !visible(&item, &own) {
-        perm.read_scopes();
+        // the answer reads through emergency access only where the own grant shows less of it
+        if own_hides || own_shows != OwnShows::Same {
+            perm.read_scopes();
+        }
+        return Ok(item);
     }
-    let dependencies = Dependencies::load(conn, std::slice::from_ref(&item)).await?;
-    let read = matches!(access, ReviewAccess::Read);
-    match dependencies.project(&mut item, if read { &perm } else { &own }) {
-        Coverage::Hidden => return Err(no_item()),
-        Coverage::Partial if !read => {
-            return Err(Error::access_denied(
-                "scope_missing",
-                "Reviewing all changes requires read:labs and read:sensitive on this profile.",
-            )
-            .into());
+    if !visible(&item, &own) || !opens_review_documents(conn, &item, &own, allow_detach_receipt).await? {
+        return Err(Error::access_denied(
+            "break_glass",
+            "Emergency access only reads; this item needs your own grant.",
+        )
+        .into());
+    }
+    let mut dependencies = Dependencies::load(conn, std::slice::from_ref(&item)).await?;
+    if matches!(access, ReviewAccess::Change) && dependencies.split(&item, &own).is_some() {
+        // A change list from before lists were split by visibility, which the writer sees only part
+        // of. The writer decides the rows they see, and the rest move unchanged to a copy of the item
+        // for whoever sees them. The answer is that of an item of only the writer's rows.
+        item = review::get_item_for_update(&mut *conn, item.id)
+            .await?
+            .ok_or_else(no_item)?;
+        dependencies = Dependencies::load(conn, std::slice::from_ref(&item)).await?;
+        if let Some((kept, moved)) = dependencies.split(&item, &own) {
+            review::set_aside_rows(&mut *conn, item.id, kept, moved).await?;
         }
+    }
+    match dependencies.project(&mut item, &own) {
+        Coverage::Hidden => return Err(no_item()),
+        // an approval of rows the writer does not all see is refused as an unknown item is
+        Coverage::Partial if matches!(access, ReviewAccess::Accept) => return Err(no_item()),
         _ => {}
     }
     Ok(item)
@@ -320,7 +335,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         if batch.is_empty() {
             break;
         }
-        project_batch(&mut tx, &mut batch, &by_profile).await?;
+        let own = project_batch(&mut tx, &mut batch, &by_profile).await?;
         for i in batch {
             if (shown.len() as i64) >= limit {
                 break;
@@ -340,7 +355,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                 continue;
             }
             if let Some(p) = i.profile_id.and_then(|pid| by_profile.get(&pid))
-                && !visible(&i, &p.own_only())
+                && (!visible(&i, &p.own_only()) || own.contains_key(&i.id))
             {
                 p.read_scopes();
             }

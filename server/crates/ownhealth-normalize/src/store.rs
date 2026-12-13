@@ -634,8 +634,9 @@ fn reparse(
 ///
 /// Observation rows are immutable, so a changed row is superseded by a copy with the new derived
 /// layer and the same source; truth and parsed columns never change. Only current rows are touched
-/// (a provisional row waits for its final report). One `rederive_diff` review item lists what
-/// changed, and each touched profile gets a `state.rebuild` job. Returns the changed count.
+/// (a provisional row waits for its final report). A `rederive_diff` review item lists what changed:
+/// one per profile and visibility, so no reader ever shares an item with rows they may not see.
+/// Each touched profile gets one `state.rebuild` job. Returns the changed count.
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
     rederive_count(conn, profile_id, since, None).await
 }
@@ -671,7 +672,7 @@ async fn rederive_count(
         .bind(since)
         .fetch_all(&mut *conn)
         .await?;
-    let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
+    let mut changes: indexmap::IndexMap<(Uuid, Fact), (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
     let mut total = 0i64;
     for row in rows {
         let r = &row.o;
@@ -773,16 +774,13 @@ async fn rederive_count(
             r.reviewed_by,
         )
         .await?;
-        if audience.is_none_or(|a| {
-            a.sees_all([
-                Fact::observation(&r.category, !r.sensitivity.is_empty()),
-                Fact::observation(&new.category, !new.sensitivity.is_empty()),
-            ])
-        }) {
+        // a new version keeps the category and the sensitivity, so one fact covers both
+        let fact = Fact::observation(&r.category, !r.sensitivity.is_empty());
+        if audience.is_none_or(|a| a.sees(fact)) {
             total += 1;
         }
         changes
-            .entry(r.profile_id)
+            .entry((r.profile_id, fact))
             .or_insert_with(|| (row.household_id, Vec::new()))
             .1
             .push(json!({
@@ -792,7 +790,8 @@ async fn rederive_count(
                 "changed": Value::Object(changed),
             }));
     }
-    for (pid, (household_id, items)) in changes {
+    let mut rebuilt = std::collections::HashSet::new();
+    for ((pid, _), (household_id, items)) in changes {
         create_item(
             &mut *conn,
             &ReviewItemIn {
@@ -804,6 +803,9 @@ async fn rederive_count(
             },
         )
         .await?;
+        if !rebuilt.insert(pid) {
+            continue;
+        }
         let key = format!("state.rebuild:{pid}");
         jobs::enqueue(
             &mut *conn,
