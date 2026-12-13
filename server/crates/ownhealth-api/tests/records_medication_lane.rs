@@ -118,7 +118,9 @@ async fn a_medication_keeps_its_schedule_prescriber_and_codes() -> R {
             .fetch_one(&mut *c)
             .await?;
     assert_eq!(before, 2, "the first version and its correction");
-    delete_profile(&mut c, pid).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    delete_profile(&mut tx, pid).await?;
+    tx.commit().await?;
     let left: i64 = sqlx::query_scalar("select count(*) from medication_statement where profile_id = $1")
         .bind(pid)
         .fetch_one(&mut *c)

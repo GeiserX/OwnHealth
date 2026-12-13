@@ -108,6 +108,14 @@ const SOURCES: &[(&str, Source)] = &[
             Ok(words)
         })
     }),
+    ("review_source_conflicts", |_| {
+        Box::pin(async {
+            Ok(vec![json!([
+                ownhealth_core::review_locks::SOURCE_CHANGED,
+                ownhealth_mcp::tools::propose::PROPOSAL_SOURCE_MISMATCH
+            ])])
+        })
+    }),
     ("mcp_v2_review", |_| {
         Box::pin(async {
             let mut words = dict_words("i2_mc_")?;
