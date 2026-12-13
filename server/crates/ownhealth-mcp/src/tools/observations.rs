@@ -569,13 +569,25 @@ async fn resolve(
         if groups.is_empty() && named.is_none() {
             method = "name_match";
             let slug = slug_of(query);
-            let needle = query.to_lowercase();
+            let trimmed = query.trim();
             groups.extend(
                 known
                     .iter()
-                    .filter(|r| r.alias_group == slug || r.printed_name.to_lowercase().contains(&needle))
+                    .filter(|r| {
+                        let analyte = analyte_of(&r.alias_group);
+                        analyte == trimmed || analyte == slug
+                    })
                     .map(|r| r.alias_group.clone()),
             );
+            if groups.is_empty() {
+                let needle = query.to_lowercase();
+                groups.extend(
+                    known
+                        .iter()
+                        .filter(|r| r.printed_name.to_lowercase().contains(&needle))
+                        .map(|r| r.alias_group.clone()),
+                );
+            }
         }
     }
     Ok(Resolution {
@@ -1347,28 +1359,12 @@ async fn med_annotations(call: &mut Call<'_>, since: Option<NaiveDate>, until: N
 
 /// A trend whose name matched more than one analyte the caller sees: no series, and the analytes
 /// to ask for instead, each with its codes, so two analytes are never averaged into one.
-async fn ambiguous_trend(call: &mut Call<'_>, rows: &[Observation], withheld: Value) -> ToolResult<Answer> {
-    let pid = call.profile_id()?;
-    let perm = call.perm()?.clone();
-    let groups: Vec<String> = rows
-        .iter()
-        .map(|r| r.alias_group.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let shown = groups_shown_at(&mut *call.conn, &perm, pid, &groups, call.as_of.at_utc()).await?;
+fn ambiguous_trend(rows: &[Observation], withheld: Value) -> Answer {
     let mut choices: std::collections::BTreeMap<String, BTreeSet<String>> = std::collections::BTreeMap::new();
     for r in rows {
-        // one analyte read at two labs is one choice: its group without the lab names them all
-        let code = if r.alias_group.contains('@') {
-            issuer::group_without_issuer(&r.alias_group)
-        } else {
-            shown
-                .get(&r.alias_group)
-                .cloned()
-                .unwrap_or_else(|| r.alias_group.clone())
-        };
-        let codes = choices.entry(code).or_default();
+        // one analyte read at two labs is one choice: its analyte key names them all, without any
+        // lab name, and `resolve` matches the same key back
+        let codes = choices.entry(analyte_of(&r.alias_group).to_string()).or_default();
         if let Some(l) = r.loinc.as_deref().and_then(display_loinc) {
             codes.insert(l);
         }
@@ -1395,7 +1391,7 @@ async fn ambiguous_trend(call: &mut Call<'_>, rows: &[Observation], withheld: Va
          one code from choices."
     )];
     a.withheld = Some(withheld);
-    Ok(a)
+    a
 }
 
 fn dec_f64(d: &Decimal) -> f64 {
@@ -1532,7 +1528,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         let analytes: BTreeSet<&str> = visible.rows.iter().map(|r| analyte_of(&r.alias_group)).collect();
         if analytes.len() > 1 {
             let Visible { rows, withheld } = visible;
-            return ambiguous_trend(call, &rows, withheld).await;
+            return Ok(ambiguous_trend(&rows, withheld));
         }
         let resolved = resolved_of(call, &res, &visible.rows).await?;
         let withheld_rows = visible.any_withheld();

@@ -161,6 +161,119 @@ async fn a_name_that_matches_two_analytes_offers_them_instead_of_one_series() ->
 }
 
 #[tokio::test]
+async fn ambiguous_trend_choice_codes_resolve_for_every_lab_visibility() -> R {
+    let w = world().await?;
+    add(
+        &w,
+        obs(
+            "Synthetic combo alpha",
+            "10",
+            Some("mg/dL"),
+            "tw_combo_alpha@lab_a",
+            None,
+            "2026-03-01",
+        )
+        .category("vital-signs"),
+    )
+    .await?;
+    add(
+        &w,
+        obs(
+            "Synthetic combo alpha",
+            "12",
+            Some("mg/dL"),
+            "tw_combo_alpha@lab_b",
+            None,
+            "2026-03-05",
+        )
+        .category("vital-signs"),
+    )
+    .await?;
+    add(
+        &w,
+        obs(
+            "Synthetic combo beta",
+            "20",
+            Some("mg/dL"),
+            "tw_combo_beta@lab_a",
+            None,
+            "2026-03-02",
+        )
+        .category("vital-signs"),
+    )
+    .await?;
+    backdate(&w).await?;
+
+    // Every visibility level: lab-visible (full + read:labs), scope-hidden (read:vitals only),
+    // and identity-hidden (pseudonymous). Each must get one choice per analyte (not per lab)
+    // and resolve that choice back to every lab's points it may see.
+    let readers = [
+        (
+            "lab_visible",
+            Tok {
+                units: "as_reported",
+                ..Tok::default()
+            },
+            false,
+        ),
+        (
+            "vitals_only",
+            Tok {
+                scopes: scopes(&["read:vitals"]),
+                units: "as_reported",
+                ..Tok::default()
+            },
+            true,
+        ),
+        (
+            "pseudonymous",
+            Tok {
+                identity_mode: "pseudonymous",
+                units: "as_reported",
+                ..Tok::default()
+            },
+            true,
+        ),
+    ];
+
+    for (label, tok, hide_labs) in readers {
+        let c = w.connect_real(&w.token(tok).await?).await?;
+        let amb = c
+            .call(
+                "get_trend",
+                json!({"profile": "alex", "code": "Synthetic combo", "window": "all", "as_of": "2026-04-01"}),
+            )
+            .await?
+            .ok();
+        let choices = arr(&amb["data"]["choices"]);
+        assert_eq!(choices.len(), 2, "{label}: expected 2 analyte choices, got {amb}");
+        if hide_labs {
+            let text = amb.to_string().to_lowercase();
+            assert!(!text.contains("lab_a") && !text.contains("lab_b"), "{label}: {amb}");
+        }
+        let alpha_code = choices[0]["code"].as_str().expect("choice code string").to_string();
+        let trend = c
+            .call(
+                "get_trend",
+                json!({"profile": "alex", "code": alpha_code, "window": "all", "as_of": "2026-04-01"}),
+            )
+            .await?
+            .ok();
+        assert!(trend["data"].get("choices").is_none(), "{label}: {trend}");
+        assert_eq!(
+            arr(&trend["data"]["points"]).len(),
+            2,
+            "{label}: choice {alpha_code} should resolve both labs, got {trend}"
+        );
+        if hide_labs {
+            let text = trend.to_string().to_lowercase();
+            assert!(!text.contains("lab_a") && !text.contains("lab_b"), "{label}: {trend}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_empty_search_says_measured_but_filtered_or_withheld_apart_from_not_measured() -> R {
     let w = world().await?;
     let c = w.connect(&w.tok().await?).await?;
