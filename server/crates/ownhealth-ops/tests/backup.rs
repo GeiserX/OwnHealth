@@ -1153,7 +1153,9 @@ async fn round_seven_backup_prunes_losses_for_a_deleted_profile() -> R {
     assert!(!read_restore_losses(&settings)?[&l.alex].is_empty());
 
     let mut conn = db.pool.acquire().await?;
-    ownhealth_auth::household::delete_profile(&mut conn, l.alex).await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    ownhealth_auth::household::delete_profile(&mut tx, l.alex).await?;
+    tx.commit().await?;
     drop(conn);
     ownhealth_ops::backup(&settings, &l.dir.path().join("after-delete")).await?;
     assert!(!read_restore_losses(&settings)?.contains_key(&l.alex));

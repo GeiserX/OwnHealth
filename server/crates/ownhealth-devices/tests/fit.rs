@@ -1300,52 +1300,49 @@ async fn a_developer_field_its_own_file_never_describes_is_blanked() -> R {
 }
 
 /// A backup copying the files holds the copy lock from before its snapshot until its copy ends: the
-/// snapshot may still show a row that held the uploaded bytes, so the import deletes its upload only
-/// after the copy.
+/// snapshot may still show a row that held the uploaded bytes, so the upload's removal job deletes it
+/// only after the copy, and holds no worker meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_stays_while_a_backup_copies_the_files_and_goes_after() -> R {
+    use ownhealth_core::blobs::{REMOVE_UPLOAD_JOB, end_copy, hold_for_copy};
+    use std::time::Duration;
+
     let env = Env::new().await?;
+    // the removal job's handler
+    ownhealth_auth::household::register();
     let run = fw::run_with_gps();
     let upload_sha = put(&env, "lucia", &run)?;
     let id = upload(&env, &run, "run.fit").await?;
     let mut backup = env.db.pool.acquire().await?;
-    sqlx::query("select pg_catalog.pg_advisory_lock(pg_catalog.hashtext('ownhealth.blob_copy'))")
-        .execute(&mut *backup)
-        .await?;
-    let backup_pid: i32 = sqlx::query_scalar("select pg_catalog.pg_backend_pid()")
-        .fetch_one(&mut *backup)
-        .await?;
-    let ctx = env.ctx.clone();
-    let worker = tokio::spawn(async move { jobs::drain(&ctx, "core", 5, None).await });
-    // only a session that this backup's copy lock blocks counts: the cluster is shared with other
-    // test databases, whose waiters must not end the loop
-    let waiting = "select count(*) from pg_catalog.pg_stat_activity where $1 = any(pg_catalog.pg_blocking_pids(pid))";
-    let started = std::time::Instant::now();
-    loop {
-        let n: i64 = sqlx::query_scalar(waiting)
-            .bind(backup_pid)
-            .fetch_one(&env.db.pool)
-            .await?;
-        if n > 0 {
-            break;
-        }
-        anyhow::ensure!(
-            started.elapsed() < std::time::Duration::from_secs(60),
-            "the import never waited for the copy"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    hold_for_copy(&mut backup).await?;
+    // the import commits and queues the upload's removal; the removal answers at once that it runs
+    // after the copy, so no worker waits for the backup
+    let Ok(ran) = tokio::time::timeout(Duration::from_secs(30), job(&env, id)).await else {
+        end_copy(&mut backup).await?;
+        anyhow::bail!("a job waited for the backup and held the worker");
+    };
+    let (state, _, err) = ran?;
+    assert_eq!(state, "done", "{err:?}");
+    let waiting: Vec<(String, i32, bool)> = sqlx::query_as(
+        "select state, attempts, run_after > now() + interval '30 minutes' from job \
+         where kind = $1 and payload->>'blob' = $2",
+    )
+    .bind(REMOVE_UPLOAD_JOB)
+    .bind(&upload_sha)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(waiting, vec![("queued".to_string(), 0, true)], "{waiting:?}");
     assert!(
         exists(&env, &upload_sha),
         "the upload went while a backup was copying the files"
     );
-    sqlx::query("select pg_catalog.pg_advisory_unlock(pg_catalog.hashtext('ownhealth.blob_copy'))")
-        .execute(&mut *backup)
-        .await?;
+    end_copy(&mut backup).await?;
     drop(backup);
-    worker.await??;
-    let (state, _, err) = job(&env, id).await?;
-    assert_eq!(state, "done", "{err:?}");
+    sqlx::query("update job set run_after = now() where kind = $1")
+        .bind(REMOVE_UPLOAD_JOB)
+        .execute(&env.db.pool)
+        .await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?;
     assert!(!exists(&env, &upload_sha), "the upload stayed after the copy");
     Ok(())
 }

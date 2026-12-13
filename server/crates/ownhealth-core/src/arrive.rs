@@ -20,11 +20,9 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::blobs::{BlobOwner, BlobStore, remove_unheld_upload, sha256_hex_to_bytes};
+use crate::blobs::{BlobOwner, BlobStore, remove_unheld_upload_or_defer, sha256_hex_to_bytes};
 use crate::dedup::{record_item, seen_item};
-use crate::documents::{
-    NewDocument, UploadKind, create_document, job_kind, lock_exports, mime, projected_export, sniff_reader,
-};
+use crate::documents::{NewDocument, UploadKind, create_document, job_kind, mime, projected_export, sniff_reader};
 use crate::error::{Error, Result};
 use crate::ids::token_hex;
 use crate::jobs::{EnqueueOptions, enqueue};
@@ -157,11 +155,24 @@ async fn export_duplicate(conn: &mut PgConnection, blobs: &BlobStore, a: &Arriva
     .bind(hash)
     .execute(&mut *conn)
     .await?;
-    remove_unheld_upload(conn, blobs, a.profile_id, a.sha256).await?;
+    remove_unheld_upload_or_defer(conn, blobs, a.household_id, a.profile_id, a.sha256).await?;
     Ok(Some(match document_id {
         Some(document_id) => Arrived::Duplicate { document_id },
         None => Arrived::AlreadySeen { document_id: None },
     }))
+}
+
+/// An export kind's key of `profile`, under the profile row in share mode, as an upload takes them. A
+/// duplicate arrival then removes its raw copy with an exclusive file lock, which the lock order takes
+/// under the profile row once the transaction holds another lock. That removal never waits for a backup
+/// while it holds these: it queues itself instead (`blobs::remove_unheld_upload_or_defer`).
+async fn lock_export(conn: &mut PgConnection, profile: Uuid, flag: &str) -> Result<()> {
+    crate::lock_set::LockSet::new()
+        .profile(profile, crate::lock_set::RowMode::Share)
+        .export(profile, flag)
+        .acquire(conn)
+        .await?;
+    Ok(())
 }
 
 /// One arrival, in the caller's transaction. See the module docs for the steps.
@@ -186,9 +197,9 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
             match kind {
                 Ok(kind) => {
                     if let Some(flag) = projected_export(kind) {
-                        lock_exports(&mut *conn, a.profile_id, flag).await?;
+                        lock_export(&mut *conn, a.profile_id, flag).await?;
                     }
-                    remove_unheld_upload(&mut *conn, blobs, a.profile_id, a.sha256).await?;
+                    remove_unheld_upload_or_defer(&mut *conn, blobs, a.household_id, a.profile_id, a.sha256).await?;
                 }
                 Err(Error::NotFound(_)) => {}
                 Err(error) => return Err(error),
@@ -203,7 +214,7 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
     if let Some(flag) = projected_export(kind) {
         // Hold the import's lock while registering the raw hash, so a duplicate arrival that
         // shares the running job cannot register a new holder after that job releases the hash.
-        lock_exports(&mut *conn, a.profile_id, flag).await?;
+        lock_export(&mut *conn, a.profile_id, flag).await?;
         if let Some(duplicate) = export_duplicate(&mut *conn, blobs, a).await? {
             return Ok(duplicate);
         }
