@@ -169,8 +169,10 @@ async fn fetch_v1(cfg: &Config, token: Option<&SecretString>, since_ms: i64) -> 
     let mut upper: Option<i64> = None;
     for _ in 0..MAX_PAGES {
         let mut q = vec![("find[date][$gt]", since_ms.to_string()), ("count", PAGE.to_string())];
+        // inclusive: a reading that shares the last page's oldest date (with a status code, say) is
+        // read again rather than lost; a reading read twice is stored once
         if let Some(u) = upper {
-            q.push(("find[date][$lt]", u.to_string()));
+            q.push(("find[date][$lte]", u.to_string()));
         }
         if let Some(t) = token {
             q.push(("token", t.expose().to_string()));
@@ -182,7 +184,8 @@ async fn fetch_v1(cfg: &Config, token: Option<&SecretString>, since_ms: i64) -> 
         if page.raw < PAGE {
             return Ok(all);
         }
-        // newest first: the next page ends before this one's oldest entry, reading or not
+        // newest first: the next page ends at this one's oldest entry, reading or not. A page that ends
+        // where the last one did holds only entries of that date, so the read cannot move on.
         match page.oldest {
             Some(o) if upper.is_none_or(|u| o < u) => upper = Some(o),
             _ => return Err(stuck()),
@@ -210,9 +213,11 @@ async fn fetch_v3(cfg: &Config, token: Option<&SecretString>, since_ms: i64) -> 
     let bearer = format!("Bearer {jwt}");
     let mut all: Vec<Entry> = Vec::new();
     let mut cursor = since_ms;
+    // the first page starts after `since_ms`; the next ones at the last page's newest entry
+    let mut from = "date$gt";
     for _ in 0..MAX_PAGES {
         let q = [
-            ("date$gt", cursor.to_string()),
+            (from, cursor.to_string()),
             ("sort", "date".to_string()),
             ("limit", PAGE.to_string()),
             ("fields", "date,sgv,type,utcOffset".to_string()),
@@ -229,9 +234,13 @@ async fn fetch_v3(cfg: &Config, token: Option<&SecretString>, since_ms: i64) -> 
         if page.raw < PAGE {
             return Ok(all);
         }
-        // oldest first: the next page starts after this one's newest entry, reading or not
+        // oldest first: the next page starts at this one's newest entry, reading or not, so a reading
+        // that shares that date is not lost; a page that starts where the last one did cannot move on
         match page.newest {
-            Some(n) if n > cursor => cursor = n,
+            Some(n) if n > cursor => {
+                cursor = n;
+                from = "date$gte";
+            }
             _ => return Err(stuck()),
         }
     }

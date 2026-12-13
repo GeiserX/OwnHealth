@@ -50,11 +50,12 @@ async fn v1(State(s): State<Shared>, Query(q): Query<Vec<(String, String)>>) -> 
     }
     let gt = param(&q, "find[date][$gt]").unwrap_or(i64::MIN);
     let lt = param(&q, "find[date][$lt]").unwrap_or(i64::MAX);
+    let lte = param(&q, "find[date][$lte]").unwrap_or(i64::MAX);
     let count = param(&q, "count").unwrap_or(10) as usize;
     let mut out: Vec<_> = f
         .entries
         .iter()
-        .filter(|e| f.repeat_page || (e.0 > gt && e.0 < lt))
+        .filter(|e| f.repeat_page || (e.0 > gt && e.0 < lt && e.0 <= lte))
         .cloned()
         .collect();
     out.sort_by_key(|e| std::cmp::Reverse(e.0));
@@ -86,11 +87,12 @@ async fn v3(State(s): State<Shared>, headers: HeaderMap, Query(q): Query<Vec<(St
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let gt = param(&q, "date$gt").unwrap_or(i64::MIN);
+    let gte = param(&q, "date$gte").unwrap_or(i64::MIN);
     let limit = param(&q, "limit").unwrap_or(10) as usize;
     let mut out: Vec<_> = f
         .entries
         .iter()
-        .filter(|e| f.repeat_page || e.0 > gt)
+        .filter(|e| f.repeat_page || (e.0 > gt && e.0 >= gte))
         .cloned()
         .collect();
     out.sort_by_key(|e| e.0);
@@ -601,6 +603,38 @@ async fn a_repeated_full_page_fails_the_run_and_keeps_the_cursor() -> R {
             .fetch_one(&env.db.pool)
             .await?;
         assert_eq!(after, before, "{api}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reading_that_shares_a_page_boundary_date_with_a_status_code_is_kept() -> R {
+    for api in ["v1", "v3"] {
+        let env = Env::new().await?;
+        let lucia = env.fam.profile("lucia");
+        let page = nightscout::PAGE as i64;
+        let t = Utc::now().duration_trunc(Duration::minutes(1))? - Duration::days(2);
+        // A full first page: PAGE - 1 readings, then a status code at `t`. A reading at the same `t`
+        // falls onto the next page (the site sorts ties as it likes; this fake puts the status first).
+        let mut entries = if api == "v1" {
+            minutes(t + Duration::minutes(1), page - 1, 120.0)
+        } else {
+            minutes(t - Duration::minutes(page - 1), page - 1, 120.0)
+        };
+        entries.push((t, 5.0));
+        entries.push((t, 131.0));
+        let base = serve(fake_with(&entries, "xDrip-DexcomG6")).await?;
+        let source = ns_source(&env, &base, api, Some(TOKEN), true).await?;
+        let run = poll(&env, source.id).await?;
+        assert_eq!(run["status"], "ok", "{api}: {run}");
+        assert_eq!(run["items_new"], json!(page), "{api}: {run}");
+        let at_t: i64 =
+            sqlx::query_scalar("select count(*) from wearable_sample where profile_id = $1 and t = $2 and v = 131")
+                .bind(lucia)
+                .bind(t)
+                .fetch_one(&env.db.pool)
+                .await?;
+        assert_eq!(at_t, 1, "{api}: the reading at the boundary date is stored");
     }
     Ok(())
 }
