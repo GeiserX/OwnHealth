@@ -1952,3 +1952,55 @@ async fn a_rename_correction_with_same_value_and_unit_refreshes_canonical_units(
     assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
     Ok(())
 }
+
+#[tokio::test]
+async fn timing_correction_resolves_an_imported_loinc_stored_with_padding() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    // the printed name resolves to nothing; only the imported code says what was measured
+    let row = observation(
+        &w,
+        json!({"category": "laboratory", "source_kind": "clinical", "printed_name": "Synthetic panel item Q7",
+               "printed_value": "95", "value_num": "95", "printed_unit": "mg/dL", "unit_ucum": "mg/dL",
+               "loinc": "2345-7 ", "alias_group": "glucose", "derivation_version": "0"}),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2024-03-03"}}))
+        .await?
+        .ok();
+    let checks = queued["data"]["checks"].to_string();
+    assert!(!checks.contains("loinc_unknown"), "{checks}");
+    let id = accept_correction(&w, queued).await?;
+    let saved = ownhealth_core::observations::get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+    assert_eq!(saved.alias_group, "glucose");
+    assert_eq!(saved.unit_ucum.as_deref(), Some("mg/dL"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn timing_correction_preserves_an_imported_loinc_and_category() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let vital = observation(
+        &w,
+        json!({"source_kind": "clinical", "printed_name": "Smoking status", "printed_value": "never",
+               "value_text": "never", "value_code": "266919005", "loinc": "LOINC:72166-2"}),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, vital.id, json!({"timing": {"date": "2024-03-03"}}))
+        .await?
+        .ok();
+    let saved = accept_correction(&w, queued).await?;
+    let mut conn = w.conn().await?;
+    let row = ownhealth_core::observations::get_observation(&mut conn, saved)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected observation"))?;
+    assert_eq!(row.loinc.as_deref(), Some("LOINC:72166-2"));
+    assert_eq!(row.category, "vital-signs");
+    assert_eq!(row.value_code.as_deref(), Some("266919005"));
+    Ok(())
+}

@@ -166,3 +166,41 @@ async fn the_calculators_never_read_a_withheld_cuff() -> R {
     }
     Ok(())
 }
+
+/// Two served watches, no order of the person's: the first measured resting pulse for days 30 to 89
+/// before as_of, its replacement the last 30 days. The marker reads the replacement, whose days are
+/// the ones its 30-day mean covers, never the old watch with more days in the 90 the engine reads
+/// (devices-28).
+#[tokio::test]
+async fn a_replaced_watch_never_outranks_the_one_that_measured_the_last_30_days() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let alex = s.pid("alex");
+    sqlx::query("delete from wearable_rollup where profile_id = $1 and metric = 'hr_resting'")
+        .bind(alex)
+        .execute(&mut *tx)
+        .await?;
+    let old: Vec<i32> = (30..90).collect();
+    let recent: Vec<i32> = (0..30).collect();
+    days(
+        &mut tx,
+        alex,
+        "health_auto_export",
+        "Old watch",
+        "hr_resting",
+        &old,
+        70.0,
+    )
+    .await?;
+    let new = days(&mut tx, alex, "gadgetbridge", "New band", "hr_resting", &recent, 52.0).await?;
+    let (_, ev) = ownhealth_rules::evaluate_state(&mut tx, alex, as_of(), None).await?;
+    let w = ev
+        .markers
+        .iter()
+        .find(|m| m.key == "hr_resting")
+        .and_then(|m| m.wearable.clone())
+        .expect("the resting pulse marker reads a wearable");
+    assert_eq!((w.source, w.n_days), (new, 30), "{w:?}");
+    assert_eq!(w.value.map(|v| v.to_string()), Some("52".into()), "{w:?}");
+    Ok(())
+}

@@ -1058,8 +1058,10 @@ async fn import_upload(ctx: &JobContext, job: &Job, channel: &str, source_id: Op
 /// one that looks last sees the other let go, so the last one deletes the upload, although a worker
 /// marks a job done only after its handler returns. Each profile keeps its own sealed copy of the
 /// bytes: this profile's copy goes once no row of the profile holds it, and the plain copy once no
-/// row holds it at all (as `hae::prune_pushes`). The check and the delete wait while a backup copies
-/// the files (`blobs::removal_lock`): the backup's snapshot may still show a row that held the bytes.
+/// row holds it at all (as `hae::prune_pushes`). The check and the delete never wait for a backup inside
+/// this import: while one copies the files, the removal is queued for after the copy
+/// (`blobs::remove_unheld_upload_or_defer`), as the backup's snapshot may still show a row that held the
+/// bytes.
 pub(crate) async fn forget_upload(ctx: &JobContext, profile_id: Uuid, sha: &str, job_id: i64) {
     let done: Result<()> = async {
         let mut conn = ctx.pool.acquire().await?;
@@ -1068,7 +1070,14 @@ pub(crate) async fn forget_upload(ctx: &JobContext, profile_id: Uuid, sha: &str,
             .execute(&mut *conn)
             .await?;
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        ownhealth_core::blobs::remove_unheld_upload(&mut tx, &ctx.blobs, profile_id, sha).await?;
+        let household: Option<Uuid> = sqlx::query_scalar("select household_id from profile where id = $1")
+            .bind(profile_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(household) = household {
+            ownhealth_core::blobs::remove_unheld_upload_or_defer(&mut tx, &ctx.blobs, household, profile_id, sha)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

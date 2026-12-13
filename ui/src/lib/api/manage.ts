@@ -26,9 +26,10 @@ import type {
 	WearablesSummary
 } from './types';
 
-/** `days`: the window the summary reads (7 to 366, the server's 90 when absent). */
-export const getWearables = (profile: string, lang?: string, days?: number) =>
-	get<WearablesSummary>(`${p(profile)}/wearables/summary`, { lang, days });
+/** `days`: the window the summary reads (7 to 366, the server's 90 when absent). `asOf`: its last day,
+ * the reader's own calendar date (YYYY-MM-DD), so a day starts and ends where the person lives. */
+export const getWearables = (profile: string, lang?: string, days?: number, asOf?: string) =>
+	get<WearablesSummary>(`${p(profile)}/wearables/summary`, { lang, days, as_of: asOf });
 
 /** `latest: 'fhir'`: only the documents a FHIR import read (a file or a connector pull), the newest stored first. */
 export const listDocuments = (profile: string, q: { q?: string; type?: string; latest?: 'fhir'; limit?: number } = {}) =>
@@ -46,9 +47,12 @@ export const listRecords = (profile: string, kind: RecordOut['kind'], history = 
 	get<{ items: RecordOut[] }>(`${p(profile)}/records/${kind}`, history ? { history: true } : undefined);
 
 // Manual entry and corrections (backend api/records.py). A correction is a new version; the old one stays.
-export type ManualObservationIn = { name: string; value: string; value_cmp?: '<' | '<=' | '>' | '>=' | null; unit?: string | null; ref_low?: string | number | null; ref_high?: string | number | null; ref_text?: string | null; effective_at: string; note?: string | null; loinc?: string | null; category?: string | null; value_code?: string | null };
+export type ManualObservationIn = { name: string; value: string; value_cmp?: '<' | '<=' | '>' | '>=' | null; unit?: string | null; ref_low?: string | number | null; ref_high?: string | number | null; ref_text?: string | null; effective_at: string; note?: string | null; loinc?: string | null; category?: string | null; value_code?: string | null; corrects?: Uuid; reason?: string };
 export const addManualObservation = (profile: string, body: ManualObservationIn) =>
 	post<{ id: Uuid; src: string; status: string }>(`${p(profile)}/manual-observations`, body);
+/** Withdraw a lab value (typed in error, or read wrongly): it turns retracted with the reason; nothing is deleted. */
+export const retractObservation = (profile: string, id: Uuid, reason: string) =>
+	post<{ id: Uuid; status: string; status_reason: string | null }>(`${p(profile)}/observations/${id}/retract`, { reason });
 export const createRecord = (profile: string, kind: RecordOut['kind'], body: Record<string, unknown>) => post<RecordOut>(`${p(profile)}/records/${kind}`, body);
 export const correctRecord = (profile: string, kind: RecordOut['kind'], id: Uuid, body: Record<string, unknown> & { reason: string }) =>
 	post<RecordOut>(`${p(profile)}/records/${kind}/${id}/correct`, body);

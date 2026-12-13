@@ -28,6 +28,10 @@ pub enum Error {
     /// A value that fails validation (the Python ValueError / pydantic error). HTTP 422.
     #[error("{0}")]
     Invalid(String),
+    /// A record whose end is before its start (`date_range`): names the end field, then the start.
+    /// HTTP 422 `date_range`.
+    #[error("{end}: the end date is before the start date ({start})")]
+    DateRange { start: &'static str, end: &'static str },
     /// The provider policy rejects samples from this provider. HTTP 422.
     #[error("Wearable samples from provider {provider:?} are not allowed.")]
     WearableIngestDenied { provider: String },
@@ -46,6 +50,10 @@ pub enum Error {
     /// The wearable partition job found unexpected schema state. HTTP 500.
     #[error("{0}")]
     PartitionState(String),
+    /// The lock order broken, or its bookkeeping unreadable (`lock_set.rs`): a bug in the caller, never
+    /// the person's input. HTTP 500, as any other server fault.
+    #[error("{0}")]
+    Lock(String),
     /// A profile key that does not open, or cannot be read or stored (`keys.rs`). Its message names
     /// no key. HTTP 500, as any other server fault.
     #[error(transparent)]
