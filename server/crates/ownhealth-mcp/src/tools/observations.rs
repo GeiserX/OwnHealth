@@ -504,10 +504,9 @@ async fn known_rows(call: &mut Call<'_>, window: Days) -> ToolResult<Vec<Observa
     Ok(rows)
 }
 
-/// The alias groups a query or a LOINC code names among `known` (the rows of [`known_rows`]), how
-/// they were found, and the group the vocabulary maps a name to (shown even when no row has it).
+/// How a query or LOINC code was resolved, and the group the vocabulary maps a name to (shown
+/// even when no row has it).
 struct Resolution {
-    groups: BTreeSet<String>,
     method: &'static str,
     vocabulary: Option<String>,
 }
@@ -517,14 +516,79 @@ fn display_loinc(stored: &str) -> Option<String> {
     crate::v2_contract::loinc(stored).map(|code| format!("LOINC:{code}"))
 }
 
-async fn resolve(
+/// A namespaced selector for one observation analyte returned by [`ambiguous_trend`].
+///
+/// The `obs:` prefix cannot collide with wearable metric IDs (bare slugs like `hr_resting`) or
+/// LOINC codes, so passing a choice back to `get_trend` or `search_observations` skips wearable
+/// dispatch and resolves straight to every visible lab group of that analyte.
+const OBS_CHOICE_PREFIX: &str = "obs:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservationChoice<'a>(&'a str);
+
+impl<'a> ObservationChoice<'a> {
+    fn for_group(alias_group: &str) -> String {
+        format!("{OBS_CHOICE_PREFIX}{}", analyte_of(alias_group))
+    }
+
+    fn parse(input: &'a str) -> Option<Self> {
+        let rest = input.trim().strip_prefix(OBS_CHOICE_PREFIX)?;
+        (!rest.is_empty()).then_some(Self(rest))
+    }
+
+    fn analyte(self) -> &'a str {
+        self.0
+    }
+}
+
+enum WithheldReason {
+    ByScope(String),
+    Sensitive,
+}
+
+/// The profile's in-window rows in the requested categories, split by what this reader may see
+/// BEFORE any query matching, fallback priority, choice building, or counting.
+struct CandidateSet {
+    visible: Vec<Observation>,
+    withheld: Vec<(Observation, WithheldReason)>,
+}
+
+async fn visible_candidates(call: &mut Call<'_>, window: Days, categories: &[&str]) -> ToolResult<CandidateSet> {
+    let known = known_rows(call, window).await?;
+    let mut visible = Vec::new();
+    let mut withheld = Vec::new();
+    for r in known {
+        let cat = obs_category(&r.category);
+        if !categories.contains(&cat) {
+            continue;
+        }
+        let scope = category_scope(cat);
+        if !call.has(scope) {
+            withheld.push((r, WithheldReason::ByScope(crate::gate::scope_label(scope))));
+            continue;
+        }
+        if !r.sensitivity.is_empty() && !call.perm()?.may_read_sensitive(scope) {
+            withheld.push((r, WithheldReason::Sensitive));
+            continue;
+        }
+        visible.push(r);
+    }
+    Ok(CandidateSet { visible, withheld })
+}
+
+/// One visibility-first observation query: builds the reader's visible candidate set for `window`
+/// and `categories` first, runs all matching and fallback priority strictly on that visible set,
+/// and computes withheld counts separately on the withheld rows of the same query.
+async fn query_observations(
     call: &mut Call<'_>,
-    known: &[Observation],
+    window: Days,
     query: Option<&str>,
     loinc: Option<&str>,
-) -> ToolResult<Resolution> {
+    categories: &[&str],
+) -> ToolResult<(Resolution, Visible)> {
     let pid = call.profile_id()?;
-    let mut groups: BTreeSet<String> = BTreeSet::new();
+    let candidates = visible_candidates(call, window, categories).await?;
+    let mut visible_groups: BTreeSet<String> = BTreeSet::new();
     let mut method = "code";
     let mut vocabulary = None;
     let code_of = crate::v2_contract::loinc;
@@ -533,68 +597,155 @@ async fn resolve(
         (None, Some(q)) => code_of(q.trim()),
         (None, None) => None,
     };
-    if let Some(code) = loinc_code {
+
+    enum WithheldMatch<'a> {
+        None,
+        Loinc(&'a str),
+        Analyte(&'a str),
+        Groups,
+        Name {
+            trimmed: &'a str,
+            slug: String,
+            needle: Option<String>,
+        },
+    }
+
+    let withheld_match = if let Some(code) = loinc_code.as_deref() {
         // a stored code may keep the prefix it was imported with (`LOINC:13457-7`)
-        groups.extend(
-            known
+        visible_groups.extend(
+            candidates
+                .visible
                 .iter()
-                .filter(|r| r.loinc.as_deref().and_then(crate::v2_contract::loinc).as_deref() == Some(code.as_str()))
+                .filter(|r| r.loinc.as_deref().and_then(code_of).as_deref() == Some(code))
                 .map(|r| r.alias_group.clone()),
         );
+        WithheldMatch::Loinc(code)
     } else if let Some(query) = query {
-        // a group that names a lab, or hides one (`name@provider`), stands for the groups behind it
-        // the token may read: a lab it may not see matches nothing, as a lab that does not exist
-        let perm = call.perm()?.clone();
-        let visible = |category: &str, sensitive: bool| {
-            let scope = category_scope(obs_category(category));
-            perm.has(scope) && (!sensitive || perm.may_read_sensitive(scope))
-        };
-        // a printed name that holds an `@` (`Pulse @ rest`) is no group: it is looked up by name
-        let named = if is_group_name(query.trim()) {
-            groups_named(&mut *call.conn, &perm, pid, query.trim(), call.as_of.at_utc(), visible).await?
-        } else {
-            None
-        };
-        if let Some(named) = &named {
+        let trimmed = query.trim();
+        if let Some(choice) = ObservationChoice::parse(trimmed) {
             method = "name_match";
-            groups.extend(named.iter().cloned());
-        } else {
-            method = "normalizer";
-            let lang = call.lang.clone();
-            if let Some(g) = call.svc.resolve_analyte(&mut *call.conn, query, &lang).await? {
-                groups.insert(g.clone());
-                vocabulary = Some(g);
-            }
-        }
-        if groups.is_empty() && named.is_none() {
-            method = "name_match";
-            let slug = slug_of(query);
-            let trimmed = query.trim();
-            groups.extend(
-                known
+            let analyte = choice.analyte();
+            visible_groups.extend(
+                candidates
+                    .visible
                     .iter()
-                    .filter(|r| {
-                        let analyte = analyte_of(&r.alias_group);
-                        analyte == trimmed || analyte == slug
-                    })
+                    .filter(|r| analyte_of(&r.alias_group) == analyte)
                     .map(|r| r.alias_group.clone()),
             );
-            if groups.is_empty() {
-                let needle = query.to_lowercase();
-                groups.extend(
-                    known
-                        .iter()
-                        .filter(|r| r.printed_name.to_lowercase().contains(&needle))
-                        .map(|r| r.alias_group.clone()),
-                );
+            WithheldMatch::Analyte(analyte)
+        } else {
+            // a group that names a lab, or hides one (`name@provider`), stands for the groups behind
+            // it the token may read: a lab it may not see matches nothing, as a lab that does not exist
+            let perm = call.perm()?.clone();
+            let visible_cat = |category: &str, sensitive: bool| {
+                let cat = obs_category(category);
+                if !categories.contains(&cat) {
+                    return false;
+                }
+                let scope = category_scope(cat);
+                perm.has(scope) && (!sensitive || perm.may_read_sensitive(scope))
+            };
+            // a printed name that holds an `@` (`Pulse @ rest`) is no group: it is looked up by name
+            let named = if is_group_name(trimmed) {
+                groups_named(&mut *call.conn, &perm, pid, trimmed, call.as_of.at_utc(), visible_cat).await?
+            } else {
+                None
+            };
+            if let Some(named) = named {
+                method = "name_match";
+                visible_groups.extend(named);
+                WithheldMatch::Groups
+            } else {
+                method = "normalizer";
+                let lang = call.lang.clone();
+                if let Some(g) = call.svc.resolve_analyte(&mut *call.conn, query, &lang).await? {
+                    visible_groups.insert(g.clone());
+                    vocabulary = Some(g);
+                    WithheldMatch::Groups
+                } else {
+                    // Fallback priority runs strictly on `candidates.visible`: exact analyte/slug
+                    // selection wins only when the reader can see a matching row, so an invisible
+                    // sensitive or out-of-category group never hides a visible printed-name match.
+                    method = "name_match";
+                    let slug = slug_of(query);
+                    visible_groups.extend(
+                        candidates
+                            .visible
+                            .iter()
+                            .filter(|r| {
+                                let analyte = analyte_of(&r.alias_group);
+                                analyte == trimmed || analyte == slug
+                            })
+                            .map(|r| r.alias_group.clone()),
+                    );
+                    let needle = if visible_groups.is_empty() {
+                        let n = query.to_lowercase();
+                        visible_groups.extend(
+                            candidates
+                                .visible
+                                .iter()
+                                .filter(|r| r.printed_name.to_lowercase().contains(&n))
+                                .map(|r| r.alias_group.clone()),
+                        );
+                        Some(n)
+                    } else {
+                        None
+                    };
+                    WithheldMatch::Name { trimmed, slug, needle }
+                }
+            }
+        }
+    } else {
+        WithheldMatch::None
+    };
+
+    let rows: Vec<Observation> = candidates
+        .visible
+        .into_iter()
+        .filter(|r| visible_groups.contains(&r.alias_group))
+        .collect();
+
+    let mut sensitive = 0i64;
+    let mut by_scope: BTreeSet<String> = BTreeSet::new();
+    for (r, reason) in candidates.withheld {
+        let matches = match &withheld_match {
+            WithheldMatch::None => false,
+            WithheldMatch::Loinc(code) => {
+                visible_groups.contains(&r.alias_group)
+                    || r.loinc.as_deref().and_then(code_of).as_deref() == Some(*code)
+            }
+            WithheldMatch::Analyte(analyte) => analyte_of(&r.alias_group) == *analyte,
+            WithheldMatch::Groups => visible_groups.contains(&r.alias_group),
+            WithheldMatch::Name { trimmed, slug, needle } => {
+                visible_groups.contains(&r.alias_group)
+                    || {
+                        let analyte = analyte_of(&r.alias_group);
+                        analyte == *trimmed || analyte == slug.as_str()
+                    }
+                    || needle
+                        .as_deref()
+                        .is_some_and(|n| r.printed_name.to_lowercase().contains(n))
+            }
+        };
+        if matches {
+            match reason {
+                WithheldReason::ByScope(label) => {
+                    by_scope.insert(label);
+                }
+                WithheldReason::Sensitive => {
+                    sensitive += 1;
+                }
             }
         }
     }
-    Ok(Resolution {
-        groups,
-        method,
-        vocabulary,
-    })
+
+    Ok((
+        Resolution { method, vocabulary },
+        Visible {
+            rows,
+            withheld: json!({"sensitive": sensitive, "by_scope": by_scope, "minor_rule": 0}),
+        },
+    ))
 }
 
 /// The rows of a query the caller may see, in a window and categories, and what it may not.
@@ -611,42 +762,6 @@ impl Visible {
         self.withheld["sensitive"].as_i64().unwrap_or(0) > 0
             || self.withheld["by_scope"].as_array().is_some_and(|a| !a.is_empty())
     }
-}
-
-/// The rows of `groups` among `known` in `categories`, split by what the caller's scopes
-/// and sensitivity allow.
-fn visible_rows(
-    call: &Call<'_>,
-    known: Vec<Observation>,
-    groups: &BTreeSet<String>,
-    categories: &[&str],
-) -> ToolResult<Visible> {
-    let mut rows = Vec::new();
-    let mut sensitive = 0i64;
-    let mut by_scope: BTreeSet<String> = BTreeSet::new();
-    for r in known {
-        if !groups.contains(&r.alias_group) {
-            continue;
-        }
-        let cat = obs_category(&r.category);
-        if !categories.contains(&cat) {
-            continue;
-        }
-        let scope = category_scope(cat);
-        if !call.has(scope) {
-            by_scope.insert(crate::gate::scope_label(scope));
-            continue;
-        }
-        if !r.sensitivity.is_empty() && !call.perm()?.may_read_sensitive(scope) {
-            sensitive += 1;
-            continue;
-        }
-        rows.push(r);
-    }
-    Ok(Visible {
-        rows,
-        withheld: json!({"sensitive": sensitive, "by_scope": by_scope, "minor_rule": 0}),
-    })
 }
 
 /// `data.resolved` from the rows the caller sees: their groups (each as the caller may see it) and
@@ -894,9 +1009,8 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     let query = call.arg_str("query").map(str::to_string);
     let loinc = call.arg_str("loinc").map(str::to_string);
 
-    let known = known_rows(call, window).await?;
-    let resolution = resolve(call, &known, query.as_deref(), loinc.as_deref()).await?;
-    let visible = visible_rows(call, known, &resolution.groups, &categories)?;
+    let (resolution, visible) =
+        query_observations(call, window, query.as_deref(), loinc.as_deref(), &categories).await?;
     let mut resolved = resolved_of(call, &resolution, &visible.rows).await?;
     let withheld_rows = visible.any_withheld();
     let Visible { mut rows, mut withheld } = visible;
@@ -977,7 +1091,7 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
 
     let wearable_query = query
         .as_deref()
-        .filter(|q| !q.is_empty())
+        .filter(|q| !q.is_empty() && ObservationChoice::parse(q).is_none())
         .or_else(|| loinc.as_deref().filter(|l| wearable_key(l) == "glucose_cgm"));
     if categories.contains(&"wearable")
         && let Some(q) = wearable_query
@@ -1362,9 +1476,9 @@ async fn med_annotations(call: &mut Call<'_>, since: Option<NaiveDate>, until: N
 fn ambiguous_trend(rows: &[Observation], withheld: Value) -> Answer {
     let mut choices: std::collections::BTreeMap<String, BTreeSet<String>> = std::collections::BTreeMap::new();
     for r in rows {
-        // one analyte read at two labs is one choice: its analyte key names them all, without any
-        // lab name, and `resolve` matches the same key back
-        let codes = choices.entry(analyte_of(&r.alias_group).to_string()).or_default();
+        // one analyte read at two labs is one choice: a namespaced observation selector names them
+        // all without any lab name and never collides with wearable metric IDs
+        let codes = choices.entry(ObservationChoice::for_group(&r.alias_group)).or_default();
         if let Some(l) = r.loinc.as_deref().and_then(display_loinc) {
             codes.insert(l);
         }
@@ -1399,10 +1513,7 @@ fn dec_f64(d: &Decimal) -> f64 {
 }
 
 async fn trend_rows(call: &mut Call<'_>, window: Days, code: &str) -> ToolResult<(Resolution, Visible)> {
-    let known = known_rows(call, window).await?;
-    let res = resolve(call, &known, Some(code), None).await?;
-    let visible = visible_rows(call, known, &res.groups, &["lab", "vital"])?;
-    Ok((res, visible))
+    query_observations(call, window, Some(code), None, &["lab", "vital"]).await
 }
 
 pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
@@ -1418,8 +1529,9 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
     let mut limitations: Vec<Value> = Vec::new();
     let withheld: Option<Value>;
     let is_loinc = crate::v2_contract::loinc(&code).is_some();
+    let is_obs_choice = ObservationChoice::parse(&code).is_some();
 
-    let mut metric = if is_loinc && wearable_key(&code) != "glucose_cgm" {
+    let mut metric = if is_obs_choice || (is_loinc && wearable_key(&code) != "glucose_cgm") {
         None
     } else {
         wearable_metric(call, &code).await?

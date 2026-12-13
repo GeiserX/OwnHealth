@@ -117,7 +117,7 @@ async fn a_name_that_matches_two_analytes_offers_them_instead_of_one_series() ->
     );
     assert_eq!(
         d["choices"],
-        json!([{"code": "tw_alpha", "codes": ["LOINC:90011-1"]}, {"code": "tw_beta", "codes": ["LOINC:90012-2"]}]),
+        json!([{"code": "obs:tw_alpha", "codes": ["LOINC:90011-1"]}, {"code": "obs:tw_beta", "codes": ["LOINC:90012-2"]}]),
         "{env}"
     );
     assert!(says(&env, "This name matches more than one analyte"), "{env}");
@@ -265,6 +265,216 @@ async fn ambiguous_trend_choice_codes_resolve_for_every_lab_visibility() -> R {
             2,
             "{label}: choice {alpha_code} should resolve both labs, got {trend}"
         );
+        if hide_labs {
+            let text = trend.to_string().to_lowercase();
+            assert!(!text.contains("lab_a") && !text.contains("lab_b"), "{label}: {trend}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sensitive_slug_match_does_not_hide_visible_printed_name_match() -> R {
+    let w = world().await?;
+    add(
+        &w,
+        obs(
+            "Synthetic panel",
+            "99",
+            Some("mg/dL"),
+            "synthetic_panel",
+            None,
+            "2026-03-01",
+        )
+        .sensitive("sexual_health"),
+    )
+    .await?;
+    let public_src = add(
+        &w,
+        obs(
+            "Synthetic panel public",
+            "42",
+            Some("mg/dL"),
+            "tw_public",
+            None,
+            "2026-03-02",
+        ),
+    )
+    .await?;
+
+    let plain = w
+        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
+        .await?;
+    let search = plain
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Synthetic panel", "detail": "full"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(
+        col(&search["data"]["results"], "src"),
+        vec![json!(public_src)],
+        "reader without read:sensitive must still see the visible printed-name match: {search}"
+    );
+    assert_eq!(search["withheld"]["sensitive"], 1, "{search}");
+
+    let trend = plain
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "Synthetic panel", "window": "all"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(arr(&trend["data"]["points"]).len(), 1, "{trend}");
+    assert_eq!(trend["withheld"]["sensitive"], 1, "{trend}");
+
+    // A reader who CAN see sensitive rows still gets exact slug selection.
+    let full = w.connect_real(&as_reported(&w).await?).await?;
+    let full_search = full
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Synthetic panel", "detail": "full"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(arr(&full_search["data"]["results"]).len(), 1, "{full_search}");
+    assert_eq!(
+        full_search["data"]["results"][0]["group"],
+        json!("synthetic_panel"),
+        "{full_search}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn observation_choice_colliding_with_wearable_metric_resolves_observation_series() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let sid: i16 = sqlx::query_scalar(
+        "insert into wearable_source (profile_id, provider, device) values ($1, 'apple_health', 'Synthetic Watch') \
+         returning id",
+    )
+    .bind(pid)
+    .fetch_one(&w.db.pool)
+    .await?;
+    sqlx::query(
+        "insert into wearable_rollup (profile_id, metric, source_id, bucket, t, n, v_min, v_max, v_avg, v_sum, \
+         v_p10, v_p50, v_p90, coverage) values ($1, 'hr_resting', $2, 'day', '2026-03-03T00:00:00Z', 1, 55, 55, 55, \
+         55, 55, 55, 55, 1)",
+    )
+    .bind(pid)
+    .bind(sid)
+    .execute(&w.db.pool)
+    .await?;
+
+    add(
+        &w,
+        obs(
+            "Synthetic HR resting",
+            "62",
+            Some("/min"),
+            "hr_resting@lab_a",
+            None,
+            "2026-03-01",
+        )
+        .category("vital-signs"),
+    )
+    .await?;
+    add(
+        &w,
+        obs(
+            "Synthetic HR resting",
+            "64",
+            Some("/min"),
+            "hr_resting@lab_b",
+            None,
+            "2026-03-05",
+        )
+        .category("vital-signs"),
+    )
+    .await?;
+    add(
+        &w,
+        obs(
+            "Synthetic HR active",
+            "110",
+            Some("/min"),
+            "hr_active@lab_a",
+            None,
+            "2026-03-02",
+        )
+        .category("vital-signs"),
+    )
+    .await?;
+
+    let readers = [
+        (
+            "no_wearables_lab_visible",
+            Tok {
+                scopes: scopes(&["read:vitals", "read:labs"]),
+                units: "as_reported",
+                ..Tok::default()
+            },
+            false,
+        ),
+        (
+            "with_wearables_lab_visible",
+            Tok {
+                units: "as_reported",
+                ..Tok::default()
+            },
+            false,
+        ),
+        (
+            "vitals_only_hidden_labs",
+            Tok {
+                scopes: scopes(&["read:vitals"]),
+                units: "as_reported",
+                ..Tok::default()
+            },
+            true,
+        ),
+    ];
+
+    for (label, tok, hide_labs) in readers {
+        let c = w.connect_real(&w.token(tok).await?).await?;
+        let amb = c
+            .call(
+                "get_trend",
+                json!({"profile": "alex", "code": "Synthetic HR", "window": "all"}),
+            )
+            .await?
+            .ok();
+        let choices = arr(&amb["data"]["choices"]);
+        assert_eq!(choices.len(), 2, "{label}: expected 2 choices, got {amb}");
+        let resting_code = choices
+            .iter()
+            .filter_map(|ch| ch["code"].as_str())
+            .find(|code| code.contains("hr_resting"))
+            .expect("hr_resting choice")
+            .to_string();
+        if hide_labs {
+            let text = amb.to_string().to_lowercase();
+            assert!(!text.contains("lab_a") && !text.contains("lab_b"), "{label}: {amb}");
+        }
+
+        let trend = c
+            .call(
+                "get_trend",
+                json!({"profile": "alex", "code": resting_code, "window": "all"}),
+            )
+            .await?
+            .ok();
+        assert!(trend["data"].get("choices").is_none(), "{label}: {trend}");
+        let pts = arr(&trend["data"]["points"]);
+        assert_eq!(
+            pts.len(),
+            2,
+            "{label}: choice {resting_code} must resolve the 2 observation points, not wearable rollup: {trend}"
+        );
+        let values: Vec<f64> = pts.iter().filter_map(|p| p["value"].as_f64()).collect();
+        assert_eq!(values, vec![62.0, 64.0], "{label}: {trend}");
         if hide_labs {
             let text = trend.to_string().to_lowercase();
             assert!(!text.contains("lab_a") && !text.contains("lab_b"), "{label}: {trend}");
