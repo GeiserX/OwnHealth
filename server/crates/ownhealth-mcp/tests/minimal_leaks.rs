@@ -17,8 +17,9 @@ use std::sync::LazyLock;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::*;
 use ownhealth_core::access::{Principal, effective_permission};
+use ownhealth_core::cycle_history::{CycleIntervalIn, add_interval};
 use ownhealth_core::notes::{NoteCorrection, NoteIn, add_note, correct_note};
-use ownhealth_core::private_records::{DirectiveIn, add_directive};
+use ownhealth_core::private_records::{CycleEntryIn, DirectiveIn, add_cycle_entry, add_directive};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::testing::OpensEverySource;
 use regex::Regex;
@@ -215,6 +216,8 @@ struct Fixture {
     sam: String,
     /// The source of the value the template read.
     template_src: String,
+    /// The sources of the seeded cycle log and periods.
+    cycle_srcs: Vec<String>,
     today: String,
 }
 
@@ -274,6 +277,7 @@ async fn fixture() -> anyhow::Result<Fixture> {
     .await?;
     drop(c);
     seed_note_and_directive(&w, &template_src).await?;
+    let cycle_srcs = seed_cycle(&w).await?;
     let tok = minimal_token(&w, vec!["alex", "lucia", "sam"], all()).await?;
     let (alex, sam) = (w.handle(&tok, "alex").await?, w.handle(&tok, "sam").await?);
     Ok(Fixture {
@@ -282,6 +286,7 @@ async fn fixture() -> anyhow::Result<Fixture> {
         alex,
         sam,
         template_src,
+        cycle_srcs,
         today: today().format("%Y-%m-%d").to_string(),
     })
 }
@@ -346,6 +351,45 @@ async fn seed_note_and_directive(w: &World, cited: &str) -> anyhow::Result<()> {
     add_directive(&mut tx, &perm, &directive, &src(), "person").await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Three logged days and two stored periods on alex, each note naming the household, a lab and a
+/// day: the sources of every row.
+async fn seed_cycle(w: &World) -> anyhow::Result<Vec<String>> {
+    let alex = w.pid("alex");
+    let mut tx = w.db.pool.begin().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let perm = effective_permission(&mut tx, &owner, alex).await?;
+    let src = || {
+        SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(w.user("alex")))
+        })
+    };
+    let mut srcs = Vec::new();
+    for (date, flow, note) in [
+        (
+            "2026-09-14",
+            "heavy",
+            "Alex Rivera: cramps before the LabNorte draw on 2026-09-14",
+        ),
+        ("2026-09-15", "medium", "Lucia Rivera drove me home, 20260915"),
+        ("2026-09-16", "light", "Dr Carmen Ortega called on 2026-09-16"),
+    ] {
+        let entry: CycleEntryIn = serde_json::from_value(json!({
+            "profile_id": alex, "date": date, "flow": flow, "pain": 4,
+            "symptoms": ["cramps"], "note": note,
+        }))?;
+        srcs.push(add_cycle_entry(&mut tx, &perm, &entry, &src(), "person").await?.src_id);
+    }
+    for (start, end) in [("2026-08-17", "2026-08-21"), ("2026-09-14", "2026-09-18")] {
+        let period: CycleIntervalIn = serde_json::from_value(json!({
+            "profile_id": alex, "start_on": start, "end_on": end,
+        }))?;
+        srcs.push(add_interval(&mut tx, &perm, &period, &src(), "person").await?.src_id);
+    }
+    tx.commit().await?;
+    Ok(srcs)
 }
 
 /// A minimal token with no rate or egress limit in the way of a long walk.
@@ -445,6 +489,28 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
         ("list_genome_comparisons", json!({"profile": p, "view": "events"})),
         ("list_notes", json!({"profile": p, "lifecycle": "all"})),
         ("list_care_directives", json!({"profile": p, "lifecycle": "all"})),
+        ("list_cycle_entries", json!({"profile": p, "lifecycle": "all"})),
+        (
+            "list_cycle_entries",
+            json!({"profile": p, "from": "2026-09-01", "to": "2026-09-30"}),
+        ),
+        (
+            "get_cycle_history",
+            json!({"profile": p, "from": "2026-08-01", "to": "2026-10-31"}),
+        ),
+        (
+            "propose_change",
+            json!({"profile": p, "request_id": Uuid::new_v4(), "record_kind": "cycle_entry", "op": "add",
+                   "reason": "Alex Rivera logged 2026-10-20",
+                   "fields": {"date": "2026-10-20", "flow": "light",
+                              "note": "Alex Rivera, after LabNorte on 2026-10-20"}}),
+        ),
+        (
+            "propose_change",
+            json!({"profile": p, "request_id": Uuid::new_v4(), "record_kind": "cycle_interval", "op": "add",
+                   "reason": "Lucia Rivera remembers 2026-10-19",
+                   "fields": {"start_on": "2026-10-19", "end_on": "2026-10-22"}}),
+        ),
         (
             "propose",
             json!({"profile": p, "kind": "note", "payload": {"text": "Synthetic reminder"}}),
@@ -472,6 +538,38 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
         calls.push(("get_source", json!({"src_id": w.s(key)})));
     }
     calls.push(("get_source", json!({"src_id": f.template_src})));
+    for src in &f.cycle_srcs {
+        calls.push(("get_source", json!({"src_id": src})));
+    }
+    // each logged day by its id, and a correction and a retraction of one at its version
+    let entries = cl.call("list_cycle_entries", json!({"profile": p})).await?.ok();
+    let entries: Vec<Value> = entries["data"]["records"].as_array().cloned().unwrap_or_default();
+    assert_eq!(entries.len(), 3, "the seeded log is listed: {entries:?}");
+    for e in &entries {
+        calls.push(("list_cycle_entries", json!({"profile": p, "id": e["id"]})));
+    }
+    calls.push((
+        "propose_change",
+        json!({"profile": p, "request_id": Uuid::new_v4(), "record_kind": "cycle_entry", "op": "correct",
+               "target": {"id": entries[0]["id"], "version": entries[0]["version"]},
+               "reason": "Carmen Ortega said 2026-09-16 was spotting",
+               "fields": {"flow": "spotting", "note": "Alex Rivera at LabNorte 2026-09-16"}}),
+    ));
+    let history = cl
+        .call(
+            "get_cycle_history",
+            json!({"profile": p, "from": "2026-08-01", "to": "2026-10-31"}),
+        )
+        .await?
+        .ok();
+    let periods: Vec<Value> = history["data"]["periods"].as_array().cloned().unwrap_or_default();
+    assert_eq!(periods.len(), 2, "the seeded periods are listed: {history}");
+    calls.push((
+        "propose_change",
+        json!({"profile": p, "request_id": Uuid::new_v4(), "record_kind": "cycle_interval", "op": "retract",
+               "target": {"id": periods[0]["id"], "version": periods[0]["version"]},
+               "reason": "Alex Rivera entered 2026-08-17 twice"}),
+    ));
     let doc = report_handle(cl, &f.alex).await?;
     calls.push(("get_document_page", json!({"doc_id": doc, "page": 1})));
     // every note version, the seeded brief's current one listing its earlier one
@@ -661,6 +759,72 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         cl.call_tool("propose_change", add("Synthetic two")).await?,
     );
     expect_error("unknown tool", cl.call_tool("no_such_tool", json!({})).await?);
+    // the cycle tools: a value the schema refuses, a logged day, an overlapping period whose
+    // refusal names the stored dates, a window too wide, and an unknown record
+    let cycle_add = |kind: &str, fields: Value| {
+        json!({"profile": alex, "request_id": Uuid::new_v4(), "record_kind": kind, "op": "add",
+               "reason": "Alex Rivera at LabNorte on 2026-09-14", "fields": fields})
+    };
+    expect_error(
+        "cycle schema",
+        cl.call_tool(
+            "propose_change",
+            cycle_add(
+                "cycle_entry",
+                json!({"date": "2026-10-01", "flow": "Alex Rivera 2026-09-14"}),
+            ),
+        )
+        .await?,
+    );
+    expect_error(
+        "cycle logged day",
+        cl.call_tool(
+            "propose_change",
+            cycle_add(
+                "cycle_entry",
+                json!({"date": "2026-09-14", "note": "Lucia Rivera, LabNorte, 2026-09-14"}),
+            ),
+        )
+        .await?,
+    );
+    expect_error(
+        "cycle overlapping period",
+        cl.call_tool(
+            "propose_change",
+            cycle_add(
+                "cycle_interval",
+                json!({"start_on": "2026-09-16", "end_on": "2026-09-20"}),
+            ),
+        )
+        .await?,
+    );
+    expect_error(
+        "cycle precision",
+        cl.call_tool(
+            "propose_change",
+            cycle_add(
+                "cycle_interval",
+                json!({"start_on": "2026-07-14", "start_precision": "month"}),
+            ),
+        )
+        .await?,
+    );
+    expect_error(
+        "cycle window",
+        cl.call_tool(
+            "get_cycle_history",
+            json!({"profile": alex, "from": "2000-01-01", "to": "2026-09-14"}),
+        )
+        .await?,
+    );
+    expect_error(
+        "cycle unknown record",
+        cl.call_tool(
+            "list_cycle_entries",
+            json!({"profile": alex, "id": "cyc_Alex_Rivera_2026-09-14"}),
+        )
+        .await?,
+    );
     // the document catalogue searches titles and filenames in full mode only
     expect_error(
         "catalogue query",
@@ -745,6 +909,10 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         "v2 scope",
         ncl.call_tool("list_records", json!({"profile": nalex, "kind": "condition"}))
             .await?,
+    );
+    expect_error(
+        "cycle scope",
+        ncl.call_tool("get_cycle_history", json!({"profile": nalex})).await?,
     );
     expect_error(
         "catalogue scope",
@@ -1326,5 +1494,119 @@ async fn a_pseudonymous_token_reads_no_lab_inside_a_group_a_label_or_a_template(
         .await?
         .ok();
     assert_eq!(named["data"]["results"][0]["group"], "ferritin@labnorte");
+    Ok(())
+}
+
+/// The cycle tools in minimal mode: the log, the periods and the derived cycles still come back,
+/// every date relative and every note withheld, and a refusal names its field by path.
+#[tokio::test]
+async fn the_cycle_history_reads_in_minimal_mode_without_a_name_or_a_date() -> R {
+    let f = fixture().await?;
+    let cl = f.w.connect(&f.tok).await?;
+    let p = json!(f.alex);
+    let log = cl
+        .call("list_cycle_entries", json!({"profile": p, "lifecycle": "all"}))
+        .await?
+        .ok();
+    let rows = log["data"]["records"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 3, "{log}");
+    for row in &rows {
+        assert!(row["fields"]["note"].is_null(), "a note is withheld: {row}");
+        assert!(
+            row["fields"]["date"].as_str().is_some_and(|d| d.contains("before")),
+            "the day reads relative to as_of: {row}"
+        );
+    }
+    let history = cl
+        .call(
+            "get_cycle_history",
+            json!({"profile": p, "from": "2026-08-01", "to": "2026-10-31"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(
+        history["data"]["periods"].as_array().map(Vec::len),
+        Some(2),
+        "{history}"
+    );
+    assert!(
+        history["data"]["coverage"]["logged"].as_i64().is_some_and(|n| n > 0),
+        "{history}"
+    );
+    let refused = cl
+        .call_tool(
+            "propose_change",
+            json!({"profile": p, "request_id": Uuid::new_v4(), "record_kind": "cycle_entry", "op": "add",
+                   "reason": "Synthetic", "fields": {"date": "2026-10-01", "pain": 11}}),
+        )
+        .await?;
+    let e = refused.err();
+    assert_eq!(e["code"], "bad_input", "{e}");
+    assert_eq!(e["field"], "fields.pain", "{e}");
+    let mut found = Vec::new();
+    for (label, raw) in [("log", &log), ("history", &history), ("refused", &refused.raw)] {
+        leaks(raw, &f.today, label, &mut found);
+    }
+    assert!(found.is_empty(), "minimal mode leaks:\n{}", found.join("\n"));
+    Ok(())
+}
+
+/// A minimal reader without the cycle gate (read:sensitive) is refused every cycle tool with the
+/// scope it lacks, opens no cycle source, and finds none on another surface.
+#[tokio::test]
+async fn a_minimal_reader_without_the_cycle_gate_sees_no_cycle_source() -> R {
+    let f = fixture().await?;
+    let tok = minimal_token(&f.w, vec!["alex"], without(&["read:sensitive"])).await?;
+    let cl = f.w.connect(&tok).await?;
+    let p = f.w.handle(&tok, "alex").await?;
+    for (tool, args) in [
+        ("list_cycle_entries", json!({"profile": p})),
+        ("get_cycle_history", json!({"profile": p})),
+    ] {
+        let r = cl.call_tool(tool, args).await?;
+        let e = r.err();
+        if e["code"] == "unknown_tool" {
+            continue;
+        }
+        assert_eq!(e["code"], "scope_missing", "{tool}: {e}");
+        assert_eq!(e["missing"], json!(["read:sensitive"]), "{tool}: {e}");
+    }
+    let proposed = cl
+        .call_tool(
+            "propose_change",
+            json!({"profile": p, "request_id": Uuid::new_v4(), "record_kind": "cycle_entry", "op": "add",
+                   "reason": "Synthetic", "fields": {"date": "2026-10-01", "flow": "light"}}),
+        )
+        .await?;
+    assert!(proposed.is_error, "{}", proposed.raw);
+    let mut refusals = vec![proposed.raw.clone()];
+    for src in &f.cycle_srcs {
+        let r = cl.call_tool("get_source", json!({"src_id": src})).await?;
+        assert!(r.is_error, "{src}: {}", r.raw);
+        refusals.push(r.raw);
+    }
+    // the other surfaces name no cycle source
+    let mut seen = Vec::new();
+    for (tool, args) in [
+        ("get_timeline", json!({"profile": p})),
+        (
+            "list_records",
+            json!({"profile": p, "kind": "condition", "lifecycle": "all"}),
+        ),
+        ("list_notes", json!({"profile": p, "lifecycle": "all"})),
+    ] {
+        seen.push(cl.call_tool(tool, args).await?.raw);
+    }
+    for raw in &seen {
+        let text = raw.to_string();
+        for src in &f.cycle_srcs {
+            assert!(!text.contains(src.as_str()), "a cycle source shows: {text}");
+        }
+    }
+    let mut found = Vec::new();
+    for raw in seen.iter().chain(&refusals) {
+        leaks(raw, &f.today, "gate", &mut found);
+    }
+    assert!(found.is_empty(), "minimal mode leaks:\n{}", found.join("\n"));
     Ok(())
 }

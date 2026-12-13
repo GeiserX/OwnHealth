@@ -37,23 +37,40 @@ fn readable(perm: &Permission) -> bool {
     perm.has(SCOPE) && perm.may_read_sensitive(SCOPE)
 }
 
+/// The scopes every cycle path needs on one grant.
+const READ_NEEDS: &[&str] = &[SCOPE, "read:sensitive"];
+
 fn require_read(perm: &Permission) -> ToolResult<()> {
     if !readable(perm) {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(perm, READ_NEEDS).into());
     }
     perm.record_read(&[SCOPE, "read:sensitive"]);
     Ok(())
 }
 
-/// A bad argument, by name, with the values it takes.
-fn field_error(field: &str, allowed: impl Into<String>) -> Fail {
-    ToolError::fix(
-        v2::BAD_INPUT,
-        format!("{field} is invalid."),
-        format!("{field}: {}.", allowed.into()),
-    )
-    .with("field", json!(field))
-    .into()
+/// A bad tool argument (`from`), by name, with what it takes, in the v2 `bad_input` shape.
+fn arg_error(field: &str, takes: impl Into<String>) -> Fail {
+    v2::bad_input_at(field, &format!("takes {}", takes.into()), None).into()
+}
+
+/// A bad field of a proposed change, named by its path (`fields.pain`) as a schema refusal of the
+/// same field is, with what it takes. `fields` itself names the whole patch.
+fn field_error(field: &str, takes: impl Into<String>) -> Fail {
+    let path = if field == "fields" {
+        field.to_string()
+    } else {
+        format!("fields.{field}")
+    };
+    v2::bad_input_at(&path, &format!("takes {}", takes.into()), None).into()
+}
+
+/// [`field_error`] for a closed set: `allowed` lists its values.
+fn closed_field_error(field: &str, values: &[&str], null: bool) -> Fail {
+    let mut allowed: Vec<Value> = values.iter().map(|v| json!(v)).collect();
+    if null {
+        allowed.push(Value::Null);
+    }
+    v2::bad_input_at(&format!("fields.{field}"), "not an accepted value", Some(&allowed)).into()
 }
 
 fn unknown_record() -> Fail {
@@ -67,14 +84,14 @@ fn unknown_record() -> Fail {
 
 fn date_arg(call: &Call<'_>, name: &str) -> ToolResult<Option<NaiveDate>> {
     call.arg_str(name)
-        .map(|value| v2::date(value).ok_or_else(|| field_error(name, "a date as YYYY-MM-DD")))
+        .map(|value| v2::date(value).ok_or_else(|| arg_error(name, "a date as YYYY-MM-DD")))
         .transpose()
 }
 
 fn date_range(call: &Call<'_>) -> ToolResult<(Option<NaiveDate>, Option<NaiveDate>)> {
     let (from, to) = (date_arg(call, "from")?, date_arg(call, "to")?);
     if from.zip(to).is_some_and(|(from, to)| from > to) {
-        return Err(field_error("from", "a date on or before to"));
+        return Err(arg_error("from", "a date on or before to"));
     }
     Ok((from, to))
 }
@@ -525,7 +542,7 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     let (from, to) = date_range(call)?;
     let as_of = call.as_of.day;
     let (from, to) = ch::history_range(from, to, as_of).map_err(|_| {
-        field_error(
+        arg_error(
             "from",
             format!(
                 "a window of at most {} days, from on or before to",
@@ -681,7 +698,7 @@ fn available(perm: &Permission) -> bool {
 
 fn authorize(ctx: &ChangeContext<'_>) -> ToolResult<()> {
     if !available(ctx.permission) {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &[SCOPE, "read:sensitive", v2::WRITE_GRANT]).into());
     }
     Ok(())
 }
@@ -760,11 +777,9 @@ fn no_fields(draft: &ChangeDraft) -> bool {
 
 fn patch_of(draft: &ChangeDraft, allowed: &[&str]) -> ToolResult<Map<String, Value>> {
     let patch = draft.fields.clone().unwrap_or_default();
-    if let Some(key) = patch.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(field_error(
-            key,
-            format!("not a field; the fields are {}", allowed.join(", ")),
-        ));
+    // the unknown key is the caller's text: the refusal names `fields` and the keys it takes
+    if patch.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err(field_error("fields", format!("only the keys {}", allowed.join(", "))));
     }
     Ok(patch)
 }
@@ -928,10 +943,7 @@ async fn prepare_entry(
         None | Some(Value::Null) => None,
         Some(Value::String(f)) if CYCLE_FLOWS.contains(&f.as_str()) => Some(f.clone()),
         _ => {
-            return Err(field_error(
-                "flow",
-                format!("one of {}, or null", CYCLE_FLOWS.join(", ")),
-            ));
+            return Err(closed_field_error("flow", &CYCLE_FLOWS, true));
         }
     };
     let pain = match model.get("pain") {
@@ -956,7 +968,7 @@ async fn prepare_entry(
                 s.as_str()
                     .filter(|s| CYCLE_SYMPTOMS.contains(s))
                     .map(str::to_owned)
-                    .ok_or_else(|| field_error("symptoms", format!("IDs from {}", CYCLE_SYMPTOMS.join(", "))))
+                    .ok_or_else(|| closed_field_error("symptoms", &CYCLE_SYMPTOMS, false))
             })
             .collect::<ToolResult<Vec<_>>>()?,
         _ => {
@@ -1151,7 +1163,7 @@ fn opt_text(model: &Map<String, Value>, field: &str, allowed: &[&str]) -> ToolRe
     match model.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if allowed.contains(&s.as_str()) => Ok(Some(s.clone())),
-        _ => Err(field_error(field, format!("one of {}", allowed.join(", ")))),
+        _ => Err(closed_field_error(field, allowed, true)),
     }
 }
 
@@ -1213,7 +1225,12 @@ async fn prepare_interval(
             .find(|f| message.starts_with(**f))
             .copied()
             .unwrap_or("end_on");
-        Fail::from(ToolError::fix(v2::BAD_INPUT, format!("{field} is invalid."), message).with("field", json!(field)))
+        let reason = message
+            .strip_prefix(field)
+            .map(|rest| rest.trim_start_matches([':', ' ']))
+            .unwrap_or(&message)
+            .trim_end_matches('.');
+        Fail::from(v2::bad_input_at(&format!("fields.{field}"), reason, None))
     })?;
     let overlap = ch::overlapping_periods(&mut *conn, ctx.permission.profile.id, &valid, target).await?;
     if let Some(other) = overlap.first() {
