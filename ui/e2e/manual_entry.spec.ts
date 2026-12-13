@@ -76,12 +76,12 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	const iron = (await meds(page)).find((m) => m.detail.name === 'Hierro sintético')!;
 	expect([iron.detail.started, iron.detail.stopped, iron.detail.med_status]).toEqual([null, null, 'stopped']);
 
-	// checked and unchecked again, the box takes back the end date it filled in: the medicine is still taken
+	// set to ended and back to active, the status takes back the end date it filled in: the medicine is still taken
 	await current.getByRole('button', { name: 'Añadir a mano' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Cobre sintético');
-	await add.getByLabel('Ya no se toma').check();
+	await add.getByRole('combobox', { name: 'Estado', exact: true }).selectOption('stopped');
 	await expect(add.getByLabel('Hasta')).toHaveValue(/^\d{4}-\d{2}-\d{2}$/);
-	await add.getByLabel('Ya no se toma').uncheck();
+	await add.getByRole('combobox', { name: 'Estado', exact: true }).selectOption('active');
 	await expect(add.getByLabel('Hasta')).toHaveValue('');
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(current.locator('.medrow', { hasText: 'Cobre sintético' })).toHaveCount(1);
@@ -92,7 +92,7 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	await current.getByRole('button', { name: 'Añadir a mano' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Selenio sintético');
 	await add.getByLabel('Desde').fill('2020-02-01');
-	await add.getByLabel('Ya no se toma').check();
+	await add.getByRole('combobox', { name: 'Estado', exact: true }).selectOption('stopped');
 	await add.getByLabel('Hasta').fill('2020-01-01');
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(add.getByLabel('Hasta')).toHaveAttribute('aria-invalid', 'true');
