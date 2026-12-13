@@ -1085,9 +1085,12 @@ async fn approve_reviewed_pdf(app: &App, bytes: &[u8]) -> R {
     tx.commit().await?;
 
     let reviewer = Principal::session(app.family.user("alex"), app.family.household_id);
-    let mut tx = app.rt.pool.begin().await?;
-    import_transfer::approve(&mut tx, &app.rt.blobs, &reviewer, queued.proposal_id, None).await?;
-    tx.commit().await?;
+    let mut conn = app.rt.pool.acquire().await?;
+    let item = ownhealth_core::review::get_item(&mut conn, queued.proposal_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the proposal is gone"))?;
+    let prepared = import_transfer::prepare_approval(&app.rt.pool, &app.rt.blobs, &reviewer, &item, None).await?;
+    import_transfer::approve(&mut conn, &app.rt.blobs, &reviewer, prepared).await?;
     Ok(())
 }
 
