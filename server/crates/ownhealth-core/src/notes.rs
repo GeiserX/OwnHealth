@@ -1174,45 +1174,51 @@ async fn check_predecessor_quotes(
     Ok(())
 }
 
-/// A new version must not turn a measurement comment into a standalone journal. It may move to
-/// another measurement the writer can see. Any other target gets the answer a missing source gets,
-/// so the refusal does not reveal a hidden measurement.
+/// Where a new note or a new version attaches. A version keeps its predecessor's attachment when it
+/// names none, and a measurement comment never becomes a standalone journal. Any other target must
+/// be a measurement the writer can see; the `status` anchor is allowed only off a measurement. A
+/// missing source and a hidden measurement both get the same refusal before anything is written, so
+/// the answer does not reveal a hidden measurement.
 async fn revision_attachment(
     conn: &mut PgConnection,
     perm: &Permission,
-    old: &NoteRow,
+    old: Option<&NoteRow>,
     requested: Option<String>,
 ) -> Result<Option<String>> {
-    if let Some(src) = &old.attach_to
-        && requested.as_ref() != Some(src)
-        && sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from observation where profile_id = $1 and src_id = $2)",
-        )
-        .bind(old.profile_id)
-        .bind(src)
-        .fetch_one(&mut *conn)
-        .await?
-    {
-        let Some(target) = requested else {
-            return Ok(Some(src.clone()));
-        };
-        let visible = visible_attachment_sql(&Audience::peek(perm), "t");
-        let sql = format!(
-            "select exists(select 1 from observation o where o.profile_id = t.profile_id \
-             and o.src_id = t.attach_to) and {visible} \
-             from (select $1::uuid as profile_id, $2::text as attach_to) t"
-        );
-        let measured: bool = sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(old.profile_id)
-            .bind(&target)
+    let kept = old.and_then(|old| old.attach_to.as_ref());
+    let measured = match kept {
+        Some(src) => {
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from observation where profile_id = $1 and src_id = $2)",
+            )
+            .bind(perm.profile.id)
+            .bind(src)
             .fetch_one(&mut *conn)
-            .await?;
-        if !measured {
-            return Err(Error::NotFound("Unknown source in attach_to.".into()));
+            .await?
         }
-        return Ok(Some(target));
+        None => false,
+    };
+    let target = match requested {
+        None if measured => return Ok(kept.cloned()),
+        None => return Ok(None),
+        Some(target) if Some(&target) == kept || (target == "status" && !measured) => return Ok(Some(target)),
+        Some(target) => target,
+    };
+    let visible = visible_attachment_sql(&Audience::peek(perm), "t");
+    let sql = format!(
+        "select exists(select 1 from observation o where o.profile_id = t.profile_id \
+         and o.src_id = t.attach_to) and {visible} \
+         from (select $1::uuid as profile_id, $2::text as attach_to) t"
+    );
+    let seen: bool = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(perm.profile.id)
+        .bind(&target)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !seen {
+        return Err(Error::NotFound("Unknown source in attach_to.".into()));
     }
-    Ok(requested)
+    Ok(Some(target))
 }
 
 /// Add a new note. For `current_state`, atomically supersedes the existing current version
@@ -1260,13 +1266,16 @@ pub async fn add_note(
                 if expected.is_none_or(|id| id == old.id) && readable_note(conn, &own, &old).await? =>
             {
                 check_predecessor_quotes(&mut *conn, perm, old.id, allow_genome_quotes).await?;
-                attach_to = revision_attachment(conn, &own, &old, attach_to).await?;
+                attach_to = revision_attachment(conn, &own, Some(&old), attach_to).await?;
                 supersedes = Some(old.id);
             }
             // Creating a first version and replacing a hidden head must answer alike.
             (None, None) if may_replace_sensitive => {}
             _ => return Err(Error::Lifecycle("The current-state note has changed.".into())),
         }
+    }
+    if supersedes.is_none() {
+        attach_to = revision_attachment(conn, &perm.own_only(), None, attach_to).await?;
     }
 
     let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
@@ -1366,7 +1375,8 @@ pub async fn correct_note(
     };
     let allow_legacy = LEGACY_NOTE_KINDS.contains(&old.kind.as_str());
     let (title, sensitivity, relative_ids) = validate_note_input(&effective_input, allow_legacy)?;
-    effective_input.attach_to = revision_attachment(conn, &perm.own_only(), &old, effective_input.attach_to).await?;
+    effective_input.attach_to =
+        revision_attachment(conn, &perm.own_only(), Some(&old), effective_input.attach_to).await?;
 
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
