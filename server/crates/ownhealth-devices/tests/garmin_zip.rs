@@ -529,3 +529,43 @@ async fn a_later_export_corrects_a_day_an_earlier_one_held_unfinished() -> R {
     assert_eq!(owner, full);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_legacy_export_without_latest_keeps_its_day_against_an_older_upload() -> R {
+    let env = Env::new().await?;
+    // A full export imported before exports kept their generation: no `garmin.latest` in its flags.
+    let full = import(
+        &env,
+        &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 8000), ("2024-01-05", 7000)]))])?,
+    )
+    .await?;
+    sqlx::query("update document set flags = flags #- '{garmin,latest}' where id = $1")
+        .bind(full)
+        .execute(&env.db.pool)
+        .await?;
+    // The upgrade gives it the newest reading it holds as its generation.
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/1670_export_generation_backfill.sql"
+    ))
+    .execute(&env.db.pool)
+    .await?;
+    let latest: Option<String> =
+        sqlx::query_scalar("select flags -> 'garmin' ->> 'latest' from document where id = $1")
+            .bind(full)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert!(
+        latest.is_some_and(|l| l.starts_with("2024-01-0")),
+        "the backfill set no generation"
+    );
+    // An older Jan-4-only snapshot uploaded after the upgrade must not overwrite the full export's Jan 4.
+    import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 2000)]))])?).await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0))
+        ]
+    );
+    Ok(())
+}

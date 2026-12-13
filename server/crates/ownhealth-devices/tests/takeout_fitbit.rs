@@ -1281,3 +1281,84 @@ async fn a_day_of_hrv_is_the_summary_or_the_details_never_their_average() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn legacy_hrv_details_stay_readable_with_post_upgrade_details() -> R {
+    let env = Env::new().await?;
+    let zone = profile("Europe/Madrid");
+    // Simulate a pre-upgrade detail import for July 4 stored under `Fitbit` with no `fitbit_takeout.latest`.
+    let (state, error, first) = upload(
+        &env,
+        &[
+            ("Takeout/Fitbit/Your Profile/Profile.csv", &zone),
+            (
+                "Takeout/Fitbit/Heart Rate Variability/Heart Rate Variability Details - 2024-07-04.csv",
+                "timestamp,rmssd,coverage,low_frequency,high_frequency\n2024-07-04T01:15:00,43.5,0.9,900.1,300.2\n",
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(state, "done", "{error}");
+    let lucia = env.fam.profile("lucia");
+    let doc: Uuid = first["document_id"].as_str().expect("document").parse()?;
+    let mut db = env.db.pool.acquire().await?;
+    let primary =
+        ownhealth_devices::store::device_source(&mut db, lucia, "fitbit_takeout", Some("Fitbit"), None, None).await?;
+    let detail =
+        ownhealth_devices::store::device_source(&mut db, lucia, "fitbit_takeout", Some("Fitbit · details"), None, None)
+            .await?;
+    sqlx::query("update wearable_sample set source_id = $1 where profile_id = $2 and document_id = $3")
+        .bind(primary)
+        .bind(lucia)
+        .bind(doc)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("update document set flags = flags #- '{fitbit_takeout,latest}' where id = $1")
+        .bind(doc)
+        .execute(&mut *db)
+        .await?;
+    ownhealth_ingest_structured::wearables::recompute_rollups_between(
+        &mut db,
+        lucia,
+        Some(&["hrv_rmssd".to_string()]),
+        Some(&[primary, detail]),
+        None,
+    )
+    .await?;
+
+    // After the upgrade, a detail import for July 5 arrives under `Fitbit · details`.
+    let (state, error, _) = upload(
+        &env,
+        &[
+            ("Takeout/Fitbit/Your Profile/Profile.csv", &zone),
+            (
+                "Takeout/Fitbit/Heart Rate Variability/Heart Rate Variability Details - 2024-07-05.csv",
+                "timestamp,rmssd,coverage,low_frequency,high_frequency\n2024-07-05T01:15:00,46.5,0.9,900.1,300.2\n",
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(state, "done", "{error}");
+
+    let since = "2024-07-04T00:00:00Z".parse::<DateTime<Utc>>()?;
+    let until = "2024-07-05T00:00:00Z".parse::<DateTime<Utc>>()?;
+    let series = ownhealth_ingest_structured::wearables::points_and_left_out(
+        &mut db,
+        lucia,
+        "hrv_rmssd",
+        since,
+        until,
+        "day",
+        ownhealth_core::providers::Reader::WearablesPage,
+    )
+    .await?;
+    let values: Vec<f64> = series
+        .points
+        .iter()
+        .filter_map(|p| p.value)
+        .map(|v| (v * 10.0).round() / 10.0)
+        .collect();
+    assert_eq!(values, vec![43.5, 46.5], "left_out={:?}", series.left_out);
+    assert!(series.left_out.is_empty(), "{:?}", series.left_out);
+    Ok(())
+}

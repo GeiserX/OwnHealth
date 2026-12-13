@@ -846,6 +846,19 @@ async fn write(
             continue;
         }
         let source = store::device_source(&mut *conn, profile, export.provider, Some(label), None, source_id).await?;
+        if label == detail_label {
+            // details an export filed under its own source before they had one move here first
+            store::move_legacy_details(
+                &mut *conn,
+                profile,
+                export.provider,
+                export.label,
+                source,
+                &daily,
+                &mut touched,
+            )
+            .await?;
+        }
         for reading in readings.iter_mut().chain(days.iter_mut()) {
             reading.source = source;
         }

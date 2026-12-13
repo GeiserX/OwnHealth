@@ -161,15 +161,22 @@ pub struct Window {
 }
 
 /// The windows of a delivery's samples, one per metric: from the first sample's start to the last
-/// one's end (just past its start when it has none). Metrics in `lossy` lost points of the delivery,
-/// so it does not hold all of their range and they get no window.
+/// one's end. A bucket without its end lasts until the metric's next bucket; the last one lasts as long
+/// as the shortest step between two buckets of the metric (an hour of hourly buckets), or of the whole
+/// delivery when the metric has one bucket (the app buckets every metric of a push alike), and at least
+/// until the delivery's last reading, since the push covers one range for all its metrics. A push whose
+/// only reading is one bucket without its end says nothing of where that bucket ends, and its window
+/// ends just past its start. Metrics in `lossy` lost points of the delivery, so it does not hold all of
+/// their range and they get no window.
 pub fn windows(samples: &[Sample], lossy: &BTreeSet<&'static str>) -> Vec<Window> {
     let mut out: BTreeMap<&'static str, Window> = BTreeMap::new();
+    let mut open: BTreeMap<&'static str, BTreeSet<DateTime<Utc>>> = BTreeMap::new();
     for s in samples.iter().filter(|s| s.v.is_finite() && !lossy.contains(s.metric)) {
-        let end = s
-            .t_end
-            .filter(|e| *e > s.t)
-            .unwrap_or(s.t + chrono::Duration::microseconds(1));
+        let end = s.t_end.filter(|e| *e > s.t);
+        if end.is_none() {
+            open.entry(s.metric).or_default().insert(s.t);
+        }
+        let end = end.unwrap_or(s.t + chrono::Duration::microseconds(1));
         let w = out.entry(s.metric).or_insert_with(|| Window {
             metric: s.metric,
             lo: s.t,
@@ -179,6 +186,26 @@ pub fn windows(samples: &[Sample], lossy: &BTreeSet<&'static str>) -> Vec<Window
         w.lo = w.lo.min(s.t);
         w.hi = w.hi.max(end);
         w.keep.push(s.t);
+    }
+    let step_of =
+        |starts: &BTreeSet<DateTime<Utc>>| starts.iter().zip(starts.iter().skip(1)).map(|(a, b)| *b - *a).min();
+    let shortest = open.values().filter_map(step_of).min();
+    // the delivery's last reading, of any metric: lossy ones too, they were in the push's range
+    let last_reading = samples
+        .iter()
+        .filter(|s| s.v.is_finite())
+        .map(|s| s.t_end.filter(|e| *e > s.t).unwrap_or(s.t))
+        .max();
+    for (metric, starts) in &open {
+        let (Some(last), Some(w)) = (starts.last(), out.get_mut(metric)) else {
+            continue;
+        };
+        if let Some(step) = step_of(starts).or(shortest) {
+            w.hi = w.hi.max(*last + step);
+        }
+        if let Some(end) = last_reading {
+            w.hi = w.hi.max(end);
+        }
     }
     out.into_values().collect()
 }
@@ -290,6 +317,62 @@ pub async fn settle_local_days(
         .filter(|(i, _)| !dropped.contains(i))
         .map(|(_, s)| s)
         .collect())
+}
+
+/// Move the detail readings of daily metrics that an export of `provider` filed under its own source
+/// (`device` = `label`) before their details got a source of their own, to `detail`. A day's value is
+/// keyed at its local midnight, a detail reading at its instant, so a reading of `metrics` at another
+/// local time is a detail. Without the move, a window spanning both keeps only one of the two sources
+/// and the older days drop out of the series. A key `detail` already holds stays there and the older
+/// copy goes. The first export that writes details does the move, so it runs once per profile and
+/// source; returns how many readings moved or went.
+pub async fn move_legacy_details(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    provider: &str,
+    label: &str,
+    detail: i16,
+    metrics: &[String],
+    touched: &mut Touched,
+) -> Result<i64> {
+    let primary: Option<i16> = sqlx::query_scalar(
+        "select id from wearable_source where profile_id = $1 and provider = $2 and device = $3 and external_id is null",
+    )
+    .bind(profile_id)
+    .bind(provider)
+    .bind(label)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(primary) = primary.filter(|p| *p != detail) else {
+        return Ok(0);
+    };
+    let at_detail = "s.profile_id = $1 and s.source_id = $2 and s.metric = any($4) \
+         and cast((s.t at time zone 'UTC') + make_interval(mins => coalesce(s.tz_offset_min, 0)) as time) <> '00:00'";
+    let gone: Vec<(String, DateTime<Utc>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "delete from wearable_sample s where {at_detail} and exists (select 1 from wearable_sample d \
+         where d.profile_id = s.profile_id and d.metric = s.metric and d.source_id = $3 and d.t = s.t) \
+         returning s.metric, s.t"
+    )))
+    .bind(profile_id)
+    .bind(primary)
+    .bind(detail)
+    .bind(metrics)
+    .fetch_all(&mut *conn)
+    .await?;
+    let moved: Vec<(String, DateTime<Utc>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update wearable_sample s set source_id = $3 where {at_detail} returning s.metric, s.t"
+    )))
+    .bind(profile_id)
+    .bind(primary)
+    .bind(detail)
+    .bind(metrics)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (metric, t) in gone.iter().chain(&moved) {
+        touched.mark(metric.clone(), primary, *t);
+        touched.mark(metric.clone(), detail, *t);
+    }
+    Ok((gone.len() + moved.len()) as i64)
 }
 
 /// Rebuild the rollups of what the inserts touched.

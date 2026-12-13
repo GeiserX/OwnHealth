@@ -206,15 +206,22 @@ fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTim
             return false;
         };
         let mut read = total == 0.0 || push("sleep_asleep", start, end, total * per_hour);
-        if let (Some(bed), Some(start)) = (num(item, "inBed"), time(item, "inBedStart"))
-            && bed != 0.0
-        {
+        let bed = num(item, "inBed").filter(|bed| *bed != 0.0);
+        let bed_start = time(item, "inBedStart");
+        if let (Some(bed), Some(start)) = (bed, bed_start) {
             read &= push(
                 "sleep_in_bed",
                 start,
                 time(item, "inBedEnd").map(|e| e.0),
                 bed * per_hour,
             );
+        }
+        if bed.is_some() && bed_start.is_none() {
+            // A time in bed without its start: the night's asleep point still reads, but the push no
+            // longer holds every in-bed point of its range, so its in-bed readings retire nothing.
+            bump(&mut out.skipped, "bad_point:sleep_analysis".into());
+            out.lossy.insert("sleep_in_bed");
+            out.lost += 1;
         }
         return read;
     }
@@ -241,12 +248,17 @@ fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTim
 
 /// Map one push body. The caller runs it off the async runtime.
 pub fn parse(body: &[u8]) -> Result<Parsed> {
+    parse_at(body, Utc::now())
+}
+
+/// [`parse`] as the clock reads `now`: points dated more than a day past it do not arrive.
+pub fn parse_at(body: &[u8], now: DateTime<Utc>) -> Result<Parsed> {
     let v: Value = serde_json::from_slice(body)
         .map_err(|_| Error::Invalid("not Health Auto Export JSON: the body does not parse".into()))?;
     let Some(data) = v.get("data").filter(|d| d.is_object()) else {
         return Err(Error::Invalid("not Health Auto Export JSON: no \"data\" object".into()));
     };
-    let latest = Utc::now() + Duration::days(1);
+    let latest = now + Duration::days(1);
     let mut out = Parsed::default();
     for (key, value) in data.as_object().into_iter().flatten() {
         if key != "metrics" {
@@ -361,6 +373,17 @@ pub async fn import_push(
     source: &Source,
     body: &[u8],
 ) -> Result<RunOutcome> {
+    import_push_at(conn, blobs, source, body, Utc::now()).await
+}
+
+/// [`import_push`] as the clock reads `now`, which the guard against points dated ahead uses.
+pub async fn import_push_at(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    source: &Source,
+    body: &[u8],
+    now: DateTime<Utc>,
+) -> Result<RunOutcome> {
     if source.kind != "health_auto_export" {
         return Err(Error::Invalid("this source is not a Health Auto Export inbox".into()));
     }
@@ -375,19 +398,23 @@ pub async fn import_push(
     let item = format!("push:{sha}");
     // The same body again for the same profile is a delivery already committed (the phone retries a
     // push whose answer it lost). Writing it again would put back the values of an older push over the
-    // newer ones that arrived in between, so it only reports what it holds.
-    let replay: bool = sqlx::query_scalar(
-        "select exists (select 1 from source_item where source_id = $1 and external_id = $2 and profile_id = $3)",
+    // newer ones that arrived in between, so it writes only the points the earlier deliveries refused
+    // as dated ahead and the clock now takes. `seen_at` is the clock of the last delivery that wrote.
+    let replay: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select seen_at from source_item where source_id = $1 and external_id = $2 and profile_id = $3",
     )
     .bind(source.id)
     .bind(&item)
     .bind(profile_id)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
     ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
+    if replay.is_none() {
+        seen_at(&mut *conn, source.id, &item, now).await?;
+    }
     prune_pushes(&mut *conn, blobs, owner, source.id, &item).await?;
     let raw = body.to_vec();
-    let parsed = tokio::task::spawn_blocking(move || parse(&raw))
+    let parsed = tokio::task::spawn_blocking(move || parse_at(&raw, now))
         .await
         .map_err(|e| Error::Other(anyhow::anyhow!("push parse task failed: {e}")))??;
     // Report losses in charted metrics as run problems. Log metrics and sections we do not chart.
@@ -441,11 +468,32 @@ pub async fn import_push(
     // Points the push held that did not arrive are seen too: a push that lost every point it held is a
     // failed sync (`finish_run`), never a success with nothing in it.
     let lost = parsed.lost;
-    if replay {
+    if let Some(before) = replay {
+        let raw = body.to_vec();
+        let earlier = tokio::task::spawn_blocking(move || parse_at(&raw, before))
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!("push parse task failed: {e}")))??;
+        let held: BTreeSet<(&str, DateTime<Utc>)> = earlier.points.iter().map(|p| (p.metric, p.t)).collect();
+        let late: Vec<Sample> = samples
+            .iter()
+            .filter(|s| !held.contains(&(s.metric, s.t)))
+            .cloned()
+            .collect();
+        let mut new = 0;
+        if !late.is_empty() {
+            // a newer push may hold the same bucket by now: it keeps its value, and nothing retires
+            new = store::write(&mut *conn, profile_id, None, late, Conflict::Keep)
+                .await?
+                .new;
+            if now > before {
+                seen_at(&mut *conn, source.id, &item, now).await?;
+            }
+        }
         let seen = store::distinct(&samples);
         return Ok(RunOutcome {
             seen: n(seen + lost),
-            duplicate: n(seen),
+            new: n(new),
+            duplicate: n(seen - new),
             problems,
             skipped,
             ..RunOutcome::default()
@@ -467,6 +515,18 @@ pub async fn import_push(
         skipped,
         ..RunOutcome::default()
     })
+}
+
+/// Record that the push `item` was delivered with the clock at `now`: a later delivery of the same body
+/// refused only what was dated more than a day past it.
+async fn seen_at(conn: &mut PgConnection, source_id: uuid::Uuid, item: &str, now: DateTime<Utc>) -> Result<()> {
+    sqlx::query("update source_item set seen_at = $3 where source_id = $1 and external_id = $2")
+        .bind(source_id)
+        .bind(item)
+        .bind(now)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Remove this source's push bodies older than `PUSH_KEEP_DAYS`. The profile's own copy of a body goes

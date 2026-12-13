@@ -6,7 +6,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration, FixedOffset, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Duration, DurationRound, FixedOffset, TimeZone, Timelike, Utc};
 use common::{Env, R};
 use ownhealth_core::sources::{RunOutcome, RunProblem};
 use ownhealth_devices::hae;
@@ -563,6 +563,68 @@ async fn an_hour_sent_in_halves_and_then_whole_counts_once() -> R {
 }
 
 #[tokio::test]
+async fn the_last_hour_of_a_push_covers_its_halves_too() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    import(
+        &env,
+        &source,
+        &steps(&[("10:00", 40.0), ("10:30", 60.0), ("11:00", 30.0), ("11:30", 50.0)]),
+    )
+    .await?;
+    // back to hourly buckets: the last one, 11:00, holds its 11:30 half as well
+    import(&env, &source, &steps(&[("10:00", 100.0), ("11:00", 80.0)])).await?;
+    assert_eq!(
+        stored(&env, "steps").await?,
+        vec![("11-02 09:00".into(), None, 100.0), ("11-02 10:00".into(), None, 80.0)]
+    );
+    assert_eq!(day_total(&env, "steps").await?, Some(180.0));
+    Ok(())
+}
+
+/// A push of one steps bucket and some active energy, all without their end.
+fn steps_and_energy(step: (&str, f64), energy: &[(&str, Option<&str>, f64)]) -> Value {
+    let at = |t: &str| format!("2026-11-02 {t}:00 +0100");
+    let energy: Vec<Value> = energy
+        .iter()
+        .map(|(t, end, qty)| match end {
+            Some(end) => json!({"date": at(t), "end": at(end), "qty": qty}),
+            None => json!({"date": at(t), "qty": qty}),
+        })
+        .collect();
+    json!({"data": {"metrics": [
+        {"name": "step_count", "units": "count", "data": [{"date": at(step.0), "qty": step.1}]},
+        {"name": "active_energy", "units": "kcal", "data": energy}]}})
+}
+
+#[tokio::test]
+async fn a_lone_bucket_takes_the_step_and_the_range_of_its_push() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    import(&env, &source, &steps(&[("10:00", 40.0), ("10:30", 60.0)])).await?;
+    // the other metric of the push comes in hourly buckets: the lone 10:00 steps bucket is an hour
+    import(
+        &env,
+        &source,
+        &steps_and_energy(("10:00", 100.0), &[("09:00", None, 5.0), ("10:00", None, 7.0)]),
+    )
+    .await?;
+    assert_eq!(stored(&env, "steps").await?, vec![("11-02 09:00".into(), None, 100.0)]);
+    assert_eq!(day_total(&env, "steps").await?, Some(100.0));
+    // halves again, then a push whose energy reading runs to 11:00: the push covers 10:30
+    import(&env, &source, &steps(&[("10:00", 40.0), ("10:30", 60.0)])).await?;
+    import(
+        &env,
+        &source,
+        &steps_and_energy(("10:00", 100.0), &[("10:00", Some("11:00"), 7.0)]),
+    )
+    .await?;
+    assert_eq!(stored(&env, "steps").await?, vec![("11-02 09:00".into(), None, 100.0)]);
+    assert_eq!(day_total(&env, "steps").await?, Some(100.0));
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_hour_with_its_end_sent_in_halves_and_then_whole_counts_once() -> R {
     let env = Env::new().await?;
     let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
@@ -715,5 +777,112 @@ async fn a_push_whose_points_all_fail_is_a_failed_sync_and_says_why() -> R {
     // a valid empty push is an empty sync
     let (o, status) = run(json!({"data": {"metrics": []}})).await?;
     assert_eq!((o.seen, status.as_str()), (0, "ok"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_positive_in_bed_without_start_marks_in_bed_lossy_and_keeps_asleep() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let row = |from: &str, to: &str, asleep: f64, bed_start: Option<&str>, bed_end: Option<&str>, bed: f64| {
+        let mut obj = json!({
+            "date": "2026-11-02 00:00:00 +0100",
+            "totalSleep": asleep,
+            "sleepStart": format!("2026-11-02 {from}:00 +0100"),
+            "sleepEnd": format!("2026-11-02 {to}:00 +0100"),
+            "inBed": bed,
+            "source": "Apple Watch de Alex",
+        });
+        if let Some(s) = bed_start {
+            obj["inBedStart"] = json!(format!("2026-11-02 {s}:00 +0100"));
+        }
+        if let Some(e) = bed_end {
+            obj["inBedEnd"] = json!(format!("2026-11-02 {e}:00 +0100"));
+        }
+        obj
+    };
+    import(
+        &env,
+        &source,
+        &sleep_push(vec![
+            row("00:00", "01:00", 1.0, Some("00:00"), Some("01:00"), 1.0),
+            row("02:00", "03:00", 1.0, Some("02:00"), Some("03:00"), 1.0),
+            row("04:00", "05:00", 1.0, Some("04:00"), Some("05:00"), 1.0),
+        ]),
+    )
+    .await?;
+    let o = import(
+        &env,
+        &source,
+        &sleep_push(vec![
+            row("00:00", "01:00", 1.0, Some("00:00"), Some("01:00"), 1.0),
+            // valid totalSleep, positive inBed, missing inBedStart
+            row("02:00", "03:00", 0.75, None, Some("03:00"), 1.0),
+            row("04:00", "05:00", 1.0, Some("04:00"), Some("05:00"), 1.0),
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        o.problems,
+        vec![RunProblem {
+            code: "points_skipped".into(),
+            message: "bad_point:sleep_analysis x1".into(),
+        }]
+    );
+    // The valid asleep update arrived, and the existing 02:00-03:00 in-bed row was not retired.
+    assert_eq!(
+        stored(&env, "sleep_asleep").await?,
+        vec![
+            ("11-01 23:00".into(), Some("11-02 00:00".into()), 60.0),
+            ("11-02 01:00".into(), Some("11-02 02:00".into()), 45.0),
+            ("11-02 03:00".into(), Some("11-02 04:00".into()), 60.0),
+        ]
+    );
+    assert_eq!(stored(&env, "sleep_in_bed").await?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replayed_push_accepts_previously_future_points_without_overwriting_accepted_ones() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    // the clock near the real one: the push bodies' rows are pruned by their real age
+    let t0 = Utc::now().duration_trunc(Duration::minutes(1))?;
+    let past = fmt(t0 - Duration::hours(1));
+    let future = fmt(t0 + Duration::hours(25));
+    let body = serde_json::to_vec(&json!({"data": {"metrics": [
+        {"name": "step_count", "units": "count", "data": [
+            {"date": past, "qty": 100},
+            {"date": future, "qty": 250}
+        ]}
+    ]}}))?;
+    let mut c = env.db.pool.acquire().await?;
+    let first = hae::import_push_at(&mut c, &env.blobs, &source, &body, t0).await?;
+    assert_eq!((first.seen, first.new, first.duplicate), (2, 1, 0), "{first:?}");
+    assert_eq!(first.problems.len(), 1);
+
+    // A newer push updates the accepted point before the replay arrives.
+    let update = serde_json::to_vec(&json!({"data": {"metrics": [
+        {"name": "step_count", "units": "count", "data": [{"date": past, "qty": 350}]}
+    ]}}))?;
+    hae::import_push_at(&mut c, &env.blobs, &source, &update, t0 + Duration::hours(1)).await?;
+
+    // Two hours later, the same body passes the time guard: the previously refused point is stored,
+    // while the already-accepted point keeps its newer 350 value.
+    let replay = hae::import_push_at(&mut c, &env.blobs, &source, &body, t0 + Duration::hours(2)).await?;
+    assert_eq!((replay.seen, replay.new, replay.duplicate), (2, 1, 1), "{replay:?}");
+    assert!(replay.problems.is_empty(), "{replay:?}");
+    let hm = |t: DateTime<Utc>| t.format("%m-%d %H:%M").to_string();
+    assert_eq!(
+        stored(&env, "steps").await?,
+        vec![
+            (hm(t0 - Duration::hours(1)), None, 350.0),
+            (hm(t0 + Duration::hours(25)), None, 250.0)
+        ]
+    );
+
+    // A third delivery of the same body counts both as duplicates.
+    let again = hae::import_push_at(&mut c, &env.blobs, &source, &body, t0 + Duration::hours(3)).await?;
+    assert_eq!((again.seen, again.new, again.duplicate), (2, 0, 2), "{again:?}");
     Ok(())
 }
