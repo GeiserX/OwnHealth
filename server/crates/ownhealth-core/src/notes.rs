@@ -572,7 +572,10 @@ async fn link_rows(conn: &mut PgConnection, link: Link, ids: &[Uuid]) -> Result<
     let rows: Vec<LinkRow> = match link.select() {
         Some(select) => {
             let sql = format!("{select} where t.id = any($1)");
-            sqlx::query_as(AssertSqlSafe(sql)).bind(ids).fetch_all(&mut *conn).await?
+            sqlx::query_as(AssertSqlSafe(sql))
+                .bind(ids)
+                .fetch_all(&mut *conn)
+                .await?
         }
         // a shared relative's sensitivity is its ancestor's, and its link may be unavailable: the
         // family gate reads both
@@ -649,7 +652,10 @@ async fn newest_visible(conn: &mut PgConnection, own: &Permission, link: Link, i
                    where chain.depth < 1000) \
                  select id from chain order by depth, id"
             );
-            sqlx::query_scalar(AssertSqlSafe(sql)).bind(id).fetch_all(&mut *conn).await?
+            sqlx::query_scalar(AssertSqlSafe(sql))
+                .bind(id)
+                .fetch_all(&mut *conn)
+                .await?
         }
         None => crate::family::gate::version_chain(&mut *conn, id).await?,
     };

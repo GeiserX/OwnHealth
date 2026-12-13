@@ -468,7 +468,9 @@ pub async fn export_profile<W: Write + Seek>(
         let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
-        while let Some((id, fhir, status, src_id, family_conditions, ancestor, _, row_columns)) = rows.try_next().await? {
+        while let Some((id, fhir, status, src_id, family_conditions, ancestor, _, row_columns)) =
+            rows.try_next().await?
+        {
             let (fhir, src_id) = match ancestor.and(shared.get(&id)) {
                 Some((value, citation)) => (Some(value.clone()), citation.clone()),
                 None if ancestor.is_some() => continue,
