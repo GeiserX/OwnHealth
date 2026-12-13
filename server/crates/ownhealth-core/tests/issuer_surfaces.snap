@@ -314,6 +314,8 @@ alias_group: cell(&r, "alias_group").into(),
 "alias_group": group,
 
 == ownhealth-ops/src/export.rs
+-- the observation export reads the row and its source's kind and import ref, never the source's label
+"select o.id::text as export_id, null::jsonb, o.status::text, o.src_id::text, null::jsonb, null::uuid, null::jsonb,
 -- the owner's export drops a quote's label; the SQL reads note quotes
 obj.shift_remove("label");
 "select to_jsonb(q.*) from note_quote q join note n on n.id = q.note_id \
@@ -322,6 +324,7 @@ obj.shift_remove("label");
 
 == ownhealth-ops/src/ips.rs
 -- the IPS export reads the fact row and the source's import ref, never its label
+let found=sqlx::query("select o.*, s.import_ref, s.kind as src_kind from observation o join src s on s.id=o.src_id where o.id=any($1)").bind(ids).fetch_all(&mut *conn).await?;
 "select to_jsonb(t.*) || jsonb_build_object('import_ref', s.import_ref) from {table} t \
 
 == ownhealth-rules/src/calc/cardio.rs
