@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use chrono::{Duration, Utc};
+use chrono::{Duration, SubsecRound, Utc};
 use ownhealth_core::{Runtime, demo::create_rivera_family, ids::token_hex, testing::TestDb};
 use serde_json::{Value, json};
 use std::{
@@ -57,6 +57,8 @@ struct Fake {
     fail_from: Option<DateTime<Utc>>,
     /// Time-series requests that start before this instant answer 503.
     fail_before: Option<DateTime<Utc>>,
+    /// The next time-series request that starts at this instant answers 503; later ones read.
+    fail_once_at: Option<DateTime<Utc>>,
     /// A route ("login" or "user") that answers 200 with an empty object.
     malformed: Option<&'static str>,
     /// The time series sends one cursor again and again.
@@ -223,6 +225,10 @@ async fn series(State(s): State<Shared>, Query(q): Query<Vec<(String, String)>>)
     if s.fail_from.is_some_and(|from| start >= from) || s.fail_before.is_some_and(|before| start < before) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    if s.fail_once_at == Some(start) {
+        s.fail_once_at = None;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if s.broken_for.as_deref().is_some_and(|p| one(&q, "provider") == Some(p)) {
         return "not a page".into_response();
     }
@@ -343,6 +349,7 @@ impl Env {
             ignore_filter_for: None,
             fail_from: None,
             fail_before: None,
+            fail_once_at: None,
             malformed: None,
             repeat_cursor: false,
             broken_for: None,
@@ -1164,13 +1171,162 @@ async fn an_overlap_that_keeps_failing_holds_no_newer_day_back() -> anyhow::Resu
     assert_eq!(env.count(hr).await?, 2, "the newer day is stored");
     let moved = env.mark(id, "polar").await?.expect("Polar's cursor");
     assert!(moved > mark, "{moved} after {mark}");
-    // The next poll tries the failed days again: its window still starts seven days before the mark.
+    // The next poll tries the failed days again, from the oldest UTC day the vendor still owes.
     let asked = env.fake().asked.len();
     poll(&env.ctx, &env.base, id).await?;
+    let oldest = mark - Duration::days(OVERLAP_DAYS);
     assert_eq!(
         env.first_start(asked, "polar"),
-        Some(moved - Duration::days(OVERLAP_DAYS))
+        Some(oldest.date_naive().and_time(chrono::NaiveTime::MIN).and_utc())
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_re_read_day_that_failed_is_read_again_after_the_cursor_moves_past_it() -> anyhow::Result<()> {
+    let env = Env::new().await?;
+    let id = env.seed_source().await?;
+    let t = env.fake().t;
+    {
+        let mut fake = env.fake();
+        fake.connections = json!([["polar", "active"]]);
+        fake.rows = vec![sample("raw", "polar", "heart_rate", 61., "bpm", t)];
+        fake.scores.clear();
+    }
+    poll(&env.ctx, &env.base, id).await?;
+    // Polar's last stored day ended two days ago, so this poll's window reaches nine days back.
+    let stored = env.mark(id, "polar").await?.expect("Polar's cursor") - Duration::days(2);
+    sqlx::query(
+        "update source set cursor = jsonb_set(cursor, '{providers,polar}', to_jsonb($2::timestamptz)) where id = $1",
+    )
+    .bind(id)
+    .bind(stored)
+    .execute(&env.ctx.pool)
+    .await?;
+    // The oldest day of the window fails once; the other days and the newer ones read.
+    let oldest = env.mark(id, "polar").await?.expect("stored cursor") - Duration::days(OVERLAP_DAYS);
+    env.fake().fail_once_at = Some(oldest);
+    env.fake().rows.push(sample(
+        "raw",
+        "polar",
+        "heart_rate",
+        63.,
+        "bpm",
+        Utc::now() - Duration::minutes(5),
+    ));
+    let out = poll(&env.ctx, &env.base, id).await?;
+    assert_eq!(
+        out.problems,
+        [RunProblem {
+            code: VENDOR_FAILED.into(),
+            message: "polar: ow_http: Open Wearables HTTP 503".into()
+        }]
+    );
+    let hr = "select count(*) from wearable_sample where profile_id = $1 and metric = 'hr'";
+    assert_eq!(env.count(hr).await?, 2, "the newer day is stored");
+    let moved = env.mark(id, "polar").await?.expect("Polar's cursor");
+    assert!(
+        moved - Duration::days(OVERLAP_DAYS) > oldest + Duration::days(1),
+        "the failed day left the window"
+    );
+    // A reading the vendor sent late for the failed day arrives at the next poll, once.
+    env.fake().rows.push(sample(
+        "raw",
+        "polar",
+        "heart_rate",
+        64.,
+        "bpm",
+        oldest + Duration::hours(18),
+    ));
+    let out = poll(&env.ctx, &env.base, id).await?;
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+    assert_eq!(env.count(hr).await?, 3, "the late reading of the failed day is stored");
+    poll(&env.ctx, &env.base, id).await?;
+    assert_eq!(env.count(hr).await?, 3);
+    // the day read, so the vendor owes nothing more
+    let cursor: Value = sqlx::query_scalar("select cursor from source where id = $1")
+        .bind(id)
+        .fetch_one(&env.ctx.pool)
+        .await?;
+    assert!(cursor["holes"].get("polar").is_none(), "{cursor}");
+    Ok(())
+}
+
+/// The re-read window starts at the mark, which moves with every poll, so the failed re-reads of polls
+/// minutes apart overlap. They are owed as whole UTC days: a day that failed is still read once the
+/// vendor recovers, after more failing polls than MAX_HOLES has room for as overlapping reads.
+#[tokio::test]
+async fn overlapping_failed_re_reads_keep_their_day_owed_past_the_hole_limit() -> anyhow::Result<()> {
+    let env = Env::new().await?;
+    let id = env.seed_source().await?;
+    let t = env.fake().t;
+    {
+        let mut fake = env.fake();
+        fake.connections = json!([["polar", "active"]]);
+        fake.rows = vec![sample("raw", "polar", "heart_rate", 61., "bpm", t)];
+        fake.scores.clear();
+    }
+    poll(&env.ctx, &env.base, id).await?;
+    // Every read that starts before `m` fails from now on, while the newer days read. `m` goes into the
+    // cursor through Postgres, which keeps microseconds: a finer `m` would read back before itself, and
+    // the read of the day at the mark would fail too.
+    let m = (env.mark(id, "polar").await?.expect("Polar's cursor") - Duration::days(1)).trunc_subsecs(6);
+    env.fake().fail_before = Some(m);
+    let set_mark = "update source set cursor = jsonb_set(cursor, '{providers,polar}', to_jsonb($2::timestamptz)) \
+                    where id = $1";
+    // More polls than MAX_HOLES, a minute apart: each fails the seven re-read days before its mark, and
+    // owed as one entry per failed read they would push the oldest out.
+    for k in 0..=MAX_HOLES as i64 {
+        sqlx::query(set_mark)
+            .bind(id)
+            .bind(m + Duration::minutes(k))
+            .execute(&env.ctx.pool)
+            .await?;
+        poll(&env.ctx, &env.base, id).await?;
+    }
+    let cursor: Value = sqlx::query_scalar("select cursor from source where id = $1")
+        .bind(id)
+        .fetch_one(&env.ctx.pool)
+        .await?;
+    let owed = cursor["holes"]["polar"].clone();
+    // The vendor recovers, with a reading it sent late for the oldest failed read, which the re-read
+    // window no longer reaches.
+    let hr = "select count(*) from wearable_sample where profile_id = $1 and metric = 'hr'";
+    let before = env.count(hr).await?;
+    {
+        let mut fake = env.fake();
+        fake.fail_before = None;
+        fake.rows.push(sample(
+            "raw",
+            "polar",
+            "heart_rate",
+            64.,
+            "bpm",
+            m - Duration::days(OVERLAP_DAYS) + Duration::seconds(30),
+        ));
+    }
+    sqlx::query(set_mark)
+        .bind(id)
+        .bind(m + Duration::minutes(90))
+        .execute(&env.ctx.pool)
+        .await?;
+    let out = poll(&env.ctx, &env.base, id).await?;
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+    assert_eq!(
+        env.count(hr).await?,
+        before + 1,
+        "the late reading of the oldest failed day is stored"
+    );
+    let days = owed.as_array().map_or(0, Vec::len);
+    assert!(
+        days > 0 && days <= 9,
+        "whole days, not one entry per failed read: {owed}"
+    );
+    let cursor: Value = sqlx::query_scalar("select cursor from source where id = $1")
+        .bind(id)
+        .fetch_one(&env.ctx.pool)
+        .await?;
+    assert!(cursor["holes"].get("polar").is_none(), "{cursor}");
     Ok(())
 }
 
@@ -3082,6 +3238,64 @@ async fn an_unreadable_first_day_of_a_vendor_with_no_sync_time_starts_its_stalen
     assert!(
         seen.is_some_and(|at| at >= before),
         "no staleness clock for a vendor that never synced: {seen:?}"
+    );
+    Ok(())
+}
+
+/// A vendor that keeps syncing a series OwnHealth maps, in a unit it does not take, sends nothing that
+/// arrives: its clock runs and the alert names it, until a row in a unit it takes arrives.
+#[tokio::test]
+async fn a_known_series_in_a_unit_we_do_not_take_alerts_while_the_others_sync() -> anyhow::Result<()> {
+    let env = Env::new().await?;
+    gaps::register();
+    let id = env.seed_source().await?;
+    let t = env.fake().t;
+    {
+        let mut fake = env.fake();
+        let now = Utc::now();
+        fake.connections = json!([["polar", "active", now], ["oura", "active", now]]);
+        fake.rows = vec![
+            sample("raw", "polar", "heart_rate", 1.1, "Hz", t),
+            sample("raw", "oura", "steps", 27., "count", t),
+        ];
+        fake.scores.clear();
+    }
+    let before = Utc::now();
+    let out = poll(&env.ctx, &env.base, id).await?;
+    assert_eq!(out.skipped.get("unsupported_unit"), Some(&1), "{out:?}");
+    assert!(
+        unreadable_since(&env, id, "polar").await? >= Some(before),
+        "a series in a new unit started no clock"
+    );
+    assert_eq!(unreadable_since(&env, id, "oura").await?, None);
+    set_clock(&env, id, "polar", "unreadable_since", Utc::now() - Duration::days(30)).await?;
+    env.fake().connections = json!([["polar", "active", Utc::now()], ["oura", "active", Utc::now()]]);
+    poll(&env.ctx, &env.base, id).await?;
+    sources::scheduler_tick(&env.ctx).await?;
+    let open = open_gaps(&env, id).await?;
+    let [item] = open[..] else {
+        anyhow::bail!("one alert expected, got {open:?}");
+    };
+    let message: String = sqlx::query_scalar("select payload #>> '{message,en}' from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&env.ctx.pool)
+        .await?;
+    assert!(message.contains("Polar") && !message.contains("Oura"), "{message}");
+    // the vendor goes back to a unit OwnHealth takes: the clock ends and the alert closes
+    env.fake().rows.push(sample(
+        "raw",
+        "polar",
+        "heart_rate",
+        66.,
+        "bpm",
+        Utc::now() - Duration::minutes(1),
+    ));
+    poll(&env.ctx, &env.base, id).await?;
+    assert_eq!(unreadable_since(&env, id, "polar").await?, None);
+    sources::scheduler_tick(&env.ctx).await?;
+    assert_eq!(
+        alert_reason(&env, item).await?,
+        ("dismissed".into(), Some("sync_recovered".into()), true)
     );
     Ok(())
 }
