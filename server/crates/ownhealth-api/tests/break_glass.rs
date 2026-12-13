@@ -2296,6 +2296,127 @@ async fn review_counts_record_the_emergency_use_of_what_only_break_glass_shows()
     Ok(())
 }
 
+/// A review item's rows and match checks are read through emergency access only where the own grant
+/// shows less of them. Sam reviews with an ordinary read:labs, and emergency access adds read:vitals.
+/// Listing, counting and opening a lab change list that her own grant shows in full records no use.
+/// A proposal's duplicate check names a vital-signs reading that only the emergency read:vitals
+/// shows: returning the proposal records one use, and counting it records none, since her own grant
+/// already shows the proposal.
+#[tokio::test]
+async fn review_rows_record_emergency_use_only_where_the_own_grant_shows_less() -> R {
+    let mut b = setup().await?;
+    let profile = b.alex_id();
+    let (old, new, vital) = {
+        let mut tx = b.env.pool().begin().await?;
+        let src = SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))));
+        let mut ids = Vec::new();
+        for value in ["97", "98"] {
+            ids.push(
+                commit_observation(
+                    &mut tx,
+                    &lab(profile, value, false)?,
+                    &src,
+                    CommitOptions::new("person"),
+                )
+                .await?
+                .id,
+            );
+        }
+        let pulse = ObservationIn::from_json(json!({
+            "profile_id": profile,
+            "category": "vital-signs",
+            "printed_name": "Pulso de muestra",
+            "printed_value": "64",
+            "printed_unit": "/min",
+            "value_num": "64",
+            "alias_group": "heart_rate",
+            "unit_ucum": "/min",
+            "derivation_version": "test",
+            "effective_at": "2025-09-14T08:00:00+00:00",
+            "sensitivity": [],
+        }))?;
+        let vital = commit_observation(&mut tx, &pulse, &src, CommitOptions::new("person"))
+            .await?
+            .id;
+        tx.commit().await?;
+        (ids[0], ids[1], vital)
+    };
+    let diff = {
+        let mut conn = b.env.pool().acquire().await?;
+        create_item(
+            &mut conn,
+            &ReviewItemIn {
+                household_id: Some(b.env.fam().household_id),
+                profile_id: Some(profile),
+                kind: "rederive_diff".into(),
+                payload: json!({"rows": [{"old": old, "new": new, "changed": {}}]}),
+                ..Default::default()
+            },
+        )
+        .await?
+    };
+    b.grant_sam("caregiver", &["read:summary", "read:labs"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:vitals"])).await?;
+    for path in [
+        "/api/review?profile=alex".to_string(),
+        "/api/review?profile=alex&limit=0".to_string(),
+        format!("/api/review/{diff}"),
+    ] {
+        let before = record_uses(&b, id).await?;
+        let r = sam.get(&path).await?;
+        assert_eq!(r.status, 200, "{path}: {:?}", r.json);
+        assert!(
+            r.json.to_string().contains(&diff.to_string()) || r.json["open"] == json!(1),
+            "{path}: {:?}",
+            r.json
+        );
+        assert_eq!(
+            record_uses(&b, id).await?,
+            before,
+            "{path}: the own grant shows every row"
+        );
+    }
+
+    let detail = format!("the same value is already accepted as observation {vital}");
+    let proposal = {
+        let mut conn = b.env.pool().acquire().await?;
+        create_item(
+            &mut conn,
+            &ReviewItemIn {
+                household_id: Some(b.env.fam().household_id),
+                profile_id: Some(profile),
+                kind: "agent_proposal".into(),
+                reasons: vec!["duplicate".into()],
+                payload: json!({"kind": "observations", "rows": [{
+                    "observation": {"category": "laboratory"},
+                    "checks": [{"name": "duplicate", "reason": "duplicate", "observation_id": vital, "detail": detail}],
+                }]}),
+                ..Default::default()
+            },
+        )
+        .await?
+    };
+    let before = record_uses(&b, id).await?;
+    let r = sam.get("/api/review?profile=alex&limit=0").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["open"], json!(2), "{:?}", r.json);
+    assert_eq!(
+        record_uses(&b, id).await?,
+        before,
+        "counting: the own grant shows the proposal"
+    );
+    let r = sam.get(&format!("/api/review/{proposal}")).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert!(r.json.to_string().contains(&vital.to_string()), "{:?}", r.json);
+    assert_eq!(
+        record_uses(&b, id).await?,
+        (before.0 + 1, before.1 + 1),
+        "the check needs read:vitals"
+    );
+    Ok(())
+}
+
 async fn record_uses(b: &Bg, id: Uuid) -> anyhow::Result<(i64, i64)> {
     Ok((
         b.uses(id).await?,

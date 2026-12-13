@@ -2219,6 +2219,120 @@ async fn changed_labs(a: &App, who: &str, name: &str, sensitive: &[bool]) -> any
     Ok((reply["rederived"].clone(), id))
 }
 
+/// A change list as servers before the split by sensitivity wrote it: one item holding every row
+/// the alias changed on Alex's profile, ordinary and sensitive together.
+async fn legacy_mixed(a: &App, name: &str) -> anyhow::Result<Uuid> {
+    changed_labs(a, "alex", name, &[false, true]).await?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select id from review_item where kind = 'rederive_diff' \
+         and created_at = (select max(created_at) from review_item where kind = 'rederive_diff') order by id",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let rows: i32 = sqlx::query_scalar(
+        "update review_item set payload = jsonb_set(payload, '{rows}', \
+         (select jsonb_agg(r) from review_item i, jsonb_array_elements(i.payload->'rows') r where i.id = any($1))) \
+         where id = $2 returning jsonb_array_length(payload->'rows')",
+    )
+    .bind(&ids)
+    .bind(ids[0])
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("delete from review_item where id = any($1) and id <> $2")
+        .bind(&ids)
+        .bind(ids[0])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(rows, 2, "one ordinary and one sensitive row");
+    Ok(ids[0])
+}
+
+/// An alias that changes ordinary and sensitive lab rows lists them in one item per sensitivity. A
+/// reviewer without read:sensitive sees one item, every row of which they see, and can dismiss it;
+/// the sensitive rows stay open for the owner.
+#[tokio::test]
+async fn visibility_review_alias_splits_sensitive_changes() -> R {
+    let a = app().await?;
+    sam_reviews(&a, true).await?;
+    changed_labs(&a, "alex", "Sample mixed", &[false, true]).await?;
+    let items: Vec<(Uuid, i32)> = sqlx::query_as(
+        "select id, jsonb_array_length(payload->'rows') from review_item where kind = 'rederive_diff' order by id",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(items.len(), 2, "one item per sensitivity: {items:?}");
+    assert!(items.iter().all(|(_, rows)| *rows == 1), "{items:?}");
+    let (_, list) = a.get("sam", "/review?profile=alex").await?;
+    assert_eq!(list["open"], 1, "{list}");
+    let seen = list["items"][0]["id"].clone();
+    let (s, item) = a
+        .get("sam", &format!("/review/{}", seen.as_str().unwrap_or_default()))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{item}");
+    let (_, owner) = a
+        .get("alex", &format!("/review/{}", seen.as_str().unwrap_or_default()))
+        .await?;
+    assert_eq!(item["payload"], owner["payload"], "Sam sees every row of the item");
+    let (s, body) = a
+        .post(
+            "sam",
+            &format!("/review/{}/dismiss", seen.as_str().unwrap_or_default()),
+            None,
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (_, owner) = a.get("alex", "/review?profile=alex").await?;
+    assert_eq!(owner["open"], 1, "{owner}");
+    assert_ne!(owner["items"][0]["id"], seen);
+    assert_eq!(owner["items"][0]["payload"]["rows"].as_array().map(Vec::len), Some(1));
+    Ok(())
+}
+
+/// A change list from before that split, which a reviewer sees only part of: dismissing it decides the
+/// rows the reviewer sees and answers exactly as for an item of only those rows. The rows they do not
+/// see stay open for who sees them, in an item of their own, and no answer names a scope they lack.
+#[tokio::test]
+async fn visibility_review_mixed_legacy_dismissal() -> R {
+    let a = app().await?;
+    sam_reviews(&a, true).await?;
+    let mixed = legacy_mixed(&a, "Sample mixed").await?;
+    let (_, full) = a.get("alex", &format!("/review/{mixed}")).await?;
+    let (_, part) = a.get("sam", &format!("/review/{mixed}")).await?;
+    assert_eq!(part["payload"]["rows"].as_array().map(Vec::len), Some(1), "{part}");
+    let public = part["payload"]["rows"][0].clone();
+    let private = full["payload"]["rows"]
+        .as_array()
+        .expect("diff rows")
+        .iter()
+        .find(|r| **r != public)
+        .expect("second row")
+        .clone();
+
+    let (s, body) = a.post("sam", &format!("/review/{mixed}/dismiss"), None).await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (_, plain) = changed_labs(&a, "alex", "Sample plain", &[false]).await?;
+    let (s, plain_body) = a.post("sam", &format!("/review/{plain}/dismiss"), None).await?;
+    assert_eq!(s, StatusCode::OK, "{plain_body}");
+    assert_eq!(
+        body.to_string().replace(&mixed.to_string(), "ID"),
+        plain_body.to_string().replace(&plain.to_string(), "ID"),
+        "the answer of an item with only rows Sam sees"
+    );
+
+    assert_eq!(status_of(&a, mixed).await?, "dismissed");
+    let (_, decided) = a.get("alex", &format!("/review/{mixed}")).await?;
+    assert_eq!(decided["payload"]["rows"], json!([public]), "{decided}");
+    let (_, owner) = a.get("alex", "/review?profile=alex").await?;
+    assert_eq!(owner["open"], 1, "{owner}");
+    assert_eq!(owner["items"][0]["payload"]["rows"], json!([private]), "{owner}");
+    let (_, sam) = a.get("sam", "/review?profile=alex").await?;
+    assert_eq!(sam["open"], 0, "{sam}");
+    assert_eq!(sam["items"], json!([]));
+    Ok(())
+}
+
 #[tokio::test]
 async fn visibility_review_alias_counts() -> R {
     let a = app().await?;
@@ -2236,7 +2350,7 @@ async fn visibility_review_diff_queue() -> R {
     let a = app().await?;
     let (_, private) = changed_labs(&a, "alex", "Sample private", &[true]).await?;
     let (_, plain) = changed_labs(&a, "alex", "Sample plain", &[false]).await?;
-    let (_, mixed) = changed_labs(&a, "alex", "Sample mixed", &[false, true]).await?;
+    let mixed = legacy_mixed(&a, "Sample mixed").await?;
     for (reader, labs, count, rows) in [("alex", true, 3, 2), ("sam", true, 2, 1), ("sam", false, 0, 0)] {
         sam_reviews(&a, labs).await?;
         let (s, list) = a.get(reader, "/review?profile=alex&limit=1").await?;
@@ -2267,14 +2381,6 @@ async fn visibility_review_diff_queue() -> R {
                 a.get(reader, &format!("/review/{private}")).await?.0,
                 StatusCode::NOT_FOUND
             );
-            let (s, msg) = a.post(reader, &format!("/review/{mixed}/dismiss"), None).await?;
-            assert_eq!(s, StatusCode::FORBIDDEN, "{msg}");
-            assert_eq!(msg["detail"]["code"], "scope_missing");
-            assert_eq!(
-                msg["detail"]["message"],
-                "Reviewing all changes requires read:labs and read:sensitive on this profile."
-            );
-            assert_eq!(status_of(&a, mixed).await?, "open");
         }
     }
     assert_eq!(
@@ -2293,7 +2399,7 @@ async fn visibility_review_diff_queue() -> R {
 async fn visibility_review_version_dependencies_and_legacy_checks() -> R {
     let a = app().await?;
     sam_reviews(&a, true).await?;
-    let (_, id) = changed_labs(&a, "alex", "Sample mixed", &[false, true]).await?;
+    let id = legacy_mixed(&a, "Sample mixed").await?;
     let (_, full) = a.get("alex", &format!("/review/{id}")).await?;
     let (_, part) = a.get("sam", &format!("/review/{id}")).await?;
     let public = &part["payload"]["rows"][0];
