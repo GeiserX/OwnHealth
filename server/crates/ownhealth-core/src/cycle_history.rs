@@ -215,7 +215,9 @@ pub fn validate_interval(input: &CycleIntervalIn) -> Result<ValidInterval> {
     };
     if let Some(end) = input.end_on {
         if end < input.start_on {
-            return Err(Error::Invalid("end_on is before start_on; a period ends on or after the day it starts.".into()));
+            return Err(Error::Invalid(
+                "end_on is before start_on; a period ends on or after the day it starts.".into(),
+            ));
         }
         if (end - input.start_on).num_days() + 1 > INTERVAL_MAX_DAYS {
             return Err(Error::Invalid(format!(
