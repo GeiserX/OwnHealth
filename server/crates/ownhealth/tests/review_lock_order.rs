@@ -697,11 +697,8 @@ async fn review_lock_order_ocr_backfill_reads_pages_added_while_it_waited() -> R
         .bind(item)
         .fetch_one(&f.db.pool)
         .await?;
-    assert!(
-        pages == json!([1, 2]) || status == "open",
-        "the item was dismissed with page 2 never queued: pages {pages}, item {status}"
-    );
-    assert_eq!(pages, json!([1, 2]));
+    assert_eq!(pages, json!([1, 2]), "page 2 was never queued: item {status}");
+    assert_eq!(status, "dismissed", "the item stayed open with both pages queued");
     Ok(())
 }
 
