@@ -650,7 +650,7 @@ impl HeldOrder {
                 .rsplit_once('=')
                 .and_then(|(key, mode)| Some((Rank::parse(key)?, mode.parse().ok()?)));
             let Some((rank, mode)) = parsed else {
-                return Err(Error::Other(anyhow::anyhow!("unreadable held lock {line:?}")));
+                return Err(Error::Lock(format!("unreadable held lock {line:?}")));
             };
             held.insert(rank, mode);
         }
@@ -706,7 +706,7 @@ impl HeldOrder {
         // cycle after a row either.
         if self.check != Check::Off {
             if let Some((bare, _)) = self.held.iter().find(|(held, mode)| self.bare_exclusive(held, **mode)) {
-                return Err(Error::Other(anyhow::anyhow!(
+                return Err(Error::Lock(format!(
                     "lock order: {} asked after {}, taken exclusively without its profile row",
                     rank.key(),
                     bare.key()
@@ -715,7 +715,7 @@ impl HeldOrder {
             if self.bare_exclusive(rank, mode)
                 && let Some(other) = self.held.keys().find(|held| **held != Rank::Copy)
             {
-                return Err(Error::Other(anyhow::anyhow!(
+                return Err(Error::Lock(format!(
                     "lock order: {} asked exclusively without its profile row while this transaction holds {}",
                     rank.key(),
                     other.key()
@@ -729,7 +729,7 @@ impl HeldOrder {
             && let Some(last) = self.held.keys().rev().find(|held| held.closes_the_order())
             && last.tier() > rank.tier()
         {
-            return Err(Error::Other(anyhow::anyhow!(
+            return Err(Error::Lock(format!(
                 "lock order: {} asked while this transaction holds {}",
                 rank.key(),
                 last.key()
@@ -912,9 +912,9 @@ fn require_transaction(conn: &PgConnection) -> Result<()> {
     if conn.is_in_transaction() {
         Ok(())
     } else {
-        Err(Error::Other(anyhow::anyhow!(
-            "locks of the review order are taken inside a transaction"
-        )))
+        Err(Error::Lock(
+            "locks of the review order are taken inside a transaction".into(),
+        ))
     }
 }
 
@@ -985,9 +985,9 @@ pub async fn lock_rows(conn: &mut PgConnection, set: &LockSet) -> Result<Held> {
         ..LockSet::default()
     };
     if rows_only != *set {
-        return Err(Error::Other(anyhow::anyhow!(
-            "lock_rows takes rows only; a set with profiles, keys or file locks goes through lock_planned"
-        )));
+        return Err(Error::Lock(
+            "lock_rows takes rows only; a set with profiles, keys or file locks goes through lock_planned".into(),
+        ));
     }
     set.acquire(conn).await
 }

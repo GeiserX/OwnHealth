@@ -1678,7 +1678,10 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
     let refused = lock_blob(&mut attempt, f.profile(), &fresh, BlobMode::Shared).await;
     attempt.rollback().await?;
     let error = refused.expect_err("a file lock after a document row must be refused");
-    assert!(error.to_string().contains("lock order: blob"), "{error:?}");
+    assert!(
+        matches!(&error, ownhealth_core::Error::Lock(m) if m.contains("lock order: blob")),
+        "{error:?}"
+    );
     tx.rollback().await?;
     // The profile gate: under the profile `FOR NO KEY UPDATE`, as an import job holds it, the same file
     // lock passes, since no exclusive file lock of that profile can be held meanwhile.
@@ -1701,7 +1704,7 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
     attempt.rollback().await?;
     let error = refused.expect_err("a lock after a bare exclusive file lock must be refused");
     assert!(
-        error.to_string().contains("taken exclusively without its profile row"),
+        matches!(&error, ownhealth_core::Error::Lock(m) if m.contains("taken exclusively without its profile row")),
         "{error:?}"
     );
     tx.rollback().await?;
@@ -1711,7 +1714,7 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
     let refused = lock_blob(&mut tx, f.profile(), &fresh, BlobMode::Exclusive).await;
     let error = refused.expect_err("an exclusive file lock under a key-share profile must be refused");
     assert!(
-        error.to_string().contains("exclusively without its profile row while"),
+        matches!(&error, ownhealth_core::Error::Lock(m) if m.contains("exclusively without its profile row while")),
         "{error:?}"
     );
     tx.rollback().await?;
@@ -1743,7 +1746,10 @@ async fn review_lock_order_records_only_the_rows_it_locked() -> Result<()> {
     let refused = lock_blob(&mut attempt, f.profile(), &"eb".repeat(32), BlobMode::Shared).await;
     attempt.rollback().await?;
     let error = refused.expect_err("a file lock after a document row must be refused");
-    assert!(error.to_string().contains("lock order: blob"), "{error:?}");
+    assert!(
+        matches!(&error, ownhealth_core::Error::Lock(m) if m.contains("lock order: blob")),
+        "{error:?}"
+    );
     tx.rollback().await?;
     Ok(())
 }
@@ -1784,7 +1790,10 @@ async fn review_lock_order_a_copy_lock_after_a_document_lock_is_refused_before_i
     tx.rollback().await?;
     end_copy(&mut backup).await?;
     let error = refused.expect_err("a copy lock after a document row must be refused");
-    assert!(error.to_string().contains("lock order: copy"), "{error:?}");
+    assert!(
+        matches!(&error, ownhealth_core::Error::Lock(m) if m.contains("lock order: copy")),
+        "{error:?}"
+    );
     Ok(())
 }
 

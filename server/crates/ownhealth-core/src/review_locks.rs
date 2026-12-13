@@ -236,15 +236,13 @@ impl DocumentChange {
             // A move and a retraction dismiss the document's open review items: their decision locks (a
             // family candidate writes its profile; a failed job names the profile it ran for, which can
             // be another one than the document's now) come with the plan, not after the document row.
-            let open: Vec<Uuid> =
-                sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open' order by id")
+            let open: Vec<ReviewItem> =
+                sqlx::query_as("select * from review_item where document_id = $1 and status = 'open' order by id")
                     .bind(self.id)
                     .fetch_all(&mut *conn)
                     .await?;
-            for id in open {
-                if let Some(item) = get_item(&mut *conn, id).await? {
-                    add_decision(&mut *conn, &mut set, &item, Decision::Change, Some(row.profile_id)).await?;
-                }
+            for item in &open {
+                add_decision(&mut *conn, &mut set, item, Decision::Change, Some(row.profile_id)).await?;
             }
         }
         if self.with_studies {
