@@ -113,7 +113,8 @@ test('MCP & access: each tool lists the scopes the server checks', () => {
 	const list = (s: string) => [...s.matchAll(/"([a-z_:]+)"/g)].map((m) => m[1]);
 	for (const f of readdirSync(toolsDir).filter((f) => f.endsWith('.rs'))) {
 		const src = readFileSync(join(toolsDir, f), 'utf8');
-		for (const m of src.matchAll(/name: "([a-z_]+)",[\s\S]*?any_scope: &(\[[^\]]*\]|[A-Z_]+),\s*all_scopes: &\[([^\]]*)\]/g))
+		// a shared scope list may be named without `&` (NOTE_SCOPES): match it too, so the search never runs on to the next spec
+		for (const m of src.matchAll(/name: "([a-z_]+)",[\s\S]*?any_scope: &?(\[[^\]]*\]|[A-Z_]+),\s*all_scopes: &\[([^\]]*)\]/g))
 			server.set(m[1], { any: m[2].startsWith('[') && !/[A-Z]/.test(m[2]) ? list(m[2]) : [], all: list(m[3]) });
 	}
 	// the screen reads every tool from mcp-tools.json; the server's own test keeps that file equal to
