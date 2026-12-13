@@ -337,16 +337,26 @@ async fn symptom_episodes_can_recur_on_one_day_and_end_later() -> R {
     assert_eq!(events[0]["ended_at"], closed["ended_at"]);
     assert_eq!(events[1]["src"], first["src"]);
     let (_, history) = get(&a, "alex", &format!("{EPISODES}?history=true")).await?;
-    assert!(history["items"].as_array().expect("history").iter().any(|r| {
-        r["id"] == id(&open) && r["status"] == "superseded" && r["ended_at"].is_null()
-    }));
+    assert!(
+        history["items"]
+            .as_array()
+            .expect("history")
+            .iter()
+            .any(|r| { r["id"] == id(&open) && r["status"] == "superseded" && r["ended_at"].is_null() })
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn symptom_episodes_inherit_cycle_privacy_even_when_corrected() -> R {
     let a = app().await?;
-    let (st, cycle) = post(&a, "alex", "/profiles/alex/cycle", json!({"date": "2026-03-02", "pain": 2})).await?;
+    let (st, cycle) = post(
+        &a,
+        "alex",
+        "/profiles/alex/cycle",
+        json!({"date": "2026-03-02", "pain": 2}),
+    )
+    .await?;
     assert_eq!(st, StatusCode::CREATED, "{cycle}");
     let mut fields = json!({"symptom": "Cramps", "started_on": "2026-03-02"});
     let (st, plain) = post(&a, "alex", EPISODES, fields.clone()).await?;
@@ -376,7 +386,10 @@ async fn symptom_episodes_inherit_cycle_privacy_even_when_corrected() -> R {
     assert_eq!(timeline["events"][0]["started_on"], plain["started_on"]);
     assert!(timeline["events"][0]["started_at"].is_null());
     assert_eq!(get(&a, "sam", &url).await?.0, StatusCode::NOT_FOUND);
-    assert_eq!(post(&a, "sam", EPISODES, fields).await?.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        post(&a, "sam", EPISODES, fields).await?.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     Ok(())
 }
 
@@ -400,7 +413,13 @@ async fn labelling_a_linked_condition_hides_the_episode_from_the_timeline() -> R
     assert_eq!(st, StatusCode::CREATED, "{episode}");
     grant(&a, "sam", "caregiver", &["read:records"]).await?;
     let timeline = "/profiles/alex/timeline?types=symptom_episode";
-    assert_eq!(get(&a, "sam", timeline).await?.1["events"].as_array().expect("events").len(), 1);
+    assert_eq!(
+        get(&a, "sam", timeline).await?.1["events"]
+            .as_array()
+            .expect("events")
+            .len(),
+        1
+    );
     let labelled = RecordIn::from_json(
         "condition",
         json!({"profile_id": pid, "text": "Synthetic condition", "sensitivity": ["mental_health"]}),
@@ -408,7 +427,13 @@ async fn labelling_a_linked_condition_hides_the_episode_from_the_timeline() -> R
     supersede_record(&mut c, condition, &labelled, &src, "person", "label").await?;
     assert_eq!(get(&a, "sam", EPISODES).await?.1["items"], json!([]));
     assert_eq!(get(&a, "sam", timeline).await?.1["events"], json!([]));
-    assert_eq!(get(&a, "alex", timeline).await?.1["events"].as_array().expect("events").len(), 1);
+    assert_eq!(
+        get(&a, "alex", timeline).await?.1["events"]
+            .as_array()
+            .expect("events")
+            .len(),
+        1
+    );
     Ok(())
 }
 

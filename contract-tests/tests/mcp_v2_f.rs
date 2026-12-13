@@ -102,9 +102,16 @@ async fn v2_timeline_projects_the_record_with_sources_and_pages() -> anyhow::Res
         }
 
         let symptoms = mcp
-            .ok("get_timeline", json!({"profile": "alex", "kinds": ["symptom_episode"]}))
+            .ok(
+                "get_timeline",
+                json!({"profile": "alex", "kinds": ["symptom_episode"]}),
+            )
             .await?;
-        assert!(events(&symptoms)?.iter().all(|row| row["kind"] == "symptom_episode"));
+        assert!(
+            events(&symptoms)?
+                .iter()
+                .all(|row| row["kind"] == "symptom_episode")
+        );
 
         // one kind only
         let labs = mcp
