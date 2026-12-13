@@ -25,6 +25,7 @@
         "draw_id": "string",
         "flag": "string",
         "group": "string",
+        "id": "uuid",
         "lab": {
           "origin": "=pdf_text_layer",
           "text": "string",
@@ -40,7 +41,8 @@
         },
         "src": "src_id",
         "unit": "string",
-        "value": "int"
+        "value": "int",
+        "version": "string"
       }
     }
   },
