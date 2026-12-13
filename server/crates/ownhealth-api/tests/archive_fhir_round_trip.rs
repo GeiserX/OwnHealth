@@ -15,7 +15,7 @@ use ownhealth_core::testing::TestDb;
 use ownhealth_ingest_structured::fhir::{import_resources, read_entries};
 use ownhealth_ops::export::export_profile;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 type R = anyhow::Result<()>;
@@ -148,7 +148,11 @@ async fn import_fresh(env: &Env, household: &str, lines: &[Value]) -> anyhow::Re
     .await?;
     let (_, entries) = read_entries(&ndjson, true)?;
     let profile = get_profile(&mut c, fresh).await?.expect("fresh profile");
-    let (summary, identity) = import_resources(&mut c, &entries, &profile, doc.id, "restore", None, "FHIR").await?;
+    // the import takes its profile's lock of the review order, so it runs in a transaction of its own, as
+    // the import job runs it
+    let mut tx = c.begin().await?;
+    let (summary, identity) = import_resources(&mut tx, &entries, &profile, doc.id, "restore", None, "FHIR").await?;
+    tx.commit().await?;
     assert_eq!(identity, "matched");
     Ok((fresh, summary))
 }

@@ -785,7 +785,11 @@ async fn a_later_genome_file_confirms_an_open_chip_alert() -> R {
 
 /// Retract Alex's genome file of `assay` the way the retract route does: the open items of the file
 /// are handed over or dismissed, then the file is retracted.
+/// A retraction of the assay's genome file, in one transaction as the route runs it.
 async fn retract_assay(c: &mut PgConnection, alex: Uuid, assay: &str) -> anyhow::Result<()> {
+    use sqlx::Connection as _;
+    let mut tx = c.begin().await?;
+    let c = &mut *tx;
     let doc: Uuid = sqlx::query_scalar("select document_id from genome_dataset where profile_id = $1 and assay = $2")
         .bind(alex)
         .bind(assay)
@@ -803,6 +807,7 @@ async fn retract_assay(c: &mut PgConnection, alex: Uuid, assay: &str) -> anyhow:
         .bind(doc)
         .execute(&mut *c)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 

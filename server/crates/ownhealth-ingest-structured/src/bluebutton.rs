@@ -11,6 +11,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::connector_oauth::{self as oauth, OAuthError, SourceHttp};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::jobs::{JobContext, JobError};
+use ownhealth_core::lock_set::RowMode;
 use ownhealth_core::net::{Egress, NetError};
 use ownhealth_core::secrets::{SecretBox, SecretString};
 use ownhealth_core::sources::{RunOutcome, RunProblem, Source};
@@ -535,8 +536,18 @@ pub async fn pull(
         .bind(format!("source.pull:{}", source.id))
         .execute(&mut *tx)
         .await?;
+    // The profile before the source, as profile deletion takes them: the identity check below reads it
+    // for writing, and the document filed next holds it.
+    ownhealth_core::review_locks::lock_connector_source(
+        &mut tx,
+        profile,
+        RowMode::NoKeyUpdate,
+        source.id,
+        RowMode::Share,
+    )
+    .await?;
     let unchanged: Option<bool> = sqlx::query_scalar(
-        "select enabled and reconsent_needed_at is null and profile_id = $2            and oauth_grant_id is not distinct from $3 and config->>'patient' = $4            and config#>>'{endpoints,issuer}' = $5 as unchanged from source where id = $1 for share",
+        "select enabled and reconsent_needed_at is null and profile_id = $2            and oauth_grant_id is not distinct from $3 and config->>'patient' = $4            and config#>>'{endpoints,issuer}' = $5 as unchanged from source where id = $1",
     )
     .bind(source.id)
     .bind(profile)
@@ -549,11 +560,10 @@ pub async fn pull(
     if unchanged != Some(true) {
         return Err(JobError::permanent(GRANT_CHANGED));
     }
-    let current: Option<Identity> =
-        sqlx::query_as("select display_name, birth_date from profile where id = $1 for no key update")
-            .bind(profile)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let current: Option<Identity> = sqlx::query_as("select display_name, birth_date from profile where id = $1")
+        .bind(profile)
+        .fetch_optional(&mut *tx)
+        .await?;
     if current.as_ref() != Some(&who) {
         return Err(JobError::permanent(PROFILE_CHANGED));
     }

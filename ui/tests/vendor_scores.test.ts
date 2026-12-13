@@ -139,7 +139,7 @@ test('vendor scores: a profile with a year of scores and no long measurement ser
 
 test('vendor scores: the page counts the scores\' span in its window list, and the card reads the whole year', () => {
 	const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
-	assert.match(page, /const windows = \$derived\(windowChoices\(Math\.max\(span, scoreSpan \?\? 0\)\)\);/);
+	assert.match(page, /const windows = \$derived\(windowChoices\(Math\.max\(span, scoreSpan \?\? 0\), scoreSpan \?\? 0\)\);/);
 	const card = readFileSync(new URL('../src/routes/wearables/VendorScores.svelte', import.meta.url), 'utf8');
 	assert.match(card, /vendor-scores`, \{ days: MAX_DAYS \}/);
 	assert.match(card, /span = s\.loading \? null : scoreSpanDays\(all, Date\.now\(\)\)/);
@@ -198,7 +198,7 @@ test('vendor scores: a profile switch keeps the chosen window while it can, and 
 	const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
 	assert.match(page, /let days = \$state\(DEFAULT_DAYS\);/);
 	assert.match(page, /days = keepWindow\(days, windows, !w\.loading && scoreSpan != null\);/);
-	assert.match(page, /windowChoices\(Math\.max\(span, scoreSpan \?\? 0\)\)/);
+	assert.match(page, /windowChoices\(Math\.max\(span, scoreSpan \?\? 0\), scoreSpan \?\? 0\)/);
 	const card = readFileSync(new URL('../src/routes/wearables/VendorScores.svelte', import.meta.url), 'utf8');
 	assert.match(card, /span = s\.loading \? null : scoreSpanDays\(all, Date\.now\(\)\);/);
 });
@@ -314,4 +314,21 @@ test('the empty-window banner reads the entries the charts draw, and waits for t
 	// a metric that needs no window read keeps its summary entry
 	const steps = { metric: 'steps', latest_date: '2026-12-04', series };
 	assert.equal(shownDayBeforeWindow([steps], 7, null), '2026-12-04');
+});
+
+test('vendor scores: a score older than 30 days is never out of every window the page offers (devices-27)', () => {
+	const now = Date.parse('2026-11-21T12:00:00Z');
+	const one = (ago: number) => [s('garmin', 'body_battery', new Date(now - ago * 86_400_000).toISOString(), 60)];
+	for (const ago of [31, 60, 120, 364]) {
+		const scoreSpan = scoreSpanDays(one(ago), now);
+		for (const span of [0, 90]) {
+			const windows = windowChoices(Math.max(span, scoreSpan), scoreSpan);
+			assert.ok(
+				windows.some((d) => inWindow(one(ago), d, now).length === 1),
+				`a score ${ago} days old with ${span} days of measurements: ${windows}`
+			);
+		}
+	}
+	// a score inside 30 days opens nothing new: the page's 30 days hold it
+	assert.deepEqual(windowChoices(scoreSpanDays(one(20), now), scoreSpanDays(one(20), now)), [7]);
 });
