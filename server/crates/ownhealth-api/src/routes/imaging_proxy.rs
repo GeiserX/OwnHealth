@@ -80,6 +80,11 @@ pub const ORTHANC_RECHECK: Duration = Duration::from_secs(5);
 /// Orthanc's JSON answers (QIDO, metadata) are read whole to rewrite its URLs, and the rewrite copies
 /// them twice; a series of thousands of instances stays far below this.
 const MAX_JSON_BYTES: usize = 64 << 20;
+/// How long an idle connection to Orthanc may be reused. Orthanc closes a kept-alive connection
+/// after 1 s idle (`KeepAliveTimeout`, sent as `Keep-Alive: timeout=1`). A request sent on a
+/// connection Orthanc has just closed fails, and the viewer then misses a file and stays black.
+/// Dropping our idle connections well before that makes each request after a pause open a fresh one.
+const ORTHANC_IDLE: Duration = Duration::from_millis(500);
 /// A viewer request counts as session activity at most this often.
 const TOUCH_EVERY_SECS: i32 = 60;
 
@@ -186,6 +191,7 @@ impl Imaging {
                 let http = reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(5))
                     .read_timeout(Duration::from_secs(60))
+                    .pool_idle_timeout(ORTHANC_IDLE)
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|e| Error::Invalid(format!("the HTTP client for Orthanc does not start: {e}")))?;

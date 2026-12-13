@@ -1,0 +1,1 @@
+- **The imaging viewer no longer stays black after a pause.** Orthanc closes an idle connection after one second, but the app kept its idle Orthanc connections far longer. A viewer request sent after a pause could go out on a closed connection and fail with 502, and one missed viewer file left the page black. The app now drops idle Orthanc connections after half a second.

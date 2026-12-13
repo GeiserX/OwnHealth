@@ -32,7 +32,8 @@ enum Cmd {
     },
     /// Run only the job loop (OWNHEALTH_QUEUES). Needs OWNHEALTH_DATABASE_URL.
     Worker,
-    /// Exit 0 when /healthz answers on 127.0.0.1:OWNHEALTH_PORT; print why when it does not.
+    /// Exit 0 when /readyz answers on 127.0.0.1:OWNHEALTH_PORT (database, migrations, blob folder and
+    /// keyring folder ready); print why when it does not.
     Healthcheck,
     /// Write a consistent backup directory (database dump, blobs, manifest) for restic, readable by
     /// its owner only. Needs OWNHEALTH_DATABASE_URL and pg_dump 17.
@@ -202,7 +203,7 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
         Cmd::Healthcheck => Ok(match healthcheck(settings.port).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(why) => {
-                eprintln!("unhealthy: http://127.0.0.1:{}/healthz {why}", settings.port);
+                eprintln!("unhealthy: http://127.0.0.1:{}/readyz {why}", settings.port);
                 ExitCode::FAILURE
             }
         }),
@@ -351,12 +352,12 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// A plain HTTP/1.0 GET of /healthz on loopback, 3 s budget, like Python's urlopen check. The error
-/// is the status line the server answered, or why there was none.
+/// A plain HTTP/1.0 GET of /readyz on loopback, 3 s budget, like Python's urlopen check. The error
+/// is the status line the server answered and the reason it gave, or why there was none.
 async fn healthcheck(port: u16) -> Result<(), String> {
     let probe = async {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-        s.write_all(b"GET /healthz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").await?;
+        s.write_all(b"GET /readyz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").await?;
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await?;
         Ok::<Vec<u8>, std::io::Error>(buf)
@@ -366,8 +367,17 @@ async fn healthcheck(port: u16) -> Result<(), String> {
         Ok(Err(e)) => Err(e.to_string()),
         Ok(Ok(buf)) if buf.starts_with(b"HTTP/1.0 200") || buf.starts_with(b"HTTP/1.1 200") => Ok(()),
         Ok(Ok(buf)) => {
-            let line = String::from_utf8_lossy(&buf);
-            Err(line.lines().next().unwrap_or("an empty answer").to_string())
+            let text = String::from_utf8_lossy(&buf);
+            let status = text.lines().next().unwrap_or("an empty answer").to_string();
+            // the reason /readyz gives (a keyring folder to fix), so `docker inspect` shows the fix
+            let why = text
+                .split_once("\r\n\r\n")
+                .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+                .and_then(|v| v["detail"]["message"].as_str().map(str::to_string));
+            Err(match why {
+                Some(why) => format!("{status}: {why}"),
+                None => status,
+            })
         }
     }
 }
