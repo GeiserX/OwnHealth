@@ -247,7 +247,7 @@ async fn a_relative_imported_before_the_upgrade_stays_local_and_matches_later_co
     };
     // Each upload below locks Alex's profile and its import of relatives takes the household's
     // history head in the same transaction: take the head first, as the import's entry points do.
-    ownhealth_core::family::shared::lock_history(&mut *tx, household.household_id).await?;
+    ownhealth_core::family::shared::lock_history(&mut tx, household.household_id).await?;
     let same = document(&mut tx, 2).await?;
     let (repeat, _) = fhir::import_read(&mut tx, &read("1951")?, &profile, same, "same-file", "FHIR").await?;
     assert_eq!(
