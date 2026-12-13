@@ -743,6 +743,11 @@ pub async fn add_cycle_entry(
     Ok(row)
 }
 
+/// The moment a replacement is recorded: the moment its predecessor (`$9`) stopped being current,
+/// so the two versions change places at one instant and no cutoff sees both as current (a resumed
+/// page reads at its first page's cutoff, `ownhealth-mcp` `committed_cutoff`).
+const REPLACES_AT: &str = "(select p.superseded_at from cycle_entry p where p.id = $9)";
+
 #[allow(clippy::too_many_arguments)]
 pub async fn correct_cycle_entry(
     conn: &mut PgConnection,
@@ -812,8 +817,8 @@ pub async fn correct_cycle_entry(
 
     let insert_sql = format!(
         "insert into cycle_entry (profile_id, entry_date, flow, pain, symptoms, note, \
-         src_id, accepted_by, supersedes, sensitivity) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         src_id, accepted_by, supersedes, sensitivity, recorded_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, {REPLACES_AT}) \
          returning {CYCLE_COLS}"
     );
     let row = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(insert_sql.as_str()))

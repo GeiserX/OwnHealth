@@ -835,6 +835,9 @@ struct Origins {
     items: HashMap<Uuid, HashSet<String>>,
     /// `(record kind, item)` to the current records that item brought.
     by_item: HashMap<(&'static str, String), Vec<Uuid>>,
+    /// `(record kind, file sha256, line)` to the current records a row without an item brought:
+    /// the same file read again names its rows by line.
+    by_line: HashMap<(&'static str, String, usize), Vec<Uuid>>,
 }
 
 impl Origins {
@@ -852,6 +855,15 @@ impl Origins {
             return *record;
         }
         match self.by_item.get(&(kind, item.to_string())).map(Vec::as_slice) {
+            Some([one]) => ItemRecord::Current(*one),
+            _ => ItemRecord::Unknown,
+        }
+    }
+
+    /// The current record that line `line` of this same file brought, for a row without an item:
+    /// a day moved since then is still that row's record, not a free date to add a second day on.
+    fn record_of_line(&self, kind: &'static str, sha256: &str, line: usize) -> ItemRecord {
+        match self.by_line.get(&(kind, sha256.to_string(), line)).map(Vec::as_slice) {
             Some([one]) => ItemRecord::Current(*one),
             _ => ItemRecord::Unknown,
         }
@@ -899,6 +911,18 @@ async fn origins(conn: &mut PgConnection, profile_id: Uuid) -> Result<Origins> {
                 continue;
             }
             let Some(root) = root else { continue };
+            if let (Some(sha), Some(line)) = (
+                &sha,
+                import_ref
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("line:"))
+                    .and_then(|l| l.parse::<usize>().ok()),
+            ) {
+                let ids = out.by_line.entry((kind, sha.clone(), line)).or_default();
+                if !ids.contains(&root) {
+                    ids.push(root);
+                }
+            }
             if let Some(sha) = sha {
                 out.files.entry(root).or_default().insert(sha);
             }
@@ -1018,10 +1042,10 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                 format!("This row has the same item_id as line {}.", others.text()),
             ));
         }
-        let item = row
-            .item_id
-            .as_deref()
-            .map_or(ItemRecord::Unknown, |i| origins.record_of(row.record, i));
+        let item = row.item_id.as_deref().map_or_else(
+            || origins.record_of_line(row.record, &parsed.sha256, row.line),
+            |i| origins.record_of(row.record, i),
+        );
         if item == ItemRecord::Retracted {
             problems.push(problem(
                 "item_retracted",
@@ -1039,6 +1063,9 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
             };
             (action, Some(json), Some(stored_id))
         };
+        // The stored periods a period row was compared with: the plan the person saw depends on
+        // them, so the fingerprint does too, even where they leave the row invalid.
+        let mut compared: Vec<Uuid> = Vec::new();
         let (action, existing, existing_id) = match (&row.values, problems.is_empty()) {
             (Some(RowValues::Day(day)), true) => {
                 // The item names the record first: a tracker that moved an item to another date
@@ -1077,6 +1104,8 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                     .filter(|i| i.start_on <= p.last_known_day() && i.last_known_day() >= p.start_on)
                     .filter(|i| by_item.is_none_or(|item| item.id != i.id))
                     .collect();
+                compared = overlapping.iter().map(|i| i.id).chain(by_item.map(|i| i.id)).collect();
+                compared.sort();
                 let single = match (by_item, overlapping.as_slice()) {
                     (Some(stored), []) => Some(stored),
                     (None, [stored]) => Some(*stored),
@@ -1117,6 +1146,9 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
             row.line,
             existing_id.map(|i| i.to_string()).unwrap_or_default()
         ));
+        for id in &compared {
+            digest.update(format!(",{id}"));
+        }
         rows.push(PlannedRow {
             line: row.line,
             record: row.record,

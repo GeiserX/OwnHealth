@@ -523,14 +523,15 @@ async fn import_commit(
         return Err(csvi::stale_preview().into());
     }
     plan.check_resolutions(&body.resolutions)?;
+    // The confirmation compared the file with these stored records, whether or not it writes: they
+    // are read, as the preview's audit says.
+    let compared: Vec<String> = plan
+        .rows
+        .iter()
+        .filter_map(|r| r.existing_id.map(|i| i.to_string()))
+        .collect();
+    audit(&mut tx, &caller.0, &perm, "read", "cycle_import", &compared).await?;
     if plan.writes(&body.resolutions) == 0 {
-        // Nothing to write, but the answer still compares the file with the stored records it read.
-        let shown: Vec<String> = plan
-            .rows
-            .iter()
-            .filter_map(|r| r.existing_id.map(|i| i.to_string()))
-            .collect();
-        audit(&mut tx, &caller.0, &perm, "read", "cycle_import", &shown).await?;
         tx.commit().await?;
         return Ok((
             StatusCode::OK,

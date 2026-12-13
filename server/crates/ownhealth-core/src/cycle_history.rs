@@ -423,8 +423,9 @@ async fn insert_interval(
 ) -> Result<CycleIntervalRow> {
     let sql = format!(
         "insert into cycle_interval (profile_id, start_on, end_on, start_precision, end_precision, \
-         classification, src_id, accepted_by, supersedes, sensitivity) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning {INTERVAL_COLS}"
+         classification, src_id, accepted_by, supersedes, sensitivity, recorded_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+         coalesce((select p.superseded_at from cycle_interval p where p.id = $9), now())) returning {INTERVAL_COLS}"
     );
     sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile_id)
@@ -772,10 +773,11 @@ pub fn history_range(
     if let Some(from) = from {
         crate::private_records::validate_cycle_date("from", from)?;
     }
-    if let Some(to) = to {
-        crate::private_records::validate_cycle_date("to", to)?;
-    }
+    // `to` as resolved, the as-of day when none was given: a day outside the cycle calendar is
+    // refused before any day arithmetic reaches the end of chrono's calendar
+    let field = if to.is_some() { "to" } else { "as_of" };
     let to = to.unwrap_or(as_of);
+    crate::private_records::validate_cycle_date(field, to)?;
     let from = from
         .unwrap_or_else(|| (to - Duration::days(HISTORY_DEFAULT_DAYS - 1)).max(crate::private_records::CYCLE_DATE_MIN));
     if from > to {
@@ -787,6 +789,12 @@ pub fn history_range(
         )));
     }
     Ok((from, to))
+}
+
+/// Whether a cycle between period starts reaches the window `from..=to`. Its last day is the day
+/// before the next period starts: a cycle whose next period starts on `from` ended before it.
+pub fn period_cycle_reaches(start_on: NaiveDate, next_start_on: NaiveDate, from: NaiveDate, to: NaiveDate) -> bool {
+    start_on <= to && next_start_on > from
 }
 
 pub async fn cycle_history(
@@ -808,7 +816,7 @@ pub async fn cycle_history(
         .collect();
     let period_cycles = derive_period_cycles(&all_intervals)
         .into_iter()
-        .filter(|c| reaches(c.start_on, Some(c.next_start_on)))
+        .filter(|c| period_cycle_reaches(c.start_on, c.next_start_on, from, to))
         .collect();
     let entries: Vec<CycleEntryRow> = all_entries
         .into_iter()
@@ -845,6 +853,58 @@ mod tests {
 
     fn d(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn a_cycle_ends_the_day_before_the_next_period_starts() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        // the next period starts on the window's first day: the cycle ended the day before
+        assert!(!period_cycle_reaches(
+            d("2026-08-01"),
+            d("2026-09-01"),
+            d("2026-09-01"),
+            d("2026-09-30")
+        ));
+        // its last day is in the window
+        assert!(period_cycle_reaches(
+            d("2026-08-01"),
+            d("2026-09-02"),
+            d("2026-09-01"),
+            d("2026-09-30")
+        ));
+        // it starts on the window's last day
+        assert!(period_cycle_reaches(
+            d("2026-09-30"),
+            d("2026-10-28"),
+            d("2026-09-01"),
+            d("2026-09-30")
+        ));
+        assert!(!period_cycle_reaches(
+            d("2026-10-01"),
+            d("2026-10-28"),
+            d("2026-09-01"),
+            d("2026-09-30")
+        ));
+    }
+
+    #[test]
+    fn an_as_of_day_outside_the_cycle_calendar_is_refused_not_subtracted_from() {
+        for as_of in [
+            NaiveDate::MAX,
+            NaiveDate::MIN,
+            NaiveDate::from_ymd_opt(10_000, 1, 1).unwrap(),
+        ] {
+            let err = history_range(None, None, as_of).expect_err("refused");
+            assert!(err.to_string().contains("as_of"), "{err}");
+        }
+        // control: the first day of the calendar is a day like any other
+        assert_eq!(
+            history_range(None, None, crate::private_records::CYCLE_DATE_MIN).unwrap(),
+            (
+                crate::private_records::CYCLE_DATE_MIN,
+                crate::private_records::CYCLE_DATE_MIN
+            )
+        );
     }
 
     #[test]

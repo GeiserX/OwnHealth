@@ -37,6 +37,9 @@ never closes stops the whole file.
 
 A day row needs at least one of `flow`, `pain`, `symptoms` or `note`. A row in the export's own form
 (`record` set to `day` and an OwnHealth ID as `item_id`) may carry a date alone, as a logged day may.
+An OwnHealth ID is any UUID: the import does not ask that the ID exist on the profile, so an export
+also imports into an empty profile. A row from another app that has a `record` column set to `day`
+and a UUID as its ID is read the same way.
 
 Every date is between 0001-01-01 and 9999-12-31, so each stored record can be exported and imported
 again unchanged. A symptoms cell with unknown IDs is refused once. The preview names the first five

@@ -841,7 +841,22 @@ async fn the_database_refuses_overlapping_current_periods_from_concurrent_writer
         let r = insert_interval(&mut two, alex, ("2026-09-18", "day", Some("2026-09-20")), None).await;
         (r, two)
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // the first commits only once the second waits on it (the exclusion check), so the test reaches
+    // the race it names on every run
+    let mut waiting = false;
+    for _ in 0..200 {
+        waiting = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and query like 'insert into cycle_interval%')",
+        )
+        .fetch_one(&a.rt.pool)
+        .await?;
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(waiting, "the second writer never waited on the first");
     one.commit().await?;
     let (second, two) = second.await?;
     let err = second.expect_err("the second writer overlaps the first");
@@ -965,6 +980,56 @@ async fn a_moved_item_on_a_taken_date_audits_the_day_it_shows() -> R {
     .fetch_one(&a.rt.pool)
     .await?;
     assert_eq!(audited, vec![shown.to_string()]);
+    Ok(())
+}
+
+// A confirmation that writes still read the stored day it compared a row with: its audit names it,
+// as the audit of a confirmation that writes nothing does.
+#[tokio::test]
+async fn a_confirmation_that_writes_audits_the_day_it_compared() -> R {
+    let a = app().await?;
+    let (s, _) = import(&a, "date,flow\n2026-09-02,light\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let stored: Uuid = sqlx::query_scalar(
+        "select id from cycle_entry where profile_id = $1 and entry_date = '2026-09-02' and status = 'current'",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_one(&a.rt.pool)
+    .await?;
+    // a differing row kept as stored, and a new day that is written
+    let csv = "date,flow\n2026-09-02,heavy\n2026-09-05,light\n";
+    let (s, done) = import(&a, csv, json!({"2": "keep"}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let audited: Vec<Vec<String>> = sqlx::query_scalar(
+        "select coalesce(resource_ids, '{}') from audit_event where resource_type = 'cycle_import' \
+         and action = 'read' order by id",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    // the preview's read, then the confirmation's
+    let naming = audited.iter().filter(|ids| *ids == &vec![stored.to_string()]).count();
+    assert_eq!(naming, 2, "{audited:?}");
+    Ok(())
+}
+
+// A period row that overlaps several stored periods is refused, and the preview says how many: a
+// stored period added since the preview changes what the person saw, so the fingerprint changes too.
+#[tokio::test]
+async fn the_fingerprint_follows_the_stored_periods_a_row_was_compared_with() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    insert_interval(&mut c, alex, ("2026-09-01", "day", Some("2026-09-03")), None).await?;
+    insert_interval(&mut c, alex, ("2026-09-06", "day", Some("2026-09-08")), None).await?;
+    let csv = "record,start,end\nperiod,2026-09-01,2026-09-20\n";
+    let before = preview(&a, csv).await?;
+    assert_eq!(actions(&before), vec!["invalid"], "{before}");
+    insert_interval(&mut c, alex, ("2026-09-12", "day", Some("2026-09-14")), None).await?;
+    let after = preview(&a, csv).await?;
+    assert_eq!(actions(&after), vec!["invalid"], "{after}");
+    assert_ne!(before["fingerprint"], after["fingerprint"]);
+    // control: nothing changed, the same fingerprint
+    assert_eq!(preview(&a, csv).await?["fingerprint"], after["fingerprint"]);
     Ok(())
 }
 
@@ -1872,6 +1937,290 @@ async fn cr3_a_cycle_file_also_read_as_cgm_stays_behind_the_cycle_gate() -> R {
         let (s, _, _) = raw(&a, "sam", Method::GET, &file, None).await?;
         assert_eq!(s, read, "{categories:?}");
     }
+    Ok(())
+}
+
+// Every path that reads a file, or a record that cites it, applies the file route's rule to a cycle
+// file that was also read as a CGM export: the REST list, the file route, the MCP cycle tools (a
+// record citing a file the caller cannot open is not shown), a correction that inherits the record's
+// other fields from the file's version, and the ZIP export. A grant with the cycle gate and without
+// read:wearables gets none of it; a grant with both gets all of it.
+#[tokio::test]
+async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let (s, done) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc: Uuid = done["document_id"].as_str().context("document")?.parse()?;
+    sqlx::query("update document set flags = flags || '{\"cgm_csv\": {\"readings\": 1}}' where id = $1")
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await?;
+    // An agent's reviewed correction of one day changes its pain and keeps the rest of the version
+    // the file brought in.
+    let (old_id, date): (Uuid, chrono::NaiveDate) = sqlx::query_as(
+        "select e.id, e.entry_date from cycle_entry e join src s on s.id = e.src_id \
+         where e.profile_id = $1 and e.status = 'current' and s.document_id = $2 order by e.entry_date limit 1",
+    )
+    .bind(alex)
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let owner = effective_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let old = ownhealth_core::private_records::list_cycle_entries(
+        &mut tx,
+        &owner,
+        &ownhealth_core::private_records::CycleListFilter::default(),
+    )
+    .await?
+    .into_iter()
+    .find(|e| e.id == old_id)
+    .context("the imported day")?;
+    let corrected = ownhealth_core::private_records::correct_cycle_entry(
+        &mut tx,
+        &owner,
+        old_id,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date,
+            flow: old.flow.clone(),
+            pain: Some(3),
+            symptoms: old.symptoms.clone(),
+            note: old.note.clone(),
+            sensitivity: Vec::new(),
+        },
+        None,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::new("agent_proposal")),
+        "person",
+        "Synthetic correction",
+    )
+    .await?;
+    tx.commit().await?;
+    let successor = corrected.id.to_string();
+
+    for (categories, opens) in [
+        (&["read:records", "read:sensitive"][..], false),
+        (&["read:records", "read:sensitive", "read:wearables"][..], true),
+    ] {
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories) values ($1, $2, 'caregiver', $3) \
+             on conflict (user_id, profile_id) do update set role = 'caregiver', categories = $3",
+        )
+        .bind(a.family.user("sam"))
+        .bind(alex)
+        .bind(categories)
+        .execute(&a.rt.pool)
+        .await?;
+        let mut paths: Vec<(&str, bool)> = Vec::new();
+        // REST: the document list and the file
+        let (_, list) = req(&a, "sam", Method::GET, "/profiles/alex/documents", None).await?;
+        paths.push(("REST documents list", list.to_string().contains(&doc.to_string())));
+        let (s, _, _) = raw(&a, "sam", Method::GET, &format!("/documents/{doc}/file"), None).await?;
+        paths.push(("REST file", s == StatusCode::OK));
+        // MCP: the corrected day, in the list and in the history, inherits the file's gate
+        let sam = token(&a, "sam", &["alex"], &[], "full").await?;
+        let listed = tool(&a, &sam, "list_cycle_entries", json!({"profile": "alex", "limit": 100})).await?;
+        assert_eq!(tool_error(&listed), None, "{categories:?}: {listed}");
+        paths.push(("MCP list_cycle_entries", listed.to_string().contains(&successor)));
+        let history = tool(
+            &a,
+            &sam,
+            "get_cycle_history",
+            json!({"profile": "alex", "from": date.to_string(), "to": date.to_string()}),
+        )
+        .await?;
+        assert_eq!(tool_error(&history), None, "{categories:?}: {history}");
+        // the history names no day by itself: the days it counts are what it read
+        let logged = history["structuredContent"]["data"]["coverage"]["logged"]
+            .as_u64()
+            .context("coverage")?;
+        paths.push(("MCP get_cycle_history", logged > 0));
+        // ZIP: the archive a caller with this grant's reach gets (the export route's `ExportReach::of`)
+        let mut tx = a.rt.pool.begin().await?;
+        let perm = effective_permission(
+            &mut tx,
+            &Principal::session(a.family.user("sam"), a.family.household_id),
+            alex,
+        )
+        .await?;
+        let path = std::env::temp_dir().join(format!("cycle-cgm-{}.zip", Uuid::new_v4().simple()));
+        let out = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        ownhealth_ops::export::export_profile_for(
+            &mut tx,
+            &a.rt.blobs,
+            alex,
+            &out,
+            "zip",
+            ownhealth_ops::export::ExportReach::of(&perm),
+        )
+        .await?;
+        drop(out);
+        tx.rollback().await?;
+        let bytes = std::fs::read(&path)?;
+        std::fs::remove_file(&path)?;
+        let zip: String = ownhealth_auth::testing::unzip(&bytes)?
+            .into_iter()
+            .map(|(name, body)| format!("{name}\n{}\n", String::from_utf8_lossy(&body)))
+            .collect();
+        paths.push(("ZIP export", zip.contains(&doc.to_string())));
+        for (path, shown) in paths {
+            assert_eq!(shown, opens, "{path} with {categories:?}");
+        }
+    }
+    Ok(())
+}
+
+// A correction in flight while the first page pins its cutoff, and committed before the next page:
+// every page reads the store as it stood at the first, so the corrected day shows once, as the
+// version that was current then, and its replacement does not show.
+#[tokio::test]
+async fn a_correction_committed_between_pages_shows_one_version() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let (s, done) = import(&a, TRACKER, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    // the oldest day: the list is newest first, so it is on a later page than the first
+    let old = sqlx::query_as::<_, (Uuid, chrono::NaiveDate)>(
+        "select id, entry_date from cycle_entry where profile_id = $1 and status = 'current' \
+         order by entry_date, id limit 1",
+    )
+    .bind(alex)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let mut writer = a.rt.pool.begin().await?;
+    let owner = effective_permission(
+        &mut writer,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let replacement = ownhealth_core::private_records::correct_cycle_entry(
+        &mut writer,
+        &owner,
+        old.0,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: old.1,
+            flow: Some("heavy".into()),
+            pain: Some(4),
+            symptoms: Vec::new(),
+            note: None,
+            sensitivity: Vec::new(),
+        },
+        None,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::new("manual")),
+        "person",
+        "Synthetic correction",
+    )
+    .await?;
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let first = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex", "limit": 1})).await?;
+    assert_eq!(tool_error(&first), None, "{first}");
+    writer.commit().await?;
+    let mut seen = first["structuredContent"]["data"]["records"].to_string();
+    let mut cursor = first["structuredContent"]["next_cursor"].as_str().map(str::to_string);
+    let mut pages = 1;
+    while let Some(c) = cursor {
+        let next = tool(
+            &a,
+            &full,
+            "list_cycle_entries",
+            json!({"profile": "alex", "limit": 1, "cursor": c}),
+        )
+        .await?;
+        assert_eq!(tool_error(&next), None, "{next}");
+        seen.push_str(&next["structuredContent"]["data"]["records"].to_string());
+        cursor = next["structuredContent"]["next_cursor"].as_str().map(str::to_string);
+        pages += 1;
+        anyhow::ensure!(pages < 500, "the pages never end");
+    }
+    assert!(
+        seen.contains(&old.0.to_string()),
+        "the version current at the first page shows"
+    );
+    assert!(
+        !seen.contains(&replacement.id.to_string()),
+        "the replacement committed after the first page does not"
+    );
+    // control: a fresh read after the commit sees the replacement
+    let fresh = tool(
+        &a,
+        &full,
+        "list_cycle_entries",
+        json!({"profile": "alex", "limit": 100}),
+    )
+    .await?;
+    assert!(fresh.to_string().contains(&replacement.id.to_string()), "{fresh}");
+    Ok(())
+}
+
+// The same file read again names a row without an item by its line: a day moved since that import
+// is still that row's record, so the preview compares the two instead of offering a second day on the
+// row's old date. A line the file never imported still adds its day.
+#[tokio::test]
+async fn a_reimported_row_finds_the_day_it_brought_after_that_day_moved() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-09-02,light\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let (id, src): (Uuid, String) =
+        sqlx::query_as("select id, src_id from cycle_entry where profile_id = $1 and entry_date = '2026-09-02'")
+            .bind(alex)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    let import_ref: Option<String> = sqlx::query_scalar("select import_ref from src where id = $1")
+        .bind(&src)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(import_ref.as_deref(), Some("line:2"));
+    let mut tx = a.rt.pool.begin().await?;
+    let owner = effective_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let moved = ownhealth_core::private_records::correct_cycle_entry(
+        &mut tx,
+        &owner,
+        id,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 9, 3).context("date")?,
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: Vec::new(),
+            note: None,
+            sensitivity: Vec::new(),
+        },
+        None,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::new("manual")),
+        "person",
+        "Synthetic: the day was a day late",
+    )
+    .await?;
+    tx.commit().await?;
+    let plan = preview(&a, csv).await?;
+    assert_eq!(actions(&plan), vec!["conflict"], "{plan}");
+    assert_eq!(plan["rows"][0]["existing_id"], json!(moved.id.to_string()), "{plan}");
+    // control: a file with one more line adds that line's day
+    let plan = preview(&a, "date,flow\n2026-09-02,light\n2026-09-10,heavy\n").await?;
+    assert_eq!(
+        actions(&plan),
+        vec!["new", "new"],
+        "another file is another file: {plan}"
+    );
     Ok(())
 }
 
