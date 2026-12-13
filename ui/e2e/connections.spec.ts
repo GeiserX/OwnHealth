@@ -266,8 +266,20 @@ for (const lang of ['en', 'es'] as const) {
 		);
 		await expect(card).not.toContainText(lang === 'en' ? 'Nothing syncs' : 'No se sincroniza nada');
 		await expect(card.getByRole('button')).toHaveCount(0);
-		// the later spec files share this database
-		if (lang === 'es') sql(`delete from source where id = '${ow}'`);
+		if (lang === 'es') {
+			// The remaining vendors failed too. Both the ended connection and the error fit on a phone.
+			sql(`update source set last_error_at = now(), last_error = 'ow_http: Open Wearables HTTP 503', consecutive_failures = 1 where id = '${ow}'`);
+			sql(`update source_run set status = 'error', error = 'ow_http: Open Wearables HTTP 503' where source_id = '${ow}'`);
+			await page.setViewportSize({ width: 360, height: 800 });
+			await page.reload();
+			await expect(card).toContainText('Oura, WHOOP');
+			await expect(card).toContainText('La última sincronización de los demás proveedores también falló.');
+			await expect(card.locator('.err')).toContainText('503');
+			await expect(card).not.toContainText('Los demás proveedores se siguen sincronizando.');
+			expect(await card.evaluate((el) => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+			// The later spec files share this database.
+			sql(`delete from source where id = '${ow}'`);
+		}
 		expect(errors).toEqual([]);
 	});
 }
