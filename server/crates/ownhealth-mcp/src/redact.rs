@@ -217,15 +217,22 @@ pub fn scrub(text: &str, names: &[String]) -> String {
         text = re.replace_all(&text, format!("[{label}]").as_str()).into_owned();
         if *label == "nhs" {
             // phone runs after nhs in Python's detector order: 9+ digits, so dates and lab values stay;
-            // skip matches contained inside a UUID so embedded IDs and links survive scrubbing
+            // match only the text between UUIDs, so an embedded ID or link stays whole and a phone
+            // right next to one is still caught on its own
             let uuids: Vec<(usize, usize)> = PATTERNS
                 .as_ref()
                 .map(|p| p.uuid.find_iter(&text).map(|m| (m.start(), m.end())).collect())
                 .unwrap_or_default();
-            let ranges: Vec<(usize, usize)> = phone_matches(&text)
-                .into_iter()
-                .filter(|&(s, e)| !uuids.iter().any(|&(us, ue)| us <= s && e <= ue))
-                .collect();
+            let mut ranges = Vec::new();
+            let mut from = 0;
+            for (us, ue) in uuids.into_iter().chain([(text.len(), text.len())]) {
+                ranges.extend(
+                    phone_matches(&text[from..us])
+                        .into_iter()
+                        .map(|(s, e)| (from + s, from + e)),
+                );
+                from = ue;
+            }
             text = replace_ranges(&text, &ranges, |m| {
                 if m.chars().filter(|c| is_digit(*c)).count() >= 9 {
                     "[phone]".into()
@@ -763,6 +770,15 @@ mod tests {
         assert_eq!(
             scrub(text, &[]),
             "review https://example.invalid/import-review?item=20180312-1111-4111-8111-111111111111 or call [phone]"
+        );
+    }
+
+    #[test]
+    fn scrub_keeps_uuid_whole_when_a_phone_follows_it_directly() {
+        let text = "review https://example.invalid/import-review?item=20180312-1111-4111-8111-111111111111 600 123 456";
+        assert_eq!(
+            scrub(text, &[]),
+            "review https://example.invalid/import-review?item=20180312-1111-4111-8111-111111111111 [phone]"
         );
     }
 
