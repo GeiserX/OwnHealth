@@ -22,6 +22,7 @@ use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
     submit_candidate,
 };
+use ownhealth_core::review_locks::DocumentState;
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
 use rust_decimal::Decimal;
@@ -74,7 +75,7 @@ fn normalizer() -> Normalizer {
 // ---------------------------------------------------------------- retract ----
 
 /// `ingest/retract.py retract_document_facts(conn, document_id, reason)`, lane C's.
-pub use ownhealth_ingest_structured::retract::retract_document_facts;
+pub use ownhealth_ingest_structured::retract::retract_locked_document_facts;
 
 // ------------------------------------------------------------------ import ----
 
@@ -92,11 +93,11 @@ struct Doc {
     reviewed_ingest: bool,
 }
 
-async fn lock_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
+async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
     let row = sqlx::query(
         "select id, household_id, profile_id, status, mime, blob_sha256, doc_type, created_at, \
          coalesce(flags->>'encrypted' = 'true', false) as encrypted, \
-         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest from document where id = $1 for update",
+         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest from document where id = $1",
     )
     .bind(document_id)
     .fetch_optional(conn)
@@ -205,6 +206,8 @@ pub async fn import_ocr(
     .await
 }
 
+/// The import in a transaction of its own: a savepoint under the job's transaction, a transaction under
+/// a bare connection (tests, tools). Its locks hold until its writes are done either way.
 async fn import_inner(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -213,8 +216,31 @@ async fn import_inner(
     opts: ImportOptions,
     ocr_in: Option<&OcrPages>,
 ) -> Result<ImportSummary> {
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_locked(&mut tx, blobs, document_id, force, opts, ocr_in).await {
+        Ok(summary) => {
+            tx.commit().await?;
+            Ok(summary)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_locked(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    force: bool,
+    opts: ImportOptions,
+    ocr_in: Option<&OcrPages>,
+) -> Result<ImportSummary> {
     let threshold = opts.threshold.max(MIN_THRESHOLD);
-    let doc = lock_document(&mut *conn, document_id)
+    ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await?;
+    let doc = get_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
     let mut summary = ImportSummary::new(document_id.to_string());
@@ -1243,28 +1269,14 @@ pub(crate) async fn accept_amended(
     Ok(vec![committed.id])
 }
 
-/// The destination of a document identity approval, shared with its authorization check.
-pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Result<Option<Uuid>> {
-    let edited = edits
-        .and_then(|e| e.get("profile_id"))
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| Error::Invalid("edits.profile_id must be a string".into()))
-        })
-        .transpose()?;
-    Ok(edited
-        .filter(|s| !s.is_empty())
-        .or_else(|| item.payload["suggested_profile_id"].as_str())
-        .and_then(|s| Uuid::parse_str(s).ok()))
-}
+pub use ownhealth_core::review::identity_destination;
 
 /// Accepting the suggestion moves the document to the profile named on its pages and re-imports it.
 pub(crate) async fn accept_identity(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     item: &ReviewItem,
+    locked: Option<&DocumentState>,
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
@@ -1273,7 +1285,8 @@ pub(crate) async fn accept_identity(
     let document_id = item
         .document_id
         .ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
-    assign_document(conn, blobs, document_id, target, user_id, Some(item.id)).await?;
+    let locked = locked.ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
+    assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id)).await?;
     Ok(Vec::new())
 }
 
@@ -1311,10 +1324,42 @@ pub async fn assign_document(
     user_id: Uuid,
     skip_item: Option<Uuid>,
 ) -> Result<Option<i64>> {
-    // Take the CGM or Garmin export lock before the document row. A caller that locked the row
-    // already holds the export lock, as the assign route does.
-    ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
-    let doc = lock_document(&mut *conn, document_id)
+    // In a transaction of its own: a savepoint under the caller's, a transaction under a bare
+    // connection, so the locks hold until the move's writes are done.
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, document_id, Some(profile_id)).await?;
+    match assign_locked_document(&mut tx, blobs, &locked, document_id, profile_id, user_id, skip_item).await {
+        Ok(moved) => {
+            tx.commit().await?;
+            Ok(moved)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+/// [`assign_document`] for a caller that already locked the move
+/// (`review_locks::lock_document_for_change` or `try_lock_document_change` with `profile_id` as the
+/// destination, or a review decision's move): `locked` is what it holds. The move takes no lock of a
+/// lower step after them; a child that became active since is not in them and stays as it is.
+pub async fn assign_locked_document(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    locked: &DocumentState,
+    document_id: Uuid,
+    profile_id: Uuid,
+    user_id: Uuid,
+    skip_item: Option<Uuid>,
+) -> Result<Option<i64>> {
+    if !locked.is_move_of(document_id, Some(profile_id)) {
+        return Err(Error::Other(anyhow::anyhow!(
+            "the locks passed for moving document {document_id} are not that move's"
+        )));
+    }
+    let doc = get_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
     let target: Option<Uuid> = sqlx::query_scalar("select household_id from profile where id = $1")
@@ -1333,6 +1378,9 @@ pub async fn assign_document(
     if doc.profile_id == Some(profile_id) {
         return Ok(None);
     }
+    // The destination's blob lock, taken with the document's locks before the document row: an
+    // approval of the same bytes holds it while it files them, so it either committed first and this
+    // move sees its document, or waits for this move and finds the moved one.
     let clash: Option<i32> =
         sqlx::query_scalar("select 1 from document where profile_id = $1 and blob_sha256 = $2 and id <> $3")
             .bind(profile_id)
@@ -1369,7 +1417,7 @@ pub async fn assign_document(
         }
     }
     let open: Vec<Uuid> = sqlx::query_scalar(
-        "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2",
+        "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2 order by id",
     )
     .bind(document_id)
     .bind(skip_item)
@@ -1383,14 +1431,15 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
-    retract_document_facts(&mut *conn, document_id, "document moved to another profile").await?;
+    retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", locked).await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
     // the new profile's key must open the files before the re-import reads them
-    ownhealth_core::documents::rekey_document(&mut *conn, blobs, document_id, doc.profile_id, Some(profile_id)).await?;
+    ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))
+        .await?;
     let key = format!("{kind}:{document_id}:{profile_id}");
     // a run of an earlier move to this profile that is still marked running may have read the document
     // before this move (its work commits before it is marked done): one more run is queued after it
