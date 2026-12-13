@@ -60,9 +60,9 @@ type Row = (
     Option<i32>,
     String,
     Option<String>,
-    Option<DateTime<Utc>>,
     DateTime<Utc>,
-    Option<Value>,
+    Option<bool>,
+    Vec<i32>,
     Vec<i32>,
     Option<bool>,
     bool,
@@ -70,28 +70,62 @@ type Row = (
     bool,
 );
 
-const SQL: &str = "\
-with pend as (
-  select document_id, payload->'pages' as pages from review_item
-  where profile_id = $1 and kind = 'pending_document' and status = 'open'),
+/// Rows per page before the token budget cuts it; the cursor resumes after the last row shown.
+const PAGE_ROWS: i64 = 200;
+
+/// The pending pages of every document with an open `pending_document` item, the same rule as
+/// [`crate::gate::page_pending`]: an item with no page list (or not a list) leaves every page
+/// pending, and several items add up.
+pub(crate) const PENDING_PAGES: &str = "\
+  select r.document_id,
+    bool_or(jsonb_typeof(r.payload->'pages') is distinct from 'array') as whole,
+    coalesce(array_agg(distinct p.page::int) filter (where p.page ~ '^[0-9]{1,6}$'), '{}') as pages
+  from review_item r
+  left join lateral jsonb_array_elements_text(
+    case when jsonb_typeof(r.payload->'pages') = 'array' then r.payload->'pages' end) p(page) on true
+  where r.kind = 'pending_document' and r.status = 'open'";
+
+fn sql() -> String {
+    format!(
+        "\
+with pend as ({PENDING_PAGES} and r.profile_id = $1 group by r.document_id),
 rows as (
   select document_id, array_agg(distinct coalesce(payload->>'page_no', payload->'src'->>'page_no')::int) \
     filter (where coalesce(payload->>'page_no', payload->'src'->>'page_no') ~ '^[0-9]+$') as pages
-  from review_item where profile_id = $1 and kind = 'candidate_row' and status = 'open' group by document_id)
-select d.id, d.collected_at, d.doc_type, d.mime, d.pages, d.ocr_state, d.provider_name,
-  (select min(s.received_at) from document_source s where s.document_id = d.id), d.created_at,
-  (select p.pages from pend p where p.document_id = d.id limit 1),
-  coalesce((select r.pages from rows r where r.document_id = d.id), '{}'),
+  from review_item where profile_id = $1 and kind = 'candidate_row' and status = 'open' group by document_id),
+listed as (
+  select d.*, coalesce((select min(s.received_at) from document_source s where s.document_id = d.id), d.created_at) as sort_at
+  from document d
+  where d.profile_id = $1 and d.status = 'active'
+    and ((($2 in ('unparsed', 'any')) and (exists (select 1 from pend p where p.document_id = d.id) or d.ocr_state = 'failed'))
+      or (($2 in ('needs_review', 'any')) and exists (select 1 from rows r where r.document_id = d.id))))
+select d.id, d.collected_at, d.doc_type, d.mime, d.pages, d.ocr_state, d.provider_name, d.sort_at,
+  (select p.whole from pend p where p.document_id = d.id),
+  coalesce((select p.pages from pend p where p.document_id = d.id), '{{}}'),
+  coalesce((select r.pages from rows r where r.document_id = d.id), '{{}}'),
   (select bool_or(g.text_layer_ok) from document_page g where g.document_id = d.id),
   exists (select 1 from pend p where p.document_id = d.id) or d.ocr_state = 'failed',
   exists (select 1 from rows r where r.document_id = d.id),
   coalesce(d.flags ? 'cgm_csv', false)
-from document d
-where d.profile_id = $1 and d.status = 'active'
-  and ((($2 in ('unparsed', 'any')) and (exists (select 1 from pend p where p.document_id = d.id) or d.ocr_state = 'failed'))
-    or (($2 in ('needs_review', 'any')) and exists (select 1 from rows r where r.document_id = d.id)))
-order by coalesce((select min(s.received_at) from document_source s where s.document_id = d.id), d.created_at), d.id
-limit 500";
+from listed d
+where $3::timestamptz is null or (d.sort_at, d.id) > ($3, $4::uuid)
+order by d.sort_at, d.id
+limit $5"
+    )
+}
+
+fn key(row: &Value) -> Value {
+    row["key"].clone()
+}
+
+fn hide_key(mut data: Map<String, Value>) -> Map<String, Value> {
+    if let Some(Value::Array(rows)) = data.get_mut("documents") {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            row.shift_remove("key");
+        }
+    }
+    data
+}
 
 fn kind_guess(doc_type: Option<&str>, mime: &str) -> &'static str {
     match doc_type {
@@ -132,11 +166,31 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
     let pid = call.profile_id()?;
     let perm = call.perm()?.clone();
-    let rows: Vec<Row> = sqlx::query_as(SQL)
+    // A keyset, not an offset: an item closed between two pages must not shift a document out of
+    // sight, and no fixed cap may hide the documents after it.
+    let after = call
+        .inner_cursor
+        .clone()
+        .map(serde_json::from_value::<(DateTime<Utc>, Uuid)>)
+        .transpose()
+        .map_err(|_| {
+            ToolError::fix(
+                "bad_input",
+                "Bad cursor: malformed cursor.",
+                "Repeat the call without cursor.",
+            )
+        })?;
+    let (after_at, after_id) = after.unzip();
+    let mut rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql()))
         .bind(pid)
         .bind(&state)
+        .bind(after_at)
+        .bind(after_id)
+        .bind(PAGE_ROWS + 1)
         .fetch_all(&mut *call.conn)
         .await?;
+    let more = rows.len() as i64 > PAGE_ROWS;
+    rows.truncate(PAGE_ROWS as usize);
     let mut out = Vec::new();
     for (
         id,
@@ -146,8 +200,8 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
         pages,
         ocr_state,
         provider,
-        received,
-        created,
+        sort_at,
+        whole,
         pend_pages,
         row_pages,
         text,
@@ -161,9 +215,9 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
         let provider = issuer.shown(&perm);
         let kind = kind_guess(doc_type.as_deref(), &mime);
         let pages = pages.unwrap_or(if mime.starts_with("image/") { 1 } else { 0 });
-        let mut pending: Vec<i64> = match pend_pages {
-            Some(Value::Array(a)) => a.iter().filter_map(Value::as_i64).collect(),
-            Some(_) => (1..=i64::from(pages)).collect(),
+        let mut pending: Vec<i64> = match whole {
+            Some(true) => (1..=i64::from(pages.max(1))).collect(),
+            Some(false) => pend_pages.iter().map(|p| i64::from(*p)).collect(),
             None if ocr_state == "failed" => (1..=i64::from(pages.max(1))).collect(),
             None => Vec::new(),
         };
@@ -179,10 +233,7 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
         }
         let mut m = Map::new();
         m.insert("doc_id".into(), json!(doc_handle(id, collected)));
-        m.insert(
-            "received_at".into(),
-            json!(crate::envelope::z_time(&received.unwrap_or(created))),
-        );
+        m.insert("received_at".into(), json!(crate::envelope::z_time(&sort_at)));
         m.insert("kind_guess".into(), json!(kind));
         m.insert("pages".into(), json!(pages));
         m.insert("pages_pending".into(), json!(pending));
@@ -193,6 +244,7 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
             "title".into(),
             untrusted(Some(&title(provider, kind, collected)), "pdf_text_layer")?,
         );
+        m.insert("key".into(), json!([sort_at, id]));
         out.push(Value::Object(m));
     }
     let mut data = Map::new();
@@ -200,6 +252,8 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
     data.insert("documents".into(), Value::Array(out));
     let mut a = Answer::new(data);
     a.pageable = Some("documents");
+    a.keyset = Some(super::Keyset { more, key });
+    a.finalize = Some(hide_key);
     a.budget = 2000;
     a.prune = false;
     a.limitations = vec![json!(

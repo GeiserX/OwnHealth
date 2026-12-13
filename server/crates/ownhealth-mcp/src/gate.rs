@@ -510,15 +510,16 @@ pub(crate) fn prune_v2(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut
 
 /// The page still waits for extraction: an open pending_document item lists it (or lists no pages).
 pub async fn page_pending(conn: &mut PgConnection, document_id: Uuid, page_no: i32) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "select exists (select 1 from review_item where document_id = $1 and kind = 'pending_document' \
-         and status = 'open' and (jsonb_typeof(payload->'pages') is distinct from 'array' \
-         or payload->'pages' @> to_jsonb($2::int)))",
-    )
-    .bind(document_id)
-    .bind(page_no)
-    .fetch_one(conn)
-    .await?)
+    let sql = format!(
+        "select coalesce(bool_or(whole or $2 = any(pages)), false) from ({} and r.document_id = $1 \
+         group by r.document_id) pend",
+        crate::tools::pending::PENDING_PAGES
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(document_id)
+        .bind(page_no)
+        .fetch_one(conn)
+        .await?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
