@@ -48,8 +48,13 @@ pub enum Conflict {
     Adopt,
 }
 
+/// The reason code of a value no body or device could produce, in import summaries and run outcomes.
+pub const INVALID_VALUE: &str = "invalid_value";
+
 /// What a write did. `seen` counts distinct samples after merging repeats inside the batch;
 /// `rejected` counts samples no body or device could produce (`wearables::plausible`), never stored.
+/// A parser that rejects values itself adds them to `rejected` too ([`Written::reject`]), so every
+/// impossible value reaches the summary through this one counter ([`Written::left_out`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Written {
     pub seen: i64,
@@ -62,6 +67,27 @@ impl Written {
     /// Samples that were already stored (refreshed or not).
     pub fn duplicate(&self) -> i64 {
         self.seen - self.new
+    }
+
+    /// Count `n` values the parser rejected before the write as rejected by it.
+    pub fn reject(&mut self, n: i64) {
+        self.rejected += n;
+    }
+
+    /// What the write left out, by reason, for an import summary: `duplicate` (already stored) and
+    /// [`INVALID_VALUE`], each only when there are any. Their sum is the summary's skip count.
+    pub fn left_out(&self) -> impl Iterator<Item = (&'static str, i64)> + use<> {
+        [("duplicate", self.duplicate()), (INVALID_VALUE, self.rejected)]
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+    }
+
+    /// Add the rejected values to a run's skipped counts, under [`INVALID_VALUE`] (a run counts its
+    /// duplicates apart).
+    pub fn count_rejected(&self, skipped: &mut BTreeMap<String, i64>) {
+        if self.rejected > 0 {
+            *skipped.entry(INVALID_VALUE.into()).or_default() += self.rejected;
+        }
     }
 
     /// Add another batch's counts (`insert` per batch, then one `rebuild`).

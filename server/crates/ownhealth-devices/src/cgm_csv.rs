@@ -1166,9 +1166,7 @@ async fn import_locked(
         )
         .await?;
     }
-    if w.duplicate() > 0 {
-        reasons.insert("duplicate", w.duplicate());
-    }
+    reasons.extend(w.left_out());
     let mut summary = ImportSummary::new(document_id.to_string());
     summary.accepted = w.new;
     summary.skipped = reasons.values().sum();

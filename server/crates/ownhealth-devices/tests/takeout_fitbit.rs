@@ -530,6 +530,20 @@ async fn interval_steps_are_kept_by_minute_and_count_once_on_their_local_day() -
 }
 
 #[tokio::test]
+async fn an_impossible_step_count_beside_a_valid_one_is_counted_and_reported() -> R {
+    let env = Env::new().await?;
+    // a valid 40 and an impossible -1 at separate times of one member: the 40 is imported, the -1 is
+    // reported as an invalid value, and the member is not listed as left out
+    let steps = r#"[{"dateTime":"07/04/24 08:00:00","value":"40"},{"dateTime":"07/04/24 08:01:00","value":"-1"}]"#;
+    let members = [("Takeout/Fitbit/Global Export Data/steps-2024-07-04.json", steps)];
+    let (state, error, result) = upload(&env, &members).await?;
+    assert_eq!(state, "done", "{error}");
+    assert_eq!(result["skipped"], serde_json::json!(1), "{result}");
+    assert_eq!(result["reasons"], serde_json::json!({"invalid_value": 1}), "{result}");
+    assert_readings(&env, result, &[("steps", 40.0, "2024-07-04T08:00:00Z", 0)]).await
+}
+
+#[tokio::test]
 async fn finder_twins_of_a_zip_made_on_a_mac_are_ignored() -> R {
     let env = Env::new().await?;
     let member = "Takeout/Fitbit/Global Export Data/heart_rate-2024-07-04.json";

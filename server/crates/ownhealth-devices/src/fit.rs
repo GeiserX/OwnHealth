@@ -1061,7 +1061,7 @@ async fn import_read(
     let started = first(false).or_else(|| first(true));
     let mut touched = store::Touched::default();
     let mut new: BTreeMap<&'static str, i64> = BTreeMap::new();
-    let mut duplicate = 0i64;
+    let mut written = store::Written::default();
     for metric in ["hr", "distance", "active_energy"] {
         let batch = by_metric.remove(metric).unwrap_or_default();
         let w = store::insert(
@@ -1074,11 +1074,11 @@ async fn import_read(
         )
         .await?;
         new.insert(metric, w.new);
-        duplicate += w.duplicate();
+        written.add(w);
     }
     store::rebuild(&mut *conn, profile.id, touched).await?;
-    if duplicate > 0 {
-        *reasons.entry("duplicate").or_default() += duplicate;
+    for (reason, n) in written.left_out() {
+        *reasons.entry(reason).or_default() += n;
     }
     let count = |m: &str| held.get(m).copied().unwrap_or_default();
     let holds = json!({

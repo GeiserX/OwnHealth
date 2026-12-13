@@ -384,13 +384,12 @@ pub async fn import_gadgetbridge(
     store::rebuild(&mut *conn, profile.id, touched).await?;
     let mut summary = ImportSummary::new(document_id.to_string());
     summary.accepted = w.new;
-    summary.skipped = w.duplicate() + unknown_device + bad_time;
-    for (reason, n) in [
-        ("duplicate", w.duplicate()),
-        ("unknown_device", unknown_device),
-        ("bad_time", bad_time),
-    ] {
+    for (reason, n) in w
+        .left_out()
+        .chain([("unknown_device", unknown_device), ("bad_time", bad_time)])
+    {
         if n > 0 {
+            summary.skipped += n;
             summary.reasons.insert(reason.into(), n);
         }
     }

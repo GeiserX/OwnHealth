@@ -78,8 +78,22 @@ enum Metric {
     Steps,
 }
 
+/// Why a row with a readable time is not a reading.
+enum NotReading {
+    /// Before 2000 or more than a day ahead.
+    Time,
+    /// A value no body or device could produce: counted as an invalid value.
+    Value,
+}
+
 impl Metric {
-    fn sample(self, t: DateTime<Utc>, tz: i16, v: f64, latest: DateTime<Utc>) -> Option<Sample> {
+    fn sample(
+        self,
+        t: DateTime<Utc>,
+        tz: i16,
+        v: f64,
+        latest: DateTime<Utc>,
+    ) -> std::result::Result<Sample, NotReading> {
         let (metric, bounds) = match self {
             Self::HeartRate => ("hr", 25.0..=250.0),
             Self::Resting => ("hr_resting", 25.0..=250.0),
@@ -87,9 +101,15 @@ impl Metric {
             Self::Spo2 => ("spo2", 1.0..=100.0),
             Self::Steps => ("steps", 0.0..=100_000.0),
         };
+        if t > latest || t.date_naive().year() < 2000 {
+            return Err(NotReading::Time);
+        }
         // a step count is whole: 12.5 steps is not a reading
         let whole = !matches!(self, Self::Steps) || v.fract() == 0.0;
-        (t <= latest && t.date_naive().year() >= 2000 && bounds.contains(&v) && whole).then_some(Sample {
+        if !bounds.contains(&v) || !whole {
+            return Err(NotReading::Value);
+        }
+        Ok(Sample {
             metric,
             t,
             t_end: None,
@@ -573,6 +593,7 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
         let mut member_minutes = BTreeMap::<i64, HeartRateMinute>::new();
         let mut member_points = BTreeMap::new();
         let mut left_out = 0;
+        let mut rejected = 0;
         let mut over_limit = false;
         let member = imported.len();
         let push = |raw: Option<&str>, value: Option<f64>| {
@@ -587,14 +608,18 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
                 left_out += 1;
                 return Ok(());
             };
-            if let Some(sample) = kind.metric.sample(t, offset, v, latest) {
-                if heart_rate {
-                    let minute = t.timestamp().div_euclid(60);
-                    member_minutes.entry(minute).or_default().add_sample(sample, member);
-                } else {
-                    member_points.insert(t, sample);
+            match kind.metric.sample(t, offset, v, latest) {
+                Ok(sample) => {
+                    if heart_rate {
+                        let minute = t.timestamp().div_euclid(60);
+                        member_minutes.entry(minute).or_default().add_sample(sample, member);
+                    } else {
+                        member_points.insert(t, sample);
+                    }
+                    over_limit = member_minutes.len() + member_points.len() > MAX_READINGS;
                 }
-                over_limit = member_minutes.len() + member_points.len() > MAX_READINGS;
+                Err(NotReading::Value) => rejected += 1,
+                Err(NotReading::Time) => {}
             }
             Ok(())
         };
@@ -622,6 +647,7 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
             return Err(refuse(LIMIT));
         }
         report.rows_left_out += left_out;
+        report.values_rejected += rejected;
         if member_minutes.is_empty() && member_points.is_empty() {
             report.omit(name, "no_readings");
             continue;

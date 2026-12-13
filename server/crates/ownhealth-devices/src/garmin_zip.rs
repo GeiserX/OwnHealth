@@ -138,7 +138,13 @@ pub(crate) struct Report {
     readings: Vec<Readings>,
     /// Rows of a read file whose time could not be read or placed (Fitbit Takeout).
     pub(crate) rows_left_out: usize,
+    /// Rows of a read file whose value no body or device could produce (Fitbit Takeout): reported as
+    /// [`store::INVALID_VALUE`] in the import summary.
+    pub(crate) values_rejected: i64,
 }
+
+/// The key of [`Report::values_rejected`] in an archive's details, which an import again reads back.
+pub(crate) const VALUES_REJECTED: &str = "values_rejected";
 
 impl Report {
     /// The details of an archive whose files hold rows of readings (Fitbit Takeout).
@@ -147,6 +153,7 @@ impl Report {
             "files_imported": self.files_imported,
             "not_imported": self.not_imported,
             "rows_left_out": self.rows_left_out,
+            "values_rejected": self.values_rejected,
         });
         self.count_unlisted(&mut details);
         details
@@ -832,10 +839,12 @@ async fn write(
     .bind(export.flag)
     .execute(&mut *conn)
     .await?;
+    // values the archive's own parser rejected (Fitbit Takeout) count with those the store rejected
+    written.reject(details[VALUES_REJECTED].as_i64().unwrap_or_default());
     summary.accepted = written.new;
-    summary.skipped = written.duplicate();
-    if summary.skipped > 0 {
-        summary.reasons.insert("duplicate".into(), summary.skipped);
+    for (reason, n) in written.left_out() {
+        summary.skipped += n;
+        summary.reasons.insert(reason.into(), n);
     }
     // the summary marks the document imported: a retraction of another export clears it to run again
     mark_imported(conn, doc, &summary, None).await?;

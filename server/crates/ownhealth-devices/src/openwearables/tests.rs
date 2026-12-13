@@ -1091,6 +1091,31 @@ async fn an_impossible_value_is_counted_and_never_averaged() -> anyhow::Result<(
     Ok(())
 }
 
+/// Polar reports a recent sync, but every Polar reading it sends is impossible (an SpO2 of 150 %): a
+/// rejected reading is data that does not arrive, so Polar's clock for rows that do not read starts,
+/// and the value is still counted as invalid.
+#[tokio::test]
+async fn impossible_readings_alone_start_the_unusable_data_clock() -> anyhow::Result<()> {
+    let env = Env::new().await?;
+    gaps::register();
+    let id = env.seed_source().await?;
+    let t = env.fake().t;
+    {
+        let mut fake = env.fake();
+        fake.connections = json!([["polar", "active", Utc::now()]]);
+        fake.rows = vec![sample("raw", "polar", "oxygen_saturation", 150., "%", t)];
+        fake.scores.clear();
+    }
+    let before = Utc::now();
+    let out = poll(&env.ctx, &env.base, id).await?;
+    assert_eq!(out.skipped.get("invalid_value"), Some(&1), "{out:?}");
+    assert!(
+        unreadable_since(&env, id, "polar").await? >= Some(before),
+        "impossible readings started no clock: {out:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_vendor_score_can_return_to_a_previous_value() -> anyhow::Result<()> {
     let env = Env::new().await?;
