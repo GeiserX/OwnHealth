@@ -409,7 +409,7 @@ pub async fn export_profile<W: Write + Seek>(
                 );
             }
             format!(
-                "select id::text, {row}, status, src_id, null::jsonb, null::uuid, null::jsonb from {} t where profile_id = $1 order by id",
+                "select id::text, {row}, status, src_id, null::jsonb, null::uuid, null::jsonb, null::jsonb from {} t where profile_id = $1 order by id",
                 quote(table)
             )
         } else if table == family::TABLE {
