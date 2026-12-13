@@ -256,7 +256,10 @@ mod tests {
     fn a_shared_relatives_restriction_is_neither_a_label_nor_unknown() {
         let mut res = json!({"resourceType": "FamilyMemberHistory"});
         crate::family::mark_restricted(&mut res);
-        assert!(crate::family::restricted(&res), "positive control: the restriction is there");
+        assert!(
+            crate::family::restricted(&res),
+            "positive control: the restriction is there"
+        );
         assert_eq!(exported_sensitivity(&res), (vec![], vec![]));
     }
 
