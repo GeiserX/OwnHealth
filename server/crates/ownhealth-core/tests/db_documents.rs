@@ -148,12 +148,17 @@ async fn concurrent_uploads_of_the_same_bytes_return_one_document() -> R {
 }
 
 /// Removes `profile`'s upload of `sha` in a transaction of its own, as an importer does once it released it.
-async fn remove_released_upload(c: &mut sqlx::PgConnection, blobs: &BlobStore, profile: uuid::Uuid, sha: &str) -> R {
+async fn remove_released_upload(
+    c: &mut sqlx::PgConnection,
+    blobs: &BlobStore,
+    profile: uuid::Uuid,
+    sha: &str,
+) -> anyhow::Result<ownhealth_core::blobs::Removed> {
     use sqlx::Connection;
     let mut tx = c.begin().await?;
-    ownhealth_core::blobs::remove_unheld_upload(&mut tx, blobs, profile, sha).await?;
+    let removed = ownhealth_core::blobs::remove_unheld_upload(&mut tx, blobs, profile, sha).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(removed)
 }
 
 /// Removing a released upload waits for an upload of the same bytes that holds the profile's blob
@@ -269,10 +274,16 @@ async fn a_removal_waits_for_the_arrival_of_a_structured_file() -> R {
     };
     let (removed, waited) = tokio::join!(removal, commit);
     let waited = waited?;
-    removed?;
+    let removed = removed?;
+    assert!(waited, "the removal never waited for the arrival's claim ({arrived:?})");
+    assert_eq!(
+        removed,
+        ownhealth_core::blobs::Removed::Done(false),
+        "the removal did not run to its end after the wait"
+    );
     assert!(
         blobs.exists(BlobOwner::Profile(alex), &sha),
-        "the removal deleted the file of an arrival it did not wait for ({arrived:?}, waited: {waited})"
+        "the removal deleted the file of an arrival it waited for ({arrived:?})"
     );
     Ok(())
 }
@@ -308,11 +319,17 @@ async fn a_removal_waits_between_an_inbox_write_and_its_arrival() -> R {
     };
     let (removed, filed) = tokio::join!(removal, filing);
     let (waited, arrived) = filed?;
-    removed?;
+    let removed = removed?;
     let arrived = arrived.map_err(|e| anyhow::anyhow!("the arrival lost its file (waited: {waited}): {e}"))?;
+    assert!(waited, "the removal never waited for the inbox's claim ({arrived:?})");
+    assert_eq!(
+        removed,
+        ownhealth_core::blobs::Removed::Done(false),
+        "the removal did not run to its end after the wait"
+    );
     assert!(
         blobs.exists(BlobOwner::Profile(alex), &sha),
-        "the removal deleted the file an inbox had written ({arrived:?}, waited: {waited})"
+        "the removal deleted the file an inbox had written ({arrived:?})"
     );
     Ok(())
 }

@@ -549,13 +549,13 @@ mod mapped {
             ]),
             "{v}"
         );
-        // no row names the received files while the person decides: each waits under a removal queued for
-        // after the round trip, so a link left unanswered leaves nothing behind
+        // no row names the received files while the person decides: each waits under a hold that ends
+        // after the round trip and then removes it, so a link left unanswered leaves nothing behind
         let kept: Vec<(String, bool)> = sqlx::query_as(
-            "select payload->>'blob', run_after > clock_timestamp() + interval '12 hours' from job \
-             where kind = $1 and payload->>'profile_id' = $2 order by 1",
+            "select payload->>'blob_sha256', run_after > clock_timestamp() + interval '12 hours' from job \
+             where kind = $1 and payload->>'profile_id' = $2 and state = 'queued' order by 1",
         )
-        .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+        .bind(ownhealth_core::blobs::HOLD_JOB)
         .bind(a.family.profile("alex").to_string())
         .fetch_all(&a.rt.pool)
         .await?;

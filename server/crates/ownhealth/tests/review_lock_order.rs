@@ -723,8 +723,22 @@ async fn review_lock_order_upload_removal_never_waits_for_a_backup() -> Result<(
         remove_unheld_upload(&mut tx, &f.jobs.blobs, profile, &sha),
     )
     .await;
+    // While the backup and the removal's transaction are both still open, another transaction claims the
+    // same copies without waiting: a removal that kept its file claims after it answered would refuse it.
+    let mut free = true;
+    for owner in [BlobOwner::Profile(profile), BlobOwner::Reference] {
+        let mut probe = f.db.pool.begin().await?;
+        free &= ownhealth_core::blobs::try_claim_writes(&mut probe, owner, std::slice::from_ref(&sha))
+            .await?
+            .is_some();
+        probe.rollback().await?;
+    }
     tx.rollback().await?;
     end_copy(&mut backup).await?;
+    assert!(
+        free,
+        "the removal kept the file's claims after it found the backup copying"
+    );
     let removed = removed.context("the removal waited for the backup")??;
     assert_eq!(
         removed,

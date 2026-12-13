@@ -21,7 +21,6 @@
 //! ([`jobs`]).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -76,16 +75,11 @@ async fn transfer_review(
     ))
 }
 
-/// A spooled upload part, removed from disk when dropped.
+/// A spooled upload part: a locked file of the store's tmp folder, so the spool sweep leaves it alone
+/// while the upload waits, removed from disk when dropped.
 struct Spool {
     filename: String,
-    path: PathBuf,
-}
-
-impl Drop for Spool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    tmp: ownhealth_core::blobs::TmpFile,
 }
 
 fn bad_body() -> Fail {
@@ -113,9 +107,9 @@ async fn read_capped(field: &mut axum::extract::multipart::Field<'_>) -> R<Vec<u
     Ok(buf)
 }
 
-async fn spool(field: &mut axum::extract::multipart::Field<'_>, path: &std::path::Path) -> R<()> {
-    // the upload is plaintext until the store takes it: readable by this user only
-    let mut out = ownhealth_core::blobs::create_spool(path).await.map_err(Error::from)?;
+async fn spool(field: &mut axum::extract::multipart::Field<'_>, tmp: &ownhealth_core::blobs::TmpFile) -> R<()> {
+    // the upload is plaintext until the store takes it: readable by this user only (TmpFile)
+    let mut out = tokio::fs::File::from_std(tmp.file().try_clone().map_err(Error::from)?);
     while let Some(chunk) = field.chunk().await.map_err(|_| bad_body())? {
         out.write_all(&chunk).await.map_err(Error::from)?;
     }
@@ -160,12 +154,10 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                         .blobs
                         .staging_path(&format!("upload-{}", ids::token_hex(16)))
                         .map_err(Error::from)?;
-                    // the Spool owns the file before it exists, so a failed read still removes it
-                    files.push(Spool {
-                        filename,
-                        path: path.clone(),
-                    });
-                    spool(&mut field, &path).await?;
+                    // the Spool owns the file from its creation, so a failed read still removes it
+                    let tmp = ownhealth_core::blobs::TmpFile::create(path).map_err(Error::from)?;
+                    spool(&mut field, &tmp).await?;
+                    files.push(Spool { filename, tmp });
                 }
                 _ if !is_file => {
                     read_capped(&mut field).await?;
@@ -185,11 +177,17 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let profile = profile.unwrap_or_default();
 
     use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
+    // A caller who may not import here hears that first, whatever the files hold: the same check as the
+    // filing transaction below, which makes it again, in a connection that holds no lock.
+    {
+        let mut conn = rt.pool.acquire().await?;
+        caller.require(&mut conn, &profile, None, Some("import")).await?;
+    }
     // Read the files before any lock, once for every attempt below, from the spooled bytes the attempts
     // land.
     let mut kinds = Vec::with_capacity(files.len());
     for f in &files {
-        kinds.push(ownhealth_core::documents::classify_spooled(&f.filename, &f.path).await?);
+        kinds.push(ownhealth_core::documents::classify_spooled(&f.filename, f.tmp.path()).await?);
     }
     // A batch with a file no importer takes is refused before it stores anything or waits for any lock.
     if let Err(Error::Upload(m)) =
@@ -209,12 +207,13 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     // upload, then sees its rows. An attempt whose studies moved to a profile it did not lock rolls back
     // whole, claim and files' rows with it, and the next one lands the files again.
     //
-    // The files land before the transaction that names them commits. When it does not (a file of the
-    // upload refused, the linked studies changing on every attempt, a failed commit), no row names them:
-    // their removal is queued after the rollback (`blobs::queue_uncommitted`), which keeps a copy another
-    // row holds.
-    let mut landing: Option<(Uuid, Uuid, Vec<String>)> = None;
-    let answer = async {
+    // The files land before the transaction that names them commits, under a hold committed before they
+    // land (`blobs::hold_request_files`), which that transaction ends (`blobs::land_held`). When it does
+    // not commit (a file of the upload refused, the linked studies changing on every attempt, a failed
+    // commit, a caller gone while the files land), the hold stays and removes them at its time, keeping a
+    // copy another row holds by then.
+    async {
+        let mut hold: Option<ownhealth_core::blobs::Hold> = None;
         let mut done = None;
         for _ in 0..MAX_REASSIGN_RETRIES {
             let mut tx = rt.pool.begin().await?;
@@ -225,7 +224,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             let mut staged = Vec::with_capacity(files.len());
             for f in &files {
                 let blobs = rt.blobs.clone();
-                let path = f.path.clone();
+                let path = f.tmp.path().to_path_buf();
                 let one = tokio::task::spawn_blocking(move || blobs.stage(owner, std::fs::File::open(&path)?))
                     .await
                     .map_err(|e| Error::Other(e.into()))?
@@ -234,11 +233,23 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             }
             let hashes: Vec<String> = staged.iter().map(|one| one.sha256().to_string()).collect();
             let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
+            // the hold of an earlier attempt covers the same files unless the profile changed
+            let held = match hold.take() {
+                Some(h) if hashes.iter().all(|sha| h.covers(owner, sha)) => h,
+                _ => {
+                    let mut c = rt.pool.acquire().await?;
+                    ownhealth_core::blobs::hold_request_files(
+                        &mut c,
+                        perm.profile.household_id,
+                        perm.profile.id,
+                        &hashes,
+                    )
+                    .await?
+                }
+            };
             let (locked, claim) = lock_upload_profiles(&mut tx, perm.profile.id, &hashes).await?;
-            // from here on the files may be on disk: a rollback below queues their removal
-            let shas = hashes.iter().map(|sha| (*sha).to_string()).collect();
-            landing = Some((perm.profile.household_id, perm.profile.id, shas));
-            let landed = ownhealth_core::blobs::land_all(claim, staged).await?;
+            let landed = ownhealth_core::blobs::land_held(&mut tx, claim, &held, staged).await?;
+            hold = Some(held);
             let stored: Vec<StoredFile> = files
                 .iter()
                 .zip(landed)
@@ -313,13 +324,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         tx.commit().await?;
         Ok::<_, Fail>(Json(result))
     }
-    .await;
-    if answer.is_err()
-        && let Some((household, profile, shas)) = &landing
-    {
-        ownhealth_core::blobs::queue_uncommitted(&rt.pool, *household, *profile, shas).await;
-    }
-    answer
+    .await
 }
 
 /// A job's filename, error and result, left out of what the caller is shown.

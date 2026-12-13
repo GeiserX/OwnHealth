@@ -413,24 +413,6 @@ fn routed(route: &Route, url: &str) -> (String, Egress) {
     )
 }
 
-/// Store `bytes` as a blob of `profile`. Sealing and syncing a file of up to [`MAX_BYTES`] runs on
-/// the blocking pool, off the async workers.
-async fn put_blocking(blobs: &BlobStore, profile: Uuid, bytes: Vec<u8>) -> std::result::Result<String, Error> {
-    let blobs = blobs.clone();
-    tokio::task::spawn_blocking(move || {
-        blobs.write_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed(
-                "a Smart Health Link's encrypted files, kept across its approval round trip: no row names them",
-            ),
-            BlobOwner::Profile(profile),
-            &bytes,
-        )
-    })
-    .await
-    .map_err(|e| Error::Other(e.into()))?
-    .map_err(|e| Error::Other(e.into()))
-}
-
 /// A file of the link as it arrived, not stored yet: its bytes and the content type the manifest
 /// gave it (empty for a `U` link). Its Debug shows only the size.
 #[derive(Clone, PartialEq, Eq)]
@@ -448,39 +430,62 @@ impl std::fmt::Debug for Fetched {
     }
 }
 
-/// Store each fetched file as a blob of `profile` (bytes first), before anything decrypts it. The
-/// route calls this right after it checked again that the person may import for `profile`.
-pub async fn keep_all(blobs: &BlobStore, profile: Uuid, files: Vec<Fetched>) -> std::result::Result<Vec<Held>, Error> {
-    let mut held = Vec::with_capacity(files.len());
-    for f in files {
-        let sha = put_blocking(blobs, profile, f.bytes).await?;
-        held.push(Held {
-            sha,
-            content_type: base_type(&f.content_type),
-        });
-    }
-    Ok(held)
-}
-
 /// How many hours the files a link brought wait for the person's answer about its issuers before their
-/// removal runs ([`expire_kept`]).
+/// removal runs ([`keep_all`]).
 pub const KEPT_HOURS: i64 = 24;
 
-/// Queue the removal of the files [`keep_all`] stored for `profile`, to run once the round trip with the
-/// person is over ([`KEPT_HOURS`]): no row names them, so a link left unanswered would keep them until
-/// the profile goes. The removal reads the holders first, so a copy a row names by then stays. Call it
-/// right after [`keep_all`], in a transaction of its own.
-pub async fn expire_kept(
-    conn: &mut sqlx::PgConnection,
+/// Store each fetched file as a blob of `profile` (bytes first), before anything decrypts it. The
+/// route calls this right after it checked again that the person may import for `profile`.
+///
+/// No row names the files until the person answers about the link's issuers, so each receipt holds
+/// them for [`KEPT_HOURS`] (`blobs::hold_files`), committed before any of them lands: a removal of the
+/// same file meanwhile keeps it, and a later receipt of the same file holds it for its own window. At
+/// the end of its window the hold removes what no row names by then. The files then land under their
+/// write claim, in a transaction of their own. Both run on `conn` (savepoints when it is in a
+/// transaction).
+pub async fn keep_all(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
     household: Uuid,
     profile: Uuid,
-    held: &[Held],
-) -> std::result::Result<(), Error> {
-    let at = chrono::Utc::now() + chrono::Duration::hours(KEPT_HOURS);
-    for file in held {
-        ownhealth_core::blobs::queue_removal_at(conn, household, profile, &file.sha, at).await?;
+    files: Vec<Fetched>,
+) -> std::result::Result<Vec<Held>, Error> {
+    use sqlx::Connection;
+    if files.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    let owner = BlobOwner::Profile(profile);
+    let shas: Vec<String> = files
+        .iter()
+        .map(|f| ownhealth_core::blobs::sha256_of(&f.bytes))
+        .collect();
+    let refs: Vec<&str> = shas.iter().map(String::as_str).collect();
+    let until = Utc::now() + chrono::Duration::hours(KEPT_HOURS);
+    // the hold is the approval window, never ended early: it ends on its own at `until`
+    let _window = ownhealth_core::blobs::hold_files(&mut *conn, household, profile, &refs, until).await?;
+    let mut tx = conn.begin().await?;
+    let pairs: Vec<(BlobOwner, &str)> = refs.iter().map(|sha| (owner, *sha)).collect();
+    let claim = ownhealth_core::blobs::claim_writes(&mut tx, &pairs, ownhealth_core::blobs::ClaimMode::Write).await?;
+    let held: Vec<Held> = files
+        .iter()
+        .zip(&shas)
+        .map(|(f, sha)| Held {
+            sha: sha.clone(),
+            content_type: base_type(&f.content_type),
+        })
+        .collect();
+    // sealing and syncing files of up to MAX_BYTES each runs on the blocking pool, off the async workers
+    let store = blobs.clone();
+    tokio::task::spawn_blocking(move || -> std::result::Result<(), Error> {
+        for f in files {
+            store.write_bytes(&claim, owner, &f.bytes)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| Error::Other(e.into()))??;
+    tx.commit().await?;
+    Ok(held)
 }
 
 /// Fetch the link's files for `profile` and store each as a blob before anything decrypts it
@@ -488,24 +493,38 @@ pub async fn expire_kept(
 pub async fn fetch(
     link: &Link,
     passcode: Option<&str>,
-    blobs: &BlobStore,
-    profile: Uuid,
+    store: Keep<'_>,
     route: &Route,
 ) -> std::result::Result<std::result::Result<Vec<Held>, Refusal>, Error> {
-    fetch_within(link, passcode, blobs, profile, route, FETCH_LIMIT).await
+    fetch_within(link, passcode, store, route, FETCH_LIMIT).await
+}
+
+/// Where [`fetch`] keeps a link's files ([`keep_all`]): the connection its hold and its write claim
+/// run on, the store, and the profile and its household.
+pub struct Keep<'a> {
+    pub conn: &'a mut PgConnection,
+    pub blobs: &'a BlobStore,
+    pub household: Uuid,
+    pub profile: Uuid,
 }
 
 /// [`fetch`] with the limit on the whole fetch given (a test uses a short one).
 pub async fn fetch_within(
     link: &Link,
     passcode: Option<&str>,
-    blobs: &BlobStore,
-    profile: Uuid,
+    store: Keep<'_>,
     route: &Route,
     limit: Duration,
 ) -> std::result::Result<std::result::Result<Vec<Held>, Refusal>, Error> {
     match download_within(link, passcode, route, limit).await {
-        Ok(files) => Ok(Ok(keep_all(blobs, profile, files).await?)),
+        Ok(files) => Ok(Ok(keep_all(
+            store.conn,
+            store.blobs,
+            store.household,
+            store.profile,
+            files,
+        )
+        .await?)),
         Err(r) => Ok(Err(r)),
     }
 }

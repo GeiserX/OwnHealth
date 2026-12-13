@@ -703,6 +703,30 @@ async fn arrive_locked(
     Ok(())
 }
 
+/// Why an attachment is not imported, or None when it is: the one rule [`import_parts`] files by and
+/// the export discovery before the claims reads by.
+fn skipped(part: &Part) -> Option<&'static str> {
+    if part.nested_message {
+        Some("attached_message")
+    } else if part.inline_image {
+        Some("inline_image")
+    } else if part.size > MAX_ATTACHMENT_BYTES || part.bytes.len() > MAX_ATTACHMENT_BYTES {
+        Some("too_large")
+    } else if !(part.mime.starts_with("image/") || ALLOWED_TYPES.contains(&part.mime.as_str())) {
+        Some("unsupported_type")
+    } else {
+        None
+    }
+}
+
+/// The attachments [`import_parts`] files: the first [`MAX_ATTACHMENTS`] parts, less the ones it skips.
+fn filed(parts: &[Part]) -> impl Iterator<Item = &Part> {
+    parts
+        .iter()
+        .take(MAX_ATTACHMENTS)
+        .filter(|part| skipped(part).is_none())
+}
+
 async fn import_parts(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -719,18 +743,7 @@ async fn import_parts(
                 .push(format!("attachments {n}-{total}: too_many_attachments"));
             break;
         }
-        let code = if part.nested_message {
-            Some("attached_message")
-        } else if part.inline_image {
-            Some("inline_image")
-        } else if part.size > MAX_ATTACHMENT_BYTES || part.bytes.len() > MAX_ATTACHMENT_BYTES {
-            Some("too_large")
-        } else if !(part.mime.starts_with("image/") || ALLOWED_TYPES.contains(&part.mime.as_str())) {
-            Some("unsupported_type")
-        } else {
-            None
-        };
-        if let Some(code) = code {
+        if let Some(code) = skipped(&part) {
             out.skipped.push(format!("attachment {n}: {code}"));
             continue;
         }
@@ -811,11 +824,12 @@ pub async fn ingest_message(
         },
     };
     // The account exports among the attachments take their export keys before any byte of the message
-    // is claimed (`arrive::lock_arrival`): the lock order puts export keys before file claims.
+    // is claimed (`arrive::lock_arrival`): the lock order puts export keys before file claims. Only the
+    // attachments `import_parts` files are read for it ([`filed`]).
     let (parts, exports, owned) = blocking(move || {
         let parts = parse(&owned, true)?.parts;
         let mut exports = std::collections::BTreeSet::new();
-        for part in &parts {
+        for part in filed(&parts) {
             let name = part.filename.as_deref().unwrap_or("");
             exports.extend(export_of(name, std::io::Cursor::new(&part.bytes[..]))?);
         }

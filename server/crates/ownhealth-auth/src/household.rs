@@ -15,7 +15,7 @@ use ownhealth_core::access::{
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::{
-    BlobOwner, BlobStore, ClaimMode, Claimed, REMOVE_UPLOAD_JOB, Removed, claim, claim_folders, holders,
+    BlobOwner, BlobStore, ClaimMode, Claimed, HOLD_JOB, REMOVE_UPLOAD_JOB, Removed, claim, claim_folders, holders,
     remove_queued_upload, unlink_unheld,
 };
 use ownhealth_core::documents::{DROP_MOVED_JOB, Moved};
@@ -1197,12 +1197,14 @@ async fn drop_moved_job(ctx: JobContext, job: Job) -> HandlerResult {
 }
 
 /// [`REMOVE_UPLOAD_JOB`]: the copy of an upload whose reference a caller released (a duplicate arrival,
-/// a FIT import, an old push body). The job frees its dedupe key as it starts, so a release after this
-/// point queues the next pass. While a backup copies the files it runs again later, holding no worker
-/// meanwhile; a failure waits for the next attempt. The removal reads the holders again each time.
+/// a FIT import, an old push body), named as `blob`; and [`HOLD_JOB`], a hold of a file whose time came
+/// ([`ownhealth_core::blobs::Hold`]), named as `blob_sha256`. The job frees its dedupe key and ends its own hold as it starts, so a release after
+/// this point queues the next pass. While a backup copies the files it runs again later, holding no
+/// worker meanwhile; a failure waits for the next attempt. The removal reads the holders again each time.
 async fn remove_upload_job(ctx: JobContext, job: Job) -> HandlerResult {
     let profile = job.uuid("profile_id")?;
-    let Some(sha) = job.str("blob").filter(|s| !s.is_empty()).map(str::to_string) else {
+    let named = job.str("blob").or_else(|| job.str("blob_sha256"));
+    let Some(sha) = named.filter(|s| !s.is_empty()).map(str::to_string) else {
         return Err(JobError::permanent("the job names no file"));
     };
     let mut conn = ctx.pool.acquire().await?;
@@ -1250,6 +1252,7 @@ pub fn register() {
     register_handler(UNLINK_JOB, |ctx, job| Box::pin(unlink_job(ctx, job)));
     register_handler(DROP_MOVED_JOB, |ctx, job| Box::pin(drop_moved_job(ctx, job)));
     register_handler(REMOVE_UPLOAD_JOB, |ctx, job| Box::pin(remove_upload_job(ctx, job)));
+    register_handler(HOLD_JOB, |ctx, job| Box::pin(remove_upload_job(ctx, job)));
 }
 
 /// Slugs of profiles nobody else could manage once this login closes (no other owner or guardian;

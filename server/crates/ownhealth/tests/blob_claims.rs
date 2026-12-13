@@ -21,6 +21,7 @@ use ownhealth_core::blobs::{JOB_BLOBS, JOBS_WITHOUT_BLOBS, JobBlob, holders};
 use ownhealth_core::demo::create_rivera_family;
 use ownhealth_core::jobs::{EnqueueOptions, enqueue, registered_kinds};
 use ownhealth_core::testing::TestDb;
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -45,11 +46,6 @@ const ESCAPES: &[(&str, &str, usize)] = &[
     (
         "ownhealth-ingest-structured/src/demo.rs",
         "demo seed: a new household that no other transaction sees",
-        1,
-    ),
-    (
-        "ownhealth-ingest-structured/src/shl_receive.rs",
-        "a Smart Health Link's encrypted files, kept across its approval round trip: no row names them",
         1,
     ),
     (
@@ -110,109 +106,78 @@ fn sources() -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
-/// `source` with each item under `#[cfg(test)]` cut out, and only that item: a test module, function or
-/// impl, to its closing brace (strings, chars and comments inside it skipped) or its `;`. The code after
-/// it stays in view.
+/// `source` with each item under a `#[cfg(test)]` attribute cut out, and only that item: a test module,
+/// function, impl or statement, from the attribute to its body's closing brace or its `;`. The code after
+/// it stays in view. The attribute is found in the Rust tokens (`proc_macro2`), never in the text, so the
+/// words `#[cfg(test)]` in a comment, a doc comment or a string cut nothing. A source the lexer refuses
+/// is kept whole: the scans then read more, never less.
 fn without_test_items(source: &str) -> String {
-    let attribute = Regex::new(r"#\[cfg\(test\)\]").expect("a valid pattern");
-    let bytes = source.as_bytes();
+    let Ok(tokens) = source.parse::<TokenStream>() else {
+        return source.to_string();
+    };
+    let mut cuts = Vec::new();
+    test_items(tokens, &mut cuts);
+    // each line's first byte, to turn a span's line and column (in characters) into a byte offset
+    let lines: Vec<usize> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let offset = |at: proc_macro2::LineColumn| -> usize {
+        let start = lines.get(at.line.saturating_sub(1)).copied().unwrap_or(source.len());
+        source[start..]
+            .char_indices()
+            .nth(at.column)
+            .map_or(source.len(), |(i, _)| start + i)
+    };
     let mut out = String::with_capacity(source.len());
     let mut last = 0;
-    let mut from = 0;
-    while let Some(found) = attribute.find_at(source, from) {
-        if found.start() < last {
-            from = found.end();
+    for (from, to) in cuts {
+        let (from, to) = (offset(from), offset(to));
+        if from < last {
             continue;
         }
-        out.push_str(&source[last..found.start()]);
-        let end = item_end(bytes, found.end());
-        last = end;
-        from = end;
+        out.push_str(&source[last..from]);
+        last = to;
     }
     out.push_str(&source[last..]);
     out
 }
 
-/// Just past the item that starts at `at`: its body's closing brace, or its `;` when it has no body.
-fn item_end(bytes: &[u8], at: usize) -> usize {
-    let mut depth = 0usize;
-    let mut i = at;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
+/// The spans of every item under `#[cfg(test)]` in `stream` and in its groups, in source order: from the
+/// attribute's `#` to the end of the item's first brace group, or of its `;`.
+fn test_items(stream: TokenStream, cuts: &mut Vec<(proc_macro2::LineColumn, proc_macro2::LineColumn)>) {
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        if is_cfg_test(&trees, i) {
+            let start = trees[i].span().start();
+            let mut j = i + 2;
+            let end = loop {
+                match trees.get(j) {
+                    None => break trees[trees.len() - 1].span().end(),
+                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => break g.span().end(),
+                    Some(TokenTree::Punct(p)) if p.as_char() == ';' => break p.span().end(),
+                    Some(_) => j += 1,
                 }
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let mut nested = 0usize;
-                while i < bytes.len() {
-                    if bytes[i..].starts_with(b"/*") {
-                        nested += 1;
-                        i += 2;
-                    } else if bytes[i..].starts_with(b"*/") {
-                        nested -= 1;
-                        i += 2;
-                        if nested == 0 {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-            b'"' => {
-                // a raw string's hashes before it: `r#"...`, closed by `"#`
-                let hashes = bytes[..i].iter().rev().take_while(|&&c| c == b'#').count();
-                let raw = i > hashes && bytes[i - hashes - 1] == b'r';
-                i += 1;
-                if raw {
-                    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
-                    while i < bytes.len() && !bytes[i..].starts_with(&close) {
-                        i += 1;
-                    }
-                    i += close.len();
-                } else {
-                    while i < bytes.len() && bytes[i] != b'"' {
-                        i += if bytes[i] == b'\\' { 2 } else { 1 };
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            // a char literal ('{', '\'', '\u{7b}'); a lifetime or label has no closing quote nearby
-            b'\'' => {
-                let rest = &bytes[i + 1..];
-                let len = if rest.first() == Some(&b'\\') {
-                    rest.iter().skip(2).position(|&c| c == b'\'').map(|at| at + 3)
-                } else {
-                    // the length of one UTF-8 character, read from its first byte
-                    let c = match rest.first() {
-                        Some(&b) if b >= 0xF0 => 4,
-                        Some(&b) if b >= 0xE0 => 3,
-                        Some(&b) if b >= 0xC0 => 2,
-                        _ => 1,
-                    };
-                    (rest.get(c) == Some(&b'\'')).then_some(c + 1)
-                };
-                i += 1 + len.unwrap_or(0);
-                continue;
-            }
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            b';' if depth == 0 => return i + 1,
-            _ => {}
+            };
+            cuts.push((start, end));
+            i = j + 1;
+            continue;
+        }
+        if let TokenTree::Group(g) = &trees[i] {
+            test_items(g.stream(), cuts);
         }
         i += 1;
     }
-    bytes.len()
+}
+
+/// Whether `trees[i..]` starts with the outer attribute `#[cfg(test)]`.
+fn is_cfg_test(trees: &[TokenTree], i: usize) -> bool {
+    let (Some(TokenTree::Punct(hash)), Some(TokenTree::Group(attr))) = (trees.get(i), trees.get(i + 1)) else {
+        return false;
+    };
+    hash.as_char() == '#'
+        && attr.delimiter() == Delimiter::Bracket
+        && attr.stream().to_string().split_whitespace().collect::<String>() == "cfg(test)"
 }
 
 /// The escapes of `sources`: (file, reason) to count. Every use of the word `unclaimed` outside a
@@ -270,7 +235,8 @@ fn the_escape_scan_sees_a_new_escape_and_a_changed_reason() -> Result<()> {
 }
 
 /// A test item is cut out alone: code after an inline test module is still read, braces in its strings,
-/// chars and comments do not end it early, and an escape a macro wraps counts too.
+/// chars and comments do not end it early, an escape a macro wraps counts too, and the words
+/// `#[cfg(test)]` in a doc comment, a comment or a string cut nothing.
 #[test]
 fn the_escape_scan_reads_past_a_test_module_and_into_macros() -> Result<()> {
     let source = r##"
@@ -292,6 +258,12 @@ fn after<'a>(x: &'a str) -> char {
     store.write_bytes(&Claim::unclaimed("after a test module"), o, b);
     '{'
 }
+/// Unlike a #[cfg(test)] writer, this runs in production.
+fn production() {
+    // a #[cfg(test)] in a comment cuts nothing either
+    let _ = "#[cfg(test)]";
+    store.write_bytes(&Claim::unclaimed("under a doc comment"), o, b);
+}
 macro_rules! write_unclaimed {
     ($why:expr) => {
         store.write_bytes(&Claim::unclaimed($why), o, b)
@@ -303,6 +275,7 @@ macro_rules! write_unclaimed {
     let found = escapes(&sources)?;
     let expected: BTreeMap<(String, String), usize> = [
         (("a.rs".to_string(), "after a test module".to_string()), 1),
+        (("a.rs".to_string(), "under a doc comment".to_string()), 1),
         (("a.rs".to_string(), "not a literal".to_string()), 1),
     ]
     .into_iter()
@@ -420,6 +393,10 @@ async fn the_holders_query_sees_a_live_job_of_every_kind_that_names_a_file() -> 
     let (alex, sam) = (family.profile("alex"), family.profile("sam"));
     let mut seen = 0;
     for (n, (kind, shapes)) in JOB_BLOBS.iter().enumerate() {
+        assert!(
+            !shapes.is_empty(),
+            "{kind} is listed with no shape its payload names a file in"
+        );
         for (m, shape) in shapes.iter().enumerate() {
             // A file of its own for each case, upper case as a payload may write it.
             let sha = format!("{:02x}{:02x}", n, m).repeat(16).to_ascii_uppercase();

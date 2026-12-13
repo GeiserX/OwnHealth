@@ -503,8 +503,9 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
 /// Stage a scanned file in the blob store from one open handle; it lands under the arrival's write
 /// claim (`blobs::land_claimed`). None when the handle is not the file the scan saw (swapped, for a
 /// link or anything else) or the file changed while we read it.
-/// The staged bytes come with the export kind they arrive as (`arrive::export_of`), read from the same
-/// handle, so the arrival can take its export key before it claims them.
+/// The staged bytes come with the export kind they arrive as (`arrive::export_of`), read back from the
+/// staged copy itself (`Staged::reader`), so the arrival can take its export key before it claims them
+/// and the kind describes the bytes that land, whatever the source file does meanwhile.
 fn read_stable(
     blobs: &BlobStore,
     owner: BlobOwner,
@@ -526,11 +527,8 @@ fn read_stable(
     if staged.size() != f.size || !same(&file.metadata()?)? {
         return Ok(None);
     }
-    std::io::Seek::rewind(&mut &file)?;
-    let export = ownhealth_core::arrive::export_of(&f.name, &file).map_err(std::io::Error::other)?;
-    if staged.size() != f.size || !same(&file.metadata()?)? {
-        return Ok(None);
-    }
+    let snapshot = staged.reader().map_err(std::io::Error::other)?;
+    let export = ownhealth_core::arrive::export_of(&f.name, snapshot).map_err(std::io::Error::other)?;
     Ok(Some((staged, export)))
 }
 

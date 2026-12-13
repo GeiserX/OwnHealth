@@ -65,8 +65,11 @@ const GENOME: &[&str] = &[
 
 /// How often the job says how far it got.
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
-/// How many times a file is tried again when its owners change between the key lookup and the lock.
+/// How many times a file is tried again when its owners change between the key lookup and the lock, or
+/// while another upload of the same bytes claims the plain copy that must go.
 const TRIES: usize = 3;
+/// How long the run waits before it looks again at a plain copy another upload claims.
+const PLAIN_BUSY_WAIT: Duration = Duration::from_millis(500);
 /// How many error lines the report keeps.
 const ERRORS_KEPT: usize = 20;
 /// How many kept files the report names, of each kind.
@@ -443,6 +446,9 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
         let claimed = !now.claims.is_empty();
         let (store, sha_owned, owners_now) = (blobs.clone(), sha.to_string(), now.owners.clone());
         let removed_plain = !now.ownerless && !claimed;
+        // A writer of another upload of the same bytes holds the plain copy's claim: it stays for now, and
+        // this file is not done until it goes (the run looks again, and says so when it runs out of tries).
+        let plain_busy = removed_plain && !removal.plain();
         let (sealed, removal) = tokio::task::spawn_blocking(move || {
             let mut sealed = 0;
             let removal = (|| -> Result<bool> {
@@ -475,6 +481,10 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
         if claimed {
             continue; // the rows say their profile now: the plain file goes next
         }
+        if plain_busy {
+            tokio::time::sleep(PLAIN_BUSY_WAIT).await;
+            continue;
+        }
         return Ok(if now.ownerless {
             Outcome::Ownerless
         } else {
@@ -483,7 +493,7 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
     }
     Err(io::Error::new(
         io::ErrorKind::WouldBlock,
-        "the file's owners kept changing while it was sealed; run the job again",
+        "the file's owners kept changing, or another upload kept its plain copy, while it was sealed; run the job again",
     )
     .into())
 }

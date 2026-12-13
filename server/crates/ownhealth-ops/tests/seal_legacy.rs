@@ -499,9 +499,31 @@ async fn a_run_waits_for_a_backup_that_copies_the_files() -> R {
     let m = mixed().await?;
     let mut backup = m.db.pool.acquire().await?;
     blobs::hold_for_copy(&mut backup).await?;
+    let copier: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *backup)
+        .await?;
     let (pool, store, sb) = (m.db.pool.clone(), m.store.clone(), m.sb.clone());
     let run = tokio::spawn(async move { ownhealth_ops::seal_legacy(&pool, &store, &sb, false).await });
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // The run reaches the backup's copy lock and waits on it: seen in the database, within a bound, before
+    // anything below looks at the profile rows.
+    let mut waits = false;
+    for _ in 0..600 {
+        waits = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(copier)
+        .fetch_one(&m.db.pool)
+        .await?;
+        if waits || run.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    if !waits {
+        blobs::end_copy(&mut backup).await?;
+        anyhow::bail!("the run never waited on the backup's copy lock");
+    }
     assert!(!run.is_finished(), "the job did not wait for the backup");
     // While it waits it holds no profile row: a profile write or a deletion goes ahead.
     let mut write = m.db.pool.begin().await?;
@@ -519,6 +541,29 @@ async fn a_run_waits_for_a_backup_that_copies_the_files() -> R {
     blobs::end_copy(&mut backup).await?;
     let r = run.await??;
     assert_eq!(r["ok"], true, "{r:#}");
+    m.sealed_as_it_should_be().await?;
+    Ok(())
+}
+
+/// Another upload of the same bytes claims the plain copy of a file the run must retire: the plain copy
+/// stays while that claim lasts, and the run says the file is not done (ok false), never that it is.
+/// Once the claim ends, the next run retires it.
+#[tokio::test]
+async fn a_plain_copy_another_upload_claims_leaves_the_run_unfinished() -> R {
+    let m = mixed().await?;
+    let mut writer = m.db.pool.begin().await?;
+    let claim = blobs::try_claim_writes(&mut writer, BlobOwner::Reference, std::slice::from_ref(&m.report)).await?;
+    anyhow::ensure!(claim.is_some(), "the writer could not claim the plain copy");
+    let r = ownhealth_ops::seal_legacy(&m.db.pool, &m.store, &m.sb, false).await;
+    writer.rollback().await?;
+    let r = r?;
+    assert_eq!(
+        r["ok"], false,
+        "a run that left a claimed plain copy said it was done: {r:#}"
+    );
+    assert!(m.plain(&m.report)?, "the claimed plain copy went");
+    m.run(false).await?;
+    assert!(!m.plain(&m.report)?, "the plain copy stayed after its claim ended");
     m.sealed_as_it_should_be().await?;
     Ok(())
 }

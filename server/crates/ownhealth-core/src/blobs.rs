@@ -346,9 +346,10 @@ pub fn plain_hashed_on(sha256: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Remove a `copy-*` temporary file only while holding its exclusive lock, verifying after locking
-/// that the path still refers to the same inode and remains older than `older_than`.
-fn remove_if_unused_copy(path: &Path, older_than: std::time::Duration) -> io::Result<bool> {
+/// Remove a temporary file only while holding its exclusive lock, verifying after locking that the path
+/// still refers to the same inode and remains older than `older_than`. A file another handle holds locked
+/// stays.
+fn remove_if_unlocked(path: &Path, older_than: std::time::Duration) -> io::Result<bool> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -571,7 +572,7 @@ pub enum Claimed {
 /// locks live until the transaction ends.
 ///
 /// A claim is not `Clone`: one value per acquisition, moved into the landing that uses it
-/// ([`land_all`]), so no copy of it outlives that landing. It carries no lifetime of its transaction: the
+/// ([`land_held`], [`land_all_claimed`]), so no copy of it outlives that landing. It carries no lifetime of its transaction: the
 /// transaction is a `&mut PgConnection` the caller keeps writing through while it holds the claim, and a
 /// borrow of it would stop those writes, and landing runs on a blocking thread that needs an owned
 /// value. So keep it in the transaction that made it: a retry claims again.
@@ -800,8 +801,31 @@ pub async fn land_all_claimed(
     land_all(claim, staged).await
 }
 
+/// Land every staged file of a request under `claim`, in `conn`, the transaction whose rows will name
+/// them, while `hold` keeps them ([`hold_files`]). The hold ends in this transaction ([`Hold::release`]):
+/// when it commits, its rows hold the files; when it does not (an error, a rollback, a request dropped
+/// while the files land), the hold stays and removes them at its time. Returns `(sha256 hex, size)` of
+/// each, in order.
+pub async fn land_held(
+    conn: &mut sqlx::PgConnection,
+    claim: Claim,
+    hold: &Hold,
+    staged: Vec<Staged>,
+) -> crate::Result<Vec<(String, u64)>> {
+    if let Some(s) = staged.iter().find(|s| !hold.covers(s.owner, &s.sha)) {
+        return Err(crate::Error::Other(anyhow::anyhow!(
+            "no hold of {:?}'s copy of {}: hold the files before they land",
+            s.owner,
+            s.sha
+        )));
+    }
+    let landed = land_all(claim, staged).await?;
+    hold.release(conn).await?;
+    Ok(landed)
+}
+
 /// Land every staged file under `claim`, off the async runtime. Returns `(sha256 hex, size)` of each.
-pub async fn land_all(claim: Claim, staged: Vec<Staged>) -> crate::Result<Vec<(String, u64)>> {
+async fn land_all(claim: Claim, staged: Vec<Staged>) -> crate::Result<Vec<(String, u64)>> {
     let out: Vec<(String, u64)> = staged.iter().map(|s| (s.sha.clone(), s.size)).collect();
     tokio::task::spawn_blocking(move || staged.into_iter().try_for_each(|s| s.land(&claim)))
         .await
@@ -1054,17 +1078,19 @@ pub const JOB_BLOBS: &[(&str, &[JobBlob])] = &[
         &[JobBlob::Field("blob_sha256"), JobBlob::ObjectValues("files")],
     ),
     ("import.strava_zip", &[JobBlob::Field("blob_sha256")]),
+    // a hold of a file until its time, which then removes what nobody holds ([`Hold`])
+    ("blobs.hold", &[JobBlob::Field("blob_sha256")]),
 ];
 
 /// Every job kind whose payload names no file it reads, and why: a document or an import row it names
 /// holds the files, or the job removes files rather than reading them.
 pub const JOBS_WITHOUT_BLOBS: &[(&str, &str)] = &[
     ("blobs.drop_moved", "removes a moved document's old copies"),
+    ("blobs.remove_upload", "removes an upload's copy"),
     (
         "blobs.settle_reviewed",
         "settles a staged approval's reviewed copy; its document holds the file",
     ),
-    ("blobs.remove_upload", "removes an upload's copy"),
     ("blobs.unlink", "removes a deleted profile's files"),
     ("folder.forget", "forgets folder keys; names no file"),
     ("import.dicom", "names its imaging_import row, which holds the zip"),
@@ -1155,8 +1181,10 @@ pub const REMOVE_UPLOAD_JOB: &str = "blobs.remove_upload";
 /// One job per profile and file waits in the queue (its dedupe key), a backup copy included. A request
 /// that finds that job already queued or running holds the job's row until the caller commits, so the
 /// job reads the holders only after the caller's changes: it frees its key under its claim, before it
-/// reads them ([`remove_queued_upload`]), and that update waits for the row. A request after that is a
-/// job of its own.
+/// reads them ([`remove_queued_upload`]), and that update waits for the row. The insert and the fold are
+/// one statement (`on conflict do update`), so a request never falls between a job that frees its key
+/// and the next one: either it folds into a job that has not read the holders yet, or it is a job of
+/// its own.
 pub async fn queue_removal(
     conn: &mut sqlx::PgConnection,
     household: Uuid,
@@ -1165,53 +1193,126 @@ pub async fn queue_removal(
 ) -> crate::Result<()> {
     let sha = sha256_hex(sha)?;
     let key = format!("{REMOVE_UPLOAD_JOB}:{profile}:{sha}");
-    let queued = crate::jobs::enqueue(
-        conn,
-        REMOVE_UPLOAD_JOB,
-        &serde_json::json!({"household_id": household, "profile_id": profile, "blob": sha}),
-        crate::jobs::EnqueueOptions::dedupe(&key),
+    let inserted: bool = sqlx::query_scalar(
+        "insert into job (queue, kind, payload, dedupe_key, priority, run_after, max_attempts) \
+         values ('core', $1, $2, $3, 5, now(), 5) \
+         on conflict (dedupe_key) where state in ('queued', 'running') \
+         do update set run_after = least(job.run_after, clock_timestamp()) \
+         returning xmax = 0",
     )
+    .bind(REMOVE_UPLOAD_JOB)
+    .bind(serde_json::json!({"household_id": household, "profile_id": profile, "blob": sha}))
+    .bind(&key)
+    .fetch_one(&mut *conn)
     .await?;
-    if queued.is_none() {
-        sqlx::query(
-            "update job set run_after = least(run_after, clock_timestamp()) \
-             where dedupe_key = $1 and state in ('queued', 'running')",
-        )
-        .bind(&key)
-        .execute(conn)
-        .await?;
+    if inserted {
+        sqlx::query("select pg_notify('ownhealth_job', 'core')")
+            .execute(conn)
+            .await?;
     }
     Ok(())
 }
 
-/// Queue the removal of `profile`'s copy of `sha` to run at `at`, not before: bytes kept for a round
-/// trip with the person that no row names (a Smart Health Link's received files while the person
-/// decides on its issuers). The removal reads the holders first ([`remove_queued_upload`]), so a copy a
-/// row names by then stays. A removal of the same copy that is queued already stays as it is.
-pub async fn queue_removal_at(
+/// A hold of some files ([`Hold`]): it names its file as `blob_sha256`, so [`holders`] counts it while it
+/// waits, and it runs as a removal of that file ([`remove_queued_upload`]).
+pub const HOLD_JOB: &str = "blobs.hold";
+
+/// How long a request's files are held while they land ([`hold_files`]): far longer than a request
+/// takes from its landing to its commit.
+pub const REQUEST_HOLD: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A committed hold of some of `profile`'s copies, from before they land until `until`
+/// ([`hold_files`]). Each is a [`HOLD_JOB`] that names its file (`blob_sha256`), queued to run
+/// at `until`: [`holders`] counts it as a holder while it waits, so every removal keeps the file, and
+/// when it runs it ends itself under its removal claim, reads the holders again and removes what nobody
+/// holds. A writer whose rows name the files ends the hold in their transaction ([`Hold::release`]).
+///
+/// This is the one owner of a file between its landing and the commit of the rows that name it: a
+/// request dropped while its files land, a rollback, a crash, or bytes kept for a round trip with the
+/// person (a Smart Health Link's files) all leave the hold, never a file nobody will remove.
+#[must_use = "a hold keeps the files until its time; land under it (land_held)"]
+#[derive(Debug)]
+pub struct Hold {
+    profile: Uuid,
+    jobs: Vec<i64>,
+    shas: BTreeSet<String>,
+}
+
+impl Hold {
+    /// Whether this hold keeps `owner`'s copy of `sha256`.
+    pub fn covers(&self, owner: BlobOwner, sha256: &str) -> bool {
+        owner == BlobOwner::Profile(self.profile) && self.shas.contains(&sha256.to_ascii_lowercase())
+    }
+
+    /// End the hold in `conn`'s transaction, the one whose rows name the files: if it commits, the rows
+    /// hold them; if not, the hold stays. A hold that already runs is left to finish: it waits for this
+    /// transaction's write claim and then sees its rows.
+    pub async fn release(&self, conn: &mut sqlx::PgConnection) -> crate::Result<()> {
+        sqlx::query(
+            "update job set state = 'done', finished_at = now(), result = '{\"released\": true}' \
+             where id = any($1) and kind = $2 and state = 'queued'",
+        )
+        .bind(&self.jobs)
+        .bind(HOLD_JOB)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+}
+
+/// Hold `profile`'s copies of `shas` until `until`, committed before this returns, in a transaction of
+/// its own on `conn` (a savepoint when `conn` is in one): call it before the files land ([`Hold`]). One
+/// hold per call, never folded into another, so each keeps its files for its own time: a later hold of
+/// the same file, or an earlier removal request, never cuts it short.
+pub async fn hold_files(
     conn: &mut sqlx::PgConnection,
     household: Uuid,
     profile: Uuid,
-    sha: &str,
-    at: chrono::DateTime<chrono::Utc>,
-) -> crate::Result<()> {
-    let sha = sha256_hex(sha)?;
-    let key = format!("{REMOVE_UPLOAD_JOB}:{profile}:{sha}");
-    crate::jobs::enqueue(
-        conn,
-        REMOVE_UPLOAD_JOB,
-        &serde_json::json!({"household_id": household, "profile_id": profile, "blob": sha}),
-        crate::jobs::EnqueueOptions {
-            dedupe_key: Some(&key),
-            run_after: Some(at),
-            ..Default::default()
-        },
-    )
-    .await?;
-    Ok(())
+    shas: &[&str],
+    until: chrono::DateTime<chrono::Utc>,
+) -> crate::Result<Hold> {
+    use sqlx::Connection;
+    let mut held = BTreeSet::new();
+    for sha in shas {
+        held.insert(sha256_hex(sha)?);
+    }
+    let mut tx = conn.begin().await?;
+    let mut jobs = Vec::with_capacity(held.len());
+    for sha in &held {
+        let id = crate::jobs::enqueue(
+            &mut tx,
+            HOLD_JOB,
+            &serde_json::json!({"household_id": household, "profile_id": profile, "blob_sha256": sha}),
+            crate::jobs::EnqueueOptions {
+                run_after: Some(until),
+                ..Default::default()
+            },
+        )
+        .await?
+        .ok_or_else(|| crate::Error::Other(anyhow::anyhow!("a hold without a dedupe key was not queued")))?;
+        jobs.push(id);
+    }
+    tx.commit().await?;
+    Ok(Hold {
+        profile,
+        jobs,
+        shas: held,
+    })
 }
 
-/// Put `profile`'s dead [`REMOVE_UPLOAD_JOB`]s back in the queue, each at most once a day. A removal
+/// [`hold_files`] for [`REQUEST_HOLD`] from now.
+pub async fn hold_request_files(
+    conn: &mut sqlx::PgConnection,
+    household: Uuid,
+    profile: Uuid,
+    shas: &[&str],
+) -> crate::Result<Hold> {
+    let until = chrono::Utc::now()
+        + chrono::Duration::from_std(REQUEST_HOLD).map_err(|e| crate::Error::Other(anyhow::anyhow!(e)))?;
+    hold_files(conn, household, profile, shas, until).await
+}
+
+/// Put `profile`'s dead [`REMOVE_UPLOAD_JOB`]s and [`HOLD_JOB`]s back in the queue, each at most once a day. A removal
 /// whose unlink kept failing (a disk fault) ends `dead` with a `job_failed` review item, and its job row
 /// is then the only record of a file no row names any more: without this the file would stay once the
 /// disk works again. The removal reads the holders again before it unlinks, so a file that a row holds
@@ -1219,38 +1320,15 @@ pub async fn queue_removal_at(
 pub async fn requeue_dead_upload_removals(conn: &mut sqlx::PgConnection, profile: Uuid) -> crate::Result<u64> {
     Ok(sqlx::query(
         "update job set state = 'queued', attempts = 0, run_after = now(), finished_at = null, \
-         locked_by = null, locked_until = null where kind = $1 and state = 'dead' \
+         locked_by = null, locked_until = null where kind in ($1, $3) and state = 'dead' \
          and payload->>'profile_id' = $2 and finished_at < now() - interval '1 day'",
     )
     .bind(REMOVE_UPLOAD_JOB)
     .bind(profile.to_string())
+    .bind(HOLD_JOB)
     .execute(conn)
     .await?
     .rows_affected())
-}
-
-/// Queue the removal of each of `profile`'s copies that a request landed under its claim when the
-/// request's transaction did not commit: a file rejected after it landed (an upload refused as a whole),
-/// a rollback, a failed commit. No row names them, so nothing else would remove them before the profile
-/// goes. Each removal reads the holders under its own claim first ([`remove_queued_upload`]), so a copy
-/// that was there before, or that a row names by the time it runs, stays. It runs in a transaction of
-/// its own, after the rollback; a failure is logged and never changes the request's answer.
-pub async fn queue_uncommitted(pool: &sqlx::PgPool, household: Uuid, profile: Uuid, shas: &[String]) {
-    if shas.is_empty() {
-        return;
-    }
-    let queued = async {
-        let mut tx = pool.begin().await?;
-        for sha in shas {
-            queue_removal(&mut tx, household, profile, sha).await?;
-        }
-        tx.commit().await?;
-        Ok::<_, crate::Error>(())
-    }
-    .await;
-    if let Err(e) = queued {
-        tracing::warn!(error = %e, "queueing the removal of an uncommitted upload's files failed");
-    }
 }
 
 /// What a removal of an upload's copy did.
@@ -1283,9 +1361,10 @@ pub async fn remove_unheld_upload(
     remove_upload(conn, blobs, profile, sha, None).await
 }
 
-/// [`remove_unheld_upload`] for the queued job `job` ([`REMOVE_UPLOAD_JOB`]): under the claim, before it
+/// [`remove_unheld_upload`] for the queued job `job` ([`REMOVE_UPLOAD_JOB`], [`HOLD_JOB`]): under the claim, before it
 /// reads the holders, it frees the job's dedupe key, which waits for any request [`queue_removal`]
-/// folded into this job until that request commits.
+/// folded into this job until that request commits, and ends the job's own hold ([`Hold`]), so the
+/// holders it reads are everyone else's.
 pub async fn remove_queued_upload(
     conn: &mut sqlx::PgConnection,
     blobs: &BlobStore,
@@ -1309,10 +1388,12 @@ async fn remove_upload(
         Claimed::Write(_) => unreachable!("a removal claim"),
     };
     if let Some(job) = job {
-        sqlx::query("update job set dedupe_key = null where id = $1")
-            .bind(job)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(
+            "update job set dedupe_key = null, payload = payload || '{\"upload_released\": true}' where id = $1",
+        )
+        .bind(job)
+        .execute(&mut *conn)
+        .await?;
     }
     let unlinked = unlink_unheld(conn, blobs, &removal).await?;
     if unlinked.plain_busy {
@@ -1378,14 +1459,49 @@ thread_local! {
     static NO_NOCLOBBER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A file of the store's tmp folder that this process owns. It is created locked
+/// ([`create_locked_private`]) and keeps its lock while it lives, so the spool sweep of any process leaves
+/// it alone however long its owner waits ([`BlobStore::sweep_tmp`]); dropped, it goes. Cleanup stays with
+/// this value until the file is published: [`BlobStore::land_at`] takes it whole, so an early failure
+/// (a folder that cannot be made) still removes it.
+#[derive(Debug)]
+pub struct TmpFile {
+    // dropped first: the name goes while the lock is still held
+    path: tempfile::TempPath,
+    file: File,
+}
+
+impl TmpFile {
+    /// A new private, locked file at `path` (in the store's tmp folder).
+    pub fn create(path: PathBuf) -> io::Result<TmpFile> {
+        let file = create_locked_private(&path)?;
+        match tempfile::TempPath::try_from_path(&path) {
+            Ok(path) => Ok(TmpFile { path, file }),
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The open, locked handle.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+}
+
 /// Bytes in the store's tmp folder, hashed and not yet in place ([`BlobStore::stage`]). Dropped without
-/// [`Staged::land`], the tmp file goes.
+/// [`Staged::land`], the tmp file goes; while it lives, its lock keeps the spool sweep away from it.
 #[must_use = "staged bytes land only through Staged::land"]
 #[derive(Debug)]
 pub struct Staged {
     store: BlobStore,
     owner: BlobOwner,
-    tmp: Option<PathBuf>,
+    tmp: TmpFile,
     target: PathBuf,
     sha: String,
     size: u64,
@@ -1406,20 +1522,27 @@ impl Staged {
         self.owner
     }
 
-    /// Put the bytes in place, or keep the copy already there, under `claim`, which must cover this
-    /// owner's copy of these bytes ([`Claim`]).
-    pub fn land(mut self, claim: &Claim) -> Result<(), BlobError> {
-        claim.check(self.owner, &self.sha)?;
-        let tmp = self.tmp.take().expect("a staged file lands once");
-        self.store.land_at(&tmp, &self.target, false).map(|_| ())
-    }
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        if let Some(tmp) = self.tmp.take() {
-            let _ = fs::remove_file(tmp);
+    /// The staged plaintext, read back from the tmp file: the exact bytes [`Staged::land`] puts in
+    /// place, whatever the source they came from does meanwhile.
+    pub fn reader(&self) -> Result<BlobReader, BlobError> {
+        let file = File::open(self.tmp.path())?;
+        match self.store.sealing(self.owner)? {
+            Some((slot, dek)) => Ok(BlobReader::Sealed(Box::new(SealedReader::open(
+                file,
+                &dek,
+                slot.id(),
+                &sha_array(&self.sha)?,
+            )?))),
+            None => Ok(BlobReader::Plain(file)),
         }
+    }
+
+    /// Put the bytes in place, or keep the copy already there, under `claim`, which must cover this
+    /// owner's copy of these bytes ([`Claim`]). The tmp file stays locked until it is published.
+    pub fn land(self, claim: &Claim) -> Result<(), BlobError> {
+        claim.check(self.owner, &self.sha)?;
+        let Staged { store, tmp, target, .. } = self;
+        store.land_at(tmp, &target, false).map(|_| ())
     }
 }
 
@@ -1624,12 +1747,17 @@ impl BlobStore {
     /// file already holds the name and is kept. A provisional file is announced by its marker
     /// before it can appear, and only a reviewed approval holding the profile's blob lock publishes
     /// one.
-    fn land_at(&self, tmp: &Path, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+    fn land_at(&self, tmp: TmpFile, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+        // The tmp file is this call's from here on: any failure below removes it, and its lock holds
+        // until the function returns, past the publication.
+        let TmpFile {
+            path: mut tmp,
+            file: _held,
+        } = tmp;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        set_mode(tmp, 0o440)?;
-        let mut tmp = tempfile::TempPath::try_from_path(tmp)?;
+        set_mode(&tmp, 0o440)?;
         let marker = if provisional {
             if exists(target)? {
                 return Ok(false);
@@ -1759,6 +1887,10 @@ impl BlobStore {
         };
         claim.check(owner, &hex::encode(sha))?;
         let target = self.sealed_path(slot, &dek.address(sha));
+        let tmp = TmpFile {
+            file: File::open(tmp)?,
+            path: tempfile::TempPath::try_from_path(tmp)?,
+        };
         if !self.land_at(tmp, &target, true)? {
             // A duplicate already owns this address. Check its binding before using it.
             SealedReader::open(File::open(target)?, dek, slot.id(), sha)?;
@@ -1874,9 +2006,9 @@ impl BlobStore {
             })
         };
         let sealing = self.sealing(owner)?;
-        let tmp = self.root.join("tmp").join(tmp_name());
-        let result = (|| {
-            let mut out = create_private(&tmp)?;
+        let tmp = TmpFile::create(self.root.join("tmp").join(tmp_name()))?;
+        let result = (|| -> Result<(String, u64, PathBuf), BlobError> {
+            let mut out = tmp.file();
             let mut buf = vec![0u8; CHUNK];
             let (h, size, target) = if let Some((slot, dek)) = &sealing {
                 let mut s = Sealing::new(dek, slot.id());
@@ -1921,20 +2053,16 @@ impl BlobStore {
             };
             Ok((h, size, target))
         })();
-        match result {
-            Ok((sha, size, target)) => Ok(Staged {
-                store: self.clone(),
-                owner,
-                tmp: Some(tmp),
-                target,
-                sha,
-                size,
-            }),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(e)
-            }
-        }
+        // on an error the tmp file drops here, and goes
+        let (sha, size, target) = result?;
+        Ok(Staged {
+            store: self.clone(),
+            owner,
+            tmp,
+            target,
+            sha,
+            size,
+        })
     }
 
     /// The async twin of `write_reader`, for request bodies.
@@ -1959,9 +2087,10 @@ impl BlobStore {
                 .await
                 .map_err(|e| BlobError::Io(io::Error::other(e)))??
         };
-        let tmp = self.root.join("tmp").join(tmp_name());
-        let result = async {
-            let mut out = create_spool(&tmp).await?;
+        let tmp = TmpFile::create(self.root.join("tmp").join(tmp_name()))?;
+        let result: Result<(String, u64, PathBuf), BlobError> = async {
+            // a second handle of the locked file: the lock lives with `tmp`, after this one closes
+            let mut out = tokio::fs::File::from_std(tmp.file().try_clone()?);
             let mut buf = vec![0u8; CHUNK];
             if let Some((slot, dek)) = &sealing {
                 let mut s = Sealing::new(dek, slot.id());
@@ -1999,20 +2128,16 @@ impl BlobStore {
             Ok((h, size, target))
         }
         .await;
-        match result {
-            Ok((sha, size, target)) => Ok(Staged {
-                store: self.clone(),
-                owner,
-                tmp: Some(tmp),
-                target,
-                sha,
-                size,
-            }),
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                Err(e)
-            }
-        }
+        // on an error the tmp file drops here, and goes
+        let (sha, size, target) = result?;
+        Ok(Staged {
+            store: self.clone(),
+            owner,
+            tmp,
+            target,
+            sha,
+            size,
+        })
     }
 
     /// [`BlobStore::write_reader`] of bytes in memory, under `claim`.
@@ -2486,7 +2611,8 @@ impl BlobStore {
 
     /// Remove temporary files last modified more than `older_than` ago under `root/tmp`.
     /// This covers uploads, inbox pushes, decrypted copies, brand downloads, blob spools, and
-    /// `.init-*` staging files. Locked copies and staging files stay until their owner closes them.
+    /// `.init-*` staging files. A file whose owner holds its lock stays until the owner closes it
+    /// ([`TmpFile`], [`LocalCopy`]), whatever its name.
     /// Returns how many files were removed.
     pub fn sweep_tmp(&self, older_than: std::time::Duration) -> io::Result<usize> {
         let dir = self.root.join("tmp");
@@ -2517,18 +2643,10 @@ impl BlobStore {
                 continue;
             }
             let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok());
-            if age.is_some_and(|a| a > older_than) {
-                if name.starts_with("copy-") || name.starts_with(".init-") {
-                    if remove_if_unused_copy(&entry.path(), older_than)? {
-                        removed += 1;
-                    }
-                } else {
-                    match fs::remove_file(entry.path()) {
-                        Ok(()) => removed += 1,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
-                    }
-                }
+            // a file whose owner still holds its lock (a stage waiting for its claim, a decrypted copy
+            // in use) stays however old it is; one whose handle closed goes
+            if age.is_some_and(|a| a > older_than) && remove_if_unlocked(&entry.path(), older_than)? {
+                removed += 1;
             }
         }
         Ok(removed)
@@ -3286,6 +3404,68 @@ mod tests {
             ]
         );
         assert_eq!(store.sweep_tmp(one_hour)?, 0);
+        Ok(())
+    }
+
+    /// A stage that waits (for its claim, for a lock plan) keeps its tmp file locked, so the sweep leaves
+    /// it however old it is, while an old file of the same kind of name that no handle holds goes.
+    #[test]
+    fn the_spool_sweep_leaves_a_live_stage_and_takes_an_abandoned_one() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = BlobStore::new(dir.path())?;
+        let staged = store.stage(BlobOwner::Reference, &b"synthetic staged bytes"[..])?;
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        staged.tmp.file().set_modified(two_hours_ago)?;
+        let abandoned = dir.path().join("tmp").join("b".repeat(32));
+        File::create(&abandoned)?.set_modified(two_hours_ago)?;
+        assert_eq!(store.sweep_tmp(std::time::Duration::from_secs(3600))?, 1);
+        assert!(staged.tmp.path().exists(), "the sweep removed a live stage");
+        assert!(!abandoned.exists(), "the sweep left an abandoned stage");
+        let path = staged.tmp.path().to_path_buf();
+        staged.land(&Claim::unclaimed("test"))?;
+        assert!(!path.exists());
+        assert_eq!(
+            store.get_bytes(BlobOwner::Reference, &sha256_of(b"synthetic staged bytes"))?,
+            b"synthetic staged bytes"
+        );
+        Ok(())
+    }
+
+    /// A landing that fails before it publishes (a file where the shard folder must go) still removes its
+    /// tmp file: cleanup stays with the staged bytes until they are in place.
+    #[test]
+    fn a_landing_that_fails_before_it_publishes_removes_its_tmp_file() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = BlobStore::new(dir.path())?;
+        let bytes = b"synthetic bytes whose folder cannot be made";
+        let sha = sha256_of(bytes);
+        fs::create_dir_all(dir.path().join("sha256"))?;
+        File::create(dir.path().join("sha256").join(&sha[..2]))?;
+        let staged = store.stage(BlobOwner::Reference, &bytes[..])?;
+        let tmp = staged.tmp.path().to_path_buf();
+        assert!(tmp.exists());
+        assert!(
+            staged.land(&Claim::unclaimed("test")).is_err(),
+            "the landing published under a file"
+        );
+        assert!(!tmp.exists(), "a failed landing left its tmp file behind");
+        Ok(())
+    }
+
+    /// The staged copy reads back the bytes it will land, sealed or not, whatever the source does after.
+    #[test]
+    fn a_stage_reads_back_its_own_bytes() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        for store in [
+            BlobStore::new(dir.path().join("plain"))?,
+            sealing_store(&dir.path().join("sealed"))?,
+        ] {
+            let owner = BlobOwner::Profile(Uuid::from_u128(7));
+            let staged = store.stage(owner, &b"PK synthetic export"[..])?;
+            let mut read = Vec::new();
+            staged.reader()?.read_to_end(&mut read)?;
+            assert_eq!(read, b"PK synthetic export");
+        }
         Ok(())
     }
 

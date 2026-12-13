@@ -323,15 +323,24 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         )));
     }
     // the zip lands under the upload's claim, held exclusively until the row that names it commits, as
-    // the upload's own lock takes it (`review_locks::add_imaging_import`)
-    let (sha256, size) = ownhealth_core::blobs::land_all_claimed(
+    // the upload's own lock takes it (`review_locks::add_imaging_import`), and under a hold committed
+    // before it lands, which that row's transaction ends (`blobs::land_held`): an upload that does not
+    // commit leaves the hold, which removes the zip at its time
+    let owner = BlobOwner::Profile(profile_id);
+    let hold = {
+        let mut c = rt.pool.acquire().await?;
+        ownhealth_core::blobs::hold_request_files(&mut c, perm.profile.household_id, profile_id, &[staged.sha256()])
+            .await?
+    };
+    let claim = ownhealth_core::blobs::claim_writes(
         &mut tx,
-        BlobOwner::Profile(profile_id),
-        vec![staged],
+        &[(owner, staged.sha256())],
         ownhealth_core::blobs::ClaimMode::WriteAlone,
     )
-    .await?
-    .remove(0);
+    .await?;
+    let (sha256, size) = ownhealth_core::blobs::land_held(&mut tx, claim, &hold, vec![staged])
+        .await?
+        .remove(0);
     let recorded = upload::record(
         &mut tx,
         &rt.blobs,
