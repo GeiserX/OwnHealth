@@ -532,6 +532,8 @@ export const it: Table = {
 	i2_tile_review: "da rivedere",
 	i2_count_unavailable: "Numero di elementi da rivedere non disponibile",
 	i2_count_unavailable_note: "Conteggi non disponibili: il server non li ha comunicati",
+	i2_link_gone: "Questo elemento di revisione non è più aperto: qualcuno l'ha già accettato, rifiutato o scartato, oppure non hai accesso.",
+	i2_cited_page_only: "Il valore citato è in questa pagina; la sua posizione esatta non è stata salvata.",
 	i2_cv_failing: "il controllo ClinVar non riesce",
 	i2_in_held: "in quarantena",
 	i2_queue_empty: "Niente da rivedere per questo profilo.",

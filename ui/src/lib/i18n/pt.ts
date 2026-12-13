@@ -532,6 +532,8 @@ export const pt: Table = {
 	i2_tile_review: "por rever",
 	i2_count_unavailable: "Contagem de itens por rever indisponível",
 	i2_count_unavailable_note: "Contagens indisponíveis: o servidor não as forneceu",
+	i2_link_gone: "Este item de revisão já não está aberto: alguém já o aceitou, rejeitou ou descartou, ou não tens acesso a ele.",
+	i2_cited_page_only: "O valor citado está nesta página; a sua posição exata não foi guardada.",
 	i2_cv_failing: "a verificação do ClinVar falha",
 	i2_in_held: "em quarentena",
 	i2_queue_empty: "Nada por rever neste perfil.",
