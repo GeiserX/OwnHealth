@@ -362,7 +362,8 @@ async fn pregnancies_keep_an_uncertain_start_and_only_readers_of_sensitive_recor
     grant(&a, "sam", "viewer", &["read:records"]).await?;
     let (st, refused) = get(&a, "sam", "/profiles/alex/pregnancy-episodes").await?;
     assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
-    assert!(refused.to_string().contains("read:sensitive"), "{refused}");
+    assert_eq!(refused["detail"]["code"], "insufficient_scope", "{refused}");
+    assert_eq!(refused["detail"]["message"], "This needs read:sensitive.", "{refused}");
     assert!(!refused.to_string().contains("2026-"), "{refused}");
     let (st, _) = get(&a, "sam", &format!("/profiles/alex/pregnancy-episodes/{}", id(&ended))).await?;
     assert_eq!(st, StatusCode::FORBIDDEN);
