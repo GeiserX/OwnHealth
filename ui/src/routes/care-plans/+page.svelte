@@ -2,6 +2,7 @@
 	import { t } from '#lib/i18n/index.svelte';
 	import { app, currentProfile } from '#lib/state/app.svelte';
 	import CarePlanCard from './CarePlanCard.svelte';
+	import DirectivesCard from './DirectivesCard.svelte';
 
 	const profile = $derived(currentProfile());
 	const canWrite = $derived(profile?.role !== 'viewer' && app.me?.auth.kind !== 'token');
@@ -20,6 +21,7 @@
 		<div class="care-plans">
 			<CarePlanCard {profile} {canWrite} kind="appointment" />
 			<CarePlanCard {profile} {canWrite} kind="supplement_plan" />
+			<DirectivesCard {profile} {canWrite} />
 		</div>
 	{/key}
 {/if}
