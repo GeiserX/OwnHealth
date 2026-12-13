@@ -808,7 +808,18 @@ async fn write(
         for reading in &mut readings {
             reading.source = source;
         }
-        written.add(store::insert(&mut *conn, profile, Some(doc), readings, Conflict::Keep, &mut touched).await?);
+        // the first export keeps a sample, but a finished day total closes one first imported open
+        written.add(
+            store::insert(
+                &mut *conn,
+                profile,
+                Some(doc),
+                readings,
+                Conflict::KeepOrClose,
+                &mut touched,
+            )
+            .await?,
+        );
     }
     store::rebuild(&mut *conn, profile, touched).await?;
     sqlx::query(

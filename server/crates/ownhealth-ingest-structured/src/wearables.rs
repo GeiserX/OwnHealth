@@ -1043,8 +1043,9 @@ pub async fn metrics_present(conn: &mut PgConnection, profile_id: Uuid) -> Resul
 }
 
 /// Every source of the profile with its newest sample up to the window's last day and its mean daily
-/// coverage in the window. A source whose first sample comes after the window is not listed: a summary
-/// as of an earlier day shows the devices of that day, never a later one.
+/// coverage in the window. The last day ends where the chart's local day ends (the sample's own UTC
+/// offset, as `LOCAL_DAY`), not at midnight UTC. A source whose first sample comes after the window is
+/// not listed: a summary as of an earlier day shows the devices of that day, never a later one.
 pub async fn devices(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1056,7 +1057,7 @@ pub async fn devices(
     let rows: Vec<DeviceRow> = sqlx::query_as(
         "select ws.id, ws.provider, ws.device, ws.external_id, \
          (select max(coalesce(t_end, t)) from wearable_sample where source_id = ws.id \
-           and t < $3 + interval '1 day') as last_sample, \
+           and t + make_interval(mins => coalesce(tz_offset_min, 0)) < $3 + interval '1 day') as last_sample, \
          (select coalesce(sum(c), 0) from (select max(coverage) as c from wearable_rollup where source_id = ws.id \
            and bucket = 'day' and t >= $2 and t <= $3 group by t) d) as cov \
          from wearable_source ws where ws.profile_id = $1 order by ws.id",

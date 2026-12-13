@@ -19,7 +19,7 @@
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
-	import { chartDays, staleLatest, DEFAULT_DAYS, historyEntry, keepWindow, measurementDays, needsWindowRead, shownDayBeforeWindow, windowChoices, windowEntry, windowWordKey } from './scores';
+	import { cgmCardState, chartDays, staleLatest, DEFAULT_DAYS, historyEntry, keepWindow, localDayEnd, measurementDays, needsWindowRead, shownDayBeforeWindow, windowChoices, windowEntry, windowWordKey } from './scores';
 
 	// How each known metric draws, as in the mockup. Unknown metrics get a plain line.
 	// `max` and `minSpan` keep an axis honest: SpO2 never passes 100 %, and a 1 bpm change is not a cliff.
@@ -61,12 +61,16 @@
 	const cgmLast = $derived(w.data?.metrics.find((m) => m.metric === 'glucose_cgm')?.latest_date ?? null);
 	const cgmOld = new Loader<CgmSummary>();
 	const cgmOldEnd = $derived(cgm.data && cgm.data.readings === 0 ? cgmLast : null);
-	$effect(() => {
+	// the newest day is the device's local day: the read ends where that day ends, not at midnight UTC
+	function loadCgmOld() {
 		const slug = profile?.slug;
 		const end = cgmOldEnd;
-		if (slug && end) cgmOld.run(() => getCgmSummary(slug, 14, end), `${slug}:${end}`);
-	});
-	const cgmShown = $derived(cgmOldEnd && cgmOld.data && cgmOld.data.readings > 0 ? cgmOld.data : cgm.data);
+		if (slug && end) cgmOld.run(() => getCgmSummary(slug, 14, localDayEnd(end)), `${slug}:${end}`);
+	}
+	$effect(loadCgmOld);
+	// the older read's own loading and failure show too, so a failed read is never "no readings"
+	const cgmCard = $derived(cgmCardState(cgm, cgmOld, cgmOldEnd));
+	const cgmShown = $derived(cgmCard.data);
 	// The five consensus ranges, very low to very high, as one stacked bar.
 	type Band = 'very_low_pct' | 'low_pct' | 'in_range_pct' | 'high_pct' | 'very_high_pct';
 	const CGM_BANDS: [Band, string, string][] = [
@@ -95,6 +99,9 @@
 	// The longest series, or the vendor scores' own span, decides which windows make sense; never offer a
 	// window the data cannot fill. The card gives no span (null) while it reads.
 	const span = $derived(Math.max(0, ...metrics.map((m) => m.series.length)));
+	// The days the summary read, CGM glucose included: device coverage counts over them, so a profile
+	// whose only metric is CGM glucose still names its window.
+	const readSpan = $derived(Math.max(0, ...(w.data?.metrics ?? []).map((m) => m.series.length)));
 	let scoreSpan = $state<number | null>(null);
 	const windows = $derived(windowChoices(Math.max(span, scoreSpan ?? 0), scoreSpan ?? 0));
 	// After a profile switch the chosen window may be one the new profile cannot fill: once both reads are
@@ -230,7 +237,7 @@
 				<div style="width:76px;text-align:right">
 					<div class="num" style="font-weight:650">{fmtNum(d.coverage_pct, 0)}%</div>
 					<div class="bar"><i style="width:{d.coverage_pct}%;background:{d.coverage_pct > 90 ? C.ok : C.watch}"></i></div>
-					<div class="dim" style="font-size:10px">{tf('h1_coverage_w', { w: windowWord(span) })}</div>
+					<div class="dim" style="font-size:10px">{tf('h1_coverage_w', { w: windowWord(readSpan) })}</div>
 				</div>
 			</div>
 		{/each}
@@ -322,11 +329,11 @@
 <!-- Outside the wearables branches: a failed or empty wearables summary never hides the CGM card. -->
 <div class="wg" style="margin-top:12px">
 	<div class="card cgm-card">
-		<h3>{t('h1_cgm')}<span class="r">{cgmShown !== cgm.data && cgmOldEnd ? tf('h1_cgm_window_to', { d: dayText(cgmOldEnd) }) : t('h1_cgm_window')}</span></h3>
-		{#if cgm.loading && !cgm.data}
+		<h3>{t('h1_cgm')}<span class="r">{cgmCard.old && cgmOldEnd ? tf('h1_cgm_window_to', { d: dayText(cgmOldEnd) }) : t('h1_cgm_window')}</span></h3>
+		{#if cgmCard.loading && !cgmCard.data}
 			<div class="empty">{t('loading')}</div>
-		{:else if cgm.error}
-			<NotReady error={cgm.error} onretry={load} />
+		{:else if cgmCard.error}
+			<NotReady error={cgmCard.error} onretry={cgmCard.old ? loadCgmOld : load} />
 		{:else if cgmShown && cgmShown.readings > 0}
 			{@const g = cgmShown}
 			{@const bands = cgmBands(g, CGM_BANDS.map(([k]) => k))}

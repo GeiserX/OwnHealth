@@ -540,3 +540,46 @@ async fn a_summary_as_of_an_earlier_day_shows_that_days_newest_sample() -> R {
     }
     Ok(())
 }
+
+/// The device list as of a day keeps a sample the chart puts on that local day, even when its UTC
+/// instant is already the next day; a sample of the next local day stays out.
+#[tokio::test]
+async fn a_summary_as_of_a_day_keeps_that_local_days_late_samples() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("lucia");
+    // 23:30 on the 3rd at UTC-05:00 is 04:30Z on the 4th; with no offset the same instant is the 4th
+    let late = Utc.with_ymd_and_hms(2026, 11, 4, 4, 30, 0).single().unwrap_or_default();
+    for (device, off) in [("West Band", Some(-300i16)), ("UTC Band", None)] {
+        let sid = rollup_days(&a, "gadgetbridge", device, "hr_resting", &[], 0.0).await?;
+        sqlx::query(
+            "insert into wearable_sample (profile_id, metric, t, v, tz_offset_min, source_id) \
+             values ($1, 'hr_resting', $2, 58, $3, $4)",
+        )
+        .bind(pid)
+        .bind(late)
+        .bind(off)
+        .bind(sid)
+        .execute(&a.rt.pool)
+        .await?;
+    }
+    let (s, body) = get(&a, "sam", "/profiles/lucia/wearables/summary?days=7&as_of=2026-11-03").await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let listed: Vec<(String, String)> = body["devices"]
+        .as_array()
+        .map(|d| {
+            d.iter()
+                .filter_map(|x| {
+                    Some((
+                        x["device"].as_str()?.to_string(),
+                        x["last_sample"].as_str()?.to_string(),
+                    ))
+                })
+                .filter(|(d, _)| d.ends_with(" Band"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].0, "West Band", "{body}");
+    assert_eq!(DateTime::parse_from_rfc3339(&listed[0].1)?, late, "{body}");
+    Ok(())
+}

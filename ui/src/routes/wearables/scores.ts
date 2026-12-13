@@ -240,3 +240,30 @@ export function chartDays<T extends Day>(series: readonly T[], n: number, upToLa
 	const i = upToLatest ? lastValue(series) : -1;
 	return i < 0 ? series.slice(-n) : series.slice(Math.max(0, i + 1 - n), i + 1);
 }
+
+/**
+ * The instant the reader's own calendar day `day` (YYYY-MM-DD) ends: the next local midnight, as UTC.
+ * A date alone would end at midnight UTC and drop that day's late readings west of Greenwich.
+ */
+export function localDayEnd(day: string): string {
+	const [y, m, d] = day.split('-').map(Number);
+	return new Date(y, m - 1, d + 1).toISOString();
+}
+
+/**
+ * What the CGM card shows. With readings in the last 14 days, that read (`cur`). With none there and an
+ * older report (`oldEnd`, its newest day), the read of the 14 days to that day (`old`): its loading, its
+ * error (`old: true`, so a retry reruns it), or its readings; when it finds none either, the empty card.
+ */
+export function cgmCardState<T extends { readings: number }>(
+	cur: LoadState<T>,
+	old: LoadState<T>,
+	oldEnd: string | null
+): LoadState<T> & { old: boolean } {
+	const now = { data: cur.data, error: cur.error, loading: cur.loading, old: false };
+	if (!oldEnd || !cur.data || cur.data.readings > 0) return now;
+	if (old.error) return { data: null, error: old.error, loading: false, old: true };
+	if (old.loading && !old.data) return { data: null, error: null, loading: true, old: true };
+	if (old.data && old.data.readings > 0) return { data: old.data, error: null, loading: false, old: true };
+	return now;
+}
