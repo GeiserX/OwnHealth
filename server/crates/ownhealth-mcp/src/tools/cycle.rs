@@ -82,9 +82,14 @@ fn unknown_record() -> Fail {
     .into()
 }
 
+/// A date argument, within the dates a cycle record may name (`validate_cycle_date`).
 fn date_arg(call: &Call<'_>, name: &str) -> ToolResult<Option<NaiveDate>> {
     call.arg_str(name)
-        .map(|value| v2::date(value).ok_or_else(|| arg_error(name, "a date as YYYY-MM-DD")))
+        .map(|value| {
+            v2::date(value)
+                .filter(|d| pr::validate_cycle_date(name, *d).is_ok())
+                .ok_or_else(|| arg_error(name, "a date from 0001-01-01 to 9999-12-31 as YYYY-MM-DD"))
+        })
         .transpose()
 }
 
@@ -109,90 +114,65 @@ struct Rows<T> {
     links: HashMap<Uuid, Vec<String>>,
 }
 
-async fn src_kinds(conn: &mut PgConnection, srcs: Vec<String>) -> ToolResult<HashMap<String, String>> {
-    Ok(
-        sqlx::query_as::<_, (String, String)>("select id, kind from src where id = any($1)")
-            .bind(&srcs)
-            .fetch_all(conn)
-            .await?
-            .into_iter()
-            .collect(),
-    )
-}
-
 const AT_CUTOFF: &str = "profile_id = $1 and ($2::timestamptz is null or recorded_at <= $2) \
                          and status <> 'provisional'";
 const LIFECYCLE_AT: &str =
     "case when $2::timestamptz is not null and superseded_at > $2 then 'current' else status end";
 
-async fn entries_at(call: &mut Call<'_>) -> ToolResult<Rows<CycleEntryRow>> {
+/// The daily entries and the periods recorded by the call's cutoff, their live links and their
+/// source kinds, read in one statement. The call's transaction reads committed data statement by
+/// statement, so separate reads could see a CSV import's period and miss the day it brought in the
+/// same commit; one statement reads one snapshot, so the answer sees a commit whole or not at all.
+async fn rows_at(call: &mut Call<'_>) -> ToolResult<(Rows<CycleEntryRow>, Rows<CycleIntervalRow>)> {
     let profile = call.perm()?.profile.id;
     let sql = format!(
-        "select id, profile_id, entry_date, flow, pain, symptoms, note, recorded_at, src_id, accepted_by, \
-         {LIFECYCLE_AT} as status, status_reason, supersedes, superseded_at, sensitivity \
-         from cycle_entry where {AT_CUTOFF} order by entry_date desc, id"
+        "with e as (select id, profile_id, entry_date, flow, pain, symptoms, note, recorded_at, src_id, \
+           accepted_by, {LIFECYCLE_AT} as status, status_reason, supersedes, superseded_at, sensitivity \
+           from cycle_entry where {AT_CUTOFF}), \
+         i as (select id, profile_id, start_on, end_on, start_precision, end_precision, classification, \
+           recorded_at, src_id, accepted_by, {LIFECYCLE_AT} as status, status_reason, supersedes, \
+           superseded_at, sensitivity from cycle_interval where {AT_CUTOFF}), \
+         k as (select l.entry_id, l.interval_id, l.src_id, l.linked_at, l.id from cycle_source_link l \
+           where l.profile_id = $1 and (l.entry_id in (select id from e) or l.interval_id in (select id from i)) \
+           and ($2::timestamptz is null or l.linked_at <= $2) and {live}) \
+         select (select coalesce(json_agg(e order by e.entry_date desc, e.id), '[]'::json) from e), \
+           (select coalesce(json_agg(i order by i.start_on desc, i.id), '[]'::json) from i), \
+           (select coalesce(json_agg(json_build_array(k.entry_id, k.interval_id, k.src_id) \
+              order by k.linked_at, k.id), '[]'::json) from k), \
+           (select coalesce(json_object_agg(s.id, s.kind), '{{}}'::json) from src s \
+              where s.id in (select src_id from e union select src_id from i))",
+        live = ch::live_link_sql("l")
     );
-    let rows: Vec<CycleEntryRow> = sqlx::query_as(AssertSqlSafe(sql))
+    let (entries, intervals, links, kinds): (Value, Value, Value, Value) = sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile)
         .bind(call.as_of.at_utc())
-        .fetch_all(&mut *call.conn)
+        .fetch_one(&mut *call.conn)
         .await?;
-    let src_kind = src_kinds(call.conn, rows.iter().map(|r| r.src_id.clone()).collect()).await?;
-    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    let links = links_at(call, &ids, &[]).await?;
-    Ok(Rows {
-        rows,
-        src_kind,
-        links: links.entries,
-    })
-}
-
-async fn intervals_at(call: &mut Call<'_>) -> ToolResult<Rows<CycleIntervalRow>> {
-    let profile = call.perm()?.profile.id;
-    let sql = format!(
-        "select id, profile_id, start_on, end_on, start_precision, end_precision, classification, recorded_at, \
-         src_id, accepted_by, {LIFECYCLE_AT} as status, status_reason, supersedes, superseded_at, sensitivity \
-         from cycle_interval where {AT_CUTOFF} order by start_on desc, id"
-    );
-    let rows: Vec<CycleIntervalRow> = sqlx::query_as(AssertSqlSafe(sql))
-        .bind(profile)
-        .bind(call.as_of.at_utc())
-        .fetch_all(&mut *call.conn)
-        .await?;
-    let src_kind = src_kinds(call.conn, rows.iter().map(|r| r.src_id.clone()).collect()).await?;
-    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    let links = links_at(call, &[], &ids).await?;
-    Ok(Rows {
-        rows,
-        src_kind,
-        links: links.intervals,
-    })
-}
-
-async fn links_at(call: &mut Call<'_>, entries: &[Uuid], intervals: &[Uuid]) -> ToolResult<ch::Corroboration> {
-    let profile = call.perm()?.profile.id;
+    let decode = ownhealth_core::Error::from;
+    let entries: Vec<CycleEntryRow> = serde_json::from_value(entries).map_err(decode)?;
+    let intervals: Vec<CycleIntervalRow> = serde_json::from_value(intervals).map_err(decode)?;
+    let links: Vec<(Option<Uuid>, Option<Uuid>, String)> = serde_json::from_value(links).map_err(decode)?;
+    let src_kind: HashMap<String, String> = serde_json::from_value(kinds).map_err(decode)?;
     let mut out = ch::Corroboration::default();
-    // a link whose file was retracted or moved corroborates nothing ([`ch::live_link_sql`])
-    let rows: Vec<(Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select l.entry_id, l.interval_id, l.src_id from cycle_source_link l \
-         where l.profile_id = $1 and (l.entry_id = any($2) or l.interval_id = any($3)) \
-         and ($4::timestamptz is null or l.linked_at <= $4) and {} order by l.linked_at, l.id",
-        ch::live_link_sql("l")
-    )))
-    .bind(profile)
-    .bind(entries)
-    .bind(intervals)
-    .bind(call.as_of.at_utc())
-    .fetch_all(&mut *call.conn)
-    .await?;
-    for (entry, interval, src) in rows {
+    for (entry, interval, src) in links {
         if let Some(id) = entry {
             out.entries.entry(id).or_default().push(src);
         } else if let Some(id) = interval {
             out.intervals.entry(id).or_default().push(src);
         }
     }
-    Ok(out)
+    Ok((
+        Rows {
+            rows: entries,
+            src_kind: src_kind.clone(),
+            links: out.entries,
+        },
+        Rows {
+            rows: intervals,
+            src_kind,
+            links: out.intervals,
+        },
+    ))
 }
 
 fn entry_view(call: &Call<'_>, rows: &Rows<CycleEntryRow>, row: &CycleEntryRow) -> ToolResult<Value> {
@@ -210,7 +190,12 @@ fn entry_view(call: &Call<'_>, rows: &Rows<CycleEntryRow>, row: &CycleEntryRow) 
         fields.insert("pain".into(), json!(pain));
     }
     if let Some(note) = &row.note {
-        fields.insert("note".into(), untrusted(Some(note), origin)?);
+        let (shown, cut) = bounded_note(note);
+        let mut value = untrusted(Some(shown), origin)?;
+        if cut {
+            value["truncated"] = json!(true);
+        }
+        fields.insert("note".into(), value);
     }
     let mut view = json!({
         "id": v2::record_handle(secret, call.principal, ENTRY, row.id),
@@ -224,6 +209,32 @@ fn entry_view(call: &Call<'_>, rows: &Rows<CycleEntryRow>, row: &CycleEntryRow) 
         view["based_on"] = json!(links);
     }
     Ok(view)
+}
+
+/// How much of a note one entry shows, measured as the answer's budget measures it (characters of
+/// the escaped JSON, `envelope::estimate_tokens`): about 2,300 tokens, so one entry with its envelope
+/// fits the default budget of 4,000 whatever its note holds. Every note of ordinary text up to the
+/// writer's limit (`CYCLE_NOTE_MAX_CHARS`) fits whole.
+const NOTE_SHOWN_ESCAPED: usize = 8_000;
+
+/// The note as shown, and whether it was cut to [`NOTE_SHOWN_ESCAPED`].
+fn bounded_note(note: &str) -> (&str, bool) {
+    // as `json.dumps` writes a character with `ensure_ascii`
+    let escaped = |c: char| match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c if c.is_ascii() => 1,
+        c if (c as u32) > 0xFFFF => 12,
+        _ => 6,
+    };
+    let mut used = 0;
+    for (i, c) in note.char_indices() {
+        used += escaped(c);
+        if used > NOTE_SHOWN_ESCAPED {
+            return (&note[..i], true);
+        }
+    }
+    (note, false)
 }
 
 fn interval_view(call: &Call<'_>, rows: &Rows<CycleIntervalRow>, row: &CycleIntervalRow) -> Value {
@@ -327,7 +338,8 @@ fn entry_fields_schema() -> Value {
             "flow": {"enum": CYCLE_FLOWS},
             "pain": {"type": "integer", "minimum": CYCLE_PAIN_MIN, "maximum": CYCLE_PAIN_MAX},
             "symptoms": {"type": "array", "items": {"enum": CYCLE_SYMPTOMS}},
-            "note": {"type": "object"},
+            // minimal mode redacts a note to null (`redact`)
+            "note": {"type": ["object", "null"]},
             "sensitivity": {"type": "array", "items": {"type": "string"}},
         },
         "additionalProperties": false,
@@ -406,7 +418,7 @@ fn audit_handles(records: &[Value], backing: &HashMap<String, Uuid>) -> Vec<(Str
 pub async fn list_cycle_entries(call: &mut Call<'_>) -> ToolResult<Answer> {
     require_read(call.perm()?)?;
     let (from, to) = date_range(call)?;
-    let rows = entries_at(call).await?;
+    let (rows, _) = rows_at(call).await?;
     let mut records = Vec::with_capacity(rows.rows.len());
     let mut backing = HashMap::new();
     for row in &rows.rows {
@@ -479,7 +491,9 @@ pub fn history_data_schema() -> Value {
             "to": {"type": "string"},
             "periods": {"type": "array", "items": record_schema(interval_fields_schema())},
             "period_cycles": {"type": "array", "items": {"type": "object"}},
+            "period_cycles_total": {"type": "integer", "minimum": 0},
             "logged_cycles": {"type": "array", "items": {"type": "object"}},
+            "logged_cycles_total": {"type": "integer", "minimum": 0},
             "coverage": {
                 "type": "object",
                 "required": ["days", "logged", "in_period_only", "unknown"],
@@ -507,11 +521,18 @@ pub const CYCLES_SHOWN: usize = 6;
 /// `list_cycle_entries` over the cycle's dates lists them all.
 pub const CYCLE_ENTRIES_SHOWN: usize = 3;
 
-/// The newest `n` of `items` (oldest first), and how many older ones were left out.
+/// The newest `n` of `items` (given oldest first), newest first, and how many older ones were left out.
 fn newest<T>(mut items: Vec<T>, n: usize) -> (Vec<T>, usize) {
     let left_out = items.len().saturating_sub(n);
     items.drain(..left_out);
+    items.reverse();
     (items, left_out)
+}
+
+/// The day a history reads to: the day of the call's pinned cutoff, which every page of the answer
+/// shares (a resumed page takes its day from the cursor's cutoff). Without a cutoff, the call's day.
+fn history_day(as_of: &super::AsOf) -> NaiveDate {
+    as_of.at.map_or(as_of.day, |at| at.date_naive())
 }
 
 /// The stored IDs behind every record handle a history answer returns: its periods and the days and
@@ -540,7 +561,7 @@ pub fn history_returned_ids(data: &Value, handles: &[(String, Uuid)]) -> Vec<Str
 pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     require_read(call.perm()?)?;
     let (from, to) = date_range(call)?;
-    let as_of = call.as_of.day;
+    let as_of = history_day(&call.as_of);
     let (from, to) = ch::history_range(from, to, as_of).map_err(|_| {
         arg_error(
             "from",
@@ -550,8 +571,7 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             ),
         )
     })?;
-    let entries = entries_at(call).await?;
-    let intervals = intervals_at(call).await?;
+    let (entries, intervals) = rows_at(call).await?;
     // The source gate runs before anything is derived: a record the caller may not see (its file
     // moved to another profile, a source it cannot open) feeds no date, count or cycle length.
     let mut srcs: Vec<String> = entries
@@ -939,6 +959,10 @@ async fn prepare_entry(
         .and_then(Value::as_str)
         .and_then(v2::date)
         .ok_or_else(|| field_error("date", "a date as YYYY-MM-DD"))?;
+    // the writer's own bound (`validate_cycle_date`): a date it refuses never waits for a review
+    if pr::validate_cycle_date("date", date).is_err() {
+        return Err(field_error("date", "a date from 0001-01-01 to 9999-12-31"));
+    }
     let flow = match model.get("flow") {
         None | Some(Value::Null) => None,
         Some(Value::String(f)) if CYCLE_FLOWS.contains(&f.as_str()) => Some(f.clone()),
@@ -1311,4 +1335,49 @@ async fn apply_interval(
         ids: vec![id],
         src_ids: vec![src],
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use chrono::{FixedOffset, TimeZone};
+
+    use super::*;
+
+    #[test]
+    fn a_note_is_cut_only_when_it_would_not_fit_the_budget() {
+        let plain = "a".repeat(pr::CYCLE_NOTE_MAX_CHARS);
+        assert_eq!(bounded_note(&plain), (plain.as_str(), false));
+        let control = "\u{1}".repeat(pr::CYCLE_NOTE_MAX_CHARS);
+        let (shown, cut) = bounded_note(&control);
+        assert!(cut);
+        assert_eq!(shown.chars().count(), NOTE_SHOWN_ESCAPED / 6);
+        // a note of accented text up to the limit stays whole
+        let accented = "ñ".repeat(NOTE_SHOWN_ESCAPED / 6);
+        assert_eq!(bounded_note(&accented), (accented.as_str(), false));
+    }
+
+    #[test]
+    fn newest_keeps_the_newest_cycles_newest_first() {
+        assert_eq!(newest(vec![1, 2, 3, 4], 2), (vec![4, 3], 2));
+        assert_eq!(newest(vec![1, 2], 6), (vec![2, 1], 0));
+    }
+
+    #[test]
+    fn the_history_day_is_the_day_of_the_pinned_cutoff() {
+        // A call pinned just before midnight, whose clock read the next day: every page reads to the
+        // cutoff's day, the day a resumed page derives from the cursor.
+        let cutoff = FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 12, 23, 59, 59)
+            .unwrap();
+        let first = super::super::AsOf {
+            day: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+            at: Some(cutoff),
+            label: "2026-12-13".into(),
+        };
+        assert_eq!(history_day(&first), NaiveDate::from_ymd_opt(2026, 12, 12).unwrap());
+        let unpinned = super::super::AsOf { at: None, ..first };
+        assert_eq!(history_day(&unpinned), NaiveDate::from_ymd_opt(2026, 12, 13).unwrap());
+    }
 }

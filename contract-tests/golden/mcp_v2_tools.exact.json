@@ -197,11 +197,19 @@
                 "type": "object"
               }
             },
+            "period_cycles_total": {
+              "type": "integer",
+              "minimum": 0
+            },
             "logged_cycles": {
               "type": "array",
               "items": {
                 "type": "object"
               }
+            },
+            "logged_cycles_total": {
+              "type": "integer",
+              "minimum": 0
             },
             "coverage": {
               "type": "object",
@@ -1134,7 +1142,10 @@
                         }
                       },
                       "note": {
-                        "type": "object"
+                        "type": [
+                          "object",
+                          "null"
+                        ]
                       },
                       "sensitivity": {
                         "type": "array",

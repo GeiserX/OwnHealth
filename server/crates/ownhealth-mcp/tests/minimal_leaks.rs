@@ -1556,6 +1556,39 @@ async fn the_cycle_history_reads_in_minimal_mode_without_a_name_or_a_date() -> R
     Ok(())
 }
 
+/// Each cycle answer, in minimal and in full mode, is valid against the data schema its tool lists,
+/// so a strict client accepts it: the history's cycle totals and a note minimal mode redacted to null.
+#[tokio::test]
+async fn the_cycle_answers_match_their_listed_output_schemas() -> R {
+    use ownhealth_mcp::tools::cycle::{HISTORY_SPEC, LIST_SPEC};
+    let f = fixture().await?;
+    let full =
+        f.w.token(Tok {
+            identity_mode: "full",
+            profiles: vec!["alex"],
+            ..Tok::default()
+        })
+        .await?;
+    let minimal = f.w.handle(&f.tok, "alex").await?;
+    for (tok, p) in [(f.tok.as_str(), minimal.as_str()), (full.as_str(), "alex")] {
+        let cl = f.w.connect(tok).await?;
+        for (spec, args) in [
+            (&LIST_SPEC, json!({"profile": p, "lifecycle": "all"})),
+            (
+                &HISTORY_SPEC,
+                json!({"profile": p, "from": "2026-08-01", "to": "2026-10-01"}),
+            ),
+        ] {
+            let data = cl.call(spec.name, args).await?.ok()["data"].clone();
+            let schema = spec.as_mcp()["outputSchema"]["properties"]["data"].clone();
+            let validator = jsonschema::validator_for(&schema)?;
+            let errors: Vec<String> = validator.iter_errors(&data).map(|e| e.to_string()).collect();
+            assert!(errors.is_empty(), "{} ({tok}): {errors:?}\n{data}", spec.name);
+        }
+    }
+    Ok(())
+}
+
 /// A minimal reader without the cycle gate (read:sensitive) is refused every cycle tool with the
 /// scope it lacks, opens no cycle source, and finds none on another surface.
 #[tokio::test]
@@ -1570,9 +1603,6 @@ async fn a_minimal_reader_without_the_cycle_gate_sees_no_cycle_source() -> R {
     ] {
         let r = cl.call_tool(tool, args).await?;
         let e = r.err();
-        if e["code"] == "unknown_tool" {
-            continue;
-        }
         assert_eq!(e["code"], "scope_missing", "{tool}: {e}");
         assert_eq!(e["missing"], json!(["read:sensitive"]), "{tool}: {e}");
     }
