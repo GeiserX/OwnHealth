@@ -1488,7 +1488,16 @@ async fn a_note_locks_the_documents_it_quotes_in_id_order() -> R {
         ]
     }))?;
     let src = SrcRef::New(SrcIn::manual(Some(user)));
-    let adding = add_note(&mut note, &blobs, &perm, &input, &src, None, false);
+    let adding = add_note(
+        &mut note,
+        &blobs,
+        &perm,
+        &ownhealth_core::testing::OpensEverySource,
+        &input,
+        &src,
+        None,
+        false,
+    );
     let probe = async {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
