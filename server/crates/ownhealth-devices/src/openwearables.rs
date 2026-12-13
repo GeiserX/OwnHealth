@@ -8,7 +8,9 @@
 //! holds the others back; a row that does not read is counted and left out. A poll reads the 7 days
 //! before a vendor's cursor again for late uploads and corrections. `source_item` archives each
 //! distinct payload once. The sample and score stores compare incoming rows with their current
-//! values. A failed re-read is named and skipped so the vendor's newer days can still be stored.
+//! values. A failed re-read is named and skipped so the vendor's newer days can still be stored; the
+//! day it failed on is kept in the cursor (`holes`) and read again at each poll until it reads, even
+//! once the cursor has moved past the re-read window.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -586,7 +588,14 @@ impl Pull<'_> {
                     return false;
                 }
                 if !scores::is_score_key(&row.series) && metric(&row.series, &row.unit, row.value).is_none() {
-                    *out.skipped.entry("unsupported_series".into()).or_default() += 1;
+                    // A series OwnHealth maps, in a unit it does not take, is this vendor's data that does
+                    // not arrive: it counts as a row that does not read, so its clock starts.
+                    if METRICS.iter().any(|m| m.0 == row.series) {
+                        *out.skipped.entry("unsupported_unit".into()).or_default() += 1;
+                        self.unreadable += 1;
+                    } else {
+                        *out.skipped.entry("unsupported_series".into()).or_default() += 1;
+                    }
                     return false;
                 }
                 true
@@ -672,6 +681,34 @@ fn mark(cursor: Option<&Value>, provider: &str) -> Option<DateTime<Utc>> {
     cursor?.get("providers")?.get(provider)?.as_str()?.parse().ok()
 }
 
+/// Failed re-reads a vendor still owes: the starts of the UTC days that did not read, oldest first, at
+/// most this many (the oldest go first).
+const MAX_HOLES: usize = 31;
+
+/// The starts of the UTC days that [from, to) touches.
+fn utc_days(from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<DateTime<Utc>> {
+    let mut day = from.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
+    let mut days = Vec::new();
+    while day < to {
+        days.push(day);
+        day += Duration::days(1);
+    }
+    days
+}
+
+/// The days of a vendor's re-read window that failed and have not read since (`holes`).
+fn holes(cursor: Option<&Value>, provider: &str) -> Vec<DateTime<Utc>> {
+    let mut days: Vec<DateTime<Utc>> = cursor
+        .and_then(|c| c.get("holes")?.get(provider)?.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t.as_str()?.parse().ok())
+        .collect();
+    days.sort_unstable();
+    days.dedup();
+    days
+}
+
 async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> {
     let Some(binding) = binding(&ctx.pool, source).await? else {
         return Ok(RunOutcome::default());
@@ -755,10 +792,23 @@ async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> 
         let new_before = out.new;
         let mut unreadable_new = 0;
         let stored_until = mark(cursor.as_ref(), provider).map(|t| t.min(now));
-        let mut from = stored_until.map_or(now - Duration::days(BACKFILL_DAYS), |t| {
+        let window = stored_until.map_or(now - Duration::days(BACKFILL_DAYS), |t| {
             t - Duration::days(OVERLAP_DAYS)
         });
-        for _ in 0..MAX_DAYS_PER_POLL {
+        // The days that failed before and fell out of the re-read window are read first, one day each,
+        // then the window. A day that fails again stays owed; one that reads is settled.
+        let owed: Vec<DateTime<Utc>> = holes(cursor.as_ref(), provider)
+            .into_iter()
+            .filter(|day| *day < window)
+            .collect();
+        let mut still_owed: Vec<DateTime<Utc>> = owed.clone();
+        let mut queue = owed.into_iter();
+        let mut next_from = window;
+        for _ in 0..MAX_DAYS_PER_POLL + MAX_HOLES {
+            let (from, owed_day) = match queue.next() {
+                Some(day) => (day, true),
+                None => (next_from, false),
+            };
             if from >= now {
                 break;
             }
@@ -785,17 +835,32 @@ async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> 
             let bundle = match read {
                 Ok(bundle) => bundle,
                 Err(err) => {
-                    // Days the vendor already stored: go on after them. The next poll's window starts
-                    // at the same place, so it tries these days again.
-                    if let Some(until) = stored_until.filter(|until| to <= *until) {
-                        skipped.push((provider, err));
-                        from = until;
+                    // Days the vendor already stored: named, kept as owed in the cursor until they read,
+                    // and the other days go on.
+                    if owed_day || stored_until.is_some_and(|until| to <= until) {
+                        // Owed as the whole UTC days the read touched. The window starts at the mark,
+                        // which moves with every poll, so the failed reads of polls minutes apart
+                        // overlap; as whole days they share their entries, and MAX_HOLES holds that
+                        // many distinct days.
+                        still_owed.retain(|d| *d != from);
+                        for day in utc_days(from, to) {
+                            if !still_owed.contains(&day) {
+                                still_owed.push(day);
+                            }
+                        }
+                        if !skipped.iter().any(|(p, _)| *p == provider) {
+                            skipped.push((provider, err));
+                        }
+                        if !owed_day {
+                            next_from = to;
+                        }
                         continue;
                     }
                     failed.push((provider, err));
                     break;
                 }
             };
+            still_owed.retain(|d| *d != from);
             // Rows that do not read on days past the mark and no new usable row of the vendor yet: if this
             // day stores none either, its clock starts in the commit that moves the mark past these rows.
             // A vendor the cursor holds no health of yet gets it from this poll's report, as the end of
@@ -815,7 +880,7 @@ async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> 
                 source,
                 &binding,
                 cursor.as_ref(),
-                provider,
+                (provider, &still_owed),
                 to,
                 bundle,
                 unreadable_start,
@@ -828,7 +893,9 @@ async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> 
                 return Err(binding_changed());
             };
             cursor = Some(next);
-            from = to;
+            if !owed_day {
+                next_from = to;
+            }
         }
         // Judged for a vendor that then failed too, so a failure does not hide it.
         if out.new > new_before {
@@ -1008,8 +1075,8 @@ async fn lock_live_binding(
     .unwrap_or(false))
 }
 
-/// Store one vendor's day and move its cursor to `to`, in one transaction. None when the binding
-/// changed since the poll read it: nothing is written then. `unreadable_start` starts the vendor's clock
+/// Store one vendor's day and move its cursor to `to`, in one transaction, with the days it still
+/// owes (`holes`). None when the binding changed since the poll read it: nothing is written then. `unreadable_start` starts the vendor's clock
 /// for rows that do not read, if it is not running, when the day stores no new usable row; it is the
 /// vendor's whole health when the cursor holds none yet.
 #[allow(clippy::too_many_arguments)]
@@ -1018,7 +1085,7 @@ async fn store_day(
     source: Uuid,
     binding: &Binding,
     cursor: Option<&Value>,
-    provider: &str,
+    (provider, owed): (&str, &[DateTime<Utc>]),
     to: DateTime<Utc>,
     bundle: Bundle,
     unreadable_start: Option<ConnectionHealth>,
@@ -1034,6 +1101,17 @@ async fn store_day(
     let mut next = cursor.cloned().unwrap_or_else(|| json!({}));
     if mark(cursor, provider).is_none_or(|t| t < to) {
         next["providers"][provider] = json!(to);
+    }
+    let mut owed = owed.to_vec();
+    owed.sort_unstable();
+    owed.dedup();
+    let owed = &owed[owed.len().saturating_sub(MAX_HOLES)..];
+    if owed.is_empty() {
+        if let Some(holes) = next.get_mut("holes").and_then(Value::as_object_mut) {
+            holes.shift_remove(provider);
+        }
+    } else {
+        next["holes"][provider] = json!(owed);
     }
     // A new usable row ends the vendor's clock for rows that do not read, and a day past the mark with
     // only such rows starts it, in the commit that moves the mark: if a later day of this poll fails,
