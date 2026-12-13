@@ -520,12 +520,26 @@ async fn accept_candidate(
         .unwrap_or_default();
     let mut data = received.clone();
     data.extend(edits.clone());
-    let obs = ObservationIn::from_json(Value::Object(data))?;
-    let edited: BTreeSet<String> = edits
+    let mut obs = ObservationIn::from_json(Value::Object(data))?;
+    let mut edited: BTreeSet<String> = edits
         .iter()
         .filter(|(k, v)| received.get(k.as_str()) != Some(*v))
         .map(|(k, _)| k.clone())
         .collect();
+    // Numeric bounds come from the printed range: clearing the range clears them, and an edit
+    // cannot clear the range while it sets bounds.
+    if edited.contains("printed_ref_range") && obs.printed_ref_range.is_none() {
+        let bound = ["ref_low", "ref_high", "ref_applies"];
+        if bound.iter().any(|k| edits.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(Error::Review(
+                "a cleared printed range cannot keep reference bounds".into(),
+            ));
+        }
+        obs.ref_low = None;
+        obs.ref_high = None;
+        obs.ref_applies = None;
+        edited.extend(bound.map(String::from));
+    }
     let obs = reconcile_fhir(obs, &edited);
     let mut src_json = payload
         .get("src")

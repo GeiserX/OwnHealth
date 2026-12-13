@@ -2155,3 +2155,101 @@ async fn printed_range_replacement_uses_the_report_language() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn clearing_printed_ref_range_clears_numeric_bounds() -> R {
+    use ownhealth_core::acceptance::Check;
+    use ownhealth_core::observations::{ObservationIn, get_observation};
+    use ownhealth_core::review::{self, RouteFact};
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+
+    // Review accept path: clearing printed_ref_range on a candidate clears derived bounds.
+    let candidate = ObservationIn::from_json(json!({
+        "profile_id": w.pid("alex"),
+        "category": "laboratory",
+        "source_kind": "clinical",
+        "printed_name": "Synthetic glucose",
+        "printed_value": "92",
+        "printed_unit": "mg/dL",
+        "value_num": "92",
+        "alias_group": "synthetic",
+        "derivation_version": "test",
+        "printed_ref_range": "70 - 100",
+        "ref_low": "70",
+        "ref_high": "100",
+        "ref_applies": {"sex": "M"},
+        "effective_at": "2024-03-03T00:00:00Z"
+    }))?;
+    let src = SrcIn {
+        profile_id: Some(w.pid("alex")),
+        ..SrcIn::new("document_region")
+    };
+    let held = review::route_fact(
+        &mut conn,
+        RouteFact::new(
+            &candidate,
+            &src,
+            &[Check::fail("range", "range_parse")],
+            0.99,
+            "rules_text",
+            "matched",
+        ),
+    )
+    .await?;
+    let item_id = held.review_item_id.ok_or_else(|| anyhow::anyhow!("held item"))?;
+    let refused = review::accept(
+        &mut conn,
+        item_id,
+        w.user("alex"),
+        Some(&json!({"printed_ref_range": null, "ref_high": "100"})),
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "accepting printed_ref_range: null with numeric ref_high must be refused"
+    );
+    let created = review::accept(
+        &mut conn,
+        item_id,
+        w.user("alex"),
+        Some(&json!({"printed_ref_range": null})),
+    )
+    .await?;
+    let accepted = get_observation(&mut conn, created[0])
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("accepted candidate"))?;
+    assert_eq!(accepted.printed_ref_range, None);
+    assert_eq!((accepted.ref_low, accepted.ref_high), (None, None));
+    assert_eq!(accepted.ref_applies, None);
+
+    // MCP correction path: a row with stale numeric bounds and no printed range clears them on range: null.
+    let stale = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Synthetic glucose",
+            "printed_value": "92",
+            "printed_unit": "mg/dL",
+            "value_num": "92",
+            "printed_ref_range": null,
+            "ref_low": "70",
+            "ref_high": "100",
+            "ref_applies": {"sex": "M"}
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, stale.id, json!({"range": null})).await?.ok();
+    let corrected_id = accept_correction(&w, queued).await?;
+    let corrected = get_observation(&mut conn, corrected_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected stale bounds"))?;
+    assert_eq!(corrected.printed_ref_range, None);
+    assert_eq!((corrected.ref_low, corrected.ref_high), (None, None));
+    assert_eq!(corrected.ref_applies, None);
+    Ok(())
+}

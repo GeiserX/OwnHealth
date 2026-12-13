@@ -692,6 +692,12 @@ async fn observation_input(
     } else {
         normalize_row(conn, &inputs).await?.observation
     };
+    // numeric bounds need a printed range: a range cleared with null takes its bounds with it
+    if fields.get("range").is_some_and(Value::is_null) {
+        obs.ref_low = None;
+        obs.ref_high = None;
+        obs.ref_applies = None;
+    }
     obs.category = category;
     obs.source_kind = "agent_written".into();
     if let Some(loinc) = loinc {

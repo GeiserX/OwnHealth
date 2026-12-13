@@ -103,20 +103,12 @@ fn unique(tokens: &[String]) -> usize {
     t.len()
 }
 
-/// The comparator a printed or proposed value starts with, spelled one way.
+/// The comparator a printed or proposed value starts with, spelled one way: the leading symbols read
+/// by the shared rules (`=<` is `<=`, `≥` is `>=`), so a lab's spelling never counts as a difference.
 fn comparator(text: &str) -> Option<&'static str> {
     let t = text.trim();
-    [
-        ("<=", "<="),
-        (">=", ">="),
-        ("≤", "<="),
-        ("≥", ">="),
-        ("<", "<"),
-        (">", ">"),
-    ]
-    .into_iter()
-    .find(|(p, _)| t.starts_with(p))
-    .map(|(_, c)| c)
+    let end = t.find(|c: char| !"<>=≤≥".contains(c)).unwrap_or(t.len());
+    ownhealth_core::titre::normalize_comparator(&t[..end])
 }
 
 /// Whether the words at `hit` read as `value` and `unit`: None when they do, else what differs.
@@ -144,11 +136,26 @@ fn reads_as_proposed(words: &[Word], hit: &[f64; 4], value: &str, unit: Option<&
     // Include the suffix of a numeric value (92H, 92g) in the same scan as separate words.
     let glued = printed.text.trim_start_matches(|c: char| "<>=≤≥+-~ ".contains(c));
     let suffix = glued.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
-    let tokens = std::iter::once(suffix)
+    let tokens: Vec<&str> = std::iter::once(suffix)
         .filter(|s| !s.is_empty() && s.len() < glued.len())
-        .chain(line.iter().skip(first + n).map(|w| w.text.trim()));
+        .chain(line.iter().skip(first + n).map(|w| w.text.trim()))
+        .collect();
+    printed_unit_mismatch(&tokens, unit)
+}
+
+/// Whether the words printed after a value show another unit than `unit`: None when they show it
+/// or show none. OCR keeps the words a lab spaced apart (`mg / dL`), so a unit is put back together
+/// first: a `/` joins the words on both sides of it.
+fn printed_unit_mismatch(tokens: &[&str], unit: &str) -> Option<&'static str> {
+    let mut words: Vec<String> = Vec::new();
+    for token in tokens.iter().copied().filter(|t| !t.is_empty()) {
+        match words.last_mut() {
+            Some(last) if last.ends_with('/') || token.starts_with('/') => last.push_str(token),
+            _ => words.push(token.to_string()),
+        }
+    }
     let mut candidate = None;
-    for token in tokens {
+    for token in words.iter().map(String::as_str) {
         match printed_token(token) {
             // L can mean low or litre. A following unit resolves it as a flag.
             PrintedToken::Flag if token == "L" => candidate = Some(token),
@@ -401,6 +408,70 @@ mod tests {
         for (shown, wrong) in [("g", "kg"), ("L", "mL"), ("U", "mg"), ("h", "s")] {
             assert_eq!(unit_mismatch(shown, wrong), Some("unit"), "{shown}");
             assert_eq!(unit_mismatch(shown, shown), None, "{shown}");
+        }
+    }
+
+    #[test]
+    fn comparator_aliases_match_normalizer() {
+        let le = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("=<0,5", 300.0, 330.0),
+                ("mg/dL", 340.0, 370.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&le, "Glucosa", "<=0,5", Some("mg/dL"), None).is_some());
+        let at = locate_row(&le, "Glucosa", "<0,5", Some("mg/dL"), None).expect("printed =<0,5");
+        assert_eq!(at.mismatch, Some("comparator"));
+        assert!(ground_row(&le, "Glucosa", "0,5", Some("mg/dL"), None).is_none());
+
+        let ge = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("=>10", 300.0, 325.0),
+                ("mg/dL", 340.0, 370.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&ge, "Glucosa", ">=10", Some("mg/dL"), None).is_some());
+        let at = locate_row(&ge, "Glucosa", ">10", Some("mg/dL"), None).expect("printed =>10");
+        assert_eq!(at.mismatch, Some("comparator"));
+
+        let apart = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("=<", 285.0, 296.0),
+                ("0,5", 300.0, 315.0),
+                ("mg/dL", 340.0, 370.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&apart, "Glucosa", "<=0.5", Some("mg/dL"), None).is_some());
+    }
+
+    #[test]
+    fn split_printed_units_are_assembled_before_comparison() {
+        for (tail, proposed) in [
+            ("mg / dL", "mg/dL"),
+            ("mg/ dL", "mg/dL"),
+            ("mg /dL", "mg/dL"),
+            ("mmol / L", "mmol/L"),
+            ("H mg / dL 70-100", "mg/dL"),
+            ("70-100 mg / dL", "mg/dL"),
+            ("L / min", "L/min"),
+            ("x10^3 / µL", "10*3/uL"),
+        ] {
+            assert_eq!(unit_mismatch(tail, proposed), None, "{tail} vs {proposed}");
+        }
+        for (tail, wrong) in [
+            ("mg / dL", "mg"),
+            ("mg / dL", "mmol/L"),
+            ("mmol / L", "mg/dL"),
+            ("H mg / dL 70-100", "mmol/L"),
+            ("L / min", "mL/min"),
+        ] {
+            assert_eq!(unit_mismatch(tail, wrong), Some("unit"), "{tail} vs {wrong}");
         }
     }
 
