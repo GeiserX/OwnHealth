@@ -728,6 +728,9 @@ async fn deleting_the_first_accepter_keeps_each_versions_first_rank() -> anyhow:
     let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
     let mut tx = db.pool.begin().await?;
     intake::install_sql_mutants(&mut tx).await?;
+    // Several uploads and imports share this one transaction, where the app runs each in its own:
+    // lock rows the way the demo seed does.
+    ownhealth_core::lock_set::own_rows_only(&mut tx).await?;
     let fam = ownhealth_core::demo::create_rivera_family(&mut tx, "Fernhollow synthetic household").await?;
     let (sam, lucia, editor) = (fam.profile("sam"), fam.profile("lucia"), fam.user("sam"));
     let upload = async |tx: &mut sqlx::PgConnection,
