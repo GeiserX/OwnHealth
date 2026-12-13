@@ -151,8 +151,10 @@ pub async fn get_source(conn: &mut PgConnection, id: Uuid) -> Result<Option<Sour
 }
 
 async fn query_source(conn: &mut PgConnection, id: Uuid, for_update: bool) -> Result<Option<Source>> {
-    let lock = if for_update { " for update" } else { "" };
-    let sql = format!("select {COLS} from source where id = $1{lock}");
+    if for_update {
+        crate::lock_set::lock_source(&mut *conn, id, crate::lock_set::RowMode::Update).await?;
+    }
+    let sql = format!("select {COLS} from source where id = $1");
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(conn)
@@ -192,7 +194,15 @@ fn same_feed(source: &Source, profile_id: Option<Uuid>, config: &Value) -> bool 
 /// Recheck a snapshot in the transaction that writes its delivery. A late poll must not write over
 /// another run's watermark, and switching off the old feed also stops deliveries already in flight.
 pub async fn lock_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> Result<()> {
-    let current = query_source(conn, snapshot.id, true).await?;
+    crate::lock_set::lock_source(&mut *conn, snapshot.id, crate::lock_set::RowMode::Update).await?;
+    check_personal_feed(conn, snapshot).await
+}
+
+/// [`lock_personal_feed`]'s recheck for a caller whose locks already hold the source row (a phone
+/// push's plan holds it shared, which keeps any change of the source out): a stronger lock taken there
+/// could wait on another push holding the same shared lock.
+pub async fn check_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> Result<()> {
+    let current = query_source(conn, snapshot.id, false).await?;
     if !current.is_some_and(|s| {
         s.enabled
             && s.kind == snapshot.kind
@@ -208,13 +218,33 @@ pub async fn lock_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> R
     Ok(())
 }
 
+/// Lock a source for a change in the caller's transaction: its current profile and `destination`
+/// in profile order, as profile deletion takes them, then the source row. Take it before writing any
+/// row the source owns, such as its secret. False when the source is gone.
+pub async fn lock_source_for_change(conn: &mut PgConnection, id: Uuid, destination: Option<Uuid>) -> Result<bool> {
+    crate::review_locks::lock_source_for_review(conn, id, destination, false).await
+}
+
 pub async fn update_source(conn: &mut PgConnection, id: Uuid, p: &SourcePatch) -> Result<Source> {
     if p.poll_seconds.is_some_and(|ps| ps.is_some_and(|s| s < 60)) {
         return Err(Error::Invalid("poll_seconds must be at least 60".into()));
     }
+    let sql = format!(
+        "update source set label = coalesce($2, label), \
+           profile_id = case when $3 then $4 else profile_id end, \
+           config = coalesce($5, config), \
+           secret_id = case when $6 then $7 else secret_id end, \
+           enabled = coalesce($8, enabled), \
+           poll_seconds = case when $9 then $10 else poll_seconds end \
+         where id = $1 returning {COLS}"
+    );
     let mut tx = sqlx::Connection::begin(conn).await?;
+    if !crate::review_locks::lock_source_for_review(&mut tx, id, p.profile_id.flatten(), false).await? {
+        return Err(Error::NotFound("Unknown source.".into()));
+    }
     if p.profile_id.is_some() || p.config.is_some() {
-        let current = query_source(&mut tx, id, true)
+        // the row is locked above, in the review order: read it as it stands
+        let current = query_source(&mut tx, id, false)
             .await?
             .ok_or_else(|| Error::NotFound("Unknown source.".into()))?;
         if PERSONAL_FEED_KINDS.contains(&current.kind.as_str())
@@ -231,15 +261,6 @@ pub async fn update_source(conn: &mut PgConnection, id: Uuid, p: &SourcePatch) -
             ));
         }
     }
-    let sql = format!(
-        "update source set label = coalesce($2, label), \
-           profile_id = case when $3 then $4 else profile_id end, \
-           config = coalesce($5, config), \
-           secret_id = case when $6 then $7 else secret_id end, \
-           enabled = coalesce($8, enabled), \
-           poll_seconds = case when $9 then $10 else poll_seconds end \
-         where id = $1 returning {COLS}"
-    );
     let row: Option<Source> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .bind(&p.label)
@@ -286,12 +307,10 @@ pub(crate) async fn end_gap_episode(conn: &mut PgConnection, id: Uuid, household
 
 pub async fn delete_source(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
     let mut tx = sqlx::Connection::begin(conn).await?;
-    // Take the row lock a gap check holds first. The next statement then reads with a fresh snapshot,
-    // so it sees any alert that check filed while this delete waited.
-    sqlx::query("select 1 from source where id = $1 for update")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    // Match the gap check's profile and source locks before looking for its alerts.
+    if !crate::review_locks::lock_source_for_review(&mut tx, id, None, true).await? {
+        return Ok(false);
+    }
     // A review reference is polymorphic. Close the alert in the same statement that removes
     // the source, so a disconnected device cannot leave an open review item behind.
     let removed = sqlx::query_scalar(
@@ -473,10 +492,13 @@ pub async fn finish_run(
     // Lock the source before its run, in the order a source delete takes them (the source, then its
     // runs by cascade) and begin_run writes them, so a delete never waits on this run while it waits on
     // the source.
-    sqlx::query("select 1 from source where id = (select source_id from source_run where id = $1) for no key update")
+    let source: Option<Uuid> = sqlx::query_scalar("select source_id from source_run where id = $1")
         .bind(run_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+    if let Some(source) = source {
+        crate::lock_set::lock_source(&mut tx, source, crate::lock_set::RowMode::NoKeyUpdate).await?;
+    }
     let (source_id, grant_id): (Uuid, Option<Uuid>) = sqlx::query_as(
         "update source_run set finished_at = now(), status = $2, items_seen = $3, items_new = $4, \
          items_duplicate = $5, items_quarantined = $6, errors = $7, error = $8, skipped = $9 where id = $1 \
@@ -866,9 +888,12 @@ async fn reconcile_gap(
     // The source row serializes schedulers and health writers. Read the run and review rows in
     // separate statements after acquiring the lock so they include any writer we waited for.
     let mut tx = sqlx::Connection::begin(conn).await?;
+    if !crate::review_locks::lock_source_for_review(&mut tx, id, None, false).await? {
+        return Ok(());
+    }
     let source: Option<GapSource> = sqlx::query_as(
         "select household_id, profile_id, kind, enabled, cursor, consecutive_failures, poll_seconds, \
-         last_success_at, oauth_grant_id from source where id = $1 for no key update",
+         last_success_at, oauth_grant_id from source where id = $1",
     )
     .bind(id)
     .fetch_optional(&mut *tx)

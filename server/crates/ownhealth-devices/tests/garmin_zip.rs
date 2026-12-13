@@ -113,6 +113,15 @@ async fn uploads_garmin_history_and_accounts_for_every_file() -> R {
         let profile = env.fam.profile("lucia");
         assert_eq!(out["accepted"], 41, "{out}");
         let details = &out["garmin"];
+        // a finished day's step total covers its whole day, not one hour of 24
+        let day_coverage: Option<f32> = sqlx::query_scalar(
+            "select coverage from wearable_rollup where profile_id = $1 and metric = 'steps' and bucket = 'day' \
+             and t = '2024-01-04T00:00:00Z'",
+        )
+        .bind(profile)
+        .fetch_optional(&env.db.pool)
+        .await?;
+        assert_eq!(day_coverage, Some(1.0));
         // five JSON files and one FIT file: the UploadedFiles part that holds it is no file of its own
         assert_eq!(details["files_imported"], 6);
         assert_eq!(details["gps_left_out"], true);
@@ -396,6 +405,66 @@ async fn retracting_an_older_export_keeps_the_days_a_newer_export_also_holds() -
         .await?;
     assert_eq!(flags["garmin"]["files_imported"], 1, "{flags}");
     assert_eq!(flags["import"]["accepted"], 1, "{flags}");
+    Ok(())
+}
+
+async fn jan4_steps_coverage(env: &Env) -> anyhow::Result<Option<f32>> {
+    Ok(sqlx::query_scalar(
+        "select coverage from wearable_rollup where profile_id = $1 and metric = 'steps' and bucket = 'day' \
+         and t = '2024-01-04T00:00:00Z'",
+    )
+    .bind(env.fam.profile("lucia"))
+    .fetch_optional(&env.db.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn a_finished_export_closes_a_day_first_imported_while_open() -> R {
+    let env = Env::new().await?;
+    let profile = env.fam.profile("lucia");
+    let (a, _) = upload(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+    let old_doc: Uuid = result(&env, a).await?["document_id"]
+        .as_str()
+        .expect("document")
+        .parse()?;
+    // the first export was taken while the day was still going on: its total has no end yet
+    let mut conn = env.db.pool.acquire().await?;
+    sqlx::query("update wearable_sample set t_end = null where profile_id = $1 and metric = 'steps'")
+        .bind(profile)
+        .execute(&mut *conn)
+        .await?;
+    ownhealth_ingest_structured::wearables::recompute_rollups(&mut conn, profile, None, None).await?;
+    drop(conn);
+    let open = jan4_steps_coverage(&env).await?.expect("open day rollup");
+    assert!(open < 1.0, "{open}");
+
+    // a later export holds the same day, finished, with its final total. It is another file: the same
+    // bytes again would be the same document, and retracting it would retract the first export too.
+    let (b, _) = upload(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 8100)]))])?).await?;
+    let new_doc: Uuid = result(&env, b).await?["document_id"]
+        .as_str()
+        .expect("document")
+        .parse()?;
+    assert_ne!(new_doc, old_doc);
+    let ended: Vec<(bool, f32, Uuid)> = sqlx::query_as(
+        "select t_end is not null, v, document_id from wearable_sample where profile_id = $1 and metric = 'steps'",
+    )
+    .bind(profile)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(ended, [(true, 8100.0, new_doc)]);
+    assert_eq!(jan4_steps_coverage(&env).await?, Some(1.0));
+
+    // retracting the export that finished the day imports the earlier export again: its total comes back
+    let mut tx = env.db.pool.begin().await?;
+    ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, new_doc, "test").await?;
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(new_doc)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?;
+    assert_eq!(steps(&env).await?, [("2024-01-04".to_string(), 6200.0, old_doc)]);
     Ok(())
 }
 
