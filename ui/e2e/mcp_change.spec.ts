@@ -64,7 +64,11 @@ test('an MCP procedure proposal is visible and applies only after acceptance', a
 	await expect(row).toBeFocused();
 	expect(omittedFromQueue).toBe(true);
 	await page.screenshot({ path: testInfo.outputPath('reviewed-change.png') });
+	// Only the initial queue should omit the linked proposal. Let the real reload prove it is gone.
+	await page.unroute('**/api/review?*');
+	const accepted = page.waitForResponse(`**/api/review/${proposal_id}/accept`);
 	await row.getByRole('button', { name: 'Accept', exact: true }).click();
+	expect((await accepted).ok()).toBe(true);
 	await expect(row).toHaveCount(0);
 	expect(await records()).toContain(marker);
 });
@@ -110,4 +114,48 @@ test('procedure corrections and retractions identify their existing target', asy
 		const row = page.locator(`[data-row="${proposal.proposal_id}"]`);
 		await expect(row).toContainText(`Target procedure · ${description} · ${date}`);
 	}
+});
+
+test('a review link opens an agent proposal that is not on the first queue page', async ({ page }) => {
+	const marker = 'Synthetic agent note B572';
+	const made = await page.request.post('/api/tokens', {
+		data: { label: 'Synthetic proposal link test', scopes: ['read:records', 'write:propose'], profiles: ['alex'] }
+	});
+	expect(made.ok()).toBeTruthy();
+	const { plaintext } = await made.json();
+	const queued = await page.request.post('/mcp', {
+		headers: {
+			authorization: 'Bearer ' + plaintext,
+			accept: 'application/json, text/event-stream',
+			'mcp-protocol-version': '2025-11-25'
+		},
+		data: {
+			jsonrpc: '2.0',
+			id: 1,
+			method: 'tools/call',
+			params: { name: 'propose', arguments: { profile: 'alex', kind: 'note', payload: { text: marker } } }
+		}
+	});
+	expect(queued.ok()).toBeTruthy();
+	const { result } = await queued.json();
+	expect(result.isError).toBe(false);
+	const link = new URL(result.structuredContent.data.review_url);
+	const item = link.searchParams.get('item') ?? '';
+	expect(item).not.toBe('');
+	// Simulate a queue page that comes back without the linked proposal.
+	let omittedFromQueue = false;
+	await page.route('**/api/review?*', async (route) => {
+		const response = await route.fetch();
+		const queue = await response.json();
+		const firstPage = queue.items.filter((row: { id: string }) => row.id !== item);
+		omittedFromQueue ||= firstPage.length < queue.items.length;
+		queue.items = firstPage;
+		await route.fulfill({ response, json: queue });
+	});
+	await page.goto(link.pathname + link.search + '&lang=en');
+	const row = page.locator(`[data-row="${item}"]`);
+	await expect(row).toContainText(marker);
+	await expect(row).toBeInViewport();
+	await expect(row).toBeFocused();
+	expect(omittedFromQueue).toBe(true);
 });

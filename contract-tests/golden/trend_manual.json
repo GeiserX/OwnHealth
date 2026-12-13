@@ -15,6 +15,7 @@
       "<src>": "string",
       "date": "date",
       "flag": "null",
+      "id": "uuid",
       "lab": "null",
       "loinc": "string",
       "method": {

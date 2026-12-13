@@ -48,6 +48,8 @@ services:
       OWNHEALTH_DB_PASSWORD: ${OWNHEALTH_APP_DB_PASSWORD:?set OWNHEALTH_APP_DB_PASSWORD in .env}
       OWNHEALTH_RUN_MIGRATIONS: "0" # the admin service migrated as the owner
       COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
+      # A CLI-only --profile is invisible to the app. Declare it for this run with OWNHEALTH_OW_ENABLED=1.
+      OWNHEALTH_OW_ENABLED: ${OWNHEALTH_OW_ENABLED:-}
       # On in every install, so `--profile wearables` on the command line gets the callback proxy too.
       # Without the sidecar the proxy answers 502.
       OWNHEALTH_OW_URL: ${OWNHEALTH_OW_URL:-http://ow-app:8000}

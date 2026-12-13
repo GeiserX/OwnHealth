@@ -53,6 +53,11 @@ ownhealth-rules = { workspace = true, features = ["testing"] }
 chrono.workspace = true
 # tests/langs.rs scans the sources for a renderer that picks es or en by hand
 regex.workspace = true
+# tests/review_lock_guard.rs reads every Rust file with the proc-macro lexer (proc-macro2, syn) and the
+# SQL of every literal with PostgreSQL's own parser
+pg_query.workspace = true
+proc-macro2.workspace = true
+syn.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 uuid.workspace = true

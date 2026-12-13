@@ -84,6 +84,9 @@ async fn import_fresh(
     household: &str,
     ndjson: &[u8],
 ) -> anyhow::Result<(Uuid, ImportSummary)> {
+    use sqlx::Connection;
+    let mut tx = c.begin().await?;
+    let c = &mut *tx;
     let row = get_profile(&mut *c, from).await?.expect("profile");
     let h = create_household(&mut *c, household).await?;
     let fresh = create_profile(
@@ -114,7 +117,23 @@ async fn import_fresh(
     let profile = get_profile(&mut *c, fresh).await?.expect("fresh");
     let (summary, identity) = import_resources(&mut *c, &entries, &profile, doc.id, "restore", None, "FHIR").await?;
     assert_eq!(identity, "matched");
+    tx.commit().await?;
     Ok((fresh, summary))
+}
+
+/// `import_resources` in a transaction of its own, as the import job runs it.
+async fn import_committed(
+    c: &mut sqlx::PgConnection,
+    entries: &[ownhealth_ingest_structured::fhir::Entry],
+    profile: &ownhealth_core::access::Profile,
+    document_id: Uuid,
+    bundle_key: &str,
+) -> anyhow::Result<ImportSummary> {
+    use sqlx::Connection;
+    let mut tx = c.begin().await?;
+    let (summary, _) = import_resources(&mut tx, entries, profile, document_id, bundle_key, None, "FHIR").await?;
+    tx.commit().await?;
+    Ok(summary)
 }
 
 #[tokio::test]
@@ -271,7 +290,7 @@ async fn the_rivera_pedigree_exports_and_imports_back_with_nothing_dropped() -> 
     )
     .await?;
     let (_, entries) = read_entries(&ndjson, true)?;
-    let (again, _) = import_resources(&mut c, &entries, &profile, doc2.id, "restore", None, "FHIR").await?;
+    let again = import_committed(&mut c, &entries, &profile, doc2.id, "restore").await?;
     assert_eq!((again.accepted, again.queued), (0, 0), "{again:?}");
 
     // a second hop: a relative removed in the restored profile stays removed in the next one
@@ -450,7 +469,7 @@ async fn an_edit_made_in_review_is_what_the_export_carries() -> anyhow::Result<(
     )
     .await?;
     let (_, entries) = read_entries(fmh, true)?;
-    let (summary, _) = import_resources(&mut c, &entries, &profile, doc.id, "upload", None, "FHIR").await?;
+    let summary = import_committed(&mut c, &entries, &profile, doc.id, "upload").await?;
     assert_eq!(summary.queued, 1, "{summary:?}");
     let item: Uuid = sqlx::query_scalar(
         "select id from review_item where profile_id = $1 and kind = 'fhir_unmapped' and status = 'open' \

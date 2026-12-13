@@ -186,10 +186,6 @@ const PROVIDER_KEYS: [&str; 5] = ["provider", "provider_name", "lab", "clinician
 let role = if ["lab", "provider", "provider_name"].contains(&k.as_str()) {
 "lab"
 
-== ownhealth-mcp/src/text.rs
--- an example answer in the MCP text format docs
-"resolved": {"alias_groups": ["ldl_c"], "codes": [], "method": "code"},
-
 == ownhealth-mcp/src/tools/activity.rs
 -- a visit's own provider, read under the visit's own scope; not a document's issuer
 "select e.id, e.reason_text, e.provider_name, coalesce(e.period_start, e.effective_at)::date as day, \
@@ -236,8 +232,8 @@ let lab = r.document_id.and_then(|d| docs.get(&d)).and_then(|d| d.issuer.raw());
 _ => "lab",
 "category": {"enum": ["lab", "vital", "wearable", "any"], "default": "any"},
 vec!["lab", "vital", "wearable"]
-if !visible_rows(call, &groups, since_dt, None, &["lab", "vital"])
-let (mut rows, mut w) = visible_rows(call, &groups, since_dt, None, &["lab", "vital"]).await?;
+if !visible_rows(call, &groups, window, &["lab", "vital"])
+let (mut rows, mut w) = visible_rows(call, &groups, window, &["lab", "vital"]).await?;
 
 == ownhealth-mcp/src/tools/pending.rs
 -- the provider name goes through DocIssuer::shown before it is listed
@@ -315,6 +311,8 @@ alias_group: cell(&r, "alias_group").into(),
 -- the owner's export drops a quote's label; the SQL reads note quotes
 obj.shift_remove("label");
 "select to_jsonb(q.*) from note_quote q join note n on n.id = q.note_id \
+-- the SQL reads a note's citations (note, position, source id); the src join only checks the profile
+"select to_jsonb(c.*) from note_source c join note n on n.id = c.note_id \
 
 == ownhealth-ops/src/ips.rs
 -- the IPS export reads the fact row and the source's import ref, never its label

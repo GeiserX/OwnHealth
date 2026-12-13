@@ -54,6 +54,12 @@ async fn health_auto_export(
     match &result {
         Ok(o) => finish_run(&mut conn, run, Ok(o)).await?,
         Err(Error::Invalid(m)) => finish_run(&mut conn, run, Err(m)).await?,
+        // The inbox was deleted while the push waited, and its run went with it by cascade. The push
+        // answers NotFound; a run that is gone cannot be finished, and that is no new fault.
+        Err(Error::NotFound(m)) => match finish_run(&mut conn, run, Err(m)).await {
+            Err(Error::Db(sqlx::Error::RowNotFound)) => {}
+            finished => finished?,
+        },
         Err(_) => finish_run(&mut conn, run, Err("internal error")).await?,
     }
     let o = result?;

@@ -41,6 +41,7 @@ use ownhealth_auth::household::{can_manage, require_manage};
 use ownhealth_auth::sessions;
 use ownhealth_core::access::{Permission, Principal, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::features::Feature;
 use ownhealth_core::secrets::{self, SecretBox, SecretString};
 use ownhealth_core::sources::{self, ManagedHealth, NewSource, Source, SourceHealth, SourcePatch, TOKEN_PREFIX};
 use ownhealth_core::{Error, Runtime};
@@ -357,6 +358,16 @@ async fn create(State(rt): State<Runtime>, Caller(p): Caller, Body(b): Body<Sour
         )
         .into());
     }
+    // a folder source on an install with no inbox folder would never read a file; one that exists
+    // stays editable, so it can still be renamed or turned off
+    if b.kind == "folder" && !Feature::InboxFolder.on(&rt.settings) {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inbox_folder_off",
+            "The watched folder is off on this server: it needs OWNHEALTH_INBOX_DIR.",
+        )
+        .into());
+    }
     let label = check_label(&b.label)?;
     let config = b.config.unwrap_or_else(|| json!({}));
     check_config(&b.kind, &config)?;
@@ -486,9 +497,18 @@ async fn patch(State(rt): State<Runtime>, Caller(p): Caller, Path(id): Path<Stri
     if let Some(value) = b.secret.filter(|v| !v.is_empty()) {
         let purpose = secret_purpose(&s.kind)
             .ok_or_else(|| Error::Invalid(format!("a source of kind {} keeps no secret", s.kind)))?;
+        // Profile deletion locks the profile, then removes the source and its secret. Lock the
+        // profiles and the source the same way before writing the secret, and use the secret the
+        // locked source names now.
+        if !sources::lock_source_for_change(&mut tx, s.id, b.profile_id.flatten()).await? {
+            return Err(Error::NotFound("Unknown source.".into()).into());
+        }
+        let current = sources::get_source(&mut tx, s.id)
+            .await?
+            .ok_or_else(|| Error::NotFound("Unknown source.".into()))?;
         let sb = SecretBox::from_settings(&rt.settings)?;
         let value = SecretString::new(value);
-        match s.secret_id {
+        match current.secret_id {
             Some(old) => secrets::replace_secret(&mut tx, &sb, old, &value).await?,
             None => {
                 secret_id = Some(Some(
