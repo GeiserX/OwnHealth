@@ -18,6 +18,7 @@
         ]
       },
       "avg_30d": "float",
+      "avg_30d_days": "int",
       "coverage_pct": "float",
       "label": "string",
       "latest": "float",
@@ -26,6 +27,12 @@
       "series": {
         "[]": {
           "date": "date",
+          "device": {
+            "|": [
+              "null",
+              "string"
+            ]
+          },
           "max": {
             "|": [
               "float",
@@ -38,6 +45,12 @@
               "null"
             ]
           },
+          "source_id": {
+            "|": [
+              "int",
+              "null"
+            ]
+          },
           "value": {
             "|": [
               "float",
@@ -47,6 +60,13 @@
         }
       },
       "source": "string",
+      "sources": {
+        "[]": {
+          "days": "int",
+          "device": "string",
+          "source_id": "int"
+        }
+      },
       "unit": "string"
     }
   }

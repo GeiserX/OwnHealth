@@ -15,19 +15,19 @@
 //! (`blobs::removal_lock`). A held study of a removed upload that is reopened refuses Accept with
 //! [`crate::import::UPLOAD_REMOVED`].
 //!
-//! Locks, in one order for every path: a held study's review item (a close or an accept holds its own
-//! item first; `DELETE` takes the open ones in id order), then the blob lock an upload of the same zip
-//! holds until its queued import commits (`documents::lock_blob`), then the upload row (an accept reads
-//! it with a shared lock). A close after a close reads the other items without a lock: while one is
-//! still being closed in another transaction it shows as open, so that close answers Waiting, and the
-//! other one, which waits on the upload's lock, removes the upload.
+//! Removal and review decisions lock the profile, the zip advisory key and the upload,
+//! then any review items (in id order when removing several). A close reads the other
+//! held items under the upload lock to decide if any still wait.
+
+use std::collections::HashSet;
 
 use futures::future::BoxFuture;
 use ownhealth_auth::household::{held_by, still_referenced};
-use ownhealth_core::blobs::{BlobOwner, removal_lock, sha256_hex_to_bytes};
-use ownhealth_core::documents::lock_blob;
+use ownhealth_core::blobs::{BlobOwner, sha256_hex_to_bytes};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue};
+use ownhealth_core::lock_set::lock_blob_removal;
 use ownhealth_core::review::ReviewItem;
+use ownhealth_core::review_locks::lock_imaging_import;
 use ownhealth_core::{Error, Result};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -70,31 +70,15 @@ async fn remove_except(
     close_open: bool,
     own_job: Option<i64>,
 ) -> Result<Removal> {
-    // the items first, as a close or an accept of one of them takes them
-    let open = if close_open {
-        open_items(&mut *conn, import_id, true).await?
+    let expected_open: HashSet<Uuid> = if close_open {
+        open_items(&mut *conn, import_id).await?.into_iter().collect()
     } else {
-        Vec::new()
+        HashSet::new()
     };
-    let row: Option<(Uuid, Vec<u8>)> = sqlx::query_as("select profile_id, zip_blob from imaging_import where id = $1")
-        .bind(import_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let Some((profile_id, zip)) = row else {
+    let Some(upload) = lock_imaging_import(conn, import_id).await? else {
         return Ok(Removal::Gone);
     };
-    let sha = hex::encode(&zip);
-    // An upload of the same zip to the profile holds this lock shared until its queued import commits
-    // (upload::record): wait for it, so that import counts below.
-    lock_blob(&mut *conn, profile_id, &sha, false).await?;
-    // An accept of a held study reads the upload with a shared lock (import::accept).
-    let locked: Option<Uuid> = sqlx::query_scalar("select id from imaging_import where id = $1 for update")
-        .bind(import_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if locked.is_none() {
-        return Ok(Removal::Gone);
-    }
+    let profile_id = upload.profile_id;
     // An upload from before `imaging_import_study` (migration 1234) can hold part of a recorded study
     // with no link (a second disc that added a series): it stays while its profile has one, until the
     // sweep gives it its links (rebuild::complete_links).
@@ -122,11 +106,14 @@ async fn remove_except(
     if importing {
         return Ok(Removal::Importing);
     }
-    // Read again under the upload's lock, without locking them (an accept takes its item, then the
-    // upload): an import that ended since the read above may have held one more study, which waits.
-    // Without `close_open`, any open one keeps the upload.
-    let now_open = open_items(&mut *conn, import_id, false).await?;
-    if now_open.iter().any(|id| !open.contains(id)) {
+    // An import may have held another study since the first read. Preserve the waiting
+    // result in that case, or if any item remains open after a close.
+    let open = if close_open {
+        upload.lock_open_items(conn).await?
+    } else {
+        open_items(conn, import_id).await?
+    };
+    if open.iter().any(|id| !expected_open.contains(id)) {
         return Ok(Removal::Waiting);
     }
     sqlx::query(
@@ -142,6 +129,7 @@ async fn remove_except(
         .bind(import_id)
         .execute(&mut *conn)
         .await?;
+    let sha = upload.sha;
     let key = format!("{RELEASE_JOB}:{profile_id}:{sha}");
     let payload = json!({"profile_id": profile_id.to_string(), "zip_sha256": sha});
     if enqueue(&mut *conn, RELEASE_JOB, &payload, EnqueueOptions::dedupe(&key))
@@ -160,21 +148,16 @@ async fn remove_except(
     Ok(Removal::Removed { dismissed: open.len() })
 }
 
-/// The held studies of upload `import_id` that still wait in review, in id order; with `lock`, each
-/// one locked.
-async fn open_items(conn: &mut PgConnection, import_id: Uuid, lock: bool) -> Result<Vec<Uuid>> {
-    let sql = if lock {
-        "select id from review_item where kind = $1 and status = 'open' and ref_table = 'imaging_import' \
-         and ref_id = $2 order by id for update"
-    } else {
-        "select id from review_item where kind = $1 and status = 'open' and ref_table = 'imaging_import' \
-         and ref_id = $2 order by id"
-    };
-    Ok(sqlx::query_scalar(sql)
-        .bind(REVIEW_KIND)
-        .bind(import_id)
-        .fetch_all(&mut *conn)
-        .await?)
+/// The held studies of this upload that still wait in review.
+async fn open_items(conn: &mut PgConnection, import_id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "select id from review_item where kind = $1 and status = 'open' and ref_table = 'imaging_import'
+         and ref_id = $2 order by id",
+    )
+    .bind(REVIEW_KIND)
+    .bind(import_id)
+    .fetch_all(conn)
+    .await?)
 }
 
 /// After the `import.dicom` job `own_job` of upload `import_id` ended, in a transaction of its own:
@@ -254,9 +237,8 @@ pub async fn release(ctx: JobContext, job: Job) -> HandlerResult {
         .ok_or_else(|| JobError::permanent("the job names no zip"))?
         .to_ascii_lowercase();
     let mut tx = ctx.pool.begin().await?;
-    removal_lock(&mut tx, true).await.map_err(Error::from)?;
-    // the lock an upload of the same bytes to the profile takes shared (upload::record)
-    lock_blob(&mut tx, profile_id, &sha, false).await?;
+    // the copy lock, then the lock an upload of the same bytes to the profile takes shared (upload::record)
+    lock_blob_removal(&mut tx, profile_id, &sha, true).await?;
     // every blob column a profile delete checks (household::BLOB_COLUMNS), with the same ownership
     let bytes = sha256_hex_to_bytes(&sha).map_err(Error::from)?;
     let owner = BlobOwner::Profile(profile_id);
