@@ -105,6 +105,10 @@ async fn import_fresh(
     )
     .await?;
     let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, ndjson)?;
+    // The upload locks its profile, and the import of relatives in this same transaction takes the
+    // household's history head: take the head first, as the import's own entry points do. In the app
+    // the upload commits before its import job starts.
+    ownhealth_core::family::shared::lock_history(&mut *c, h).await?;
     let doc = create_document(
         &mut *c,
         &NewDocument {
@@ -744,6 +748,9 @@ async fn deleting_the_first_accepter_keeps_each_versions_first_rank() -> anyhow:
         ]});
         let bytes = serde_json::to_vec(&bundle)?;
         let sha = blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+        // Upload and import share this transaction: the history head comes before the upload's
+        // profile lock (see `import_fresh`).
+        ownhealth_core::family::shared::lock_history(&mut *tx, fam.household_id).await?;
         let doc = create_document(
             &mut *tx,
             &NewDocument {
