@@ -1265,7 +1265,10 @@ async fn a_document_left_out_for_a_hidden_id_leaves_its_file_and_count_out_too()
     )
     .await?;
     let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
-    let names: Vec<String> = zip.file_names().map(str::to_owned).collect();
+    let names: Vec<String> = zip
+        .file_names()
+        .map(|n| n.map(|n| n.into_owned()))
+        .collect::<Result<_, _>>()?;
     let docs = if names.iter().any(|n| n == "fhir/DocumentReference.ndjson") {
         ndjson(&read(&mut zip, "fhir/DocumentReference.ndjson")?)?
     } else {
