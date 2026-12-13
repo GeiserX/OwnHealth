@@ -266,7 +266,7 @@ fn spool_io(error: std::io::Error) -> Error {
     }
 }
 
-/// An ECG member's name, offset and length in the spool.
+/// An ECG member's name, offset and length in the spool, and its SHA-256 hex.
 type SpooledEcg = (String, u64, usize, String);
 
 /// Copy the ECG members into a locked private spool, one member in memory at a time, under the same
