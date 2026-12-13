@@ -1,5 +1,7 @@
 //! Reviewed MCP changes. Domain providers validate and apply on the caller's transaction.
 
+use std::collections::BTreeSet;
+
 use futures::future::BoxFuture;
 use ownhealth_core::access::{Permission, Principal};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange, ReviewItem};
@@ -21,6 +23,7 @@ pub struct ReviewContext<'a> {
     pub reviewer: &'a Principal,
     pub reviewer_permission: &'a Permission,
     pub proposal_id: Uuid,
+    pub(super) locked_documents: &'a BTreeSet<Uuid>,
 }
 
 pub type AuthorizeChange =
@@ -187,7 +190,15 @@ fn input_schema() -> Value {
 pub static SPEC: super::ToolSpec = super::ToolSpec {
     name: "propose_change",
     title: "Propose a record change",
-    description: "Queue a new record, correction, or retraction for a person to review in OwnHealth.",
+    description: "Propose, for a person to review, a new record (op add), a correction (op correct) or a \
+retraction (op retract) of a condition, medication, allergy, immunization, procedure, visit, observation, \
+appointment, supplement plan or family history entry. A correction or retraction names the target's id \
+and version from list_records (or, for an observation, from search_observations; for a family_member, \
+from get_family_history view members; for a family_edge, from get_family_history view pedigree). fields follow the \
+record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a \
+repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it \
+in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off \
+a document page, notes and genome finding statuses go through propose.",
     input_schema,
     any_scope: &[
         "read:summary",
@@ -257,6 +268,14 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     if let Some(reason) = &mut draft.reason {
         *reason = reason.trim().to_string();
     }
+    // one LOINC form in the receipt, the review card and the record: `8480-6`
+    if draft.record_kind == "observation"
+        && let Some(fields) = draft.fields.as_mut()
+        && let Some(given) = fields.get("loinc").and_then(Value::as_str)
+    {
+        let code = v2::loinc(given).ok_or_else(|| v2::bad_input_at("fields.loinc", "is not a LOINC code", None))?;
+        fields.insert("loinc".into(), Value::String(code));
+    }
     draft.based_on.sort_unstable();
     let domain = domain(&draft.record_kind).ok_or_else(v2::bad_input)?;
     let token_id = call.principal.token_id.ok_or_else(v2::scope_missing)?;
@@ -268,7 +287,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         .await
         .map_err(changed_grant)?;
     if !permission.has("write:propose") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(&permission, &["write:propose"]).into());
     }
     let context = ChangeContext {
         principal: &principal,
@@ -394,6 +413,8 @@ fn answer(data: Value, queued: bool) -> ToolResult<super::Answer> {
     };
     let id = map.get("proposal_id").and_then(Value::as_str).map(str::to_owned);
     let mut answer = super::Answer::new(map);
+    // the same words propose answers with: a change waits for a person in the review queue
+    answer.limitations = vec![json!(super::propose::LIMITATION)];
     answer.prune = false;
     answer.counters.proposals = i64::from(queued);
     answer.audit_resources = id.map(|id| ("proposal", vec![id]));
@@ -578,29 +599,18 @@ pub async fn accept_queued(
     edits: Option<&Value>,
 ) -> ToolResult<Vec<Uuid>> {
     use ownhealth_core::access::{lock_own_permission, review_mcp_principal};
-    use ownhealth_core::review::{lock_mcp_change, mark_mcp_change_accepted, shows_mcp_change};
+    use ownhealth_core::review::{mark_mcp_change_accepted, shows_mcp_change};
+    use ownhealth_core::review_locks::{
+        lock_mcp_change_after_dependencies, lock_mcp_change_documents, lock_mcp_change_profile,
+    };
 
     use crate::v2_contract as v2;
     if edits.is_some_and(|edits| edits.as_object().is_none_or(|map| !map.is_empty())) {
         return Err(v2::bad_input().into());
     }
-    // Lock the profile in the mode mutations need before locking the proposal row, matching
-    // delete_profile (profile -> review_item) so concurrent approvals and profile deletion never deadlock.
-    let profile_id: Option<Uuid> = sqlx::query_scalar("select profile_id from review_item where id = $1 and kind = $2")
-        .bind(item_id)
-        .bind(ownhealth_core::review::MCP_CHANGE_KIND)
-        .fetch_optional(&mut *conn)
+    let item = lock_mcp_change_profile(conn, item_id)
         .await?
         .ok_or_else(|| ownhealth_core::Error::NotFound("No such proposal.".into()))?;
-    let profile_id = profile_id.ok_or_else(unknown)?;
-    let profile_exists: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if profile_exists.is_none() {
-        return Err(ownhealth_core::Error::NotFound("No such proposal.".into()).into());
-    }
-    let item = lock_mcp_change(&mut *conn, item_id).await?;
     let profile_id = item.profile_id.ok_or_else(unknown)?;
     let user_id = reviewer.user_id.ok_or_else(v2::scope_missing)?;
     let permission = lock_own_permission(&mut *conn, reviewer, profile_id)
@@ -629,6 +639,7 @@ pub async fn accept_queued(
         e
     };
     if item.status == "accepted" {
+        lock_mcp_change_after_dependencies(conn, &item).await?;
         ownhealth_core::audit::write_audit(conn, &event("mcp_change_accept_replay")).await?;
         return Ok(item.result_ids.unwrap_or_default());
     }
@@ -674,11 +685,15 @@ pub async fn accept_queued(
     {
         return Err(v2::scope_missing().into());
     }
+    let locked_documents = super::records::label_documents_for_approval(conn, &proposer_context, &change.draft).await?;
+    lock_mcp_change_documents(conn, profile_id, &locked_documents).await?;
+    let item = lock_mcp_change_after_dependencies(conn, &item).await?;
     let review_context = ReviewContext {
         proposer: proposer_context,
         reviewer,
         reviewer_permission: &permission,
         proposal_id: item_id,
+        locked_documents: &locked_documents,
     };
     let result = (domain.apply)(&mut *conn, &review_context, &change).await?;
     mark_mcp_change_accepted(&mut *conn, &item, user_id, &result.ids).await?;

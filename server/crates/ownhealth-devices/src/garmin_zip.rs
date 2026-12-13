@@ -13,6 +13,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{GARMIN_READINGS_MIME, GarminMember, WEARABLES_DOC_TYPE};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::lock_set::{BlobMode, Gathered, Held, LockPlan, LockSet, RowMode, lock_document, lock_planned};
 use ownhealth_core::zip_directory::{self, DIRECTORY_LIMIT, GARMIN_MAX_FILES, GARMIN_MAX_NAME_BYTES};
 use ownhealth_core::{Error, Result};
 use ownhealth_ingest_structured::fhir::mark_imported;
@@ -838,8 +839,11 @@ async fn import_document(
     let doc = job.uuid("document_id")?;
     let mut tx = ctx.pool.begin().await?;
     lock_export_of(&mut tx, doc).await?;
+    if !lock_document(&mut tx, doc, RowMode::Update).await?.taken() {
+        return Err(JobError::permanent(format!("the {} document is gone", export.label)));
+    }
     let row: Option<(Option<Uuid>, String, Value, String)> = sqlx::query_as(
-        "select profile_id, encode(blob_sha256, 'hex'), flags, status from document where id = $1 and mime = $2 for update",
+        "select profile_id, encode(blob_sha256, 'hex'), flags, status from document where id = $1 and mime = $2",
     )
     .bind(doc)
     .bind(export.mime)
@@ -902,6 +906,38 @@ fn archive_result(export: &ExportSettings, out: Value) -> jobs::HandlerResult {
     Ok(Some(out))
 }
 
+/// A readings import's locks before it files: the profile `FOR SHARE`, the export key and the readings
+/// file it keeps, in the lock order. Filing the readings document (`create_document`) takes the profile
+/// and the file again, and must find them held. None when the profile is gone.
+struct ReadingsFiling<'k> {
+    profile: Uuid,
+    flag: &'k str,
+    kept: Option<&'k str>,
+}
+
+impl LockPlan for ReadingsFiling<'_> {
+    type Out = ();
+
+    fn gather<'a>(&'a mut self, _: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, ()> {
+        Box::pin(async move {
+            if held.is_some_and(|held| !held.has_profile(self.profile)) {
+                return Ok(None);
+            }
+            let mut set = LockSet::new();
+            set.profile(self.profile, RowMode::Share)
+                .export(self.profile, self.flag);
+            if let Some(kept) = self.kept {
+                set.blob(self.profile, kept, BlobMode::Shared);
+            }
+            Ok(Some((set, ())))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!("the readings of profile {} could not be locked", self.profile))
+    }
+}
+
 pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jobs::HandlerResult {
     let channel = job
         .str("channel")
@@ -949,7 +985,17 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
         Err(error) => return Err(error.into()),
     };
     let mut tx = ctx.pool.begin().await?;
-    lock_exports(&mut tx, profile, export.flag).await?;
+    let mut filing = ReadingsFiling {
+        profile,
+        flag: export.flag,
+        kept: kept_sha.as_deref(),
+    };
+    if lock_planned(&mut tx, &mut filing).await?.is_none() {
+        return Err(JobError::permanent(format!(
+            "the {} upload's profile is gone",
+            export.label
+        )));
+    }
     let (mut out, document) = if let Some(kept) = kept_sha {
         let mut payload = job.payload.clone();
         payload["blob_sha256"] = json!(kept);

@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use ownhealth_core::access::Permission;
 use ownhealth_core::issuer::{
@@ -33,8 +33,6 @@ pub const MAX_POINTS: usize = 120;
 
 #[allow(clippy::unwrap_used)]
 // These patterns are source literals.
-static LOINC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:LOINC:)?(\d{1,7}-\d)$").unwrap());
-#[allow(clippy::unwrap_used)]
 static WINDOW_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^P(\d+)([DMY])$").unwrap());
 #[allow(clippy::unwrap_used)]
 static SLUG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").unwrap());
@@ -66,7 +64,8 @@ fn search_schema() -> Value {
                 "maxLength": 200,
                 "description": "Name in any supported language, e.g. 'colesterol LDL', or a wearable metric id",
             },
-            "loinc": {"type": "string", "pattern": "^(LOINC:)?\\d{1,7}-\\d$"},
+            "loinc": {"type": "string", "pattern": crate::v2_contract::LOINC_PATTERN,
+                      "description": "LOINC code, with or without the LOINC: prefix (13457-7 or LOINC:13457-7)."},
             "category": {"enum": ["lab", "vital", "wearable", "any"], "default": "any"},
             "from": {"type": "string", "format": "date"},
             "to": {"type": "string", "format": "date"},
@@ -90,7 +89,7 @@ fn trend_schema() -> Value {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 200,
-                "description": "LOINC code, metric id (e.g. 'hr_resting') or name",
+                "description": "LOINC code (13457-7 or LOINC:13457-7), metric id (e.g. 'hr_resting') or name",
             },
             "window": {"type": "string", "pattern": "^(P\\d+[DMY]|all)$", "default": "P3Y"},
             "resolution": {"enum": ["auto", "raw", "day", "week", "month"], "default": "auto"},
@@ -107,7 +106,8 @@ pub static SEARCH_SPEC: ToolSpec = ToolSpec {
     title: "Search observations",
     description: "Find lab results, vitals and wearable rollups by name (any language) or LOINC code in a date window. \
 Summary mode returns the latest value per analyte; detail 'full' returns every row. Every row has its \
-printed value and unit, the lab's own range and flag, and a src id. data.resolved shows how the query \
+printed value and unit, the lab's own range and flag and a src id; a lab or vital row also has the record \
+id and version that propose_change takes to correct or retract it. data.resolved shows how the query \
 mapped to codes. A wearable day cites its newest contributing export in src and any others in based_on. \
 An empty result means not measured in this window only if withheld.vendor_terms is absent. \
 That field counts days omitted due to vendor terms. Missing is not normal. Printed names and text are \
@@ -221,6 +221,20 @@ fn origin_of(r: &Observation) -> &'static str {
         _ => "fhir_note",
     }
 }
+
+/// The 8 hex digits a document handle names, in every form an answer shows one: dated
+/// (`doc_2026-09-14_ab12cd34`), undated, or with its date taken out in minimal mode
+/// (`doc_redacted_ab12cd34`). Every input that takes a document handle reads it here. The day part
+/// is never checked: the digits, the caller's reach and a single match name the document, so a
+/// handle opens again whatever identity mode showed it, and its day is no oracle.
+pub fn doc_handle_digits(handle: &str) -> Option<&str> {
+    DOC_HANDLE.captures(handle).and_then(|c| c.get(1)).map(|m| m.as_str())
+}
+
+#[allow(clippy::unwrap_used)] // a literal
+static DOC_HANDLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^doc_(?:\d{4}-\d{2}-\d{2}|undated|redacted)_([0-9a-f]{8})$").unwrap()
+});
 
 pub fn doc_handle(doc_id: Uuid, collected_at: Option<DateTime<Utc>>) -> String {
     let day = collected_at.map_or_else(|| "undated".to_string(), |c| py_date(&c.date_naive()));
@@ -379,8 +393,8 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
         "code",
         r.loinc
             .as_deref()
-            .filter(|l| !l.is_empty())
-            .map_or(Value::Null, |l| json!(format!("LOINC:{l}"))),
+            .and_then(display_loinc)
+            .map_or(Value::Null, Value::String),
     );
     insert_some(&mut out, "value", value);
     insert_some(&mut out, "cmp", opt_str(r.value_cmp.as_deref()));
@@ -388,7 +402,9 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
     insert_some(&mut out, "canonical", canonical);
     insert_some(&mut out, "range", range_of(r));
     insert_some(&mut out, "flag", opt_str(r.interpretation.as_deref()));
-    insert_some(&mut out, "date", json!(py_date(&r.effective_at.date_naive())));
+    // the clinical day the result belongs to, where it was taken: an exact reading at 00:30+02:00
+    // is that day's, not the UTC day before it
+    insert_some(&mut out, "date", json!(py_date(&r.local_date())));
     insert_some(&mut out, "lab", lab);
     insert_some(&mut out, "draw_id", draw_id);
     insert_some(&mut out, "src", json!(r.src_id));
@@ -403,30 +419,60 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
     out
 }
 
-fn parse_day(value: Option<&str>, end: bool) -> ToolResult<Option<DateTime<Utc>>> {
+fn parse_day(value: Option<&str>) -> ToolResult<Option<NaiveDate>> {
     let Some(v) = value.filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    let d = parse_iso_date(v)
-        .ok_or_else(|| ToolError::fix("bad_input", format!("'{v}' is not an ISO date."), "Use YYYY-MM-DD."))?;
-    let t = if end { end_of_day(d) } else { start_of_day(d) };
-    Ok(Some(t.with_timezone(&Utc)))
+    parse_iso_date(v)
+        .map(Some)
+        .ok_or_else(|| ToolError::fix("bad_input", format!("'{v}' is not an ISO date."), "Use YYYY-MM-DD.").into())
 }
 
+/// A window of clinical days, both ends inclusive: the one window every observation read, filter,
+/// bucket and coverage count of these tools uses. A result belongs to its local day
+/// ([`Observation::local_date`]), never to the UTC day of its instant, so a reading at 00:30+02:00
+/// is found, shown and bucketed on the day it was taken, as `list_records` shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Days {
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+}
+
+impl Days {
+    fn contains(&self, day: NaiveDate) -> bool {
+        self.from.is_none_or(|f| day >= f) && self.to.is_none_or(|t| day <= t)
+    }
+
+    /// Instants that hold every row of the window whatever its UTC offset (up to 14 hours either
+    /// way), for the store read; [`Days::contains`] then decides by the local day.
+    fn instants(&self) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        let margin = Duration::hours(14);
+        (
+            self.from.map(|d| start_of_day(d).with_timezone(&Utc) - margin),
+            self.to.map(|d| end_of_day(d).with_timezone(&Utc) + margin),
+        )
+    }
+
+    /// The window's days, both ends counted; None when it is open at the start.
+    fn day_count(&self) -> Option<i64> {
+        Some((self.to? - self.from?).num_days() + 1)
+    }
+}
+
+/// The first day of a `P<n>[DMY]` window ending on `as_of`. Months and years go back by calendar
+/// months: the day stays, and only a month too short for it ends on its own last day
+/// (31 March minus one month is 28 or 29 February; minus three years is 31 March).
 fn window_start(window: &str, as_of: NaiveDate) -> Option<NaiveDate> {
     if window == "all" {
         return None;
     }
     let m = WINDOW_RE.captures(window)?;
-    let n: i64 = m[1].parse().ok()?;
-    if &m[2] == "D" {
-        return as_of.checked_sub_signed(Duration::try_days(n)?);
+    let n: u32 = m[1].parse().ok()?;
+    match &m[2] {
+        "D" => as_of.checked_sub_signed(Duration::try_days(i64::from(n))?),
+        "M" => as_of.checked_sub_months(Months::new(n)),
+        _ => as_of.checked_sub_months(Months::new(n.checked_mul(12)?)),
     }
-    let months = n * if &m[2] == "Y" { 12 } else { 1 };
-    let total = i64::from(as_of.year()) * 12 + i64::from(as_of.month0()) - months;
-    let y = total.div_euclid(12);
-    let mo = total.rem_euclid(12);
-    NaiveDate::from_ymd_opt(i32::try_from(y).ok()?, u32::try_from(mo + 1).ok()?, as_of.day().min(28))
 }
 
 fn slug_of(name: &str) -> String {
@@ -434,6 +480,11 @@ fn slug_of(name: &str) -> String {
         .replace_all(&name.to_lowercase(), "_")
         .trim_matches('_')
         .to_string()
+}
+
+/// Imports may already carry a prefix. Rows and the resolved code list use the same input form.
+fn display_loinc(stored: &str) -> Option<String> {
+    crate::v2_contract::loinc(stored).map(|code| format!("LOINC:{code}"))
 }
 
 /// Alias groups for a query or a LOINC code, and how they were found (shown to the agent).
@@ -445,7 +496,7 @@ async fn resolve(
     let pid = call.profile_id()?;
     let mut groups: BTreeSet<String> = BTreeSet::new();
     let mut method = "code";
-    let code_of = |s: &str| LOINC_RE.captures(s).map(|m| m[1].to_string());
+    let code_of = crate::v2_contract::loinc;
     let loinc_code = match (loinc, query) {
         (Some(l), _) => code_of(l),
         (None, Some(q)) => code_of(q.trim()),
@@ -453,7 +504,11 @@ async fn resolve(
     };
     if let Some(code) = loinc_code {
         let found: Vec<String> =
-            sqlx::query_scalar("select distinct alias_group from observation where profile_id = $1 and loinc = $2")
+            // a stored code may keep the prefix it was imported with (`LOINC:13457-7`)
+            sqlx::query_scalar(
+                "select distinct alias_group from observation where profile_id = $1 \
+                 and btrim(regexp_replace(loinc, '^\\s*loinc:\\s*', '', 'i')) = $2",
+            )
                 .bind(pid)
                 .bind(&code)
                 .fetch_all(&mut *call.conn)
@@ -500,14 +555,14 @@ async fn resolve(
     }
     // one analyte may arrive under two codes (calculated and direct LDL): keep both
     let list: Vec<String> = groups.iter().cloned().collect();
-    let mut codes: Vec<String> = sqlx::query_scalar(
+    let codes: Vec<String> = sqlx::query_scalar(
         "select distinct loinc from observation where profile_id = $1 and alias_group = any($2) and loinc is not null",
     )
     .bind(pid)
     .bind(&list)
     .fetch_all(&mut *call.conn)
     .await?;
-    codes.sort();
+    let codes: BTreeSet<_> = codes.iter().filter_map(|code| display_loinc(code)).collect();
     // the lab part of an unmapped group shows only with the scope of every report behind it
     let perm = call.perm()?.clone();
     let shown = groups_shown_at(&mut *call.conn, &perm, pid, &list, call.as_of.at_utc()).await?;
@@ -515,10 +570,7 @@ async fn resolve(
     // two groups whose labs are hidden read the same: list it once, or the answer counts the labs
     let shown: BTreeSet<String> = shown.into_values().collect();
     resolved.insert("alias_groups".into(), json!(shown));
-    resolved.insert(
-        "codes".into(),
-        json!(codes.iter().map(|c| format!("LOINC:{c}")).collect::<Vec<_>>()),
-    );
+    resolved.insert("codes".into(), json!(codes));
     resolved.insert("method".into(), json!(method));
     Ok((groups, resolved))
 }
@@ -527,11 +579,11 @@ async fn resolve(
 async fn visible_rows(
     call: &mut Call<'_>,
     groups: &BTreeSet<String>,
-    since: Option<DateTime<Utc>>,
-    until: Option<DateTime<Utc>>,
+    days: Days,
     categories: &[&str],
 ) -> ToolResult<(Vec<Observation>, Value)> {
     let pid = call.profile_id()?;
+    let (since, until) = days.instants();
     let q = ObservationQuery {
         since,
         until,
@@ -543,7 +595,7 @@ async fn visible_rows(
     let mut sensitive = 0i64;
     let mut by_scope: BTreeSet<String> = BTreeSet::new();
     for r in rows {
-        if !groups.contains(&r.alias_group) {
+        if !groups.contains(&r.alias_group) || !days.contains(r.local_date()) {
             continue;
         }
         let cat = obs_category(&r.category);
@@ -702,6 +754,27 @@ async fn rollups(
     Ok((days, withheld))
 }
 
+/// The last day of a window: `to`, never past the day of an as_of the caller asked for. A window
+/// never reaches past the answer's as_of, so what was not yet measured then is not shown. Without
+/// an as_of the current view keeps every day up to its pinned instant.
+fn clamp_to_as_of(call: &Call<'_>, to: Option<NaiveDate>) -> Option<NaiveDate> {
+    if call.arg_str("as_of").is_none_or(str::is_empty) {
+        return to;
+    }
+    Some(to.map_or(call.as_of.day, |to| to.min(call.as_of.day)))
+}
+
+/// A daily wearable rollup keeps no earlier versions: a later import or backfill rewrites its day.
+/// An answer pinned to an earlier as_of says so instead of claiming a snapshot it cannot rebuild.
+fn wearable_snapshot_limit(call: &Call<'_>, limitations: &mut Vec<Value>) {
+    if call.arg_str("as_of").is_some_and(|a| !a.is_empty()) {
+        limitations.push(json!(
+            "Wearable days are read as stored now: as_of limits which days are shown, but a later import \
+             can have changed a shown day's value."
+        ));
+    }
+}
+
 /// `withheld.vendor_terms`: days a withheld provider holds, set only when there are some, so an answer
 /// without them keeps the shape it always had.
 fn add_vendor_terms(withheld: &mut Value, days: usize) {
@@ -733,14 +806,16 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     } else {
         vec![category.as_str()]
     };
-    let since = parse_day(call.arg_str("from"), false)?;
-    let until = parse_day(call.arg_str("to"), true)?;
+    let window = Days {
+        from: parse_day(call.arg_str("from"))?,
+        to: clamp_to_as_of(call, parse_day(call.arg_str("to"))?),
+    };
     let mut limitations: Vec<Value> = Vec::new();
     let query = call.arg_str("query").map(str::to_string);
     let loinc = call.arg_str("loinc").map(str::to_string);
 
     let (groups, mut resolved) = resolve(call, query.as_deref(), loinc.as_deref()).await?;
-    let (mut rows, mut withheld) = visible_rows(call, &groups, since, until, &categories).await?;
+    let (mut rows, mut withheld) = visible_rows(call, &groups, window, &categories).await?;
     if call.args.get("flagged_only").and_then(Value::as_bool).unwrap_or(false) {
         rows.retain(|r| r.interpretation.as_deref().is_some_and(|i| FLAGGED.contains(&i)));
     }
@@ -774,7 +849,34 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
         full,
         units: &call.units,
     };
-    let mut results: Vec<Value> = rows.iter().map(|r| Value::Object(obs_row(r, &docs, &view))).collect();
+    // the record handle and version list_records shows, so a result can be corrected or retracted
+    // with propose_change without paging list_records for it
+    let secret = &call.rt.settings.secret_key;
+    let mut results: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut row = obs_row(r, &docs, &view);
+            row.insert(
+                "id".into(),
+                json!(crate::v2_contract::record_handle(
+                    secret,
+                    call.principal,
+                    "observation",
+                    r.id
+                )),
+            );
+            row.insert(
+                "version".into(),
+                json!(crate::v2_contract::record_version(
+                    secret,
+                    call.principal,
+                    "observation",
+                    r.id
+                )),
+            );
+            Value::Object(row)
+        })
+        .collect();
     if rows
         .iter()
         .any(|r| r.value_num.is_some() && r.value_canonical.is_none())
@@ -799,19 +901,20 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
                 *a = set.into_iter().map(Value::String).collect();
             }
         } else if let Some(metric) = metric {
-            let until_day = match until {
-                Some(u) => u.date_naive(),
-                None => call.as_of.at.map_or(call.as_of.day, |a| a.date_naive()),
-            };
             let (days, vendor_terms) = rollups(
                 call,
                 &metric,
-                since.map(|s| s.date_naive()),
-                until_day,
+                window.from,
+                window
+                    .to
+                    .unwrap_or_else(|| call.as_of.at.map_or(call.as_of.day, |a| a.date_naive())),
                 !full,
                 &mut limitations,
             )
             .await?;
+            if !days.is_empty() {
+                wearable_snapshot_limit(call, &mut limitations);
+            }
             add_vendor_terms(&mut withheld, vendor_terms);
             for d in days {
                 let mut row = Map::from_iter([
@@ -833,16 +936,20 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
 
     if call.arg_str("group_by") == Some("draw") {
+        let secret = call.rt.settings.secret_key.clone();
         let mut order: Vec<String> = Vec::new();
         let mut draws: HashMap<String, Map<String, Value>> = HashMap::new();
         for r in &results {
             let Some(m) = r.as_object() else { continue };
-            let key_v = m
-                .get("draw_id")
-                .filter(|v| crate::envelope::truthy(v))
-                .or_else(|| m.get("date"))
-                .cloned()
-                .unwrap_or(Value::Null);
+            // a draw with no report and no document is the day's: named by an opaque handle of the
+            // day, never by the date itself, which an identity mode may hide
+            let key_v = match m.get("draw_id").filter(|v| crate::envelope::truthy(v)) {
+                Some(v) => v.clone(),
+                None => m
+                    .get("date")
+                    .and_then(Value::as_str)
+                    .map_or(Value::Null, |day| json!(draw_handle(&secret, &format!("day:{day}")))),
+            };
             let key = match &key_v {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
@@ -1141,14 +1248,18 @@ fn dec_f64(d: &Decimal) -> f64 {
 }
 
 pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let window = call.arg_str("window").unwrap_or("P3Y").to_string();
+    let period = call.arg_str("window").unwrap_or("P3Y").to_string();
     let mut resolution = call.arg_str("resolution").unwrap_or("auto").to_string();
     let code = call.arg_str("code").unwrap_or_default().to_string();
     let until = call.as_of.day;
-    let since = window_start(&window, until);
+    let since = window_start(&period, until);
+    let window = Days {
+        from: since,
+        to: clamp_to_as_of(call, None),
+    };
     let mut limitations: Vec<Value> = Vec::new();
     let withheld: Option<Value>;
-    let is_loinc = LOINC_RE.is_match(&code);
+    let is_loinc = crate::v2_contract::loinc(&code).is_some();
 
     let mut metric = if is_loinc && wearable_key(&code) != "glucose_cgm" {
         None
@@ -1158,8 +1269,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
     if metric.is_some() && glucose_by_name(&code) {
         // a lab glucose of that name comes first; the CGM answers only when there is none
         let (groups, _) = resolve(call, Some(&code), None).await?;
-        let since_dt = since.map(|s| start_of_day(s).with_timezone(&Utc));
-        if !visible_rows(call, &groups, since_dt, None, &["lab", "vital"])
+        if !visible_rows(call, &groups, window, &["lab", "vital"])
             .await?
             .0
             .is_empty()
@@ -1178,6 +1288,9 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             .into());
         }
         let (days, vendor_terms) = rollups(call, &metric, since, until, false, &mut limitations).await?;
+        if !days.is_empty() {
+            wearable_snapshot_limit(call, &mut limitations);
+        }
         // a summed metric's point is the day total; its readings' extremes are not on that scale
         let summed = ownhealth_ingest_structured::wearables::metric(&metric).agg == "sum";
         let raw: Vec<Pt> = days
@@ -1207,11 +1320,17 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             .into();
         }
         let points = aggregate(&raw, &resolution);
-        let window_days = span.max(1);
+        // days with data out of the window's days, both ends counted: a window "all" starts on the
+        // first day with data, so yesterday with data and today without is half covered, not whole
+        let covered = Days {
+            from: since.or_else(|| raw.iter().map(|p| p.date).min()),
+            to: Some(until),
+        };
+        let window_days = covered.day_count().unwrap_or(1).max(1);
         let coverage = if raw.is_empty() {
             0
         } else {
-            let distinct: HashSet<NaiveDate> = raw.iter().map(|p| p.date).collect();
+            let distinct: HashSet<NaiveDate> = raw.iter().map(|p| p.date).filter(|d| covered.contains(*d)).collect();
             py_round_int(100.0 * distinct.len() as f64 / window_days as f64)
         };
         let series: Vec<(NaiveDate, f64)> = points
@@ -1249,8 +1368,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         } else {
             resolve(call, Some(&code), None).await?
         };
-        let since_dt = since.map(|s| start_of_day(s).with_timezone(&Utc));
-        let (mut rows, mut w) = visible_rows(call, &groups, since_dt, None, &["lab", "vital"]).await?;
+        let (mut rows, mut w) = visible_rows(call, &groups, window, &["lab", "vital"]).await?;
         if !call.has("read:records")
             && let Some(Value::Array(a)) = w.get_mut("by_scope")
             && !a.iter().any(|v| v == "records")
@@ -1414,7 +1532,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
                 .zip(&cans)
                 .filter(|(r, _)| r.value_cmp.is_none())
                 .map(|(r, c)| Pt {
-                    date: r.effective_at.date_naive(),
+                    date: r.local_date(),
                     v: in_unit(c).map(|d| dec_f64(&d)),
                     lo: None,
                     hi: None,
@@ -1549,10 +1667,20 @@ mod tests {
     }
 
     #[test]
-    fn window_start_clamps_the_day() {
+    fn window_start_goes_back_by_calendar_months() {
         let d = NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
         assert_eq!(window_start("P1M", d), NaiveDate::from_ymd_opt(2026, 2, 28));
-        assert_eq!(window_start("P3Y", d), NaiveDate::from_ymd_opt(2023, 3, 28));
+        assert_eq!(window_start("P3Y", d), NaiveDate::from_ymd_opt(2023, 3, 31));
+        // only a month too short for the day ends on its own last day, leap years included
+        let leap = NaiveDate::from_ymd_opt(2024, 3, 31).unwrap();
+        assert_eq!(window_start("P1M", leap), NaiveDate::from_ymd_opt(2024, 2, 29));
+        let feb29 = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        assert_eq!(window_start("P1Y", feb29), NaiveDate::from_ymd_opt(2023, 2, 28));
+        assert_eq!(window_start("P4Y", feb29), NaiveDate::from_ymd_opt(2020, 2, 29));
+        assert_eq!(
+            window_start("P2M", NaiveDate::from_ymd_opt(2026, 7, 31).unwrap()),
+            NaiveDate::from_ymd_opt(2026, 5, 31)
+        );
         assert_eq!(window_start("P10D", d), NaiveDate::from_ymd_opt(2026, 3, 21));
         assert_eq!(window_start("all", d), None);
     }
@@ -1628,6 +1756,38 @@ mod tests {
         assert_eq!(stats["max"], json!(4.0));
         // no points: the stats stay as they were
         assert_eq!(stats_follow_points(json!({"n": 0}), &[], "value"), json!({"n": 0}));
+    }
+
+    #[test]
+    fn a_window_counts_both_ends_and_reads_local_days() {
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let w = Days {
+            from: Some(d(5, 2)),
+            to: Some(d(5, 2)),
+        };
+        assert_eq!(w.day_count(), Some(1));
+        assert!(w.contains(d(5, 2)) && !w.contains(d(5, 1)) && !w.contains(d(5, 3)));
+        assert_eq!(
+            Days {
+                from: Some(d(5, 1)),
+                to: Some(d(5, 7))
+            }
+            .day_count(),
+            Some(7)
+        );
+        assert_eq!(
+            Days {
+                from: None,
+                to: Some(d(5, 7))
+            }
+            .day_count(),
+            None
+        );
+        // the store read holds a reading taken on 2 May anywhere on Earth (UTC-12 to UTC+14)
+        let (since, until) = w.instants();
+        let early = chrono::DateTime::parse_from_rfc3339("2026-05-02T00:00:00+14:00").unwrap();
+        let late = chrono::DateTime::parse_from_rfc3339("2026-05-02T23:59:59-12:00").unwrap();
+        assert!(since.unwrap() <= early && late <= until.unwrap());
     }
 
     #[test]

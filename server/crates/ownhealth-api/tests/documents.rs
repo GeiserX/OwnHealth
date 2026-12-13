@@ -1044,7 +1044,10 @@ async fn removing_an_old_copy_waits_for_an_upload_of_the_same_bytes() -> R {
         }
     );
     committed?;
-    assert_eq!(dropped.map_err(|e| anyhow::anyhow!("{e}"))?, 0);
+    assert_eq!(
+        dropped.map_err(|e| anyhow::anyhow!("{e}"))?,
+        ownhealth_auth::household::Dropped::Gone(0)
+    );
     assert_eq!(a.rt.blobs.get_bytes(owner, &sha)?, bytes, "the upload lost its file");
     Ok(())
 }
@@ -1116,13 +1119,17 @@ async fn a_move_back_to_no_profile_before_the_item_folder_goes_loses_no_file() -
     tx.commit().await?;
     // back to no profile, as a move would run it, while the item folder's removal waits
     let mut tx = a.rt.pool.begin().await?;
-    let from = ownhealth_core::documents::lock_owner(&mut tx, doc).await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, None).await?;
+    let from: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
     assert_eq!(from, Some(alex));
     sqlx::query("update document set profile_id = null where id = $1")
         .bind(doc)
         .execute(&mut *tx)
         .await?;
-    let back = ownhealth_core::documents::rekey_document(&mut tx, &a.rt.blobs, doc, from, None).await;
+    let back = ownhealth_core::documents::rekey_document(&mut tx, &a.rt.blobs, &locked, doc, from, None).await;
     if back.is_ok() {
         tx.commit().await?;
     } else {
@@ -1919,5 +1926,39 @@ async fn a_fhir_file_with_relatives_moves_without_touching_a_shared_relative() -
         before,
         "the move wrote no shared revision and withdrew no manual link"
     );
+    Ok(())
+}
+
+/// A job that failed while the document was on another profile leaves an open `job_failed` item that
+/// names that profile. Retracting the document dismisses the item: the retraction's plan takes the
+/// item's profile with the document's, before the document row, so the dismissal asks for no lock
+/// out of order.
+#[tokio::test]
+async fn a_retraction_dismisses_a_failed_job_item_that_names_another_profile() -> R {
+    let a = app().await?;
+    let doc = on_lucia(&a).await?;
+    let item: Uuid = sqlx::query_scalar(
+        "insert into review_item (household_id, profile_id, kind, payload, document_id)
+         values ($1, $2, 'job_failed', $3, $4) returning id",
+    )
+    .bind(a.fam.household_id)
+    .bind(a.fam.profile("alex"))
+    .bind(json!({"job_id": 1, "kind": "pdf.import", "attempts": 3, "error": "lease expired"}))
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let r = post(
+        &a,
+        "alex",
+        &format!("/documents/{doc}/retract"),
+        json!({"reason": "wrong patient"}),
+    )
+    .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(status, "dismissed");
     Ok(())
 }

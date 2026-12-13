@@ -516,23 +516,23 @@ async fn two_held_studies_of_one_upload_closed_at_once_both_close_and_the_upload
     let mut first = e.rt.pool.begin().await?;
     review::dismiss(&mut first, held[0], user, None).await?;
     let one = item(&mut first, held[0]).await?;
-    let mut second = e.rt.pool.begin().await?;
-    review::dismiss(&mut second, held[1], user, None).await?;
-    let two = item(&mut second, held[1]).await?;
-    // the first close settles while the second is still uncommitted, then the second settles
-    let a = tokio::spawn(async move {
-        let removed = remove::settle(&mut first, &one).await?;
-        first.commit().await?;
+    let pool = e.rt.pool.clone();
+    let second_item = held[1];
+    let second = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        review::dismiss(&mut tx, second_item, user, None).await?;
+        let two = item(&mut tx, second_item).await?;
+        let removed = remove::settle(&mut tx, &two).await?;
+        tx.commit().await?;
         anyhow::Ok(removed)
     });
-    until_waiting(&e, &a).await?;
-    let b = tokio::spawn(async move {
-        let removed = remove::settle(&mut second, &two).await?;
-        second.commit().await?;
-        anyhow::Ok(removed)
-    });
-    let (a, b) = (a.await?, b.await?);
-    assert!(matches!((&a, &b), (Ok(false), Ok(true))), "first {a:?}, second {b:?}");
+    // Both decisions use the upload lock. The second cannot dismiss its item until the first
+    // settles and commits, leaving an open study for the first settlement to see.
+    assert!(until_waiting(&e, &second).await?, "the second close did not wait");
+    let a = remove::settle(&mut first, &one).await?;
+    first.commit().await?;
+    let b = second.await??;
+    assert!(!a && b, "first {a:?}, second {b:?}");
     assert_eq!(uploads_left(&e, &up).await?, 0);
     assert!(e.in_review("alex").await?.is_empty());
     Ok(())
