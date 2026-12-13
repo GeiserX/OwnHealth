@@ -2183,10 +2183,7 @@ async fn clearing_printed_ref_range_clears_numeric_bounds() -> R {
         "ref_applies": {"sex": "M"},
         "effective_at": "2024-03-03T00:00:00Z"
     }))?;
-    let src = SrcIn {
-        profile_id: Some(w.pid("alex")),
-        ..SrcIn::new("document_region")
-    };
+    let src = SrcIn::manual(Some(w.user("alex")));
     let held = review::route_fact(
         &mut conn,
         RouteFact::new(
@@ -2207,9 +2204,10 @@ async fn clearing_printed_ref_range_clears_numeric_bounds() -> R {
         Some(&json!({"printed_ref_range": null, "ref_high": "100"})),
     )
     .await;
+    let refusal = refused.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(
-        refused.is_err(),
-        "accepting printed_ref_range: null with numeric ref_high must be refused"
+        refusal.contains("cleared printed range"),
+        "accepting printed_ref_range: null with numeric ref_high must be refused: {refusal:?}"
     );
     let created = review::accept(
         &mut conn,
