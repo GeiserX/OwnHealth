@@ -53,10 +53,6 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-core/src/lifecycle.rs",
         "select * from {t} where id = $1 for update",
     ),
-    // The lock of a `source` row, appended to `select ... from source where id = $1`.
-    ("ownhealth-core/src/sources.rs", "for update"),
-    // The lock of an export `document` row, appended to `select ... from document where id = $1`.
-    ("ownhealth-ingest-structured/src/retract.rs", "for update"),
     // The record a change replaces: observation or a `records::KINDS` table.
     (
         "ownhealth-mcp/src/tools/records/changes.rs",
@@ -93,14 +89,6 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-ops/src/partition.rs",
         "lock table only {table} in access share mode",
     ),
-    // The blob-owner queries of sealing (`owner_sql`) lock document, source_item and pending rows, and
-    // their unit test checks those lock clauses: no profile row.
-    ("ownhealth-ops/src/seal.rs", "for update"),
-    ("ownhealth-ops/src/seal.rs", "for update of d"),
-    ("ownhealth-ops/src/seal.rs", "for update of i"),
-    ("ownhealth-ops/src/seal.rs", "order by d.id for update of d"),
-    ("ownhealth-ops/src/seal.rs", "for update"),
-    ("ownhealth-ops/src/seal.rs", "for update of d"),
 ];
 
 /// The table whose rows a path locks only through the lock primitive and the helpers of `access.rs`.
