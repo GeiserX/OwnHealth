@@ -325,7 +325,9 @@ async fn alex_exports_an_ips_that_imports_back_with_the_same_values_and_units() 
     let (bundle_id, entries_in) = read_entries(&bytes, false)?;
     let profile = get_profile(&mut c, fresh).await?.expect("fresh");
     let key = bundle_id.unwrap_or_default();
-    let (summary, identity) = import_resources(&mut c, &entries_in, &profile, doc.id, &key, None, "FHIR").await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (summary, identity) = import_resources(&mut tx, &entries_in, &profile, doc.id, &key, None, "FHIR").await?;
+    tx.commit().await?;
     assert_eq!(identity, "matched");
     // every resource is projected: none is "stored, not projected", none is dropped
     let held: Vec<(Option<String>, Vec<String>)> = sqlx::query_as(
@@ -587,8 +589,9 @@ async fn a_panel_is_one_entry_with_only_the_components_the_sheet_shows() -> R {
     .await?;
     let (_, entries) = read_entries(&bytes, false)?;
     let profile = get_profile(&mut c, carmen).await?.expect("carmen");
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
     import_resources(
-        &mut c,
+        &mut tx,
         &entries,
         &profile,
         doc.id,
@@ -597,6 +600,7 @@ async fn a_panel_is_one_entry_with_only_the_components_the_sheet_shows() -> R {
         "FHIR",
     )
     .await?;
+    tx.commit().await?;
     let held: Vec<Uuid> = sqlx::query_scalar("select id from review_item where profile_id = $1 and status = 'open'")
         .bind(carmen)
         .fetch_all(&mut *c)
