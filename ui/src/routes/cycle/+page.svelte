@@ -6,7 +6,7 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { app, currentProfile } from '#lib/state/app.svelte';
-	import { bound, closeIfCurrent, dayState, entriesByDay, iso, monthGrid, monthOf, parseIso, periodCycles, sameView, stepMonth } from './cycle';
+	import { bound, closeIfCurrent, dayState, entriesByDay, iso, monthGrid, monthOf, parseIso, periodCycles, stepMonth, ViewGuard } from './cycle';
 	import CycleImport from './CycleImport.svelte';
 	import EntryForm from './EntryForm.svelte';
 	import PeriodForm from './PeriodForm.svelte';
@@ -27,16 +27,24 @@
 	let selected = $state(opened);
 	// Set when a save found the record changed by someone else: the editor closes and the day reloads.
 	let staleNote = $state(false);
-	/** A stale entry's reload is running: its old version takes no action until the reload is in. */
-	let recovering = $state(false);
-	let entryEditor = $state<{ id: number; row: CycleEntry | null; retracting?: boolean } | null>(null);
+	/** The day editor's async results apply only to the view each began on (`ViewGuard`, cycle.ts). */
+	const days = new ViewGuard(() => ({ profile: profile?.slug, month, selected }));
+	/** Each month load: only the latest, for the profile and month shown, says how the month loaded. */
+	const months = new ViewGuard(() => ({ profile: profile?.slug, month }));
+	/** Each import: it changes the page only while its profile is the one shown. */
+	const imports = new ViewGuard(() => ({ profile: profile?.slug }));
+	type DayKey = ReturnType<typeof days.begin>;
+	type ImportKey = ReturnType<typeof imports.begin>;
+	/** The stale entry whose reload is running: its old version takes no action until the reload is in. */
+	let recovering = $state.raw<DayKey | null>(null);
+	let entryEditor = $state<{ id: number; key: DayKey; row: CycleEntry | null; retracting?: boolean } | null>(null);
 	let periodEditor = $state<{ id: number; row: CyclePeriod | null; retracting?: boolean } | null>(null);
 	// Each editor opened gets its own id: a save that finishes closes only the editor it came from.
 	let editorsOpened = 0;
-	const openEntry = (e: { row: CycleEntry | null; retracting?: boolean }) => (entryEditor = { ...e, id: ++editorsOpened });
+	// The day editor takes the view it opened on: its save's outcome is about that profile, month and day.
+	const openEntry = (e: { row: CycleEntry | null; retracting?: boolean }) =>
+		(entryEditor = { ...e, id: ++editorsOpened, key: days.begin() });
 	const openPeriod = (e: { row: CyclePeriod | null; retracting?: boolean }) => (periodEditor = { ...e, id: ++editorsOpened });
-	// Each stale-entry recovery: only the latest, on the view it started on, may say the list was refreshed.
-	let recoveries = 0;
 
 	const history = new Loader<CycleHistory>();
 	const periods = new Loader<CyclePeriod[]>();
@@ -58,7 +66,7 @@
 		const slug = profile?.slug;
 		if (!slug) return;
 		const { first, last } = range;
-		return history.run(() => cycleHistory(slug, first, last, today), slug + ':' + month);
+		return months.run(() => history.run(() => cycleHistory(slug, first, last, today), slug + ':' + month));
 	}
 
 	function loadPeriods() {
@@ -129,8 +137,12 @@
 		void loadPeriods();
 	}
 
-	/** An import landed: the stored records changed under any open editor, so both close. */
-	function imported() {
+	/**
+	 * An import landed: the stored records changed under any open editor, so both close. An import that
+	 * finished after the page moved to another profile changes nothing here.
+	 */
+	function imported(key: ImportKey) {
+		if (!imports.holds(key)) return;
 		entryEditor = null;
 		periodEditor = null;
 		refresh();
@@ -149,21 +161,20 @@
 
 	/**
 	 * A save refused because the entry changed meanwhile: close the editor on the old version and reload.
-	 * The note that the list was refreshed shows only once the reload is in; a failed reload shows its error.
+	 * The note that the list was refreshed shows only on the view the save was made on, and only once
+	 * the month load that view shows has succeeded (a newer load of the same month is waited for); a
+	 * failed load shows its error. A refusal that arrives after the person moved on only reloads.
 	 */
-	async function staleEntry(id: number) {
+	async function staleEntry(id: number, key: DayKey) {
 		entryEditor = closeIfCurrent(entryEditor, id);
+		const load = loadMonth();
+		if (!days.holds(key)) return void load;
 		staleNote = false;
-		recovering = true;
-		const run = ++recoveries;
-		const view = { profile: profile?.slug, month, selected };
-		try {
-			await loadMonth();
-		} finally {
-			if (run === recoveries) recovering = false;
-		}
-		// another recovery, another month, day or profile since: that view's own load says how it went
-		if (run === recoveries && sameView(view, { profile: profile?.slug, month, selected })) staleNote = !history.error;
+		recovering = key;
+		const shown = await months.settled();
+		const loaded = !!shown && months.holds(shown) && !history.error;
+		if (recovering === key) recovering = null;
+		if (days.holds(key)) staleNote = loaded;
 	}
 
 	/** Arrow keys move the selection by a day or a week, across months too. */
@@ -281,7 +292,7 @@
 							retracting={ed.retracting ?? false}
 							{catalogue}
 							onsaved={() => entrySaved(ed.id)}
-							onstale={() => staleEntry(ed.id)}
+							onstale={() => staleEntry(ed.id, ed.key)}
 							oncancel={() => (entryEditor = closeIfCurrent(entryEditor, ed.id))}
 						/>
 					{/each}
@@ -290,8 +301,8 @@
 					{#if selectedEntry.note}<p class="note">{selectedEntry.note}</p>{/if}
 					{#if canWrite}
 						<div class="p2row">
-							<button type="button" class="btn sm" disabled={recovering} onclick={() => openEntry({ row: selectedEntry })}>{t('me_correct')}</button>
-							<button type="button" class="btn sm no" disabled={recovering} onclick={() => openEntry({ row: selectedEntry, retracting: true })}>{t('me_retract')}</button>
+							<button type="button" class="btn sm" disabled={!!recovering} onclick={() => openEntry({ row: selectedEntry })}>{t('me_correct')}</button>
+							<button type="button" class="btn sm no" disabled={!!recovering} onclick={() => openEntry({ row: selectedEntry, retracting: true })}>{t('me_retract')}</button>
 						</div>
 					{/if}
 					{#key selectedEntry.id}<Versions profile={profile.slug} id={selectedEntry.id} kind="entry" {describe} />{/key}
@@ -369,7 +380,7 @@
 			</section>
 
 			{#key profile.slug}
-				<CycleImport profile={profile.slug} {canWrite} onimported={imported} />
+				<CycleImport profile={profile.slug} {canWrite} begin={() => imports.begin()} onimported={imported} />
 			{/key}
 		</div>
 	{/if}

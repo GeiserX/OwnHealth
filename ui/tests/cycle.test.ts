@@ -24,6 +24,7 @@ import {
 	storedBound,
 	writes
 } from '../src/routes/cycle/cycle.ts';
+import * as cycle from '../src/routes/cycle/cycle.ts';
 
 const version = { lifecycle: 'current', status_reason: null, supersedes: null, src: 'src_t', recorded_at: '2026-09-01T10:00:00Z' } as const;
 const entry = (id: string, date: string, lifecycle: CycleEntry['lifecycle'] = 'current'): CycleEntry => ({
@@ -215,10 +216,10 @@ test('a day saved over a newer version closes the editor and reloads the month',
 	assert.match(form, /status === 409\) onstale\(\)/, 'a 409 goes to the page');
 	assert.doesNotMatch(form, /cp_stale/, 'the form never claims a refresh it did not do');
 	const page = cycleSource('+page.svelte');
-	const stale = page.match(/function staleEntry\(id: number\) \{[\s\S]*?\n\t\}/)?.[0] ?? '';
+	const stale = page.match(/function staleEntry\(id: number[^)]*\) \{[\s\S]*?\n\t\}/)?.[0] ?? '';
 	assert.match(stale, /entryEditor = closeIfCurrent\(entryEditor, id\)/);
 	assert.match(stale, /loadMonth\(\)/);
-	assert.match(page, /onstale=\{\(\) => staleEntry\(ed\.id\)\}/);
+	assert.match(page, /onstale=\{\(\) => staleEntry\(ed\.id[,)]/);
 });
 
 test('the page reads the local date again at midnight and when the tab comes back', () => {
@@ -245,4 +246,89 @@ test('a reload says how it went only on the view it started on', () => {
 	assert.equal(sameView(view, { ...view, month: '2026-10' }), false);
 	assert.equal(sameView(view, { ...view, selected: '2026-09-03' }), false);
 	assert.equal(sameView(view, { ...view, profile: 'sam' }), false);
+});
+
+test('the last month of the calendar ends on its last day', () => {
+	const days = monthGrid('9999-12').flat().filter((d): d is string => d !== null);
+	assert.equal(days.length, 31);
+	assert.equal(days[0], '9999-12-01');
+	assert.equal(days.at(-1), '9999-12-31');
+	// control: an ordinary month keeps its days and its padding
+	const september = monthGrid('2026-09');
+	assert.equal(september.flat().filter(Boolean).length, 30);
+	assert.equal(september.flat().length % 7, 0);
+});
+
+// One guard for every async result of the page: the view it began on, and its place on its line.
+const guard = () => {
+	const shown = { profile: 'alex' as string | undefined, month: '2026-09', selected: '2026-09-02' };
+	return { shown, g: new cycle.ViewGuard(() => ({ ...shown })) };
+};
+const deferred = () => {
+	let resolve!: () => void;
+	let reject!: (e: Error) => void;
+	const promise = new Promise<void>((res, rej) => ((resolve = res), (reject = rej)));
+	return { promise, resolve, reject };
+};
+
+test('an async result applies only to the view it began on and only while it is the latest', () => {
+	const { shown, g } = guard();
+	const save = g.begin();
+	assert.equal(g.holds(save), true, 'nothing moved: it applies');
+	// a save for the 2nd, refused after the person picked the 3rd: no notice lands on the 3rd
+	shown.selected = '2026-09-03';
+	assert.equal(g.holds(save), false);
+	// back on the 2nd with nothing else begun: it is that view's result again
+	shown.selected = '2026-09-02';
+	assert.equal(g.holds(save), true);
+	// a newer action on the same view takes over
+	const next = g.begin();
+	assert.equal(g.holds(save), false);
+	assert.equal(g.latest(save), false);
+	assert.equal(g.holds(next), true);
+	// another profile: an import begun on alex changes nothing on sam
+	const imports = new cycle.ViewGuard(() => ({ profile: shown.profile }));
+	const started = imports.begin();
+	shown.month = '2026-10';
+	assert.equal(imports.holds(started), true, 'another month of the same profile still takes the import');
+	shown.profile = 'sam';
+	assert.equal(imports.holds(started), false);
+});
+
+test('a recovery waits for the load the page shows, not one a newer load replaced', async () => {
+	const { g } = guard();
+	assert.equal(await g.settled(), null, 'nothing ran');
+	const stale = deferred();
+	const midnight = deferred();
+	g.run(() => stale.promise);
+	const waiting = g.settled();
+	let settled = false;
+	void waiting.then(() => (settled = true));
+	const newer = g.run(() => midnight.promise);
+	stale.resolve();
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(settled, false, 'the replaced reload settling is not the page reloaded');
+	midnight.reject(new Error('offline'));
+	await newer.catch(() => undefined);
+	const key = await waiting;
+	assert.ok(key && g.holds(key), 'it ends on the load the page shows, whose outcome (here a failure) decides');
+});
+
+test('the page keys its stale notice, its month loads and its imports with the guard', () => {
+	const page = cycleSource('+page.svelte');
+	assert.doesNotMatch(page, /let recoveries/, 'no second counter beside the guard');
+	assert.match(page, /onstale=\{\(\) => staleEntry\(ed\.id, ed\.key\)\}/, 'a refusal names the view its editor opened on');
+	assert.match(page, /key: days\.begin\(\)/, 'the day editor takes the view it opens on');
+	const stale = page.match(/async function staleEntry\([^)]*\) \{[\s\S]*?\n\t\}/)?.[0] ?? '';
+	assert.match(stale, /if \(!days\.holds\(key\)\) return/, 'a refusal for a view no longer shown only reloads');
+	assert.match(stale, /await months\.settled\(\)/, 'the notice waits for the load the page shows');
+	assert.match(stale, /months\.holds\(shown\) && !history\.error/, 'and needs it to have succeeded');
+	assert.match(page, /return months\.run\(\(\) => history\.run\(/, 'every month load is on the guard\'s line');
+	const imported = page.match(/function imported\([^)]*\) \{[\s\S]*?\n\t\}/)?.[0] ?? '';
+	assert.match(imported, /if \(!imports\.holds\(key\)\) return;/, 'an import of another profile closes nothing');
+	assert.match(page, /begin=\{\(\) => imports\.begin\(\)\} onimported=\{imported\}/);
+	const importer = cycleSource('CycleImport.svelte');
+	const confirm = importer.match(/async function confirm\(\) \{[\s\S]*?\n\t\}/)?.[0] ?? '';
+	assert.match(confirm, /const started = begin\(\);\s*try \{\s*const done = await commitImport/, 'the key is taken when the import is sent');
+	assert.match(confirm, /onimported\(started\)/);
 });

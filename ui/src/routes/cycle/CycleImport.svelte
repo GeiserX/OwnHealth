@@ -1,4 +1,4 @@
-<script lang="ts">
+<script lang="ts" generics="K">
 	import { commitImport, exportUrl, previewImport, type ImportOutcome, type ImportPlan } from '#lib/api/cycle';
 	import { ApiError } from '#lib/api/core';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
@@ -7,8 +7,14 @@
 	import { codedText, conflictLines, replaceClashes, rowValues, writes, type Words } from './cycle';
 
 	// The page keys this component on the profile, so a file and its preview never outlive the
-	// profile they were read for.
-	let { profile, canWrite, onimported }: { profile: string; canWrite: boolean; onimported: () => void } = $props();
+	// profile they were read for. A confirmation takes the page's key when it is sent (`begin`) and
+	// hands it back when it lands: the page applies it only if that profile is still the one shown.
+	let {
+		profile,
+		canWrite,
+		begin,
+		onimported
+	}: { profile: string; canWrite: boolean; begin: () => K; onimported: (started: K) => void } = $props();
 	const words: Words = { t, tf, get locale() { return intlLocale(i18n.lang); } };
 
 	let file = $state<{ name: string; text: string } | null>(null);
@@ -81,6 +87,7 @@
 		if (!f || !plan || busy || !ready) return;
 		busy = true;
 		error = null;
+		const started = begin();
 		try {
 			const done = await commitImport(profile, {
 				csv: f.text,
@@ -93,7 +100,7 @@
 			plan = null;
 			file = null;
 			reason = '';
-			onimported();
+			onimported(started);
 		} catch (err) {
 			if (err instanceof ApiError && err.code === 'stale_preview') {
 				// Only a new preview may claim one is shown; a failed one keeps its own error.

@@ -47,7 +47,10 @@ export function monthGrid(month: string): (string | null)[][] {
 	const { first, last } = monthOf(month);
 	const lead = (parseIso(first).getUTCDay() + 6) % 7;
 	const days: (string | null)[] = Array.from({ length: lead }, () => null);
-	for (let d = first; d <= last; d = addDays(d, 1)) days.push(d);
+	// as many days as the month has, counted from its first: no day after the last is ever computed,
+	// so December 9999 ends on its 31st like any other month
+	const count = Number(last.slice(8));
+	for (let i = 0; i < count; i++) days.push(addDays(first, i));
 	while (days.length % 7) days.push(null);
 	const weeks: (string | null)[][] = [];
 	for (let i = 0; i < days.length; i += 7) weeks.push(days.slice(i, i + 7));
@@ -245,9 +248,67 @@ export function closeIfCurrent<T extends Opened>(editor: T | null, id: number): 
 	return editor?.id === id ? null : editor;
 }
 
-/** What the page shows: a reload's outcome belongs to the view it started on. */
-export type View = { profile: string | undefined; month: string; selected: string };
+/** What the page shows: a profile, and on it a month or a selected day. */
+export type View = Record<string, string | undefined>;
 
+/** Two views show the same thing: every part one of them names has the same value in the other. */
 export function sameView(a: View, b: View): boolean {
-	return a.profile === b.profile && a.month === b.month && a.selected === b.selected;
+	const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+	return [...keys].every((k) => a[k] === b[k]);
+}
+
+/** An async action's place: the view it started on, and its number on its line of actions. */
+export type ViewKey<V extends View = View> = { view: V; seq: number };
+
+/**
+ * One line of async actions on the page: the month loads, the saves of the day editor, the imports.
+ * An action begins with the view the page shows then, and its result may change the page only while
+ * the guard still holds its key: no newer action began on the line, and the page shows that view.
+ * A result that arrives after the person moved on (another day, month or profile) or after a newer
+ * action began is dropped, so it never lands on a view it was not asked for.
+ */
+export class ViewGuard<V extends View> {
+	#seq = 0;
+	#last: { key: ViewKey<V>; done: Promise<unknown> } | null = null;
+	readonly #view: () => V;
+
+	constructor(view: () => V) {
+		this.#view = view;
+	}
+
+	/** A new action on the line, on the view shown now; every earlier one on the line stops holding. */
+	begin(): ViewKey<V> {
+		return { view: this.#view(), seq: ++this.#seq };
+	}
+
+	/** No newer action began on the line. */
+	latest(key: ViewKey<V>): boolean {
+		return key.seq === this.#seq;
+	}
+
+	/** The result of the action with this key may still change the page. */
+	holds(key: ViewKey<V>): boolean {
+		return this.latest(key) && sameView(key.view, this.#view());
+	}
+
+	/** Begins an action and remembers it as the line's latest, for `settled`. */
+	run<T>(action: (key: ViewKey<V>) => Promise<T>): Promise<T> {
+		const key = this.begin();
+		const done = action(key);
+		this.#last = { key, done };
+		return done;
+	}
+
+	/**
+	 * The key of the line's latest `run` once it has settled, waiting in turn for any action that
+	 * began meanwhile; null when nothing ran. Its outcome is the one the page shows now.
+	 */
+	async settled(): Promise<ViewKey<V> | null> {
+		for (;;) {
+			const last = this.#last;
+			if (!last) return null;
+			await last.done.catch(() => undefined);
+			if (last === this.#last) return last.key;
+		}
+	}
 }
