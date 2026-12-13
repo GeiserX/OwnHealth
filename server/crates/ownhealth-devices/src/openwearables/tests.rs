@@ -1228,11 +1228,12 @@ async fn overlapping_failed_re_reads_keep_their_day_owed_past_the_hole_limit() -
     env.fake().fail_before = Some(m);
     let set_mark = "update source set cursor = jsonb_set(cursor, '{providers,polar}', to_jsonb($2::timestamptz)) \
                     where id = $1";
-    // Six polls 15 minutes apart: each fails the seven re-read days before its mark.
-    for k in 0..6 {
+    // More polls than MAX_HOLES, a minute apart: each fails the seven re-read days before its mark, and
+    // owed as one entry per failed read they would push the oldest out.
+    for k in 0..=MAX_HOLES as i64 {
         sqlx::query(set_mark)
             .bind(id)
-            .bind(m + Duration::minutes(15 * k))
+            .bind(m + Duration::minutes(k))
             .execute(&env.ctx.pool)
             .await?;
         poll(&env.ctx, &env.base, id).await?;
@@ -1255,7 +1256,7 @@ async fn overlapping_failed_re_reads_keep_their_day_owed_past_the_hole_limit() -
             "heart_rate",
             64.,
             "bpm",
-            m - Duration::days(OVERLAP_DAYS) + Duration::minutes(5),
+            m - Duration::days(OVERLAP_DAYS) + Duration::seconds(30),
         ));
     }
     sqlx::query(set_mark)
