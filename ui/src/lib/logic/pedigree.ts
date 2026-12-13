@@ -7,6 +7,7 @@
 // square male, circle female, diamond unknown, a slash for deceased, a fill when a condition is
 // recorded, an arrow at the proband).
 import type { Pedigree, PedigreeNode, Sex } from '#lib/api/family';
+import { rangeAfterEdit } from './date_range.ts';
 import { LANGS, type Lang } from '../i18n/langs.ts';
 
 export const SLOT_PX = 10;
@@ -119,6 +120,66 @@ export function conditionLabel(name: string, kind: string, text: string | null |
 	const detail = conditionDetail(text, [name, ...names]);
 	if (!detail) return name;
 	return kind === 'other' ? detail : `${name}: ${detail}`;
+}
+
+/** The first or last day a stored date of YYYY, YYYY-MM or YYYY-MM-DD can mean, as YYYY-MM-DD. */
+function dayOf(date: string, last: boolean): string | null {
+	const m = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(date.trim());
+	if (!m) return null;
+	const [, y, mo, d] = m;
+	if (d) return `${y}-${mo}-${d}`;
+	if (!last) return `${y}-${mo ?? '01'}-01`;
+	if (!mo) return `${y}-12-31`;
+	// day 0 of the next month is the last day of this one
+	return `${y}-${mo}-${String(new Date(Date.UTC(Number(y), Number(mo), 0)).getUTCDate()).padStart(2, '0')}`;
+}
+
+/** Whole years from one YYYY-MM-DD day to another, as a birthday counts them; null when negative. */
+function yearsSince(from: string, to: string): number | null {
+	const years = Number(to.slice(0, 4)) - Number(from.slice(0, 4)) - (to.slice(5) < from.slice(5) ? 1 : 0);
+	return years < 0 ? null : years;
+}
+
+/** Today as the server counts it: the UTC calendar day, whatever the browser's time zone. */
+export function serverToday(now = new Date()): string {
+	return now.toISOString().slice(0, 10);
+}
+
+/** The highest age at onset the server takes for anyone (ownhealth-core family.rs). */
+export const ONSET_MAX = 130;
+
+type VitalDates = { born_date?: string | null; death_date?: string | null };
+
+/**
+ * The oldest a relative is or was, so no condition starts later in life: the age at death, else the
+ * whole years from the earliest birth day (the stored birth date while the birth year still matches
+ * it, else 1 January of the birth year) to the latest death day or to today (`serverToday`), never
+ * above `ONSET_MAX`; null when no birth is known. The server holds the same limit (ownhealth-core
+ * family.rs, `age_limit`).
+ */
+export function onsetLimit(
+	m: VitalDates & { born_year?: number | null; deceased?: boolean; death_age?: number | null },
+	today: string,
+	saved: VitalDates | null = m
+): number | null {
+	if (m.deceased && m.death_age != null) return Math.min(m.death_age, ONSET_MAX);
+	if (m.born_year == null) return null;
+	const year = String(m.born_year).padStart(4, '0');
+	const dates = rangeAfterEdit(
+		{ start: saved?.born_date, end: saved?.death_date },
+		{ start: saved?.born_date?.startsWith(year) ? undefined : year, end: m.deceased ? undefined : null }
+	);
+	const born = (dates.start && dayOf(dates.start, false)) || `${year}-01-01`;
+	const died = dates.end ? dayOf(dates.end, true) : null;
+	const years = yearsSince(born, died && died < today ? died : today);
+	return years == null ? null : Math.min(years, ONSET_MAX);
+}
+
+/** The first condition whose onset age is above the limit, with both ages; null when every onset fits. */
+export function onsetTooOld(conditions: readonly { onset_age?: number | null }[], limit: number | null): { index: number; onset: number; age: number } | null {
+	if (limit == null) return null;
+	const index = conditions.findIndex((c) => c.onset_age != null && c.onset_age > limit);
+	return index < 0 ? null : { index, onset: conditions[index].onset_age!, age: limit };
 }
 
 function conditionLine(c: PedigreeNode['conditions'][number], lang: Lang): string {
