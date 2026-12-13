@@ -1286,14 +1286,15 @@ async fn a_day_of_hrv_is_the_summary_or_the_details_never_their_average() -> R {
 async fn legacy_hrv_details_stay_readable_with_post_upgrade_details() -> R {
     let env = Env::new().await?;
     let zone = profile("Europe/Madrid");
-    // Simulate a pre-upgrade detail import for July 4 stored under `Fitbit` with no `fitbit_takeout.latest`.
+    // Simulate a pre-upgrade detail import for July 4 stored under `Fitbit` with no `fitbit_takeout.latest`,
+    // one of its details at local midnight.
     let (state, error, first) = upload(
         &env,
         &[
             ("Takeout/Fitbit/Your Profile/Profile.csv", &zone),
             (
                 "Takeout/Fitbit/Heart Rate Variability/Heart Rate Variability Details - 2024-07-04.csv",
-                "timestamp,rmssd,coverage,low_frequency,high_frequency\n2024-07-04T01:15:00,43.5,0.9,900.1,300.2\n",
+                "timestamp,rmssd,coverage,low_frequency,high_frequency\n2024-07-04T00:00:00,41.5,0.9,900.1,300.2\n2024-07-04T01:15:00,43.5,0.9,900.1,300.2\n",
             ),
         ],
     )
@@ -1358,7 +1359,8 @@ async fn legacy_hrv_details_stay_readable_with_post_upgrade_details() -> R {
         .filter_map(|p| p.value)
         .map(|v| (v * 10.0).round() / 10.0)
         .collect();
-    assert_eq!(values, vec![43.5, 46.5], "left_out={:?}", series.left_out);
+    // the detail at local midnight moves with the others: it came from the details file
+    assert_eq!(values, vec![42.5, 46.5], "left_out={:?}", series.left_out);
     assert!(series.left_out.is_empty(), "{:?}", series.left_out);
     Ok(())
 }

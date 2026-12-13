@@ -617,22 +617,8 @@ async fn a_legacy_export_without_latest_keeps_its_day_against_an_older_upload() 
         .bind(full)
         .execute(&env.db.pool)
         .await?;
-    // The upgrade gives it the newest reading it holds as its generation.
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/1670_export_generation_backfill.sql"
-    ))
-    .execute(&env.db.pool)
-    .await?;
-    let latest: Option<String> =
-        sqlx::query_scalar("select flags -> 'garmin' ->> 'latest' from document where id = $1")
-            .bind(full)
-            .fetch_one(&env.db.pool)
-            .await?;
-    assert!(
-        latest.is_some_and(|l| l.starts_with("2024-01-0")),
-        "the backfill set no generation"
-    );
     // An older Jan-4-only snapshot uploaded after the upgrade must not overwrite the full export's Jan 4.
+    // The next import gives the legacy export its generation from its own stored readings, once.
     import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 2000)]))])?).await?;
     assert_eq!(
         local_steps(&env).await?,
@@ -640,6 +626,106 @@ async fn a_legacy_export_without_latest_keeps_its_day_against_an_older_upload() 
             ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
             ("2024-01-05".to_string(), 7000.0, Some(7000.0))
         ]
+    );
+    let latest: Option<String> =
+        sqlx::query_scalar("select flags -> 'garmin' ->> 'latest' from document where id = $1")
+            .bind(full)
+            .fetch_one(&env.db.pool)
+            .await?;
+    // its newest reading is the Jan-5 total, counted at its day's start (local midnight at +01:00)
+    assert_eq!(latest.as_deref(), Some("2024-01-04T23:00:00Z"));
+    Ok(())
+}
+
+const BIO: &str = "DI_CONNECT/DI-Connect-Wellness/123_userBioMetrics.json";
+
+fn weights(at: &[(&str, i64)]) -> Vec<u8> {
+    let rows: Vec<String> = at
+        .iter()
+        .map(|(t, grams)| {
+            format!(
+                r#"{{"metaData":{{"calendarDate":"{}"}},"weight":{{"weight":{grams},"timestampGMT":"{t}.0"}}}}"#,
+                &t[..10]
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(",")).into_bytes()
+}
+
+async fn weight_at(env: &Env, t: &str) -> anyhow::Result<Option<f32>> {
+    Ok(sqlx::query_scalar(
+        "select v from wearable_sample where profile_id = $1 and metric = 'weight' and t = cast($2 as timestamptz)",
+    )
+    .bind(env.fam.profile("lucia"))
+    .bind(t)
+    .fetch_optional(&env.db.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn a_finished_day_total_does_not_make_an_export_newer_than_its_readings() -> R {
+    let env = Env::new().await?;
+    // a weigh-in in the morning and another in the evening
+    import(
+        &env,
+        &zip(&[(
+            BIO,
+            &weights(&[("2024-01-04T08:00:00", 70000), ("2024-01-04T20:00:00", 71000)]),
+        )])?,
+    )
+    .await?;
+    // an earlier export: the morning weigh-in as it was then, and the day's steps. The day is over by
+    // the import, so its total spans the day; that end is not a reading the export saw.
+    import(
+        &env,
+        &zip(&[
+            (UDS, &uds_at(1, &[("2024-01-04", 8000)])),
+            (BIO, &weights(&[("2024-01-04T08:00:00", 69000)])),
+        ])?,
+    )
+    .await?;
+    assert_eq!(weight_at(&env, "2024-01-04T08:00:00Z").await?, Some(70.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_local_day_at_the_same_instant_is_a_collision_not_an_update() -> R {
+    let env = Env::new().await?;
+    // January 4 at -10:00 and January 5 at +14:00 both start at 2024-01-04 10:00 UTC
+    import(&env, &zip(&[(UDS, &uds_at(-10, &[("2024-01-04", 8000)]))])?).await?;
+    let (id, _) = upload(&env, &zip(&[(UDS, &uds_at(14, &[("2024-01-05", 5000)]))])?).await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["local_day_collision"], 1, "{out}");
+    assert_eq!(
+        local_steps(&env).await?,
+        [("2024-01-04".to_string(), 8000.0, Some(8000.0))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_archive_holding_a_day_at_two_offsets_counts_it_once() -> R {
+    let env = Env::new().await?;
+    let (id, _) = upload(
+        &env,
+        &zip(&[
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_1.json",
+                &uds_at(1, &[("2024-01-04", 6000)]),
+            ),
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_2.json",
+                &uds_at(2, &[("2024-01-04", 6500)]),
+            ),
+        ])?,
+    )
+    .await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["duplicate"], 1, "{out}");
+    // the later file's total stands, and the day counts once
+    assert_eq!(
+        local_steps(&env).await?,
+        [("2024-01-04".to_string(), 6500.0, Some(6500.0))]
     );
     Ok(())
 }

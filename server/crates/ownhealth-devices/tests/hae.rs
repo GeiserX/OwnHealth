@@ -1337,6 +1337,67 @@ async fn a_positive_in_bed_without_start_marks_in_bed_lossy_and_keeps_asleep() -
 }
 
 #[tokio::test]
+async fn an_unreadable_in_bed_time_marks_in_bed_lossy_and_keeps_asleep() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let row = |from: &str, to: &str, asleep: f64, bed: Value| {
+        json!({"date": "2026-11-02 00:00:00 +0100", "totalSleep": asleep,
+            "sleepStart": format!("2026-11-02 {from}:00 +0100"), "sleepEnd": format!("2026-11-02 {to}:00 +0100"),
+            "inBed": bed, "inBedStart": format!("2026-11-02 {from}:00 +0100"),
+            "inBedEnd": format!("2026-11-02 {to}:00 +0100"), "source": "Apple Watch de Alex"})
+    };
+    let night = |middle: Value| {
+        sleep_push(vec![
+            row("00:00", "01:00", 1.0, json!(1.0)),
+            row("02:00", "03:00", 0.75, middle),
+            row("04:00", "05:00", 1.0, json!(1.0)),
+        ])
+    };
+    import(&env, &source, &night(json!(1.0))).await?;
+    let o = import(&env, &source, &night(json!("unknown"))).await?;
+    assert_eq!(
+        o.problems,
+        vec![RunProblem {
+            code: "points_skipped".into(),
+            message: "bad_point:sleep_analysis x1".into(),
+        }]
+    );
+    // the asleep update arrived; the stored 02:00-03:00 in-bed reading was not retired
+    assert_eq!(stored(&env, "sleep_asleep").await?[1].2, 45.0);
+    assert_eq!(stored(&env, "sleep_in_bed").await?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retried_push_does_not_put_back_an_interval_a_later_push_revised() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let t0 = Utc::now().duration_trunc(Duration::minutes(1))?;
+    let stage = |from: DateTime<Utc>, to: DateTime<Utc>| {
+        serde_json::to_vec(&sleep_push(vec![
+            json!({"startDate": fmt(from), "endDate": fmt(to), "value": "Core"}),
+        ]))
+    };
+    let at = |h: i64, m: i64| t0 + Duration::hours(h) + Duration::minutes(m);
+    // push A sends a stage that starts past the day ahead: refused, but its delivery is recorded
+    let a = stage(at(24, 30), at(25, 0))?;
+    let mut c = env.db.pool.acquire().await?;
+    hae::import_push_at(&mut c, &env.blobs, &source, &a, t0).await?;
+    // push B, an hour later, sends the revised stage, which starts 15 minutes later
+    let b = stage(at(24, 45), at(25, 0))?;
+    hae::import_push_at(&mut c, &env.blobs, &source, &b, at(1, 0)).await?;
+    // A again: its stage now reads, but B revised that range, so it does not come back
+    let again = hae::import_push_at(&mut c, &env.blobs, &source, &a, at(2, 0)).await?;
+    assert_eq!((again.seen, again.new), (1, 0), "{again:?}");
+    let hm = |t: DateTime<Utc>| t.format("%m-%d %H:%M").to_string();
+    assert_eq!(
+        stored(&env, "sleep_asleep").await?,
+        vec![(hm(at(24, 45)), Some(hm(at(25, 0))), 15.0)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_replayed_push_accepts_previously_future_points_without_overwriting_accepted_ones() -> R {
     let env = Env::new().await?;
     let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
@@ -1400,6 +1461,9 @@ async fn concurrent_pushes_for_the_same_inbox_serialize_retirement_and_insertion
     import(&env, &source, &steps(&[("08:00", 10.0)])).await?;
 
     let mut tx1 = env.db.pool.begin().await?;
+    let first_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx1)
+        .await?;
     hae::import_push(&mut tx1, &env.blobs, &source, &body1).await?;
 
     let pool2 = env.db.pool.clone();
@@ -1412,10 +1476,28 @@ async fn concurrent_pushes_for_the_same_inbox_serialize_retirement_and_insertion
         anyhow::Ok(out)
     });
 
-    // Give the second transaction a moment to attempt racing past tx1.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // The second push must wait for the first one's inbox lock; a bounded wait, so a missing lock fails
+    // the test instead of hanging it.
+    let mut waited = false;
+    for _ in 0..1000 {
+        waited = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks l where not l.granted and $1 = any(pg_blocking_pids(l.pid)))",
+        )
+        .bind(first_pid)
+        .fetch_one(&env.db.pool)
+        .await?;
+        if waited || second.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
     tx1.commit().await?;
-    second.await??;
+    let second = second.await?;
+    anyhow::ensure!(
+        waited,
+        "the second push of the inbox did not wait for the first: {second:?}"
+    );
+    second?;
 
     assert_eq!(
         stored(&env, "sleep_asleep").await?,

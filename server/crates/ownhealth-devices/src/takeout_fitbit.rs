@@ -64,6 +64,15 @@ pub fn register() {
     jobs::register_handler(JOB, |ctx, job| Box::pin(garmin_zip::run(ctx, job, EXPORT)));
 }
 
+/// Whether a stored Fitbit Takeout member is a detail file: readings through the day or night, apart
+/// from the vendor's own value for the day. The same rule `scan` files them by, so an export stored
+/// before its record said so is read the way it is filed now.
+pub(crate) fn is_detail_member(name: &str) -> bool {
+    fitbit_takeout_path(name)
+        .and_then(|(_, rest)| member_kind(rest))
+        .is_some_and(|kind| matches!(kind, MemberKind::Readings(m) if !m.daily))
+}
+
 fn refuse(code: &str) -> Error {
     Error::Upload(code.into())
 }

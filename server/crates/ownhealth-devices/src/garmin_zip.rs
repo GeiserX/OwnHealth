@@ -679,12 +679,15 @@ fn read_stored(reader: impl Read, export: &ExportSettings) -> Result<Vec<Reading
         return Err(bad("format"));
     }
     let members: Vec<StoredMember> = serde_json::from_value(header["members"].clone()).map_err(|_| bad("members"))?;
+    // A Fitbit export stored before its record named detail files is read by its member names, which
+    // is how `scan` files them now: replaying it never puts its details back beside the day's value.
+    let fitbit = export.flag == takeout_fitbit::EXPORT.flag;
     let mut groups: Vec<Readings> = members
         .into_iter()
         .map(|m| Readings {
+            detail: m.detail || (fitbit && takeout_fitbit::is_detail_member(&m.name)),
             member: m.name,
             fit: m.fit,
-            detail: m.detail,
             samples: Vec::new(),
         })
         .collect();
@@ -710,6 +713,85 @@ fn read_stored(reader: impl Read, export: &ExportSettings) -> Result<Vec<Reading
         });
     }
     Ok(groups)
+}
+
+/// Whether `group` holds Garmin's daily summary: totals keyed at the local midnight of their day.
+fn is_day_totals(group: &Readings) -> bool {
+    !group.fit && GarminMember::from_name(&group.member) == Some(GarminMember::Daily)
+}
+
+/// An export's generation (`Conflict::Newer`): the newest time it observed, a reading's start or the
+/// end it reports. A day total's end is not observed: the import sets it to the next midnight once the
+/// day is over, only so the day counts as fully covered, so a total counts at its day's start.
+fn generation(groups: &[Readings]) -> DateTime<Utc> {
+    groups
+        .iter()
+        .flat_map(|g| {
+            let day = is_day_totals(g);
+            g.samples
+                .iter()
+                .map(move |s| if day { s.t } else { s.t_end.unwrap_or(s.t).max(s.t) })
+        })
+        .max()
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+/// Give each active export of this kind and profile that has no generation yet (imported before
+/// exports kept one) its generation, read from the export's own stored readings, once: every writer
+/// then compares exports by their flags. A Fitbit export among them also gets the detail readings it
+/// filed beside the day's values moved to its details source, by the file each reading came from.
+/// Runs under the export lock of the kind, which every import, retraction and move of it takes.
+async fn resolve_legacy_exports(
+    conn: &mut PgConnection,
+    blobs: &ownhealth_core::blobs::BlobStore,
+    profile: Uuid,
+    export: &ExportSettings,
+    touched: &mut Touched,
+) -> Result<()> {
+    let legacy: Vec<(Uuid, String)> = sqlx::query_as(
+        "select id, encode(blob_sha256, 'hex') from document where profile_id = $1 and mime = $2 \
+         and status = 'active' and jsonb_typeof(flags -> cast($3 as text)) = 'object' \
+         and not ((flags -> cast($3 as text)) ? 'latest') order by id",
+    )
+    .bind(profile)
+    .bind(export.mime)
+    .bind(export.flag)
+    .fetch_all(&mut *conn)
+    .await?;
+    let daily = wearables::daily_metrics();
+    for (doc, sha) in legacy {
+        let (reader, settings) = (blobs.clone(), *export);
+        let groups = tokio::task::spawn_blocking(move || {
+            read_stored(reader.open_seek(BlobOwner::Profile(profile), &sha)?, &settings)
+        })
+        .await
+        .map_err(|e| Error::Other(e.into()))??;
+        let latest = generation(&groups);
+        let details: Vec<(&'static str, DateTime<Utc>)> = groups
+            .iter()
+            .filter(|g| g.detail && !g.fit)
+            .flat_map(|g| g.samples.iter())
+            .filter(|s| daily.iter().any(|m| m == s.metric))
+            .map(|s| (s.metric, s.t))
+            .collect();
+        if !details.is_empty() {
+            let primary =
+                store::device_source(&mut *conn, profile, export.provider, Some(export.label), None, None).await?;
+            let detail_label = format!("{} · details", export.label);
+            let detail =
+                store::device_source(&mut *conn, profile, export.provider, Some(&detail_label), None, None).await?;
+            store::move_legacy_details(&mut *conn, profile, doc, primary, detail, &details, touched).await?;
+        }
+        sqlx::query(
+            "update document set flags = jsonb_set(flags, array[cast($2 as text), 'latest'], $3) where id = $1",
+        )
+        .bind(doc)
+        .bind(export.flag)
+        .bind(json!(latest))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 struct Prepared {
@@ -789,8 +871,10 @@ fn prepare(ctx: &JobContext, owner: BlobOwner, sha: &str, export: &ExportSetting
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write(
     conn: &mut PgConnection,
+    blobs: &ownhealth_core::blobs::BlobStore,
     profile: Uuid,
     doc: Uuid,
     readings: Vec<Readings>,
@@ -805,12 +889,9 @@ async fn write(
     let mut detail_readings = Vec::new();
     let mut local_days = Vec::new();
     let daily = wearables::daily_metrics();
-    // This export's generation: its newest reading (`Conflict::Newer`).
-    let latest = readings
-        .iter()
-        .flat_map(|g| g.samples.iter().map(|s| s.t_end.unwrap_or(s.t).max(s.t)))
-        .max()
-        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let mut touched = Touched::default();
+    resolve_legacy_exports(&mut *conn, blobs, profile, export, &mut touched).await?;
+    let latest = generation(&readings);
     let conflict = Conflict::Newer {
         flag: export.flag,
         latest,
@@ -818,7 +899,7 @@ async fn write(
     for group in readings {
         if group.fit && export.fit_label.is_some() {
             fit.extend(group.samples);
-        } else if !group.fit && GarminMember::from_name(&group.member) == Some(GarminMember::Daily) {
+        } else if is_day_totals(&group) {
             // keyed at the local midnight of its day, so the same day can come at another instant
             local_days.extend(group.samples);
         } else if group.detail {
@@ -833,14 +914,13 @@ async fn write(
         }
     }
 
-    let mut touched = Touched::default();
     let mut written = Written::default();
     // Keep total daily energy and energy per activity in separate sources. The daily series uses
     // one source per day, so a day with both never adds the workout calories to the whole-day total.
     // The details of a daily metric (Fitbit's HRV through the night) are a source of their own too:
     // a day's value is the vendor's summary or the details, never their average.
     let detail_label = format!("{} · details", export.label);
-    let mut settled = 0;
+    let (mut settled, mut collisions) = (0, 0);
     for (mut readings, mut days, label) in [
         (primary, local_days, export.label),
         (fit, Vec::new(), export.fit_label.unwrap_or(export.label)),
@@ -850,28 +930,13 @@ async fn write(
             continue;
         }
         let source = store::device_source(&mut *conn, profile, export.provider, Some(label), None, source_id).await?;
-        if label == detail_label && export.provider == crate::takeout_fitbit::PROVIDER {
-            // Details a Fitbit export filed under its own source before they had one move here first.
-            // Fitbit keys every day's value at midnight and every other reading of a daily metric comes
-            // from a detail file, which is what the move relies on.
-            store::move_legacy_details(
-                &mut *conn,
-                profile,
-                export.provider,
-                export.label,
-                source,
-                &daily,
-                &mut touched,
-            )
-            .await?;
-        }
         for reading in readings.iter_mut().chain(days.iter_mut()) {
             reading.source = source;
         }
-        let held = days.len();
         let days = store::settle_local_days(&mut *conn, profile, doc, source, days, conflict, &mut touched).await?;
-        settled += held - days.len();
-        readings.extend(days);
+        settled += days.same_day;
+        collisions += days.collisions;
+        readings.extend(days.samples);
         written.add(store::insert(&mut *conn, profile, Some(doc), readings, conflict, &mut touched).await?);
     }
     store::rebuild(&mut *conn, profile, touched).await?;
@@ -890,9 +955,14 @@ async fn write(
     .await?;
     summary.accepted = written.new;
     // a day a newer export holds at another instant is one this export already has
-    summary.skipped = written.duplicate() + settled as i64;
-    if summary.skipped > 0 {
-        summary.reasons.insert("duplicate".into(), summary.skipped);
+    let duplicate = written.duplicate() + settled;
+    summary.skipped = duplicate + collisions;
+    if duplicate > 0 {
+        summary.reasons.insert("duplicate".into(), duplicate);
+    }
+    if collisions > 0 {
+        // another local day already holds this instant: the key cannot hold both days
+        summary.reasons.insert("local_day_collision".into(), collisions);
     }
     // the summary marks the document imported: a retraction of another export clears it to run again
     mark_imported(conn, doc, &summary, None).await?;
@@ -958,7 +1028,10 @@ async fn import_document(
             Error::Invalid(m) => JobError::permanent(m),
             other => JobError::from(other),
         })?;
-        summary = write(&mut tx, profile, doc, readings, &details, source_id, &export).await?;
+        summary = write(
+            &mut tx, &ctx.blobs, profile, doc, readings, &details, source_id, &export,
+        )
+        .await?;
     }
     tx.commit().await?;
     let mut out = summary.to_value();
@@ -1074,7 +1147,10 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
         let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
         payload["filename"] = json!(format!("{stem}.jsonl"));
         let doc = document_of_type(&mut tx, &ctx.blobs, &payload, export.mime, &channel, WEARABLES_DOC_TYPE).await?;
-        let summary = write(&mut tx, profile, doc, readings, &details, source_id, &export).await?;
+        let summary = write(
+            &mut tx, &ctx.blobs, profile, doc, readings, &details, source_id, &export,
+        )
+        .await?;
         (summary.to_value(), Some(doc))
     } else {
         (json!({"accepted": 0, "skipped": 0, "reasons": {}}), None)
@@ -1443,6 +1519,25 @@ mod tests {
         ] {
             assert_eq!(hide_email(name), shown, "{name}");
         }
+    }
+
+    #[test]
+    fn a_fitbit_export_stored_before_it_named_detail_files_reads_them_by_name() -> anyhow::Result<()> {
+        let hrv = "Takeout/Fitbit/Heart Rate Variability";
+        let text = format!(
+            "{}\n{}\n{}\n",
+            json!({"format": takeout_fitbit::EXPORT.format, "archive_sha256": "x", "members": [
+                {"name": format!("{hrv}/Heart Rate Variability Details - 2024-07-04.csv"), "fit": false},
+                {"name": format!("{hrv}/Daily Heart Rate Variability Summary - 2024-07.csv"), "fit": false}]}),
+            json!({"member": 0, "metric": "hrv_rmssd", "start": "2024-07-03T22:00:00Z", "end": null, "offset_min": 120, "value": 41.5}),
+            json!({"member": 1, "metric": "hrv_rmssd", "start": "2024-07-04T00:00:00Z", "end": null, "offset_min": 0, "value": 44.0}),
+        );
+        let groups = read_stored(text.as_bytes(), &takeout_fitbit::EXPORT)?;
+        assert_eq!(groups.iter().map(|g| g.detail).collect::<Vec<_>>(), [true, false]);
+        // a Garmin record keeps what it says
+        let garmin = text.replace(takeout_fitbit::EXPORT.format, GARMIN.format);
+        assert!(read_stored(garmin.as_bytes(), &GARMIN)?.iter().all(|g| !g.detail));
+        Ok(())
     }
 
     #[test]

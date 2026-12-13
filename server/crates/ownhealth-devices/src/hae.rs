@@ -208,6 +208,8 @@ fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTim
             return false;
         };
         let mut read = total == 0.0 || push("sleep_asleep", start, end, total * per_hour);
+        // a time in bed that is there but does not read is lost, as one without its start is
+        let bed_sent = item.get("inBed").is_some_and(|v| !v.is_null());
         let bed = num(item, "inBed").filter(|bed| *bed != 0.0);
         let bed_start = time(item, "inBedStart");
         if let (Some(bed), Some(start)) = (bed, bed_start) {
@@ -218,9 +220,11 @@ fn sleep(item: &Value, device: Option<String>, out: &mut Parsed, latest: DateTim
                 bed * per_hour,
             );
         }
-        if bed.is_some() && bed_start.is_none() {
-            // A time in bed without its start: the night's asleep point still reads, but the push no
-            // longer holds every in-bed point of its range, so its in-bed readings retire nothing.
+        let bed_unread = bed_sent && num(item, "inBed").is_none();
+        if bed_unread || (bed.is_some() && bed_start.is_none()) {
+            // A time in bed that does not read, or without its start: the night's asleep point still
+            // reads, but the push no longer holds every in-bed point of its range, so its in-bed
+            // readings retire nothing.
             bump(&mut out.skipped, "bad_point:sleep_analysis".into());
             out.lossy.insert("sleep_in_bed");
             out.lost += 1;
@@ -517,6 +521,8 @@ async fn import_push_in(
             .filter(|s| !held.contains(&(s.metric, s.t)))
             .cloned()
             .collect();
+        // a later delivery may have revised the range a late point covers: it is not put back
+        let late = store::uncovered(&mut *conn, profile_id, late).await?;
         let mut new = 0;
         if !late.is_empty() {
             // a newer push may hold the same bucket by now: it keeps its value, and nothing retires

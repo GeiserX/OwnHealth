@@ -66,19 +66,32 @@ fn older_owner(row: &str, flag: &str, latest: &str, doc: &str) -> String {
     )
 }
 
-/// SQL: an incoming sample whose end is `{end}` takes stored row `{row}` over: a closed total takes an
-/// open one that is still its export's last day (the day was going on when that export was taken),
-/// and otherwise the export of the later generation owns the row ([`older_owner`]). A day before its
-/// export's newest reading was finished when the export was taken, even when it is stored without its
-/// end (an export imported before day totals kept one), so a closed total of an older export never
-/// takes it.
+/// SQL: an incoming sample whose end is `{end}` takes stored row `{row}` over: a closed day total
+/// takes an open one whose day still held its export's newest reading (the day was going on when that
+/// export was taken), and otherwise the export of the later generation owns the row ([`older_owner`]).
+/// A day that ended before its export's newest reading was over when the export was taken, even when it
+/// is stored without its end (an export imported before day totals kept one), so a closed total of an
+/// older export never takes it.
 fn takes_over(row: &str, end: &str, flag: &str, latest: &str, doc: &str) -> String {
     format!(
         "(({row}.t_end is null and {end} is not null and not exists (select 1 from document d \
          where d.id = {row}.document_id and d.status = 'active' \
-         and cast(d.flags -> cast({flag} as text) ->> 'latest' as timestamptz) > {row}.t)) or {older})",
+         and cast(d.flags -> cast({flag} as text) ->> 'latest' as timestamptz) >= {row}.t + interval '1 day')) \
+         or {older})",
         older = older_owner(row, flag, latest, doc)
     )
+}
+
+/// The identity of a day total: its metric and the calendar day at its own UTC offset. Two totals of
+/// one metric and source with the same local day are the same day, at whatever UTC instant each export
+/// keyed it; two with different local days are different days, even at the same instant.
+pub fn local_day(t: DateTime<Utc>, tz: Option<i16>) -> chrono::NaiveDate {
+    (t + chrono::Duration::minutes(i64::from(tz.unwrap_or(0)))).date_naive()
+}
+
+/// [`local_day`] in SQL, for a row `{a}` with columns `t` and `tz`.
+fn local_day_sql(a: &str) -> String {
+    format!("cast((({a}.t at time zone 'UTC') + make_interval(mins => coalesce({a}.tz, 0))) as date)")
 }
 
 /// The distinct samples of a batch, as `insert` counts them in `Written::seen`.
@@ -258,12 +271,18 @@ pub async fn retire_superseded(
     Ok(gone.len() as i64)
 }
 
-/// Settle a day an export keys at its local midnight (Garmin's daily summary: steps, calories, resting
-/// heart rate of one calendar day) against the same day stored at another instant, because the other
-/// export saw another UTC offset that day. Of the two, the export of the later generation keeps the
-/// day (`Conflict::Newer`): an older stored day is retired here, and an incoming day older than the
-/// stored one is left out of the returned samples. Without it both instants stay and the day counts
-/// twice.
+/// Settle the day totals an export keys at its local midnight (Garmin's daily summary: steps, calories,
+/// resting heart rate of one calendar day) by their day identity ([`local_day`]), not their instant:
+/// - inside the batch, one total per metric and local day: a closed one over an open one, else the
+///   later one in the archive (the same day at two offsets would otherwise count twice);
+/// - against a stored total of the same local day at another instant (the other export saw another
+///   UTC offset that day), the rule of `Conflict::Newer` ([`takes_over`]) keeps one: a stored total it
+///   takes is retired here, and an incoming one it does not take is left out;
+/// - against a stored total of another local day at the same instant (a day at -10:00 and the next at
+///   +14:00 share their UTC midnight), the incoming one is left out and counted as a collision: the
+///   key cannot hold both, and it is never an update of the same day.
+///
+/// Returns the samples to insert and how many were left out as the same day or as a collision.
 pub async fn settle_local_days(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -272,31 +291,46 @@ pub async fn settle_local_days(
     samples: Vec<Sample>,
     conflict: Conflict,
     touched: &mut Touched,
-) -> Result<Vec<Sample>> {
+) -> Result<SettledDays> {
+    let mut out = SettledDays::default();
     let Conflict::Newer { flag, latest } = conflict else {
-        return Ok(samples);
+        out.samples = samples;
+        return Ok(out);
     };
+    let mut by_day: BTreeMap<(&'static str, chrono::NaiveDate), Sample> = BTreeMap::new();
+    for s in samples.into_iter().filter(|s| s.v.is_finite()) {
+        match by_day.entry((s.metric, local_day(s.t, s.tz))) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(s);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                out.same_day += 1;
+                if !(slot.get().t_end.is_some() && s.t_end.is_none()) {
+                    slot.insert(s);
+                }
+            }
+        }
+    }
+    let samples: Vec<Sample> = by_day.into_values().collect();
     if samples.is_empty() {
-        return Ok(samples);
+        return Ok(out);
     }
     let metrics: Vec<&str> = samples.iter().map(|s| s.metric).collect();
     let ts: Vec<DateTime<Utc>> = samples.iter().map(|s| s.t).collect();
     let tzs: Vec<Option<i16>> = samples.iter().map(|s| s.tz).collect();
     let ends: Vec<Option<DateTime<Utc>>> = samples.iter().map(|s| s.t_end).collect();
-    let local =
-        |a: &str| format!("cast((({a}.t at time zone 'UTC') + make_interval(mins => coalesce({a}.tz, 0))) as date)");
     let sql = format!(
-        "select cast(x.i as bigint), w.t, {older} from unnest(cast($3 as text[]), cast($4 as timestamptz[]), \
-         cast($5 as smallint[]), cast($9 as timestamptz[])) with ordinality as x(m, t, tz, te, i) \
-         join (select s.*, s.tz_offset_min as tz from wearable_sample s where s.profile_id = $1 \
-         and s.source_id = $6 and (s.t_end is null or s.t_end = s.t + interval '1 day')) w \
-         on w.metric = x.m and w.t <> x.t and w.t > x.t - interval '2 days' and w.t < x.t + interval '2 days' \
-         and {lw} = {lx}",
-        older = takes_over("w", "x.te", "$7", "$8", "$2"),
-        lw = local("w"),
-        lx = local("x"),
+        "select cast(x.i as bigint), w.t, w.t = x.t, {lw} = {lx}, {takes} from unnest(cast($3 as text[]), \
+         cast($4 as timestamptz[]), cast($5 as smallint[]), cast($9 as timestamptz[])) with ordinality \
+         as x(m, t, tz, te, i) join (select s.*, s.tz_offset_min as tz from wearable_sample s \
+         where s.profile_id = $1 and s.source_id = $6 and (s.t_end is null or s.t_end = s.t + interval '1 day')) w \
+         on w.metric = x.m and w.t > x.t - interval '2 days' and w.t < x.t + interval '2 days' \
+         and (w.t = x.t or {lw} = {lx})",
+        takes = takes_over("w", "x.te", "$7", "$8", "$2"),
+        lw = local_day_sql("w"),
+        lx = local_day_sql("x"),
     );
-    let found: Vec<(i64, DateTime<Utc>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let found: Vec<(i64, DateTime<Utc>, bool, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(document_id)
         .bind(&metrics)
@@ -310,13 +344,21 @@ pub async fn settle_local_days(
         .await?;
     let mut dropped: BTreeSet<usize> = BTreeSet::new();
     let mut retire: Vec<(&'static str, DateTime<Utc>)> = Vec::new();
-    for (i, stored_t, stored_is_older) in found {
+    for (i, stored_t, same_instant, same_day, takes) in found {
         let i = usize::try_from(i - 1).unwrap_or(usize::MAX);
         let Some(s) = samples.get(i) else { continue };
-        if stored_is_older {
-            retire.push((s.metric, stored_t));
-        } else {
-            dropped.insert(i);
+        match (same_instant, same_day) {
+            // the same key and day: the insert settles it
+            (true, true) => {}
+            (true, false) => {
+                out.collisions += 1;
+                dropped.insert(i);
+            }
+            (false, _) if takes => retire.push((s.metric, stored_t)),
+            (false, _) => {
+                out.same_day += 1;
+                dropped.insert(i);
+            }
         }
     }
     for (metric, t) in retire {
@@ -333,62 +375,69 @@ pub async fn settle_local_days(
             touched.mark(metric.to_string(), source, t);
         }
     }
-    Ok(samples
+    out.samples = samples
         .into_iter()
         .enumerate()
         .filter(|(i, _)| !dropped.contains(i))
         .map(|(_, s)| s)
-        .collect())
+        .collect();
+    Ok(out)
 }
 
-/// Move the detail readings of daily metrics that an export of `provider` filed under its own source
-/// (`device` = `label`) before their details got a source of their own, to `detail`. A day's value is
-/// keyed at its local midnight, a detail reading at its instant, so a reading of `metrics` at another
-/// local time is a detail: the caller's export must key every day's value at local midnight and read
-/// every other reading of those metrics from a detail file. Without the move, a window spanning both keeps only one of the two sources
-/// and the older days drop out of the series. A key `detail` already holds stays there and the older
-/// copy goes. The first export that writes details does the move, so it runs once per profile and
-/// source; returns how many readings moved or went.
+/// What [`settle_local_days`] kept, and what it left out.
+#[derive(Debug, Default)]
+pub struct SettledDays {
+    pub samples: Vec<Sample>,
+    /// Totals of a day this batch or a stored export already holds at another instant.
+    pub same_day: i64,
+    /// Totals of another local day at an instant a stored total holds.
+    pub collisions: i64,
+}
+
+/// Move the detail readings `keys` (metric, start) of export `document_id`, which it filed under its
+/// own source `primary` before details had a source of their own, to `detail`. The caller reads the
+/// keys from the export's own record of which file each reading came from, never from the time of
+/// day. Without the move, a window spanning both keeps only one of the two sources and the older days
+/// drop out of the series. A key `detail` already holds stays there and the older copy goes. Returns
+/// how many readings moved or went.
 pub async fn move_legacy_details(
     conn: &mut PgConnection,
     profile_id: Uuid,
-    provider: &str,
-    label: &str,
+    document_id: Uuid,
+    primary: i16,
     detail: i16,
-    metrics: &[String],
+    keys: &[(&'static str, DateTime<Utc>)],
     touched: &mut Touched,
 ) -> Result<i64> {
-    let primary: Option<i16> = sqlx::query_scalar(
-        "select id from wearable_source where profile_id = $1 and provider = $2 and device = $3 and external_id is null",
-    )
-    .bind(profile_id)
-    .bind(provider)
-    .bind(label)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(primary) = primary.filter(|p| *p != detail) else {
+    if keys.is_empty() || primary == detail {
         return Ok(0);
-    };
-    let at_detail = "s.profile_id = $1 and s.source_id = $2 and s.metric = any($4) \
-         and cast((s.t at time zone 'UTC') + make_interval(mins => coalesce(s.tz_offset_min, 0)) as time) <> '00:00'";
+    }
+    let metrics: Vec<&str> = keys.iter().map(|k| k.0).collect();
+    let ts: Vec<DateTime<Utc>> = keys.iter().map(|k| k.1).collect();
+    let of_doc = "s.profile_id = $1 and s.source_id = $2 and s.document_id = $4 \
+         and (s.metric, s.t) in (select * from unnest(cast($5 as text[]), cast($6 as timestamptz[])))";
     let gone: Vec<(String, DateTime<Utc>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "delete from wearable_sample s where {at_detail} and exists (select 1 from wearable_sample d \
+        "delete from wearable_sample s where {of_doc} and exists (select 1 from wearable_sample d \
          where d.profile_id = s.profile_id and d.metric = s.metric and d.source_id = $3 and d.t = s.t) \
          returning s.metric, s.t"
     )))
     .bind(profile_id)
     .bind(primary)
     .bind(detail)
-    .bind(metrics)
+    .bind(document_id)
+    .bind(&metrics)
+    .bind(&ts)
     .fetch_all(&mut *conn)
     .await?;
     let moved: Vec<(String, DateTime<Utc>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "update wearable_sample s set source_id = $3 where {at_detail} returning s.metric, s.t"
+        "update wearable_sample s set source_id = $3 where {of_doc} returning s.metric, s.t"
     )))
     .bind(profile_id)
     .bind(primary)
     .bind(detail)
-    .bind(metrics)
+    .bind(document_id)
+    .bind(&metrics)
+    .bind(&ts)
     .fetch_all(&mut *conn)
     .await?;
     for (metric, t) in gone.iter().chain(&moved) {
@@ -396,6 +445,44 @@ pub async fn move_legacy_details(
         touched.mark(metric.clone(), detail, *t);
     }
     Ok((gone.len() + moved.len()) as i64)
+}
+
+/// The `samples` no stored reading of their metric and source overlaps at another start: a delivery
+/// that came later revised that range (a night moved from 01:00 to 01:30), so a retried older push
+/// must not put its interval back. A sample at the very start a stored one holds stays (the insert's
+/// conflict rule settles it).
+pub async fn uncovered(conn: &mut PgConnection, profile_id: Uuid, samples: Vec<Sample>) -> Result<Vec<Sample>> {
+    if samples.is_empty() {
+        return Ok(samples);
+    }
+    let metrics: Vec<&str> = samples.iter().map(|s| s.metric).collect();
+    let ts: Vec<DateTime<Utc>> = samples.iter().map(|s| s.t).collect();
+    let ends: Vec<Option<DateTime<Utc>>> = samples.iter().map(|s| s.t_end).collect();
+    let srcs: Vec<i16> = samples.iter().map(|s| s.source).collect();
+    let covered: Vec<i64> = sqlx::query_scalar(
+        "select cast(x.i as bigint) from unnest(cast($2 as text[]), cast($3 as timestamptz[]), \
+         cast($4 as timestamptz[]), cast($5 as smallint[])) with ordinality as x(m, t, te, s, i) \
+         where exists (select 1 from wearable_sample w where w.profile_id = $1 and w.source_id = x.s \
+         and w.metric = x.m and w.t <> x.t and w.t < coalesce(x.te, x.t + interval '1 microsecond') \
+         and coalesce(w.t_end, w.t + interval '1 microsecond') > x.t)",
+    )
+    .bind(profile_id)
+    .bind(&metrics)
+    .bind(&ts)
+    .bind(&ends)
+    .bind(&srcs)
+    .fetch_all(&mut *conn)
+    .await?;
+    let covered: BTreeSet<usize> = covered
+        .into_iter()
+        .filter_map(|i| usize::try_from(i - 1).ok())
+        .collect();
+    Ok(samples
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !covered.contains(i))
+        .map(|(_, s)| s)
+        .collect())
 }
 
 /// Rebuild the rollups of what the inserts touched.
