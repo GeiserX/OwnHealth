@@ -8,7 +8,8 @@
 //!   an hour that was still open at the previous push), so the value, the end and the UTC offset are
 //!   replaced when one of them differs;
 //! - `Adopt`: the newest file owns the samples it holds (Gadgetbridge exports are cumulative, so each
-//!   holds the previous ones): a stored sample moves to the new document and takes its value, and
+//!   holds the previous ones): a stored sample moves to the new document and takes its value and its
+//!   UTC offset when the file states one (an offset already stored stays when it does not), and
 //!   retracting an older export leaves what a newer one still holds.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -189,8 +190,10 @@ pub async fn insert(
         }
         Conflict::Adopt => {
             "on conflict (profile_id, metric, source_id, t) do update set document_id = excluded.document_id, \
-             v = excluded.v where wearable_sample.document_id is distinct from excluded.document_id \
-             or wearable_sample.v is distinct from excluded.v"
+             v = excluded.v, tz_offset_min = coalesce(excluded.tz_offset_min, wearable_sample.tz_offset_min) \
+             where wearable_sample.document_id is distinct from excluded.document_id \
+             or wearable_sample.v is distinct from excluded.v \
+             or wearable_sample.tz_offset_min is distinct from coalesce(excluded.tz_offset_min, wearable_sample.tz_offset_min)"
         }
     };
     // `inserted`: the row was not there before this statement (its snapshot does not see the rows the
