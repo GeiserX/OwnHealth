@@ -67,6 +67,14 @@
     ]
   },
   {
+    "name": "get_note",
+    "any": [
+      "read:records",
+      "read:summary"
+    ],
+    "all": []
+  },
+  {
     "name": "get_source",
     "any": [
       "read:summary",
@@ -105,6 +113,13 @@
     "all": []
   },
   {
+    "name": "list_care_directives",
+    "any": [
+      "read:records"
+    ],
+    "all": []
+  },
+  {
     "name": "list_documents",
     "any": [
       "read:records",
@@ -117,6 +132,14 @@
     "name": "list_genome_comparisons",
     "any": [
       "read:genome"
+    ],
+    "all": []
+  },
+  {
+    "name": "list_notes",
+    "any": [
+      "read:records",
+      "read:summary"
     ],
     "all": []
   },

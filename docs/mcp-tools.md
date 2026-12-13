@@ -381,6 +381,18 @@ Daily rollups of a profile's wearable metrics between `from` and `to`: with `vie
 
 ClinVar comparison coverage by genome dataset, or the visible ClinVar change events of a profile (`view`). Each entry names the releases compared and the facts release in use. Needs `read:genome`.
 
+### list_notes
+
+A profile's notes without their text: the current state, the profile narrative, visit preparation, doctor briefs, records requests, visit notes and journal entries, with every version and its citations. Filter with `kind`, `from` and `to`. Read a body with `get_note`. Needs `read:records` or `read:summary`.
+
+### get_note
+
+One version of a note: a section of its text (`offset` and `max_chars`, up to 12000 characters a call), its document excerpts and citations, and its earlier versions. Pass an earlier version's id to read that version. Needs `read:records` or `read:summary`.
+
+### list_care_directives
+
+A profile's standing care preferences and decisions, active or retired, with every version and its source. Needs `read:records`. Notes and directives change through `propose_change` with `record_kind` `note` or `care_directive`.
+
 ## Errors
 
 A refused call is a tool error (`isError: true`) with a `code`, a one-line `message` and a `fix`:
