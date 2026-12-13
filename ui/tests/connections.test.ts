@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dict } from '../src/lib/i18n/dict.ts';
+import { LANGS } from '../src/lib/i18n/langs.ts';
 import {
 	GRANT_SOON_DAYS,
 	mayManageConnections,
@@ -85,6 +86,46 @@ test('a grant that ends soon shows before it ends, and one that ended asks for a
 	assert.equal(connectionState(conn({ grant_expires_at: null }), NOW), 'ok');
 	// reconsent wins over a short grant
 	assert.equal(connectionState(conn({ grant_expires_at: inDays(2), reconsent_needed_at: inDays(-0.1) }), NOW), 'reconsent');
+});
+
+test('a run that failed shows as Out while the grant only ends soon, and the grant still says so', async () => {
+	const failed = { consecutive_failures: 1, last_run_status: 'error' as const, last_success_at: inDays(-1), last_error_at: inDays(-0.1), last_error: 'vendor_unreachable' };
+	const both = conn({ ...failed, grant_expires_at: inDays(6) });
+	assert.equal(connectionState(both, NOW), 'out');
+	assert.equal(statusWord(connectionState(both, NOW)), 'out');
+	const { grantSoon, runState } = await import('../src/lib/logic/connections.ts');
+	assert.equal(grantSoon(both, NOW), true);
+	// a partial run under a grant ending soon: the card names both
+	const partial = conn({ last_run_status: 'partial', last_run_problems: 2, grant_expires_at: inDays(6) });
+	assert.equal(connectionState(partial, NOW), 'grant_soon');
+	assert.equal(runState(partial, NOW), 'partial');
+	// once the runs recover, only the grant is left
+	assert.equal(connectionState(conn({ grant_expires_at: inDays(6) }), NOW), 'grant_soon');
+	assert.equal(grantSoon(conn({ grant_expires_at: inDays(-1) }), NOW), false);
+});
+
+test('a failed run does not take a grant that ends soon out of the sign-in count', async () => {
+	const { needsReconnect } = await import('../src/lib/logic/connections.ts');
+	const failed = { consecutive_failures: 1, last_run_status: 'error' as const, last_success_at: inDays(-1), last_error_at: inDays(-0.1), last_error: 'vendor_unreachable' };
+	// the same grant, before and after its runs fail: it needs a new sign-in either way
+	assert.equal(needsReconnect(conn({ grant_expires_at: inDays(6) }), NOW), true);
+	assert.equal(needsReconnect(conn({ ...failed, grant_expires_at: inDays(6) }), NOW), true);
+	assert.equal(needsReconnect(conn({ ...failed, reconsent_needed_at: inDays(-0.1) }), NOW), true);
+	assert.equal(needsReconnect(conn({ ...failed, grant_expires_at: inDays(-1) }), NOW), true);
+	// a failed run alone, or a grant far from its end, needs none
+	assert.equal(needsReconnect(conn(failed), NOW), false);
+	assert.equal(needsReconnect(conn({ ...failed, grant_expires_at: inDays(30) }), NOW), false);
+	// the screen counts the rows that need a sign-in, not their shown states
+	const page = readFileSync(new URL('../src/routes/connections/+page.svelte', import.meta.url), 'utf8');
+	assert.match(page, /attention = \$derived\(\(rows\.data \?\? \[\]\)\.filter\(\(r\) => needsReconnect\(r, now\)\)/);
+});
+
+test('the ended-vendor text says when the other Open Wearables vendors failed too', () => {
+	for (const { code, table } of LANGS) {
+		assert.ok(table.con_st_ow_ended_others_failed, code);
+		assert.match(table.con_st_ow_ended_others_failed, /\{vendors\}/, code);
+		assert.ok(table.con_st_ow_ended_any_others_failed, code);
+	}
 });
 
 test('the run states read as the five status words', () => {

@@ -399,3 +399,187 @@ async fn the_wearables_page_reads_the_providers_agents_never_see() -> R {
     }
     Ok(())
 }
+
+fn metric_entry(body: &Value, m: &str) -> Value {
+    body["metrics"]
+        .as_array()
+        .and_then(|a| a.iter().find(|e| e["metric"] == m))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// The 30-day mean is the mean of the 30 days to `as_of`, whatever window the page shows (devices-24).
+#[tokio::test]
+async fn the_30_day_mean_does_not_change_with_the_window_shown() -> R {
+    let a = app().await?;
+    let early: Vec<u32> = (1..=23).collect();
+    rollup_days(&a, "oura", "Oura Ring", "hr_resting", &early, 50.0).await?;
+    rollup_days(
+        &a,
+        "oura",
+        "Oura Ring",
+        "hr_resting",
+        &[24, 25, 26, 27, 28, 29, 30],
+        80.0,
+    )
+    .await?;
+    for days in [7, 30, 90] {
+        let (s, body) = get(
+            &a,
+            "sam",
+            &format!("/profiles/lucia/wearables/summary?days={days}&as_of=2026-11-30"),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let hr = metric_entry(&body, "hr_resting");
+        assert_eq!(
+            (hr["avg_30d"].as_f64(), hr["avg_30d_days"].as_i64()),
+            (Some(57.0), Some(30)),
+            "days={days}: {hr}"
+        );
+    }
+    Ok(())
+}
+
+/// HRV picks one device for each window. The chart and its note follow that window, but the mean
+/// always uses the winner of the 30-day window.
+#[tokio::test]
+async fn the_hrv_chart_and_mean_choose_their_sources_in_their_own_windows() -> R {
+    let a = app().await?;
+    rollup_days(&a, "oura", "Ring", "hrv_rmssd", &[1, 2, 3, 4, 5], 44.0).await?;
+    rollup_days(&a, "whoop", "Strap", "hrv_rmssd", &[6, 7, 8, 9], 55.0).await?;
+    rollup_days(&a, "gadgetbridge", "Band", "hrv_rmssd", &[28, 29, 30], 66.0).await?;
+    for (days, source) in [(7, "Band"), (30, "Strap"), (90, "Ring")] {
+        let (s, body) = get(
+            &a,
+            "sam",
+            &format!("/profiles/lucia/wearables/summary?days={days}&as_of=2026-12-04"),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let hrv = metric_entry(&body, "hrv_rmssd");
+        assert_eq!(hrv["source"], source, "days={days}: {hrv}");
+        assert_eq!(hrv["avg_30d"], 55.0, "days={days}: {hrv}");
+        assert_eq!(hrv["avg_30d_days"], 4, "days={days}: {hrv}");
+    }
+    Ok(())
+}
+
+/// A metric measured by one device and then another names each day's device and both sources; it
+/// never names one device for the whole window (devices-25).
+#[tokio::test]
+async fn a_device_switch_is_named_day_by_day() -> R {
+    let a = app().await?;
+    let first: Vec<u32> = (1..=10).collect();
+    let then: Vec<u32> = (11..=20).collect();
+    let oura = rollup_days(&a, "oura", "Oura Ring", "hr_resting", &first, 55.0).await?;
+    let whoop = rollup_days(&a, "whoop", "Whoop 4.0", "hr_resting", &then, 58.0).await?;
+    let (s, body) = get(&a, "sam", "/profiles/lucia/wearables/summary?days=30&as_of=2026-11-30").await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let hr = metric_entry(&body, "hr_resting");
+    assert_eq!(hr["source"], Value::Null, "{hr}");
+    assert_eq!(
+        hr["sources"],
+        serde_json::json!([
+            {"source_id": oura, "device": "Oura Ring", "days": 10},
+            {"source_id": whoop, "device": "Whoop 4.0", "days": 10},
+        ]),
+        "{hr}"
+    );
+    let series = hr["series"].as_array().cloned().unwrap_or_default();
+    let day = |d: usize| (series[d - 1]["device"].clone(), series[d - 1]["source_id"].clone());
+    assert_eq!(day(1), (Value::from("Oura Ring"), Value::from(oura)));
+    assert_eq!(day(11), (Value::from("Whoop 4.0"), Value::from(whoop)));
+    assert_eq!(day(25), (Value::Null, Value::Null));
+    Ok(())
+}
+
+/// A metric with no value in the window shown is still listed, with its newest earlier value, so a
+/// short window never hides a metric the person has (devices-26).
+#[tokio::test]
+async fn a_metric_with_only_older_values_is_still_listed() -> R {
+    let a = app().await?;
+    rollup_days(&a, "withings", "Body+", "weight", &[1, 2, 3], 61.5).await?;
+    let (s, body) = get(&a, "sam", "/profiles/lucia/wearables/summary?days=7&as_of=2026-11-30").await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let weight = metric_entry(&body, "weight");
+    assert_eq!(
+        (&weight["latest"], &weight["latest_date"]),
+        (&Value::from(61.5), &Value::from("2026-11-03")),
+        "{body}"
+    );
+    assert!(
+        weight["series"]
+            .as_array()
+            .is_some_and(|s| s.iter().all(|p| p["value"].is_null())),
+        "{weight}"
+    );
+    Ok(())
+}
+
+/// A summary as of an earlier day shows each device's newest sample up to that day, never a later
+/// one (devices-17).
+#[tokio::test]
+async fn a_summary_as_of_an_earlier_day_shows_that_days_newest_sample() -> R {
+    let a = app().await?;
+    import_lucia(&a).await?;
+    let (s, body) = get(&a, "sam", "/profiles/lucia/wearables/summary?days=7&as_of=2026-11-03").await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let lasts: Vec<&str> = body["devices"]
+        .as_array()
+        .map(|d| d.iter().filter_map(|x| x["last_sample"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(!lasts.is_empty(), "{body}");
+    // a night that starts on the 3rd may end on the morning of the 4th; nothing of the 5th onwards shows
+    for last in lasts {
+        let t = DateTime::parse_from_rfc3339(last)?;
+        assert!(
+            t < Utc.with_ymd_and_hms(2026, 11, 4, 12, 0, 0).single().unwrap_or_default(),
+            "{last}: {body}"
+        );
+    }
+    Ok(())
+}
+
+/// The device list as of a day keeps a sample the chart puts on that local day, even when its UTC
+/// instant is already the next day; a sample of the next local day stays out.
+#[tokio::test]
+async fn a_summary_as_of_a_day_keeps_that_local_days_late_samples() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("lucia");
+    // 23:30 on the 3rd at UTC-05:00 is 04:30Z on the 4th; with no offset the same instant is the 4th
+    let late = Utc.with_ymd_and_hms(2026, 11, 4, 4, 30, 0).single().unwrap_or_default();
+    for (device, off) in [("West Band", Some(-300i16)), ("UTC Band", None)] {
+        let sid = rollup_days(&a, "gadgetbridge", device, "hr_resting", &[], 0.0).await?;
+        sqlx::query(
+            "insert into wearable_sample (profile_id, metric, t, v, tz_offset_min, source_id) \
+             values ($1, 'hr_resting', $2, 58, $3, $4)",
+        )
+        .bind(pid)
+        .bind(late)
+        .bind(off)
+        .bind(sid)
+        .execute(&a.rt.pool)
+        .await?;
+    }
+    let (s, body) = get(&a, "sam", "/profiles/lucia/wearables/summary?days=7&as_of=2026-11-03").await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let listed: Vec<(String, String)> = body["devices"]
+        .as_array()
+        .map(|d| {
+            d.iter()
+                .filter_map(|x| {
+                    Some((
+                        x["device"].as_str()?.to_string(),
+                        x["last_sample"].as_str()?.to_string(),
+                    ))
+                })
+                .filter(|(d, _)| d.ends_with(" Band"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].0, "West Band", "{body}");
+    assert_eq!(DateTime::parse_from_rfc3339(&listed[0].1)?, late, "{body}");
+    Ok(())
+}
