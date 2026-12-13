@@ -56,9 +56,11 @@ async fn v2_output_gates_derivations_and_redacts_exact_times_before_release() ->
         more: true,
         key: |row| row["effective_at"].clone(),
     });
-    let (env, text) = finish(&mut call, answer, "fixture", &w.rt.settings.secret_key)
+    let egress = ownhealth_mcp::egress::Egress::of(&w.rt, &principal).await?;
+    let (env, text) = finish(&mut call, answer, "fixture", &w.rt.settings.secret_key, &egress)
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let env = env.into_value();
     let rows = env["data"]["rows"].as_array().context("rows")?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], "visible");

@@ -44,6 +44,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::egress::{Admission, Egress, Sealed};
 use crate::envelope::{
     self, Fields, ToolError, collect_src_ids, count_facts, decode_cursor, dumps, encode_cursor, estimate_tokens,
     query_hash, tokens_of,
@@ -646,14 +647,6 @@ pub struct Meta {
     pub user_agent: Option<String>,
 }
 
-pub fn error_result(err: &ToolError) -> Value {
-    json!({
-        "content": [{"type": "text", "text": dumps(&err.as_dict())}],
-        "structuredContent": Value::Object(err.body()),
-        "isError": true,
-    })
-}
-
 pub fn token_event(principal: &Principal, meta: &Meta, action: String) -> AuditEvent {
     let mut e = AuditEvent::new("token", "mcp", &action);
     e.actor_id = principal.user_id;
@@ -696,6 +689,43 @@ pub fn access_error(e: Error) -> Fail {
         )
         .into(),
         other => Fail::Core(other),
+    }
+}
+
+/// A v1 call's profile in minimal mode ([`v2_contract::by_handle_only`]): the token's default or
+/// own profile when the input names none or `me`; any other name (a slug, a uuid) meets
+/// [`v2_contract::profile_refusal_by_handle`] without a lookup, so a granted first name and an
+/// unknown one get the same answer. A handle never reaches here (`run` resolves it as v2 does).
+async fn v1_profile_by_handle(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    secret: &str,
+    name: Option<&str>,
+) -> ToolResult<Permission> {
+    let resolved = match name {
+        None | Some("" | "me") => access::require(&mut *conn, principal, ProfileRef::from(name), None, None).await,
+        Some(_) => Err(Error::access_denied(
+            v2_contract::PROFILE_NOT_GRANTED,
+            v2_contract::PROFILE_UNAVAILABLE,
+        )),
+    };
+    match resolved {
+        Ok(p) => Ok(p),
+        Err(Error::AccessDenied { code, message, .. })
+            if code == v2_contract::PROFILE_NOT_GRANTED || code == "profile_required" =>
+        {
+            let message = if code == "profile_required" {
+                message.as_str()
+            } else {
+                v2_contract::PROFILE_UNAVAILABLE
+            };
+            Err(
+                v2_contract::profile_refusal_by_handle(&mut *conn, principal, secret, message)
+                    .await?
+                    .into(),
+            )
+        }
+        Err(e) => Err(access_error(e)),
     }
 }
 
@@ -755,7 +785,7 @@ fn schema_args(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> Map<String
         .collect()
 }
 
-fn v2_call(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> bool {
+pub(crate) fn v2_call(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> bool {
     spec.is_some_and(|s| {
         s.is_v2()
             || (s.profile_bound
@@ -816,18 +846,16 @@ pub async fn execute(
     args: Map<String, Value>,
     principal: &Principal,
     meta: &Meta,
-) -> Result<Value, Error> {
+) -> Result<Sealed, Error> {
     let token_id = principal.token_id.unwrap_or_default();
-    let (lim, day, wait) = {
-        let mut tx = rt.pool.begin().await?;
-        let lim = limits::limits_of(&mut tx, principal.token_id).await?;
-        let day = limits::today(&mut tx).await?;
-        let wait = limits::take_call(&mut tx, token_id, lim.rate_per_min, None).await?;
-        tx.commit().await?;
-        (lim, day, wait)
-    };
+    let Admission {
+        limits: lim,
+        day,
+        wait,
+        egress,
+    } = Admission::take(rt, principal, false).await?;
     let spec = spec(name);
-    let outcome: Result<Value, ToolError> = async {
+    let outcome: Result<Sealed, ToolError> = async {
         if let Some(w) = wait {
             return Err(ToolError::fix(
                 "rate_limited",
@@ -858,7 +886,21 @@ pub async fn execute(
                 Ok(None),
             )
         };
-        match run(&mut tx, rt, svc, spec, &args, principal, meta, lim, day, verification).await {
+        match run(
+            &mut tx,
+            rt,
+            svc,
+            spec,
+            &args,
+            principal,
+            meta,
+            lim,
+            day,
+            verification,
+            &egress,
+        )
+        .await
+        {
             Ok(v) => {
                 tx.commit().await.map_err(|e| tool_error_of(Fail::from(e), name))?;
                 Ok(v)
@@ -892,7 +934,8 @@ pub async fn execute(
             );
             e.rows_out = Some(0);
             e.bytes_out = Some(0);
-            if v2_call(spec, &args)
+            if wait.is_none()
+                && v2_call(spec, &args)
                 && spec.is_some_and(|s| s.profile_bound)
                 && let Some(profile) = args.get("profile").and_then(Value::as_str)
                 && let Ok(perm) =
@@ -902,9 +945,70 @@ pub async fn execute(
             }
             write_tool_audit(&mut tx, e, principal, spec, &args, 0).await?;
             tx.commit().await?;
-            Ok(error_result(&err))
+            Ok(egress.tool_error(&err, v2_call(spec, &args)))
         }
     }
+}
+
+/// `scope_missing` for a tool the token cannot use: what the tool needs, and what of it `held`
+/// (the profile's scopes; None when no granted profile holds them) lacks.
+fn spec_scope_missing(spec: &ToolSpec, held: Option<&Scopes>) -> ToolError {
+    let lacks = |s: &str| held.is_none_or(|held| !held.contains(s));
+    if spec.all_scopes.is_empty() {
+        let missing: Vec<&str> = if spec.any_scope.iter().all(|s| lacks(s)) {
+            spec.any_scope.to_vec()
+        } else {
+            Vec::new()
+        };
+        return v2_contract::scope_missing_for(spec.any_scope, &missing, true);
+    }
+    let mut missing: Vec<String> = spec
+        .all_scopes
+        .iter()
+        .filter(|s| lacks(s))
+        .map(|s| s.to_string())
+        .collect();
+    let mut needs: Vec<String> = spec.all_scopes.iter().map(|s| s.to_string()).collect();
+    if !spec.any_scope.is_empty() && !spec.any_scope.iter().any(|s| spec.all_scopes.contains(s)) {
+        let one_of = format!("one of {}", spec.any_scope.join(", "));
+        if spec.any_scope.iter().all(|s| lacks(s)) {
+            missing.push(one_of.clone());
+        }
+        needs.push(one_of);
+    }
+    let needs: Vec<&str> = needs.iter().map(String::as_str).collect();
+    let missing: Vec<&str> = missing.iter().map(String::as_str).collect();
+    v2_contract::scope_missing_for(&needs, &missing, false)
+}
+
+/// The schema error a v2 call reports: the deepest one, so an agent reads which field failed
+/// (`fields.conditions.0.condition_kind`) and why, and the accepted values of a closed set.
+fn v2_schema_error(v: &jsonschema::Validator, instance: &Value) -> Option<ToolError> {
+    let best = v
+        .iter_errors(instance)
+        .max_by_key(|e| e.instance_path().as_str().split('/').count())?;
+    let mut path: Vec<String> = best
+        .instance_path()
+        .as_str()
+        .split('/')
+        .skip(1)
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    if let jsonschema::error::ValidationErrorKind::Required { property } = best.kind()
+        && let Some(name) = property.as_str()
+    {
+        path.push(name.to_owned());
+    }
+    let allowed = match best.kind() {
+        jsonschema::error::ValidationErrorKind::Enum { options } => options.as_array().cloned(),
+        jsonschema::error::ValidationErrorKind::Constant { expected_value } => Some(vec![(**expected_value).clone()]),
+        _ => None,
+    };
+    let reason = match &allowed {
+        Some(_) => format!("{} is not an accepted value", chars(&best.instance().to_string(), 80)),
+        None => chars(&best.to_string(), 300),
+    };
+    Some(v2_contract::bad_input_at(&path.join("."), &reason, allowed.as_deref()))
 }
 
 fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
@@ -913,7 +1017,9 @@ fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
         let instance = Value::Object(args.clone());
         if let Some(e) = v.iter_errors(&instance).next() {
             if v2 {
-                return Err(v2_contract::bad_input().into());
+                return Err(v2_schema_error(v, &instance)
+                    .unwrap_or_else(v2_contract::bad_input)
+                    .into());
             }
             let (place, message) = pyschema::python_error(args, &(spec.input_schema)()).unwrap_or_else(|| {
                 let segs: Vec<String> = e
@@ -953,20 +1059,19 @@ async fn run(
     lim: Limits,
     day: NaiveDate,
     verification: imports::Verification,
-) -> ToolResult<Value> {
+    egress: &Egress,
+) -> ToolResult<Sealed> {
     let v2 = spec.is_v2();
     if v2 && !spec.profile_bound {
         let profiles = access::accessible_profiles(&mut *conn, principal).await?;
         if !v2_contract::can_discover(spec, &profiles, &Scopes::new()) {
-            return Err(v2_contract::scope_missing().into());
+            return Err(spec_scope_missing(spec, None).into());
         }
-    } else if !v2 && !spec.visible(&union_scopes(&mut *conn, principal).await?) {
-        return Err(ToolError::fix(
-            "scope_missing",
-            format!("This token cannot use {}.", spec.name),
-            "Use a tool from tools/list.",
-        )
-        .into());
+    } else if !v2 {
+        let held = union_scopes(&mut *conn, principal).await?;
+        if !spec.visible(&held) {
+            return Err(spec_scope_missing(spec, Some(&held)).into());
+        }
     }
     validate_args(spec, args)?;
 
@@ -974,19 +1079,23 @@ async fn run(
     if spec.profile_bound {
         let name = args.get("profile").and_then(Value::as_str);
         let opaque = name.is_some_and(v2_contract::is_profile_handle);
+        let by_handle = v2_contract::by_handle_only(principal);
         let p = if v2 || opaque {
             let name = name
                 .filter(|name| !name.is_empty())
                 .ok_or_else(v2_contract::bad_input)?;
             v2_contract::require_profile(&mut *conn, principal, &rt.settings.secret_key, name).await?
+        } else if by_handle {
+            v1_profile_by_handle(&mut *conn, principal, &rt.settings.secret_key, name).await?
         } else {
             access::require(&mut *conn, principal, ProfileRef::from(name), None, None)
                 .await
                 .map_err(access_error)?
         };
         if !spec.visible(&p.scopes) {
-            if v2 || opaque {
-                return Err(v2_contract::scope_missing().into());
+            // minimal mode names no profile: the slug is a first name
+            if v2 || opaque || by_handle {
+                return Err(spec_scope_missing(spec, Some(&p.scopes)).into());
             }
             let missing: Vec<&str> = spec
                 .all_scopes
@@ -1000,12 +1109,14 @@ async fn run(
             } else {
                 spec.all_scopes.join(" and ")
             };
-            return Err(ToolError::fix(
+            let mut refused = ToolError::fix(
                 "scope_missing",
                 format!("This token cannot use {} on profile '{}'.", spec.name, p.profile.slug),
                 format!("Needs {needs}; missing {}.", missing.join(", ")),
-            )
-            .into());
+            );
+            // the `needs` and `missing` lists every other scope_missing carries
+            refused.extra = spec_scope_missing(spec, Some(&p.scopes)).extra;
+            return Err(refused.into());
         }
         perm = Some(p);
     }
@@ -1127,9 +1238,14 @@ async fn run(
     let audit_profile = answer.audit_profile_id;
     let audit_resources = answer.audit_resources.clone();
     let audit_profile_handles = answer.audit_profile_handles.clone();
-    let audit_record_handles = answer.audit_record_handles.clone();
+    let audit_record_handles = egress.shown_handles(
+        answer.audit_record_handles.clone(),
+        call.as_of.day,
+        v2_call(Some(spec), args),
+    );
     let extra_content = answer.extra_content.clone();
-    let (env, body_text) = finish(&mut call, answer, &qhash, &secret).await?;
+    let (sealed, body_text) = finish(&mut call, answer, &qhash, &secret, egress).await?;
+    let env = sealed.value();
     let profile_id = if spec.profile_bound {
         call.perm.as_ref().map(|p| p.profile.id)
     } else {
@@ -1137,7 +1253,7 @@ async fn run(
     };
     drop(call);
     let facts = count_facts(env.get("data").unwrap_or(&Value::Null)) as i64;
-    let nbytes = (dumps(&env).len() + body_text.len()) as i64;
+    let nbytes = (dumps(env).len() + body_text.len()) as i64;
     if usage.facts + facts > lim.egress_facts_per_day || usage.bytes + nbytes > lim.egress_bytes_per_day {
         return Err(ToolError::fix(
             "egress_budget_exhausted",
@@ -1167,7 +1283,7 @@ async fn run(
     e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
     e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
     let ids = if v2_call(Some(spec), args) {
-        envelope::collect_v2_src_ids(&env)
+        envelope::collect_v2_src_ids(env)
     } else {
         collect_src_ids(&data)
     };
@@ -1274,10 +1390,12 @@ async fn run(
     write_tool_audit(conn, e, principal, Some(spec), args, not_assessed).await?;
     let mut content = vec![json!({"type": "text", "text": body_text})];
     content.extend(extra_content);
-    Ok(json!({
-        "content": content,
-        "structuredContent": env,
-        "isError": false,
+    Ok(sealed.frame(|env| {
+        json!({
+            "content": content,
+            "structuredContent": env,
+            "isError": false,
+        })
     }))
 }
 
@@ -1323,7 +1441,8 @@ async fn finish_envelope(
     mut answer: Answer,
     qhash: &str,
     secret: &str,
-) -> ToolResult<(Value, String)> {
+    egress: &Egress,
+) -> ToolResult<(Sealed, String)> {
     let mut data = Value::Object(std::mem::take(&mut answer.data));
     let v2 = v2_call(spec(&call.tool), &call.args);
     let mut evidence = Value::Array(std::mem::take(&mut answer.evidence));
@@ -1341,19 +1460,6 @@ async fn finish_envelope(
         let hidden = gate::hidden_reasons(&mut *call.conn, perm, g, &ids).await?;
         data = gate::prune(data, &hidden, &mut withheld);
     }
-    let names = if call.mode != "full" {
-        let household = if v2 {
-            call.perm
-                .as_ref()
-                .map(|p| p.profile.household_id)
-                .or(call.principal.household_id)
-        } else {
-            call.principal.household_id
-        };
-        household_names(&mut *call.conn, household).await?
-    } else {
-        Vec::new()
-    };
     let page_keys: Option<Vec<_>> = answer.keyset.as_ref().map(|page| {
         answer
             .pageable
@@ -1365,31 +1471,10 @@ async fn finish_envelope(
             .map(page.key)
             .collect()
     });
-    let day = call.as_of.day;
-    let redact_view = if v2 { redact::apply_v2 } else { redact::apply };
-    let data = redact_view(data, &call.mode, day, &names);
-    if v2 {
-        evidence = redact_view(evidence, &call.mode, day, &names);
-    }
-    let limitations = redact_view(
-        Value::Array(std::mem::take(&mut answer.limitations)),
-        &call.mode,
-        day,
-        &names,
-    );
-    let not_assessed = redact_view(
-        Value::Array(std::mem::take(&mut answer.not_assessed)),
-        &call.mode,
-        day,
-        &names,
-    );
-    let as_vec = |v: Value| match v {
+    let evidence = match evidence {
         Value::Array(a) => a,
         _ => Vec::new(),
     };
-    let evidence = as_vec(evidence);
-    let limitations = as_vec(limitations);
-    let not_assessed = as_vec(not_assessed);
     let data = match data {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -1407,14 +1492,19 @@ async fn finish_envelope(
     };
     let pin_s = py_isoformat(&pin);
     let profile = match call.perm.as_ref() {
-        Some(p) if answer.keyset.is_some() || v2 => {
-            json!(v2_contract::profile_handle(secret, call.principal, p))
+        // a slug is a first name: minimal mode names the profile by its opaque handle on every tool
+        Some(p) if answer.keyset.is_some() || v2 || call.mode == "minimal" => {
+            if call.mode == "minimal" {
+                json!(v2_contract::minimal_profile_handle(secret, call.principal, p))
+            } else {
+                json!(v2_contract::profile_handle(secret, call.principal, p))
+            }
         }
         Some(p) => json!(p.profile.slug),
         None => json!(answer.profile_slug),
     };
 
-    let build = |n: usize| -> ToolResult<(Value, String, bool)> {
+    let build = |n: usize| -> ToolResult<(Sealed, String, bool)> {
         let mut d = data.clone();
         let mut more = false;
         let mut cursor_key = None;
@@ -1453,7 +1543,7 @@ async fn finish_envelope(
         if let Some(f) = answer.finalize {
             d = f(d);
         }
-        let mut env = envelope::envelope(
+        let env = envelope::envelope(
             profile.clone(),
             &call.as_of.label,
             &call.lang,
@@ -1461,8 +1551,8 @@ async fn finish_envelope(
             Value::Object(d),
             Fields {
                 evidence: evidence.clone(),
-                limitations: limitations.clone(),
-                not_assessed: not_assessed.clone(),
+                limitations: answer.limitations.clone(),
+                not_assessed: answer.not_assessed.clone(),
                 withheld: Some(withheld.as_map()),
                 db_versions: answer.db_versions.clone(),
                 next_cursor,
@@ -1471,13 +1561,17 @@ async fn finish_envelope(
                 ..Fields::default()
             },
         );
-        let body_text = crate::text::render(&env, &call.tool);
-        let tokens = estimate_tokens(&env) + tokens_of(&body_text);
-        if let Some(b) = env.get_mut("budget").and_then(Value::as_object_mut) {
-            b.insert("tokens_est".into(), json!(tokens));
-        }
-        let fits = tokens <= budget && answer.max_bytes.is_none_or(|m| dumps(&env).len() < m);
-        Ok((env, body_text, fits))
+        let sealed = egress.envelope(env, call.as_of.day, v2);
+        let body_text = crate::text::render(sealed.value(), &call.tool);
+        let tokens = estimate_tokens(sealed.value()) + tokens_of(&body_text);
+        let sealed = sealed.frame(|mut env| {
+            if let Some(b) = env.get_mut("budget").and_then(Value::as_object_mut) {
+                b.insert("tokens_est".into(), json!(tokens));
+            }
+            env
+        });
+        let fits = tokens <= budget && answer.max_bytes.is_none_or(|m| dumps(sealed.value()).len() < m);
+        Ok((sealed, body_text, fits))
     };
 
     let (env, body_text, fits) = build(items.len())?;
@@ -1504,11 +1598,17 @@ async fn finish_envelope(
 }
 
 /// Finish the envelope and record any document content before the read can commit.
-pub async fn finish(call: &mut Call<'_>, answer: Answer, qhash: &str, secret: &str) -> ToolResult<(Value, String)> {
+pub async fn finish(
+    call: &mut Call<'_>,
+    answer: Answer,
+    qhash: &str,
+    secret: &str,
+    egress: &Egress,
+) -> ToolResult<(Sealed, String)> {
     let document_text = answer.document_text;
     let has_image = answer.extra_content.iter().any(|block| block["type"] == "image");
-    let (env, body_text) = finish_envelope(call, answer, qhash, secret).await?;
-    let data = &env["data"];
+    let (env, body_text) = finish_envelope(call, answer, qhash, secret, egress).await?;
+    let data = &env.value()["data"];
     let has_document_text = match call.tool.as_str() {
         "get_document_page" => envelope::is_untrusted(&data["words"]),
         "get_source" => envelope::is_untrusted(&data["text"]),
@@ -1604,6 +1704,7 @@ mod tests {
             limits,
             charged_day,
             Ok(None),
+            &Egress::reference_only(&principal),
         )
         .await;
         assert!(matches!(result, Err(Fail::Tool(error)) if error.code == "propose_cap"));
