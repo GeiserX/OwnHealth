@@ -458,7 +458,8 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
 }
 
 /// An expired push filed before its inbox moved to another person names the old person: the prune
-/// removes that person's copy, not a copy of the person the inbox names now.
+/// removes that person's copy, not a copy of the person the inbox names now. A personal inbox keeps its
+/// person now, so the move stands for one made before that rule: the next push reads the inbox as it is.
 #[tokio::test]
 async fn a_prune_removes_the_copy_of_the_person_the_expired_push_was_filed_to() -> R {
     let env = Env::new().await?;
@@ -478,6 +479,7 @@ async fn a_prune_removes_the_copy_of_the_person_the_expired_push_was_filed_to() 
         .bind(sam)
         .execute(&mut *conn)
         .await?;
+    let source = ownhealth_core::sources::get_source(&mut conn, source.id).await?.expect("inbox");
     drop(conn);
     import(&env, &source, &push(start() + Duration::hours(4))).await?;
     let queued: Vec<String> = sqlx::query_scalar(
@@ -501,7 +503,8 @@ async fn a_prune_removes_the_copy_of_the_person_the_expired_push_was_filed_to() 
 }
 
 /// A body the inbox sent before it moved to another person, sent again after the move, is filed to the
-/// new person: the old person's copy goes, since no row of theirs names it any more.
+/// new person: the old person's copy goes, since no row of theirs names it any more. A personal inbox
+/// keeps its person now, so the move stands for one made before that rule.
 #[tokio::test]
 async fn a_push_sent_again_after_its_inbox_moved_removes_the_old_persons_copy() -> R {
     let env = Env::new().await?;
@@ -516,6 +519,7 @@ async fn a_push_sent_again_after_its_inbox_moved_removes_the_old_persons_copy() 
         .bind(sam)
         .execute(&mut *conn)
         .await?;
+    let source = ownhealth_core::sources::get_source(&mut conn, source.id).await?.expect("inbox");
     hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
     // the same body once more: the item names Sam already, so nothing more is queued
     hae::import_push(&mut conn, &env.blobs, &source, &body).await?;
@@ -686,10 +690,10 @@ async fn while_the_push_waits(
 }
 
 /// An inbox that moves to another person while its push waits for a lock is read again under the push's
-/// locks: the push files its body and its item under the person the inbox names now, never under the
-/// one the request found.
+/// locks. A personal inbox keeps its person, so the push is out of date: it stores nothing and files no
+/// item, neither for the person the request found nor for the one the inbox names now.
 #[tokio::test]
-async fn a_push_files_under_the_profile_its_inbox_names_after_the_wait() -> R {
+async fn a_push_whose_inbox_moves_while_it_waits_stores_nothing() -> R {
     let env = Env::new().await?;
     let (alex, sam) = (env.fam.profile("alex"), env.fam.profile("sam"));
     let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
@@ -698,7 +702,7 @@ async fn a_push_files_under_the_profile_its_inbox_names_after_the_wait() -> R {
     let (gate, gate_pid) = blob_gate(&env, alex, &sha).await?;
     let pushing = async {
         let mut conn = env.db.pool.acquire().await?;
-        Ok::<_, anyhow::Error>(hae::import_push(&mut conn, &env.blobs, &source, &body).await?)
+        Ok::<_, anyhow::Error>(hae::import_push(&mut conn, &env.blobs, &source, &body).await)
     };
     let ids = [source.id, sam];
     let moving = while_the_push_waits(
@@ -712,26 +716,21 @@ async fn a_push_files_under_the_profile_its_inbox_names_after_the_wait() -> R {
     );
     let (pushed, moved) = tokio::join!(pushing, moving);
     moved?;
-    pushed?;
-    let filed: Option<uuid::Uuid> =
-        sqlx::query_scalar("select profile_id from source_item where source_id = $1 and external_id = 'push:' || $2")
-            .bind(source.id)
-            .bind(&sha)
-            .fetch_one(&env.db.pool)
-            .await?;
-    assert_eq!(
-        filed,
-        Some(sam),
-        "the push filed its item under the inbox's old profile"
-    );
+    let error = pushed?.expect_err("a push of an inbox that moved imported");
+    assert!(matches!(&error, ownhealth_core::Error::Lifecycle(_)), "{error:?}");
+    let filed: i64 = sqlx::query_scalar("select count(*) from source_item where source_id = $1")
+        .bind(source.id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(filed, 0, "the out-of-date push filed an item");
     let owner = ownhealth_core::blobs::BlobOwner::Profile;
     assert!(
-        env.blobs.exists(owner(sam), &sha),
-        "the push did not store its body for Sam"
+        !env.blobs.exists(owner(sam), &sha),
+        "the push stored its body for the person the inbox moved to"
     );
     assert!(
         !env.blobs.exists(owner(alex), &sha),
-        "the push stored its body under the inbox's old profile"
+        "the push stored its body for the person the request found"
     );
     Ok(())
 }

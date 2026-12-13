@@ -331,8 +331,8 @@ async fn import_push_in(
         .await
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
     let item = format!("push:{sha}");
-    // The profile the inbox names under the push's locks, not the one `source` held when the request
-    // came in: the push files its body, its item and its samples there.
+    // The profile the inbox names under the push's locks. A personal inbox keeps its person, so the
+    // recheck below refuses a push whose inbox changed after the request read it.
     let mut plan = PushLocks {
         source: source.id,
         sha: &sha,
@@ -344,8 +344,9 @@ async fn import_push_in(
     ownhealth_core::sources::check_personal_feed(&mut *conn, source).await?;
     let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
     ownhealth_core::arrive::store_bytes(blobs, owner, data).await?;
-    // A body the inbox sent before it moved names its old profile until now: once the item names this
-    // one, the old profile's copy goes, unless another of its rows still holds the bytes.
+    // A body filed before its inbox moved (a move made before inboxes kept their person) names its old
+    // profile until now: once the item names this one, the old profile's copy goes, unless another of
+    // its rows still holds the bytes.
     let before: Option<Option<uuid::Uuid>> =
         sqlx::query_scalar("select profile_id from source_item where source_id = $1 and external_id = $2")
             .bind(source.id)
