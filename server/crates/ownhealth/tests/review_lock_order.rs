@@ -1788,7 +1788,8 @@ async fn review_lock_order_a_copy_lock_after_a_document_lock_is_refused_before_i
     end_copy(&mut backup).await?;
     let error = refused.expect_err("a copy lock after a document row must be refused");
     assert!(
-        matches!(&error, ownhealth_core::Error::Lock(m) if m.contains("lock order: copy")),
+        // the blob layer carries the lock-order refusal as its own I/O error, with the same message
+        matches!(&error, ownhealth_core::blobs::BlobError::Io(e) if e.to_string().contains("lock order: copy")),
         "{error:?}"
     );
     Ok(())
