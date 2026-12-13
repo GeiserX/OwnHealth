@@ -95,9 +95,10 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
         },
         prepare: |conn, ctx, mut draft| {
             Box::pin(async move {
-                let (candidate, before) = prepare(conn, ctx, &draft).await?;
+                let (candidate, before, note) = prepare(conn, ctx, &draft).await?;
                 let sources = procedure_sources(&draft, candidate.old.as_ref());
                 let sensitive = candidate.sensitive
+                    || note.as_ref().is_some_and(|note| note.sensitive)
                     || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
                 if let Some(old) = &candidate.old
                     && !draft.based_on.iter().any(|source| source == old.src())
@@ -117,6 +118,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         previous_fields: before,
                         next_fields: None,
                         required_documents: Vec::new(),
+                        replaces_note: note.map(|note| note.id),
                     },
                 })
             })
@@ -357,19 +359,21 @@ async fn label_document(
     else {
         return Ok(None);
     };
-    let query = "select id from document where profile_id = $1 and status = 'active'";
-    let profile = ctx.permission.profile.id;
-    let id = if ctx.principal.identity_mode == "full" {
-        let id = Uuid::parse_str(label).map_err(|_| unknown())?;
-        sqlx::query_scalar(AssertSqlSafe(format!("{query} and id = $2")))
-            .bind(profile)
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?
-    } else {
-        let ids: Vec<Uuid> = sqlx::query_scalar(query).bind(profile).fetch_all(&mut *conn).await?;
-        ids.into_iter()
-            .find(|id| handle(&ctx.runtime.settings.secret_key, ctx.principal, "document", *id) == label)
+    // the catalogue's doc_id, a record's label_document_ids entry, or (full mode) the document id
+    if ctx.principal.identity_mode != "full" && Uuid::parse_str(label).is_ok() {
+        return Err(unknown().into());
+    }
+    let ids = super::super::doc_ref::candidates(
+        conn,
+        &ctx.runtime.settings.secret_key,
+        ctx.principal,
+        label,
+        super::super::doc_ref::Within::Profile(ctx.permission.profile.id),
+    )
+    .await?;
+    let id = match ids.as_slice() {
+        [id] => Some(*id),
+        _ => None,
     };
     let id = id.ok_or_else(unknown)?;
     if !document_visible(conn, ctx.permission, id).await? {
@@ -437,13 +441,46 @@ async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Cha
     })
 }
 
+/// The journal note `list_records` showed as an observation's `fields.note`: the newest current note
+/// on its source that the caller may read. A note correction replaces this one note and no other.
+struct ShownNote {
+    id: Uuid,
+    body: String,
+    sensitive: bool,
+}
+
+async fn shown_note(conn: &mut PgConnection, perm: &Permission, src: &str) -> ToolResult<Option<ShownNote>> {
+    if !perm.has("read:summary") {
+        return Ok(None);
+    }
+    let notes: Vec<(Uuid, String, String, bool)> = sqlx::query_as(
+        "select id, body, src_id, sensitivity <> '{}' from note \
+         where profile_id = $1 and attach_to = $2 and src_id is not null and status = 'current' \
+         and ($3 or sensitivity = '{}') order by recorded_at desc, id",
+    )
+    .bind(perm.profile.id)
+    .bind(src)
+    .bind(perm.may_read_sensitive("read:summary"))
+    .fetch_all(&mut *conn)
+    .await?;
+    let ids: Vec<_> = notes.iter().map(|note| note.2.clone()).collect();
+    let majority = ownhealth_core::access::majority(conn, perm.profile.household_id).await?;
+    let policy = crate::gate::genome_gate(perm, ownhealth_core::access::today(), majority);
+    let visible = visible_note_source_ids(conn, perm, policy, &ids).await?;
+    Ok(notes
+        .into_iter()
+        .find(|note| visible.contains(&note.2))
+        .map(|(id, body, _, sensitive)| ShownNote { id, body, sensitive }))
+}
+
 async fn prepare(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
-) -> ToolResult<(Authorized, Map<String, Value>)> {
+) -> ToolResult<(Authorized, Map<String, Value>, Option<ShownNote>)> {
     let auth = authorize(conn, ctx, draft).await?;
     check_version(ctx, draft, auth.old.as_ref())?;
+    let mut note = None;
     let before = match &auth.old {
         Some(Target::Clinical { row, .. }) => {
             let mut before = Map::new();
@@ -454,7 +491,16 @@ async fn prepare(
             }
             before
         }
-        Some(Target::Observation(row)) if auth.scope == category_scope(&row.category) => observation_previous(row),
+        Some(Target::Observation(row)) if auth.scope == category_scope(&row.category) => {
+            let mut before = observation_previous(row);
+            if draft.fields.as_ref().is_some_and(|fields| fields.contains_key("note")) {
+                note = shown_note(conn, ctx.permission, &row.src_id).await?;
+                if let Some(shown) = &note {
+                    before.insert("note".into(), json!(shown.body));
+                }
+            }
+            before
+        }
         _ => Map::new(),
     };
     match &draft.fields {
@@ -470,7 +516,7 @@ async fn prepare(
         }
         None => {}
     }
-    Ok((auth, before))
+    Ok((auth, before, note))
 }
 
 fn check_version(ctx: &ChangeContext<'_>, draft: &ChangeDraft, old: Option<&Target>) -> ToolResult<()> {
@@ -877,8 +923,10 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                 .await?
             };
             if let Some(old) = old {
-                let replace_visible_for = fields.contains_key("note").then_some(proposer.permission);
-                copy_journal_notes(conn, old, &saved.src_id, replace_visible_for).await?;
+                // only the note the proposer saw is replaced; any other note, including one added
+                // while the proposal waited, follows the corrected reading
+                let replaced = fields.contains_key("note").then_some(proposal.replaces_note).flatten();
+                copy_journal_notes(conn, old, &saved.src_id, replaced).await?;
             }
             if let Some(note) = fields.get("note").and_then(Value::as_str) {
                 let note_src = create_src(conn, &source).await?;
@@ -951,33 +999,25 @@ async fn copy_journal_notes(
     conn: &mut PgConnection,
     old: &Observation,
     replacement_src: &str,
-    replace_visible_for: Option<&Permission>,
+    replaced: Option<Uuid>,
 ) -> ToolResult<()> {
-    let notes: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
-        "select id, src_id, sensitivity <> '{}' from note where profile_id = $1 and attach_to = $2 \
+    let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "select id, src_id from note where profile_id = $1 and attach_to = $2 \
          and status = 'current' and kind = 'journal' for share",
     )
     .bind(old.profile_id)
     .bind(&old.src_id)
     .fetch_all(&mut *conn)
     .await?;
-    let visible = if let Some(perm) = replace_visible_for.filter(|perm| perm.has("read:summary")) {
-        let read_sensitive = perm.may_read_sensitive("read:summary");
-        let ids: Vec<_> = notes
-            .iter()
-            .filter(|(_, _, sensitive)| !sensitive || read_sensitive)
-            .filter_map(|(_, src, _)| src.clone())
-            .collect();
-        let majority = ownhealth_core::access::majority(conn, perm.profile.household_id).await?;
-        let policy = crate::gate::genome_gate(perm, ownhealth_core::access::today(), majority);
-        Some((visible_note_source_ids(conn, perm, policy, &ids).await?, read_sensitive))
-    } else {
-        None
-    };
-    for (id, original_src, sensitive) in notes {
-        if visible.as_ref().is_some_and(|(ids, read_sensitive)| {
-            (!sensitive || *read_sensitive) && original_src.as_ref().is_some_and(|src| ids.contains(src))
-        }) {
+    // The note the proposal replaces was edited or removed while it waited: the reviewer would
+    // overwrite a text nobody has seen.
+    if let Some(replaced) = replaced
+        && !notes.iter().any(|(id, _)| *id == replaced)
+    {
+        return Err(v2::stale_version().into());
+    }
+    for (id, original_src) in notes {
+        if Some(id) == replaced {
             continue;
         }
         // Keep other facts' restrictions on their sources. A note that shared the old

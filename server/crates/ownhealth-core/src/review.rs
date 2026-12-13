@@ -999,6 +999,10 @@ pub struct McpChange {
     /// References that the reviewer must still be allowed to open before seeing this change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_documents: Vec<Uuid>,
+    /// The one journal note an observation note correction replaces: the note `list_records`
+    /// showed the proposer. Every other note on the reading follows the new version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_note: Option<Uuid>,
 }
 
 pub fn shows_mcp_change(item: &ReviewItem, perm: &crate::access::Permission) -> bool {

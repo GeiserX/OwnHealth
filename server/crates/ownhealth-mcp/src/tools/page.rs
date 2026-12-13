@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::{Answer, Call, ToolResult, ToolSpec};
 use crate::envelope::ToolError;
 use crate::gate::{self, PageRefusal};
-use crate::tools::observations::{doc_handle, doc_handle_digits, draw_handle};
+use crate::tools::observations::{doc_handle, draw_handle};
 
 /// Characters of word text per page (about 8k tokens with the envelope).
 pub const WORDS_MAX_CHARS: usize = 24_000;
@@ -41,7 +41,7 @@ fn schema() -> Value {
         "type": "object",
         "properties": {
             "doc_id": {"type": "string", "minLength": 1, "maxLength": 64,
-                       "description": "A doc_id from list_pending_documents or any other answer, or a draw_id that names one lab report."},
+                       "description": "A doc_id from list_documents, list_pending_documents or any other answer, a record's label_document_ids entry, or a draw_id that names one lab report."},
             "page": {"type": "integer", "minimum": 1, "maximum": 10000},
             "include": {"type": "array", "items": {"enum": ["words", "image"]}, "uniqueItems": true,
                         "default": ["words"]},
@@ -121,32 +121,28 @@ async fn find(call: &mut Call<'_>, raw: &str) -> ToolResult<Option<Doc>> {
         Vec<u8>,
     );
     let cols = "select id, profile_id, collected_at, pages, mime, blob_sha256 from document";
-    let rows: Vec<Row> = if let Ok(u) = Uuid::parse_str(raw) {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{cols} where id = $1 and status = 'active'"
-        )))
-        .bind(u)
-        .fetch_all(&mut *call.conn)
-        .await?
-    } else if raw.starts_with("draw_") {
-        let ids = draw_documents(call, raw).await?;
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{cols} where id = any($1) and status = 'active' order by created_at"
-        )))
-        .bind(&ids)
-        .fetch_all(&mut *call.conn)
-        .await?
-    } else if let Some(digits) = doc_handle_digits(raw) {
-        // a handle names 8 hex digits; it must name exactly one document this token can reach
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{cols} where replace(id::text, '-', '') like $1 and status = 'active' order by created_at"
-        )))
-        .bind(format!("{digits}%"))
-        .fetch_all(&mut *call.conn)
-        .await?
+    // every reference form another answer hands out; it must name exactly one document this token reaches
+    let ids = if raw.starts_with("draw_") {
+        draw_documents(call, raw).await?
     } else {
-        return Ok(None);
+        let Some(household) = call.principal.household_id else {
+            return Ok(None);
+        };
+        super::doc_ref::candidates(
+            &mut *call.conn,
+            &call.rt.settings.secret_key,
+            call.principal,
+            raw,
+            super::doc_ref::Within::Household(household),
+        )
+        .await?
     };
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{cols} where id = any($1) and status = 'active' order by created_at, id"
+    )))
+    .bind(&ids)
+    .fetch_all(&mut *call.conn)
+    .await?;
     let mut reachable = Vec::new();
     for (id, profile_id, collected_at, pages, mime, blob) in rows {
         let Some(profile_id) = profile_id else { continue };

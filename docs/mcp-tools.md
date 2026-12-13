@@ -274,7 +274,7 @@ Input: `src_id`, `include_text`. Scope: that of the underlying fact.
   "location": {"page": 2, "bbox": [56.0, 183.0, 519.7, 192.0], "units": "pt"},
   "derived": {"loinc": "62292-8", "ucum": "ng/mL", "canonical": 24, "canonical_unit": "ng/mL", "alias_group": "vitamin_d_25oh"},
   "extraction": {"accepted": "auto", "accepted_at": "2026-11-07T23:56:40Z"},
-  "crop_url": "https://health.example.lan/import-review?document=5fa10a4b-…&page=2&src=src_a12",
+  "crop_url": "https://health.example.lan/import-review?doc=5fa10a4b-…&page=2&src=src_a12",
   "text": null
 }
 ```
@@ -295,6 +295,9 @@ These tools need an import role, `read:records` and `write:propose` on the same 
 2. Call `append_import_chunk` with `profile`, `transfer_id`, `request_id`, `offset` and `bytes_base64` (standard padded base64). Use `next_offset` from `begin_import` to start or resume. Each chunk response gives the next offset. Each chunk can contain up to 512 KiB before encoding, and the whole file can contain up to 256 MiB (64 MiB for FHIR).
 3. Call `submit_import` with `profile`, `transfer_id` and `request_id`. The server verifies the length, hash and format. The response includes a proposal ID and a link to Import & review.
 4. Call `get_import_status` with `profile` and `transfer_id` to resume at `next_offset` or check the review decision. An expired, unsubmitted transfer returns `unknown`. A person reviews the proposed file before the importer runs.
+5. To give up on a transfer that is not submitted (a checksum or format error, or a file you no longer want to send), call `cancel_import` with `profile` and `transfer_id`. Its staged bytes are erased and its slot is free at once; cancelling twice gives the same answer. A submitted transfer cannot be cancelled: it stays in Import & review until a person decides it.
+
+When all four slots are taken, `begin_import` answers `staging_quota`. Cancel an unsubmitted transfer, submit it, or wait: an unsubmitted transfer frees its slot 24 hours after `begin_import`. A submitted transfer counts until a person decides it.
 
 Use a fresh request ID for each operation. To retry after losing a response, send the same request ID and arguments. A `begin_import` retry reports the current status and offset. Submitting the same transfer with a fresh request ID returns its original proposal and current review state. Reusing the submit request ID replays that request’s original response.
 
@@ -336,13 +339,19 @@ Input: `doc_id`, `page`, `include` (`words`, `image`; default `words`). Scopes: 
 
 ### propose
 
-Propose observations read from a document, a note, a change to a genome finding's status, or a medication. Nothing is saved until a person accepts it in the review queue; `propose` never auto-accepts, and rows that fail a check are queued and marked, never dropped. 50 proposals per day, 200 rows per call.
+Propose observations read from a document, a note, or a medication. Nothing is saved until a person accepts it in the review queue; `propose` never auto-accepts, and rows that fail a check are queued and marked, never dropped. 50 proposals per day, 200 rows per call. A genome finding's status cannot be proposed: no writer applies one, so the call is refused before anything is queued. Propose a note attached to the finding's src id instead.
 
-Input: `kind` (`observations`, `note`, `finding_status`, `medication`), `payload`, `based_on` (src ids). Scope: `write:propose` plus read on the profile.
+Input: `kind` (`observations`, `note`, `medication`), `payload`, `based_on` (src or doc ids), `request_id` (optional UUID). Scope: `write:propose` plus read on the profile.
+
+`doc_id` takes any document reference another answer gives: the `doc_id` of `list_documents` or `list_pending_documents`, a record's `label_document_ids` entry, or (full identity mode) the document id. A reference that matches more than one document is refused; OwnHealth never picks one of them.
+
+Retries: with a `request_id`, sending the same `request_id` and arguments again returns the first answer with `replayed: true` and the proposal's current `review_status` (`open`, `accepted`, `rejected` or `dismissed`), and it is not charged again, even after a person decided it. The same `request_id` with other arguments is `idempotency_conflict`. Without a `request_id`, a retry matches only a proposal that is still open: after a decision, the same call queues a new proposal.
+
+For a batch of observations, `summary` counts the rows, grounded values and failed checks. To read the rest of the checks, repeat the same arguments with `cursor` set to `next_cursor`. A cursor never creates a proposal. Supply `request_id` on the first call to keep reading the original checks after a decision.
 
 For `observations` read from a page, give each row's `page` and `bbox` (the box from `get_document_page`). OwnHealth checks every value against the page's own word layer and marks each stored row `grounded`, `ungrounded` or `ungrounded_no_word_layer` (a scan read from its image), so the reviewer sees which values it could not find on the page. The review item also lists the documents and sources the agent read in the hour before the proposal, from the audit log.
 
-A `medication` payload is `{action: "start"|"stop"|"change", name, kind?: "medication"|"supplement", dose?, schedule?, prescriber?, date, reason?}`. When a person accepts it, `dose`, `schedule` and `prescriber` become the record's dose, schedule and prescriber. A `start` with `kind: "supplement"` creates a supplement record. A `change` keeps everything the current version had, its sensitivity flags included, and replaces only the fields it names. A `stop` sets the stop date. On a `stop` or `change`, `reason` says why: it is kept on the replaced version as `agent proposal <action>: <reason>`, which the Medications history shows.
+A `medication` payload is `{action: "start"|"stop"|"change", name, kind?: "medication"|"supplement", dose?, schedule?, prescriber?, date, reason?}`. When a person accepts it, `dose`, `schedule` and `prescriber` become the record's dose, schedule and prescriber. A `start` with `kind: "supplement"` creates a supplement record. A `change` keeps everything the current version had, its sensitivity flags included, and replaces only the fields it names. A `stop` sets the stop date. On a `stop` or `change`, `reason` says why: it is kept on the replaced version as `agent proposal <action>: <reason>`, which the Medications history shows. A `stop` or `change` names the medication by `name`: the name must match exactly, ignoring case and spacing. A partial name selects nothing. When more than one current record matches (two strengths of one name, or a medication and a supplement with one name), the `medication_found` check fails with `conflict` and nothing is selected; set `kind`, give the exact name, or use `propose_change` with the record's `id` and `version` from `list_records`. The answer's `matched` names the record (`id`, `version`, `name`, `kind`) a person's approval will change.
 
 ```json
 "data": {

@@ -841,7 +841,9 @@ async fn a_scope_error_names_only_the_scopes_the_token_lacks() -> R {
 }
 
 #[tokio::test]
-async fn finding_proposals_name_the_missing_genome_scope() -> R {
+async fn finding_proposals_point_to_a_note_whatever_the_scopes() -> R {
+    // a finding status cannot be applied from a proposal, so even a token without read:genome is told
+    // the route that works instead of a scope it would add for nothing
     let w = world().await?;
     let tok = w.tok_scopes(scopes(&["write:propose", "read:records"])).await?;
     let e = w
@@ -856,9 +858,8 @@ async fn finding_proposals_name_the_missing_genome_scope() -> R {
         )
         .await?
         .err();
-    assert_eq!(e["code"], "scope_missing", "{e}");
-    assert_eq!(e["needs"], json!(["write:propose", "read:genome"]), "{e}");
-    assert_eq!(e["missing"], json!(["read:genome"]), "{e}");
+    assert_eq!(e["code"], "bad_input", "{e}");
+    assert!(e.to_string().contains("kind note"), "{e}");
     Ok(())
 }
 

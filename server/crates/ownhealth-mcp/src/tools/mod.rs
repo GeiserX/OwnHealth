@@ -12,6 +12,7 @@
 pub mod activity;
 pub mod care_plans;
 pub mod change;
+pub mod doc_ref;
 pub mod documents;
 pub mod drug;
 pub mod family_records;
@@ -352,9 +353,10 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 25] = [
+pub static REGISTRY: [&ToolSpec; 26] = [
     &imports::APPEND,
     &imports::BEGIN,
+    &imports::CANCEL,
     &drug::SPEC,
     &page::SPEC,
     &family_records::SPEC,
@@ -384,6 +386,7 @@ const V2_REGISTRY: &[&ToolSpec] = &[
     &documents::SPEC,
     &imports::APPEND,
     &imports::BEGIN,
+    &imports::CANCEL,
     &imports::STATUS,
     &imports::SUBMIT,
     &profiles::SPEC,
@@ -1012,6 +1015,9 @@ fn v2_schema_error(v: &jsonschema::Validator, instance: &Value) -> Option<ToolEr
 }
 
 fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
+    if spec.name == propose::SPEC.name {
+        propose::check_limits(args)?;
+    }
     let v2 = spec.is_v2();
     if let Some(v) = VALIDATORS.get(spec.name) {
         let instance = Value::Object(args.clone());
@@ -1512,7 +1518,11 @@ async fn finish_envelope(
             d.insert(k.to_string(), Value::Array(items[..n.min(items.len())].to_vec()));
             more = n < items.len();
             if answer.keyset.is_none() && more {
-                cursor_key = Some(json!({"off": call.offset + n}));
+                let mut cursor = json!({"off": call.offset + n});
+                if call.tool == propose::SPEC.name {
+                    cursor["inner"] = d["proposal_id"].clone();
+                }
+                cursor_key = Some(cursor);
             }
         }
         if let Some(inner) = &answer.inner_next_cursor
