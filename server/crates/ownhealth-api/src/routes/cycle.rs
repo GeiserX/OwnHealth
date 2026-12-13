@@ -481,11 +481,8 @@ async fn import_preview(
     let perm = require_writer(&mut tx, &caller, &p).await?;
     let plan = csvi::plan_import(&mut tx, &perm, &parsed).await?;
     tx.commit().await?;
-    let shown: Vec<String> = plan
-        .rows
-        .iter()
-        .filter_map(|r| r.existing_id.map(|i| i.to_string()))
-        .collect();
+    // every stored record a row was compared with, a period overlapping several included
+    let shown = plan.compared_ids();
     audit_at(
         &rt,
         &audit_event(&caller.0, &perm, "read", "cycle_import", &shown),
@@ -524,12 +521,8 @@ async fn import_commit(
     }
     plan.check_resolutions(&body.resolutions)?;
     // The confirmation compared the file with these stored records, whether or not it writes: they
-    // are read, as the preview's audit says.
-    let compared: Vec<String> = plan
-        .rows
-        .iter()
-        .filter_map(|r| r.existing_id.map(|i| i.to_string()))
-        .collect();
+    // are read, as the preview's audit says (the same set, `ImportPlan::compared_ids`).
+    let compared = plan.compared_ids();
     audit(&mut tx, &caller.0, &perm, "read", "cycle_import", &compared).await?;
     if plan.writes(&body.resolutions) == 0 {
         tx.commit().await?;

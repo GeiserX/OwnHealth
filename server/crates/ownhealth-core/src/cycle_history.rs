@@ -766,20 +766,21 @@ pub struct CorroborationOut {
 }
 
 /// Resolve a requested range: `to` defaults to `as_of`, `from` to a year before `to`, never before
-/// the first day a cycle record may name. A date given outside the cycle calendar is refused.
+/// the first day a cycle record may name. Every date of the request (`from`, `to` and `as_of`, each
+/// whether or not another is given) is checked against the cycle calendar first, so no date outside
+/// it reaches the answer or any day arithmetic. Every history path (REST and MCP) resolves its dates
+/// here.
 pub fn history_range(
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
     as_of: NaiveDate,
 ) -> Result<(NaiveDate, NaiveDate)> {
-    if let Some(from) = from {
-        crate::private_records::validate_cycle_date("from", from)?;
+    for (field, day) in [("from", from), ("to", to), ("as_of", Some(as_of))] {
+        if let Some(day) = day {
+            crate::private_records::validate_cycle_date(field, day)?;
+        }
     }
-    // `to` as resolved, the as-of day when none was given: a day outside the cycle calendar is
-    // refused before any day arithmetic reaches the end of chrono's calendar
-    let field = if to.is_some() { "to" } else { "as_of" };
     let to = to.unwrap_or(as_of);
-    crate::private_records::validate_cycle_date(field, to)?;
     let from = from
         .unwrap_or_else(|| (to - Duration::days(HISTORY_DEFAULT_DAYS - 1)).max(crate::private_records::CYCLE_DATE_MIN));
     if from > to {
@@ -906,6 +907,26 @@ mod tests {
                 crate::private_records::CYCLE_DATE_MIN,
                 crate::private_records::CYCLE_DATE_MIN
             )
+        );
+    }
+
+    #[test]
+    fn an_as_of_day_outside_the_cycle_calendar_is_refused_when_to_is_given_too() {
+        let year_zero = NaiveDate::from_ymd_opt(0, 12, 31).unwrap();
+        let after = NaiveDate::from_ymd_opt(10_000, 1, 1).unwrap();
+        for as_of in [year_zero, after, NaiveDate::MIN, NaiveDate::MAX] {
+            for (from, to) in [
+                (Some(d("2026-01-01")), Some(d("2026-12-31"))),
+                (None, Some(d("2026-12-31"))),
+            ] {
+                let err = history_range(from, to, as_of).expect_err("refused");
+                assert!(err.to_string().contains("as_of"), "{as_of}: {err}");
+            }
+        }
+        // control: a valid historical as_of stays accepted with an explicit range
+        assert_eq!(
+            history_range(Some(d("2026-01-01")), Some(d("2026-12-31")), d("0001-01-01")).unwrap(),
+            (d("2026-01-01"), d("2026-12-31"))
         );
     }
 

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use ownhealth_core::access::Permission;
 use ownhealth_core::cycle_history::{
     self as ch, CycleIntervalIn, CycleIntervalRow, INTERVAL_CLASSIFICATIONS, INTERVAL_PRECISIONS,
@@ -101,6 +101,37 @@ fn date_range(call: &Call<'_>) -> ToolResult<(Option<NaiveDate>, Option<NaiveDat
     Ok((from, to))
 }
 
+/// Pins the call's cutoff before any date of the answer is resolved. A first page pins a cutoff no
+/// write in flight falls before; the cursor carries it to the pages that follow, so a correction
+/// committed between pages never shows both its versions. A resumed page keeps its cursor's cutoff.
+async fn pin_cutoff(call: &mut Call<'_>) -> ToolResult<()> {
+    if call.inner_cursor.is_none()
+        && let Some(at) = call.as_of.at
+    {
+        let pinned = super::committed_cutoff(&mut *call.conn, at).await?;
+        call.as_of = pinned_as_of(&call.as_of, pinned);
+    }
+    Ok(())
+}
+
+/// The call's as-of once its cutoff is pinned at `pinned`: its day is the cutoff's day, the day a
+/// resumed page takes from its cursor, and its label names that day. The window, `as_of`,
+/// `coverage.through` and every relative date of minimal mode then read one day on every page. A
+/// pin that kept the cutoff and its day keeps the label as the caller wrote it.
+fn pinned_as_of(as_of: &super::AsOf, pinned: DateTime<FixedOffset>) -> super::AsOf {
+    let day = pinned.date_naive();
+    let label = if as_of.at == Some(pinned) && as_of.day == day {
+        as_of.label.clone()
+    } else {
+        day.to_string()
+    };
+    super::AsOf {
+        day,
+        at: Some(pinned),
+        label,
+    }
+}
+
 fn time(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
@@ -123,15 +154,10 @@ const LIFECYCLE_AT: &str =
 /// source kinds, read in one statement. The call's transaction reads committed data statement by
 /// statement, so separate reads could see a CSV import's period and miss the day it brought in the
 /// same commit; one statement reads one snapshot, so the answer sees a commit whole or not at all.
+///
+/// The call's cutoff is pinned first ([`pin_cutoff`]), before the caller resolves any date.
 async fn rows_at(call: &mut Call<'_>) -> ToolResult<(Rows<CycleEntryRow>, Rows<CycleIntervalRow>)> {
     let profile = call.perm()?.profile.id;
-    // A first page pins a cutoff no write in flight falls before; the cursor carries it to the
-    // pages that follow, so a correction committed between pages never shows both its versions.
-    if call.inner_cursor.is_none()
-        && let Some(at) = call.as_of.at
-    {
-        call.as_of.at = Some(super::committed_cutoff(&mut *call.conn, at).await?);
-    }
     let sql = format!(
         "with e as (select id, profile_id, entry_date, flow, pain, symptoms, note, recorded_at, src_id, \
            accepted_by, {LIFECYCLE_AT} as status, status_reason, supersedes, superseded_at, sensitivity \
@@ -425,6 +451,7 @@ fn audit_handles(records: &[Value], backing: &HashMap<String, Uuid>) -> Vec<(Str
 pub async fn list_cycle_entries(call: &mut Call<'_>) -> ToolResult<Answer> {
     require_read(call.perm()?)?;
     let (from, to) = date_range(call)?;
+    pin_cutoff(call).await?;
     let (rows, _) = rows_at(call).await?;
     let mut records = Vec::with_capacity(rows.rows.len());
     let mut backing = HashMap::new();
@@ -509,8 +536,13 @@ pub fn history_data_schema() -> Value {
                     "logged": {"type": "integer"},
                     "in_period_only": {"type": "integer"},
                     "unknown": {"type": "integer"},
-                    // the last day counted: `to`, or the read's day when `to` is later
-                    "through": {"type": "string", "format": "date"},
+                    // the last day counted: `to`, or the read's day when `to` is later. A calendar
+                    // date (YYYY-MM-DD), or in minimal mode the same day relative to as_of ("3 days
+                    // before as_of"), as every date of a minimal answer is
+                    "through": {
+                        "type": "string",
+                        "description": "The last day counted: a date (YYYY-MM-DD), or in minimal mode that day relative to as_of."
+                    },
                 },
             },
         },
@@ -567,11 +599,18 @@ pub fn history_returned_ids(data: &Value, handles: &[(String, Uuid)]) -> Vec<Str
     ids
 }
 
-pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
-    require_read(call.perm()?)?;
+/// Every date a history answer reads, resolved in one place and in this order: the cutoff pinned
+/// first (and the call's day and label with it, [`pin_cutoff`]), then the requested window checked
+/// and resolved against that day by the one range resolver every history path uses
+/// (`cycle_history::history_range`). Returns `from`, `to` and the as-of day.
+async fn history_dates(call: &mut Call<'_>) -> ToolResult<(NaiveDate, NaiveDate, NaiveDate)> {
+    pin_cutoff(call).await?;
     let (from, to) = date_range(call)?;
     let as_of = history_day(&call.as_of);
     let (from, to) = ch::history_range(from, to, as_of).map_err(|_| {
+        if pr::validate_cycle_date("as_of", as_of).is_err() {
+            return arg_error("as_of", "a date from 0001-01-01 to 9999-12-31 as YYYY-MM-DD");
+        }
         arg_error(
             "from",
             format!(
@@ -580,6 +619,12 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             ),
         )
     })?;
+    Ok((from, to, as_of))
+}
+
+pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
+    require_read(call.perm()?)?;
+    let (from, to, as_of) = history_dates(call).await?;
     let (entries, intervals) = rows_at(call).await?;
     // The source gate runs before anything is derived: a record the caller may not see (its file
     // moved to another profile, a source it cannot open) feeds no date, count or cycle length.
@@ -1414,6 +1459,55 @@ mod tests {
     fn newest_keeps_the_newest_cycles_newest_first() {
         assert_eq!(newest(vec![1, 2, 3, 4], 2), (vec![4, 3], 2));
         assert_eq!(newest(vec![1, 2], 6), (vec![2, 1], 0));
+    }
+
+    #[test]
+    fn a_pinned_cutoff_moves_the_day_and_label_a_resumed_page_reads() {
+        let utc = FixedOffset::east_opt(0).unwrap();
+        // the call read the 13th; a writer in flight since before midnight pins the 12th
+        let at = utc.with_ymd_and_hms(2026, 12, 13, 0, 0, 5).unwrap();
+        let pinned = utc.with_ymd_and_hms(2026, 12, 12, 23, 59, 59).unwrap();
+        let first = super::super::AsOf {
+            day: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+            at: Some(at),
+            label: "2026-12-13".into(),
+        };
+        let page_one = pinned_as_of(&first, pinned);
+        // a resumed page takes its day and label from its cursor's cutoff (tools::mod)
+        let resumed = super::super::AsOf {
+            day: pinned.date_naive(),
+            at: Some(pinned),
+            label: pinned.date_naive().to_string(),
+        };
+        assert_eq!(page_one, resumed);
+        assert_eq!(
+            ch::history_range(None, None, history_day(&page_one)).unwrap(),
+            ch::history_range(None, None, history_day(&resumed)).unwrap()
+        );
+        // control: a pin that kept the cutoff keeps the label as written
+        let written = super::super::AsOf {
+            day: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+            at: Some(at),
+            label: "2026-12-13T00:00:05Z".into(),
+        };
+        assert_eq!(pinned_as_of(&written, at), written);
+    }
+
+    #[test]
+    fn the_coverage_day_schema_takes_a_minimal_relative_date() {
+        let schema = history_data_schema();
+        let through = &schema["properties"]["coverage"]["properties"]["through"];
+        let validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(through)
+            .unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        // what minimal mode writes for a coverage day, by the redactor itself
+        let relative = crate::redact::relative("2026-12-10", day);
+        assert_eq!(relative, "3 days before as_of");
+        for value in [json!(relative), json!("same day as as_of"), json!("2026-12-10")] {
+            assert!(validator.is_valid(&value), "{value}");
+        }
     }
 
     #[test]

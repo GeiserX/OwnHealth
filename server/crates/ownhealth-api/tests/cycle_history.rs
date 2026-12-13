@@ -1952,6 +1952,12 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
     let (s, done) = import(&a, TRACKER, json!({}), None).await?;
     assert_eq!(s, StatusCode::CREATED, "{done}");
     let doc: Uuid = done["document_id"].as_str().context("document")?.parse()?;
+    // the original file's member of a ZIP export (`files/{sha}/{filename}`)
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let member = format!("files/{sha}/cycle.csv");
     sqlx::query("update document set flags = flags || '{\"cgm_csv\": {\"readings\": 1}}' where id = $1")
         .bind(doc)
         .execute(&a.rt.pool)
@@ -2068,11 +2074,25 @@ async fn every_read_path_keeps_a_cycle_and_cgm_file_behind_both_gates() -> R {
         tx.rollback().await?;
         let bytes = std::fs::read(&path)?;
         std::fs::remove_file(&path)?;
-        let zip: String = ownhealth_auth::testing::unzip(&bytes)?
+        let members = ownhealth_auth::testing::unzip(&bytes)?;
+        // the original CSV goes with its DocumentReference: absent without the wearables gate, the
+        // fixture's own bytes with both gates
+        let original = members.get(&member).cloned();
+        let zip: String = members
             .into_iter()
             .map(|(name, body)| format!("{name}\n{}\n", String::from_utf8_lossy(&body)))
             .collect();
         paths.push(("ZIP export", zip.contains(&doc.to_string())));
+        if opens {
+            assert_eq!(
+                original.as_deref(),
+                Some(TRACKER.as_bytes()),
+                "{categories:?}: the original file"
+            );
+        } else {
+            assert_eq!(original, None, "{categories:?}: the original file");
+            assert!(!zip.contains(&member), "{categories:?}: no entry names the file");
+        }
         let wrong: Vec<&str> = paths
             .iter()
             .filter(|(_, shown)| *shown != opens)
@@ -2667,5 +2687,55 @@ async fn cr3_a_withdrawal_holds_the_import_lock_until_it_commits() -> R {
     assert!(!free, "an import could plan while the withdrawal is open");
     withdrawal.rollback().await?;
     import.rollback().await?;
+    Ok(())
+}
+
+// A period row that overlaps two stored periods has no single target, but the preview compared it
+// with both: the read audits of the preview and of a confirmation that adds another day name both.
+#[tokio::test]
+async fn cr6_every_stored_period_a_row_was_compared_with_is_audited() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut c = a.rt.pool.acquire().await?;
+    let first = insert_interval(&mut c, alex, ("2026-09-01", "day", Some("2026-09-03")), None).await?;
+    let second = insert_interval(&mut c, alex, ("2026-09-06", "day", Some("2026-09-08")), None).await?;
+    drop(c);
+    let csv = "record,date,flow,start,end\nperiod,,,2026-09-01,2026-09-20\nday,2026-10-05,light,,\n";
+    let plan = preview(&a, csv).await?;
+    assert_eq!(actions(&plan), vec!["invalid", "new"], "{plan}");
+    let mut both = vec![first.to_string(), second.to_string()];
+    both.sort();
+    let rows = audit_rows(&a, "cycle_import", "read").await?;
+    assert_eq!(rows.last(), Some(&both), "the preview's audit: {rows:?}");
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let rows = audit_rows(&a, "cycle_import", "read").await?;
+    // the import's own preview, then its confirmation
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|ids| *ids == both), "{rows:?}");
+    Ok(())
+}
+
+// An as_of outside the cycle calendar is refused whether or not the window is given; a valid
+// historical as_of is still answered.
+#[tokio::test]
+async fn cr6_an_as_of_outside_the_cycle_calendar_is_refused_with_an_explicit_window() -> R {
+    let a = app().await?;
+    for uri in [
+        "/profiles/alex/cycle/history?from=2026-01-01&to=2026-12-31&as_of=0000-12-31",
+        "/profiles/alex/cycle/history?to=2026-12-31&as_of=0000-12-31",
+        "/profiles/alex/cycle/history?as_of=0000-12-31",
+    ] {
+        let (s, body) = get(&a, uri).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {body}");
+        assert!(body.to_string().contains("as_of"), "{uri}: {body}");
+    }
+    let (s, body) = get(
+        &a,
+        "/profiles/alex/cycle/history?from=2026-01-01&to=2026-12-31&as_of=0001-01-01",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["as_of"], "0001-01-01", "{body}");
     Ok(())
 }

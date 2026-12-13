@@ -235,7 +235,7 @@
                 },
                 "through": {
                   "type": "string",
-                  "format": "date"
+                  "description": "The last day counted: a date (YYYY-MM-DD), or in minimal mode that day relative to as_of."
                 }
               }
             }

@@ -13,7 +13,7 @@
 //! (the row names the field and the values it allows). The import recomputes the preview and refuses
 //! when its fingerprint changed, so nothing lands that the person did not see.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -761,8 +761,14 @@ pub struct PlannedRow {
     pub values: Option<Value>,
     /// The stored record it matches or conflicts with.
     pub existing: Option<Value>,
+    /// The stored record of a row with one comparison target.
     #[serde(skip)]
     pub existing_id: Option<Uuid>,
+    /// Every stored record the row was compared with, `existing_id` included: a period that
+    /// overlaps several stored periods names them all, though it has no single target. The read
+    /// audits of the preview and the confirmation name these ([`ImportPlan::compared_ids`]).
+    #[serde(skip)]
+    pub compared: Vec<Uuid>,
     /// Other lines that would write to the same stored record (the first few); only one may
     /// replace it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -793,6 +799,15 @@ pub struct ImportPlan {
     pub counts: PlanCounts,
     /// Changes when the file or a stored record it touches changes; the import must send it back.
     pub fingerprint: String,
+}
+
+impl ImportPlan {
+    /// Every stored record the plan compared a row with, once each and sorted: what a preview or a
+    /// confirmation of this file read, for its audit row.
+    pub fn compared_ids(&self) -> Vec<String> {
+        let ids: BTreeSet<Uuid> = self.rows.iter().flat_map(|r| r.compared.iter().copied()).collect();
+        ids.iter().map(Uuid::to_string).collect()
+    }
 }
 
 fn entry_json(row: &CycleEntryRow) -> Value {
@@ -1159,6 +1174,14 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                 .flatten(),
             existing,
             existing_id,
+            // what the read audits name: the record the row names and every period it overlaps
+            compared: {
+                let mut ids = compared;
+                ids.extend(existing_id);
+                ids.sort();
+                ids.dedup();
+                ids
+            },
             same_record: Vec::new(),
             same_record_more: 0,
             problems,
