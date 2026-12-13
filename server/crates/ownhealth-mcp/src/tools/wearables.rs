@@ -21,7 +21,8 @@ pub static SPEC: ToolSpec = ToolSpec {
     name: "get_wearables",
     title: "Wearable rollups",
     description: "Daily rollups of a profile's wearable metrics over a date window: the latest value and \
-coverage of every metric, or one metric's daily series. One source per day and one source per heart-rate \
+coverage of every metric (coverage_pct, 0 to 100, over every day of the window), or one metric's daily series \
+(coverage per day, a fraction 0 to 1). One source per day and one source per heart-rate \
 variability series; days from vendors whose terms keep their data from AI agents are counted in \
 withheld.vendor_terms, never shown.",
     input_schema,
@@ -73,7 +74,15 @@ pub fn data_schema() -> Value {
                         "date": {"type": "string"},
                         "value": {"type": ["number", "null"]},
                         "unit": {"type": "string"},
-                        "coverage": {"type": "number"},
+                        "coverage": {
+                            "type": "number", "minimum": 0, "maximum": 1,
+                            "description": "Series view: the share of the day's expected samples the rollup holds, 0 to 1.",
+                        },
+                        "coverage_pct": {
+                            "type": "number", "minimum": 0, "maximum": 100,
+                            "description": "Summary view: the mean of the daily coverage over every day of the window, \
+    missing days counted as 0, in percent (0 to 100).",
+                        },
                         "src": v2::src_schema(),
                         "based_on": {"type": "array", "items": v2::src_schema()},
                     },
@@ -282,7 +291,11 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                     ("metric".into(), json!(m)),
                     ("date".into(), json!(py_date(&newest.t.date_naive()))),
                     ("value".into(), rounded(newest.value, m)),
-                    ("coverage".into(), json!(py_round(100.0 * coverage / days as f64, 1))),
+                    // a percent, named so, as the app's summary names it: the series' `coverage` is a fraction
+                    (
+                        "coverage_pct".into(),
+                        json!(py_round(100.0 * coverage / days as f64, 1)),
+                    ),
                 ]);
                 if let Some(u) = unit(m) {
                     item.insert("unit".into(), json!(u));

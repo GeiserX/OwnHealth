@@ -38,8 +38,8 @@ use ownhealth_core::review::register_accept_handler;
 use uuid::Uuid;
 
 pub use import::{
-    ImportOptions, Normalizer, OcrPages, OcrRowCheck, add_pending_pages, assign_document, identity_destination,
-    import_ocr, import_pdf, import_pdf_opts, import_pdf_with, use_normalizer,
+    ImportOptions, Normalizer, OcrPages, OcrRowCheck, add_pending_pages, assign_document, assign_locked_document,
+    identity_destination, import_ocr, import_pdf, import_pdf_opts, import_pdf_with, use_normalizer,
 };
 pub use pages::{decode_image, ground_value, page_words, render_page_png};
 
@@ -104,7 +104,10 @@ pub fn register() {
     register_accept_handler("amended_report", |conn, item, user, edits| {
         Box::pin(import::accept_amended(conn, item, user, edits))
     });
-    ownhealth_core::review::register_moving_accept_handler("document_identity", |conn, blobs, item, user, edits| {
-        Box::pin(import::accept_identity(conn, blobs, item, user, edits))
-    });
+    ownhealth_core::review::register_moving_accept_handler(
+        "document_identity",
+        |conn, blobs, item, locked, user, edits| {
+            Box::pin(import::accept_identity(conn, blobs, item, locked, user, edits))
+        },
+    );
 }

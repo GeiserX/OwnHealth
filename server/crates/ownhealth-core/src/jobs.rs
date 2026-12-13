@@ -198,13 +198,13 @@ impl From<crate::Error> for JobError {
             E::Lifecycle(_) => "LifecycleError",
             E::Provenance(_) => "ProvenanceError",
             E::Upload(_) => "UploadError",
-            E::Invalid(_) => "ValueError",
+            E::Invalid(_) | E::DateRange { .. } => "ValueError",
             E::WearableIngestDenied { .. } => "WearableIngestDenied",
             E::NotFound(_) => "LookupError",
             E::Db(_) => "DBAPIError",
             E::Io(_) => "OSError",
             E::Json(_) => "JSONDecodeError",
-            E::Other(_) | E::AuditUncheckable(_) | E::Key(_) | E::RestoreLoss(_) => "RuntimeError",
+            E::Other(_) | E::Lock(_) | E::AuditUncheckable(_) | E::Key(_) | E::RestoreLoss(_) => "RuntimeError",
             E::NotImplemented(_) => "NotImplementedError",
         };
         let permanent = matches!(e, E::NotImplemented(_) | E::WearableIngestDenied { .. });

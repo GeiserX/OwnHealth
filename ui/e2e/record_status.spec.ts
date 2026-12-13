@@ -214,7 +214,7 @@ test.describe('record status on a narrow screen', () => {
 					const saved = await response;
 					expect(saved.ok()).toBe(true);
 					await expect(dialog).toBeHidden();
-					await reload;
+					await (await reload).finished();
 					return saved.request().postDataJSON();
 				};
 
