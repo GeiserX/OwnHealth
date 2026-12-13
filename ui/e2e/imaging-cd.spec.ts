@@ -59,16 +59,18 @@ test('opens the CT study under five seconds', async ({ page, request, baseURL })
 	const shots = process.env.OWNHEALTH_IMAGING_CD_SHOTS;
 	const lang = process.env.OWNHEALTH_IMAGING_CD_LANG ?? 'en';
 	const throttled = control !== undefined;
-	const delay = () => new Promise((resolve) => setTimeout(resolve, controlDelayMs));
-	if (control === 'document') {
-		await page.route('**/ohif/t/**', async (route) => {
-			if (route.request().isNavigationRequest()) await delay();
-			await route.continue();
-		});
-	} else if (control === 'frames') {
-		await page.route('**/dicom-web/t/**', async (route) => {
-			if (new URL(route.request().url()).pathname.includes('/frames/')) await delay();
-			await route.continue();
+	if (throttled) {
+		// page.route pauses every request in Chromium, including OHIF's startup scripts.
+		// Apply latency in the browser only to the resource this control measures.
+		const client = await page.context().newCDPSession(page);
+		const path = control === 'document' ? '/ohif/t/*/viewer' : '/dicom-web/t/*/frames/*';
+		await client.send('Network.emulateNetworkConditionsByRule', {
+			matchedNetworkConditions: [{
+				urlPattern: new URL(path, baseURL).href,
+				latency: controlDelayMs,
+				downloadThroughput: -1,
+				uploadThroughput: -1
+			}]
 		});
 	}
 	const label = throttled
