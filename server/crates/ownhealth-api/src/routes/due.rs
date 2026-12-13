@@ -9,7 +9,8 @@
 //! PUT    /api/profiles/{p}/prevention-answers?lang=     read:records + write   {answer_key: "yes" | "no" | null}
 //! ```
 //!
-//! Every item is a record, so a caller without read:records gets an empty list, and an item a lab
+//! Every item is a record, so a caller without read:records gets an empty list built from nothing
+//! (no answer, decision or lab value moves it, nor `withheld`), and an item a lab
 //! value shows also needs read:labs. The document is built from the rows and documents this reader
 //! may see, so a reader without read:labs gets the list of a profile without lab values; what the
 //! scopes still leave out is counted in `withheld`, and `withheld_scopes` names the scopes the reader
@@ -23,7 +24,9 @@
 //! earlier; for a document gap `gap:<key>`, an undated document counts from its upload day). A lab gap needs read:labs to act on, as to see it. A new decision
 //! supersedes the current one; undo retracts it. A decision whose evidence the writer may not read
 //! (a document of a domain they lack) stays as it is: a new decision or an undo gets the answer an
-//! unknown item gets, so the writer neither learns of it nor replaces it. A never-measured analyte is `never:<rule>:<group>`;
+//! unknown item gets, so the writer neither learns of it nor replaces it. So does an undo on an item
+//! the writer's scopes leave out of their list (a record hole a lab value bounds). A never-measured
+//! analyte is `never:<rule>:<group>`;
 //! a decision stored before, on the bare rule id, still covers each analyte of that rule without its
 //! own decision, and undo on any of them retracts it. Answers are "yes" or "no" to the closed list of
 //! `data/prevention/pack.yaml`; null retracts one. The audit rows carry ids and codes only: never a
@@ -388,20 +391,25 @@ async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(S
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), Some("write")).await?;
     let audience = Audience::of(&perm.own_only());
-    // a lab gap the caller's scopes withhold has no decision they can see
-    let hidden = lab_key(&key)? && !perm.own_scopes.contains("read:labs");
+    let pid = perm.profile.id;
+    let known = known_item(&mut tx, pid, &key, &audience).await?;
+    // a lab gap the caller's scopes withhold, or an item the profile lists for a reader with every
+    // scope but not for this writer (a record hole a lab value bounds), has no decision they can see:
+    // it is not theirs to learn of or to retract. An item no reader has any more (a gap since closed)
+    // keeps its undo.
+    let everyone = Audience::of_scopes(&ownhealth_core::access::all_scopes());
+    let hidden = (lab_key(&key)? && !perm.own_scopes.contains("read:labs"))
+        || (!known && known_item(&mut tx, pid, &key, &everyone).await?);
     let id = if hidden {
         None
     } else {
-        match current_decision(&mut tx, perm.profile.id, &key).await? {
+        match current_decision(&mut tx, pid, &key).await? {
             // a decision taken while never-measured analytes were keyed by their bare rule id covers
             // this item too: undo retracts it, for every analyte of the rule it covered. Only a
             // never-measured item the profile really has reaches it, so a made-up `never:` key
             // cannot retract the decision of another row.
             None => match prevention::never_rule(&key) {
-                Some(rule) if known_item(&mut tx, perm.profile.id, &key, &audience).await? => {
-                    current_decision(&mut tx, perm.profile.id, rule).await?
-                }
+                Some(rule) if known => current_decision(&mut tx, pid, rule).await?,
                 _ => None,
             },
             found => found,
@@ -409,7 +417,7 @@ async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(S
     };
     // a decision whose evidence this writer may not see is not theirs to see or to retract
     let id = match id {
-        Some(id) if hides_evidence(&mut tx, perm.profile.id, id, &audience).await? => None,
+        Some(id) if hides_evidence(&mut tx, pid, id, &audience).await? => None,
         found => found,
     }
     .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown", "No decision about this item."))?;

@@ -1253,8 +1253,15 @@ pub async fn document(
     let rules = country.and_then(|c| prev.countries.get(c));
     let mut items = Vec::new();
     let mut unmatched = Vec::new();
-    let (answers, decisions) = person_inputs(&mut *conn, profile.id, audience).await?;
-    if let Some(rules) = rules {
+    // every item is a record: a reader without read:records gets a list built from nothing, so no
+    // answer, decision or lab value can shape it (nor the `withheld` count of what they lack)
+    let records = audience.has(Domain::Records);
+    let (answers, decisions) = if records {
+        person_inputs(&mut *conn, profile.id, audience).await?
+    } else {
+        Default::default()
+    };
+    if let Some(rules) = rules.filter(|_| records) {
         let (facts, unknown) = facts(&mut *conn, profile.id, as_of, prev, audience).await?;
         unmatched = unknown;
         let sex = profile
@@ -1326,7 +1333,7 @@ pub async fn document(
     // a pack rule the country's file names keeps the pack as its evaluator and cites the country's
     // guideline. Every one of them is a lab gap: a reader without read:labs gets none, not a count of
     // them, so neither the list nor `withheld` moves when a lab value arrives.
-    let lab_gaps = if audience.has(Domain::Labs) {
+    let lab_gaps = if records && audience.has(Domain::Labs) {
         pack_items(body, pack)
     } else {
         Vec::new()
