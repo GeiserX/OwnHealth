@@ -322,7 +322,8 @@ pub async fn settle_local_days(
 /// Move the detail readings of daily metrics that an export of `provider` filed under its own source
 /// (`device` = `label`) before their details got a source of their own, to `detail`. A day's value is
 /// keyed at its local midnight, a detail reading at its instant, so a reading of `metrics` at another
-/// local time is a detail. Without the move, a window spanning both keeps only one of the two sources
+/// local time is a detail: the caller's export must key every day's value at local midnight and read
+/// every other reading of those metrics from a detail file. Without the move, a window spanning both keeps only one of the two sources
 /// and the older days drop out of the series. A key `detail` already holds stays there and the older
 /// copy goes. The first export that writes details does the move, so it runs once per profile and
 /// source; returns how many readings moved or went.

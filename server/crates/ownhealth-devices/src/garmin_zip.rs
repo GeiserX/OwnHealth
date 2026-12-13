@@ -847,8 +847,10 @@ async fn write(
             continue;
         }
         let source = store::device_source(&mut *conn, profile, export.provider, Some(label), None, source_id).await?;
-        if label == detail_label {
-            // details an export filed under its own source before they had one move here first
+        if label == detail_label && export.provider == crate::takeout_fitbit::PROVIDER {
+            // Details a Fitbit export filed under its own source before they had one move here first.
+            // Fitbit keys every day's value at midnight and every other reading of a daily metric comes
+            // from a detail file, which is what the move relies on.
             store::move_legacy_details(
                 &mut *conn,
                 profile,
