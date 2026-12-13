@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ownhealth_contract_tests::{Client, Mcp, assert_envelope};
+use ownhealth_contract_tests::{Client, Mcp, assert_envelope, psql};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -247,9 +247,10 @@ async fn document_transfer_applies_size_caps() -> anyhow::Result<()> {
 async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::Result<()> {
     let api = Client::new()?;
     let profile = api.new_relative().await?;
-    let mcp = api
-        .mcp(&["read:records", "write:propose"], &[&profile])
+    let (_, plain) = api
+        .token(json!({"scopes": ["read:records", "write:propose"], "profiles": [&profile]}))
         .await?;
+    let mcp = Mcp::new(&plain)?;
     let bytes = b"Fake image from a synthetic fixture";
     let declare = json!({
         "profile": profile, "purpose": "document", "format": "image", "filename": "synthetic.png",
@@ -346,6 +347,12 @@ async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::R
             .is_some_and(|m| m.contains("checksum"))
     );
 
+    // This test makes more calls than the rate bucket's burst of 20; refill it so the quota checks
+    // below never meet rate_limited on a fast machine.
+    psql(&format!(
+        "update mcp_rate set tokens = 20 from api_token t where mcp_rate.token_id = t.id and t.prefix = '{}'",
+        &plain[..15]
+    ))?;
     // The two rejected files hold two of the token's four slots. Fill the rest: the next begin is
     // refused, and its remedy names cancel_import.
     let mut fill = declare.clone();
