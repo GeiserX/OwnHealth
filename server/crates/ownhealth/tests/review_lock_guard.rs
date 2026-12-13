@@ -175,7 +175,7 @@ const AUDITED: &[(&str, &str)] = &[
     // column in `cycle_source_link`.
     (
         "ownhealth-core/src/cycle_history.rs",
-        "select {interval_cols} from cycle_interval where id = $1 for update",
+        "select {interval_cols} from cycle_interval where id = $1 and profile_id = $2 for update",
     ),
     (
         "ownhealth-core/src/cycle_history.rs",

@@ -1189,3 +1189,68 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
     );
     Ok(())
 }
+
+// An archive without the cycle history leaves out every line that names one of its ids. A document
+// whose file name names one is left out whole: its entry, its file and its count.
+#[tokio::test]
+async fn a_document_left_out_for_a_hidden_id_leaves_its_file_and_count_out_too() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::private_records::{CycleEntryIn, add_cycle_entry};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (hidden file name)").await?;
+    let profile_id = family.profile("alex");
+    let user = family.user("alex");
+    let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), profile_id).await?;
+    let source = SrcRef::New(SrcIn {
+        profile_id: Some(profile_id),
+        ..SrcIn::manual(Some(user))
+    });
+    let input: CycleEntryIn = serde_json::from_value(json!({
+        "profile_id": profile_id, "date": "2026-09-01", "flow": "medium",
+    }))?;
+    let entry = add_cycle_entry(&mut tx, &perm, &input, &source, "person").await?;
+    let pdf = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
+    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), pdf)?;
+    let filename = format!("synthetic {} report.pdf", entry.id);
+    let mut named = NewDocument::upload(
+        family.household_id,
+        Some(profile_id),
+        &sha,
+        "application/pdf",
+        pdf.len() as i64,
+    );
+    named.filename = Some(&filename);
+    create_document(&mut tx, &named).await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    let manifest = export_profile_for(
+        &mut c,
+        &blobs,
+        profile_id,
+        &mut out,
+        "zip",
+        ExportReach { cycle: false },
+    )
+    .await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let names: Vec<String> = zip.file_names().map(str::to_owned).collect();
+    let docs = if names.iter().any(|n| n == "fhir/DocumentReference.ndjson") {
+        ndjson(&read(&mut zip, "fhir/DocumentReference.ndjson")?)?
+    } else {
+        Vec::new()
+    };
+    assert!(
+        !names.iter().any(|n| n.starts_with(&format!("files/{sha}/"))),
+        "{names:?}"
+    );
+    assert_eq!(manifest["counts"]["DocumentReference"], json!(docs.len()), "{manifest}");
+    assert!(!manifest.to_string().contains(&entry.id.to_string()), "{manifest}");
+    Ok(())
+}

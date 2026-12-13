@@ -591,6 +591,7 @@ pub async fn export_profile_for<W: Write + Seek>(
         .into_iter()
         .filter(|d| !hidden.contains(&d.0.to_string()))
         .collect();
+    let mut written_docs: HashSet<Uuid> = HashSet::new();
     for (id, sha, filename, mime, size, doc_type, status, collected, created) in &docs {
         let sha = hex::encode(sha);
         let path = format!("files/{sha}/{}", safe_name(filename.as_deref()));
@@ -603,7 +604,12 @@ pub async fn export_profile_for<W: Write + Seek>(
             "date": py_isoformat_utc(&collected.unwrap_or(*created)),
             "content": [{"attachment": {"contentType": mime, "url": path, "title": filename, "size": size}}],
         });
-        w.line("fhir/DocumentReference.ndjson", &doc)?;
+        // A line the writer left out (its file name names a hidden id) takes its file and its count
+        // with it: no file without its entry.
+        if !w.line("fhir/DocumentReference.ndjson", &doc)? {
+            continue;
+        }
+        written_docs.insert(*id);
         if !blocking(|| w.blob(&path, blobs, BlobOwner::Profile(profile_id), &sha))? {
             missing.push(json!({"path": path, "source_blob": sha}));
         }
@@ -620,6 +626,8 @@ pub async fn export_profile_for<W: Write + Seek>(
     .await?;
     let shared_links = "ownhealth/family_ancestor_document.ndjson";
     w.touch(shared_links);
+    let mut written_shared: HashSet<Uuid> = HashSet::new();
+    let mut shared_link_lines = 0usize;
     for row in &shared_docs {
         let id: Uuid = row.try_get("id")?;
         let ancestor: Uuid = row.try_get("ancestor_id")?;
@@ -627,7 +635,7 @@ pub async fn export_profile_for<W: Write + Seek>(
         let sha = hex::encode(row.try_get::<Vec<u8>, _>("blob_sha256")?);
         let filename: Option<String> = row.try_get("filename")?;
         let path = format!("files/{sha}/{}", safe_name(filename.as_deref()));
-        w.line(
+        let written = w.line(
             "fhir/DocumentReference.ndjson",
             &json!({
                 "resourceType": "DocumentReference",
@@ -640,22 +648,29 @@ pub async fn export_profile_for<W: Write + Seek>(
                 }}],
             }),
         )?;
-        w.line(
+        if !written {
+            continue;
+        }
+        written_shared.insert(id);
+        if w.line(
             shared_links,
             &json!({"ancestor_id": ancestor, "family_member_id": member, "document_id": id}),
-        )?;
+        )? {
+            shared_link_lines += 1;
+        }
         if !blocking(|| w.blob(&path, blobs, BlobOwner::Pending(id), &sha))? {
             missing.push(json!({"path": path, "source_blob": sha}));
         }
     }
-    counts.insert("DocumentReference".into(), json!(docs.len() + shared_docs.len()));
-    counts.insert("ownhealth/family_ancestor_document".into(), json!(shared_docs.len()));
-    let exported_docs: HashSet<Uuid> = docs.iter().map(|d| d.0).collect();
+    counts.insert(
+        "DocumentReference".into(),
+        json!(written_docs.len() + written_shared.len()),
+    );
+    counts.insert("ownhealth/family_ancestor_document".into(), json!(shared_link_lines));
+    let exported_docs: HashSet<Uuid> = written_docs;
     // A family proposal can name shared evidence as well as the profile's own documents.
     let mut exported_evidence = exported_docs.clone();
-    for row in &shared_docs {
-        exported_evidence.insert(row.try_get("id")?);
-    }
+    exported_evidence.extend(written_shared.iter().copied());
 
     // provenance: one per src id of the profile
     w.touch("fhir/Provenance.ndjson");

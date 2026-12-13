@@ -454,19 +454,16 @@ async fn insert_interval(
         })
 }
 
+/// Lock a period of the caller's profile. The profile is in the statement, so an ID of another
+/// profile's period answers "not found" without waiting for that profile's writers.
 async fn lock_interval(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<CycleIntervalRow> {
-    let sql = format!("select {INTERVAL_COLS} from cycle_interval where id = $1 for update");
-    let Some(old) = sqlx::query_as::<_, CycleIntervalRow>(AssertSqlSafe(sql))
+    let sql = format!("select {INTERVAL_COLS} from cycle_interval where id = $1 and profile_id = $2 for update");
+    sqlx::query_as::<_, CycleIntervalRow>(AssertSqlSafe(sql))
         .bind(id)
+        .bind(perm.profile.id)
         .fetch_optional(&mut *conn)
         .await?
-    else {
-        return Err(Error::NotFound("No such cycle period.".into()));
-    };
-    if old.profile_id != perm.profile.id {
-        return Err(Error::NotFound("No such cycle period.".into()));
-    }
-    Ok(old)
+        .ok_or_else(|| Error::NotFound("No such cycle period.".into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -765,14 +762,22 @@ pub struct CorroborationOut {
     pub intervals: BTreeMap<Uuid, Vec<String>>,
 }
 
-/// Resolve a requested range: `to` defaults to `as_of`, `from` to a year before `to`.
+/// Resolve a requested range: `to` defaults to `as_of`, `from` to a year before `to`, never before
+/// the first day a cycle record may name. A date given outside the cycle calendar is refused.
 pub fn history_range(
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
     as_of: NaiveDate,
 ) -> Result<(NaiveDate, NaiveDate)> {
+    if let Some(from) = from {
+        crate::private_records::validate_cycle_date("from", from)?;
+    }
+    if let Some(to) = to {
+        crate::private_records::validate_cycle_date("to", to)?;
+    }
     let to = to.unwrap_or(as_of);
-    let from = from.unwrap_or_else(|| to - Duration::days(HISTORY_DEFAULT_DAYS - 1));
+    let from = from
+        .unwrap_or_else(|| (to - Duration::days(HISTORY_DEFAULT_DAYS - 1)).max(crate::private_records::CYCLE_DATE_MIN));
     if from > to {
         return Err(Error::Invalid("from must be on or before to.".into()));
     }
@@ -840,6 +845,25 @@ mod tests {
 
     fn d(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn the_default_history_start_stays_in_the_cycle_calendar() {
+        let as_of = d("2026-12-13");
+        // an ordinary request keeps its year
+        assert_eq!(
+            history_range(None, Some(d("2026-12-31")), as_of).unwrap(),
+            (d("2026-01-01"), d("2026-12-31"))
+        );
+        // the earliest day gets a one-day window, never a start in year zero
+        assert_eq!(
+            history_range(None, Some(d("0001-01-01")), as_of).unwrap(),
+            (d("0001-01-01"), d("0001-01-01"))
+        );
+        let before = NaiveDate::from_ymd_opt(0, 12, 31).unwrap();
+        assert!(history_range(Some(before), Some(d("0001-01-01")), as_of).is_err());
+        let after = NaiveDate::from_ymd_opt(10_000, 1, 1).unwrap();
+        assert!(history_range(Some(d("9999-12-31")), Some(after), as_of).is_err());
     }
 
     fn input(start: &str, end: Option<&str>) -> CycleIntervalIn {

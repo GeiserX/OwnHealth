@@ -71,6 +71,17 @@ pub struct Problem {
     pub code: &'static str,
     pub field: Option<&'static str>,
     pub message: String,
+    /// The values the row named that the field refused, when the code has a list (unknown symptom
+    /// IDs, at most five), so a localized message can still show them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    /// How many more refused values the row named beyond `values`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn problem(code: &'static str, field: Option<&'static str>, message: impl Into<String>) -> Problem {
@@ -78,6 +89,8 @@ fn problem(code: &'static str, field: Option<&'static str>, message: impl Into<S
         code,
         field,
         message: message.into(),
+        values: Vec::new(),
+        more: 0,
     }
 }
 
@@ -268,7 +281,9 @@ fn parse_bound_any(value: &str, end: bool) -> Option<(NaiveDate, &'static str)> 
         return Some((date, "day"));
     }
     let bytes = value.as_bytes();
-    if bytes.len() == 7 && bytes[4] == b'-' {
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    // `YYYY-MM`: four digits, a dash, two digits; a sign (`2024-+2`) is no month
+    if bytes.len() == 7 && bytes[4] == b'-' && digits(0..4) && digits(5..7) {
         let year: i32 = value[..4].parse().ok()?;
         let month: u32 = value[5..].parse().ok()?;
         let first = NaiveDate::from_ymd_opt(year, month, 1)?;
@@ -380,7 +395,7 @@ fn parse_day(cells: &Cells<'_>, native: bool, problems: &mut Vec<Problem>) -> Op
         } else {
             format!(" and {unknown_more} more")
         };
-        problems.push(problem(
+        let mut p = problem(
             "unknown_symptom",
             Some("symptoms"),
             format!(
@@ -389,7 +404,10 @@ fn parse_day(cells: &Cells<'_>, native: bool, problems: &mut Vec<Problem>) -> Op
                 if unknown.len() + unknown_more == 1 { "is" } else { "are" },
                 CYCLE_SYMPTOMS.join(", ")
             ),
-        ));
+        );
+        p.values = unknown;
+        p.more = unknown_more;
+        problems.push(p);
     }
     if symptoms.len() > CYCLE_MAX_SYMPTOMS {
         problems.push(problem(
@@ -1043,7 +1061,9 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                                 item.entry_date, day.date
                             ),
                         ));
-                        (Action::Invalid, Some(entry_json(item)), None)
+                        // The preview shows the item's stored day, so its audit names it; an invalid
+                        // row writes nothing, whatever record it names.
+                        (Action::Invalid, Some(entry_json(item)), Some(item.id))
                     }
                     (Some(stored), _) | (None, Some(stored)) => {
                         compare(stored.id, day.same_as(stored), entry_json(stored))
@@ -1542,6 +1562,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_month_bound_is_four_digits_a_dash_and_two_digits() {
+        let feb = NaiveDate::from_ymd_opt(2024, 2, 1).unwrap();
+        assert_eq!(parse_bound("2024-02", false), Some((feb, "month")));
+        for bad in ["2024-+2", "+024-02", "2024- 2", "２０24-2"] {
+            assert_eq!(parse_bound(bad, false), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn mixed_line_endings_keep_quoted_breaks_and_count_blank_lines() {
         let bytes = b"date;note\r\n\r2024-03-02;\"first\rsecond\r\nthird\"\r2024-03-03;last\n";
         let parsed = parse_csv(bytes).unwrap();
@@ -1589,6 +1618,15 @@ mod tests {
         assert!(problems[0].message.contains("and 995 more"), "{}", problems[0].message);
         assert!(parsed.rows[0].values.is_none());
         assert!(problems[0].message.len() < 1_000, "{}", problems[0].message.len());
+        // The IDs travel apart from the English message, so the localized preview can name them.
+        assert_eq!(
+            problems[0].values,
+            vec!["\"x0\"", "\"x1\"", "\"x2\"", "\"x3\"", "\"x4\""]
+        );
+        assert_eq!(problems[0].more, 995);
+        let json = serde_json::to_value(&problems[0]).unwrap();
+        assert_eq!(json["values"].as_array().map(Vec::len), Some(5));
+        assert_eq!(json["more"], 995);
     }
 
     #[test]

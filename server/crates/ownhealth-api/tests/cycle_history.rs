@@ -853,6 +853,38 @@ async fn the_database_refuses_overlapping_current_periods_from_concurrent_writer
     Ok(())
 }
 
+// A period ID of another profile is "not found" at once: the lock names the caller's profile, so it
+// never waits for that profile's writer.
+#[tokio::test]
+async fn a_period_of_another_profile_is_not_found_without_waiting_for_its_writer() -> R {
+    let a = app().await?;
+    let (alex, sam) = (a.family.profile("alex"), a.family.profile("sam"));
+    let mut c = a.rt.pool.acquire().await?;
+    let theirs = insert_interval(&mut c, sam, ("2026-09-01", "day", Some("2026-09-03")), None).await?;
+    let mut writer = a.rt.pool.begin().await?;
+    sqlx::query("select id from cycle_interval where id = $1 for update")
+        .bind(theirs)
+        .execute(&mut *writer)
+        .await?;
+    let mut tx = a.rt.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *tx)
+        .await?;
+    let perm = effective_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let err = ownhealth_core::cycle_history::retract_interval(&mut tx, &perm, theirs, "Synthetic")
+        .await
+        .expect_err("another profile's period");
+    assert!(matches!(err, ownhealth_core::Error::NotFound(_)), "{err:?}");
+    tx.rollback().await?;
+    writer.rollback().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_version_chain_stays_on_one_profile_with_one_current_version() -> R {
     let a = app().await?;
@@ -900,6 +932,39 @@ async fn an_item_that_moved_to_another_date_corrects_its_day() -> R {
     // The corrected day still answers to the item.
     let again = preview(&a, moved).await?;
     assert_eq!(actions(&again), vec!["unchanged"]);
+    Ok(())
+}
+
+// A moved item whose new date holds another day is refused, and the preview shows the item's stored
+// day: the preview's audit row names that day too.
+#[tokio::test]
+async fn a_moved_item_on_a_taken_date_audits_the_day_it_shows() -> R {
+    let a = app().await?;
+    let (s, _) = import(
+        &a,
+        "date,flow,item_id\n2026-09-02,light,day-7\n2026-09-03,heavy,day-8\n",
+        json!({}),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let plan = preview(&a, "date,flow,item_id\n2026-09-03,light,day-7\n").await?;
+    assert_eq!(actions(&plan), vec!["invalid"], "{plan}");
+    assert_eq!(plan["rows"][0]["problems"][0]["code"], "item_date_taken", "{plan}");
+    assert_eq!(plan["rows"][0]["existing"]["date"], "2026-09-02", "{plan}");
+    let shown: Uuid = sqlx::query_scalar(
+        "select id from cycle_entry where profile_id = $1 and entry_date = '2026-09-02' and status = 'current'",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let audited: Vec<String> = sqlx::query_scalar(
+        "select coalesce(resource_ids, '{}') from audit_event where resource_type = 'cycle_import' \
+         and action = 'read' order by id desc limit 1",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(audited, vec![shown.to_string()]);
     Ok(())
 }
 
@@ -1255,6 +1320,32 @@ async fn mcp_cycle_tools_and_proposals_need_both_read_scopes_on_one_grant() -> R
     .await?;
     assert_eq!(tool_error(&r).as_deref(), Some("bad_input"), "{r}");
     assert_eq!(r["structuredContent"]["field"], "fields.pain", "{r}");
+    // A day the writer refuses is refused before it is queued, never after a review.
+    let queued = count(
+        &a,
+        "select count(*) from review_item where profile_id = $1 and kind = 'mcp_change'",
+    )
+    .await?;
+    for date in ["0000-12-31", "10000-01-01"] {
+        let r = tool(
+            &a,
+            &full,
+            "propose_change",
+            json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "cycle_entry", "op": "add",
+                   "reason": "Synthetic", "fields": {"date": date, "flow": "light"}}),
+        )
+        .await?;
+        assert_eq!(tool_error(&r).as_deref(), Some("bad_input"), "{date}: {r}");
+        assert_eq!(r["structuredContent"]["field"], "fields.date", "{date}: {r}");
+    }
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from review_item where profile_id = $1 and kind = 'mcp_change'"
+        )
+        .await?,
+        queued
+    );
     assert!(
         r["structuredContent"]["message"]
             .as_str()
@@ -1444,6 +1535,9 @@ async fn a_records_only_guardian_reads_no_cycle_event_in_the_mcp_access_log() ->
     let full = token(&a, "sam", &["lucia"], &[], "full").await?;
     let r = tool(&a, &full, "get_cycle_history", json!({"profile": "lucia"})).await?;
     assert_eq!(tool_error(&r), None, "{r}");
+    // a read of no cycle data, which every reader of the log keeps seeing
+    let seeded = tool(&a, &full, "list_documents", json!({"profile": "lucia"})).await?;
+    assert_eq!(tool_error(&seeded), None, "{seeded}");
     let uri = "ownhealth://profile/lucia/access-log";
     let before = mcp(&a, &full, "resources/read", json!({"uri": uri})).await?.to_string();
     assert!(
@@ -1456,7 +1550,12 @@ async fn a_records_only_guardian_reads_no_cycle_event_in_the_mcp_access_log() ->
         .await?;
     let records_only = token(&a, "sam", &["lucia"], &["read:sensitive"], "full").await?;
     for tok in [&full, &records_only] {
-        let log = mcp(&a, tok, "resources/read", json!({"uri": uri})).await?.to_string();
+        // The read succeeds and returns the log: a refusal has no contents, and would hide no cycle
+        // event by itself.
+        let log = mcp(&a, tok, "resources/read", json!({"uri": uri})).await?;
+        assert_eq!(log["contents"][0]["uri"], uri, "{log}");
+        let log = log.to_string();
+        assert!(log.contains("list_documents"), "{log}");
         assert!(!log.contains("cycle"), "{log}");
         let docs = tool(&a, tok, "list_documents", json!({"profile": "lucia"}))
             .await?
@@ -1723,7 +1822,8 @@ async fn cr3_a_cycle_file_also_read_as_cgm_stays_behind_the_cycle_gate() -> R {
     let scope = ownhealth_core::documents::document_profile_scope(&mut c, doc)
         .await?
         .map(|(_, s)| s);
-    assert_eq!(scope, Some(ownhealth_core::access::CYCLE_DATA));
+    // It holds the readings too, so it needs both gates.
+    assert_eq!(scope, Some(ownhealth_core::access::CYCLE_CGM_DATA));
     let sql: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select {} from document d where d.id = $1",
         ownhealth_core::documents::scope_sql()
@@ -1731,11 +1831,92 @@ async fn cr3_a_cycle_file_also_read_as_cgm_stays_behind_the_cycle_gate() -> R {
     .bind(doc)
     .fetch_one(&mut *c)
     .await?;
-    assert_eq!(sql, ownhealth_core::access::CYCLE_DATA);
-    // control: a CGM file of another type still needs read:wearables
+    assert_eq!(sql, ownhealth_core::access::CYCLE_CGM_DATA);
+    // control: a CGM file of another type still needs read:wearables, a cycle file alone the cycle gate
     assert_eq!(
         ownhealth_core::documents::scope_for(Some("other"), true),
         "read:wearables"
+    );
+    assert_eq!(
+        ownhealth_core::documents::scope_for(Some("cycle"), false),
+        ownhealth_core::access::CYCLE_DATA
+    );
+    // A grant with the cycle gate and no read:wearables neither lists the file nor reads its bytes; one
+    // with both does; one with read:wearables alone does not learn the file exists.
+    let file = format!("/documents/{doc}/file");
+    for (categories, listed, read) in [
+        (&["read:records", "read:sensitive"][..], false, StatusCode::FORBIDDEN),
+        (
+            &["read:records", "read:sensitive", "read:wearables"][..],
+            true,
+            StatusCode::OK,
+        ),
+        (&["read:records", "read:wearables"][..], false, StatusCode::NOT_FOUND),
+    ] {
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories) values ($1, $2, 'caregiver', $3) \
+             on conflict (user_id, profile_id) do update set role = 'caregiver', categories = $3",
+        )
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(categories)
+        .execute(&a.rt.pool)
+        .await?;
+        let (s, list) = req(&a, "sam", Method::GET, "/profiles/alex/documents", None).await?;
+        assert_eq!(s, StatusCode::OK, "{categories:?}: {list}");
+        assert_eq!(
+            list.to_string().contains(&doc.to_string()),
+            listed,
+            "{categories:?}: {list}"
+        );
+        let (s, _, _) = raw(&a, "sam", Method::GET, &file, None).await?;
+        assert_eq!(s, read, "{categories:?}");
+    }
+    Ok(())
+}
+
+// One entry fits the default budget whatever its note holds: a note whose escaped JSON would not fit
+// is cut, and says so; the entry and its cursor stay.
+#[tokio::test]
+async fn one_cycle_entry_fits_the_budget_whatever_its_note_holds() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let perm = effective_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let note = "\u{1}".repeat(ownhealth_core::private_records::CYCLE_NOTE_MAX_CHARS);
+    for date in ["2026-09-01", "2026-09-02"] {
+        let entry: ownhealth_core::private_records::CycleEntryIn =
+            serde_json::from_value(json!({"profile_id": alex, "date": date, "flow": "light", "note": note}))?;
+        ownhealth_core::private_records::add_cycle_entry(
+            &mut tx,
+            &perm,
+            &entry,
+            &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+                profile_id: Some(alex),
+                ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+            }),
+            "person",
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let r = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex", "limit": 1})).await?;
+    assert_eq!(tool_error(&r), None, "{r}");
+    let env = &r["structuredContent"];
+    let records = env["data"]["records"].as_array().context("records")?;
+    assert_eq!(records.len(), 1, "{env}");
+    assert_eq!(records[0]["fields"]["note"]["truncated"], true);
+    assert!(env["next_cursor"].is_string(), "the other entry is on the next page");
+    assert!(
+        env["budget"]["tokens_est"].as_u64().is_some_and(|t| t <= 4000),
+        "{}",
+        env["budget"]
     );
     Ok(())
 }

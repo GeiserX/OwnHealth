@@ -578,10 +578,24 @@ fn tool_args(schema: &Value, id: Option<(&str, &str)>) -> Value {
             (_, Some(k), Some((want, v))) if k == want => {
                 if prop["type"] == "array" {
                     json!([v])
+                } else if prop["type"] == "object" {
+                    // A change's target names the record and the version it was read at.
+                    json!({"id": v, "version": v})
                 } else {
                     json!(v)
                 }
             }
+            // A probe of a target is about a cycle record and asks to retract it, so the call
+            // passes the schema and reaches the cycle domain's target lookup.
+            ("record_kind", _, Some(_))
+                if prop["enum"]
+                    .as_array()
+                    .is_some_and(|e| e.contains(&json!("cycle_entry"))) =>
+            {
+                json!("cycle_entry")
+            }
+            ("op", _, Some(("entry", _))) if props.contains_key("target") => json!("retract"),
+            ("reason", _, Some(("entry", _))) if props.contains_key("target") => json!("synthetic check"),
             ("request_id", _, _) => json!(Uuid::new_v4()),
             _ if !required.contains(&name.as_str()) => continue,
             _ => example(prop),
@@ -650,6 +664,14 @@ async fn walk_mcp(a: &App, s: &Seeded, token: &str, found: &mut Findings) -> R {
                 if !leaks.is_empty() {
                     found.add(format!("MCP {} with a hidden {kind}: shows {leaks:?}", spec.name));
                 }
+                // A probe that stops at the input schema compares two equal refusals and proves
+                // nothing: a change aimed at a hidden entry must pass the schema and reach the
+                // cycle domain.
+                if spec.name == "propose_change" && kind == "entry" && h.contains(BAD_INPUT) {
+                    found.add(format!(
+                        "MCP propose_change stopped at its schema for a hidden entry: {h}"
+                    ));
+                }
                 if mcp_shape(&masked(&h, std::slice::from_ref(id))) != mcp_shape(&masked(&m, &[other])) {
                     found.add(format!(
                         "MCP {} with a hidden {kind}: {h} / with a missing one: {m}",
@@ -715,6 +737,8 @@ async fn tool_call(a: &App, token: &str, name: &str, args: Value) -> anyhow::Res
         .await?
         .to_string())
 }
+
+const BAD_INPUT: &str = ownhealth_mcp::v2_contract::BAD_INPUT;
 
 /// An MCP answer without what differs between any two calls: request ids and times.
 fn mcp_shape(text: &str) -> String {

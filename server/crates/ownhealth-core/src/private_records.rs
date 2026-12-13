@@ -76,8 +76,15 @@ pub fn validate_postgres_date(field: &str, date: NaiveDate) -> Result<()> {
 /// reads as `YYYY-MM-DD` (`cycle_csv`). One bound for every cycle writer (a daily entry, a period, an
 /// import row), so every stored cycle record survives an export and a re-import unchanged, and the
 /// day arithmetic of a period or a history never reaches the end of the calendar.
-pub const CYCLE_DATE_MIN: NaiveDate = NaiveDate::from_ymd_opt(1, 1, 1).expect("valid date");
-pub const CYCLE_DATE_MAX: NaiveDate = NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
+// A const `match`: an invalid literal stops the build, and nothing can panic at run time.
+pub const CYCLE_DATE_MIN: NaiveDate = match NaiveDate::from_ymd_opt(1, 1, 1) {
+    Some(date) => date,
+    None => panic!("0001-01-01 is a date"),
+};
+pub const CYCLE_DATE_MAX: NaiveDate = match NaiveDate::from_ymd_opt(9999, 12, 31) {
+    Some(date) => date,
+    None => panic!("9999-12-31 is a date"),
+};
 
 /// Refuse a cycle date outside [`CYCLE_DATE_MIN`]..=[`CYCLE_DATE_MAX`], naming the field.
 pub fn validate_cycle_date(field: &str, date: NaiveDate) -> Result<()> {

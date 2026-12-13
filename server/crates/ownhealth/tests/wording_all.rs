@@ -127,6 +127,8 @@ const SOURCES: &[(&str, Source)] = &[
     ("cycle", |_| {
         Box::pin(async {
             let mut words = dict_words("cy_")?;
+            // The refusals Cycle sends back as errors (`err_cycle_*`) are cycle wording too.
+            words.extend(dict_words("err_cycle_")?);
             for tool in [
                 &ownhealth_mcp::tools::cycle::LIST_SPEC,
                 &ownhealth_mcp::tools::cycle::HISTORY_SPEC,

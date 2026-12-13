@@ -475,16 +475,23 @@ async fn import_preview(
 ) -> ApiResult {
     let _ = body.filename;
     let parsed = csvi::parse_csv(body.csv.as_bytes())?;
-    let mut tx = rt.pool.begin().await?;
+    // The plan reads the days, the periods and their origins in several queries: one snapshot, so
+    // an import that commits meanwhile is in all of them or in none.
+    let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = require_writer(&mut tx, &caller, &p).await?;
     let plan = csvi::plan_import(&mut tx, &perm, &parsed).await?;
+    tx.commit().await?;
     let shown: Vec<String> = plan
         .rows
         .iter()
         .filter_map(|r| r.existing_id.map(|i| i.to_string()))
         .collect();
-    audit(&mut tx, &caller.0, &perm, "read", "cycle_import", &shown).await?;
-    tx.commit().await?;
+    audit_at(
+        &rt,
+        &audit_event(&caller.0, &perm, "read", "cycle_import", &shown),
+        read_at,
+    )
+    .await?;
     Ok((StatusCode::OK, Json(json!(plan))))
 }
 
