@@ -21,6 +21,7 @@
       },
       "date": "date",
       "flag": "string",
+      "id": "uuid",
       "lab": "null",
       "loinc": "null",
       "method": "null",
