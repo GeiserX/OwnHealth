@@ -228,11 +228,11 @@ g.insert("lab".into(), m.get("lab").cloned().unwrap_or(Value::Null));
 ("alias_groups".into(), json!(shown)),
 -- the raw lab only keys the method-change comparison; it is never shown
 let lab = r.document_id.and_then(|d| docs.get(&d)).and_then(|d| d.issuer.raw());
--- the observation category names
+-- the observation category names (passed to the visibility-first observation query)
 _ => "lab",
 "category": {"enum": ["lab", "vital", "wearable", "any"], "default": "any"},
 vec!["lab", "vital", "wearable"]
-let visible = visible_rows(call, known, &res.groups, &["lab", "vital"])?;
+query_observations(call, window, Some(code), None, &["lab", "vital"]).await
 
 == ownhealth-mcp/src/tools/pending.rs
 -- the provider name goes through DocIssuer::shown before it is listed
