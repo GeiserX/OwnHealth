@@ -5,13 +5,12 @@ use ownhealth_core::Error;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document, create_document_without_reactivation};
 use ownhealth_core::jobs::{Job, JobContext, JobError};
+use ownhealth_core::lock_set::{RowMode, lock_document};
 use serde_json::Value;
 use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-/// Maximum retries when a document is concurrently reassigned between the unlocked profile hint
-/// read and the locked document read.
-pub const MAX_REASSIGN_RETRIES: usize = 3;
+pub use ownhealth_core::review_locks::MAX_REASSIGN_RETRIES;
 
 /// Locked document metadata fetched after acquiring its profile lock first.
 #[derive(Debug)]
@@ -44,6 +43,9 @@ pub async fn lock_history_then_profile(conn: &mut PgConnection, profile: Uuid) -
     ownhealth_core::access::lock_profile_for_update(conn, profile).await
 }
 
+/// The sanctioned C-CDA and FHIR job helper for locking a document and fetching its metadata.
+/// Follow the order in [`ownhealth_core::review_locks`].
+///
 /// Lock the document's profile (`FOR NO KEY UPDATE`) before locking the document (`FOR UPDATE`),
 /// starting each retry savepoint before the tentative profile lock so a reassignment rollback
 /// releases both locks. Fails with a clear error after `MAX_REASSIGN_RETRIES` reassignments.
@@ -79,9 +81,13 @@ pub async fn lock_profile_then_document_with_limit(
         } else {
             None
         };
+        if !lock_document(&mut sp, document_id, RowMode::Update).await?.taken() {
+            sp.commit().await?;
+            return Ok(None);
+        }
         let row: Option<DocRow> = sqlx::query_as(
             "select profile_id, household_id, status, encode(blob_sha256, 'hex'), mime, filename, flags
-             from document where id = $1 for update",
+             from document where id = $1",
         )
         .bind(document_id)
         .fetch_optional(&mut *sp)

@@ -723,15 +723,16 @@ async fn in_use_elsewhere(conn: &mut PgConnection, p: &Principal, household: Uui
     // of the profiles this client connects makes a claim wait for the caller's transaction, or this
     // check see the claim.
     let connected: Vec<Uuid> = sqlx::query_scalar(
-        "select distinct profile_id from source where connector_client_id = $1 and profile_id is not null \
-         order by profile_id",
+        "select distinct profile_id from source where connector_client_id = $1 and profile_id is not null",
     )
     .bind(client)
     .fetch_all(&mut *conn)
     .await?;
-    for profile in connected {
-        ownhealth_core::access::lock_profile(&mut *conn, profile, ownhealth_core::access::ProfileLock::Share).await?;
-    }
+    let profiles: std::collections::BTreeMap<_, _> = connected
+        .into_iter()
+        .map(|profile| (profile, ownhealth_core::lock_set::RowMode::Share))
+        .collect();
+    ownhealth_core::lock_set::lock_profiles(&mut *conn, &profiles, None).await?;
     let mine: Vec<Uuid> = accessible_profiles(&mut *conn, p)
         .await?
         .iter()

@@ -1,10 +1,10 @@
-//! Every lock of a `profile` row is taken in `ownhealth-core/src/access.rs`, through its lock helpers
-//! (`access::lock_profile` and the helpers built on it), and nowhere else. The helpers record each lock
-//! for the debug-build order check of the family history head (`oh_history_lock` refuses the head after
-//! a profile lock), so a profile lock taken in a path's own SQL would hide a lock-order inversion that
-//! deadlocks with a move in production (#305 review round 5). This scan reads every string literal of
-//! every crate's `src` (code and comments apart), cuts the SQL into tokens as PostgreSQL reads it, and
-//! fails on:
+//! Every lock of a `profile` row is taken in the lock primitive (`ownhealth-core/src/lock_set.rs`) or
+//! in `ownhealth-core/src/access.rs` through the helpers built on it, and nowhere else. The primitive
+//! records each lock for the debug-build order check of the family history head (`oh_history_lock`
+//! refuses the head after a profile lock), so a profile lock taken in a path's own SQL would hide a
+//! lock-order inversion that deadlocks with a move in production (#305 review round 5). This scan
+//! reads every string literal of every crate's `src` (code and comments apart), cuts the SQL into
+//! tokens as PostgreSQL reads it, and fails on:
 //!
 //! - a `profile` relation that a lock clause locks: a relation after `FROM`, `JOIN` or a comma of a
 //!   `FROM` list, at any depth (a join, a derived table, a subquery, a CTE), with a row lock clause after
@@ -103,11 +103,11 @@ const AUDITED: &[(&str, &str)] = &[
     ("ownhealth-ops/src/seal.rs", "for update of d"),
 ];
 
-/// The table whose rows a path locks only through the helpers of `access.rs`.
+/// The table whose rows a path locks only through the lock primitive and the helpers of `access.rs`.
 const GUARDED: &[&str] = &["profile"];
 
-/// The only file that locks a profile row.
-const PRIMITIVE: &str = "ownhealth-core/src/access.rs";
+/// The only files that lock a profile row: the lock primitive, and the helpers built on it.
+const PRIMITIVES: &[&str] = &["ownhealth-core/src/lock_set.rs", "ownhealth-core/src/access.rs"];
 
 struct Scan {
     literals: Regex,
@@ -139,7 +139,7 @@ impl Scan {
                 .any(|(at, relation)| *relation == kind && locked(*at))
         };
         if locked_kind(Relation::Guarded) {
-            Some("locks a profile row outside access.rs")
+            Some("locks a profile row outside the lock primitive")
         } else if !closed
             || !(statement.from || statement.lock_table)
             || statement.locks.iter().any(|lock| lock.hole_in_of)
@@ -178,7 +178,7 @@ impl Scan {
                 self.walk(crates, &path, violations, audited)?;
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let name = path.strip_prefix(crates)?.to_string_lossy();
-                if name == PRIMITIVE || name.ends_with("/tests.rs") || name.contains("/tests/") {
+                if PRIMITIVES.contains(&name.as_ref()) || name.ends_with("/tests.rs") || name.contains("/tests/") {
                     continue;
                 }
                 let source = fs::read_to_string(&path)?;

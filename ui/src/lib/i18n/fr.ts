@@ -532,6 +532,8 @@ export const fr: Table = {
 	i2_tile_review: "à vérifier",
 	i2_count_unavailable: "Nombre d’éléments à vérifier indisponible",
 	i2_count_unavailable_note: "Comptages indisponibles : le serveur ne les a pas communiqués",
+	i2_link_gone: "Cet élément de revue n'est plus ouvert : quelqu'un l'a déjà accepté, rejeté ou écarté, ou vous n'y avez pas accès.",
+	i2_cited_page_only: "La valeur citée est sur cette page ; son emplacement exact n’a pas été enregistré.",
 	i2_cv_failing: "la vérification ClinVar échoue",
 	i2_in_held: "en quarantaine",
 	i2_queue_empty: "Rien n'attend de vérification pour ce profil.",

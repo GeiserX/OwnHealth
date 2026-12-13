@@ -497,9 +497,18 @@ async fn patch(State(rt): State<Runtime>, Caller(p): Caller, Path(id): Path<Stri
     if let Some(value) = b.secret.filter(|v| !v.is_empty()) {
         let purpose = secret_purpose(&s.kind)
             .ok_or_else(|| Error::Invalid(format!("a source of kind {} keeps no secret", s.kind)))?;
+        // Profile deletion locks the profile, then removes the source and its secret. Lock the
+        // profiles and the source the same way before writing the secret, and use the secret the
+        // locked source names now.
+        if !sources::lock_source_for_change(&mut tx, s.id, b.profile_id.flatten()).await? {
+            return Err(Error::NotFound("Unknown source.".into()).into());
+        }
+        let current = sources::get_source(&mut tx, s.id)
+            .await?
+            .ok_or_else(|| Error::NotFound("Unknown source.".into()))?;
         let sb = SecretBox::from_settings(&rt.settings)?;
         let value = SecretString::new(value);
-        match s.secret_id {
+        match current.secret_id {
             Some(old) => secrets::replace_secret(&mut tx, &sb, old, &value).await?,
             None => {
                 secret_id = Some(Some(

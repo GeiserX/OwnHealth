@@ -613,15 +613,25 @@ pub async fn require(
 
 /// Re-read a live token and its OAuth consent before submitting a change.
 pub async fn live_mcp_principal(conn: &mut PgConnection, token_id: Uuid) -> Result<Option<Principal>> {
-    mcp_principal(conn, token_id, false).await
+    mcp_principal(conn, token_id, false, true).await
 }
 
 /// Review depends on OAuth consent, while a PAT must still be unexpired.
 pub async fn review_mcp_principal(conn: &mut PgConnection, token_id: Uuid) -> Result<Option<Principal>> {
-    mcp_principal(conn, token_id, true).await
+    mcp_principal(conn, token_id, true, true).await
 }
 
-async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool) -> Result<Option<Principal>> {
+/// Read a review principal for staged verification. Re-read it under lock before applying.
+pub(crate) async fn review_mcp_principal_hint(conn: &mut PgConnection, token_id: Uuid) -> Result<Option<Principal>> {
+    mcp_principal(conn, token_id, true, false).await
+}
+
+async fn mcp_principal(
+    conn: &mut PgConnection,
+    token_id: Uuid,
+    for_review: bool,
+    lock: bool,
+) -> Result<Option<Principal>> {
     #[derive(sqlx::FromRow)]
     struct LiveToken {
         user_id: Uuid,
@@ -633,13 +643,18 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
         lang: String,
         units: String,
     }
-    // Lock consent before the token, in the same order as OAuth refresh and revocation.
-    // Document submit can recheck inside the transaction that streamed the file.
-    let row = sqlx::query_as::<_, LiveToken>(
+    // Take the consent lock first, in the same order as OAuth refresh and revocation. Document submit can
+    // recheck inside the transaction that streamed the file, so expiry is read at the current time.
+    let (consent_lock, token_lock) = if lock {
+        ("for share of c", "for share of t, u")
+    } else {
+        ("", "")
+    };
+    let sql = format!(
         "with live_consent as materialized ( \
              select c.id from oauth_consent c join api_token t on t.consent_id = c.id and t.user_id = c.user_id \
              where t.id = $1 and t.kind = 'oauth' and c.revoked_at is null and c.expires_at > clock_timestamp() \
-             for share of c \
+             {consent_lock} \
          ) \
          select t.user_id, u.household_id, t.scopes, t.profile_ids, t.default_profile, t.identity_mode, t.lang, t.units \
          from api_token t join app_user u on u.id = t.user_id \
@@ -647,12 +662,13 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
          where t.id = $1 and t.revoked_at is null and u.disabled_at is null \
            and (t.expires_at > clock_timestamp() or ($2 and t.kind = 'oauth')) \
            and (t.kind = 'pat' or c.id is not null) \
-         for share of t, u",
-    )
-    .bind(token_id)
-    .bind(for_review)
-    .fetch_optional(conn)
-    .await?;
+         {token_lock}",
+    );
+    let row = sqlx::query_as::<_, LiveToken>(AssertSqlSafe(sql))
+        .bind(token_id)
+        .bind(for_review)
+        .fetch_optional(conn)
+        .await?;
     Ok(row.map(|t| Principal {
         kind: PrincipalKind::Token,
         user_id: Some(t.user_id),
@@ -673,7 +689,8 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
 /// refuses to come after it (`oh_history_lock`, `docs/design/shared-ancestor-sources.md` section 5.7),
 /// so a path that locks a profile before the head fails its tests instead of deadlocking with a move
 /// once in production. A rollback to a savepoint undoes the mark with the lock. A release build
-/// records nothing. [`lock_profile`] calls it for every mode that can block a move.
+/// records nothing. The lock primitive (`crate::lock_set`) calls it for every profile lock that can
+/// block a move.
 pub async fn note_profile_locked(conn: &mut PgConnection) -> Result<()> {
     #[cfg(debug_assertions)]
     sqlx::query("select set_config('ownhealth.profile_locked', '1', true)")
@@ -684,65 +701,45 @@ pub async fn note_profile_locked(conn: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-/// How a transaction locks a `profile` row, strongest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProfileLock {
-    /// `FOR UPDATE`: a deletion, or a write of the row's key.
-    Update,
-    /// `FOR NO KEY UPDATE`: other writes of the row and family mutations.
-    NoKeyUpdate,
-    /// `FOR SHARE`: waits for a claim, an identity edit and a deletion, and blocks them.
-    Share,
-    /// `FOR KEY SHARE`: blocks only a deletion.
-    KeyShare,
-}
+/// How a transaction locks a `profile` row, weakest first: the lock primitive's row mode
+/// ([`crate::lock_set::RowMode`]), under the name the profile helpers use.
+pub use crate::lock_set::RowMode as ProfileLock;
 
 /// Lock profile row `profile_id` in `mode` and return its household, or None when no such profile.
-/// Every lock of a `profile` row goes through here (`ownhealth-core/tests/profile_lock_guard.rs`
-/// fails on any other), so the debug-build order check sees each one: every mode but key share
-/// marks the transaction ([`note_profile_locked`]), and the family history head then refuses to come
-/// after it. A key-share lock blocks only a deletion, never a move or an import that waits on the
-/// head, so it leaves no mark.
+/// Every lock of a `profile` row goes through the lock primitive (`crate::lock_set`) or a helper
+/// here (`ownhealth-core/tests/profile_lock_guard.rs` fails on any other), so the debug-build order
+/// checks see each one: every mode but key share marks the transaction ([`note_profile_locked`]),
+/// and the family history head then refuses to come after it. A key-share lock blocks only a
+/// deletion, never a move or an import that waits on the head, so it leaves no mark.
 pub async fn lock_profile(conn: &mut PgConnection, profile_id: Uuid, mode: ProfileLock) -> Result<Option<Uuid>> {
-    let sql = match mode {
-        ProfileLock::Update => "select household_id from profile where id = $1 for update",
-        ProfileLock::NoKeyUpdate => "select household_id from profile where id = $1 for no key update",
-        ProfileLock::Share => "select household_id from profile where id = $1 for share",
-        ProfileLock::KeyShare => "select household_id from profile where id = $1 for key share",
-    };
-    let household: Option<Uuid> = sqlx::query_scalar(sql)
-        .bind(profile_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if household.is_some() && mode != ProfileLock::KeyShare {
-        note_profile_locked(conn).await?;
+    if !crate::lock_set::lock_profile(&mut *conn, profile_id, mode).await? {
+        return Ok(None);
     }
-    Ok(household)
+    Ok(sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(profile_id)
+        .fetch_optional(conn)
+        .await?)
 }
 
-/// Lock order for every transaction that locks a `profile` row together with `document`,
-/// FHIR version locks (`lock_versions`), `review_item`, or `import_transfer` rows:
-/// always lock `profile` first in the strongest mode the transaction will need
-/// (`FOR UPDATE` for deletion and `FOR NO KEY UPDATE` for other writes and family
-/// mutations), then take the other row or advisory locks.
+/// See [`crate::review_locks`] for the lock order across review and document mutations.
+/// The profile also precedes grant locks for moves, FHIR version locks, and import transfers.
+/// Use `FOR UPDATE` for deletion and `FOR NO KEY UPDATE` for writes such as family mutations.
+/// The exclusive deletion lock fences off its FK-driven passes over dependent rows.
 pub async fn lock_profile_for_update(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
-    Ok(lock_profile(conn, profile_id, ProfileLock::NoKeyUpdate)
-        .await?
-        .is_some())
+    crate::lock_set::lock_profile(conn, profile_id, crate::lock_set::RowMode::NoKeyUpdate).await
 }
 
 /// Lock a `profile` row `FOR SHARE` first in transactions that only need a shared profile lock
 /// (for example non-family review approvals that call `lock_versions` / `reviewed_version`)
 /// and will never upgrade the lock to `FOR NO KEY UPDATE`.
 pub async fn lock_profile_for_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
-    Ok(lock_profile(conn, profile_id, ProfileLock::Share).await?.is_some())
+    crate::lock_set::lock_profile(conn, profile_id, crate::lock_set::RowMode::Share).await
 }
 
-/// Protect the profile key for foreign-key maintenance. This is compatible with
-/// `FOR NO KEY UPDATE`; use `lock_profile_for_share` to wait for profile deletion
-/// before it starts locking dependent rows.
+/// Protect the profile key before locking dependent rows. This conflicts with profile deletion
+/// (`FOR UPDATE`) and permits `FOR NO KEY UPDATE` and other non-key updates.
 pub async fn lock_profile_for_key_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
-    Ok(lock_profile(conn, profile_id, ProfileLock::KeyShare).await?.is_some())
+    crate::lock_set::lock_profile(conn, profile_id, crate::lock_set::RowMode::KeyShare).await
 }
 
 /// Lock profile `profile_id` in `mode`, then hold `user`'s grant on it and the user's account
@@ -754,18 +751,18 @@ pub async fn lock_profile_with_grant(
     user: Uuid,
     mode: ProfileLock,
 ) -> Result<bool> {
-    if lock_profile(&mut *conn, profile_id, mode).await?.is_none() {
+    let held = crate::lock_set::LockSet::new()
+        .profile_with_grant(profile_id, mode, user)
+        .acquire(&mut *conn)
+        .await?;
+    if !held.granted(profile_id, user) {
         return Ok(false);
     }
-    let held: Option<i32> = sqlx::query_scalar(
-        "select 1 from profile_grant g join app_user u on u.id = g.user_id
-         where g.profile_id = $1 and g.user_id = $2 and u.disabled_at is null for share of g, u",
-    )
-    .bind(profile_id)
-    .bind(user)
-    .fetch_optional(conn)
-    .await?;
-    Ok(held.is_some())
+    let enabled: Option<i32> = sqlx::query_scalar("select 1 from app_user where id = $1 and disabled_at is null for share")
+        .bind(user)
+        .fetch_optional(conn)
+        .await?;
+    Ok(enabled.is_some())
 }
 
 /// Hold the grant and profile rows while validating and applying a reviewed change.
@@ -792,20 +789,35 @@ async fn lock_own_permission_in_mode(
     profile_id: Uuid,
     update: bool,
 ) -> Result<Permission> {
-    let profile_lock = if update { "no key update" } else { "share" };
-    let sql = format!(
-        "select p.id from profile p join profile_grant g on g.profile_id = p.id
-         where p.id = $1 and g.user_id = $2 for {profile_lock} of p for share of g"
-    );
-    let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(profile_id)
-        .bind(principal.user_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if found.is_some() {
-        note_profile_locked(&mut *conn).await?;
-    }
-    if found.is_none() {
+    // Through the lock primitive, so a later plan in this transaction sees the profile as held.
+    let mode = if update {
+        crate::lock_set::RowMode::NoKeyUpdate
+    } else {
+        crate::lock_set::RowMode::Share
+    };
+    // A caller with no grant is refused before it waits on the profile row; one with a grant takes the
+    // ordered locks and is checked again under them.
+    let unlocked_grant = match principal.user_id {
+        Some(user) => {
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from profile_grant where profile_id = $1 and user_id = $2)",
+            )
+            .bind(profile_id)
+            .bind(user)
+            .fetch_one(&mut *conn)
+            .await?
+        }
+        None => false,
+    };
+    let granted = match principal.user_id {
+        Some(user) if unlocked_grant => crate::lock_set::LockSet::new()
+            .profile_with_grant(profile_id, mode, user)
+            .acquire(&mut *conn)
+            .await?
+            .granted(profile_id, user),
+        _ => false,
+    };
+    if !granted {
         return Err(Error::access_denied(
             "profile_not_granted",
             "This profile is unavailable.",

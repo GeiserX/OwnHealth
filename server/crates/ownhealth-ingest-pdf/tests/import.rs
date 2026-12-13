@@ -131,7 +131,7 @@ async fn report_for_another_family_member_never_auto_accepts() -> R {
     );
 
     // the person confirms the suggestion; the files move to Lucía's key with it
-    accept_with(&mut c, &e.blobs, uuid(&ident[0]["id"]), e.fam.user("alex"), None).await?;
+    accept_with(&mut c, &e.blobs, uuid(&ident[0]["id"]), e.fam.user("alex"), None, None).await?;
     assert_eq!(
         uuid(&document(&mut c, doc).await?["profile_id"]),
         e.fam.profile("lucia")

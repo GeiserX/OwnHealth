@@ -25,6 +25,7 @@ hex.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 ipnet.workspace = true
+libc.workspace = true
 # ES256 verify for SMART Health Cards (jose.rs); the version ownhealth-auth testing already locks
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 rand.workspace = true
@@ -39,6 +40,7 @@ serde_yaml.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 subtle.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -52,5 +54,4 @@ zip.workspace = true
 axum.workspace = true
 # the family gate scan reads Rust as tokens, with each token's line (tests/family_gate_scan.rs)
 proc-macro2 = { version = "1", features = ["span-locations"] }
-tempfile.workspace = true
 ownhealth-core = { path = ".", features = ["testing"] }

@@ -22,7 +22,7 @@ cd .. && bash contract-tests/run.sh rust
 cd ui && pnpm install && pnpm run check && pnpm build
 ```
 
-Each test creates its own database and drops it afterwards. The backup tests in `server/crates/ownhealth-ops/tests` need pg_dump and pg_restore 17 and restic, on PATH or in `OWNHEALTH_PG_BINDIR`. Without a local client, `OWNHEALTH_PG_BINDIR=$PWD/../scripts/pg-bin` runs them inside the test container; without restic the restic tests are skipped.
+Each test creates its own database and drops it afterwards. The backup tests in `server/crates/ownhealth-ops/tests` need pg_dump and pg_restore 17 and restic, on PATH or in `OWNHEALTH_PG_BINDIR`. Without a local client, `OWNHEALTH_PG_BINDIR=$PWD/../scripts/pg-bin` runs them inside the test container; without restic the restic tests are skipped. The lock-plan guard in `server/crates/ownhealth/tests` reads SQL with PostgreSQL's own parser (`pg_query`), whose build needs libclang: `apt install libclang-dev` on Debian and Ubuntu; the Xcode command line tools carry it on macOS.
 
 ## Pull requests
 
