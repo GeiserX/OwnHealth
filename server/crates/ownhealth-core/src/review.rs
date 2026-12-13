@@ -357,7 +357,7 @@ pub async fn accept_archive_link(
     user: Uuid,
     target: Uuid,
 ) -> Result<Option<String>> {
-    let locked = lock_item(conn, item.id, "open").await?;
+    let locked = lock_item(conn, item.id, "open", Decision::Accept(None)).await?;
     if !archive_pdf(&locked) || locked.payload != item.payload {
         return Err(Error::Review("The source row changed. Refresh the preview.".into()));
     }

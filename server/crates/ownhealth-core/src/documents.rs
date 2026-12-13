@@ -1124,12 +1124,6 @@ pub fn refuse_uploads<'f>(filenames: impl IntoIterator<Item = &'f str>, kinds: &
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum IntakePolicy {
-    Ordinary,
-    Reviewed { existing: Option<Uuid> },
-}
-
 async fn dispatch_classified_uploads(
     conn: &mut PgConnection,
     household_id: Uuid,
