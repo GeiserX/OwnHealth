@@ -130,8 +130,9 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-ops/src/partition.rs",
         "lock table only {table} in access share mode",
     ),
-    // A column list from a constant (`EDGE_COLUMNS`, `NOTE_COLS`, `DIRECTIVE_COLS`, `CYCLE_COLS`): the
-    // row of its own table, none of the review order.
+    // A column list from a constant (`EDGE_COLUMNS`, `NOTE_COLS`, `DIRECTIVE_COLS`, `CYCLE_COLS`, the
+    // quarantine `COLS`): the row of its own table, none of the review order. A released mail takes its
+    // review-order place through the mail-move advisory key, not this row.
     (
         "ownhealth-core/src/family.rs",
         "select {edge_columns} from family_edge where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) for update",
@@ -163,6 +164,10 @@ const AUDITED: &[(&str, &str)] = &[
     (
         "ownhealth-core/src/private_records.rs",
         "select {cycle_cols} from cycle_entry where id = $1 for update",
+    ),
+    (
+        "ownhealth-core/src/quarantine.rs",
+        "select {cols} from quarantine_item where id = $1 for update",
     ),
     // Not a `format!` string: `'{}'` is SQL's empty array. A journal note row, none of the review order.
     (
@@ -994,9 +999,9 @@ fn locks_of_other_tables_and_lock_words_in_comments_pass() -> anyhow::Result<()>
         // a table name inside a plain string constant names no relation
         let _ = "select id from job where kind <> 'source.poll' and note = 'document for update' for update skip locked";
         let _ = "lock table only wearable_sample in access share mode";
-        // a column, a function or an alias with a guarded name is no relation
+        // a column with a guarded name is no relation
         let _ = "select j.source, j.document from job j where j.id = $1 for update";
-        let _ = "select x from generate_series(1, 3) source, job j where j.id = x for update of j";
+        let _ = "select x from generate_series(1, 3) g, job j where j.id = x for update of j";
         // a relation after the lock clause is not locked by it
         let _ = "select id from job for update skip locked";
         // a nested comment ends where its nesting closes
@@ -1340,6 +1345,8 @@ fn a_lock_in_sql_that_is_not_plain_is_refused() -> anyhow::Result<()> {
         // an alias spelled as a table of the order
         "select document.id from job document for update",
         "select r.id from (select id from job) review_item, job r for update of r",
+        // on a function too: the rule is the spelling, whatever the alias names
+        "select x from generate_series(1, 3) source, job j where j.id = x for update of j",
     ];
     let found = scan.source_locks(&literals(&probes));
     assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
