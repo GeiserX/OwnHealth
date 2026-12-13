@@ -711,10 +711,17 @@ pub fn day_coverage(
         let Some((start, end)) = interval.exact_days() else {
             continue;
         };
-        // `iter_days` stops at the last day of the calendar instead of stepping past it.
-        for day in start.max(from).iter_days().take_while(|d| *d <= end.min(to)) {
+        // Count the day, then step: at the calendar's last day there is no next one, so stop there.
+        // (`iter_days` would drop that day: it needs the next day before it yields the current one.)
+        let last = end.min(to);
+        let mut day = start.max(from);
+        while day <= last {
             if !logged.contains(&day) {
                 in_period.insert(day);
+            }
+            match day.succ_opt() {
+                Some(next) => day = next,
+                None => break,
             }
         }
     }
