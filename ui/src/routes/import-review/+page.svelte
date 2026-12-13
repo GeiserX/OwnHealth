@@ -127,7 +127,8 @@
 				listInboxes().catch((e) => (e instanceof ApiError && e.status === 403 ? { items: [] as InboxSource[] } : { items: null })),
 				linkedId ? getReviewItem(linkedId).catch(() => null) : null
 			]);
-			const linkedChange = linked?.kind === 'mcp_change' && linked.status === 'open' ? linked : null;
+			// an agent's change or proposal the link names, which may sit beyond the first queue page
+			const linkedChange = (linked?.kind === 'mcp_change' || linked?.kind === 'agent_proposal') && linked.status === 'open' ? linked : null;
 			return { slug, items: r.items, linkedChange, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
 		}, `${slug}:${linkedId ?? ''}`);
 	}
@@ -705,7 +706,7 @@
 				{#if !docProposals.length}<div class="empty">{docFailed ? t('i2_doc_failed_rows') : cgm ? t('i2_doc_cgm_rows') : t('i2_doc_done')}</div>{/if}
 			{/each}
 			{#each docProposals as p (p.item.id)}
-				<div class="prop" data-row={p.item.id}>
+				<div class="prop" data-row={p.item.id} tabindex="-1">
 					<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
 					<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
 					<AgentContext item={p.item} docName={docNameOf} />
@@ -740,7 +741,7 @@
 					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
 					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
-					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change ? -1 : undefined}>
+					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change || it.kind === 'agent_proposal' ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
 							{#if line.rows}
