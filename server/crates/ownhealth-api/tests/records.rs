@@ -3009,7 +3009,7 @@ async fn a_new_or_standalone_note_attaches_only_to_a_measurement_the_writer_can_
         a.family.user("sam"),
         profile,
         "caregiver",
-        Some(&scope_set(["read:summary", "read:labs"])),
+        Some(&scope_set(["read:summary", "read:records", "read:labs"])),
         None,
         None,
     )
