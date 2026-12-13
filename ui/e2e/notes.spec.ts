@@ -1,4 +1,5 @@
 import { expect, test as base, type Page } from '@playwright/test';
+import { selectForSession } from './selection';
 
 async function create(page: Page, url: string, data: Record<string, unknown>) {
 	const response = await page.request.post(url, { data });
@@ -13,7 +14,7 @@ const test = base.extend<{ profile: string }>({
 			slug, display_name: 'Noa Demo', role: 'guardian', relationship: 'other'
 		});
 		const profile = '/api/profiles/' + slug;
-		await page.addInitScript((slug) => localStorage.setItem('oh.profile', slug), slug);
+		await selectForSession(page, slug);
 		try {
 			await use(profile);
 		} finally {
@@ -78,7 +79,7 @@ test('a caregiver without sensitive access is told why a first narrative cannot 
 			headers, data: { code, password: 'synthetic-pass-phrase-54' }
 		});
 		expect(enrolled.status(), await enrolled.text()).toBe(200);
-		await context.addInitScript((slug) => localStorage.setItem('oh.profile', slug), slug);
+		await selectForSession(context, slug);
 		const page = await context.newPage();
 		await page.goto('/notes?lang=en');
 		const why = 'Starting this text needs access to sensitive notes, because an earlier version may hold sensitive text.';
