@@ -291,6 +291,14 @@ pub fn parse(body: &[u8]) -> Result<Parsed> {
             }
             continue;
         }
+        // one unit for every item of the metric: read once, not once per item (the unit string is the
+        // sender's, so its length is not bounded by the points it serves)
+        let table = match name {
+            "blood_pressure" => PRESSURE,
+            "blood_oxygen_saturation" => SATURATION,
+            _ => SIMPLE.iter().find(|s| s.0 == name).map_or(&[][..], |s| (s.1).2),
+        };
+        let unit = factor(table, units);
         for item in items {
             let device = device_of(item.get("source").and_then(Value::as_str));
             if name == "sleep_analysis" {
@@ -318,12 +326,7 @@ pub fn parse(body: &[u8]) -> Result<Parsed> {
                     latest,
                 );
             };
-            let table = match name {
-                "blood_pressure" => PRESSURE,
-                "blood_oxygen_saturation" => SATURATION,
-                _ => SIMPLE.iter().find(|s| s.0 == name).map_or(&[][..], |s| (s.1).2),
-            };
-            let Some(f) = factor(table, units) else {
+            let Some(f) = unit else {
                 bump(&mut out.skipped, format!("unit:{name}"));
                 continue;
             };
@@ -474,6 +477,7 @@ async fn import_push_in(
         })
         .collect();
     let w = store::write(&mut *conn, profile_id, None, samples, Conflict::Refresh).await?;
+    w.count_rejected(&mut skipped);
     let n = |x: i64| i32::try_from(x).unwrap_or(i32::MAX);
     Ok(RunOutcome {
         seen: n(w.seen),
@@ -633,6 +637,30 @@ mod tests {
         assert_eq!(p.skipped.get("metric:dietary_energy"), Some(&1));
         assert_eq!(p.skipped.get("bad_point:step_count"), Some(&1));
         assert_eq!(p.skipped.get("workouts:all"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn one_unit_serves_every_item_of_its_metric_and_each_item_is_still_judged() -> Result<()> {
+        // the unit is read once per metric (not once per item): a padded, mixed-case unit converts every
+        // item, a bad date is still a bad point, and an unknown unit skips each dated item by name
+        let padded = format!("{}Count / MIN", " ".repeat(64));
+        let body = json!({"data": {"metrics": [
+            {"name": "resting_heart_rate", "units": padded, "data": [
+                {"date": "2026-11-02 07:00:00 +0100", "qty": 52},
+                {"date": "not a date", "qty": 53},
+                {"date": "2026-11-03 07:00:00 +0100", "qty": 54}]},
+            {"name": "weight_body_mass", "units": "stone", "data": [
+                {"date": "2026-11-02 07:00:00 +0100", "qty": 11},
+                {"date": "not a date", "qty": 12},
+                {"date": "2026-11-03 07:00:00 +0100", "qty": 13}]}
+        ]}});
+        let p = parse(&serde_json::to_vec(&body)?)?;
+        let values: Vec<(&str, f64)> = p.points.iter().map(|x| (x.metric, x.v)).collect();
+        assert_eq!(values, [("hr_resting", 52.0), ("hr_resting", 54.0)]);
+        assert_eq!(p.skipped.get("bad_point:resting_heart_rate"), Some(&1));
+        assert_eq!(p.skipped.get("bad_point:weight_body_mass"), Some(&1));
+        assert_eq!(p.skipped.get("unit:weight_body_mass"), Some(&2));
         Ok(())
     }
 

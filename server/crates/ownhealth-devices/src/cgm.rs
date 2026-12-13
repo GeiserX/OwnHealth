@@ -16,6 +16,9 @@
 //! reading counts only where no higher stream covers that time, so the same minutes never count twice
 //! and two feeds one minute apart are not one 1-minute sensor. Equal times keep the higher stream's
 //! reading, then the lower value, so the summary never depends on the order rows come back in.
+//! Priority picks the readings the figures count, not the time worn: a lower reading a higher stream
+//! holds still covers its time, and the covered time is the union of every stream's spans, so adding a
+//! feed never lowers wear and overlapping feeds never pass 100%.
 
 use chrono::{DateTime, Duration, Utc};
 use ownhealth_core::error::{Error, Result};
@@ -201,13 +204,37 @@ pub type Stream = (i16, Vec<(DateTime<Utc>, f64)>);
 /// A kept reading: its time, its value, and the minutes it covers (its stream's interval that day).
 type Kept = (DateTime<Utc>, f64, f64);
 
-fn covers(k: &Kept, end: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+/// A time span `[from, to)`.
+type Span = (DateTime<Utc>, DateTime<Utc>);
+
+fn covers(k: &Kept, end: DateTime<Utc>) -> Span {
     (k.0, (k.0 + Duration::seconds((k.2 * 60.0) as i64)).min(end))
 }
 
-/// Readings of `streams` (best first) merged once, as the module docs say, and the streams that gave any.
-fn merge(streams: &[Stream], start: DateTime<Utc>, end: DateTime<Utc>) -> (Vec<Kept>, Vec<i16>) {
+/// `spans` sorted and joined where they overlap or touch: the same time, each instant once.
+fn union(mut spans: Vec<Span>) -> Vec<Span> {
+    spans.sort();
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Readings of `streams` (best first) merged once, as the module docs say; the time every stream's
+/// readings cover, the readings priority left out included; and the streams that gave any.
+///
+/// The higher streams' spans are joined once per stream ([`union`]): disjoint and in time order. A
+/// stream's readings come in time order too, so one cursor walks both. A reading is held when the first
+/// joined span that ends after it starts within half its interval; every span before the cursor ends
+/// at or before it, and every span after starts later. Each stream so costs O((n + m) log m) for its n
+/// readings and m readings kept before it, not the n × m of a scan per reading.
+fn merge(streams: &[Stream], start: DateTime<Utc>, end: DateTime<Utc>) -> (Vec<Kept>, Vec<Span>, Vec<i16>) {
     let mut kept: Vec<Kept> = Vec::new();
+    let mut worn: Vec<Span> = Vec::new();
     let mut used = Vec::new();
     for (id, readings) in streams {
         let mut own: Vec<(DateTime<Utc>, f64)> = readings
@@ -223,17 +250,28 @@ fn merge(streams: &[Stream], start: DateTime<Utc>, end: DateTime<Utc>) -> (Vec<K
         for r in &own {
             days.entry(r.0.date_naive()).or_default().push(*r);
         }
-        let higher: Vec<(DateTime<Utc>, DateTime<Utc>)> = kept.iter().map(|k| covers(k, end)).collect();
+        let higher = union(kept.iter().map(|k| covers(k, end)).collect());
+        let mut next = 0;
         let mut mine: Vec<Kept> = Vec::new();
+        let mut last_worn: Option<DateTime<Utc>> = None;
         for day in days.values() {
             // a sensor change mid-window changes the cadence: the interval is read per day
             let every = if day.len() > 2 { infer_interval(day) } else { whole };
             let half = Duration::seconds(((every * 30.0) as i64).max(REPEAT_SECONDS));
             for &(t, v) in day {
-                let held = higher.iter().any(|(a, b)| t + half > *a && t < *b);
+                while higher.get(next).is_some_and(|(_, b)| *b <= t) {
+                    next += 1;
+                }
+                let held = higher.get(next).is_some_and(|(a, _)| t + half > *a);
                 let repeat = mine.last().is_some_and(|l| t - l.0 < half);
-                if !held && !repeat {
+                let kept_here = !held && !repeat;
+                if kept_here {
                     mine.push((t, v, every));
+                }
+                // the time a held reading covers is still worn; a repeat of the last worn one adds none
+                if kept_here || last_worn.is_none_or(|w| t - w >= half) {
+                    worn.push(covers(&(t, v, every), end));
+                    last_worn = Some(t);
                 }
             }
         }
@@ -243,30 +281,17 @@ fn merge(streams: &[Stream], start: DateTime<Utc>, end: DateTime<Utc>) -> (Vec<K
         }
     }
     kept.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    (kept, used)
+    (kept, worn, used)
 }
 
 /// The summary of several streams (best first) over `[start, end)`: their readings merged once, wear
-/// as the share of the window the kept readings cover. Pure.
+/// as the share of the window any stream's readings cover. Pure.
 pub fn summarize_streams(streams: &[Stream], start: DateTime<Utc>, end: DateTime<Utc>) -> Result<CgmSummary> {
     if end <= start {
         return Err(Error::Invalid("the summary window ends before it starts".into()));
     }
-    let (kept, used) = merge(streams, start, end);
-    let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>)> = kept.iter().map(|k| covers(k, end)).collect();
-    spans.sort();
-    let (mut total, mut open) = (0i64, None::<(DateTime<Utc>, DateTime<Utc>)>);
-    for (a, b) in spans {
-        open = match open {
-            Some((oa, ob)) if a <= ob => Some((oa, ob.max(b))),
-            Some((oa, ob)) => {
-                total += (ob - oa).num_seconds();
-                Some((a, b))
-            }
-            None => Some((a, b)),
-        };
-    }
-    total += open.map_or(0, |(a, b)| (b - a).num_seconds());
+    let (kept, worn, used) = merge(streams, start, end);
+    let total: i64 = union(worn).iter().map(|(a, b)| (*b - *a).num_seconds()).sum();
     let wear = (total as f64 / (end - start).num_seconds() as f64).min(1.0);
     let readings: Vec<(DateTime<Utc>, f64)> = kept.iter().map(|k| (k.0, k.1)).collect();
     Ok(figures(&readings, start, end, wear, used))
@@ -449,6 +474,50 @@ mod tests {
         assert!((s.wear_fraction - 0.5).abs() < 0.001, "{s:?}");
         assert!(!s.valid);
         assert_eq!(s.invalid_reason.as_deref(), Some("insufficient_wear"));
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_keeps_the_time_of_readings_priority_removed() -> Result<()> {
+        // a full 15-minute feed below a 5-minute feed that misses every reading on the quarter hour:
+        // the higher reading 5 minutes after each lower one holds it, so no lower reading counts, but
+        // the time the lower feed covers was still worn
+        let lower = series(14, 15, |_| 120.0);
+        let higher: Vec<_> = series(14, 5, |_| 110.0)
+            .into_iter()
+            .filter(|(t, _)| (*t - at(0)).num_minutes() % 15 != 0)
+            .collect();
+        let alone = summarize_streams(&[(2, lower.clone())], at(0), at(14 * 1440))?;
+        assert_eq!(alone.wear_fraction, 1.0, "{alone:?}");
+        let s = summarize_streams(&[(1, higher), (2, lower)], at(0), at(14 * 1440))?;
+        assert_eq!(s.wear_fraction, 1.0, "{s:?}");
+        assert!(s.valid, "{s:?}");
+        // the figures still come from the readings priority kept
+        assert_eq!((s.sources.as_slice(), s.mean_mg_dl), (&[1][..], Some(110.0)));
+        assert_eq!(s.readings, 14 * 1440 / 15 * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lower_reading_counts_only_where_no_higher_reading_covers_it() -> Result<()> {
+        // pins the priority rule the merge keeps: the higher feed every 5 minutes on days 0-6 and 10-13,
+        // the lower feed every 5 minutes 1 minute later on every day, so the lower one fills days 7-9
+        // only, and its first reading after each higher run starts one interval after the last higher one
+        let higher: Vec<_> = series(14, 5, |_| 100.0)
+            .into_iter()
+            .filter(|(t, _)| !(7..10).contains(&(*t - at(0)).num_days()))
+            .collect();
+        let lower: Vec<_> = series(14, 5, |_| 200.0)
+            .into_iter()
+            .map(|(t, v)| (t + Duration::minutes(1), v))
+            .collect();
+        let s = summarize_streams(&[(1, higher), (2, lower)], at(0), at(14 * 1440))?;
+        assert_eq!(s.sources, [1, 2]);
+        // 11 days of the higher feed, and the lower feed's readings from 00:01 on day 7 to 23:56 on day 9
+        assert_eq!(s.readings, 11 * 288 + 3 * 288);
+        assert_eq!(s.very_high_pct, Some(0.0));
+        assert_eq!(s.high_pct, Some(round1(100.0 * (3 * 288) as f64 / (14 * 288) as f64)));
+        assert_eq!(s.wear_fraction, 1.0);
         Ok(())
     }
 }
