@@ -79,7 +79,8 @@ Every tool returns `structuredContent` plus a text block with the same facts, on
 - **Missing is said out loud.** `not_assessed`, `never_measured`, `stale` and `withheld` say what the answer leaves out and why. An empty answer never means "normal".
 - **Vendor terms.** Some wearable vendors' terms bar AI use of their data, so no tool reads it. `search_observations` and `get_trend` count the days they left out in `withheld.vendor_terms` and add one line to `limitations`. The key is absent when nothing was left out, and no answer names the vendor.
 - **Budgets.** About 4k tokens by default, 15k at most. A longer answer sets `budget.truncated` and returns a `next_cursor`; pass it back as `cursor`.
-- **`as_of`.** `get_health_status`, `search_observations`, `get_trend`, `get_genome_findings` and `check_drug` take `as_of` (a date or datetime) and answer with what the store knew then. `lookup_variant` and `get_source` do not.
+- **`as_of`.** `get_health_status`, `search_observations`, `get_trend`, `get_genome_findings` and `check_drug` take `as_of` (a date or datetime) and answer with what the store knew then. `lookup_variant` and `get_source` do not. A window never reaches past the `as_of` day: a `to` after it is cut back to it. `search_observations`, `get_trend` and `get_genome_findings` apply a datetime exactly. `get_health_status` and `check_drug` read whole days, and say so in `limitations` when `as_of` names a time. Wearable days keep no earlier versions: a later import can change a day an earlier `as_of` shows, and the answer says so.
+- **Days.** A result's `date` is its local clinical day: a reading at 00:30 in UTC+2 is that day's, not the UTC day before. `from`, `to` and `window` select by that day, both ends included, and a `P<n>M` or `P<n>Y` window goes back by calendar months (`P3Y` before 31 March 2026 starts on 31 March 2023).
 
 ## Tools
 
