@@ -31,6 +31,7 @@ use ownhealth_core::demo::Family;
 use ownhealth_core::family::{self, Member, ancestors, intake, resolve, shared};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
+use ownhealth_core::testing::OpensEverySource;
 use ownhealth_ingest_structured::fhir::import_fhir;
 use ownhealth_ingest_structured::retract::{lock_export_of, retract_document_facts};
 use serde_json::{Value, json};
@@ -1478,17 +1479,29 @@ async fn a_note_drops_a_relative_whose_last_file_left() -> R {
         lang: None,
         attach_to: None,
         visit_id: None,
+        appointment_id: None,
         relative_ids,
         effective_at: None,
         sensitivity: Vec::new(),
         quotes: Vec::new(),
+        sources: Vec::new(),
     };
     let src = SrcRef::New(SrcIn::manual(Some(fam.user("alex"))));
-    let written = add_note(&mut tx, &env.blobs, &perm, &note(vec![relative]), &src, None, false).await?;
+    let written = add_note(
+        &mut tx,
+        &env.blobs,
+        &perm,
+        &OpensEverySource,
+        &note(vec![relative]),
+        &src,
+        None,
+        false,
+    )
+    .await?;
     assert_eq!(written.note.relative_ids, [relative]);
 
     retract_document_facts(&mut tx, doc, "synthetic withdrawal").await?;
-    let read = get_note(&mut tx, &perm, written.note.id, false)
+    let read = get_note(&mut tx, &perm, &OpensEverySource, written.note.id, false)
         .await?
         .expect("the note");
     assert!(read.note.relative_ids.is_empty(), "{:?}", read.note.relative_ids);
@@ -1496,13 +1509,24 @@ async fn a_note_drops_a_relative_whose_last_file_left() -> R {
         &mut tx,
         &env.blobs,
         &perm,
+        &OpensEverySource,
         &note(vec![Uuid::new_v4()]),
         &src,
         None,
         false,
     )
     .await;
-    let dormant = add_note(&mut tx, &env.blobs, &perm, &note(vec![relative]), &src, None, false).await;
+    let dormant = add_note(
+        &mut tx,
+        &env.blobs,
+        &perm,
+        &OpensEverySource,
+        &note(vec![relative]),
+        &src,
+        None,
+        false,
+    )
+    .await;
     assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
     assert_eq!(
         dormant.as_ref().map_err(ToString::to_string).err(),
