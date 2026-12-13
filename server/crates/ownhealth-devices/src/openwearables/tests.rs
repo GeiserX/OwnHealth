@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use chrono::{Duration, Utc};
+use chrono::{Duration, SubsecRound, Utc};
 use ownhealth_core::{Runtime, demo::create_rivera_family, ids::token_hex, testing::TestDb};
 use serde_json::{Value, json};
 use std::{
@@ -1221,8 +1221,10 @@ async fn overlapping_failed_re_reads_keep_their_day_owed_past_the_hole_limit() -
         fake.scores.clear();
     }
     poll(&env.ctx, &env.base, id).await?;
-    // Every read that starts before `m` fails from now on, while the newer days read.
-    let m = env.mark(id, "polar").await?.expect("Polar's cursor") - Duration::days(1);
+    // Every read that starts before `m` fails from now on, while the newer days read. `m` goes into the
+    // cursor through Postgres, which keeps microseconds: a finer `m` would read back before itself, and
+    // the read of the day at the mark would fail too.
+    let m = (env.mark(id, "polar").await?.expect("Polar's cursor") - Duration::days(1)).trunc_subsecs(6);
     env.fake().fail_before = Some(m);
     let set_mark = "update source set cursor = jsonb_set(cursor, '{providers,polar}', to_jsonb($2::timestamptz)) \
                     where id = $1";
