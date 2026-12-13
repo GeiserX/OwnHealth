@@ -880,7 +880,7 @@ export const it: Table = {
 	i2_egress_none: "Nessun token attivo, quindi non può uscire nulla.",
 	i2_egress_facts: "di {max} dati · {mb} di {maxmb} MB",
 	i2_egress_lookups: "di {max} ricerche di varianti",
-	i2_egress_note: "Limite di 60 chiamate/min, picco di 20. Le risposte sono di ~4k token per impostazione predefinita, 15k al massimo. I valori predefiniti si modificano per token.",
+	i2_egress_note: "Limite di 60 chiamate/min, picco di 20. Le risposte sono di ~4k token per impostazione predefinita, 15k al massimo. I limiti si azzerano a mezzanotte nel fuso orario di questa installazione.",
 	i2_tools: "Gli strumenti",
 	i2_tools_d: "tools/list è filtrato per permesso",
 	i2_tools_note: "Nessuno strumento può condividere, esportare o inviare dati all'esterno. Ogni scrittura finisce nella coda di revisione.",

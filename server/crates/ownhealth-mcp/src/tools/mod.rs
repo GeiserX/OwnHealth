@@ -578,7 +578,7 @@ pub async fn db_now(conn: &mut PgConnection) -> ToolResult<DateTime<FixedOffset>
     Ok(now.fixed_offset())
 }
 
-/// What this token can reach on at least one of its profiles; tools/list is filtered by it.
+/// What this token can reach on at least one of its profiles. Tool discovery checks each separately.
 pub async fn union_scopes(conn: &mut PgConnection, principal: &Principal) -> Result<Scopes, Error> {
     let mut out = Scopes::new();
     for perm in access::accessible_profiles(conn, principal).await? {
@@ -1062,15 +1062,14 @@ async fn run(
     egress: &Egress,
 ) -> ToolResult<Sealed> {
     let v2 = spec.is_v2();
-    if v2 && !spec.profile_bound {
+    if !v2 || !spec.profile_bound {
         let profiles = access::accessible_profiles(&mut *conn, principal).await?;
-        if !v2_contract::can_discover(spec, &profiles, &Scopes::new()) {
-            return Err(spec_scope_missing(spec, None).into());
-        }
-    } else if !v2 {
-        let held = union_scopes(&mut *conn, principal).await?;
-        if !spec.visible(&held) {
-            return Err(spec_scope_missing(spec, Some(&held)).into());
+        if !v2_contract::can_discover(spec, &profiles) {
+            // Use the union only to explain missing scopes. Split grants still fail the
+            // per-profile check above, even if the union would satisfy the tool.
+            let held: Scopes = profiles.into_iter().flat_map(|p| p.scopes).collect();
+            let partial = (!v2 && !spec.visible(&held)).then_some(&held);
+            return Err(spec_scope_missing(spec, partial).into());
         }
     }
     validate_args(spec, args)?;
@@ -1258,8 +1257,9 @@ async fn run(
         return Err(ToolError::fix(
             "egress_budget_exhausted",
             "This token's daily budget is used up.",
-            "It resets at 00:00 in the install's timezone; a person can raise it in Settings.",
+            "It resets at 00:00 in the install's timezone, on resets_on. Until then ask for less: a lower limit or narrower filters.",
         )
+        .with("resets_on", json!(day.succ_opt().unwrap_or(day).to_string()))
         .with("facts_today", json!(usage.facts))
         .with("bytes_today", json!(usage.bytes))
         .into());

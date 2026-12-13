@@ -880,7 +880,7 @@ export const ca: Table = {
 	i2_egress_none: "No hi ha tokens actius, així que no pot sortir res.",
 	i2_egress_facts: "de {max} dades · {mb} de {maxmb} MB",
 	i2_egress_lookups: "de {max} cerques de variants",
-	i2_egress_note: "Límit de 60 crides/min, ràfega de 20. Les respostes voregen els 4k tokens, 15k com a màxim. Els valors s'ajusten per token.",
+	i2_egress_note: "Límit de 60 crides/min, ràfega de 20. Les respostes voregen els 4k tokens, 15k com a màxim. Els límits es reinicien a mitjanit a la zona horària d'aquesta instal·lació.",
 	i2_tools: "Les eines",
 	i2_tools_d: "tools/list es filtra per permís",
 	i2_tools_note: "Cap eina no pot compartir, exportar ni enviar dades fora. Tota escriptura acaba a la cua de revisió.",

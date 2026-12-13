@@ -185,7 +185,7 @@
   {
     "name": "get_timeline",
     "title": "Dated history",
-    "description": "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, visits, imaging studies and documents (lab report files included), each with its source citation and the handle of the record behind it. Events are derived views: read or correct the record by its handle.",
+    "description": "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, visits, imaging studies and documents (lab report files included), each with its source citation and the handle of the record behind it. Events are derived views: read or correct the record by its handle. Vitals and wearable data are not events here: read them with search_observations or get_wearables.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -422,6 +422,21 @@
         "from",
         "to"
       ],
+      "if": {
+        "properties": {
+          "view": {
+            "const": "series"
+          }
+        },
+        "required": [
+          "view"
+        ]
+      },
+      "then": {
+        "required": [
+          "metric"
+        ]
+      },
       "properties": {
         "limit": {
           "type": "integer",
@@ -447,9 +462,25 @@
           "default": "summary"
         },
         "metric": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "enum": [
+            "steps",
+            "hr",
+            "hr_resting",
+            "hrv_sdnn",
+            "hrv_rmssd",
+            "vo2max",
+            "spo2",
+            "resp_rate",
+            "weight",
+            "bp_systolic",
+            "bp_diastolic",
+            "active_energy",
+            "distance",
+            "sleep_asleep",
+            "sleep_in_bed",
+            "glucose_cgm"
+          ],
+          "description": "Required when view is series; omitted in summary: every metric."
         },
         "from": {
           "type": "string",
@@ -2614,6 +2645,156 @@
                 "required": [
                   "name",
                   "decision"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "condition"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "medication"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "allergy"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "substance"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "immunization"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "vaccine"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "procedure"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "visit"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "period_start"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "observation"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "name",
+                  "value",
+                  "timing",
+                  "category"
                 ]
               }
             }

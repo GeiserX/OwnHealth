@@ -319,7 +319,7 @@ Input: `profile`, `state` (`unparsed`, `needs_review` or `any`), `cursor`. Scope
 
 One page of a document, so the agent can read the values no parser extracted. `words` holds the page's words as lines, each line led by its box (`x0 top x1 bottom`, PDF points from the top-left corner), all in one `untrusted_text` block whose origin is `pdf_text_layer` or `ocr`. Words hidden on the printed page (white on white, off the page) are left out and counted in `limitations`. With `include: ["image"]` the answer also carries the page as a PNG image block (150 dpi, at most 1600 px a side), only for a token in `full` identity mode, because pixels cannot be redacted.
 
-A page belongs to its document, whose header names the issuer, so it first needs the scope of the document itself: `read:labs` for a lab report, `read:records` for a document with no type. The same rule applies to the page text of `get_source` and to grounding a `propose` on a page. A page that is still waiting for extraction may hold anything, so it also needs every read category, the agents genome switch and an adult profile; otherwise it is refused with `page_withheld`, as is a page of a sensitive document without `read:sensitive`. A document on a profile the token cannot read answers `unknown`. 300 pages a day per token (`page_cap`, changeable per token). The image does not count against the daily byte budget; the page cap does that job.
+A page belongs to its document, whose header names the issuer, so it first needs the scope of the document itself: `read:labs` for a lab report, `read:records` for a document with no type. The same rule applies to the page text of `get_source` and to grounding a `propose` on a page. A page that is still waiting for extraction may hold anything, so it also needs every read category, the agents genome switch and an adult profile; otherwise it is refused with `page_withheld`, as is a page of a sensitive document without `read:sensitive`. A document on a profile the token cannot read answers `unknown`. 300 pages a day per token (`page_cap`). The image does not count against the daily byte budget; the page cap does that job.
 
 Input: `doc_id`, `page`, `include` (`words`, `image`; default `words`). Scopes: `read:documents_text` and `write:propose`.
 
@@ -376,7 +376,7 @@ A refused call is a tool error (`isError: true`) with a `code`, a one-line `mess
 | `page_withheld` | The page is withheld from this token: the token lacks the document's own scope, the document is sensitive, or the page is still waiting for extraction and the token cannot fully read it |
 | `unknown` | No document or source with that id is available to this token |
 
-Limits reset at midnight in the install's timezone and can be changed per token in the app.
+Limits reset at midnight in the install's timezone; the error's `resets_on` names that day. No setting raises them. Until then, ask for less (a lower `limit`, narrower filters), or ask the person to read the page in Import & review in the app.
 
 ## Resources and prompts
 

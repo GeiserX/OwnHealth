@@ -880,7 +880,7 @@ export const de: Table = {
 	i2_egress_none: "Kein aktives Token, also kann nichts hinausgehen.",
 	i2_egress_facts: "von {max} Fakten · {mb} von {maxmb} MB",
 	i2_egress_lookups: "von {max} Variantenabfragen",
-	i2_egress_note: "Ratenlimit 60 Aufrufe/min, Burst 20. Antworten haben standardmäßig ~4k Tokens, höchstens 15k. Die Standards lassen sich pro Token ändern.",
+	i2_egress_note: "Ratenlimit 60 Aufrufe/min, Burst 20. Antworten haben standardmäßig ~4k Tokens, höchstens 15k. Die Limits werden um Mitternacht in der Zeitzone dieser Installation zurückgesetzt.",
 	i2_tools: "Die Werkzeuge",
 	i2_tools_d: "tools/list wird nach Berechtigung gefiltert",
 	i2_tools_note: "Kein Werkzeug kann Daten teilen, exportieren oder nach außen senden. Jedes Schreiben landet in der Prüfwarteschlange.",
