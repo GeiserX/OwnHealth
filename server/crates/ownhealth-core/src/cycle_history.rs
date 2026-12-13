@@ -178,12 +178,12 @@ pub fn validate_interval(input: &CycleIntervalIn) -> Result<ValidInterval> {
     match start_precision.as_str() {
         "month" if input.start_on.day() != 1 => {
             return Err(Error::Invalid(
-                "start_on must be the first day of its month when start_precision is 'month'.".into(),
+                "With start_precision 'month', start_on is the first day of its month.".into(),
             ));
         }
         "year" if (input.start_on.month(), input.start_on.day()) != (1, 1) => {
             return Err(Error::Invalid(
-                "start_on must be 1 January when start_precision is 'year'.".into(),
+                "With start_precision 'year', start_on is 1 January.".into(),
             ));
         }
         _ => {}
@@ -200,12 +200,12 @@ pub fn validate_interval(input: &CycleIntervalIn) -> Result<ValidInterval> {
             match precision.as_str() {
                 "month" if !last_day_of_month(end) => {
                     return Err(Error::Invalid(
-                        "end_on must be the last day of its month when end_precision is 'month'.".into(),
+                        "With end_precision 'month', end_on is the last day of its month.".into(),
                     ));
                 }
                 "year" if (end.month(), end.day()) != (12, 31) => {
                     return Err(Error::Invalid(
-                        "end_on must be 31 December when end_precision is 'year'.".into(),
+                        "With end_precision 'year', end_on is 31 December.".into(),
                     ));
                 }
                 _ => {}
@@ -215,11 +215,11 @@ pub fn validate_interval(input: &CycleIntervalIn) -> Result<ValidInterval> {
     };
     if let Some(end) = input.end_on {
         if end < input.start_on {
-            return Err(Error::Invalid("end_on must be on or after start_on.".into()));
+            return Err(Error::Invalid("end_on is before start_on; a period ends on or after the day it starts.".into()));
         }
         if (end - input.start_on).num_days() + 1 > INTERVAL_MAX_DAYS {
             return Err(Error::Invalid(format!(
-                "A period can last at most {INTERVAL_MAX_DAYS} days; check end_on."
+                "A period lasts at most {INTERVAL_MAX_DAYS} days, and end_on is further from start_on than that."
             )));
         }
     }
