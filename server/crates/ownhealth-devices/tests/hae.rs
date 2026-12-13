@@ -565,12 +565,17 @@ async fn a_push_that_fails_after_its_prune_keeps_the_pruned_files() -> R {
          raise exception 'injected after prune: % expired rows, % removals', \
          (select count(*) from source_item where source_id = '{source}' and blob_sha256 = decode('{old_sha}', 'hex')), \
          (select count(*) from job where kind = '{kind}' and payload->>'blob' = '{old_sha}'); \
-         end $f$; \
-         create trigger fail_after_prune before insert on wearable_sample \
-         for each statement execute function fail_after_prune()",
+         end $f$",
         source = source.id,
         kind = ownhealth_core::blobs::REMOVE_UPLOAD_JOB,
     )))
+    .execute(&env.db.pool)
+    .await?;
+    // one statement per query: a prepared statement takes no second command
+    sqlx::query(
+        "create trigger fail_after_prune before insert on wearable_sample \
+         for each statement execute function fail_after_prune()",
+    )
     .execute(&env.db.pool)
     .await?;
     // a bare connection: the push is a transaction of its own
