@@ -521,7 +521,10 @@ fn row_samples(kind: GarminMember, row: &Value, latest: DateTime<Utc>, samples: 
     };
     match kind {
         GarminMember::Daily => {
-            push("steps", None, number(row, &["totalSteps"]), 0.0, 200_000.0);
+            // a finished day's total spans its day, so that day counts as fully covered; today's total
+            // is still open and keeps no end
+            let day_end = t.checked_add_signed(Duration::days(1)).filter(|e| *e <= Utc::now());
+            push("steps", day_end, number(row, &["totalSteps"]), 0.0, 200_000.0);
             push(
                 "hr_resting",
                 None,
@@ -807,7 +810,18 @@ async fn write(
         for reading in &mut readings {
             reading.source = source;
         }
-        written.add(store::insert(&mut *conn, profile, Some(doc), readings, Conflict::Keep, &mut touched).await?);
+        // the first export keeps a sample, but a finished day total closes one first imported open
+        written.add(
+            store::insert(
+                &mut *conn,
+                profile,
+                Some(doc),
+                readings,
+                Conflict::KeepOrClose,
+                &mut touched,
+            )
+            .await?,
+        );
     }
     store::rebuild(&mut *conn, profile, touched).await?;
     sqlx::query(
