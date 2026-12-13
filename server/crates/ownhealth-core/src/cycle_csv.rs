@@ -773,10 +773,6 @@ pub struct PlannedRow {
     pub ignored: Vec<&'static str>,
 }
 
-fn is_zero(n: &usize) -> bool {
-    *n == 0
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct PlanCounts {
     pub days: usize,
