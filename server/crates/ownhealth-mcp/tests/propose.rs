@@ -279,6 +279,62 @@ async fn a_document_id_opens_and_grounds_only_in_full_identity_mode() -> R {
 }
 
 #[tokio::test]
+async fn a_dated_handle_is_no_date_oracle_in_minimal_mode() -> R {
+    let w = world().await?;
+    let day: String =
+        sqlx::query_scalar("select to_char(collected_at at time zone 'UTC', 'YYYY-MM-DD') from document where id = $1")
+            .bind(w.doc_id)
+            .fetch_one(&w.db.pool)
+            .await?;
+    let hex = &w.doc_id.simple().to_string()[..8];
+    let (right, wrong, redacted) = (
+        format!("doc_{day}_{hex}"),
+        format!("doc_2001-01-01_{hex}"),
+        format!("doc_redacted_{hex}"),
+    );
+    let page = |id: &str| json!({"doc_id": id, "page": 1});
+    let rows = |profile: &str, id: &str| {
+        json!({"profile": profile, "request_id": Uuid::new_v4(), "kind": "observations", "payload": {
+            "doc_id": id, "rows": [
+                {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
+            ]
+        }})
+    };
+    let token_for = |mode: &'static str| {
+        w.token(Tok {
+            identity_mode: mode,
+            ..Tok::default()
+        })
+    };
+    // pseudonymous mode shows the day, so the day still tells two documents apart there
+    let token = token_for("pseudonymous").await?;
+    let c = w.connect(&token).await?;
+    assert!(!c.call_tool("get_document_page", page(&right)).await?.is_error);
+    assert_eq!(
+        c.call_tool("get_document_page", page(&wrong)).await?.err()["code"],
+        "unknown"
+    );
+    // minimal mode hands out only the redacted form: a guessed day must not tell right from wrong
+    let token = token_for("minimal").await?;
+    let alex = w.handle(&token, "alex").await?;
+    let c = w.connect(&token).await?;
+    let opened = c.call_tool("get_document_page", page(&redacted)).await?;
+    assert!(!opened.is_error, "{}", opened.raw);
+    for handle in [&right, &wrong] {
+        let other = c.call_tool("get_document_page", page(handle)).await?;
+        assert!(!other.is_error, "{handle}: {}", other.raw);
+        assert_eq!(other.ok()["data"], opened.ok()["data"], "{handle}");
+    }
+    let grounded = c.call_tool("propose", rows(&alex, &redacted)).await?.ok();
+    assert_eq!(grounded["data"]["rows"][0]["grounded"], true, "{grounded}");
+    for handle in [&right, &wrong] {
+        let other = c.call_tool("propose", rows(&alex, handle)).await?.ok();
+        assert_eq!(other["data"]["rows"][0]["grounded"], true, "{handle}: {other}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn note_medication_and_finding_status() -> R {
     let w = world().await?;
     let before = counts(&w, w.pid("alex")).await?;

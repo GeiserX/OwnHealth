@@ -1,8 +1,9 @@
 //! One document reference for every tool that takes one (get_document_page, propose, a medication
-//! label in propose_change). Each accepts every form another answer hands out: the catalogue's
-//! `doc_<day|undated|redacted>_<8 hex>`, a record's `record_document_<digest>` (minimal and pseudonymous
-//! modes), and (full identity mode only) a document id. A reference names a document only when exactly one active
-//! document matches; the caller then applies its own visibility rules.
+//! label and family evidence in propose_change). Each accepts every form another answer hands out: the
+//! catalogue's `doc_<day|undated|redacted>_<8 hex>`, a record's `record_document_<digest>` (minimal and
+//! pseudonymous modes), and (full identity mode only) a document id. Minimal mode ignores a handle's
+//! day. A reference names a document only when exactly one active document matches; the caller then
+//! applies its own visibility rules.
 
 use std::sync::LazyLock;
 
@@ -74,6 +75,13 @@ pub(crate) async fn candidates(
     if matches!(wanted, Wanted::Id(_)) && principal.identity_mode != "full" {
         return Ok(Vec::new());
     }
+    // minimal mode never shows a collection day (`doc_redacted_<hex>`), so it reads a dated handle as
+    // the redacted one: a guessed day must not ground where a wrong one does not, and a handle another
+    // mode showed still opens
+    let wanted = match wanted {
+        Wanted::Catalogue { hex, .. } if principal.identity_mode == "minimal" => Wanted::Catalogue { day: None, hex },
+        other => other,
+    };
     let (profile, household) = match within {
         Within::Profile(p) => (Some(p), None),
         Within::Household(h) => (None, Some(h)),
