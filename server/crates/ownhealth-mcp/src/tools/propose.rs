@@ -636,7 +636,8 @@ fn separator_ambiguity(value: &Scalar, unit: Option<&str>) -> Option<String> {
 }
 
 /// How the row will be stored, shown beside what the agent copied: comparator, number or code, unit.
-/// Free text is stored as printed, so it reads as null here.
+/// Free text is stored as printed, so it reads as null here. The unit comes from the agent's text
+/// (a UCUM annotation such as `{any words}` is kept as written), so the reading goes out wrapped.
 fn read_as(o: &ObservationIn) -> Value {
     let what = match (&o.value_num, &o.value_code) {
         (Some(n), _) => format!("{}{}", o.value_cmp.as_deref().unwrap_or(""), n.normalize()),
@@ -645,8 +646,8 @@ fn read_as(o: &ObservationIn) -> Value {
         _ => return Value::Null,
     };
     match o.unit_ucum.as_deref().filter(|u| !u.is_empty()) {
-        Some(unit) if o.value_num.is_some() => json!(format!("{what} {unit}")),
-        _ => json!(what),
+        Some(unit) if o.value_num.is_some() => wrap(Some(&format!("{what} {unit}"))),
+        _ => wrap(Some(&what)),
     }
 }
 

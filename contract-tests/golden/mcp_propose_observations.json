@@ -29,7 +29,11 @@
           "text": "string",
           "trust": "=untrusted_text"
         },
-        "read_as": "string",
+        "read_as": {
+          "origin": "=agent_note",
+          "text": "string",
+          "trust": "=untrusted_text"
+        },
         "unit": {
           "origin": "=agent_note",
           "text": "string",

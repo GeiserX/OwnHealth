@@ -954,3 +954,30 @@ async fn a_row_with_a_printed_flag_is_queued() -> R {
     assert!(e["message"].as_str().unwrap_or_default().contains("flags"), "{e}");
     Ok(())
 }
+
+/// A unit's UCUM annotation (`{…}`) is the agent's own text: the stored reading goes back wrapped.
+#[tokio::test]
+async fn a_unit_annotation_comes_back_as_untrusted_text() -> R {
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let queued = c
+        .call_tool(
+            "propose",
+            json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": w.doc_id, "rows": [
+                {"name": "Colesterol LDL", "value": "1", "unit": "{synthetic_instruction_text}",
+                 "date": "2026-09-14", "page": 1}
+            ]}}),
+        )
+        .await?
+        .ok();
+    let read_as = &queued["data"]["rows"][0]["read_as"];
+    assert_eq!(read_as["trust"], "untrusted_text", "{queued}");
+    assert_eq!(read_as["origin"], "agent_note", "{queued}");
+    assert!(
+        read_as["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("{synthetic_instruction_text}")),
+        "{queued}"
+    );
+    Ok(())
+}

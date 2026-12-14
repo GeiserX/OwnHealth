@@ -904,7 +904,7 @@ async fn a_count_is_read_with_the_report_separators_not_the_token_language() -> 
             "{lang}: {it}"
         );
         assert!(
-            shown["data"]["rows"][0]["read_as"]
+            shown["data"]["rows"][0]["read_as"]["text"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("6800 ")),
             "{lang}: {shown}"
