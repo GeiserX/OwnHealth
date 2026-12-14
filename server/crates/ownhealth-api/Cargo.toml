@@ -54,6 +54,8 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"]
 proc-macro2 = "1"
 regex.workspace = true
 rxing.workspace = true
+# lowers the open-file limit of the batch upload test (`tests/imports_open_files.rs`)
+rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
 # hashes the zips the imaging import tests upload
 sha2.workspace = true

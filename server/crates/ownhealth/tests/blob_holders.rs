@@ -385,10 +385,11 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
     writer
         .join()
         .map_err(|_| anyhow::anyhow!("the pipe writer panicked"))??;
-    // the hold runs once the landing's transaction is gone
+    // the hold runs once the landing's transaction is gone. Watch for the whole window, never stopping
+    // at a moment the file is missing: a landing left running on its own thread publishes it later
     let mut ran_after = 0;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while f.blobs.exists(owner, &sha) && std::time::Instant::now() < deadline {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         ran_after += run_removals(&f).await?;
     }
