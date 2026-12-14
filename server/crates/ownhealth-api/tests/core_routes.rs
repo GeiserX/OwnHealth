@@ -96,7 +96,8 @@ async fn test_me_profiles_and_roles() -> R {
             "unit_pref",
             "genome_sensitive_ui",
             "scopes",
-            "break_glass"
+            "break_glass",
+            "archive_intake"
         ]
     );
     let scopes = me["profiles"][0]["scopes"].as_array().cloned().unwrap_or_default();
