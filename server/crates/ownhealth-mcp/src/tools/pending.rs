@@ -94,12 +94,12 @@ rows as (
     filter (where coalesce(payload->>'page_no', payload->'src'->>'page_no') ~ '^[0-9]+$') as pages
   from review_item where profile_id = $1 and kind = 'candidate_row' and status = 'open' group by document_id),
 listed as (
-  select d.*, coalesce((select min(s.received_at) from document_source s where s.document_id = d.id), d.created_at) as sort_at
+  select d.id, coalesce((select min(s.received_at) from document_source s where s.document_id = d.id), d.created_at) as sort_at
   from document d
   where d.profile_id = $1 and d.status = 'active'
     and ((($2 in ('unparsed', 'any')) and (exists (select 1 from pend p where p.document_id = d.id) or d.ocr_state = 'failed'))
       or (($2 in ('needs_review', 'any')) and exists (select 1 from rows r where r.document_id = d.id))))
-select d.id, d.collected_at, d.doc_type, d.mime, d.pages, d.ocr_state, d.provider_name, d.sort_at,
+select d.id, d.collected_at, d.doc_type, d.mime, d.pages, d.ocr_state, d.provider_name, l.sort_at,
   (select p.whole from pend p where p.document_id = d.id),
   coalesce((select p.pages from pend p where p.document_id = d.id), '{{}}'),
   coalesce((select r.pages from rows r where r.document_id = d.id), '{{}}'),
@@ -107,9 +107,9 @@ select d.id, d.collected_at, d.doc_type, d.mime, d.pages, d.ocr_state, d.provide
   exists (select 1 from pend p where p.document_id = d.id) or d.ocr_state = 'failed',
   exists (select 1 from rows r where r.document_id = d.id),
   coalesce(d.flags ? 'cgm_csv', false)
-from listed d
-where $3::timestamptz is null or (d.sort_at, d.id) > ($3, $4::uuid)
-order by d.sort_at, d.id
+from listed l join document d on d.id = l.id
+where $3::timestamptz is null or (l.sort_at, l.id) > ($3, $4::uuid)
+order by l.sort_at, l.id
 limit $5"
     )
 }
