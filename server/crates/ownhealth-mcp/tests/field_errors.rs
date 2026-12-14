@@ -58,7 +58,7 @@ async fn a_new_record_without_a_field_it_needs_is_refused_by_name() -> R {
     ];
     for (kind, fields, needed) in complete {
         let mut without = fields.clone();
-        without.as_object_mut().map(|f| f.remove(needed));
+        without.as_object_mut().map(|f| f.shift_remove(needed));
         let e = c.call("propose_change", add(kind, without)).await?.err();
         names(&e, needed);
         let ok = c.call("propose_change", add(kind, fields)).await?;
