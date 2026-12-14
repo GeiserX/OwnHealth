@@ -311,7 +311,9 @@ async fn a_family_member_takes_a_document_id_only_in_full_identity_mode() -> R {
                "fields": {"relationship": "MTH", "attach_document_ids": [id]}})
     };
     let full = w.connect(&token(&w, Tok::default()).await?).await?;
-    let r = full.call("propose_change", attach("alex", w.doc_id.to_string())).await?;
+    let r = full
+        .call("propose_change", attach("alex", w.doc_id.to_string()))
+        .await?;
     assert!(!r.is_error, "{}", r.raw);
     // the other modes never hand out a document id, so one must not tell an existing document from a missing one
     for mode in ["pseudonymous", "minimal"] {
@@ -325,8 +327,14 @@ async fn a_family_member_takes_a_document_id_only_in_full_identity_mode() -> R {
         .await?;
         let alex = w.handle(&t, "alex").await?;
         let cl = w.connect(&t).await?;
-        let existing = cl.call("propose_change", attach(&alex, w.doc_id.to_string())).await?.err();
-        let missing = cl.call("propose_change", attach(&alex, Uuid::new_v4().to_string())).await?.err();
+        let existing = cl
+            .call("propose_change", attach(&alex, w.doc_id.to_string()))
+            .await?
+            .err();
+        let missing = cl
+            .call("propose_change", attach(&alex, Uuid::new_v4().to_string()))
+            .await?
+            .err();
         assert_eq!(existing["code"], "unknown", "{mode}: {existing}");
         assert_eq!(existing, missing, "{mode}");
     }

@@ -245,7 +245,10 @@ async fn a_document_id_opens_and_grounds_only_in_full_identity_mode() -> R {
     let full = w.connect(&w.tok().await?).await?;
     let opened = full.call_tool("get_document_page", page(w.doc_id.to_string())).await?;
     assert!(!opened.is_error, "{}", opened.raw);
-    let grounded = full.call_tool("propose", rows("alex", w.doc_id.to_string())).await?.ok();
+    let grounded = full
+        .call_tool("propose", rows("alex", w.doc_id.to_string()))
+        .await?
+        .ok();
     assert_eq!(grounded["data"]["rows"][0]["grounded"], true);
     // the other modes never hand out a document id, so one must not tell an existing document from a missing one
     for mode in ["pseudonymous", "minimal"] {
@@ -257,8 +260,14 @@ async fn a_document_id_opens_and_grounds_only_in_full_identity_mode() -> R {
             .await?;
         let alex = w.handle(&token, "alex").await?;
         let c = w.connect(&token).await?;
-        let existing = c.call_tool("get_document_page", page(w.doc_id.to_string())).await?.err();
-        let missing = c.call_tool("get_document_page", page(Uuid::new_v4().to_string())).await?.err();
+        let existing = c
+            .call_tool("get_document_page", page(w.doc_id.to_string()))
+            .await?
+            .err();
+        let missing = c
+            .call_tool("get_document_page", page(Uuid::new_v4().to_string()))
+            .await?
+            .err();
         assert_eq!(existing["code"], "unknown", "{mode}: {existing}");
         assert_eq!(existing, missing, "{mode}");
         let refused = c.call_tool("propose", rows(&alex, w.doc_id.to_string())).await?.ok();
