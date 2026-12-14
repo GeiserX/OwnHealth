@@ -334,10 +334,13 @@ fn storable(date: NaiveDate) -> bool {
     (1..=9999).contains(&date.year())
 }
 
-/// The comparator signs a printed value can lead with, longest first, and what each one means.
-const COMPARATORS: [(&str, &str); 6] = [
+/// The comparator signs a printed value can lead with, longest first, and what each one means. The
+/// normalizer reads the same spellings (`titre::normalize_comparator`).
+const COMPARATORS: [(&str, &str); 8] = [
     ("<=", "<="),
     (">=", ">="),
+    ("=<", "<="),
+    ("=>", ">="),
     ("≤", "<="),
     ("≥", ">="),
     ("<", "<"),
@@ -1416,6 +1419,13 @@ mod tests {
         }
         let at_most = saved("<=92", serde_json::json!(92), Some("<="));
         assert!(lab_value_matches(&lab("≤92", None, false), &at_most));
+        // `=<` and `=>` are one sign each, as the normalizer reads them; a sign after them is a second one.
+        assert!(lab_value_matches(&lab("=<92", None, false), &at_most));
+        let at_least = saved(">=92", serde_json::json!(92), Some(">="));
+        assert!(lab_value_matches(&lab("=> 92", Some(92), false), &at_least));
+        for value in ["=<<92", "=>>92", "=<=92"] {
+            assert!(lab(value, None, false).effective_comparator().is_err(), "{value}");
+        }
     }
 
     #[test]
