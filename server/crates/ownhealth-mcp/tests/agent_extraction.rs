@@ -378,7 +378,8 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
         .await?;
     assert_eq!(r.sc["code"], "bad_input");
 
-    // pseudonymous: words yes, pixels no
+    // pseudonymous: words yes, pixels no. This mode never sees a document id, only its handle.
+    let handle = format!("doc_undated_{}", &doc.simple().to_string()[..8]);
     let pseudo = w
         .token(Tok {
             identity_mode: "pseudonymous",
@@ -389,12 +390,19 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
     let r = cp
         .call_tool(
             "get_document_page",
-            json!({"doc_id": doc.to_string(), "page": 1, "include": ["image"]}),
+            json!({"doc_id": handle, "page": 1, "include": ["image"]}),
         )
         .await?;
     assert!(!r.is_error, "{}", r.raw);
     assert_eq!(r.sc["data"]["image"], Value::Null);
     assert_eq!(r.raw["content"].as_array().map(Vec::len), Some(1));
+    // a wordless page sends only a reader who gets pixels to the image; the others get a step they can take
+    let words = json!({"doc_id": handle, "page": 1});
+    let pseudo_advice = cp.call_tool("get_document_page", words.clone()).await?.sc["limitations"].to_string();
+    assert!(!pseudo_advice.contains("read it from the image"), "{pseudo_advice}");
+    assert!(pseudo_advice.contains("Import & review"), "{pseudo_advice}");
+    let full_advice = c.call_tool("get_document_page", words).await?.sc["limitations"].to_string();
+    assert!(full_advice.contains("read it from the image"), "{full_advice}");
 
     // another household's token, or a profile the token does not hold: unknown, as if it never existed
     let lucia = w
@@ -417,6 +425,8 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
         .call_tool("get_document_page", json!({"doc_id": doc.to_string(), "page": 1}))
         .await?;
     assert_eq!(r.sc["code"], "page_cap", "{}", r.raw);
+    let fix = r.sc["fix"].as_str().unwrap_or_default();
+    assert!(!fix.contains("Settings") && fix.contains("Import & review"), "{fix}");
     Ok(())
 }
 
@@ -534,17 +544,24 @@ async fn a_value_grounds_only_under_its_own_name_and_inside_its_own_box() -> R {
         {"name": "Leucocitos", "value": "5,8", "date": "2026-11-03", "page": 1, "bbox": leuco_row},
         {"name": "Glucosa", "value": 92, "unit": "mg/dL", "date": "2026-11-03", "page": 1, "bbox": glucosa_row},
     ]);
-    let r = c
-        .call(
-            "propose",
-            json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": doc.to_string(), "rows": rows}}),
-        )
-        .await?;
-    assert!(!r.is_error, "{}", r.raw);
-    let got: Vec<Value> = r.sc["data"]["rows"]
-        .as_array()
-        .map(|a| a.iter().map(|x| x["grounded"].clone()).collect())
-        .unwrap_or_default();
+    let mut args = json!({"profile": "alex", "kind": "observations", "request_id": Uuid::new_v4(),
+                          "payload": {"doc_id": doc.to_string(), "rows": rows}});
+    let r = c.call("propose", args.clone()).await?;
+    let mut page = r.ok();
+    let mut got = Vec::new();
+    loop {
+        assert_eq!(page["data"]["proposal_id"], r.sc["data"]["proposal_id"]);
+        let checks = page["data"]["rows"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing proposal checks"))?;
+        assert!(!checks.is_empty() && got.len() + checks.len() <= 5);
+        got.extend(checks.iter().map(|x| x["grounded"].clone()));
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        args["cursor"] = json!(cursor);
+        page = c.call("propose", args.clone()).await?.ok();
+    }
     assert_eq!(
         got,
         [json!(false), json!(false), json!(true), json!(true), json!(true)],
@@ -752,14 +769,23 @@ async fn a_row_the_page_prints_differently_is_located_but_not_grounded() -> R {
         {"name": "Ferritina", "value": "<0,5", "unit": "ng/mL", "date": "2026-11-03", "page": 1},
         {"name": "Potasio", "value": "4.1", "unit": "mmol/l", "date": "2026-11-03", "page": 1},
     ]);
-    let r = c
-        .call(
-            "propose",
-            json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": doc.to_string(), "rows": rows}}),
-        )
-        .await?;
+    let mut args = json!({"profile": "alex", "kind": "observations", "request_id": Uuid::new_v4(),
+                          "payload": {"doc_id": doc.to_string(), "rows": rows}});
+    let r = c.call("propose", args.clone()).await?;
     assert!(!r.is_error, "{}", r.raw);
-    let shown = &r.sc["data"]["rows"];
+    // the rows page by the answer's budget: read every page of the one proposal
+    let mut page = r.sc.clone();
+    let mut all = Vec::new();
+    loop {
+        assert_eq!(page["data"]["proposal_id"], r.sc["data"]["proposal_id"]);
+        all.extend(page["data"]["rows"].as_array().cloned().unwrap_or_default());
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        args["cursor"] = json!(cursor);
+        page = c.call("propose", args.clone()).await?.ok();
+    }
+    let shown = &Value::Array(all);
     assert_eq!(
         column(shown, "grounded"),
         [
