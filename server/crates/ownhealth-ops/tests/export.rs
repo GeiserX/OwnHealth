@@ -1236,8 +1236,9 @@ async fn a_document_left_out_for_a_hidden_id_leaves_its_file_and_count_out_too()
     )
     .await?;
     let member: uuid::Uuid = sqlx::query_scalar(
-        "insert into family_member (profile_id, relationship, display_name, src_id) \
-         values ($1, 'MTH', 'Synthetic mother', $2) returning id",
+        "insert into family_member (profile_id, relationship, display_name, src_id, fhir) \
+         values ($1, 'MTH', 'Synthetic mother', $2, \
+         '{\"resourceType\": \"FamilyMemberHistory\", \"status\": \"completed\"}'::jsonb) returning id",
     )
     .bind(profile_id)
     .bind(&member_src)
