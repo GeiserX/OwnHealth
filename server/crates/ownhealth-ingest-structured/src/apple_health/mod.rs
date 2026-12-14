@@ -10,6 +10,8 @@
 //! - `clinical-records/*.json` are FHIR R4 resources and go through `fhir::import_resources`.
 //! - `electrocardiograms/*.csv` are stored as documents of type `ecg`.
 //! - The birth date in `<Me>` must match the profile: a different one stops the import (wrong profile).
+//!   One day off (a time-zone shift on the phone) holds the export as a `document_identity` item
+//!   until the owner confirms it is theirs ([`confirm_birth_date`]) or discards it.
 //! - Members read whole (clinical JSON, ECG CSV) are capped in size, each and per group in total, and
 //!   the zip in member count, so a small zip that inflates to gigabytes stops the job instead of the
 //!   process.
@@ -411,6 +413,299 @@ pub(crate) async fn parse_export(blobs: &BlobStore, owner: BlobOwner, sha: &str)
         .map_err(unreadable)?
 }
 
+/// The reason code of a `document_identity` item filed for an export whose birth date is one day
+/// off the profile's.
+pub const BIRTH_DATE_REASON: &str = "birth_date_one_day";
+/// The reason that replaces [`BIRTH_DATE_REASON`] on a held export once the profile's birth date has
+/// moved two or more days from the export's: no confirmation can succeed, so the owner can only
+/// discard the export (see [`refresh_birth_date_hold`]).
+pub const BIRTH_DATE_FAR_REASON: &str = "birth_date_mismatch";
+/// The document flag a confirmation sets: `{"export": date, "profile": date}`.
+const BIRTH_DATE_FLAG: &str = "birth_date_confirmed";
+/// The refusal of a confirmation made against a profile birth date that changed while the item was
+/// open (see [`confirm_birth_date`] and [`refresh_birth_date_hold`]).
+pub const BIRTH_DATE_CHANGED: &str =
+    "the profile's birth date changed while this export waited for review: check the dates shown now and confirm again";
+
+/// How the birth date in `<Me>` compares with the profile's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BirthDateCheck {
+    Matched,
+    /// The export or the profile has no birth date: nothing to compare.
+    Missing,
+    /// One day apart: a time-zone shift on the phone, or a slip when it was typed. The owner decides.
+    OneDayOff {
+        export: NaiveDate,
+        profile: NaiveDate,
+    },
+    /// Further apart: another person's export.
+    Mismatch,
+}
+
+pub fn check_birth_date(export: Option<NaiveDate>, profile: Option<NaiveDate>) -> BirthDateCheck {
+    match (export, profile) {
+        (Some(e), Some(p)) if e == p => BirthDateCheck::Matched,
+        (Some(e), Some(p)) if (e - p).num_days().abs() == 1 => BirthDateCheck::OneDayOff { export: e, profile: p },
+        (Some(_), Some(_)) => BirthDateCheck::Mismatch,
+        _ => BirthDateCheck::Missing,
+    }
+}
+
+/// Whether the owner confirmed this very pair of dates. A later change of the profile's birth date
+/// asks again.
+fn birth_date_confirmed(flags: &Value, export: NaiveDate, profile: NaiveDate) -> bool {
+    let Some(c) = flags.get(BIRTH_DATE_FLAG) else {
+        return false;
+    };
+    c["export"].as_str() == Some(&export.to_string()) && c["profile"].as_str() == Some(&profile.to_string())
+}
+
+/// Hold the export for its owner: one open `document_identity` item that names both dates. The
+/// document stays on its profile with nothing imported until the owner confirms it or discards it.
+async fn hold_for_birth_date(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    profile_id: Uuid,
+    document_id: Uuid,
+    export: NaiveDate,
+    profile: NaiveDate,
+) -> Result<()> {
+    let open: Option<Uuid> = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'document_identity' \
+         and status = 'open' and reasons && array[$2, $3]",
+    )
+    .bind(document_id)
+    .bind(BIRTH_DATE_REASON)
+    .bind(BIRTH_DATE_FAR_REASON)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if open.is_some() {
+        return Ok(());
+    }
+    ownhealth_core::review::create_item(
+        conn,
+        &ownhealth_core::review::ReviewItemIn {
+            kind: "document_identity".into(),
+            household_id: Some(household_id),
+            profile_id: Some(profile_id),
+            payload: json!({
+                "document_id": document_id.to_string(),
+                "uploaded_to": profile_id.to_string(),
+                "suggested_profile_id": profile_id.to_string(),
+                "export_birth_date": export.to_string(),
+                "profile_birth_date": profile.to_string(),
+            }),
+            reasons: vec![BIRTH_DATE_REASON.into()],
+            document_id: Some(document_id),
+            ref_table: Some("profile".into()),
+            ref_id: Some(profile_id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Whether `item` holds an export for its birth date (see [`check_birth_date`]).
+pub fn holds_birth_date(item: &ownhealth_core::review::ReviewItem) -> bool {
+    item.kind == "document_identity"
+        && item
+            .reasons
+            .iter()
+            .any(|r| r == BIRTH_DATE_REASON || r == BIRTH_DATE_FAR_REASON)
+}
+
+/// The two birth dates a held export names: the export's (`<Me>`) and the profile's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BirthDates {
+    pub export: NaiveDate,
+    pub profile: NaiveDate,
+}
+
+impl BirthDates {
+    /// The pair the reviewer saw, from an accept's `edits.birth_dates`
+    /// (`{"export": "YYYY-MM-DD", "profile": "YYYY-MM-DD"}`). A confirmation without it is refused:
+    /// it would act on whatever the item names by the time it lands, not on what was shown.
+    pub fn seen(edits: Option<&Value>) -> Result<Self> {
+        let pair = edits.and_then(|e| e.get("birth_dates"));
+        let date = |key: &str| {
+            pair.and_then(|p| p.get(key))
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<NaiveDate>().ok())
+        };
+        match (date("export"), date("profile")) {
+            (Some(export), Some(profile)) => Ok(Self { export, profile }),
+            _ => Err(Error::Invalid(
+                "edits.birth_dates must name the two birth dates shown: {\"export\": \"YYYY-MM-DD\", \"profile\": \"YYYY-MM-DD\"}"
+                    .into(),
+            )),
+        }
+    }
+}
+
+/// What a confirmation did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Confirmation {
+    /// The pair stored on the document, which is always the pair the reviewer saw. `None` when the
+    /// profile meanwhile carries the export's date or none: nothing was left to confirm.
+    pub recorded: Option<BirthDates>,
+    /// The import queued again for the stored export.
+    pub job: Option<i64>,
+}
+
+/// The owner says the held export is theirs, having seen the dates `seen`. Records `seen` on the
+/// document, and only `seen`, then runs the same import again from the stored file. The profile's
+/// birth date does not change.
+///
+/// What the item's payload says does not matter here: a review page may show an older copy of it. The
+/// export's date is fixed by the file, and the profile's is read under the caller's lock on the profile
+/// row (the review accept locks the item's profile before the document), so it cannot change before
+/// the commit. When the profile now carries `seen.profile`, `seen` is recorded. When it carries the
+/// export's date, or none, nothing is left to confirm: nothing is recorded and the import runs. Any
+/// other date means the reviewer answered about dates that no longer hold: it writes nothing and fails
+/// with [`BIRTH_DATE_CHANGED`].
+pub async fn confirm_birth_date(
+    conn: &mut PgConnection,
+    item: &ownhealth_core::review::ReviewItem,
+    user_id: Uuid,
+    seen: BirthDates,
+) -> Result<Confirmation> {
+    let document_id = item
+        .document_id
+        .ok_or_else(|| Error::Review("this item names no export".into()))?;
+    let Ok(export) = item.payload["export_birth_date"]
+        .as_str()
+        .unwrap_or_default()
+        .parse::<NaiveDate>()
+    else {
+        return Err(Error::Review("this item names no birth dates".into()));
+    };
+    if seen.export != export {
+        return Err(Error::Review(BIRTH_DATE_CHANGED.into()));
+    }
+    // An accepted review item already holds this row FOR UPDATE through its move plan; taking it again
+    // in the same mode keeps the review lock order.
+    if !lock_document(&mut *conn, document_id, RowMode::Update).await?.taken() {
+        return Err(Error::Review("this export is no longer on a profile".into()));
+    }
+    let row: Option<(Option<Uuid>, Uuid, String)> =
+        sqlx::query_as("select profile_id, household_id, status from document where id = $1")
+            .bind(document_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((Some(profile_id), household_id, status)) = row else {
+        return Err(Error::Review("this export is no longer on a profile".into()));
+    };
+    if status != "active" || Some(profile_id) != item.profile_id {
+        return Err(Error::Review(
+            "this export was removed or moved to another profile".into(),
+        ));
+    }
+    let current: Option<NaiveDate> = sqlx::query_scalar("select birth_date from profile where id = $1")
+        .bind(profile_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let recorded = match check_birth_date(Some(export), current) {
+        BirthDateCheck::OneDayOff { profile: now, .. } if now == seen.profile => Some(seen),
+        BirthDateCheck::Matched | BirthDateCheck::Missing => None,
+        _ => return Err(Error::Review(BIRTH_DATE_CHANGED.into())),
+    };
+    if let Some(pair) = recorded {
+        sqlx::query("update document set flags = flags || jsonb_build_object($2::text, $3::jsonb) where id = $1")
+            .bind(document_id)
+            .bind(BIRTH_DATE_FLAG)
+            .bind(json!({
+                "export": pair.export.to_string(),
+                "profile": pair.profile.to_string(),
+                "by": user_id,
+                "item": item.id,
+            }))
+            .execute(&mut *conn)
+            .await?;
+    }
+    let job = crate::retract::queue_after(
+        conn,
+        "import.apple_health",
+        &format!("import.apple_health:{document_id}:{profile_id}"),
+        &json!({
+            "document_id": document_id.to_string(),
+            "profile_id": profile_id.to_string(),
+            "household_id": household_id.to_string(),
+        }),
+    )
+    .await?;
+    Ok(Confirmation { recorded, job })
+}
+
+/// The pair that accepting `item` recorded on its export, read back from the document: what an audit
+/// of the confirmation names. `None` when that accept recorded nothing (nothing was left to confirm, or
+/// the export moved to another profile instead).
+pub async fn recorded_by(
+    conn: &mut PgConnection,
+    item: &ownhealth_core::review::ReviewItem,
+) -> Result<Option<BirthDates>> {
+    let Some(document_id) = item.document_id else {
+        return Ok(None);
+    };
+    let flag = sqlx::query_scalar::<_, Option<Value>>("select flags -> $2 from document where id = $1")
+        .bind(document_id)
+        .bind(BIRTH_DATE_FLAG)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+    let me = item.id.to_string();
+    let Some(flag) = flag.filter(|f| f["item"].as_str() == Some(me.as_str())) else {
+        return Ok(None);
+    };
+    let date = |key: &str| flag[key].as_str().and_then(|s| s.parse::<NaiveDate>().ok());
+    Ok(date("export")
+        .zip(date("profile"))
+        .map(|(export, profile)| BirthDates { export, profile }))
+}
+
+/// After a confirmation refused with [`BIRTH_DATE_CHANGED`]: write the profile's current birth date
+/// on the still-open item, so the owner is asked about the dates as they are now. When the two dates
+/// are now two or more days apart, the item's reason becomes [`BIRTH_DATE_FAR_REASON`]: no
+/// confirmation of that pair can succeed, so the review page offers only discarding the export. A
+/// later refresh back to one day apart makes it confirmable again. Run it under the same profile lock
+/// as the refused confirmation. Returns whether the item changed.
+pub async fn refresh_birth_date_hold(
+    conn: &mut PgConnection,
+    item: &ownhealth_core::review::ReviewItem,
+) -> Result<bool> {
+    let Some(profile_id) = item.profile_id else {
+        return Ok(false);
+    };
+    let current: Option<Option<NaiveDate>> = sqlx::query_scalar("select birth_date from profile where id = $1")
+        .bind(profile_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(Some(now)) = current else {
+        return Ok(false);
+    };
+    let export = item.payload["export_birth_date"]
+        .as_str()
+        .and_then(|s| s.parse::<NaiveDate>().ok());
+    let reason = match check_birth_date(export, Some(now)) {
+        BirthDateCheck::Mismatch => BIRTH_DATE_FAR_REASON,
+        _ => BIRTH_DATE_REASON,
+    };
+    let changed = sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{profile_birth_date}', to_jsonb($2::text)), \
+         reasons = array_append(array_remove(array_remove(reasons, $4), $5), $3) \
+         where id = $1 and status = 'open' \
+         and (payload->>'profile_birth_date' is distinct from $2 or not $3 = any(reasons))",
+    )
+    .bind(item.id)
+    .bind(now.to_string())
+    .bind(reason)
+    .bind(BIRTH_DATE_REASON)
+    .bind(BIRTH_DATE_FAR_REASON)
+    .execute(&mut *conn)
+    .await?;
+    Ok(changed.rows_affected() > 0)
+}
+
 fn not_assigned_or_retracted(document_id: Uuid) -> ImportSummary {
     let mut summary = ImportSummary::new(document_id.to_string());
     summary.reasons.insert("not_assigned_or_retracted".into(), 1);
@@ -520,19 +815,29 @@ pub(crate) async fn import_apple_health_parsed(
         .await?
         .ok_or_else(|| Error::NotFound(format!("unknown profile {locked_profile_id}")))?;
     let mut summary = ImportSummary::new(document_id.to_string());
-    let dob = parsed.info.birth_date;
-    if let (Some(d), Some(p)) = (dob, profile.birth_date)
-        && d != p
-    {
-        return Err(Error::Upload(format!(
-            "the export's birth date does not match profile '{}': import it into the right profile",
-            profile.slug
-        )));
-    }
-    let identity = if dob.is_some() && dob == profile.birth_date {
-        "matched"
-    } else {
-        "missing"
+    let identity = match check_birth_date(parsed.info.birth_date, profile.birth_date) {
+        BirthDateCheck::Matched => "matched",
+        BirthDateCheck::Missing => "missing",
+        BirthDateCheck::Mismatch => {
+            return Err(Error::Upload(format!(
+                "the export's birth date does not match profile '{}': import it into the right profile",
+                profile.slug
+            )));
+        }
+        BirthDateCheck::OneDayOff {
+            export,
+            profile: on_profile,
+        } => {
+            if birth_date_confirmed(&cur_flags, export, on_profile) {
+                // the owner said this export is theirs: as good as a matching date
+                "matched"
+            } else {
+                hold_for_birth_date(&mut *conn, household_id, profile.id, document_id, export, on_profile).await?;
+                summary.queued = 1;
+                summary.reasons.insert(BIRTH_DATE_REASON.into(), 1);
+                return Ok(summary);
+            }
+        }
     };
     let sources = stage_parsed_samples(&mut *conn, profile.id, &parsed).await?;
     let staged = parsed.staged;
@@ -944,6 +1249,91 @@ mod tests {
         sweeper.join().expect("sweeper thread panicked");
         assert!(missing?.is_none(), "sweep_tmp unlinked a live Apple Health temp file");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod birth_date_tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_same_birth_date_matches() {
+        assert_eq!(
+            check_birth_date(Some(d(2001, 3, 9)), Some(d(2001, 3, 9))),
+            BirthDateCheck::Matched
+        );
+    }
+
+    #[test]
+    fn one_day_either_way_asks_the_owner() {
+        for export in [d(2001, 3, 8), d(2001, 3, 10)] {
+            assert_eq!(
+                check_birth_date(Some(export), Some(d(2001, 3, 9))),
+                BirthDateCheck::OneDayOff {
+                    export,
+                    profile: d(2001, 3, 9)
+                }
+            );
+        }
+        // across a month and a year end too
+        assert!(matches!(
+            check_birth_date(Some(d(2000, 12, 31)), Some(d(2001, 1, 1))),
+            BirthDateCheck::OneDayOff { .. }
+        ));
+    }
+
+    #[test]
+    fn two_days_or_more_is_another_person() {
+        for export in [d(2001, 3, 7), d(2001, 3, 11), d(2002, 3, 9)] {
+            assert_eq!(
+                check_birth_date(Some(export), Some(d(2001, 3, 9))),
+                BirthDateCheck::Mismatch
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_date_has_nothing_to_compare() {
+        assert_eq!(check_birth_date(None, Some(d(2001, 3, 9))), BirthDateCheck::Missing);
+        assert_eq!(check_birth_date(Some(d(2001, 3, 9)), None), BirthDateCheck::Missing);
+        assert_eq!(check_birth_date(None, None), BirthDateCheck::Missing);
+    }
+
+    #[test]
+    fn an_accept_names_the_dates_it_was_shown() -> Result<()> {
+        let edits = json!({"birth_dates": {"export": "2001-03-08", "profile": "2001-03-09"}});
+        assert_eq!(
+            BirthDates::seen(Some(&edits))?,
+            BirthDates {
+                export: d(2001, 3, 8),
+                profile: d(2001, 3, 9)
+            }
+        );
+        for edits in [
+            json!({}),
+            json!({"birth_dates": {"export": "2001-03-08"}}),
+            json!({"birth_dates": {"export": "2001-03-08", "profile": "9 March 2001"}}),
+        ] {
+            assert!(
+                matches!(BirthDates::seen(Some(&edits)), Err(Error::Invalid(_))),
+                "{edits}"
+            );
+        }
+        assert!(BirthDates::seen(None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_confirmation_holds_only_for_the_dates_it_names() {
+        let flags = json!({"birth_date_confirmed": {"export": "2001-03-08", "profile": "2001-03-09"}});
+        assert!(birth_date_confirmed(&flags, d(2001, 3, 8), d(2001, 3, 9)));
+        // the profile's birth date changed since: ask again
+        assert!(!birth_date_confirmed(&flags, d(2001, 3, 8), d(2001, 3, 7)));
+        assert!(!birth_date_confirmed(&json!({}), d(2001, 3, 8), d(2001, 3, 9)));
     }
 }
 
