@@ -949,6 +949,132 @@ async fn a_timed_pdf_matches_a_fhir_draw_at_the_same_wall_clock() -> R {
     Ok(())
 }
 
+/// Stores Glucosa at each `stored` time and checks the same value at the `incoming` time against it:
+/// `same` says whether the two are one collection (a duplicate) or two (neither duplicate nor conflict).
+async fn same_collection_cases(
+    c: &mut PgConnection,
+    f: &Family,
+    cases: &[(
+        &str,
+        ownhealth_core::observations::EffectivePrecision,
+        &str,
+        ownhealth_core::observations::EffectivePrecision,
+        bool,
+    )],
+) -> R {
+    let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+    for &(stored, stored_precision, incoming, precision, same) in cases {
+        let mut sp = sqlx::Connection::begin(&mut *c).await?;
+        store_glucose(&mut sp, f, ts(stored), stored_precision).await?;
+        let n = glucose_at(&mut sp, f, ts(incoming), precision).await?;
+        let case = format!("{stored} {stored_precision:?} against {incoming} {precision:?}");
+        if same {
+            assert!(has(&n, "duplicate"), "{case}: {:?}", failed(&n));
+        } else {
+            assert!(
+                !has(&n, "duplicate") && !has(&n, "conflict"),
+                "{case}: {:?}",
+                failed(&n)
+            );
+        }
+        sp.rollback().await?;
+    }
+    Ok(())
+}
+
+/// Two exact times that both carry a real, non-zero zone are one collection only at the same instant.
+/// The same wall clock at two zones is two draws hours apart: the fall-back hour of a zone that leaves
+/// daylight saving (01:30 at -04:00 and at -05:00), and two zones on one morning. The same wall clock
+/// on another day is another collection too.
+#[tokio::test]
+async fn exact_times_in_real_zones_match_only_at_the_same_instant() -> R {
+    use ownhealth_core::observations::EffectivePrecision::Exact;
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    same_collection_cases(
+        &mut tx,
+        &f,
+        &[
+            // control: one instant written in two zones
+            (
+                "2026-09-14T08:30:00+02:00",
+                Exact,
+                "2026-09-14T01:30:00-05:00",
+                Exact,
+                true,
+            ),
+            // the fall-back hour, one hour apart
+            (
+                "2026-11-01T01:30:00-04:00",
+                Exact,
+                "2026-11-01T01:30:00-05:00",
+                Exact,
+                false,
+            ),
+            (
+                "2026-11-01T01:30:00-05:00",
+                Exact,
+                "2026-11-01T01:30:00-04:00",
+                Exact,
+                false,
+            ),
+            // two zones, seven hours apart
+            (
+                "2026-09-14T08:30:00+02:00",
+                Exact,
+                "2026-09-14T08:30:00-05:00",
+                Exact,
+                false,
+            ),
+            (
+                "2026-09-14T08:30:00-05:00",
+                Exact,
+                "2026-09-14T08:30:00+02:00",
+                Exact,
+                false,
+            ),
+            // the same wall clock on two days, with and without a zoneless side
+            (
+                "2026-09-14T08:30:00+02:00",
+                Exact,
+                "2026-09-15T08:30:00+02:00",
+                Exact,
+                false,
+            ),
+            ("2026-09-14T08:30:00Z", Exact, "2026-09-15T08:30:00+01:00", Exact, false),
+            ("2026-09-15T08:30:00+01:00", Exact, "2026-09-14T08:30:00Z", Exact, false),
+        ],
+    )
+    .await
+}
+
+/// An exact time and a date match on the exact time's own local day, not its UTC day: 23:30 at -05:00
+/// is still the 14th although it is the 15th in UTC, and 00:30 at +02:00 is the 15th although it is the
+/// 14th in UTC.
+#[tokio::test]
+async fn an_exact_time_matches_a_date_on_its_own_local_day() -> R {
+    use ownhealth_core::observations::EffectivePrecision::{Date, Exact};
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    same_collection_cases(
+        &mut tx,
+        &f,
+        &[
+            ("2026-09-14T23:30:00-05:00", Exact, "2026-09-14T00:00:00Z", Date, true),
+            ("2026-09-14T23:30:00-05:00", Exact, "2026-09-15T00:00:00Z", Date, false),
+            ("2026-09-15T00:30:00+02:00", Exact, "2026-09-15T00:00:00Z", Date, true),
+            ("2026-09-15T00:30:00+02:00", Exact, "2026-09-14T00:00:00Z", Date, false),
+            ("2026-09-14T00:00:00Z", Date, "2026-09-14T23:30:00-05:00", Exact, true),
+            ("2026-09-15T00:00:00Z", Date, "2026-09-14T23:30:00-05:00", Exact, false),
+            ("2026-09-15T00:00:00Z", Date, "2026-09-15T00:30:00+02:00", Exact, true),
+            ("2026-09-14T00:00:00Z", Date, "2026-09-15T00:30:00+02:00", Exact, false),
+        ],
+    )
+    .await
+}
+
 async fn document(c: &mut PgConnection, f: &Family, data: u8) -> anyhow::Result<Uuid> {
     let sha = format!("{data:064x}");
     let mut doc = NewDocument::upload(f.household_id, Some(f.profile("alex")), &sha, "application/pdf", 1);

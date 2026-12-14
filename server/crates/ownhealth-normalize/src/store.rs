@@ -374,10 +374,11 @@ async fn duplicates(
 ) -> Result<Vec<Check>> {
     let (profile_id, effective_at, document_id) = (row.profile_id, row.effective_at, row.document_id);
     // When both sides state their timing, exact times match by instant, or by the same wall-clock
-    // time (a PDF prints its time without a zone and is stored at +00:00), and any other pair matches
-    // by calendar day. A legacy row ('unspecified', on either side) has no zone, so no day rule is
-    // right for it: it keeps the old rule, 24 hours either side of the incoming instant, bound as
-    // fixed instants so the session's time zone never changes the window.
+    // time when at least one side is stored at +00:00 (a PDF prints its time without a zone and is
+    // stored there); two times with real, different zones never match by wall clock. Any other
+    // pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
+    // day rule is right for it: it keeps the old rule, 24 hours either side of the incoming
+    // instant, bound as fixed instants so the session's time zone never changes the window.
     let rows: Vec<Accepted> = sqlx::query_as(
         "select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
          method, document_id from observation \
@@ -385,7 +386,8 @@ async fn duplicates(
          and superseded_at is null and case \
            when effective_precision = 'unspecified' or $4 = 'unspecified' then effective_at between $5 and $6 \
            when effective_precision = 'exact' and $4 = 'exact' then effective_at = $3 \
-             or (effective_at at time zone 'UTC') + effective_offset_minutes * interval '1 minute' = $7 \
+             or ((effective_offset_minutes = 0 or $9 = 0) \
+               and (effective_at at time zone 'UTC') + effective_offset_minutes * interval '1 minute' = $7) \
            else effective_date = $8 end \
          order by effective_at, id",
     )
@@ -397,6 +399,7 @@ async fn duplicates(
     .bind(effective_at + Duration::hours(24))
     .bind(effective_at.naive_local())
     .bind(effective_at.date_naive())
+    .bind(effective_at.offset().local_minus_utc() / 60)
     .fetch_all(conn)
     .await?;
     if rows.is_empty() {
