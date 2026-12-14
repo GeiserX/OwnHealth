@@ -1,6 +1,7 @@
 {
   "[]": {
     "age": "int",
+    "archive_intake": "bool",
     "break_glass": "bool",
     "can_manage": "bool",
     "country": "string",

@@ -475,6 +475,7 @@ pub async fn export_profile_for<W: Write + Seek>(
     let patient_ref = json!({"reference": format!("Patient/{pid}")});
     let (fhir_tables, raw_tables) = tables(conn).await?;
     let mut cites: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_fact = HashMap::new();
     let mut counts = Map::new();
     type FhirRow = (
         String,
@@ -618,7 +619,9 @@ pub async fn export_profile_for<W: Write + Seek>(
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                cites.entry(s).or_default().push(format!("{rtype}/{rid}"));
+                let reference = format!("{rtype}/{rid}");
+                by_fact.insert((table.clone(), id.clone()), reference.clone());
+                cites.entry(s).or_default().push(reference);
             }
             res.insert("meta".into(), Value::Object(meta));
             if !res.contains_key("subject") && !res.contains_key("patient") {
@@ -742,6 +745,38 @@ pub async fn export_profile_for<W: Write + Seek>(
     let mut exported_evidence = exported_docs.clone();
     exported_evidence.extend(written_shared.iter().copied());
 
+    // The protected export includes the native link and the matching FHIR Provenance target.
+    let links: Vec<(String, String, String)> = sqlx::query_as(
+        "select c.src_id, c.record_kind, c.record_id::text from corroborated_fact c
+         join src s on s.id = c.src_id where c.profile_id = $1 and s.profile_id = $1 order by c.src_id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (src, kind, id) in links {
+        if let Some(target) = by_fact.get(&(kind, id)) {
+            cites.entry(src).or_default().push(target.clone());
+        }
+    }
+    let observation_links: Vec<Value> = sqlx::query_scalar(
+        "select to_jsonb(l) from observation_link l join observation o on o.id = l.observation_id
+         join src s on s.id = l.src_id left join document d on d.id = l.document_id
+         where o.profile_id = $1 and s.profile_id = $1 and (l.document_id is null or d.profile_id = $1)
+         order by l.observation_id, l.src_id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !observation_links.is_empty() {
+        bump(
+            &mut counts,
+            "ownhealth/observation_link",
+            observation_links.len() as u64,
+        );
+        for link in observation_links {
+            w.line("ownhealth/observation_link.ndjson", &link)?;
+        }
+    }
     // provenance: one per src id of the profile
     w.touch("fhir/Provenance.ndjson");
     {
@@ -824,7 +859,9 @@ pub async fn export_profile_for<W: Write + Seek>(
             continue;
         }
         let path = format!("ownhealth/{table}.ndjson");
-        w.touch(&path);
+        if table != "archive_record_source" {
+            w.touch(&path);
+        }
         // ... nor keep an audit row that traces the cycle history: the log is read as every reader
         // of it reads it.
         let from = if table == "audit_event" && !reach.cycle {
@@ -895,7 +932,9 @@ pub async fn export_profile_for<W: Write + Seek>(
                 n += 1;
             }
         }
-        counts.insert(format!("ownhealth/{table}"), json!(n));
+        if n > 0 || table != "archive_record_source" {
+            counts.insert(format!("ownhealth/{table}"), json!(n));
+        }
     }
     // Linked rows without their own profile_id are reached through their parent record.
     for (table, query) in [
