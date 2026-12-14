@@ -908,3 +908,65 @@ async fn a_correction_committed_after_a_page_stays_out_of_its_continuation() -> 
     assert_eq!(waiting.await??, vec![Some(42.0)]);
     Ok(())
 }
+
+async fn post_json(a: &App, who: &str, uri: &str, body: Value) -> anyhow::Result<(StatusCode, Value)> {
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, a.family.user(who), None, None, "passkey").await?;
+    let req = Request::post(uri)
+        .header(header::COOKIE, format!("{COOKIE}={secret}"))
+        .header(header::ORIGIN, a.rt.settings.base_url.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 26).await?;
+    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+#[tokio::test]
+async fn a_daily_csv_original_does_not_move_to_another_profile() -> R {
+    let a = app().await?;
+    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let document: uuid::Uuid = sqlx::query_scalar("select document_id from wearable_derivation")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let lucia = a.family.profile("lucia");
+    let assign = |profile: &'static str| {
+        let uri = format!("/documents/{document}/assign");
+        let a = &a;
+        async move { post_json(a, "sam", &uri, serde_json::json!({"profile": profile})).await }
+    };
+    let (status, refused) = assign("sam").await?;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a daily CSV moved away from its series: {refused}"
+    );
+    let owners: (Option<uuid::Uuid>, uuid::Uuid) = sqlx::query_as(
+        "select d.profile_id, w.profile_id from wearable_derivation w join document d on d.id = w.document_id",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        owners,
+        (Some(lucia), lucia),
+        "the refusal changed the document or its series"
+    );
+    let jobs: i64 = sqlx::query_scalar("select count(*) from job where payload->>'document_id' = $1")
+        .bind(document.to_string())
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(jobs, 0, "the refusal queued a re-import");
+    // Confirming the profile it is on still works.
+    let (status, kept) = assign("lucia").await?;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    let uri = format!(
+        "/profiles/lucia/wearables/derived/{}?metric=hrv_rmssd&statistic=median&from=2026-03-29&to=2026-03-30",
+        saved["id"].as_str().unwrap_or_default()
+    );
+    let (status, series) = get(&a, "sam", &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(series["items"][0]["value"], 38.5);
+    Ok(())
+}
