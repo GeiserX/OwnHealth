@@ -125,7 +125,23 @@ struct Omission {
 struct Readings {
     member: String,
     fit: bool,
+    /// Readings taken through the day or night (Fitbit's HRV details), apart from the vendor's own
+    /// value for the day: `write` keeps those of a daily metric in a source of their own, so a day
+    /// never averages the details with the summary.
+    detail: bool,
+    /// Garmin's daily summary: totals keyed at the local midnight of their day. Read from the member's
+    /// name before the name is redacted, and kept in the stored record, since a redacted name may no
+    /// longer say it.
+    day_totals: bool,
     samples: Vec<Sample>,
+}
+
+/// Whether readings of `metric` from a detail file go to the export's details source: those of a daily
+/// metric do, so a day's value is the vendor's summary or the details, never their average; any other
+/// metric shares the export's own source with its summary. `write` routes by it, and a scan that
+/// settles readings at one instant keys by it, so the two never disagree on what shares a key.
+pub(crate) fn detail_source(detail: bool, metric: &str) -> bool {
+    detail && METRICS.iter().any(|m| m.0 == metric && m.3)
 }
 
 #[derive(Default)]
@@ -138,7 +154,13 @@ pub(crate) struct Report {
     readings: Vec<Readings>,
     /// Rows of a read file whose time could not be read or placed (Fitbit Takeout).
     pub(crate) rows_left_out: usize,
+    /// Rows of a read file whose value no body or device could produce (Fitbit Takeout): reported as
+    /// [`store::INVALID_VALUE`] in the import summary.
+    pub(crate) values_rejected: i64,
 }
+
+/// The key of [`Report::values_rejected`] in an archive's details, which an import again reads back.
+pub(crate) const VALUES_REJECTED: &str = "values_rejected";
 
 impl Report {
     /// The details of an archive whose files hold rows of readings (Fitbit Takeout).
@@ -147,6 +169,7 @@ impl Report {
             "files_imported": self.files_imported,
             "not_imported": self.not_imported,
             "rows_left_out": self.rows_left_out,
+            "values_rejected": self.values_rejected,
         });
         self.count_unlisted(&mut details);
         details
@@ -159,11 +182,13 @@ impl Report {
         }
     }
 
-    pub(crate) fn add_member(&mut self, member: String, samples: Vec<Sample>) {
+    pub(crate) fn add_member(&mut self, member: String, samples: Vec<Sample>, detail: bool) {
         self.files_imported += 1;
         self.readings.push(Readings {
             member,
             fit: false,
+            detail,
+            day_totals: false,
             samples,
         });
     }
@@ -182,6 +207,7 @@ impl Report {
         budget: &mut Budget,
         member: String,
         fit: bool,
+        day_totals: bool,
         samples: std::result::Result<Vec<Sample>, &'static str>,
     ) {
         match samples {
@@ -189,7 +215,13 @@ impl Report {
             Ok(samples) if !budget.spend_readings(samples.len()) => self.omit(member, OVER_BUDGET),
             Ok(samples) => {
                 self.files_imported += 1;
-                self.readings.push(Readings { member, fit, samples });
+                self.readings.push(Readings {
+                    member,
+                    fit,
+                    detail: false,
+                    day_totals,
+                    samples,
+                });
             }
             Err(reason) => self.omit(member, reason),
         }
@@ -430,7 +462,8 @@ fn scan<R: Read + Seek>(
             },
             MemberKind::FitArchive => unreachable!(),
         };
-        report.add(budget, member, matches!(kind, MemberKind::Fit), samples);
+        let day_totals = matches!(kind, MemberKind::Json(GarminMember::Daily));
+        report.add(budget, member, matches!(kind, MemberKind::Fit), day_totals, samples);
     }
     Ok(())
 }
@@ -472,6 +505,10 @@ fn number(row: &Value, keys: &[&str]) -> Option<f64> {
 fn valid_time(t: DateTime<Utc>, latest: DateTime<Utc>) -> bool {
     t.timestamp() >= 946_684_800 && t <= latest // 2000-01-01 UTC
 }
+
+/// The metrics only Garmin's daily summary brings (`row_samples`, `GarminMember::Daily`): a stored
+/// group of JSON readings holding one of them is that member's day totals, whatever its name says.
+const DAILY_METRICS: [&str; 5] = ["steps", "hr_resting", "active_energy", "spo2", "resp_rate"];
 
 fn row_samples(kind: GarminMember, row: &Value, latest: DateTime<Utc>, samples: &mut Vec<Sample>) {
     let day = || date(&row["calendarDate"]).or_else(|| date(&row["metaData"]["calendarDate"]));
@@ -656,27 +693,42 @@ struct Reading<M> {
 struct StoredMember {
     name: String,
     fit: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    detail: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    day_totals: bool,
 }
 
 /// Read the readings back from a stored document (the JSON lines `prepare` wrote), grouped by member.
 fn read_stored(reader: impl Read, export: &ExportSettings) -> Result<Vec<Readings>> {
     let bad = |what: &str| Error::Invalid(format!("not a stored {} readings file: {what}", export.label));
     let mut lines = io::BufReader::new(reader).lines();
-    let header: Value = serde_json::from_str(&lines.next().ok_or_else(|| bad("empty"))??).map_err(|_| bad("header"))?;
+    let first = lines.next().ok_or_else(|| bad("empty"))?.map_err(damaged)?;
+    let header: Value = serde_json::from_str(&first).map_err(|_| bad("header"))?;
     if header["format"] != export.format {
         return Err(bad("format"));
     }
     let members: Vec<StoredMember> = serde_json::from_value(header["members"].clone()).map_err(|_| bad("members"))?;
+    // A Fitbit export stored before its record named detail files is read by its member names, which
+    // is how `scan` files them now: replaying it never puts its details back beside the day's value.
+    // A Garmin export stored before its record named day totals is read by the stored name, and when
+    // the name no longer says it (redacted to `<email>`), by its readings: only the daily summary
+    // brings `DAILY_METRICS`.
+    let fitbit = export.flag == takeout_fitbit::EXPORT.flag;
+    let garmin = export.flag == GARMIN.flag;
     let mut groups: Vec<Readings> = members
         .into_iter()
         .map(|m| Readings {
+            detail: m.detail || (fitbit && takeout_fitbit::is_detail_member(&m.name)),
+            day_totals: m.day_totals
+                || (garmin && !m.fit && GarminMember::from_name(&m.name) == Some(GarminMember::Daily)),
             member: m.name,
             fit: m.fit,
             samples: Vec::new(),
         })
         .collect();
     for line in lines {
-        let line = line?;
+        let line = line.map_err(damaged)?;
         if line.is_empty() {
             continue;
         }
@@ -696,7 +748,130 @@ fn read_stored(reader: impl Read, export: &ExportSettings) -> Result<Vec<Reading
             source: 0,
         });
     }
+    if garmin {
+        for group in groups.iter_mut().filter(|g| !g.fit && !g.day_totals) {
+            group.day_totals = group.samples.iter().any(|s| DAILY_METRICS.contains(&s.metric));
+        }
+    }
     Ok(groups)
+}
+
+/// What reading a stored readings file failed on: bytes that are not what was stored (not UTF-8, a
+/// sealed record that does not open, a plain file whose sha256 changed) are `Error::Invalid`, like a
+/// file that does not parse, since they read no better on a retry; any other storage error may pass
+/// (the disk), and stays `Error::Io` so its job runs again.
+fn damaged(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::InvalidData {
+        Error::Invalid(format!("a stored readings file is damaged: {error}"))
+    } else {
+        Error::Io(error)
+    }
+}
+
+/// The readings of an export's stored readings document `sha`, grouped by member ([`read_stored`]),
+/// with damaged bytes told apart from a storage error that may pass ([`damaged`]). Every reader of a
+/// stored export goes through here: a replay of the export itself and the generation of a legacy one.
+fn stored_readings(
+    blobs: &ownhealth_core::blobs::BlobStore,
+    profile: Uuid,
+    sha: &str,
+    export: &ExportSettings,
+) -> Result<Vec<Readings>> {
+    let reader = blobs.open_seek(BlobOwner::Profile(profile), sha).map_err(|e| match e {
+        ownhealth_core::blobs::BlobError::Io(e) => damaged(e),
+        e => e.into(),
+    })?;
+    read_stored(reader, export)
+}
+
+/// An export's generation (`Conflict::Newer`): the newest time it observed, a reading's start or the
+/// end it reports. A day total's end is not observed: the import sets it to the next midnight once the
+/// day is over, only so the day counts as fully covered, so a total counts at its day's start.
+fn generation(groups: &[Readings]) -> DateTime<Utc> {
+    groups
+        .iter()
+        .flat_map(|g| {
+            let day = g.day_totals;
+            g.samples
+                .iter()
+                .map(move |s| if day { s.t } else { s.t_end.unwrap_or(s.t).max(s.t) })
+        })
+        .max()
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+/// Give each active export of this kind and profile that has no generation yet (imported before
+/// exports kept one) its generation, read from the export's own stored readings, once: every writer
+/// then compares exports by their flags. A Fitbit export among them also gets the detail readings it
+/// filed beside the day's values moved to its details source, by the file each reading came from.
+/// Runs under the export lock of the kind, which every import, retraction and move of it takes.
+///
+/// Each export resolves on its own. One whose stored readings are missing or do not read keeps no
+/// generation and is returned, so the import can say which export needs repair: its readings count as
+/// the newest generation (`store::older_owner`), so nothing replaces them, while the import still
+/// writes every other key. A later import resolves it once its file reads again. A storage error that
+/// may pass (the disk) still fails the import, so its job runs again.
+async fn resolve_legacy_exports(
+    conn: &mut PgConnection,
+    blobs: &ownhealth_core::blobs::BlobStore,
+    profile: Uuid,
+    export: &ExportSettings,
+    touched: &mut Touched,
+) -> Result<Vec<Uuid>> {
+    let legacy: Vec<(Uuid, String)> = sqlx::query_as(
+        "select id, encode(blob_sha256, 'hex') from document where profile_id = $1 and mime = $2 \
+         and status = 'active' and jsonb_typeof(flags -> cast($3 as text)) = 'object' \
+         and not ((flags -> cast($3 as text)) ? 'latest') order by id",
+    )
+    .bind(profile)
+    .bind(export.mime)
+    .bind(export.flag)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut unresolved = Vec::new();
+    for (doc, sha) in legacy {
+        let (reader, settings) = (blobs.clone(), *export);
+        let read = tokio::task::spawn_blocking(move || stored_readings(&reader, profile, &sha, &settings))
+            .await
+            .map_err(|e| Error::Other(e.into()))?;
+        let groups = match read {
+            Ok(groups) => groups,
+            Err(Error::NotFound(_) | Error::Invalid(_)) => {
+                tracing::warn!(document = %doc, kind = export.flag, "an export's stored readings do not read: it keeps its readings until repaired");
+                unresolved.push(doc);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let latest = generation(&groups);
+        let details: Vec<(&'static str, DateTime<Utc>)> = groups
+            .iter()
+            .filter(|g| !g.fit)
+            .flat_map(|g| g.samples.iter().filter(|s| detail_source(g.detail, s.metric)))
+            .map(|s| (s.metric, s.t))
+            .collect();
+        if !details.is_empty() {
+            let primary =
+                store::device_source(&mut *conn, profile, export.provider, Some(export.label), None, None).await?;
+            let detail_label = format!("{} · details", export.label);
+            let detail =
+                store::device_source(&mut *conn, profile, export.provider, Some(&detail_label), None, None).await?;
+            let own = Conflict::Newer {
+                flag: export.flag,
+                latest,
+            };
+            store::move_legacy_details(&mut *conn, profile, doc, primary, detail, &details, own, touched).await?;
+        }
+        sqlx::query(
+            "update document set flags = jsonb_set(flags, array[cast($2 as text), 'latest'], $3) where id = $1",
+        )
+        .bind(doc)
+        .bind(export.flag)
+        .bind(json!(latest))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(unresolved)
 }
 
 struct Prepared {
@@ -739,6 +914,8 @@ fn prepare(ctx: &JobContext, owner: BlobOwner, sha: &str, export: &ExportSetting
             .map(|group| StoredMember {
                 name: group.member.clone(),
                 fit: group.fit,
+                detail: group.detail,
+                day_totals: group.day_totals,
             })
             .collect();
         serde_json::to_writer(
@@ -775,71 +952,164 @@ fn prepare(ctx: &JobContext, owner: BlobOwner, sha: &str, export: &ExportSetting
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write(
     conn: &mut PgConnection,
+    blobs: &ownhealth_core::blobs::BlobStore,
     profile: Uuid,
     doc: Uuid,
     readings: Vec<Readings>,
     details: &Value,
     source_id: Option<Uuid>,
     export: &ExportSettings,
-) -> Result<ImportSummary> {
+) -> Result<(ImportSummary, Value)> {
     let mut summary = ImportSummary::new(doc.to_string());
     let start = readings.iter().flat_map(|g| g.samples.iter().map(|s| s.t)).min();
     let mut primary = Vec::new();
     let mut fit = Vec::new();
+    let mut detail_readings = Vec::new();
+    let mut local_days = Vec::new();
+    let mut touched = Touched::default();
+    let unresolved = resolve_legacy_exports(&mut *conn, blobs, profile, export, &mut touched).await?;
+    let latest = generation(&readings);
+    let mut details = details.clone();
+    let uploaded = first_upload(&mut *conn, profile, doc, &details, export).await?;
+    if let Some(d) = details.as_object_mut() {
+        d.insert("uploaded".into(), json!(uploaded));
+    }
+    let conflict = Conflict::Newer {
+        flag: export.flag,
+        latest,
+    };
     for group in readings {
-        let source = if group.fit && export.fit_label.is_some() {
-            &mut fit
+        if group.fit && export.fit_label.is_some() {
+            fit.extend(group.samples);
+        } else if group.day_totals {
+            // keyed at the local midnight of its day, so the same day can come at another instant
+            local_days.extend(group.samples);
+        } else if group.detail {
+            let (day, rest): (Vec<Sample>, Vec<Sample>) =
+                group.samples.into_iter().partition(|s| detail_source(true, s.metric));
+            detail_readings.extend(day);
+            primary.extend(rest);
         } else {
-            &mut primary
-        };
-        source.extend(group.samples);
+            primary.extend(group.samples);
+        }
     }
 
-    let mut touched = Touched::default();
     let mut written = Written::default();
     // Keep total daily energy and energy per activity in separate sources. The daily series uses
     // one source per day, so a day with both never adds the workout calories to the whole-day total.
-    for (mut readings, label) in [(primary, export.label), (fit, export.fit_label.unwrap_or(export.label))] {
-        if readings.is_empty() {
+    // The details of a daily metric (Fitbit's HRV through the night) are a source of their own too:
+    // a day's value is the vendor's summary or the details, never their average.
+    let detail_label = format!("{} · details", export.label);
+    let (mut settled, mut collisions) = (0, 0);
+    for (mut readings, mut days, label) in [
+        (primary, local_days, export.label),
+        (fit, Vec::new(), export.fit_label.unwrap_or(export.label)),
+        (detail_readings, Vec::new(), detail_label.as_str()),
+    ] {
+        if readings.is_empty() && days.is_empty() {
             continue;
         }
         let source = store::device_source(&mut *conn, profile, export.provider, Some(label), None, source_id).await?;
-        for reading in &mut readings {
+        for reading in readings.iter_mut().chain(days.iter_mut()) {
             reading.source = source;
         }
-        // the first export keeps a sample, but a finished day total closes one first imported open
-        written.add(
-            store::insert(
-                &mut *conn,
-                profile,
-                Some(doc),
-                readings,
-                Conflict::KeepOrClose,
-                &mut touched,
-            )
-            .await?,
-        );
+        let days = store::settle_local_days(&mut *conn, profile, doc, source, days, conflict, &mut touched).await?;
+        settled += days.same_day;
+        collisions += days.collisions;
+        readings.extend(days.samples);
+        written.add(store::insert(&mut *conn, profile, Some(doc), readings, conflict, &mut touched).await?);
     }
     store::rebuild(&mut *conn, profile, touched).await?;
+    if let Some(d) = details.as_object_mut() {
+        d.insert("latest".into(), json!(latest));
+        // the exports of this kind whose stored readings did not read: they need repair
+        if unresolved.is_empty() {
+            d.shift_remove("legacy_unreadable");
+        } else {
+            d.insert("legacy_unreadable".into(), json!(unresolved));
+        }
+    }
     sqlx::query(
         "update document set collected_at = $2, flags = flags || jsonb_build_object($4::text, $3::jsonb) where id = $1",
     )
     .bind(doc)
     .bind(start)
-    .bind(details)
+    .bind(&details)
     .bind(export.flag)
     .execute(&mut *conn)
     .await?;
+    // values the archive's own parser rejected (Fitbit Takeout) count with those the store rejected
+    written.reject(details[VALUES_REJECTED].as_i64().unwrap_or_default());
     summary.accepted = written.new;
-    summary.skipped = written.duplicate();
-    if summary.skipped > 0 {
-        summary.reasons.insert("duplicate".into(), summary.skipped);
+    // a day a newer export holds at another instant is one this export already has
+    let duplicate = written.duplicate() + settled;
+    summary.skipped = duplicate + written.rejected + collisions;
+    if duplicate > 0 {
+        summary.reasons.insert("duplicate".into(), duplicate);
+    }
+    if written.rejected > 0 {
+        // a value no body or device could produce: counted, never stored
+        summary.reasons.insert(store::INVALID_VALUE.into(), written.rejected);
+    }
+    if collisions > 0 {
+        // another local day already holds this instant: the key cannot hold both days
+        summary.reasons.insert("local_day_collision".into(), collisions);
+    }
+    if !unresolved.is_empty() {
+        // not readings of this export: other exports whose readings it could not order against
+        summary
+            .reasons
+            .insert("legacy_export_unreadable".into(), unresolved.len() as i64);
     }
     // the summary marks the document imported: a retraction of another export clears it to run again
     mark_imported(conn, doc, &summary, None).await?;
-    Ok(summary)
+    Ok((summary, details))
+}
+
+/// The key of an export's raw archive file (its sha256) in the export's details.
+const ARCHIVE: &str = "archive_sha256";
+
+/// When the archive of export `doc` was first uploaded: the earliest upload of a document of this kind
+/// and profile filed from the same archive file (`details[ARCHIVE]`), this one's included. The same
+/// archive sent again is a new document when its projection changed (a day it holds ended since), and
+/// it keeps the place of its first upload in the order of exports (`store::older_owner`), so it never
+/// passes an export that came between. Saved in the document's flags before any reading is written,
+/// where that order reads it.
+async fn first_upload(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    doc: Uuid,
+    details: &Value,
+    export: &ExportSettings,
+) -> Result<DateTime<Utc>> {
+    let first: DateTime<Utc> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select least((select {own} from document s where s.id = $1), (select min({other}) from document o \
+         where o.profile_id = $2 and o.mime = $4 and o.id <> $1 and $5::text is not null \
+         and o.flags -> cast($3 as text) ->> '{ARCHIVE}' = $5::text))",
+        own = store::uploaded_sql("s", "$3"),
+        other = store::uploaded_sql("o", "$3"),
+    )))
+    .bind(doc)
+    .bind(profile)
+    .bind(export.flag)
+    .bind(export.mime)
+    .bind(details.get(ARCHIVE).and_then(Value::as_str))
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || jsonb_build_object(cast($2 as text), \
+         coalesce(flags -> cast($2 as text), '{}'::jsonb) || jsonb_build_object('uploaded', $3::timestamptz)) \
+         where id = $1",
+    )
+    .bind(doc)
+    .bind(export.flag)
+    .bind(first)
+    .execute(&mut *conn)
+    .await?;
+    Ok(first)
 }
 
 /// Import a stored readings document again: after a retraction of another export of the profile
@@ -867,7 +1137,7 @@ async fn import_document(
         return Err(JobError::permanent(format!("the {} document is gone", export.label)));
     };
     let mut summary = ImportSummary::new(doc.to_string());
-    let details = flags.get(export.flag).cloned().unwrap_or_else(|| json!({}));
+    let mut details = flags.get(export.flag).cloned().unwrap_or_else(|| json!({}));
     if let Some(queued_for) = job.str("profile_id").and_then(|p| Uuid::parse_str(p).ok())
         && profile != Some(queued_for)
     {
@@ -892,16 +1162,18 @@ async fn import_document(
         let profile =
             profile.ok_or_else(|| JobError::permanent(format!("the {} document has no profile", export.label)))?;
         let blobs = ctx.blobs.clone();
-        let readings = tokio::task::spawn_blocking(move || {
-            read_stored(blobs.open_seek(BlobOwner::Profile(profile), &sha)?, &export)
-        })
-        .await
-        .map_err(|e| JobError::from(Error::Other(e.into())))?
-        .map_err(|e| match e {
-            Error::Invalid(m) => JobError::permanent(m),
-            other => JobError::from(other),
-        })?;
-        summary = write(&mut tx, profile, doc, readings, &details, source_id, &export).await?;
+        let readings = tokio::task::spawn_blocking(move || stored_readings(&blobs, profile, &sha, &export))
+            .await
+            .map_err(|e| JobError::from(Error::Other(e.into())))?
+            .map_err(|e| match e {
+                Error::Invalid(m) => JobError::permanent(m),
+                other => JobError::from(other),
+            })?;
+        // the details the write saved: which other exports still do not read is decided now
+        (summary, details) = write(
+            &mut tx, &ctx.blobs, profile, doc, readings, &details, source_id, &export,
+        )
+        .await?;
     }
     tx.commit().await?;
     let mut out = summary.to_value();
@@ -984,7 +1256,7 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
             .map_err(|e| JobError::from(Error::Other(e.into())))?;
     let Prepared {
         readings,
-        details,
+        mut details,
         kept_sha,
     } = match prepared {
         Ok(prepared) => prepared,
@@ -1017,7 +1289,13 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
         let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
         payload["filename"] = json!(format!("{stem}.jsonl"));
         let doc = document_of_type(&mut tx, &ctx.blobs, &payload, export.mime, &channel, WEARABLES_DOC_TYPE).await?;
-        let summary = write(&mut tx, profile, doc, readings, &details, source_id, &export).await?;
+        // the archive file this export came from, so the same file sent again keeps its first upload
+        details[ARCHIVE] = json!(sha);
+        let (summary, saved) = write(
+            &mut tx, &ctx.blobs, profile, doc, readings, &details, source_id, &export,
+        )
+        .await?;
+        details = saved;
         (summary.to_value(), Some(doc))
     } else {
         (json!({"accepted": 0, "skipped": 0, "reasons": {}}), None)
@@ -1293,9 +1571,9 @@ mod tests {
 
         let mut report = Report::default();
         budget.readings = MAX_READINGS - 2;
-        report.add(&mut budget, "a.json".into(), false, Ok(steps(3)));
-        report.add(&mut budget, "b.json".into(), false, Ok(steps(2)));
-        report.add(&mut budget, "c.json".into(), false, Ok(steps(1)));
+        report.add(&mut budget, "a.json".into(), false, false, Ok(steps(3)));
+        report.add(&mut budget, "b.json".into(), false, false, Ok(steps(2)));
+        report.add(&mut budget, "c.json".into(), false, false, Ok(steps(1)));
         assert_eq!(report.files_imported, 1);
         assert_eq!(report.readings[0].member, "b.json");
         let left: Vec<_> = report
@@ -1389,6 +1667,25 @@ mod tests {
     }
 
     #[test]
+    fn a_fitbit_export_stored_before_it_named_detail_files_reads_them_by_name() -> anyhow::Result<()> {
+        let hrv = "Takeout/Fitbit/Heart Rate Variability";
+        let text = format!(
+            "{}\n{}\n{}\n",
+            json!({"format": takeout_fitbit::EXPORT.format, "archive_sha256": "x", "members": [
+                {"name": format!("{hrv}/Heart Rate Variability Details - 2024-07-04.csv"), "fit": false},
+                {"name": format!("{hrv}/Daily Heart Rate Variability Summary - 2024-07.csv"), "fit": false}]}),
+            json!({"member": 0, "metric": "hrv_rmssd", "start": "2024-07-03T22:00:00Z", "end": null, "offset_min": 120, "value": 41.5}),
+            json!({"member": 1, "metric": "hrv_rmssd", "start": "2024-07-04T00:00:00Z", "end": null, "offset_min": 0, "value": 44.0}),
+        );
+        let groups = read_stored(text.as_bytes(), &takeout_fitbit::EXPORT)?;
+        assert_eq!(groups.iter().map(|g| g.detail).collect::<Vec<_>>(), [true, false]);
+        // a Garmin record keeps what it says
+        let garmin = text.replace(takeout_fitbit::EXPORT.format, GARMIN.format);
+        assert!(read_stored(garmin.as_bytes(), &GARMIN)?.iter().all(|g| !g.detail));
+        Ok(())
+    }
+
+    #[test]
     fn stored_readings_come_back_by_member() -> anyhow::Result<()> {
         let text = format!(
             "{}\n{}\n{}\n",
@@ -1422,6 +1719,50 @@ mod tests {
         ));
         let past = text.replace("\"member\":1", "\"member\":2");
         assert!(matches!(read_stored(past.as_bytes(), &GARMIN), Err(Error::Invalid(_))));
+        Ok(())
+    }
+
+    /// A daily summary stored before its record named day totals, under a name redacted to `<email>`:
+    /// its readings still say it, so the end the import set on a finished day is not an observation.
+    #[test]
+    fn a_redacted_daily_group_is_day_totals_by_its_readings() -> anyhow::Result<()> {
+        let text = format!(
+            "{}\n{}\n{}\n",
+            json!({"format": GARMIN.format, "archive_sha256": "x", "members": [
+                {"name": "DI_CONNECT/DI-Connect-Aggregator/<email>", "fit": false},
+                {"name": "DI_CONNECT/DI-Connect-Wellness/1_userBioMetrics.json", "fit": false}]}),
+            json!({"member": 0, "metric": "steps", "start": "2024-01-03T23:00:00Z",
+                   "end": "2024-01-04T23:00:00Z", "offset_min": 60, "value": 2000.0}),
+            json!({"member": 1, "metric": "weight", "start": "2024-01-04T08:00:00Z", "end": null,
+                   "offset_min": null, "value": 70.0}),
+        );
+        let groups = read_stored(text.as_bytes(), &GARMIN)?;
+        assert_eq!(groups.iter().map(|g| g.day_totals).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(generation(&groups), "2024-01-04T08:00:00Z".parse::<DateTime<Utc>>()?);
+        Ok(())
+    }
+
+    /// Bytes that are not what was stored never read on a retry: they are an unreadable file, which a
+    /// legacy export's resolution skips. A storage error that may pass stays one.
+    #[test]
+    fn damaged_stored_bytes_are_unreadable_not_a_storage_error() -> anyhow::Result<()> {
+        let header =
+            json!({"format": GARMIN.format, "archive_sha256": "x", "members": [{"name": "a.json", "fit": false}]});
+        let mut bytes = format!("{header}\n").into_bytes();
+        bytes.extend_from_slice(b"{\"member\": 0, \"metric\": \"st\xffeps\"}\n");
+        assert!(
+            matches!(read_stored(bytes.as_slice(), &GARMIN), Err(Error::Invalid(_))),
+            "{:?}",
+            read_stored(bytes.as_slice(), &GARMIN).err()
+        );
+        assert!(matches!(
+            read_stored(&b"\xff\xfe\n"[..], &GARMIN),
+            Err(Error::Invalid(_))
+        ));
+        let sealed = io::Error::new(io::ErrorKind::InvalidData, "an encrypted blob does not open");
+        assert!(matches!(damaged(sealed), Error::Invalid(_)));
+        let disk = io::Error::new(io::ErrorKind::TimedOut, "the disk did not answer");
+        assert!(matches!(damaged(disk), Error::Io(_)));
         Ok(())
     }
 }

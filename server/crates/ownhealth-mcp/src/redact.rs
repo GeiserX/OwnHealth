@@ -63,6 +63,8 @@ struct Patterns {
     date: Regex,
     document: Regex,
     release: Regex,
+    uuid_tail: Regex,
+    uuid: Regex,
 }
 
 static PATTERNS: LazyLock<Result<Patterns, regex::Error>> = LazyLock::new(|| {
@@ -70,6 +72,8 @@ static PATTERNS: LazyLock<Result<Patterns, regex::Error>> = LazyLock::new(|| {
         date: Regex::new(r"[0-9]{4}-[0-9]{2}-[0-9]{2}|(?-u:\b[0-9]{8}\b)")?,
         document: Regex::new(r"\bdoc_[0-9]{4}-[0-9]{2}-[0-9]{2}_([0-9a-f]{8})\b")?,
         release: Regex::new(r"^[vVbB]?[0-9]{1,8}(?:[.-][0-9]{1,8}){0,5}$")?,
+        uuid_tail: Regex::new(r"^-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")?,
+        uuid: Regex::new(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")?,
     })
 });
 
@@ -212,8 +216,23 @@ pub fn scrub(text: &str, names: &[String]) -> String {
     for (label, re) in DETECTORS.iter() {
         text = re.replace_all(&text, format!("[{label}]").as_str()).into_owned();
         if *label == "nhs" {
-            // phone runs after nhs in Python's detector order: 9+ digits, so dates and lab values stay
-            let ranges = phone_matches(&text);
+            // phone runs after nhs in Python's detector order: 9+ digits, so dates and lab values stay;
+            // match only the text between UUIDs, so an embedded ID or link stays whole and a phone
+            // right next to one is still caught on its own
+            let uuids: Vec<(usize, usize)> = PATTERNS
+                .as_ref()
+                .map(|p| p.uuid.find_iter(&text).map(|m| (m.start(), m.end())).collect())
+                .unwrap_or_default();
+            let mut ranges = Vec::new();
+            let mut from = 0;
+            for (us, ue) in uuids.into_iter().chain([(text.len(), text.len())]) {
+                ranges.extend(
+                    phone_matches(&text[from..us])
+                        .into_iter()
+                        .map(|(s, e)| (from + s, from + e)),
+                );
+                from = ue;
+            }
             text = replace_ranges(&text, &ranges, |m| {
                 if m.chars().filter(|c| is_digit(*c)).count() >= 9 {
                     "[phone]".into()
@@ -402,7 +421,13 @@ fn embedded_dates(value: &str, key: Option<&str>, as_of: NaiveDate) -> String {
     patterns
         .date
         .replace_all(value, |c: &regex::Captures<'_>| {
-            let date = &c[0];
+            let Some(m) = c.get(0) else {
+                return String::new();
+            };
+            let date = m.as_str();
+            if date.len() == 8 && patterns.uuid_tail.is_match(&value[m.end()..]) {
+                return date.to_string();
+            }
             let format = if date.len() == 8 { "%Y%m%d" } else { "%Y-%m-%d" };
             match NaiveDate::parse_from_str(date, format) {
                 Err(_) => date.to_string(),
@@ -712,6 +737,49 @@ mod tests {
         // a compact date in any other identifier or text is still masked
         assert_eq!(out["report_id"], "rep-redacted", "{out}");
         assert_ne!(out["note"], "seen 20260914", "{out}");
+    }
+
+    #[test]
+    fn minimal_mode_keeps_embedded_uuid_in_review_url_and_redacts_plain_compact_date() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let review_url = "https://example.invalid/import-review?item=20180312-1111-4111-8111-111111111111";
+        let doc_url = "https://example.invalid/import-review?doc=20180312-1111-4111-8111-111111111111&page=1";
+        let out = apply(
+            serde_json::json!({
+                "review_url": review_url,
+                "doc_url": doc_url,
+                "note": "recorded 20180312 in clinic",
+                "not_a_uuid": "20180312-1111-4111-8111-111111111111extra",
+            }),
+            "minimal",
+            day,
+            &[],
+        );
+        assert_eq!(out["review_url"], review_url, "{out}");
+        assert_eq!(out["doc_url"], doc_url, "{out}");
+        assert_eq!(out["note"], "recorded 3198 days before as_of in clinic", "{out}");
+        assert_eq!(
+            out["not_a_uuid"], "3198 days before as_of-1111-4111-8111-111111111111extra",
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn scrub_keeps_embedded_uuid_intact_while_scrubbing_phone() {
+        let text = "review https://example.invalid/import-review?item=20180312-1111-4111-8111-111111111111 or call +34 600 123 456";
+        assert_eq!(
+            scrub(text, &[]),
+            "review https://example.invalid/import-review?item=20180312-1111-4111-8111-111111111111 or call [phone]"
+        );
+    }
+
+    #[test]
+    fn scrub_keeps_uuid_whole_when_a_phone_follows_it_directly() {
+        let text = "review https://example.invalid/import-review?item=20180312-1111-4111-8111-111111111111 600 123 456";
+        assert_eq!(
+            scrub(text, &[]),
+            "review https://example.invalid/import-review?item=20180312-1111-4111-8111-111111111111 [phone]"
+        );
     }
 
     #[test]

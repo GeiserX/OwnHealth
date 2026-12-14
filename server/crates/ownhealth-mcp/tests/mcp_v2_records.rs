@@ -115,7 +115,8 @@ async fn observation(
     Ok(commit_observation(&mut conn, &row, &SrcRef::New(source), CommitOptions::new("person")).await?)
 }
 
-async fn propose_correction(mcp: &Client, id: Uuid, fields: serde_json::Value) -> anyhow::Result<ToolRes> {
+/// A correction as an agent sends it: target and, for a note change, the note it read, from list_records.
+async fn propose_correction(mcp: &Client, id: Uuid, mut fields: serde_json::Value) -> anyhow::Result<ToolRes> {
     let listed = mcp
         .call(
             "list_records",
@@ -124,6 +125,9 @@ async fn propose_correction(mcp: &Client, id: Uuid, fields: serde_json::Value) -
         .await?
         .ok();
     let row = &listed["data"]["records"][0];
+    if fields.get("note").is_some() && fields.get("note_id").is_none() && !row["fields"]["note_id"].is_null() {
+        fields["note_id"] = row["fields"]["note_id"].clone();
+    }
     mcp.call(
         "propose_change",
         json!({
@@ -608,10 +612,14 @@ async fn a_cross_locale_correction_keeps_reference_bound_inclusivity() -> R {
 }
 
 async fn synthetic_document(w: &World, kind: &str, flags: Value) -> anyhow::Result<Uuid> {
+    synthetic_document_marked(w, kind, flags, "").await
+}
+
+async fn synthetic_document_marked(w: &World, kind: &str, flags: Value, marker: &str) -> anyhow::Result<Uuid> {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};
 
-    let bytes = format!("Synthetic {kind} document");
+    let bytes = format!("Synthetic {kind} document{marker}");
     let sha = w.rt.blobs.put_bytes(BlobOwner::Reference, bytes.as_bytes())?;
     let document = NewDocument::upload(
         w.family.household_id,
@@ -1018,6 +1026,81 @@ async fn copied_journal_notes_keep_their_recorded_time() -> R {
         sqlx::query_as(sql).bind(saved).fetch_all(&w.db.pool).await?;
     assert_eq!(before.len(), 2);
     assert_eq!(after, before, "copied notes took the correction's time");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_note_correction_replaces_only_the_note_the_agent_saw() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let row = observation(&w, json!({"alias_group": "synthetic_two_notes"}), source.clone()).await?;
+    attach_journal(
+        &w,
+        &row.src_id,
+        "Synthetic first note",
+        Some(source.clone().into()),
+        false,
+    )
+    .await?;
+    attach_journal(
+        &w,
+        &row.src_id,
+        "Synthetic second note",
+        Some(source.clone().into()),
+        false,
+    )
+    .await?;
+    let queued = propose_correction(&mcp, row.id, json!({"note": "Synthetic fixed note"}))
+        .await?
+        .ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review");
+    let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
+    let payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(proposal)
+        .fetch_one(&w.db.pool)
+        .await?;
+    // the reviewer sees the text the replacement overwrites
+    assert_eq!(payload["previous_fields"]["note"], "Synthetic second note");
+    attach_journal(
+        &w,
+        &row.src_id,
+        "Synthetic late note",
+        Some(source.clone().into()),
+        false,
+    )
+    .await?;
+    let saved = accept_correction(&w, queued).await?;
+    let notes: Vec<String> = sqlx::query_scalar(
+        "select n.body from note n join observation o on o.src_id = n.attach_to \
+         where o.id = $1 and n.status = 'current' order by n.body",
+    )
+    .bind(saved)
+    .fetch_all(&w.db.pool)
+    .await?;
+    assert_eq!(
+        notes,
+        ["Synthetic first note", "Synthetic fixed note", "Synthetic late note"]
+    );
+
+    // the note was edited while the proposal waited: approval refuses instead of overwriting it
+    let row = observation(&w, json!({"alias_group": "synthetic_edited_note"}), source.clone()).await?;
+    attach_journal(
+        &w,
+        &row.src_id,
+        "Synthetic original note",
+        Some(source.clone().into()),
+        false,
+    )
+    .await?;
+    let queued = propose_correction(&mcp, row.id, json!({"note": null})).await?.ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review");
+    sqlx::query("update note set status = 'superseded' where attach_to = $1")
+        .bind(&row.src_id)
+        .execute(&w.db.pool)
+        .await?;
+    attach_journal(&w, &row.src_id, "Synthetic edited note", Some(source.into()), false).await?;
+    assert!(accept_correction(&w, queued).await.is_err());
     Ok(())
 }
 
@@ -1740,6 +1823,7 @@ async fn a_date_only_correction_refreshes_full_derived_identity_after_mapping_ch
             &mut conn,
             &AliasIn {
                 household_id: w.family.household_id,
+                profile_id: None,
                 alias: "Coles LDL hoja",
                 alias_group: "ldl_c",
                 lang: None,
@@ -1952,6 +2036,71 @@ async fn a_rename_correction_with_same_value_and_unit_refreshes_canonical_units(
     Ok(())
 }
 
+fn text_of(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| value["text"].as_str())
+}
+
+#[tokio::test]
+async fn a_catalogue_document_links_as_a_label_and_opens_from_the_record() -> R {
+    let w = world().await?;
+    let prefix = w.doc_id.simple().to_string()[..8].to_string();
+    for mode in ["full", "pseudonymous"] {
+        let mcp = w
+            .connect(
+                &w.token(Tok {
+                    identity_mode: mode,
+                    ..Tok::default()
+                })
+                .await?,
+            )
+            .await?;
+        let docs = mcp.call("list_documents", json!({"profile": "alex"})).await?.ok();
+        let doc = docs["data"]["documents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["doc_id"].as_str())
+            .find(|d| d.ends_with(&prefix))
+            .ok_or_else(|| anyhow::anyhow!("{mode}: catalogue entry in {docs}"))?
+            .to_string();
+        let name = format!("Synthetic labelled medicine {mode}");
+        let queued = mcp
+            .call(
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "medication", "op": "add",
+                    "fields": {"name": name, "label_document_id": doc}
+                }),
+            )
+            .await?
+            .ok();
+        assert_eq!(queued["data"]["status"], "queued_for_review", "{mode}");
+        accept_correction(&w, queued).await?;
+        let listed = mcp
+            .call("list_records", json!({"profile": "alex", "kind": "medication"}))
+            .await?
+            .ok();
+        let record = listed["data"]["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| text_of(&r["fields"]["name"]) == Some(name.as_str()))
+            .ok_or_else(|| anyhow::anyhow!("{mode}: new medication in {listed}"))?;
+        let label = record["fields"]["label_document_ids"][0]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("{mode}: label in {record}"))?
+            .to_string();
+        // the record's own reference opens the page, as the catalogue's does
+        for reference in [label.as_str(), doc.as_str()] {
+            let page = mcp
+                .call_tool("get_document_page", json!({"doc_id": reference, "page": 1}))
+                .await?;
+            assert!(!page.is_error, "{mode} {reference}: {}", page.text);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn timing_correction_resolves_an_imported_loinc_stored_with_padding() -> R {
     let w = world().await?;
@@ -2001,5 +2150,277 @@ async fn timing_correction_preserves_an_imported_loinc_and_category() -> R {
     assert_eq!(row.loinc.as_deref(), Some("LOINC:72166-2"));
     assert_eq!(row.category, "vital-signs");
     assert_eq!(row.value_code.as_deref(), Some("266919005"));
+    Ok(())
+}
+
+/// A document collected on 2024-03-02 whose id starts with `like`'s 8 hex digits, so both answer to
+/// one catalogue handle.
+async fn document_sharing_handle(w: &World, like: Uuid, kind: &str, marker: &str) -> anyhow::Result<Uuid> {
+    let made = synthetic_document_marked(w, kind, json!({}), marker).await?;
+    let id = Uuid::parse_str(&format!(
+        "{}{}",
+        &like.simple().to_string()[..8],
+        &Uuid::new_v4().simple().to_string()[8..]
+    ))?;
+    // the arrival row points at the old id, so it moves with the document
+    let mut tx = w.db.pool.begin().await?;
+    sqlx::query("delete from document_source where document_id = $1")
+        .bind(made)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update document set id = $1, collected_at = '2024-03-02T12:00:00Z' where id = $2")
+        .bind(id)
+        .bind(made)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("insert into document_source (document_id, channel) values ($1, 'upload')")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn propose_label(mcp: &Client, medicine: Uuid, label: &str) -> anyhow::Result<ToolRes> {
+    let listed = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "medication", "id": medicine}),
+        )
+        .await?
+        .ok();
+    let row = &listed["data"]["records"][0];
+    mcp.call(
+        "propose_change",
+        json!({
+            "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "medication", "op": "correct",
+            "target": {"id": row["id"], "version": row["version"]}, "reason": "Synthetic label",
+            "fields": {"label_document_id": label},
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_label_handle_counts_only_documents_the_token_can_open_and_keeps_its_document() -> R {
+    use ownhealth_core::records::labels_of;
+
+    let w = world().await?;
+    // a document no MCP answer opens (its vendor's terms keep it from agents), and an open document
+    // under the same handle
+    let hidden = synthetic_document(&w, "wearables", json!({"provider": "oura"})).await?;
+    sqlx::query("update document set collected_at = '2024-03-02T12:00:00Z' where id = $1")
+        .bind(hidden)
+        .execute(&w.db.pool)
+        .await?;
+    let shared = document_sharing_handle(&w, hidden, "other", " first").await?;
+    let label = format!("doc_2024-03-02_{}", &hidden.simple().to_string()[..8]);
+    let mcp = w
+        .connect(&w.tok_scopes(scopes(&["read:records", "write:propose"])).await?)
+        .await?;
+
+    let medicine = clinical_record(&w, "medication", json!({"name": "Synthetic labelled medicine"})).await?;
+    let queued = propose_label(&mcp, medicine, &label).await?.ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review", "{queued}");
+    let saved = accept_correction(&w, queued).await?;
+    assert_eq!(
+        labels_of(&mut *w.conn().await?, &[saved]).await?,
+        vec![(saved, vec![shared])]
+    );
+
+    // by approval time the handle names another open document: approval refuses instead of
+    // attaching a document the proposal never named
+    let other = clinical_record(&w, "medication", json!({"name": "Synthetic second medicine"})).await?;
+    let queued = propose_label(&mcp, other, &label).await?.ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review", "{queued}");
+    sqlx::query("update document set doc_type = 'wearables', flags = '{\"provider\": \"oura\"}' where id = $1")
+        .bind(shared)
+        .execute(&w.db.pool)
+        .await?;
+    let later = document_sharing_handle(&w, hidden, "other", " later").await?;
+    assert!(accept_correction(&w, queued).await.is_err());
+    let linked: i64 = sqlx::query_scalar("select count(*) from medication_label where document_id = $1")
+        .bind(later)
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(linked, 0);
+    Ok(())
+}
+
+async fn attach_note_of_kind(w: &World, attach_to: &str, body: &str, kind: &str) -> R {
+    let mut conn = w.conn().await?;
+    let src = ensure_src(
+        &mut conn,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        Some(w.pid("alex")),
+    )
+    .await?;
+    sqlx::query(
+        "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id) \
+         values ($1, $2, 'person', $3, 'en', $4, $5, now(), $6)",
+    )
+    .bind(w.pid("alex"))
+    .bind(kind)
+    .bind(w.user("alex"))
+    .bind(attach_to)
+    .bind(body)
+    .bind(src)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The note `fields.note` shows is the one a note correction replaces: the newest journal note. A
+/// newer note of another kind is listed in note_ids only, so approving the correction never stops on it.
+#[tokio::test]
+async fn the_shown_note_is_the_journal_note_a_correction_replaces() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let row = observation(&w, json!({"alias_group": "synthetic_note_kinds"}), source).await?;
+    attach_note_of_kind(&w, &row.src_id, "Synthetic general note", "note").await?;
+    let listed = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "observation", "id": row.id}),
+        )
+        .await?;
+    let fields = listed_fields(&listed);
+    assert_eq!(fields["note_ids"].as_array().map(Vec::len), Some(1), "{fields}");
+    assert!(fields.get("note").is_none(), "{fields}");
+
+    let queued = propose_correction(&mcp, row.id, json!({"note": "Synthetic journal note"}))
+        .await?
+        .ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review", "{queued}");
+    let saved = accept_correction(&w, queued).await?;
+    let listed = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": "observation", "id": saved}),
+        )
+        .await?;
+    assert_eq!(listed_fields(&listed)["note"]["text"], "Synthetic journal note");
+    Ok(())
+}
+
+/// A note change names the note the agent read. The observation's version stays the same when a
+/// person edits its note, so a change based on the older note is refused at submission.
+#[tokio::test]
+async fn a_note_change_based_on_an_edited_note_is_stale() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let row = observation(&w, json!({"alias_group": "synthetic_note_read"}), source.clone()).await?;
+    attach_journal(&w, &row.src_id, "Synthetic note A", Some(source.clone().into()), false).await?;
+    let list = json!({"profile": "alex", "kind": "observation", "id": row.id});
+    let read = listed_fields(&mcp.call("list_records", list.clone()).await?);
+    assert_eq!(read["note"]["text"], "Synthetic note A");
+    let read_note = read["note_id"].clone();
+    assert!(read_note.is_string(), "{read}");
+    let listed = mcp.call("list_records", list.clone()).await?.ok();
+    let target = json!({"id": row.id, "version": listed["data"]["records"][0]["version"]});
+    let change = |fields: Value| {
+        json!({
+            "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+            "target": target, "reason": "Synthetic correction", "fields": fields,
+        })
+    };
+
+    // a person edits the note to B before the agent submits
+    sqlx::query("update note set status = 'superseded' where attach_to = $1")
+        .bind(&row.src_id)
+        .execute(&w.db.pool)
+        .await?;
+    attach_journal(&w, &row.src_id, "Synthetic note B", Some(source.into()), false).await?;
+    let stale = mcp
+        .call(
+            "propose_change",
+            change(json!({"note": "Synthetic fix", "note_id": read_note})),
+        )
+        .await?
+        .err();
+    assert_eq!(stale["code"], "stale_version", "{stale}");
+    let missing = mcp
+        .call("propose_change", change(json!({"note": "Synthetic fix"})))
+        .await?
+        .err();
+    assert_eq!(missing["code"], "bad_input", "{missing}");
+    assert_eq!(missing["field"], "fields.note_id", "{missing}");
+    let alone = mcp
+        .call("propose_change", change(json!({"value": "8", "note_id": read_note})))
+        .await?
+        .err();
+    assert_eq!(alone["field"], "fields.note_id", "{alone}");
+
+    let current = listed_fields(&mcp.call("list_records", list).await?)["note_id"].clone();
+    let queued = mcp
+        .call(
+            "propose_change",
+            change(json!({"note": "Synthetic fix", "note_id": current})),
+        )
+        .await?
+        .ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review", "{queued}");
+    let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
+    let payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(proposal)
+        .fetch_one(&w.db.pool)
+        .await?;
+    // the stored patch keeps the note only
+    assert!(payload["draft"]["fields"].get("note_id").is_none(), "{payload}");
+    assert_eq!(payload["previous_fields"]["note"], "Synthetic note B");
+    Ok(())
+}
+
+/// A note change queued before OwnHealth recorded which note it replaces cannot say which note the
+/// proposer saw: approval refuses it with a stale-proposal answer and changes no note.
+#[tokio::test]
+async fn an_older_note_change_without_its_note_is_refused_at_approval() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    for (mode, replacement) in [("clear", Value::Null), ("replace", json!("Synthetic new note"))] {
+        let row = observation(
+            &w,
+            json!({"alias_group": format!("synthetic_legacy_{mode}")}),
+            source.clone(),
+        )
+        .await?;
+        attach_journal(
+            &w,
+            &row.src_id,
+            "Synthetic kept note",
+            Some(source.clone().into()),
+            false,
+        )
+        .await?;
+        let queued = propose_correction(&mcp, row.id, json!({"note": replacement}))
+            .await?
+            .ok();
+        let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
+        sqlx::query("update review_item set payload = payload - 'replaces_note' where id = $1")
+            .bind(proposal)
+            .execute(&w.db.pool)
+            .await?;
+        let refused = accept_correction(&w, queued).await.err().map(|e| e.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("stale_version") && e.contains("which note")),
+            "{mode}: {refused:?}"
+        );
+        let notes: Vec<String> =
+            sqlx::query_scalar("select body from note where status = 'current' and attach_to = $1 order by body")
+                .bind(&row.src_id)
+                .fetch_all(&w.db.pool)
+                .await?;
+        assert_eq!(notes, ["Synthetic kept note"], "{mode}");
+        let open: String = sqlx::query_scalar("select status from review_item where id = $1")
+            .bind(proposal)
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(open, "open", "{mode}");
+    }
     Ok(())
 }

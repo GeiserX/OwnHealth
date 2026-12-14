@@ -232,6 +232,7 @@ fn draw(values: Vec<Obs>) -> Draw {
     Draw {
         date,
         obs: values.into_iter().map(|o| (o.group.clone(), o)).collect(),
+        ..Default::default()
     }
 }
 
@@ -641,5 +642,183 @@ async fn one_document_without_a_report_key_splits_its_draws_by_day() -> R {
         .filter(|i| i["id"] == "fib4" && i["status"] == "ok" && i["date"] == "2025-11-20")
         .collect();
     assert_eq!(fib4, Vec::<&Value>::new());
+    Ok(())
+}
+
+async fn typed_result(
+    tx: &mut sqlx::PgConnection,
+    profile: uuid::Uuid,
+    src: &str,
+    (group, value, unit): (&str, &str, &str),
+    at: &str,
+    exact: bool,
+) -> R {
+    // a hand-typed result: no document and no report, timed or date-only
+    in_report(tx, profile, src, (group, value, unit), at, exact, None).await
+}
+
+/// One result through the production writer, which keeps the entered offset and local date.
+async fn in_report(
+    tx: &mut sqlx::PgConnection,
+    profile: uuid::Uuid,
+    src: &str,
+    (group, value, unit): (&str, &str, &str),
+    at: &str,
+    exact: bool,
+    report_key: Option<&str>,
+) -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectivePrecision, ObservationIn, commit_observation};
+    let o = ObservationIn::from_json(json!({
+        "profile_id": profile, "printed_name": group, "printed_value": value, "printed_unit": unit,
+        "value_num": value, "alias_group": group, "unit_ucum": unit, "derivation_version": "test",
+        "effective_at": at, "report_key": report_key,
+    }))?;
+    let mut opts = CommitOptions::new("person");
+    opts.effective_precision = if exact {
+        EffectivePrecision::Exact
+    } else {
+        EffectivePrecision::Date
+    };
+    commit_observation(tx, &o, &ownhealth_core::provenance::SrcRef::Id(src.into()), opts).await?;
+    Ok(())
+}
+
+fn homa_on(got: &Value, date: &str) -> Vec<Value> {
+    got["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["id"] == "homa_ir" && i["date"] == date)
+        .cloned()
+        .collect()
+}
+
+/// core-data-06: hand-typed results pair by their collection time. A later glucose on the same day
+/// neither replaces the morning one nor completes the morning insulin, and two date-only glucose
+/// values on one day pair with nothing.
+#[tokio::test]
+async fn typed_results_pair_by_their_collection_time() -> R {
+    install_fake_genome();
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let sam = s.pid("sam");
+    let src: String = sqlx::query_scalar("select src_id from observation where profile_id = $1 limit 1")
+        .bind(sam)
+        .fetch_one(&mut *tx)
+        .await?;
+    let glucose = |v| ("glucose", v, "mg/dL");
+    let insulin = |v| ("insulin", v, "u[IU]/mL");
+    typed_result(&mut tx, sam, &src, glucose("90"), "2025-06-02T08:00:00Z", true).await?;
+    // the same morning instant typed with another offset
+    typed_result(&mut tx, sam, &src, insulin("9"), "2025-06-02T10:00:00+02:00", true).await?;
+    let (offset, day): (Option<i16>, Option<NaiveDate>) = sqlx::query_as(
+        "select effective_offset_minutes, effective_date from observation where profile_id = $1 \
+         and alias_group = 'insulin' and effective_precision = 'exact'",
+    )
+    .bind(sam)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!((offset, day), (Some(120), NaiveDate::from_ymd_opt(2025, 6, 2)));
+    typed_result(&mut tx, sam, &src, glucose("180"), "2025-06-02T19:00:00Z", true).await?;
+    let got = calc::document(&mut tx, sam, as_of()).await?;
+    let homa = homa_on(&got, "2025-06-02");
+    assert_eq!(homa.len(), 1, "{homa:?}");
+    assert_eq!(homa[0]["status"], "ok", "{homa:?}");
+    let value = homa[0]["value"].as_str().map(d).unwrap_or_default();
+    assert_eq!(value.normalize(), d("2"), "{homa:?}");
+
+    // An isolated evening result cannot complete the morning draw.
+    typed_result(&mut tx, sam, &src, insulin("9"), "2025-06-03T08:00:00Z", true).await?;
+    typed_result(&mut tx, sam, &src, glucose("180"), "2025-06-03T19:00:00Z", true).await?;
+    // Two active readings of one input at the same instant are ambiguous too.
+    typed_result(&mut tx, sam, &src, glucose("90"), "2025-06-04T08:00:00Z", true).await?;
+    typed_result(&mut tx, sam, &src, glucose("180"), "2025-06-04T08:00:00Z", true).await?;
+    typed_result(&mut tx, sam, &src, insulin("9"), "2025-06-04T08:00:00Z", true).await?;
+
+    // two date-only glucose values on one day: which one went with the insulin is unknown
+    typed_result(&mut tx, sam, &src, glucose("90"), "2025-07-03T00:00:00Z", false).await?;
+    typed_result(&mut tx, sam, &src, insulin("9"), "2025-07-03T00:00:00Z", false).await?;
+    typed_result(&mut tx, sam, &src, glucose("180"), "2025-07-03T00:00:00Z", false).await?;
+    let got = calc::document(&mut tx, sam, as_of()).await?;
+    for day in ["2025-06-03", "2025-06-04", "2025-07-03"] {
+        assert!(homa_on(&got, day).is_empty(), "{day}");
+    }
+    Ok(())
+}
+
+/// core-data-17: the FIB-4 band is read from the unrounded result, and the value shown never rounds
+/// across the cutoff it was judged against.
+#[test]
+fn rounding_for_display_never_changes_the_fib4_band() {
+    // age 50, ALT 25 (square root 5), platelets 250: FIB-4 = AST / 25
+    let p = person("1975-01-01", Some(Sex::Female));
+    let at_precision = |ast: &str, p: &Person, precision| {
+        let mut calc = calc_row("fib4").clone();
+        calc.precision = precision;
+        let items = calc::evaluate(
+            data(),
+            &calc,
+            &[draw(vec![
+                obs("ast", ast, "U/L", "2025-06-01", "src_ast"),
+                obs("alt", "25", "U/L", "2025-06-01", "src_alt"),
+                obs("platelets", "250", "10*9/L", "2025-06-01", "src_plt"),
+            ])],
+            p,
+            as_of(),
+        );
+        (
+            items[0]["value"].as_str().unwrap_or_default().to_string(),
+            items[0]["category"]["code"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    let at = |ast| at_precision(ast, &p, 2);
+    let (value, band) = at("32.4"); // 1.296
+    assert_eq!(band, "fib4.low");
+    assert_eq!(value, "1.296");
+    assert_eq!(at("32.5"), ("1.30".into(), "fib4.mid".into())); // exactly 1.3 is not below it
+    assert_eq!(at("66.75"), ("2.67".into(), "fib4.mid".into())); // exactly 2.67 is not above it
+    let (value, band) = at("66.85"); // 2.674
+    assert_eq!(band, "fib4.high");
+    assert_eq!(value, "2.674");
+    assert_eq!(at("50"), ("2.00".into(), "fib4.mid".into()));
+    for ast in ["32.4", "32.5", "66.75", "66.85"] {
+        assert_eq!(at_precision(ast, &p, 1).1, at(ast).1);
+    }
+    let older = person("1950-01-01", Some(Sex::Female));
+    for precision in [1, 2] {
+        assert_eq!(at_precision("33.3333333", &older, precision).1, "fib4.low");
+        assert_eq!(at_precision("33.3333334", &older, precision).1, "fib4.mid");
+    }
+}
+
+/// One report can hold two timed collections: each pairs on its own, and neither refuses the other.
+#[tokio::test]
+async fn one_report_keeps_its_timed_collections_apart() -> R {
+    install_fake_genome();
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let sam = s.pid("sam");
+    let src: String = sqlx::query_scalar("select src_id from observation where profile_id = $1 limit 1")
+        .bind(sam)
+        .fetch_one(&mut *tx)
+        .await?;
+    let report = Some("synthetic-report-1");
+    for (group, value, unit, at) in [
+        ("glucose", "90", "mg/dL", "2025-06-02T08:00:00Z"),
+        ("insulin", "9", "u[IU]/mL", "2025-06-02T08:00:00Z"),
+        ("glucose", "180", "mg/dL", "2025-06-02T19:00:00Z"),
+        ("insulin", "18", "u[IU]/mL", "2025-06-02T19:00:00Z"),
+    ] {
+        in_report(&mut tx, sam, &src, (group, value, unit), at, true, report).await?;
+    }
+    let got = calc::document(&mut tx, sam, as_of()).await?;
+    let homa = homa_on(&got, "2025-06-02");
+    assert_eq!(homa.len(), 2, "{homa:?}");
+    let mut values: Vec<Decimal> = homa
+        .iter()
+        .map(|h| h["value"].as_str().map(d).unwrap_or_default().normalize())
+        .collect();
+    values.sort();
+    assert_eq!(values, vec![d("2"), d("8")], "{homa:?}");
     Ok(())
 }

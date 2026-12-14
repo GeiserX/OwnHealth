@@ -219,6 +219,13 @@ async fn amended_edition_links_confirms_and_queues_changed_values() -> R {
         .map(|o| o["status"].as_str().unwrap_or("").to_string())
         .collect();
     assert_eq!(statuses, BTreeSet::from(["provisional".to_string()])); // the first edition said "provisional"
+    // the slip prints when the sample was collected; both editions keep that time
+    let precisions: BTreeSet<String> = obs(&mut c, a)
+        .await?
+        .iter()
+        .map(|o| o["effective_precision"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(precisions, BTreeSet::from(["exact".to_string()]));
 
     let b = e.store_pdf(&mut c, &pdf_b, "b.pdf").await?;
     let sb = import_pdf(&mut c, &e.blobs, b, false).await?;
@@ -255,6 +262,7 @@ async fn amended_edition_links_confirms_and_queues_changed_values() -> R {
     assert_eq!(amended.len(), 1);
     assert_ne!(amended[0]["payload"]["old_printed_value"], "142");
     assert_eq!(amended[0]["observation_id"], old["glucose"]["id"]);
+    assert_eq!(amended[0]["payload"]["effective_precision"], "exact");
     assert!(
         amended[0]["reasons"]
             .as_array()
@@ -277,6 +285,7 @@ async fn amended_edition_links_confirms_and_queues_changed_values() -> R {
     assert_eq!(new["printed_value"], "142");
     assert_eq!(uuid(&new["document_id"]), b);
     assert_eq!(new["accepted_by"], "person");
+    assert_eq!(new["effective_precision"], "exact");
     // every row of edition b is accounted for: linked, queued or committed
     let runs: Vec<(String, i64)> = sqlx::query_as(
         "select c.state, count(*) from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
@@ -727,6 +736,69 @@ async fn the_same_value_from_another_lab_on_the_same_day_is_kept() -> R {
     assert_eq!(s.reasons.get("duplicate"), None, "{}", s.to_value());
     assert_eq!(s.accepted, 3, "{}", s.to_value());
     assert_eq!(glucose_rows(&mut c).await?, 2, "two labs, two facts");
+    Ok(())
+}
+
+/// A report with a collection time stores that time; an evening draw on the same day is then
+/// another collection, not the morning one again.
+#[tokio::test]
+async fn a_timed_report_keeps_its_collection_time() -> R {
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let a = e
+        .store_pdf(&mut c, &labnorte("LN-T1", "14/09/2026 08:15", &[GLUCOSE]), "a.pdf")
+        .await?;
+    let s = import_pdf(&mut c, &e.blobs, a, false).await?;
+    assert_eq!(s.accepted, 1, "{}", s.to_value());
+    let stored = obs(&mut c, a).await?;
+    assert_eq!(stored[0]["effective_precision"], "exact", "{stored:?}");
+    let mut rows = vec![GLUCOSE];
+    rows.extend(OTHERS);
+    let b = e
+        .store_pdf(&mut c, &labnorte("LN-T2", "14/09/2026 18:30", &rows), "b.pdf")
+        .await?;
+    let s = import_pdf(&mut c, &e.blobs, b, false).await?;
+    assert_eq!(s.accepted, 3, "{}", s.to_value());
+    assert_eq!(glucose_rows(&mut c).await?, 2, "two draws, two facts");
+    Ok(())
+}
+
+/// A printed 00:00 is a collection time like any other.
+#[tokio::test]
+async fn a_printed_midnight_is_a_collection_time() -> R {
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let a = e
+        .store_pdf(&mut c, &labnorte("LN-M1", "14/09/2026 00:00", &[GLUCOSE]), "a.pdf")
+        .await?;
+    let s = import_pdf(&mut c, &e.blobs, a, false).await?;
+    assert_eq!(s.accepted, 1, "{}", s.to_value());
+    let stored = obs(&mut c, a).await?;
+    assert_eq!(stored[0]["effective_precision"], "exact", "{stored:?}");
+    Ok(())
+}
+
+/// A report with no collection date states no timing, even after a person accepts its row with the
+/// fallback date.
+#[tokio::test]
+async fn no_collection_date_states_no_timing() -> R {
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let b = e
+        .store_pdf(&mut c, &labnorte("LN-U1", "pendiente", &[GLUCOSE]), "b.pdf")
+        .await?;
+    let s = import_pdf(&mut c, &e.blobs, b, false).await?;
+    assert_eq!(s.accepted, 0, "{}", s.to_value());
+    let held = items(&mut c, b, Some("candidate_row")).await?;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0]["payload"]["effective_precision"].is_null(), "{held:?}");
+    accept(&mut c, uuid(&held[0]["id"]), e.fam.user("alex"), None).await?;
+    let stored = obs(&mut c, b).await?;
+    assert_eq!(stored[0]["effective_precision"], "unspecified", "{stored:?}");
+    assert!(stored[0]["effective_date"].is_null(), "{stored:?}");
     Ok(())
 }
 

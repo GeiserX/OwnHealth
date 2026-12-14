@@ -236,7 +236,7 @@ query_observations(call, window, Some(code), None, &["lab", "vital"]).await
 
 == ownhealth-mcp/src/tools/pending.rs
 -- the provider name goes through DocIssuer::shown before it is listed
-select d.id, d.collected_at, d.doc_type, d.mime, d.pages, d.ocr_state, d.provider_name,
+select d.id, d.collected_at, d.doc_type, d.mime, d.pages, d.ocr_state, d.provider_name, l.sort_at,
 
 == ownhealth-mcp/src/tools/profiles.rs
 -- a profile's display name
@@ -258,6 +258,8 @@ _ => "lab",
 -- the observation category names
 "category": {"enum": ["lab", "vital", "wearable"]},
 "lab" => Some("laboratory"),
+Some(&[json!("lab"), json!("vital"), json!("wearable")]),
+Some(&[json!("lab"), json!("vital"), json!("wearable")]),
 
 == ownhealth-mcp/src/tools/source.rs
 -- a visit's own provider, read under the visit's own scope; not a document's issuer

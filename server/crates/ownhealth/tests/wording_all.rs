@@ -97,6 +97,7 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async { dict_words("i2_transfer_") })
     }),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
+    ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
     ("project_support", |_| {
         Box::pin(async { dict_words("st_project_support") })
@@ -105,6 +106,13 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async {
             let mut words = dict_words("cp_")?;
             words.push(ownhealth_api::routes::care_plans::phrases());
+            Ok(words)
+        })
+    }),
+    ("health_log", |_| {
+        Box::pin(async {
+            let mut words = dict_words("hl_")?;
+            words.push(json!({"link_read_only": ownhealth_api::routes::health_log::LINK_READ_ONLY}));
             Ok(words)
         })
     }),

@@ -63,6 +63,7 @@
         }
       }
     },
+    "effective_precision": "string",
     "identity": "=matched",
     "observation": {
       "alias_group": "string",
