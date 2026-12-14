@@ -107,6 +107,9 @@ fn printed(table: &str, row: &Map<String, Value>, origin: &str) -> Value {
     if matches!(table, "family_member" | "family_edge") {
         return json!({"relationship": row.get("relationship").cloned().unwrap_or(Value::Null)});
     }
+    if let Some(spec) = ownhealth_core::health_log::kind_for_table(table) {
+        return json!({"name": w(row.get(spec.title_field), origin)});
+    }
     for col in ["name", "title", "text", "substance", "vaccine", "description"] {
         if let Some(v) = row.get(col).filter(|v| !v.is_null()) {
             return json!({"name": w(Some(v), origin)});
@@ -202,10 +205,9 @@ async fn authorize_source(
     let g = gate::genome_gate(&perm, access::today(), majority);
     let citations = [src_id.to_string()];
     let care_plan = resolved.facts.iter().any(|fact| {
-        matches!(
-            fact.get("table").and_then(Value::as_str),
-            Some("appointment" | "supplement_plan")
-        )
+        let table = fact.get("table").and_then(Value::as_str);
+        matches!(table, Some("appointment" | "supplement_plan"))
+            || table.is_some_and(|t| ownhealth_core::health_log::kind_for_table(t).is_some())
     });
     let hidden = if care_plan {
         gate::hidden_v2_record_sources(conn, &perm, g, &citations).await?
