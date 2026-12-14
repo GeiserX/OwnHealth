@@ -354,6 +354,14 @@ fn local_instant(zone: Tz, wall: NaiveDateTime) -> Option<DateTime<Utc>> {
     Some(after)
 }
 
+/// Today's local date in a series' time zone, so a default window ends on the caller's
+/// current local day rather than the UTC one.
+pub fn local_today(timezone: &str, now: DateTime<Utc>) -> NaiveDate {
+    timezone
+        .parse::<Tz>()
+        .map_or_else(|_| now.date_naive(), |zone| now.with_timezone(&zone).date_naive())
+}
+
 pub fn terms_allow(reader: Reader, providers: &[String]) -> bool {
     !providers.is_empty() && providers.iter().all(|provider| reader.sees(provider))
 }
@@ -765,6 +773,22 @@ mod tests {
         let before = day(apia, 2011, 12, 29);
         let after = day(apia, 2011, 12, 31);
         assert_eq!(before.1, after.0, "the days either side stay contiguous");
+    }
+
+    #[test]
+    fn the_default_end_date_is_today_in_the_series_zone() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 14, 20, 0, 0)
+            .single()
+            .expect("synthetic instant");
+        let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("synthetic date");
+        assert_eq!(local_today("Pacific/Auckland", now), date(2026, 12, 15));
+        assert_eq!(local_today("America/Havana", now), date(2026, 12, 14));
+        let early = Utc
+            .with_ymd_and_hms(2026, 12, 14, 2, 0, 0)
+            .single()
+            .expect("synthetic instant");
+        assert_eq!(local_today("America/Havana", early), date(2026, 12, 13));
     }
 
     #[test]

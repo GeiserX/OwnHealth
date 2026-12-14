@@ -483,6 +483,51 @@ async fn derived_csv_import_is_idempotent_and_stays_out_of_native_rollups() -> R
 }
 
 #[tokio::test]
+async fn derived_series_window_defaults_to_today_in_the_series_zone() -> R {
+    let a = app().await?;
+    let now = Utc::now();
+    // Pick the zone whose date differs from UTC's right now, with an hour of margin either side.
+    // Both zones keep one fixed offset all year.
+    let (zone, hours) = if chrono::Timelike::hour(&now) >= 11 {
+        ("Pacific/Kiritimati", 14)
+    } else {
+        ("Pacific/Pago_Pago", -11)
+    };
+    let offset = chrono::FixedOffset::east_opt(hours * 3600).expect("valid offset");
+    let local = now.with_timezone(&offset).date_naive();
+    let utc = now.date_naive();
+    assert_ne!(local, utc, "the test zone must disagree with UTC");
+    let csv = DAILY_CSV
+        .replace("2026-03-29", &local.to_string())
+        .replace("2026-03-30", &utc.to_string())
+        .replace("Europe/Madrid", zone);
+    let (status, preview) = daily_csv(&a, "preview", &csv, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let (_, saved) = daily_csv(&a, "import", &csv, Some(&preview["checksum"])).await?;
+    let uri = format!(
+        "/profiles/lucia/wearables/derived/{}?metric=hrv_rmssd&statistic=median",
+        saved["id"].as_str().expect("imported series")
+    );
+    let (status, series) = get(&a, "sam", &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    let dates: Vec<_> = series["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|i| i["date"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(dates.last(), Some(&local.to_string()), "{series}");
+    assert!(
+        dates.iter().all(|d| d.as_str() <= local.to_string().as_str()),
+        "{series}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn derived_csv_compares_different_hrv_methods_on_the_same_dates() -> R {
     let a = app().await?;
     import_lucia(&a).await?;

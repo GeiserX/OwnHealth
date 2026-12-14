@@ -122,7 +122,7 @@ async fn series(
         .await?
         .pop()
         .ok_or_else(dw::unavailable)?;
-    let to = q.to.unwrap_or_else(|| Utc::now().date_naive());
+    let to = q.to.unwrap_or_else(|| dw::local_today(&d.method.timezone, Utc::now()));
     let from = q
         .from
         .unwrap_or_else(|| to.checked_sub_days(Days::new(365)).unwrap_or(to));
