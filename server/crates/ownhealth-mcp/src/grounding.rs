@@ -1,15 +1,29 @@
 //! Grounding for `propose` (ingestion.md 7.2, ROADMAP v0.2): a proposed value counts only where the
-//! agent says it is. It must sit on a line that prints one of the analyte's name words before it,
-//! and, when the agent gives a `bbox`, also inside that box (`ownhealth_ocr::grounding`). A box never
-//! replaces the name: the same number printed under another analyte grounds nothing, however large
-//! the box, and neither does the right row outside the claimed box.
+//! agent says it is. The analyte's own cell starts at the matched proposed name sequence on the
+//! line and ends at the next analyte's name after a value (`Glucosa <0,5 mg/dL Creatinina 0,5 mg/dL`
+//! holds two), and, when the agent gives a `bbox`, also inside that box (`ownhealth_ocr::grounding`).
+//! A box never replaces the name: the same number printed under another analyte grounds nothing,
+//! however large the box, and neither does the right row outside the claimed box. Numbers inside the
+//! matched name span (`25` in `Vitamin 25 OH D`, `A1c` in `Hb A1c`) belong to the name, never the
+//! value.
 
 use ownhealth_ingest_pdf::Word;
 use ownhealth_ingest_pdf::classify::fold;
-use ownhealth_ocr::grounding::{Grounding, ground};
+use ownhealth_ocr::grounding::occurrences;
+
+/// Where a proposed value sits on the page, and whether the row there reads as proposed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Located {
+    /// The value's words, widened to the name words on its line.
+    pub bbox: [f64; 4],
+    /// None when the row on the page reads as proposed. Otherwise what differs: `name` (the line
+    /// misses a word of the proposed name: LDL against HDL), `comparator` (`<0,5` against 0.5) or
+    /// `unit` (mg/dL against mmol/L). The location stays, for a person to compare by hand.
+    pub mismatch: Option<&'static str>,
+}
 
 /// The box of `value` on this page's words, widened to the name words on its line; None when the
-/// page does not show it under that name, or not inside `near` when a box is claimed.
+/// page does not show it under that name as proposed, or not inside `near` when a box is claimed.
 pub fn ground_row(
     words: &[Word],
     name: &str,
@@ -17,55 +31,359 @@ pub fn ground_row(
     unit: Option<&str>,
     near: Option<[f64; 4]>,
 ) -> Option<[f64; 4]> {
-    let want = name_tokens(name);
-    let named = |w: &&Word| w.hidden.is_none() && tokens(&w.text).iter().any(|t| want.contains(t));
-    let mut best: Option<([f64; 4], usize)> = None;
-    for anchor in words.iter().filter(named) {
-        // the rest of the anchor's line, to its right
-        let mut rest = [anchor.bbox[2], anchor.bbox[1], f64::INFINITY, anchor.bbox[3]];
-        if let Some(b) = near {
-            // and inside the claimed box (`ground` pads it, so a box a little off still counts)
-            rest = [
-                rest[0].max(b[0]),
-                rest[1].max(b[1]),
-                rest[2].min(b[2]),
-                rest[3].min(b[3]),
-            ];
-        }
-        let Some(hit) = bbox_of(ground(words, value, unit, Some(rest))) else {
-            continue;
-        };
-        let names: Vec<&Word> = words
-            .iter()
-            .filter(named)
-            .filter(|w| same_line(&w.bbox, &hit) && w.bbox[2] <= hit[0])
-            .collect();
-        let mut seen: Vec<String> = names
-            .iter()
-            .flat_map(|w| tokens(&w.text))
-            .filter(|t| want.contains(t))
-            .collect();
-        seen.sort();
-        seen.dedup();
-        if best.is_none_or(|(_, s)| seen.len() > s) {
-            let b = names.iter().fold(hit, |b, w| {
-                [
-                    b[0].min(w.bbox[0]),
-                    b[1].min(w.bbox[1]),
-                    b[2].max(w.bbox[2]),
-                    b[3].max(w.bbox[3]),
-                ]
-            });
-            best = Some((b, seen.len()));
-        }
-    }
-    best.map(|(b, _)| b)
+    locate_row(words, name, value, unit, near)
+        .filter(|l| l.mismatch.is_none())
+        .map(|l| l.bbox)
 }
 
-fn bbox_of(g: Grounding) -> Option<[f64; 4]> {
-    match g {
-        Grounding::Grounded { bbox } => Some(bbox),
-        Grounding::Ungrounded | Grounding::UngroundedNoWordLayer => None,
+/// Locating a number is not verifying a result: this finds where `value` is printed in the cell
+/// right after the matched proposed name sequence (inside `near` when a box is claimed), then
+/// checks that the cell reads as proposed. The comparator must match, and a unit printed beside the
+/// value must be the proposed one. When the proposed name does not appear as a sequence on a line,
+/// a partial name word before the value still keeps the location with a `name` mismatch for manual
+/// comparison. The best location wins: one that reads as proposed, then the one sharing the most
+/// name words.
+pub fn locate_row(
+    words: &[Word],
+    name: &str,
+    value: &str,
+    unit: Option<&str>,
+    near: Option<[f64; 4]>,
+) -> Option<Located> {
+    let want_seq = tokens(name);
+    if want_seq.is_empty() {
+        return None;
+    }
+    let want_partial = name_tokens(name);
+    let mut best: Option<(Located, usize)> = None;
+    let mut record = |located: Located, matched: usize| {
+        let better = best.is_none_or(|(l, s)| (located.mismatch.is_none(), matched) > (l.mismatch.is_none(), s));
+        if better {
+            best = Some((located, matched));
+        }
+    };
+
+    for line in lines(words) {
+        let spans = name_spans(&line, &want_seq);
+        if !spans.is_empty() {
+            for (name_start, name_end) in spans {
+                let end = cell_end(&line, name_end);
+                let value_slice = &line[name_end..end];
+                let value_words: Vec<Word> = value_slice.iter().map(|w| (*w).clone()).collect();
+                // every place the value is printed in the cell: a first one that reads otherwise
+                // (`<0,5` before `0,5`) must not hide a later one that reads as proposed
+                for hit in occurrences(&value_words, value, unit, near) {
+                    // a tall word can join two printed rows into one line: the value must share a
+                    // row with every word of the name itself, not only with the grouped line
+                    let same_row = line[name_start..name_end].iter().all(|n| same_line(&n.bbox, &hit));
+                    let mismatch = if same_row {
+                        reads_as_proposed(value_slice, &hit, value, unit)
+                    } else {
+                        Some("name")
+                    };
+                    let bbox = union_words(&line[name_start..name_end], hit);
+                    record(Located { bbox, mismatch }, want_seq.len());
+                }
+            }
+            continue;
+        }
+
+        // The proposed name was not found as a sequence on this line: if a name word appears
+        // before the value in its cell, report a `name` mismatch with its location.
+        for (i, w) in line.iter().enumerate() {
+            if !tokens(&w.text).iter().any(|t| want_partial.contains(t)) {
+                continue;
+            }
+            let end = cell_end(&line, i + 1);
+            let value_slice = &line[i + 1..end];
+            let value_words: Vec<Word> = value_slice.iter().map(|w| (*w).clone()).collect();
+            for hit in occurrences(&value_words, value, unit, near) {
+                let start = partial_cell_start(&line, i);
+                let names: Vec<&Word> = line[start..=i]
+                    .iter()
+                    .copied()
+                    .filter(|w| tokens(&w.text).iter().any(|t| want_partial.contains(t)))
+                    .collect();
+                let mut seen: Vec<String> = names
+                    .iter()
+                    .flat_map(|w| tokens(&w.text))
+                    .filter(|t| want_partial.contains(t))
+                    .collect();
+                seen.sort();
+                seen.dedup();
+                let bbox = union_words(&names, hit);
+                record(
+                    Located {
+                        bbox,
+                        mismatch: Some("name"),
+                    },
+                    seen.len(),
+                );
+            }
+        }
+    }
+    best.map(|(l, _)| l)
+}
+
+/// Every occurrence of `want` as a contiguous, word-boundary-aligned token sequence on `line`,
+/// returned as half-open word index spans `name_start..name_end`.
+fn name_spans(line: &[&Word], want: &[String]) -> Vec<(usize, usize)> {
+    if want.is_empty() {
+        return Vec::new();
+    }
+    let mut toks: Vec<(String, usize)> = Vec::new();
+    for (word_idx, w) in line.iter().enumerate() {
+        for t in tokens(&w.text) {
+            toks.push((t, word_idx));
+        }
+    }
+    if toks.len() < want.len() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    for start in 0..=toks.len() - want.len() {
+        let end = start + want.len();
+        let starts_word = start == 0 || toks[start - 1].1 != toks[start].1;
+        let ends_word = end == toks.len() || toks[end - 1].1 != toks[end].1;
+        if starts_word && ends_word && toks[start..end].iter().zip(want).all(|((t, _), w)| t == w) {
+            spans.push((toks[start].1, toks[end - 1].1 + 1));
+        }
+    }
+    spans
+}
+
+/// Whether `line[i]` is a label word that can start a new analyte: starts with a letter, reads as
+/// no unit, flag or range, and is not joined to a unit by a slash (`x10^3 / µL`).
+fn is_label(line: &[&Word], read: &[Printed<'_>], i: usize) -> bool {
+    let text = line[i].text.trim();
+    text.starts_with(char::is_alphabetic)
+        && matches!(read[i], Printed::Other(_))
+        && !matches!(read.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/'))
+        && !(i > 0 && matches!(read.get(i - 1), Some(Printed::Unit(u)) if u.ends_with('/')))
+}
+
+/// Index where the cell whose matched name ends at `name_end` stops: the first label word printed
+/// after a value of this analyte, or the end of the line.
+fn cell_end(line: &[&Word], name_end: usize) -> usize {
+    let tail = &line[name_end..];
+    let read: Vec<Printed<'_>> = tail.iter().map(|w| classify(w.text.trim())).collect();
+    let mut valued = false;
+    for (i, w) in tail.iter().enumerate() {
+        let text = w.text.trim();
+        if is_label(tail, &read, i) && valued {
+            return name_end + i;
+        }
+        valued |= read[i] == Printed::Range || text.starts_with(|c: char| c.is_ascii_digit());
+    }
+    line.len()
+}
+
+/// Start index of the cell that holds `anchor_idx` on `line`, used only for partial-name mismatch
+/// boxes when the full proposed name sequence is absent.
+fn partial_cell_start(line: &[&Word], anchor_idx: usize) -> usize {
+    let prefix = &line[..=anchor_idx];
+    let read: Vec<Printed<'_>> = prefix.iter().map(|w| classify(w.text.trim())).collect();
+    let (mut start, mut labelled, mut valued) = (0, false, false);
+    for (i, w) in prefix.iter().enumerate() {
+        let label = is_label(prefix, &read, i);
+        if label && valued {
+            start = i;
+            valued = false;
+        }
+        labelled |= label;
+        valued |= labelled && (read[i] == Printed::Range || w.text.trim().starts_with(|c: char| c.is_ascii_digit()));
+    }
+    start
+}
+
+fn union_words(names: &[&Word], hit: [f64; 4]) -> [f64; 4] {
+    names.iter().fold(hit, |b, w| {
+        [
+            b[0].min(w.bbox[0]),
+            b[1].min(w.bbox[1]),
+            b[2].max(w.bbox[2]),
+            b[3].max(w.bbox[3]),
+        ]
+    })
+}
+
+/// Visible words grouped into lines (vertical overlap of at least half the smaller height), each
+/// sorted left to right.
+fn lines(words: &[Word]) -> Vec<Vec<&Word>> {
+    let mut sorted: Vec<&Word> = words.iter().filter(|w| w.hidden.is_none()).collect();
+    sorted.sort_by(|a, b| a.bbox[1].total_cmp(&b.bbox[1]));
+    let mut out: Vec<Vec<&Word>> = Vec::new();
+    for w in sorted {
+        let line = out.iter_mut().find(|l| l.iter().any(|o| same_line(&o.bbox, &w.bbox)));
+        match line {
+            Some(l) => l.push(w),
+            None => out.push(vec![w]),
+        }
+    }
+    for l in &mut out {
+        l.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+    }
+    out
+}
+
+/// The comparator a printed or proposed value starts with, spelled one way: the leading symbols read
+/// by the shared rules (`=<` is `<=`, `≥` is `>=`), so a lab's spelling never counts as a difference.
+fn comparator(text: &str) -> Option<&'static str> {
+    let t = text.trim();
+    let end = t.find(|c: char| !"<>=≤≥".contains(c)).unwrap_or(t.len());
+    ownhealth_core::titre::normalize_comparator(&t[..end])
+}
+
+/// Whether the words at `hit` read as `value` and `unit`: None when they do, else what differs.
+/// Only the words of the analyte's value cell (`cell_words`, sorted left to right) are read.
+fn reads_as_proposed(cell_words: &[&Word], hit: &[f64; 4], value: &str, unit: Option<&str>) -> Option<&'static str> {
+    let first = cell_words.iter().position(|w| w.bbox[0] >= hit[0] - 0.01)?;
+    let printed = read_printed(cell_words, first, value.split_whitespace().count().max(1));
+    if printed.comparator != comparator(value) {
+        return Some("comparator");
+    }
+    let unit = unit.map(str::trim).filter(|u| !u.is_empty())?;
+    match units_shown(&printed.after) {
+        Some(shown) => (!shown.is_empty() && !shown.iter().any(|s| same_unit(s, unit))).then_some("unit"),
+        // the page cannot settle the unit: a person compares
+        None => Some("unit"),
+    }
+}
+
+/// A printed value as the page shows it: the comparator before it (printed apart or glued) and
+/// every word after it, each read once.
+struct PrintedRow<'a> {
+    comparator: Option<&'static str>,
+    after: Vec<Printed<'a>>,
+}
+
+/// What one word printed after a value is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Printed<'a> {
+    /// A bound, a comparator or a dash of the reference range: `70-100`, `<100`, `70`, `–`.
+    Range,
+    /// A printed flag: `H`, `*`, `↑`.
+    Flag,
+    /// `L`: a low flag or litre. Alone it never shows a unit (see [`units_shown`]).
+    FlagOrLitre,
+    /// A unit or a piece of one: `mg/dL`, `mg`, `/`, `/µL`, `%`.
+    Unit(&'a str),
+    Other(&'a str),
+}
+
+/// Read the words of a line from the value at `line[first]` (`n` words long) on.
+fn read_printed<'a>(line: &[&'a Word], first: usize, n: usize) -> PrintedRow<'a> {
+    let printed = line[first].text.as_str();
+    // a comparator printed apart (`< 0,5`) sits just left of the value
+    let apart = first
+        .checked_sub(1)
+        .map(|i| line[i].text.trim())
+        .filter(|t| !t.is_empty() && t.chars().all(|c| "<>=≤≥".contains(c)))
+        .and_then(comparator);
+    // a numeric value may carry a suffix (92H, 92g) in the same word
+    let glued = printed.trim().trim_start_matches(|c: char| "<>=≤≥+-~ ".contains(c));
+    let suffix = glued.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
+    let after = std::iter::once(suffix)
+        .filter(|s| !s.is_empty() && s.len() < glued.len())
+        .chain(line.iter().skip(first + n).map(|w| w.text.trim()))
+        .filter(|t| !t.is_empty())
+        .map(classify)
+        .collect();
+    PrintedRow {
+        comparator: apart.or_else(|| comparator(printed)),
+        after,
+    }
+}
+
+fn classify(text: &str) -> Printed<'_> {
+    use ownhealth_normalize::text::{looks_like_range, printed_flag_code};
+
+    if text == "L" {
+        Printed::FlagOrLitre
+    } else if looks_like_range(text)
+        || comparator(text).is_some()
+        || matches!(text, "-" | "–" | "—")
+        || text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+    {
+        Printed::Range
+    } else if !matches!(text, "h" | "l") && printed_flag_code(Some(text)).is_some() {
+        Printed::Flag
+    } else if ownhealth_normalize::to_ucum(text).is_some() || text.contains(['/', '%']) {
+        Printed::Unit(text)
+    } else {
+        Printed::Other(text)
+    }
+}
+
+/// The units the words after a value can show: none, one, or two when an `L` starts a unit that
+/// may also be a low flag before the rest (`L / min`: `L/min` or `/min`). Ranges and flags are
+/// skipped; the first unit ends the search, and so does other text. None when the page cannot settle
+/// the unit: a bare `L` (a low flag or litre) with no unit after it. A bare `L` never shows litre, so
+/// it never makes a proposal match.
+fn units_shown(after: &[Printed<'_>]) -> Option<Vec<String>> {
+    let mut shown = Vec::new();
+    let mut bare_l = false;
+    for (i, word) in after.iter().enumerate() {
+        match word {
+            Printed::Range | Printed::Flag => {}
+            Printed::FlagOrLitre => {
+                // a compound joined by a slash is a unit; the loop reads on as if the `L` were a flag
+                let (compound, next) = assemble(after, i);
+                if next > i + 1 {
+                    shown.push(compound);
+                } else {
+                    bare_l = true;
+                }
+            }
+            Printed::Unit(_) => {
+                shown.push(assemble(after, i).0);
+                break;
+            }
+            // other text starts a unit only when a slash joins it to one (`x10^3 / µL`)
+            Printed::Other(_) if matches!(after.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/')) => {
+                shown.push(assemble(after, i).0);
+                break;
+            }
+            Printed::Other(_) => break,
+        }
+    }
+    (!bare_l || !shown.is_empty()).then_some(shown)
+}
+
+/// The unit that starts at `after[start]`, put back together: OCR keeps the words a lab spaced
+/// apart (`mg / dL`), and a `/` joins the unit words on both sides of it. A range or a flag is never
+/// part of a unit. Returns the unit and the index after it.
+fn assemble(after: &[Printed<'_>], start: usize) -> (String, usize) {
+    let text = |p: &Printed<'_>| match *p {
+        Printed::Unit(t) | Printed::Other(t) => Some(t.to_string()),
+        Printed::FlagOrLitre => Some("L".to_string()),
+        Printed::Range | Printed::Flag => None,
+    };
+    let mut unit = text(&after[start]).unwrap_or_default();
+    let mut next = start + 1;
+    while let Some(part) = after.get(next).and_then(|p| text(p).map(|t| (p, t))) {
+        let joins = unit.ends_with('/') || matches!(part.0, Printed::Unit(u) if u.starts_with('/'));
+        if !joins {
+            break;
+        }
+        unit.push_str(&part.1);
+        next += 1;
+    }
+    (unit, next)
+}
+
+/// Two spellings of one unit: the same UCUM code, or the same letters once folded.
+fn same_unit(a: &str, b: &str) -> bool {
+    let fold_unit = |s: &str| -> String {
+        fold(s)
+            .replace(['µ', 'μ'], "u")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    match (ownhealth_normalize::to_ucum(a), ownhealth_normalize::to_ucum(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => fold_unit(a) == fold_unit(b),
     }
 }
 
@@ -125,6 +443,27 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_word_joining_two_rows_never_certifies_the_lower_value() {
+        let tall = |text: &str, b: [f64; 4]| Word {
+            text: text.into(),
+            bbox: b,
+            font: String::new(),
+            size: 9.0,
+            bold: false,
+            hidden: None,
+        };
+        let p = vec![
+            tall("Glucosa", [0.0, 0.0, 50.0, 10.0]),
+            tall("comment", [100.0, 0.0, 120.0, 30.0]),
+            tall("92", [200.0, 15.0, 215.0, 25.0]),
+            tall("mg/dL", [220.0, 15.0, 250.0, 25.0]),
+        ];
+        assert_eq!(ground_row(&p, "Glucosa", "92", Some("mg/dL"), None), None);
+        let found = locate_row(&p, "Glucosa", "92", Some("mg/dL"), None).expect("the location stays");
+        assert_eq!(found.mismatch, Some("name"));
+    }
+
+    #[test]
     fn a_claimed_box_must_hold_the_value() {
         let p = page();
         assert_eq!(
@@ -152,6 +491,325 @@ mod tests {
             ground_row(&p, "Glucosa", "92", Some("mg/dL"), whole_page),
             Some([56.0, 150.0, 360.0, 160.0])
         );
+    }
+
+    fn line(text: &[(&str, f64, f64)], y: f64) -> Vec<Word> {
+        text.iter().map(|(t, x0, x1)| w(t, *x0, y, *x1)).collect()
+    }
+
+    #[test]
+    fn a_shared_word_does_not_certify_another_analyte() {
+        let p = line(
+            &[
+                ("HDL", 56.0, 80.0),
+                ("cholesterol", 84.0, 140.0),
+                ("50", 300.0, 312.0),
+                ("mg/dL", 330.0, 360.0),
+            ],
+            150.0,
+        );
+        let at = locate_row(&p, "LDL cholesterol", "50", Some("mg/dL"), None).expect("printed 50");
+        // the location is kept for a person to compare, but it is not a match
+        assert_eq!(at.mismatch, Some("name"));
+        assert_eq!(ground_row(&p, "LDL cholesterol", "50", Some("mg/dL"), None), None);
+        assert!(ground_row(&p, "HDL cholesterol", "50", Some("mg/dL"), None).is_some());
+    }
+
+    #[test]
+    fn a_bound_is_not_a_measured_value() {
+        let p = line(&[("Glucosa", 56.0, 100.0), ("<0,5H", 300.0, 330.0)], 150.0);
+        let at = locate_row(&p, "Glucosa", "0.5", None, None).expect("printed bound");
+        assert_eq!(at.mismatch, Some("comparator"));
+        assert!(ground_row(&p, "Glucosa", "<0.5", None, None).is_some());
+        // a comparator printed apart counts the same
+        let apart = line(
+            &[("Glucosa", 56.0, 100.0), ("<", 290.0, 296.0), ("0,5", 300.0, 315.0)],
+            150.0,
+        );
+        let at = locate_row(&apart, "Glucosa", "0.5", None, None).expect("separate comparator");
+        assert_eq!(at.mismatch, Some("comparator"));
+        assert!(ground_row(&apart, "Glucosa", "<0,5", None, None).is_some());
+    }
+
+    #[test]
+    fn a_unit_printed_beside_the_value_must_be_the_proposed_one() {
+        let p = page();
+        let at = locate_row(&p, "Glucosa", "92", Some("mmol/L"), None).expect("printed 92");
+        assert_eq!(at.mismatch, Some("unit"));
+        // a localized decimal with the same unit in another spelling still matches
+        let cells = line(
+            &[
+                ("Leucocitos", 56.0, 110.0),
+                ("5,8", 300.0, 315.0),
+                ("x10^3/µL", 330.0, 370.0),
+            ],
+            166.0,
+        );
+        assert!(ground_row(&cells, "Leucocitos", "5.8", Some("10*3/uL"), None).is_some());
+        // a flag beside the value is no unit
+        let flagged = line(
+            &[("Glucosa", 56.0, 100.0), ("92", 300.0, 312.0), ("H", 316.0, 322.0)],
+            150.0,
+        );
+        assert!(ground_row(&flagged, "Glucosa", "92", Some("mg/dL"), None).is_some());
+    }
+
+    fn unit_mismatch(tail: &str, proposed: &str) -> Option<&'static str> {
+        let mut words = page();
+        words.truncate(2);
+        for (i, token) in tail.split_whitespace().enumerate() {
+            let x = 330.0 + 50.0 * i as f64;
+            words.push(w(token, x, 150.0, x + 40.0));
+        }
+        locate_row(&words, "Glucosa", "92", Some(proposed), None)
+            .expect("printed 92")
+            .mismatch
+    }
+
+    #[test]
+    fn printed_flags_do_not_hide_the_unit() {
+        for tail in ["H mmol/L", "L mmol/L", "* mmol/L", "↑ mmol/L", "mmol/L H"] {
+            assert_eq!(unit_mismatch(tail, "mg/dL"), Some("unit"), "{tail}");
+            assert_eq!(unit_mismatch(tail, "mmol/L"), None, "{tail}");
+        }
+        assert_eq!(unit_mismatch("H comment mmol/L", "mg/dL"), None);
+        let mut p = page();
+        p[1].text = "92H".into();
+        assert!(ground_row(&p, "Glucosa", "92", Some("mmol/L"), None).is_none());
+    }
+
+    #[test]
+    fn printed_ranges_do_not_become_units() {
+        for tail in [
+            "70-100 mg/dL",
+            "70 – 100 mg/dL",
+            "<100 mg/dL",
+            "mg/dL 70-100",
+            "H 70-100 mg/dL",
+        ] {
+            assert_eq!(unit_mismatch(tail, "mg/dL"), None, "{tail}");
+            assert_eq!(unit_mismatch(tail, "mmol/L"), Some("unit"), "{tail}");
+        }
+        assert_eq!(unit_mismatch("70-100", "mg/dL"), None);
+        assert_eq!(unit_mismatch("mm3", "mg/dL"), Some("unit"));
+    }
+
+    #[test]
+    fn printed_single_letter_units_are_checked() {
+        for (shown, wrong) in [("g", "kg"), ("U", "mg"), ("h", "s")] {
+            assert_eq!(unit_mismatch(shown, wrong), Some("unit"), "{shown}");
+            assert_eq!(unit_mismatch(shown, shown), None, "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_bare_l_never_makes_a_unit_match() {
+        // a low flag or litre: alone, the page cannot settle the unit
+        for proposed in ["L", "mL", "mg/dL"] {
+            assert_eq!(unit_mismatch("L", proposed), Some("unit"), "{proposed}");
+        }
+        // a unit after it makes it a flag, past ranges and flags
+        for tail in ["L 70-100 mg/dL", "L H mg/dL", "L 70 – 100 mg / dL"] {
+            assert_eq!(unit_mismatch(tail, "L"), Some("unit"), "{tail}");
+            assert_eq!(unit_mismatch(tail, "mg/dL"), None, "{tail}");
+        }
+        // a compound it starts stays a unit, whatever follows
+        for tail in ["L / min L", "L/min L", "L / min H", "L / min 70-100"] {
+            assert_eq!(unit_mismatch(tail, "L/min"), None, "{tail}");
+            assert_eq!(unit_mismatch(tail, "mL/min"), Some("unit"), "{tail}");
+        }
+    }
+
+    #[test]
+    fn comparator_aliases_match_normalizer() {
+        let le = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("=<0,5", 300.0, 330.0),
+                ("mg/dL", 340.0, 370.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&le, "Glucosa", "<=0,5", Some("mg/dL"), None).is_some());
+        let at = locate_row(&le, "Glucosa", "<0,5", Some("mg/dL"), None).expect("printed =<0,5");
+        assert_eq!(at.mismatch, Some("comparator"));
+        assert!(ground_row(&le, "Glucosa", "0,5", Some("mg/dL"), None).is_none());
+
+        let ge = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("=>10", 300.0, 325.0),
+                ("mg/dL", 340.0, 370.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&ge, "Glucosa", ">=10", Some("mg/dL"), None).is_some());
+        let at = locate_row(&ge, "Glucosa", ">10", Some("mg/dL"), None).expect("printed =>10");
+        assert_eq!(at.mismatch, Some("comparator"));
+
+        let apart = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("=<", 285.0, 296.0),
+                ("0,5", 300.0, 315.0),
+                ("mg/dL", 340.0, 370.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&apart, "Glucosa", "<=0.5", Some("mg/dL"), None).is_some());
+    }
+
+    #[test]
+    fn split_printed_units_are_assembled_before_comparison() {
+        for (tail, proposed) in [
+            ("mg / dL", "mg/dL"),
+            ("mg/ dL", "mg/dL"),
+            ("mg /dL", "mg/dL"),
+            ("mmol / L", "mmol/L"),
+            ("H mg / dL 70-100", "mg/dL"),
+            ("70-100 mg / dL", "mg/dL"),
+            ("L / min", "L/min"),
+            ("x10^3 / µL", "10*3/uL"),
+            ("4000-10000 /µL", "/µL"),
+            ("4000-10000 / µL", "/µL"),
+            ("H /µL", "/µL"),
+            ("H / µL 4000-10000", "/µL"),
+            ("L /µL", "/µL"),
+            ("L / µL", "/µL"),
+            ("L / µL 4000-10000", "/µL"),
+        ] {
+            assert_eq!(unit_mismatch(tail, proposed), None, "{tail} vs {proposed}");
+        }
+        for (tail, wrong) in [
+            ("mg / dL", "mg"),
+            ("mg / dL", "mmol/L"),
+            ("mmol / L", "mg/dL"),
+            ("H mg / dL 70-100", "mmol/L"),
+            ("L / min", "mL/min"),
+            ("4000-10000 /µL", "/mL"),
+            ("H /µL", "mg/dL"),
+            ("L /µL", "mL"),
+            ("L / µL", "mg/dL"),
+        ] {
+            assert_eq!(unit_mismatch(tail, wrong), Some("unit"), "{tail} vs {wrong}");
+        }
+    }
+
+    #[test]
+    fn a_later_place_that_reads_as_proposed_wins() {
+        let twice = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("<0,5", 300.0, 318.0),
+                ("mg/dL", 322.0, 352.0),
+                ("0,5", 360.0, 375.0),
+                ("mg/dL", 380.0, 410.0),
+            ],
+            150.0,
+        );
+        let later = ground_row(&twice, "Glucosa", "0.5", Some("mg/dL"), None).expect("the printed 0,5");
+        assert_eq!(later[2], 410.0, "the box ends at the second unit");
+        let first = ground_row(&twice, "Glucosa", "<0,5", Some("mg/dL"), None).expect("the printed <0,5");
+        assert_eq!(first[2], 352.0, "the box ends at the first unit");
+        // no place reads as proposed: the mismatch is kept, with a place to compare
+        let other = locate_row(&twice, "Glucosa", "0.5", Some("mmol/L"), None).expect("located");
+        assert!(other.mismatch.is_some(), "{other:?}");
+    }
+
+    #[test]
+    fn another_analyte_on_the_line_neither_grounds_nor_names() {
+        let two = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("<0,5", 300.0, 318.0),
+                ("mg/dL", 322.0, 352.0),
+                ("Creatinina", 360.0, 410.0),
+                ("0,5", 420.0, 435.0),
+                ("mg/dL", 440.0, 470.0),
+            ],
+            150.0,
+        );
+        // Glucosa's cell prints <0,5: Creatinina's 0,5 never stands in for it
+        let at = locate_row(&two, "Glucosa", "0.5", Some("mg/dL"), None).expect("printed <0,5");
+        assert_eq!(at.mismatch, Some("comparator"));
+        assert_eq!(at.bbox[2], 352.0, "the place stays in Glucosa's cell");
+        assert_eq!(ground_row(&two, "Glucosa", "0.5", Some("mg/dL"), None), None);
+        assert!(ground_row(&two, "Creatinina", "0.5", Some("mg/dL"), None).is_some());
+        // a name word in the previous cell does not complete this cell's name
+        let lipids = line(
+            &[
+                ("LDL", 56.0, 80.0),
+                ("120", 200.0, 215.0),
+                ("mg/dL", 220.0, 250.0),
+                ("HDL", 260.0, 284.0),
+                ("cholesterol", 288.0, 340.0),
+                ("50", 400.0, 412.0),
+                ("mg/dL", 420.0, 450.0),
+            ],
+            150.0,
+        );
+        let at = locate_row(&lipids, "LDL cholesterol", "50", Some("mg/dL"), None).expect("printed 50");
+        assert_eq!(at.mismatch, Some("name"));
+        assert!(ground_row(&lipids, "HDL cholesterol", "50", Some("mg/dL"), None).is_some());
+        // name words that carry digits, and a slash unit, stay in one cell
+        let a1c = line(
+            &[
+                ("Hb", 56.0, 70.0),
+                ("A1c", 74.0, 90.0),
+                ("5,6", 300.0, 315.0),
+                ("x10^3", 320.0, 345.0),
+                ("/", 348.0, 352.0),
+                ("µL", 355.0, 365.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&a1c, "Hb A1c", "5.6", Some("10*3/uL"), None).is_some());
+        let a1c_pct = line(
+            &[
+                ("Hb", 56.0, 70.0),
+                ("A1c", 74.0, 90.0),
+                ("5,6", 300.0, 315.0),
+                ("%", 320.0, 328.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&a1c_pct, "Hb A1c", "5.6", Some("%"), None).is_some());
+        // standalone numbers inside a multi-word name stay part of the name, never a value
+        let vit_d = line(
+            &[
+                ("Vitamin", 56.0, 100.0),
+                ("25", 104.0, 118.0),
+                ("OH", 122.0, 140.0),
+                ("D", 144.0, 154.0),
+                ("32", 300.0, 312.0),
+                ("ng/mL", 320.0, 355.0),
+            ],
+            150.0,
+        );
+        assert!(
+            ground_row(&vit_d, "Vitamin 25 OH D", "32", Some("ng/mL"), None).is_some(),
+            "Vitamin 25 OH D 32 ng/mL should ground"
+        );
+        assert_eq!(
+            ground_row(&vit_d, "Vitamin 25 OH D", "25", Some("ng/mL"), None),
+            None,
+            "25 is part of the analyte name, never the measured value"
+        );
+        // repeated name on the same line: each occurrence is tried and the matching one wins
+        let repeated = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("<0,5", 110.0, 130.0),
+                ("mg/dL", 135.0, 165.0),
+                ("Glucosa", 200.0, 244.0),
+                ("0,5", 254.0, 270.0),
+                ("mg/dL", 275.0, 305.0),
+            ],
+            150.0,
+        );
+        let at = ground_row(&repeated, "Glucosa", "0.5", Some("mg/dL"), None).expect("second Glucosa");
+        assert_eq!(at[0], 200.0);
+        assert_eq!(at[2], 305.0);
     }
 
     #[test]
