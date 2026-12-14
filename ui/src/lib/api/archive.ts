@@ -10,6 +10,7 @@ export interface ArchiveMatch {
 interface ArchiveFact {
 	id: string;
 	label: string | null;
+	/** The saved reading, comparator included; a reviewer's edit can differ from the print. */
 	value: string | null;
 	unit: string | null;
 	date: string | null;

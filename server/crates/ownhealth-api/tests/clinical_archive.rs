@@ -1863,6 +1863,15 @@ async fn accepted_facts_keep_the_saved_comparator_and_no_other_pages_print() -> 
     let path = format!("/documents/{id}/archive");
     let (_, preview) = app.get("alex", &path).await?;
     assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    // The match summary shows the reading the record saved, not the <75 its own page printed.
+    let saved = &preview["facts"][preview["rows"][0]["matches"][0]["id"]
+        .as_str()
+        .context("matched record id")?];
+    assert_eq!(
+        (&saved["value"], &saved["unit"]),
+        (&json!("<70"), &json!("mg/dL")),
+        "{preview}"
+    );
     assert_eq!(
         app.post("alex", &path, Some(json!({"version":preview["version"]})))
             .await?,

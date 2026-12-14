@@ -570,6 +570,7 @@ pub enum Outcome {
 pub struct Fact {
     pub id: Uuid,
     pub label: Option<String>,
+    /// The saved reading, comparator included ([`Reading::saved`]), never the print it replaced.
     pub value: Option<String>,
     pub unit: Option<String>,
     pub date: Option<String>,
@@ -889,12 +890,14 @@ pub async fn compare_many(
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        // Summary text is cut in SQL; the full record is only read for comparison, once per record.
+        // Summary text is cut in SQL; the full record is only read for comparison, once per record. A
+        // reading shows what the record saved, which a reviewer's edit can move away from its print.
         let cut = SUMMARY_CHARS + 1;
+        let [saved_cmp, saved_value, saved_unit] = saved_reading_sql("to_jsonb(f)");
         let sql = format!(
             "select f.id, left(f.{label}::text, {cut}) as label,
-             left(to_jsonb(f)->>'printed_value', {cut}) as value,
-             left(to_jsonb(f)->>'printed_unit', {cut}) as unit,
+             left(coalesce({saved_cmp}, '') || {saved_value}, {cut}) as value,
+             left({saved_unit}, {cut}) as unit,
              left(coalesce(to_jsonb(f)->>'effective_date', to_jsonb(f)->>'{date}'), {cut}) as date,
              left(to_jsonb(f)->>'{detail}', {cut}) as detail, to_jsonb(f) - 'fhir' as fields,
              {provider} as provider
@@ -1267,19 +1270,24 @@ pub struct AcceptedFact {
     pub page: Option<i32>,
 }
 
+/// The SQL of the reading a saved record holds ([`Reading::saved`]), read from the JSON object `row`:
+/// comparator, number and unit, or the printed text and unit when no number was saved.
+fn saved_reading_sql(row: &str) -> [String; 3] {
+    [
+        format!("case when {row}->>'value_num' is not null then {row}->>'value_cmp' end"),
+        format!("coalesce({row}->>'value_num', {row}->>'printed_value')"),
+        format!("case when {row}->>'value_num' is not null then {row}->>'unit_ucum' else {row}->>'printed_unit' end"),
+    ]
+}
+
 /// Only current accepted facts of the document's current owner. The caller checks file access.
 pub async fn accepted_facts(conn: &mut PgConnection, perm: &Permission, document: Uuid) -> Result<Vec<AcceptedFact>> {
     let mut facts = Vec::new();
     for kind in RECORD_KINDS.iter().copied().filter(|k| perm.has(k.scope())) {
         let is_observation = matches!(kind, RecordKind::Observation);
-        // The saved reading: its own comparator, number and unit, or the printed text without a number.
         let saved = |row: &str| {
-            format!(
-                "case when {row}->>'value_num' is not null then {row}->>'value_cmp' end as saved_cmp,
-                coalesce({row}->>'value_num', {row}->>'printed_value') as saved_value,
-                case when {row}->>'value_num' is not null then {row}->>'unit_ucum' else {row}->>'printed_unit' end
-                  as saved_unit"
-            )
+            let [cmp, value, unit] = saved_reading_sql(row);
+            format!("{cmp} as saved_cmp, {value} as saved_value, {unit} as saved_unit")
         };
         let sql = format!(
             "select f.id, $3::text as kind, to_jsonb(f)->>'{label}' as label, to_jsonb(f)->>'printed_value' as value,
