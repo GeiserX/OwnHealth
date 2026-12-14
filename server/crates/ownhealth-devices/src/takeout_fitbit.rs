@@ -64,6 +64,15 @@ pub fn register() {
     jobs::register_handler(JOB, |ctx, job| Box::pin(garmin_zip::run(ctx, job, EXPORT)));
 }
 
+/// Whether a stored Fitbit Takeout member is a detail file: readings through the day or night, apart
+/// from the vendor's own value for the day. The same rule `scan` files them by, so an export stored
+/// before its record said so is read the way it is filed now.
+pub(crate) fn is_detail_member(name: &str) -> bool {
+    fitbit_takeout_path(name)
+        .and_then(|(_, rest)| member_kind(rest))
+        .is_some_and(|kind| matches!(kind, MemberKind::Readings(m) if !m.daily))
+}
+
 fn refuse(code: &str) -> Error {
     Error::Upload(code.into())
 }
@@ -652,7 +661,7 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
             report.omit(name, "no_readings");
             continue;
         }
-        imported.push((name, Vec::new()));
+        imported.push((name, Vec::new(), !kind.daily));
         for (minute, incoming) in member_minutes {
             match minutes.entry(minute) {
                 Entry::Vacant(slot) => {
@@ -662,8 +671,11 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
             }
         }
         for (t, sample) in member_points {
-            // Keep the existing last-ZIP-member precedence for non-heart-rate metrics.
-            match non_heart_rate.entry((sample.metric, t)) {
+            // Keep the existing last-ZIP-member precedence for non-heart-rate metrics. A day's summary
+            // and a detail reading at the same instant are different readings only when they go to
+            // different sources (`detail_source`); sharing one, the later member wins, as before.
+            let own_source = garmin_zip::detail_source(!kind.daily, sample.metric);
+            match non_heart_rate.entry((sample.metric, own_source, t)) {
                 Entry::Vacant(slot) => {
                     slot.insert((index, member, sample));
                 }
@@ -684,8 +696,8 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
     for (_, member, sample) in non_heart_rate.into_values() {
         imported[member].1.push(sample);
     }
-    for (name, samples) in imported {
-        report.add_member(name, samples);
+    for (name, samples, detail) in imported {
+        report.add_member(name, samples, detail);
     }
     Ok(())
 }
