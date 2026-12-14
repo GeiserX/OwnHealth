@@ -162,14 +162,12 @@ async fn a_series_committed_after_a_catalogue_page_stays_out_of_its_continuation
     let mut stamping = w.db.pool.begin().await?;
     series_with_id(&mut stamping, &w, "Phone D", D).await?;
     let all = json!({"profile": "alex", "view": "derived", "from": "2026-03-29", "to": "2026-03-29", "limit": 10});
-    let waiting = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        cl.call("get_wearables", all.clone()),
-    )
-    .await;
-    assert!(waiting.is_err(), "a catalogue page went past an import in progress");
+    // the same request that waited is the one checked: it must list D once the import commits
+    let mut waiting = std::pin::pin!(cl.call("get_wearables", all));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut waiting).await;
+    assert!(early.is_err(), "a catalogue page went past an import in progress");
     stamping.commit().await?;
-    let listed = cl.call("get_wearables", all).await?.ok();
+    let listed = waiting.await?.ok();
     assert_eq!(ids(&listed), [A, D, B, C], "{listed}");
     sqlx::raw_sql("alter table wearable_derivation alter column id set default gen_random_uuid()")
         .execute(&w.db.pool)
