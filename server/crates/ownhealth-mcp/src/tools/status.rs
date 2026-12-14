@@ -51,7 +51,8 @@ conditions, gaps and corrections, each fact with its src id. Call this first for
 or 'what should I ask my doctor' question. Quote flags with their src ids; drill down with get_trend or \
 search_observations only for the flags that matter. never_measured and stale are gaps: missing is not \
 normal. A system with status 'nodata' has no assessed result: a measured result without a range, \
-comparable history, or a lab flag stays unassessed. Keep state_hash: the same hash later means nothing changed. Do not restate a flag as a \
+comparable history, or a lab flag stays unassessed. A note marked truncated is whole in get_source with its src id. Keep state_hash: the same hash \
+later means nothing changed. Do not restate a flag as a \
 diagnosis; use the template text or the cited range. Information, not diagnosis.";
 
 fn schema() -> Value {

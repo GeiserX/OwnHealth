@@ -32,12 +32,14 @@
         "call_state": {
           "|": [
             "=alt",
-            "=ref"
+            "=ref",
+            "null"
           ]
         },
         "category": {
           "|": [
             "=carrier",
+            "=hla",
             "=pgx"
           ]
         },
@@ -78,7 +80,12 @@
           ]
         },
         "prs": "null",
-        "rsid": "string",
+        "rsid": {
+          "|": [
+            "null",
+            "string"
+          ]
+        },
         "src": "src_id",
         "stale": {
           "|": [
@@ -102,7 +109,8 @@
         "zygosity": {
           "|": [
             "=het",
-            "=ref"
+            "=ref",
+            "null"
           ]
         }
       }

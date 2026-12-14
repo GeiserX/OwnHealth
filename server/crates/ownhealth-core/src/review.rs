@@ -420,12 +420,95 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     })
 }
 
+/// Archive rows keep the same candidate and page evidence as other PDF review.
+pub fn archive_pdf(item: &ReviewItem) -> bool {
+    item.kind == "candidate_row" && item.payload["archive_pdf"] == true
+}
+
+pub async fn accept_archive_link(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    item: &ReviewItem,
+    user: Uuid,
+    target: Uuid,
+) -> Result<Option<String>> {
+    let locked = lock_item(conn, item.id, "open", Decision::Accept(None)).await?;
+    if !archive_pdf(&locked) || locked.payload != item.payload {
+        return Err(Error::Review("The source row changed. Refresh the preview.".into()));
+    }
+    let mut source: SrcIn = serde_json::from_value(locked.payload["src"].clone())?;
+    source.actor_kind = "user".into();
+    source.actor_id = Some(user);
+    source.import_ref = Some(format!("archive:review:{}", locked.id));
+    let mut linked = crate::archive::link_many(
+        conn,
+        Some(perm),
+        vec![(crate::archive::RecordKind::Observation, target, source)],
+    )
+    .await?;
+    sqlx::query("update candidate_row set state = 'confirmed', observation_id = $1 where id = $2")
+        .bind(target)
+        .bind(locked.candidate_row_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("update review_item set status = 'accepted', decided_by = $1, decided_at = now(), result_ids = $2 where id = $3")
+        .bind(user).bind([target].as_slice()).bind(locked.id).execute(conn).await?;
+    Ok(linked.pop())
+}
+
 /// Store a candidate row from a document and route it (auto-accept or review).
 pub async fn submit_candidate(
     conn: &mut PgConnection,
     run_id: Uuid,
     cand: &CandidateIn,
     allowance: &str,
+    identity: &str,
+    threshold: f64,
+    provisional: bool,
+) -> Result<RouteResult> {
+    submit_candidate_with_mode(
+        conn,
+        run_id,
+        cand,
+        CandidateMode::Standard(allowance),
+        identity,
+        threshold,
+        provisional,
+    )
+    .await
+}
+
+pub async fn submit_archive_candidate(
+    conn: &mut PgConnection,
+    run_id: Uuid,
+    cand: &CandidateIn,
+    identity: &str,
+    threshold: f64,
+    provisional: bool,
+    timing: crate::archive::PrintedTiming,
+) -> Result<RouteResult> {
+    submit_candidate_with_mode(
+        conn,
+        run_id,
+        cand,
+        CandidateMode::Archive { timing },
+        identity,
+        threshold,
+        provisional,
+    )
+    .await
+}
+
+enum CandidateMode<'a> {
+    Standard(&'a str),
+    Archive { timing: crate::archive::PrintedTiming },
+}
+
+async fn submit_candidate_with_mode(
+    conn: &mut PgConnection,
+    run_id: Uuid,
+    cand: &CandidateIn,
+    mode: CandidateMode<'_>,
     identity: &str,
     threshold: f64,
     provisional: bool,
@@ -471,6 +554,14 @@ pub async fn submit_candidate(
     extra.insert("cells".into(), cand.cells.clone());
     extra.insert("page_no".into(), json!(cand.page_no));
     extra.insert("bbox".into(), json!(cand.bbox));
+    let allowance = match mode {
+        CandidateMode::Standard(allowance) => allowance,
+        CandidateMode::Archive { timing } => {
+            extra.insert("archive_pdf".into(), json!(true));
+            extra.insert(crate::archive::TIMING_KEY.into(), json!(timing));
+            "agent"
+        }
+    };
     let result = route_fact(
         &mut *conn,
         RouteFact {
@@ -1047,6 +1138,19 @@ pub struct McpChange {
     /// References that the reviewer must still be allowed to open before seeing this change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_documents: Vec<Uuid>,
+    /// Set on every observation correction that changes `fields.note`: the one journal note it
+    /// replaces, the note `list_records` showed the proposer. Every other note on the reading
+    /// follows the new version. A note change without it predates this record and cannot say
+    /// which note it replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_note: Option<ReplacedNote>,
+}
+
+/// The note a note correction replaces, resolved when the proposal was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacedNote {
+    /// The journal note `list_records` showed, or none when it showed no note.
+    pub note: Option<Uuid>,
 }
 
 pub fn shows_mcp_change(item: &ReviewItem, perm: &crate::access::Permission) -> bool {

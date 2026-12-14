@@ -40,16 +40,53 @@ pub(super) const LIMITATION: &str = "Nothing is saved until a person confirms it
 #[allow(clippy::unwrap_used)]
 // These validation patterns are source literals.
 static SRC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^src_[a-z0-9_]+$").unwrap());
-#[allow(clippy::unwrap_used)]
-static FINDING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^f_[0-9a-f]{4,16}$").unwrap());
+
+/// Keep actionable errors for known requests before the closed schema rejects them.
+pub(super) fn check_limits(args: &Map<String, Value>) -> ToolResult<()> {
+    match args.get("kind").and_then(Value::as_str) {
+        Some("finding_status") => Err(ToolError::fix(
+            "bad_input",
+            "OwnHealth cannot apply a genome finding status through propose.",
+            "Propose a note attached to the finding's src id instead (kind note, attach_to).",
+        )
+        .into()),
+        Some("observations")
+            if args
+                .get("payload")
+                .and_then(|p| p.get("rows"))
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows.len() > MAX_PROPOSAL_ROWS) =>
+        {
+            Err(ToolError::fix(
+                "propose_cap",
+                format!("At most {MAX_PROPOSAL_ROWS} rows per call."),
+                "Split the proposal.",
+            )
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
 
 fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "profile": {"type": "string"},
-            "kind": {"enum": ["observations", "note", "finding_status", "medication"]},
-            "payload": {"type": "object"},
+            "kind": {"enum": ["observations", "note", "medication"]},
+            "payload": {"type": "object", "description": "Its fields depend on kind; see the allOf branches."},
+            "cursor": {
+                "type": "string",
+                "description": "next_cursor of a proposal whose rows did not fit: repeat the same call with it to read \
+    the next rows. A repeat finds the same proposal; nothing new is queued or charged.",
+            },
+            "request_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "A UUID you choose for this proposal. Retrying with the same request_id returns the \
+    first answer and the proposal's review_status, even after a person decided it; a new request_id is a new proposal. \
+    Without it, a retry matches only a proposal that is still open.",
+            },
             "based_on": {
                 "type": "array",
                 "items": {"type": "string", "maxLength": 80},
@@ -58,6 +95,86 @@ fn schema() -> Value {
             },
         },
         "required": ["kind", "payload"],
+        "allOf": [
+            {"if": {"properties": {"kind": {"const": "observations"}}, "required": ["kind"]},
+             "then": {"properties": {"payload": observations_schema()}}},
+            {"if": {"properties": {"kind": {"const": "note"}}, "required": ["kind"]},
+             "then": {"properties": {"payload": note_schema()}}},
+            {"if": {"properties": {"kind": {"const": "medication"}}, "required": ["kind"]},
+             "then": {"properties": {"payload": medication_schema()}}},
+        ],
+        "additionalProperties": false,
+    })
+}
+
+fn text(min: usize, max: Option<usize>, nullable: bool) -> Value {
+    let mut t = json!({"type": if nullable { json!(["string", "null"]) } else { json!("string") }, "minLength": min});
+    if let Some(max) = max {
+        t["maxLength"] = json!(max);
+    }
+    t
+}
+
+fn observations_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["doc_id", "rows"],
+        "properties": {
+            "doc_id": {"type": "string", "maxLength": 80,
+                       "description": "The document the rows were read from: a doc_id from list_documents or list_pending_documents."},
+            "rows": {
+                "type": "array", "minItems": 1, "maxItems": MAX_PROPOSAL_ROWS,
+                "items": {
+                    "type": "object",
+                    "required": ["name", "value", "date", "page"],
+                    "properties": {
+                        "name": text(1, Some(200), false),
+                        "value": {"type": ["string", "number"], "description": "As printed: 97, \"1,62\", \"<5\"."},
+                        "unit": text(0, Some(40), true),
+                        "range": text(0, Some(80), true),
+                        "date": {"type": "string", "format": "date", "description": "YYYY-MM-DD, the day measured."},
+                        "page": {"type": ["integer", "string"], "minimum": 1, "maximum": 10000,
+                                 "description": "The page, from 1. A whole number in a string, such as \"2\", is read as that number."},
+                        "bbox": {"type": ["array", "null"], "items": {"type": ["number", "string"]}, "minItems": 4, "maxItems": 4,
+                                 "description": "x0 top x1 bottom from get_document_page. Numbers in strings are read as numbers."},
+                    },
+                    "additionalProperties": false,
+                },
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn note_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+            "text": text(1, Some(4000), false),
+            "attach_to": {"type": ["string", "null"],
+                          "description": "A src id the note is about, or \"status\" (the default) for the profile's priorities."},
+            "lang": {"enum": ["es", "en", null]},
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn medication_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["action", "name", "date"],
+        "properties": {
+            "action": {"enum": ["start", "stop", "change"]},
+            "kind": {"enum": ["medication", "supplement", null],
+                     "description": "For start, what to create; for stop or change, which kind of record the name means."},
+            "name": text(1, Some(200), false),
+            "dose": text(0, Some(100), true),
+            "schedule": text(0, Some(100), true),
+            "prescriber": text(0, Some(200), true),
+            "date": {"type": "string", "format": "date"},
+            "reason": text(0, Some(500), true),
+        },
         "additionalProperties": false,
     })
 }
@@ -65,15 +182,14 @@ fn schema() -> Value {
 pub static SPEC: ToolSpec = ToolSpec {
     name: "propose",
     title: "Propose a change for review",
-    description: "Propose, for a person to review, one of four things: observations read off a stored document \
-(kind observations, with doc_id, page, bbox and value), a note (kind note), a genome finding status (kind \
-finding_status), or a medication start, stop or change (kind medication). OwnHealth checks each row (code, \
-unit, plausibility, the value grounded on the page) and queues the proposal; rows that fail a check are \
-still queued and marked. To add, correct or retract any other record (conditions, allergies, \
-immunizations, procedures, visits, appointments, supplement plans, family history, or one observation \
-by its record id), use propose_change. Nothing is saved until a person confirms it in the review queue. \
-The answer's proposal_id is prop_ and 8 hex digits; review_url opens the item. List in based_on the src \
-or doc ids you read. Never propose a value that is not on the page.",
+    description: "Propose, for a person to review, one of three things: observations read off a stored document \
+(kind observations, with doc_id, page, bbox and value), a note (kind note), or a medication start, stop or \
+change (kind medication). OwnHealth checks each row (code, unit, plausibility, the value grounded on the page) \
+and queues the proposal; rows that fail a check are still queued and marked. To add, correct or retract any \
+other record (conditions, allergies, immunizations, procedures, visits, appointments, supplement plans, family \
+history, or one observation by its record id), use propose_change. Nothing is saved until a person confirms it \
+in the review queue. The answer's proposal_id is prop_ and 8 hex digits; review_url opens the item. List in \
+based_on the src or doc ids you read. Never propose a value that is not on the page.",
     input_schema: schema,
     any_scope: &["write:propose"],
     all_scopes: &[],
@@ -83,7 +199,7 @@ or doc ids you read. Never propose a value that is not on the page.",
 
 // ------------------------------------------------------- payload validation ----
 // The pydantic models of propose.py: the same fields, defaults, limits and `model_dump(mode="json")`
-// output; extra keys are ignored as pydantic does. Error wording follows pydantic's.
+// output. Unknown keys are refused before a proposal can be queued.
 
 /// (dotted location, message) of the first invalid field.
 type Invalid = (String, String);
@@ -131,6 +247,17 @@ impl<'a> Obj<'a> {
 
     fn err(&self, key: &str, msg: impl Into<String>) -> Invalid {
         (loc(&self.at, key), msg.into())
+    }
+
+    /// The first key the payload does not define: a misspelt field is an error, never dropped.
+    fn closed(&self, keys: &[&str]) -> std::result::Result<(), Invalid> {
+        match self.m.keys().find(|k| !keys.contains(&k.as_str())) {
+            Some(k) => Err(self.err(
+                k,
+                format!("Extra inputs are not permitted; the fields are {}", keys.join(", ")),
+            )),
+            None => Ok(()),
+        }
     }
 
     fn present(&self, key: &str) -> Option<&'a Value> {
@@ -256,11 +383,14 @@ struct ObsRow {
 impl ObsRow {
     fn parse(v: &Value, at: &str) -> std::result::Result<ObsRow, Invalid> {
         let o = Obj::of(v, at, "ObsRow")?;
+        o.closed(&["name", "value", "unit", "range", "date", "page", "bbox"])?;
         let name = o.str_req("name", 1, Some(200), None)?;
         let value = match o.present("value") {
             None => return Err(o.err("value", "Field required")),
             Some(Value::String(s)) => Scalar::Str(s.clone()),
-            Some(Value::Bool(b)) => Scalar::Int(i64::from(*b)),
+            Some(Value::Bool(_)) => {
+                return Err(o.err("value", "Input should be a string or a number, not true or false"));
+            }
             Some(Value::Number(n)) => match n.as_i64() {
                 Some(i) => Scalar::Int(i),
                 None => Scalar::Float(n.as_f64().unwrap_or(f64::NAN)),
@@ -362,15 +492,6 @@ struct NotePayload {
 }
 
 #[derive(Debug, Clone)]
-struct FindingStatusPayload {
-    finding_id: String,
-    verification: Option<String>,
-    lifecycle: Option<String>,
-    reason: String,
-    evidence_src: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 struct MedicationPayload {
     action: String,
     /// medication | supplement (a new one; a stop or change keeps the record's own)
@@ -387,7 +508,6 @@ struct MedicationPayload {
 enum Payload {
     Observations(ObservationsPayload),
     Note(NotePayload),
-    FindingStatus(FindingStatusPayload),
     Medication(MedicationPayload),
 }
 
@@ -396,6 +516,7 @@ impl Payload {
         Ok(match kind {
             "observations" => {
                 let o = Obj::of(v, "", "ObservationsPayload")?;
+                o.closed(&["doc_id", "rows"])?;
                 let doc_id = o.str_req("doc_id", 0, Some(80), None)?;
                 let rows = match o.present("rows") {
                     None => return Err(o.err("rows", "Field required")),
@@ -414,6 +535,7 @@ impl Payload {
             }
             "note" => {
                 let o = Obj::of(v, "", "NotePayload")?;
+                o.closed(&["text", "attach_to", "lang"])?;
                 let text = o.str_req("text", 1, Some(4000), None)?;
                 let attach_to = o.str_opt("attach_to", 0, None, None)?;
                 if let Some(a) = &attach_to
@@ -425,18 +547,18 @@ impl Payload {
                 let lang = o.literal_opt("lang", &["es", "en"])?;
                 Payload::Note(NotePayload { text, attach_to, lang })
             }
-            "finding_status" => {
-                let o = Obj::of(v, "", "FindingStatusPayload")?;
-                Payload::FindingStatus(FindingStatusPayload {
-                    finding_id: o.str_req("finding_id", 0, None, Some(&FINDING_RE))?,
-                    verification: o.literal_opt("verification", &["confirmed", "provisional"])?,
-                    lifecycle: o.literal_opt("lifecycle", &["retracted"])?,
-                    reason: o.str_req("reason", 1, Some(500), None)?,
-                    evidence_src: o.str_opt("evidence_src", 0, None, Some(&SRC_RE))?,
-                })
-            }
             _ => {
                 let o = Obj::of(v, "", "MedicationPayload")?;
+                o.closed(&[
+                    "action",
+                    "kind",
+                    "name",
+                    "dose",
+                    "schedule",
+                    "prescriber",
+                    "date",
+                    "reason",
+                ])?;
                 Payload::Medication(MedicationPayload {
                     action: o.literal_req("action", &["start", "stop", "change"])?,
                     kind: o.literal_opt("kind", &["medication", "supplement"])?,
@@ -459,13 +581,6 @@ impl Payload {
                 "rows": p.rows.iter().map(ObsRow::dump).collect::<Vec<_>>(),
             }),
             Payload::Note(p) => json!({"text": p.text, "attach_to": p.attach_to, "lang": p.lang}),
-            Payload::FindingStatus(p) => json!({
-                "finding_id": p.finding_id,
-                "verification": p.verification,
-                "lifecycle": p.lifecycle,
-                "reason": p.reason,
-                "evidence_src": p.evidence_src,
-            }),
             Payload::Medication(p) => json!({
                 "action": p.action,
                 "kind": p.kind,
@@ -507,53 +622,56 @@ struct Doc {
     reported_at: Option<DateTime<Utc>>,
 }
 
+/// The active documents of this profile a reference names. A sensitive document the caller cannot
+/// read never makes a reference ambiguous.
+async fn readable_documents(call: &mut Call<'_>, raw: &str) -> ToolResult<Vec<Uuid>> {
+    let pid = call.profile_id()?;
+    let found = super::doc_ref::candidates(
+        &mut *call.conn,
+        &call.rt.settings.secret_key,
+        call.principal,
+        raw,
+        super::doc_ref::Within::Profile(pid),
+    )
+    .await?;
+    let sensitive_ok = call.perm()?.may_read_sensitive("read:documents_text");
+    let mut ids = Vec::new();
+    for id in found {
+        if sensitive_ok || !document_is_sensitive(&mut *call.conn, id).await? {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<Doc>> {
-    let m = super::observations::doc_handle_digits(doc_id);
-    let uid = match &m {
-        Some(_) => None,
-        None => match Uuid::parse_str(doc_id) {
-            Ok(u) => Some(u),
-            Err(_) => return Ok(None),
-        },
+    let ids = readable_documents(call, doc_id).await?;
+    if ids.len() > 1 {
+        // never pick one of several reports: the evidence would silently be another document
+        return Err(ToolError::fix(
+            "bad_input",
+            "Invalid payload.doc_id: it matches more than one document of this profile.",
+            "Use the doc_id list_documents returns for this document today, or its label_document_ids entry.",
+        )
+        .into());
+    }
+    let Some(&id) = ids.first() else {
+        return Ok(None);
     };
+    load_document(call, id).await
+}
+
+/// The active document of this profile with this id, before visibility.
+async fn load_document(call: &mut Call<'_>, id: Uuid) -> ToolResult<Option<Doc>> {
     let pid = call.profile_id()?;
     type Row = (Uuid, Option<i32>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
-    let row: Option<Row> = match (uid, m) {
-        (Some(u), _) => {
-            sqlx::query_as(
-                "select id, pages, collected_at, reported_at from document where status = 'active' and profile_id = $1 and id = $2 \
-                 order by created_at limit 1",
-            )
-            .bind(pid)
-            .bind(u)
-            .fetch_optional(&mut *call.conn)
-            .await?
-        }
-        (None, Some(m)) => {
-            // a handle names 8 hex digits: it names a document only when exactly one the caller may
-            // read matches, so a sensitive document it cannot read never makes the handle ambiguous
-            let found: Vec<Row> = sqlx::query_as(
-                "select id, pages, collected_at, reported_at from document where status = 'active' and profile_id = $1 \
-                 and replace(id::text, '-', '') like $2 order by created_at",
-            )
-            .bind(pid)
-            .bind(format!("{m}%"))
-            .fetch_all(&mut *call.conn)
-            .await?;
-            let sensitive_ok = call.perm()?.may_read_sensitive("read:documents_text");
-            let mut rows = Vec::new();
-            for row in found {
-                if sensitive_ok || !document_is_sensitive(&mut *call.conn, row.0).await? {
-                    rows.push(row);
-                }
-            }
-            match rows.as_slice() {
-                [one] => Some(*one),
-                _ => None,
-            }
-        }
-        (None, None) => None,
-    };
+    let row: Option<Row> = sqlx::query_as(
+        "select id, pages, collected_at, reported_at from document where id = $1 and profile_id = $2 and status = 'active'",
+    )
+    .bind(id)
+    .bind(pid)
+    .fetch_optional(&mut *call.conn)
+    .await?;
     Ok(row.map(|(id, pages, collected_at, reported_at)| Doc {
         id,
         pages,
@@ -595,14 +713,6 @@ impl Outcome {
 }
 
 async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResult<Outcome> {
-    if p.rows.len() > MAX_PROPOSAL_ROWS {
-        return Err(ToolError::fix(
-            "propose_cap",
-            format!("At most {MAX_PROPOSAL_ROWS} rows per call."),
-            "Split the proposal.",
-        )
-        .into());
-    }
     let perm = call.perm()?.clone();
     let g = call.gate()?;
     let pid = perm.profile.id;
@@ -625,7 +735,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
         // A move can finish while this call waits. Re-read the active document and its owner
         // before resolving any rows and before the proposal acquires its review item lock.
         doc = if lock_document_for_profile(call.conn, found.id, pid).await? {
-            find_document(call, &found.id.to_string()).await?
+            load_document(call, found.id).await?
         } else {
             None
         };
@@ -831,6 +941,13 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
         }));
     }
     let mut shown = Map::new();
+    // counts first: they stay whole when the rows are paged
+    let failed = rows_out.iter().filter(|r| !r["failed"].is_null()).count();
+    let grounded = rows_out.iter().filter(|r| r["grounded"] == Value::Bool(true)).count();
+    shown.insert(
+        "summary".into(),
+        json!({"rows": rows_out.len(), "grounded": grounded, "with_failed_checks": failed}),
+    );
     shown.insert("rows".into(), json!(rows_out));
     let mut st = Map::new();
     st.insert("rows".into(), json!(stored));
@@ -873,62 +990,6 @@ async fn note(call: &mut Call<'_>, p: &NotePayload) -> ToolResult<Outcome> {
     Ok(Outcome::checks(checks, Map::new()))
 }
 
-async fn finding_status(call: &mut Call<'_>, p: &FindingStatusPayload) -> ToolResult<Outcome> {
-    if !call.has("read:genome") {
-        return Err(crate::v2_contract::scope_missing_on(call.perm()?, &["write:propose", "read:genome"]).into());
-    }
-    if p.verification.is_none() && p.lifecycle.is_none() {
-        return Err(ToolError::fix(
-            "bad_input",
-            "Name a verification or a lifecycle change.",
-            "Set verification or lifecycle.",
-        )
-        .into());
-    }
-    let pid = call.profile_id()?;
-    let mut row: Option<(Uuid, String, String, Option<String>)> = sqlx::query_as(
-        "select id, src_id, status, verification_status from genome_finding where profile_id = $1 \
-         and fact_id like $2 and status = 'current' order by recorded_at desc limit 1",
-    )
-    .bind(pid)
-    .bind(format!("{}%", p.finding_id))
-    .fetch_optional(&mut *call.conn)
-    .await?;
-    if let Some((_, src_id, _, _)) = &row {
-        let perm = call.perm()?.clone();
-        let g = call.gate()?;
-        if !gate::hidden_reasons(&mut *call.conn, &perm, g, std::slice::from_ref(src_id))
-            .await?
-            .is_empty()
-        {
-            row = None; // a finding the caller cannot see does not exist for it
-        }
-    }
-    let mut checks = vec![check(
-        "finding_exists",
-        row.is_some(),
-        "unmapped",
-        if row.is_some() {
-            None
-        } else {
-            Some("no such current finding")
-        },
-    )];
-    if let (Some((_, _, _, current)), Some(v)) = (&row, &p.verification) {
-        let ok = Some(v) != current.as_ref();
-        let detail = format!("already {v}");
-        checks.push(check(
-            "transition",
-            ok,
-            "conflict",
-            if ok { None } else { Some(detail.as_str()) },
-        ));
-    }
-    let mut extra = Map::new();
-    extra.insert("finding_row".into(), json!(row.map(|r| r.0.to_string())));
-    Ok(Outcome::checks(checks, extra))
-}
-
 async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Outcome> {
     let mut checks = Vec::new();
     let mut limitations = Vec::new();
@@ -937,35 +998,57 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
         limitations.push("The drug name did not resolve; it is kept as free text.".to_string());
     }
     let mut match_id: Option<String> = None;
+    let mut matched = Value::Null;
     if p.action == "stop" || p.action == "change" {
         if call.has("read:records") {
             let pid = call.profile_id()?;
-            let needle = p.name.to_lowercase();
             let include_sensitive = call.perm()?.may_read_sensitive("read:records");
-            for m in active_medications(&mut *call.conn, pid, Some(p.date), None, None, include_sensitive).await? {
-                let name = m.get("name").and_then(Value::as_str).unwrap_or_default().to_lowercase();
-                if needle.contains(&name) || name.contains(&needle) {
-                    match_id = m.get("id").and_then(Value::as_str).map(str::to_string);
-                    break;
+            let current = active_medications(
+                &mut *call.conn,
+                pid,
+                Some(p.date),
+                None,
+                p.kind.as_deref(),
+                include_sensitive,
+            )
+            .await?;
+            let found = match_medication(&current, &p.name);
+            let (ok, reason, detail) = match found.as_slice() {
+                [_] => (true, "", None),
+                [] => (
+                    false,
+                    "unmapped",
+                    Some(
+                        "Use the exact current name or use propose_change with the record id and version from list_records."
+                            .to_string(),
+                    ),
+                ),
+                many => (
+                    false,
+                    "conflict",
+                    Some(format!(
+                        "{} current medications match this name; propose the exact name, set kind, or use \
+                         propose_change with the record id and version from list_records",
+                        many.len()
+                    )),
+                ),
+            };
+            if let [one] = found.as_slice() {
+                match_id = one.get("id").and_then(Value::as_str).map(str::to_string);
+                let secret = &call.rt.settings.secret_key;
+                if let Some(id) = match_id.as_deref().and_then(|id| Uuid::parse_str(id).ok()) {
+                    // the record and version approval will change, as list_records names them
+                    matched = json!({
+                        "id": crate::v2_contract::record_handle(secret, call.principal, "medication", id),
+                        "version": crate::v2_contract::record_version(secret, call.principal, "medication", id),
+                        "name": wrap(one.get("name").and_then(Value::as_str)),
+                        "kind": one.get("kind"),
+                    });
                 }
             }
-            checks.push(check(
-                "medication_found",
-                match_id.is_some(),
-                "unmapped",
-                if match_id.is_some() {
-                    None
-                } else {
-                    Some("no current medication with that name")
-                },
-            ));
+            checks.push(check("medication_found", ok, reason, detail.as_deref()));
         } else {
-            checks.push(check(
-                "medication_found",
-                false,
-                "unmapped",
-                Some("not checked: needs read:records"),
-            ));
+            checks.push(medication_unchecked());
         }
     }
     let drug = drug.unwrap_or(Value::Null);
@@ -974,8 +1057,31 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
     extra.insert("match_id".into(), json!(match_id));
     let mut out = Outcome::checks(checks, extra);
     out.shown.insert("drug".into(), drug);
+    if !matched.is_null() {
+        out.shown.insert("matched".into(), matched);
+    }
     out.limitations = limitations;
     Ok(out)
+}
+
+/// The medication match a token without `read:records` gets: nothing about the profile's records.
+fn medication_unchecked() -> Value {
+    check(
+        "medication_found",
+        false,
+        "unmapped",
+        Some("not checked: needs read:records"),
+    )
+}
+
+/// A partial name can be another product, even if only one current row contains it.
+fn match_medication<'a>(current: &'a [Map<String, Value>], name: &str) -> Vec<&'a Map<String, Value>> {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let needle = norm(name);
+    current
+        .iter()
+        .filter(|m| !needle.is_empty() && norm(m.get("name").and_then(Value::as_str).unwrap_or_default()) == needle)
+        .collect()
 }
 
 // ------------------------------------------------------------------- tool ----
@@ -1029,10 +1135,14 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
         .unwrap_or_default();
     let raw = call.args.get("payload").cloned().unwrap_or(Value::Null);
     let mut payload = Payload::parse(&kind, &raw).map_err(|(at, msg)| {
-        let at = if at.is_empty() { "payload".to_string() } else { at };
+        let at = match at.as_str() {
+            "" => "payload".to_string(),
+            "kind" => "kind".to_string(),
+            _ => format!("payload.{at}"),
+        };
         ToolError::fix(
             "bad_input",
-            format!("Invalid payload.{at}: {msg}"),
+            format!("Invalid {at}: {msg}"),
             "Check the payload for this kind.",
         )
     })?;
@@ -1046,19 +1156,54 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     let phash = hex::encode(Sha256::digest(
         dumps(&json!({"p": pid.to_string(), "k": kind, "x": dumped, "b": based_on})).as_bytes(),
     ));
+    // A request id makes the retry durable: the receipt outlives the review decision.
+    let receipt = match call.args.get("request_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let request_id = v.as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| {
+                ToolError::fix(
+                    "bad_input",
+                    "Invalid request_id: it is a UUID such as 3f2c9a4e-8b1d-4c7a-9e2f-5a6b7c8d9e0f.",
+                    "Send a new random UUID, or leave request_id out.",
+                )
+            })?;
+            let token_id = call.principal.token_id.ok_or_else(crate::v2_contract::scope_missing)?;
+            let lock = ownhealth_core::mcp_receipts::lock_token(&mut *call.conn, token_id).await?;
+            let fingerprint: [u8; 32] = Sha256::digest(phash.as_bytes()).into();
+            Some((lock, request_id, fingerprint))
+        }
+    };
+    if let Some((lock, request_id, fingerprint)) = &receipt {
+        use ownhealth_core::mcp_receipts::{Receipt, ReceiptKey};
+        let key = ReceiptKey {
+            tool: SPEC.name,
+            profile_id: pid,
+            request_id: *request_id,
+            fingerprint,
+        };
+        match lock.receipt(&mut *call.conn, &key).await? {
+            Receipt::Replay(stored) => return replay(call, stored).await,
+            Receipt::Conflict => return Err(crate::v2_contract::idempotency_conflict().into()),
+            Receipt::New => {}
+        }
+    }
     if !ownhealth_core::access::lock_profile_for_share(call.conn, pid).await? {
         return Err(Error::NotFound("No such profile.".into()).into());
     }
+    // A request_id names its own proposal: only a call without one finds an open duplicate. A
+    // retry with the same request_id took the receipt path above.
+    let reuse_open = receipt.is_none();
     if call.usage.proposals >= call.limits.proposals_per_day {
-        let has_duplicate: bool = sqlx::query_scalar(
-            "select exists (select 1 from review_item where kind = 'agent_proposal' and proposed_by_token = $1
+        let has_duplicate: bool = reuse_open
+            && sqlx::query_scalar(
+                "select exists (select 1 from review_item where kind = 'agent_proposal' and proposed_by_token = $1
              and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open')",
-        )
-        .bind(call.principal.token_id)
-        .bind(&phash)
-        .bind(pid)
-        .fetch_one(&mut *call.conn)
-        .await?;
+            )
+            .bind(call.principal.token_id)
+            .bind(&phash)
+            .bind(pid)
+            .fetch_one(&mut *call.conn)
+            .await?;
         if !has_duplicate {
             return Err(proposal_cap());
         }
@@ -1067,34 +1212,61 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     // The open duplicate as this call finds it before it computes the outcome, read without a lock so
     // the document locks below still come before the item's. If a reviewer settles that item while
     // the outcome is computed, this call is the request the item already answered.
-    let seen_open: Option<Uuid> = sqlx::query_scalar(
-        "select id from review_item where kind = 'agent_proposal' and proposed_by_token = $1
-         and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' order by id limit 1",
-    )
-    .bind(call.principal.token_id)
-    .bind(&phash)
-    .bind(pid)
-    .fetch_optional(&mut *call.conn)
-    .await?;
+    let seen_open: Option<Uuid> = if reuse_open {
+        sqlx::query_scalar(
+            "select id from review_item where kind = 'agent_proposal' and proposed_by_token = $1
+             and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' order by id limit 1",
+        )
+        .bind(call.principal.token_id)
+        .bind(&phash)
+        .bind(pid)
+        .fetch_optional(&mut *call.conn)
+        .await?
+    } else {
+        None
+    };
 
     let mut limitations = vec![json!(LIMITATION)];
     let out = match &payload {
         Payload::Observations(p) => observations(call, p).await?,
         Payload::Note(p) => note(call, p).await?,
-        Payload::FindingStatus(p) => finding_status(call, p).await?,
         Payload::Medication(p) => medication(call, p).await?,
     };
 
-    let existing = lock_open_agent_proposal(call.conn, call.principal.token_id, &phash, pid).await?;
+    let existing = if reuse_open {
+        lock_open_agent_proposal(call.conn, call.principal.token_id, &phash, pid).await?
+    } else {
+        None
+    };
     // Settled while this call ran: answer with that item and queue nothing new.
     let settled = if existing.is_none() { seen_open } else { None };
     if existing.is_none() && settled.is_none() && call.usage.proposals >= call.limits.proposals_per_day {
         return Err(proposal_cap());
     }
     let mut counters = crate::limits::Usage::default();
-    let unchanged = existing.as_ref().filter(|(_, document, rows)| {
-        kind != "observations" || (*document == out.document_id && rows.as_ref() == out.stored.get("rows"))
+    // The open item answers only while it holds what this call computed: its rows, checks and
+    // match. Otherwise it is refreshed below, so an answer never reports a check or a medication
+    // match the item does not hold.
+    let unchanged = existing.as_ref().filter(|(_, document, stored)| {
+        *document == out.document_id && out.stored.iter().all(|(key, value)| stored.get(key) == Some(value))
     });
+    // A cursor is a read, even for an older client that omitted request_id. A changed
+    // grounding or a decision between pages must never refresh or requeue the proposal, and the
+    // cursor is sealed to the rows of the first page's answer.
+    if call.offset > 0 {
+        let same = unchanged.is_some_and(|(id, _, _)| {
+            call.inner_cursor.as_ref().and_then(Value::as_str)
+                == Some(page_seal(&proposal_handle(*id), out.shown.get("rows")).as_str())
+        });
+        if !same || receipt.is_some() {
+            return Err(ToolError::fix(
+                "bad_input",
+                "The original proposal is no longer open or its checks changed.",
+                "Check the original review link. Use request_id to keep checks available after a decision.",
+            )
+            .into());
+        }
+    }
     let item_id = match unchanged.map(|(id, _, _)| *id).or(settled) {
         Some(id) => id,
         None => {
@@ -1103,9 +1275,9 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             let mut docs: Vec<Uuid> = Vec::new();
             let mut kept: Vec<String> = Vec::new();
             for b in &based_on {
-                if super::observations::doc_handle_digits(b).is_some() {
-                    if let Some(d) = find_document(call, b).await? {
-                        docs.push(d.id);
+                if super::doc_ref::is_reference(b) && !SRC_RE.is_match(b) {
+                    if let [id] = readable_documents(call, b).await?.as_slice() {
+                        docs.push(*id);
                         kept.push(b.clone());
                     }
                 } else if SRC_RE.is_match(b) {
@@ -1193,10 +1365,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             }
         }
     };
-    let handle: String = format!(
-        "prop_{}",
-        item_id.simple().to_string().chars().take(8).collect::<String>()
-    );
+    let handle = proposal_handle(item_id);
     let mut data = Map::new();
     data.insert("proposal_id".into(), json!(handle));
     // A proposal a person reviewed while this retry ran is not queued: say how it was decided.
@@ -1232,11 +1401,70 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     if existing.is_some() || (settled.is_some() && reviewed.is_none()) {
         data.insert("duplicate_of_open_proposal".into(), Value::Bool(true));
     }
+    if let Some((lock, request_id, fingerprint)) = &receipt {
+        let key = ownhealth_core::mcp_receipts::ReceiptKey {
+            tool: SPEC.name,
+            profile_id: pid,
+            request_id: *request_id,
+            fingerprint,
+        };
+        let stored = json!({"item": item_id, "data": data, "limitations": limitations});
+        lock.record(&mut *call.conn, &key, &stored).await?;
+    }
     let mut a = Answer::new(data);
     a.budget = 1000;
     a.limitations = limitations;
     a.counters = counters;
     a.prune = false;
+    // a batch of rows pages like a read; the cursor repeats the call, which finds this proposal
+    a.pageable = (kind == "observations" && reviewed.is_none()).then_some("rows");
+    Ok(a)
+}
+
+fn proposal_handle(id: Uuid) -> String {
+    format!("prop_{}", &id.simple().to_string()[..8])
+}
+
+/// What a proposal's cursor holds: its handle and a digest of the rows and checks the first page
+/// answered with, so a later page never mixes in rows checked again since.
+pub(super) fn page_seal(proposal: &str, rows: Option<&Value>) -> String {
+    let digest = Sha256::digest(rows.map(Value::to_string).unwrap_or_default().as_bytes());
+    format!("{proposal}.{}", &hex::encode(digest)[..16])
+}
+
+/// The first answer to a request id, with where its review stands now. Nothing is queued or charged.
+async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
+    let item = stored["item"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+    let Some(Value::Object(mut data)) = stored.get("data").cloned() else {
+        return Err(Error::Invalid("Invalid stored proposal receipt".into()).into());
+    };
+    let status: Option<String> = match item {
+        Some(id) => {
+            sqlx::query_scalar("select status from review_item where id = $1")
+                .bind(id)
+                .fetch_optional(&mut *call.conn)
+                .await?
+        }
+        None => None,
+    };
+    // What the first answer said about the profile's records follows the current grant, as a new
+    // call's would; the receipt and the review status replay whatever the grant.
+    if data.get("kind").and_then(Value::as_str) == Some("medication") && !call.has("read:records") {
+        data.shift_remove("matched");
+        if let Some(Value::Array(checks)) = data.get_mut("checks") {
+            for c in checks.iter_mut().filter(|c| c["name"] == "medication_found") {
+                *c = medication_unchecked();
+            }
+        }
+    }
+    data.insert("review_status".into(), json!(status.unwrap_or_else(|| "gone".into())));
+    data.insert("replayed".into(), Value::Bool(true));
+    let rows = data.contains_key("rows");
+    let mut a = Answer::new(data);
+    a.budget = 1000;
+    a.limitations = stored["limitations"].as_array().cloned().unwrap_or_default();
+    a.prune = false;
+    a.pageable = rows.then_some("rows");
     Ok(a)
 }
 
@@ -1439,7 +1667,7 @@ pub async fn accept_proposal(
             Ok(vec![c.id])
         }
         _ => Err(Error::Review(
-            "genome finding changes are applied on the genome page".into(),
+            "a genome finding status cannot be applied from a proposal; reject or dismiss this item".into(),
         )),
     }
 }
@@ -1469,7 +1697,7 @@ mod tests {
         let p = Payload::parse(
             "observations",
             &json!({"doc_id": "doc_x", "rows": [{"name": "Hierro", "value": 2.1, "date": "2026-09-14",
-                     "page": 1, "bbox": [1, 2, 3, 4], "extra": true}]}),
+                     "page": 1, "bbox": [1, 2, 3, 4]}]}),
         )
         .unwrap();
         assert_eq!(
@@ -1486,6 +1714,15 @@ mod tests {
         );
         let e = Payload::parse("note", &json!({"text": "x", "attach_to": "nope"})).unwrap_err();
         assert_eq!(e.0, "attach_to");
+        // a misspelt field is refused, never dropped (the note would land on the priorities page)
+        let e = Payload::parse("note", &json!({"text": "x", "attachTo": "src_a"})).unwrap_err();
+        assert_eq!(e.0, "attachTo");
+        let e = Payload::parse(
+            "observations",
+            &json!({"doc_id": "d", "rows": [{"name": "a", "value": false, "date": "2026-01-01", "page": 1}]}),
+        )
+        .unwrap_err();
+        assert_eq!(e.0, "rows.0.value");
         let e = Payload::parse(
             "medication",
             &json!({"action": "pause", "name": "x", "date": "2026-01-01"}),

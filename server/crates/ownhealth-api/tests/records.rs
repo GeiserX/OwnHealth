@@ -2413,7 +2413,8 @@ async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
     let user_id: uuid::Uuid = sqlx::query_scalar("select id from app_user limit 1")
         .fetch_one(&mut *conn)
         .await?;
-    let eff = chrono::DateTime::parse_from_rfc3339("2026-03-04T00:00:00Z")?;
+    // This writer leaves precision unspecified. A non-midnight time identifies the same timed draw.
+    let eff = chrono::DateTime::parse_from_rfc3339("2026-03-04T09:00:00Z")?;
     let c_titre = ownhealth_ingest_structured::manual::add_manual_observation(
         &mut conn,
         &ownhealth_ingest_structured::manual::ManualObservation {
@@ -2498,9 +2499,8 @@ async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
     assert!(
         matches!(same_draw, ownhealth_core::dedup::ObservationMatch::Review { reason, .. } if reason == "comparator_differs")
     );
-    // Move both measurements away from midnight, which the matcher treats as a date-only draw.
+    // The same clock time on the next day is a different draw.
     let exact_time = chrono::DateTime::parse_from_rfc3339("2026-03-05T09:00:00Z")?;
-    let earlier_time = chrono::DateTime::parse_from_rfc3339("2026-03-04T09:00:00Z")?;
     let exact = ownhealth_ingest_structured::manual::add_manual_observation(
         &mut conn,
         &ownhealth_ingest_structured::manual::ManualObservation {
@@ -2509,7 +2509,7 @@ async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
             name: "Timed synthetic antibody",
             value: "1/160",
             unit: None,
-            effective_at: earlier_time,
+            effective_at: eff,
             note: None,
             category: None,
             loinc: None,

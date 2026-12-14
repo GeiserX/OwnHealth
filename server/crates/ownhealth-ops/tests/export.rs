@@ -1257,6 +1257,7 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
             previous_fields: Map::new(),
             next_fields: None,
             required_documents: vec![doc],
+            replaces_note: None,
         };
         let item = ReviewItemIn {
             kind: MCP_CHANGE_KIND.into(),

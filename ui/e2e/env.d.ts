@@ -10,7 +10,8 @@ declare module 'node:child_process' {
 declare module 'node:fs' {
 	export function mkdirSync(path: string, options: { recursive: true; mode?: number }): string | undefined;
 	export function writeFileSync(path: string, data: string, options?: { mode?: number }): void;
-	export function readFileSync(path: string, encoding: 'utf8'): string;
+	export function readFileSync(path: string, encoding: 'utf8' | 'latin1'): string;
+	export function readFileSync(path: string): Uint8Array;
 }
 declare module 'node:os' {
 	export function tmpdir(): string;
@@ -23,7 +24,7 @@ declare module 'node:url' {
 declare module 'node:buffer' {
 	export const Buffer: {
 		alloc(size: number, fill: number): Uint8Array;
-		from(text: string, encoding: 'utf8'): Uint8Array;
+		from(text: string, encoding: 'utf8' | 'latin1'): Uint8Array;
 		concat(parts: readonly Uint8Array[]): Uint8Array;
 	};
 }

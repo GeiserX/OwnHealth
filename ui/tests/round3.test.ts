@@ -113,21 +113,25 @@ test('MCP & access: each tool lists the scopes the server checks', () => {
 	const list = (s: string) => [...s.matchAll(/"([a-z_:]+)"/g)].map((m) => m[1]);
 	for (const f of readdirSync(toolsDir).filter((f) => f.endsWith('.rs'))) {
 		const src = readFileSync(join(toolsDir, f), 'utf8');
-		for (const m of src.matchAll(/name: "([a-z_]+)",[\s\S]*?any_scope: &(\[[^\]]*\]|[A-Z_]+),\s*all_scopes: &\[([^\]]*)\]/g))
-			server.set(m[1], { any: m[2].startsWith('[') ? list(m[2]) : [], all: list(m[3]) });
+		// a shared scope list may be named without `&` (NOTE_SCOPES): match it too, so the search never runs on to the next spec
+		for (const m of src.matchAll(/name: "([a-z_]+)",[\s\S]*?any_scope: &?(\[[^\]]*\]|[A-Z_]+),\s*all_scopes: &\[([^\]]*)\]/g))
+			server.set(m[1], { any: m[2].startsWith('[') && !/[A-Z]/.test(m[2]) ? list(m[2]) : [], all: list(m[3]) });
 	}
-	const page = readFileSync(new URL('../src/routes/mcp-access/+page.svelte', import.meta.url), 'utf8');
-	const rows = [...page.matchAll(/\{ name: '([a-z_]+)', scopes: \[([^\]]*)\](, any: true)?/g)];
-	assert.equal(rows.length, 10);
-	for (const [, name, scopes, any] of rows) {
-		if (name === 'get_source') continue; // any read scope, said in words
-		const spec = server.get(name);
-		assert.ok(spec, name);
-		const ui = [...scopes.matchAll(/'([a-z_:]+)'/g)].map((m) => m[1]).sort();
-		const alternatives = spec.all.length === 0 && spec.any.length > 1;
-		assert.equal(!!any, alternatives, `${name}: any-of or all-of`);
-		assert.deepEqual(ui, [...new Set([...spec.all, ...spec.any])].sort(), name);
+	// the screen reads every tool from mcp-tools.json; the server's own test keeps that file equal to
+	// its registry, and this one checks each entry against the scopes written in the tool's source
+	const catalogue: { name: string; any: string[]; all: string[] }[] = JSON.parse(
+		readFileSync(new URL('../src/routes/mcp-access/mcp-tools.json', import.meta.url), 'utf8')
+	);
+	assert.ok(catalogue.length >= 22, 'every registered tool');
+	let checked = 0;
+	for (const x of catalogue) {
+		const spec = server.get(x.name);
+		if (!spec) continue; // a tool built by a helper or with a shared scope list: the server test covers it
+		if (spec.any.length) assert.deepEqual(x.any, spec.any, x.name);
+		assert.deepEqual(x.all, spec.all, x.name);
+		checked++;
 	}
+	assert.ok(checked >= 15, `only ${checked} tools matched their source`);
 });
 
 test('review: a printed and a stored value that differ only in notation count as the same number', () => {
