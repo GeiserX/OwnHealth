@@ -210,6 +210,36 @@ impl RecordKind {
     }
 }
 
+/// Fields saved as a `date` (`YYYY-MM-DD`) or a `timestamptz` (RFC 3339). The comparison reads both
+/// as text, so a sidecar value in another form could never match and is skipped instead.
+const DATE_FIELDS: &[&str] = &[
+    "onset",
+    "abatement",
+    "started",
+    "stopped",
+    "occurred",
+    "performed",
+    "starts_on",
+    "ends_on",
+];
+const TIMESTAMP_FIELDS: &[&str] = &["period_start", "period_end", "starts_at", "ends_at"];
+
+/// A non-null date or timestamp field in the format its column saves.
+fn valid_time_field(key: &str, value: &Value) -> bool {
+    let text = value.as_str();
+    if value.is_null() {
+        true
+    } else if DATE_FIELDS.contains(&key) {
+        text.and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok())
+            .is_some_and(storable)
+    } else if TIMESTAMP_FIELDS.contains(&key) {
+        text.and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+            .is_some_and(|at| storable(at.date_naive()) && storable(at.to_utc().date_naive()))
+    } else {
+        true
+    }
+}
+
 pub const RECORD_KINDS: &[RecordKind] = &[
     RecordKind::Observation,
     RecordKind::Condition,
@@ -288,6 +318,10 @@ pub struct Lab {
     /// The printed timing of a PDF row. A sidecar states its own `at`.
     #[serde(skip)]
     pub timing: PrintedTiming,
+    /// The UCUM unit the normalizer reads from `unit`: a PDF row's own, a sidecar's set by the caller.
+    /// The saved number is compared in this unit, so a reviewer's unit edit is never read as printed.
+    #[serde(skip)]
+    pub unit_ucum: Option<String>,
     /// `numeric_value` came from the PDF normalizer, which already read `value`; a sidecar's number is
     /// checked against its printed value instead.
     #[serde(skip)]
@@ -300,20 +334,58 @@ fn storable(date: NaiveDate) -> bool {
     (1..=9999).contains(&date.year())
 }
 
-/// The comparator written in front of a printed value, such as `<` in `<92` or `<=` in `≤92`.
-fn printed_comparator(text: &str) -> Option<&'static str> {
-    let text = text.trim_start();
-    [
-        ("<=", "<="),
-        (">=", ">="),
-        ("≤", "<="),
-        ("≥", ">="),
-        ("<", "<"),
-        (">", ">"),
-    ]
-    .into_iter()
-    .find(|(prefix, _)| text.starts_with(prefix))
-    .map(|(_, comparator)| comparator)
+/// The comparator signs a printed value can lead with, longest first, and what each one means.
+const COMPARATORS: [(&str, &str); 6] = [
+    ("<=", "<="),
+    (">=", ">="),
+    ("≤", "<="),
+    ("≥", ">="),
+    ("<", "<"),
+    (">", ">"),
+];
+
+/// A measurement as one source states it: comparator, number and UCUM unit. A saved observation
+/// holds two: the reading it saved (`value_cmp`, `value_num`, `unit_ucum`), which a reviewer's edit
+/// can move, and the evidence its source printed (`printed_value`, `printed_unit`). Comparison reads
+/// both only through here, so a saved number is never paired with the print's unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reading<'a> {
+    pub comparator: Option<&'a str>,
+    pub number: Option<Decimal>,
+    pub unit: Option<&'a str>,
+}
+
+/// What a printed value states: at most one leading comparator and the number after it. `Err` when
+/// another comparator sign follows the first (`><92`): only a person can read that value.
+fn printed_reading(text: &str) -> std::result::Result<(Option<&'static str>, Option<Decimal>), ()> {
+    let text = text.trim();
+    let (comparator, rest) = COMPARATORS
+        .into_iter()
+        .find_map(|(sign, comparator)| Some((Some(comparator), text.strip_prefix(sign)?)))
+        .unwrap_or((None, text));
+    let rest = rest.trim_start();
+    if rest.starts_with(['<', '>', '=', '≤', '≥']) {
+        return Err(());
+    }
+    // A lone comma is the decimal separator in the staged Spanish values. Grouped numbers
+    // need the existing PDF normalizer or an ungrouped sidecar value.
+    Ok((comparator, rest.replace(',', ".").parse().ok()))
+}
+
+impl<'a> Reading<'a> {
+    /// The reading a saved record holds: its own comparator, number and unit, never the print's.
+    fn saved(fields: &'a Value) -> Self {
+        let printed = fields["printed_value"].as_str().unwrap_or_default();
+        Self {
+            comparator: fields["value_cmp"]
+                .as_str()
+                .or_else(|| printed_reading(printed).ok().and_then(|(comparator, _)| comparator)),
+            number: fields["value_num"]
+                .as_number()
+                .and_then(|n| n.to_string().parse::<Decimal>().ok()),
+            unit: fields["unit_ucum"].as_str().map(str::trim),
+        }
+    }
 }
 
 impl Lab {
@@ -330,12 +402,34 @@ impl Lab {
                 .is_none_or(|cmp| ["<", "<=", ">", ">="].contains(&cmp))
     }
 
-    /// The explicit comparator, or the one printed in the value. `Err` when the two disagree.
+    /// The explicit comparator, or the one printed in the value. `Err` when the two disagree or the
+    /// printed value has more than one comparator.
     fn effective_comparator(&self) -> std::result::Result<Option<&str>, ()> {
-        match (self.comparator.as_deref(), printed_comparator(&self.value)) {
+        match (self.comparator.as_deref(), printed_reading(&self.value)?.0) {
             (Some(explicit), Some(printed)) if explicit != printed => Err(()),
             (explicit, printed) => Ok(explicit.or(printed)),
         }
+    }
+
+    /// The reading this row states. `None` when it cannot match a saved number: its comparators
+    /// disagree, or a sidecar's number is not what its printed value says (a PDF row's number is the
+    /// normalizer's reading of its print, `1,234` is 1234 there).
+    fn reading(&self) -> Option<Reading<'_>> {
+        let comparator = self.effective_comparator().ok()?;
+        let number = if self.normalized {
+            self.numeric_value
+        } else {
+            match (printed_reading(&self.value).ok()?.1, self.numeric_value) {
+                (Some(printed), Some(numeric)) if printed != numeric => return None,
+                (None, Some(_)) => return None,
+                (printed, _) => printed,
+            }
+        };
+        Some(Reading {
+            comparator,
+            number,
+            unit: self.unit_ucum.as_deref().map(str::trim),
+        })
     }
 
     pub fn from_pdf(obs: &ObservationIn, timing: PrintedTiming) -> Self {
@@ -352,6 +446,7 @@ impl Lab {
             specimen: obs.specimen.clone(),
             method: obs.method.clone(),
             numeric_value: obs.value_num,
+            unit_ucum: obs.unit_ucum.clone(),
             timing,
             normalized: true,
         }
@@ -406,6 +501,7 @@ fn parse_row(line: &str) -> std::result::Result<Row, &'static str> {
         return Err("unknown_field");
     }
     if row.lab.is_some()
+        || !fields.iter().all(|(key, value)| valid_time_field(key, value))
         || !fields
             .get(row.kind.label_field())
             .and_then(Value::as_str)
@@ -533,54 +629,26 @@ fn same_field(submitted: &Value, saved: &Value) -> bool {
     }
 }
 
-fn number(text: &str) -> Option<Decimal> {
-    // A lone comma is the decimal separator in the staged Spanish values. Grouped numbers
-    // need the existing PDF normalizer or an ungrouped sidecar value.
-    text.trim()
-        .trim_start_matches(['<', '>', '=', '≤', '≥'])
-        .trim()
-        .replace(',', ".")
-        .parse()
-        .ok()
-}
-
 fn lab_value_matches(lab: &Lab, saved: &Value) -> bool {
     let field = |key: &str| saved[key].as_str();
-    let value = field("printed_value").unwrap_or_default();
-    let Ok(lab_cmp) = lab.effective_comparator() else {
+    let Some(reading) = lab.reading() else {
         return false;
     };
-    let cmp = field("value_cmp").or_else(|| printed_comparator(value));
-    let saved_unit = field("printed_unit").or_else(|| field("unit_ucum"));
-    // A PDF row's number is the normalizer's reading of its printed text (`1,234` is 1234 there). A
-    // sidecar's number must be what its printed value says: a qualitative or contradicting print
-    // never matches on the number alone.
-    let printed = if lab.normalized {
-        lab.numeric_value
-    } else {
-        match (number(&lab.value), lab.numeric_value) {
-            (Some(printed), Some(numeric)) if printed != numeric => return false,
-            (None, Some(_)) => return false,
-            (printed, _) => printed,
-        }
-    };
-    let same_value = match (
-        printed,
-        saved["value_num"]
-            .as_number()
-            .and_then(|n| n.to_string().parse::<Decimal>().ok()),
-    ) {
+    let stored = Reading::saved(saved);
+    let same_number = match (reading.number, stored.number) {
         (Some(a), Some(b)) => a == b,
-        _ => fold(&lab.value) == fold(value),
+        _ => fold(&lab.value) == fold(field("printed_value").unwrap_or_default()),
     };
     let optional_same = |value: Option<&str>, stored: Option<&str>| {
         value
             .zip(stored)
             .is_none_or(|(value, stored)| fold(value) == fold(stored))
     };
-    same_value
-        && lab_cmp == cmp
-        && lab.unit.as_deref().map(str::trim) == saved_unit.map(str::trim)
+    // The saved number counts in the saved unit. Units also compare as printed, so `mg%` is not `mg/dL`.
+    same_number
+        && reading.comparator == stored.comparator
+        && reading.unit == stored.unit
+        && lab.unit.as_deref().map(str::trim) == field("printed_unit").or_else(|| field("unit_ucum")).map(str::trim)
         && optional_same(lab.range.as_deref(), field("printed_ref_range"))
         && optional_same(lab.flag.as_deref(), field("printed_flag"))
         && optional_same(lab.specimen.as_deref(), field("specimen"))
@@ -753,8 +821,12 @@ pub async fn compare_many(
             (
                 "d.provider_name",
                 "left join document d on d.id = f.document_id and d.profile_id = f.profile_id",
+                // A date-only reading of another date is never this row's draw (`classify` drops it),
+                // so it stays out before the candidate limit.
                 "c.category = 'laboratory' and c.alias_group = k.alias
                    and ((c.effective_at at time zone 'UTC')::date between k.day - 1 and k.day + 1
+                     or c.effective_date = k.date)
+                   and (c.effective_precision is distinct from 'date' or c.effective_date is null
                      or c.effective_date = k.date)"
                     .to_string(),
             )
@@ -820,7 +892,7 @@ pub async fn compare_many(
              {provider} as provider
              from {table} f
              {join}
-             where f.profile_id = $1 and f.id = any($2)",
+             where f.profile_id = $1 and f.id = any($2) and f.status in ('current', 'provisional')",
             date = kind.date_field(),
             detail = kind.detail_field(),
             table = kind.table(),
@@ -1174,10 +1246,13 @@ pub struct AcceptedFact {
     pub id: Uuid,
     pub kind: String,
     pub label: Option<String>,
-    /// The value and unit as the source printed them.
+    /// The value and unit as this page printed them. Only the page the record was read from has its
+    /// print; a page that corroborates the record printed its own, which is not stored.
     pub value: Option<String>,
     pub unit: Option<String>,
-    /// The value and unit the saved reading holds, which a reviewer's edit can differ from the print.
+    /// The reading the record saved ([`Reading`]): a reviewer's edit can differ from the print. A
+    /// reading without a number is its printed text.
+    pub saved_cmp: Option<String>,
     pub saved_value: Option<String>,
     pub saved_unit: Option<String>,
     pub src_id: String,
@@ -1189,21 +1264,28 @@ pub async fn accepted_facts(conn: &mut PgConnection, perm: &Permission, document
     let mut facts = Vec::new();
     for kind in RECORD_KINDS.iter().copied().filter(|k| perm.has(k.scope())) {
         let is_observation = matches!(kind, RecordKind::Observation);
+        // The saved reading: its own comparator, number and unit, or the printed text without a number.
+        let saved = |row: &str| {
+            format!(
+                "case when {row}->>'value_num' is not null then {row}->>'value_cmp' end as saved_cmp,
+                coalesce({row}->>'value_num', {row}->>'printed_value') as saved_value,
+                case when {row}->>'value_num' is not null then {row}->>'unit_ucum' else {row}->>'printed_unit' end
+                  as saved_unit"
+            )
+        };
         let sql = format!(
             "select f.id, $3::text as kind, to_jsonb(f)->>'{label}' as label, to_jsonb(f)->>'printed_value' as value,
-            to_jsonb(f)->>'printed_unit' as unit, to_jsonb(f)->>'value_num' as saved_value,
-            to_jsonb(f)->>'unit_ucum' as saved_unit, s.id as src_id, s.page_no as page
+            to_jsonb(f)->>'printed_unit' as unit, {own}, s.id as src_id, s.page_no as page
             from {table} f join src s on s.id = f.src_id
             where s.document_id = $1 and s.profile_id = $2 and f.profile_id = $2 and f.status in ('current', 'provisional')
             and ($4 or cardinality(f.sensitivity) = 0) {lab}
             union all
-            select c.record_id, c.record_kind, c.fields->>'{label}', c.fields->>'printed_value', c.fields->>'printed_unit',
-            c.fields->>'value_num', c.fields->>'unit_ucum', s.id, s.page_no
+            select c.record_id, c.record_kind, c.fields->>'{label}', null, null, {cited}, s.id, s.page_no
             from src s join corroborated_fact c on c.src_id = s.id
             where s.document_id = $1 and s.profile_id = $2 and c.profile_id = $2 and c.record_kind = $3
             and c.status in ('current', 'provisional') and ($4 or cardinality(c.sensitivity) = 0) {linked_lab}
             order by page nulls last, label, src_id",
-            table = kind.table(), label = kind.label_field(),
+            table = kind.table(), label = kind.label_field(), own = saved("to_jsonb(f)"), cited = saved("c.fields"),
             lab = if is_observation { "and f.category = 'laboratory'" } else { "" },
             linked_lab = if is_observation { "and c.category = 'laboratory'" } else { "" },
         );
@@ -1284,6 +1366,7 @@ mod tests {
             specimen: None,
             method: None,
             numeric_value: numeric.map(Decimal::from),
+            unit_ucum: Some("10*3/uL".into()),
             timing: PrintedTiming::Date,
             normalized,
         }
@@ -1292,6 +1375,7 @@ mod tests {
     fn saved(printed: &str, number: Value, cmp: Option<&str>) -> Value {
         serde_json::json!({
             "printed_value": printed, "value_num": number, "value_cmp": cmp, "printed_unit": "10*3/uL",
+            "unit_ucum": "10*3/uL",
         })
     }
 
@@ -1318,6 +1402,78 @@ mod tests {
         assert!(lab_value_matches(&lab("≤5", Some(5), false), &saved));
         assert!(lab_value_matches(&lab("≤5", None, false), &saved));
         assert!(!lab_value_matches(&lab("5", Some(5), false), &saved));
+    }
+
+    #[test]
+    fn a_value_with_a_second_comparator_needs_review() {
+        let limit = saved(">92", serde_json::json!(92), Some(">"));
+        assert!(lab_value_matches(&lab(">92", Some(92), false), &limit));
+        assert!(lab_value_matches(&lab("> 92", None, false), &limit));
+        for value in ["><92", ">>92", "<=<92", "≤ ≥92"] {
+            let row = lab(value, None, false);
+            assert!(!lab_value_matches(&row, &limit), "{value}");
+            assert!(row.effective_comparator().is_err(), "{value}");
+        }
+        let at_most = saved("<=92", serde_json::json!(92), Some("<="));
+        assert!(lab_value_matches(&lab("≤92", None, false), &at_most));
+    }
+
+    #[test]
+    fn an_edited_unit_compares_the_saved_number_in_its_own_unit() {
+        // Printed 92 mg/dL; a reviewer saved 5 mmol/L. The print stays as evidence.
+        let edited = serde_json::json!({
+            "printed_value": "92", "printed_unit": "mg/dL", "value_num": 5, "unit_ucum": "mmol/L",
+        });
+        let row = |value: &str, unit: &str, ucum: &str| Lab {
+            unit: Some(unit.into()),
+            unit_ucum: Some(ucum.into()),
+            ..lab(value, None, false)
+        };
+        assert!(!lab_value_matches(&row("5", "mg/dL", "mg/dL"), &edited));
+        assert!(!lab_value_matches(&row("92", "mg/dL", "mg/dL"), &edited));
+        // The saved reading is not what its page printed, so a page printing it needs a decision.
+        assert!(!lab_value_matches(&row("5", "mmol/L", "mmol/L"), &edited));
+        let unedited = serde_json::json!({
+            "printed_value": "92", "printed_unit": "mg/dL", "value_num": 92, "unit_ucum": "mg/dL",
+        });
+        assert!(lab_value_matches(&row("92", "mg/dL", "mg/dL"), &unedited));
+        assert!(!lab_value_matches(&row("92", "mg%", "mg/dL"), &unedited));
+    }
+
+    #[test]
+    fn a_sidecar_date_in_another_form_skips_the_row() {
+        let row = |fields: Value| {
+            let line = serde_json::json!({
+                "source": {"sha256": "a".repeat(64), "page": 1}, "kind": "condition", "fields": fields,
+            });
+            parse_row(&line.to_string()).map(|_| ())
+        };
+        assert_eq!(
+            row(serde_json::json!({"text": "Dermatitis", "onset": "2026-09-14"})),
+            Ok(())
+        );
+        assert_eq!(row(serde_json::json!({"text": "Dermatitis", "onset": null})), Ok(()));
+        assert_eq!(row(serde_json::json!({"text": "Dermatitis"})), Ok(()));
+        for onset in [
+            serde_json::json!(20_260_914),
+            serde_json::json!("14/09/2026"),
+            serde_json::json!("0000-09-14"),
+        ] {
+            assert_eq!(
+                row(serde_json::json!({"text": "Dermatitis", "onset": onset})),
+                Err("invalid_line"),
+                "{onset}"
+            );
+        }
+        let visit = |at: &str| {
+            let line = serde_json::json!({
+                "source": {"sha256": "a".repeat(64), "page": 1}, "kind": "appointment",
+                "fields": {"title": "Review", "starts_at": at},
+            });
+            parse_row(&line.to_string()).map(|_| ())
+        };
+        assert_eq!(visit("2026-09-14T08:15:00+02:00"), Ok(()));
+        assert_eq!(visit("2026-09-14"), Err("invalid_line"));
     }
 
     #[test]

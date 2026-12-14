@@ -1822,3 +1822,63 @@ async fn repeated_rows_on_distinct_pages_read_each_saved_record_once_and_keep_pa
     assert_eq!(linked, [true, false, false]);
     Ok(())
 }
+
+#[tokio::test]
+async fn readings_of_another_date_do_not_fill_the_candidate_list() -> R {
+    let app = app().await?;
+    let mut day_before = lab_observation(&app, "92")?;
+    day_before.effective_at = "2026-09-13T00:00:00Z".parse()?;
+    for _ in 0..10 {
+        store_lab(&app, &day_before, EffectivePrecision::Date).await?;
+    }
+    let target = saved_lab(&app, "92").await?;
+    let (file, _) = original(&app).await?;
+    let preview = sidecar_preview(&app, &[lab_row(&file["sha256"], "92")]).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["outcome"], "exact", "{row}");
+    assert_eq!(row["matches_truncated"], false, "{row}");
+    assert_eq!(row["matches"], json!([{"id":target,"exact":true}]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_facts_keep_the_saved_comparator_and_no_other_pages_print() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    // The first report printed <75; the saved reading is <70.
+    let mut obs = lab_observation(&app, "70")?;
+    obs.printed_value = "<75".into();
+    obs.value_cmp = Some("<".into());
+    store_lab(&app, &obs, EffectivePrecision::Date).await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026",
+        report_id: "LN-CORROBORATES",
+        pages: vec![vec![LabRow::new("Glucosa", "<70", "mg/dL", "")]],
+    });
+    let id = upload_archive_pdf(&app, &pdf).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    let (_, facts) = app.get("alex", &format!("/documents/{id}/facts")).await?;
+    let fact = &facts["facts"][0];
+    assert_eq!(
+        (
+            &fact["value"],
+            &fact["saved_cmp"],
+            &fact["saved_value"],
+            &fact["saved_unit"]
+        ),
+        (&Value::Null, &json!("<"), &json!("70"), &json!("mg/dL")),
+        "{facts}"
+    );
+    Ok(())
+}

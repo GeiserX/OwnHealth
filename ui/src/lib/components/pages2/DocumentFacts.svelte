@@ -8,9 +8,9 @@
 	const data = new Loader<Awaited<ReturnType<typeof documentFacts>>>();
 	function load() { return data.run(() => documentFacts(id), id); }
 	const reading = (value: string | null, unit: string | null) => [value, unit].filter(Boolean).join(' ');
-	/** The saved reading first. The print is labelled apart when a reviewer saved another value or unit. */
+	/** The saved reading, comparator included. The print is labelled apart when this page printed another one. */
 	function shown(fact: AcceptedDocumentFact) {
-		const saved = fact.saved_value == null ? reading(fact.value, fact.unit) : reading(fact.saved_value, fact.saved_unit);
+		const saved = reading(fact.saved_value == null ? null : (fact.saved_cmp ?? '') + fact.saved_value, fact.saved_unit);
 		const printed = reading(fact.value, fact.unit);
 		return [t('arc_kind_' + fact.kind), fact.label, saved, printed && printed !== saved ? tf('arc_printed', { v: printed }) : '']
 			.filter(Boolean).join(' · ');

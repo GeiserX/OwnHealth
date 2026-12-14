@@ -50,7 +50,8 @@ test('DocumentFacts retries a failed load and shows the accepted page link', asy
 			await route.fulfill({ status: 503, json: { detail: 'Synthetic service failure' } });
 		} else {
 			await route.fulfill({ json: { facts: [{
-				id: 'fact', kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL', src_id: 'source', page: 2
+				id: 'fact', kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL', saved_cmp: null, saved_value: '92',
+				saved_unit: 'mg/dL', src_id: 'source', page: 2
 			}] } });
 		}
 	});
@@ -65,15 +66,20 @@ test('DocumentFacts retries a failed load and shows the accepted page link', asy
 });
 
 test('DocumentFacts shows the saved reading and labels a different print', async ({ page }) => {
+	const fact = { kind: 'observation', label: 'Glucose', saved_cmp: null, saved_unit: 'mg/dL', src_id: 'source', page: 1 };
 	await page.route('**/api/profiles/alex/documents?**', route => route.fulfill({ json: { items: [document] } }));
-	await page.route(`**/api/documents/${docId}/facts`, route => route.fulfill({ json: { facts: [{
-		id: 'fact', kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL', saved_value: '94', saved_unit: 'mg/dL',
-		src_id: 'source', page: 1
-	}] } }));
+	await page.route(`**/api/documents/${docId}/facts`, route => route.fulfill({ json: { facts: [
+		{ ...fact, id: 'edited', value: '92', unit: 'mg/dL', saved_value: '94' },
+		{ ...fact, id: 'limit', label: 'Ferritin', value: '<5', unit: 'mg/dL', saved_cmp: '<', saved_value: '5' },
+		{ ...fact, id: 'cited', label: 'Sodium', value: null, unit: null, saved_value: '140', saved_unit: 'mmol/L' }
+	] } }));
 	await page.goto('/documents?lang=en&q=synthetic');
 	await page.getByRole('row').filter({ hasText: documentName }).getByRole('button', { name: 'Accepted facts' }).click();
 	const section = page.getByRole('region', { name: 'Accepted facts' });
 	await expect(section.getByText(/Glucose · 94 mg\/dL · Printed: 92 mg\/dL/)).toBeVisible();
+	// The saved comparator stays with its number, and a page that only corroborates shows no print.
+	await expect(section.getByRole('listitem').filter({ hasText: 'Ferritin' })).toHaveText(/^Lab reading · Ferritin · <5 mg\/dL\s*Open page 1$/);
+	await expect(section.getByRole('listitem').filter({ hasText: 'Sodium' })).toHaveText(/^Lab reading · Sodium · 140 mmol\/L\s*Open page 1$/);
 });
 
 for (const mime of ['application/pdf', 'image/png']) {

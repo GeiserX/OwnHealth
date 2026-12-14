@@ -31,7 +31,7 @@ A lab row can also include an RFC 3339 `at` with the printed UTC offset, a `comp
 | `appointment` | `title` | `starts_at`, `ends_at`, `appointment_status`, `provider`, `location` |
 | `supplement_plan` | `name` | `decision`, `starts_on`, `ends_on`, `dose_text`, `schedule_text` |
 
-Supply matching fields as recorded. Dates use ISO 8601. A row can include the optional REST record-version UUID in `record_id`. A label by itself needs individual confirmation. If a sidecar row matches too many records to list, add the saved record ID and upload the revised sidecar. Unmatched sidecar rows stay in the preserved file for follow-up, so they can be reviewed after the corresponding fact is recorded.
+Supply matching fields as recorded. Dates use ISO 8601: `YYYY-MM-DD` for a date, and an RFC 3339 timestamp for `period_start`, `period_end`, `starts_at` and `ends_at`. The preview skips a row with a date in another form. A row can include the optional REST record-version UUID in `record_id`. A label by itself needs individual confirmation. If a sidecar row matches too many records to list, add the saved record ID and upload the revised sidecar. Unmatched sidecar rows stay in the preserved file for follow-up, so they can be reviewed after the corresponding fact is recorded.
 
 Text, Markdown and HTML supporting originals are available as downloads. The app does not render uploaded HTML.
 

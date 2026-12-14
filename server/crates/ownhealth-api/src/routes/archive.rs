@@ -177,9 +177,18 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
     let blobs = rt.blobs.clone();
     let owner = BlobOwner::Profile(perm.profile.id);
     let sha = doc.blob_sha256.clone();
-    let rows = tokio::task::spawn_blocking(move || archive::parse(&blobs.get_bytes(owner, &sha)?))
+    let mut rows = tokio::task::spawn_blocking(move || archive::parse(&blobs.get_bytes(owner, &sha)?))
         .await
         .map_err(|err| Error::Other(err.into()))??;
+    for lab in rows.iter_mut().filter_map(|(_, row)| row.as_mut().ok()?.lab.as_mut()) {
+        // The unit the normalizer reads from the printed one, as a PDF row's derivation does.
+        let printed = lab
+            .unit
+            .as_deref()
+            .filter(|unit| !unit.is_empty())
+            .and_then(ownhealth_normalize::to_ucum);
+        lab.unit_ucum = ownhealth_normalize::resolve::effective_unit(&lab.alias_group, printed.as_deref(), None);
+    }
     let pages = archive::resolve_pages(
         conn,
         perm,

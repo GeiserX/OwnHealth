@@ -44,10 +44,11 @@ export interface AcceptedDocumentFact {
 	id: string;
 	kind: string;
 	label: string | null;
-	/** As printed. */
+	/** As this page printed it. Null on a page that only corroborates the saved record. */
 	value: string | null;
 	unit: string | null;
-	/** As saved; a reviewer's edit can differ from the print. */
+	/** The saved reading; a reviewer's edit can differ from the print. */
+	saved_cmp: string | null;
 	saved_value: string | null;
 	saved_unit: string | null;
 	src_id: string;

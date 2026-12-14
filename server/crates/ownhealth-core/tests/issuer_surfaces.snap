@@ -15,7 +15,7 @@ Self::Encounter => &["reason_text", "class", "provider_name", "period_start", "p
 .any(|key| !["source", "kind", "lab", "fields", "record_id"].contains(&key.as_str()))
 "label": label, "doc": doc, "page": page,
 -- the preview shows the scoped record name. The src lookup checks only whether the page already cites it
-"select k.row_index, f.id, left(f.{label}::text, {cut}) as label,
+"select k.row_index, candidate.id, candidate.linked
 -- the issuer is used in the server comparison. Fact omits it from serialization and Page stays internal
 "d.provider_name",
 pub provider_name: Option<String>,
