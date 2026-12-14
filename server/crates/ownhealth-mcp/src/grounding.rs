@@ -169,8 +169,11 @@ fn reads_as_proposed(
         return Some("comparator");
     }
     let unit = unit.map(str::trim).filter(|u| !u.is_empty())?;
-    let shown = units_shown(&printed.after);
-    (!shown.is_empty() && !shown.iter().any(|s| same_unit(s, unit))).then_some("unit")
+    match units_shown(&printed.after) {
+        Some(shown) => (!shown.is_empty() && !shown.iter().any(|s| same_unit(s, unit))).then_some("unit"),
+        // the page cannot settle the unit: a person compares
+        None => Some("unit"),
+    }
 }
 
 /// A printed value as the page shows it: the comparator before it (printed apart or glued) and
@@ -187,7 +190,7 @@ enum Printed<'a> {
     Range,
     /// A printed flag: `H`, `*`, `↑`.
     Flag,
-    /// `L`: a low flag or litre. The proposed unit decides.
+    /// `L`: a low flag or litre. Alone it never shows a unit (see [`units_shown`]).
     FlagOrLitre,
     /// A unit or a piece of one: `mg/dL`, `mg`, `/`, `/µL`, `%`.
     Unit(&'a str),
@@ -238,18 +241,24 @@ fn classify(text: &str) -> Printed<'_> {
     }
 }
 
-/// The units the words after a value can show: none, one, or two when an `L` may be a low flag or
-/// litre. Ranges and flags are skipped; the first unit ends the search, and so does other text.
-fn units_shown(after: &[Printed<'_>]) -> Vec<String> {
+/// The units the words after a value can show: none, one, or two when an `L` starts a unit that
+/// may also be a low flag before the rest (`L / min`: `L/min` or `/min`). Ranges and flags are
+/// skipped; the first unit ends the search, and so does other text. None when the page cannot settle
+/// the unit: a bare `L` (a low flag or litre) with no unit after it. A bare `L` never shows litre, so
+/// it never makes a proposal match.
+fn units_shown(after: &[Printed<'_>]) -> Option<Vec<String>> {
     let mut shown = Vec::new();
+    let mut bare_l = false;
     for (i, word) in after.iter().enumerate() {
         match word {
             Printed::Range | Printed::Flag => {}
             Printed::FlagOrLitre => {
-                // litre, unless another unit follows it; a low flag is read on by the loop
-                let (litre, next) = assemble(after, i);
-                if !matches!(after.get(next), Some(Printed::Unit(_) | Printed::FlagOrLitre)) {
-                    shown.push(litre);
+                // a compound joined by a slash is a unit; the loop reads on as if the `L` were a flag
+                let (compound, next) = assemble(after, i);
+                if next > i + 1 {
+                    shown.push(compound);
+                } else {
+                    bare_l = true;
                 }
             }
             Printed::Unit(_) => {
@@ -264,7 +273,7 @@ fn units_shown(after: &[Printed<'_>]) -> Vec<String> {
             Printed::Other(_) => break,
         }
     }
-    shown
+    (!bare_l || !shown.is_empty()).then_some(shown)
 }
 
 /// The unit that starts at `after[start]`, put back together: OCR keeps the words a lab spaced
@@ -492,9 +501,27 @@ mod tests {
 
     #[test]
     fn printed_single_letter_units_are_checked() {
-        for (shown, wrong) in [("g", "kg"), ("L", "mL"), ("U", "mg"), ("h", "s")] {
+        for (shown, wrong) in [("g", "kg"), ("U", "mg"), ("h", "s")] {
             assert_eq!(unit_mismatch(shown, wrong), Some("unit"), "{shown}");
             assert_eq!(unit_mismatch(shown, shown), None, "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_bare_l_never_makes_a_unit_match() {
+        // a low flag or litre: alone, the page cannot settle the unit
+        for proposed in ["L", "mL", "mg/dL"] {
+            assert_eq!(unit_mismatch("L", proposed), Some("unit"), "{proposed}");
+        }
+        // a unit after it makes it a flag, past ranges and flags
+        for tail in ["L 70-100 mg/dL", "L H mg/dL", "L 70 – 100 mg / dL"] {
+            assert_eq!(unit_mismatch(tail, "L"), Some("unit"), "{tail}");
+            assert_eq!(unit_mismatch(tail, "mg/dL"), None, "{tail}");
+        }
+        // a compound it starts stays a unit, whatever follows
+        for tail in ["L / min L", "L/min L", "L / min H", "L / min 70-100"] {
+            assert_eq!(unit_mismatch(tail, "L/min"), None, "{tail}");
+            assert_eq!(unit_mismatch(tail, "mL/min"), Some("unit"), "{tail}");
         }
     }
 
