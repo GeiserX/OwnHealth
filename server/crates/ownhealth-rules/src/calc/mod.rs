@@ -11,9 +11,9 @@
 //!
 //! `converted` is an input in the formula's unit, shown to 3 decimals; the formula reads it unrounded.
 //!
-//! Every input of one result comes from one draw: the observation's `report_key`, else its document
-//! and collection time (day if untimed), else the collection time or day. A FHIR bundle or export with
-//! no DiagnosticReport holds years of values under one document. A draw whose inputs still carry
+//! Every input of one result comes from one draw: the observation's `report_key` or else its
+//! document, each with the collection time (day if untimed), else the collection time or day alone.
+//! A FHIR bundle or export with no DiagnosticReport holds years of values under one document. A draw whose inputs still carry
 //! different days is refused as `inputs_not_same_draw`. A formula runs once per draw that holds all its
 //! inputs; with no such draw the calculator gives one item saying why. A failed validity rule is
 //! `refused`, a missing input `not_assessed`; neither ever carries a value.
@@ -299,11 +299,12 @@ async fn draws(
     let sql = format!(
         "select o.alias_group, o.value_num, o.value_cmp, o.printed_value, coalesce(o.unit_ucum, o.printed_unit) as unit, \
          case when o.effective_precision = 'date' then o.effective_date else (o.effective_at at time zone 'UTC')::date end as day, \
-         o.src_id, o.method, coalesce('report:' || o.report_key, o.document_id::text || ':' || {when}, {when}) as draw \
+         o.src_id, o.method, coalesce('report:' || o.report_key || ':' || {when}, o.document_id::text || ':' || {when}, {when}) as draw \
          from observation o where o.profile_id = $1 and {} and o.effective_at < $3 and o.alias_group = any($4) \
          and cardinality(o.sensitivity) = 0 order by o.effective_at, o.recorded_at, o.id",
         visible_sql("o", "$2"),
-        // a timed result is its own collection: the instant, whatever offset it was typed in
+        // a timed result is its own collection: the instant, whatever offset it was typed in, also
+        // inside a report that holds more than one collection
         when = "(case when o.effective_precision = 'exact' then o.effective_dedup_key else coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date)::text end)",
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
