@@ -23,15 +23,106 @@ const KNOWN_UNSCANNED: [(&str, &str); 3] = [
     ),
 ];
 
+/// The one router that builds its paths at run time: `routes/health_log.rs` registers the same
+/// routes for every health log kind in `ownhealth_core::health_log::KINDS`, under
+/// `/profiles/{p}/<kind path>`. Each entry is the path expression of one `.route(` call there, the
+/// suffix it adds to the kind's path and the methods it binds. The scan reads the methods from the
+/// source and fails on any other non-literal path, in that file or any other.
+const GENERATED_FILE: &str = "ownhealth-api/src/routes/health_log.rs";
+const GENERATED: [(&str, &str, &[&str]); 4] = [
+    ("&base,", "", &["GET", "POST"]),
+    ("&format!(\"{base}/{{log_id}}\"),", "/{log_id}", &["GET"]),
+    (
+        "&format!(\"{base}/{{log_id}}/correct\"),",
+        "/{log_id}/correct",
+        &["POST"],
+    ),
+    (
+        "&format!(\"{base}/{{log_id}}/retract\"),",
+        "/{log_id}/retract",
+        &["POST"],
+    ),
+];
+
+/// The arguments of a call whose opening parenthesis ends just before `rest`, up to its closing one.
+fn call_args(rest: &str) -> &str {
+    let mut depth = 1;
+    let end = rest
+        .char_indices()
+        .find(|(_, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })
+        .map_or(rest.len(), |(i, _)| i);
+    &rest[..end]
+}
+
+fn method_pattern() -> regex::Regex {
+    regex::Regex::new(r"(?:^|[^A-Za-z0-9_])(get|post|put|delete|patch|any|head|options)\s*\(").expect("method pattern")
+}
+
+/// The health log routes, one set per kind. Panics unless every `.route(` call in the generated
+/// router matches one `GENERATED` entry, path expression and methods, and every entry is used once.
+fn generated_routes(file: &str, source: &str) -> BTreeSet<String> {
+    let method = method_pattern();
+    let any_route = regex::Regex::new(r"\.route(_service)?\(").expect("any route pattern");
+    let unscanned = regex::Regex::new(r"\.(nest|nest_service|fallback|fallback_service)\(").expect("unscanned pattern");
+    if let Some(m) = unscanned.find(source) {
+        panic!("{file}: {} hides its routes from the visibility scan", m.as_str());
+    }
+    let mut used = [false; GENERATED.len()];
+    for m in any_route.find_iter(source) {
+        let args = call_args(&source[m.end()..]);
+        let expr = args.trim_start();
+        let i = GENERATED
+            .iter()
+            .position(|(e, _, _)| expr.starts_with(e))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{file}: a {} call the visibility scan does not know; add it to GENERATED",
+                    m.as_str()
+                )
+            });
+        assert!(!used[i], "{file}: two .route calls with the path {}", GENERATED[i].0);
+        used[i] = true;
+        let bound: BTreeSet<String> = method.captures_iter(args).map(|c| c[1].to_uppercase()).collect();
+        let want: BTreeSet<String> = GENERATED[i].2.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            bound, want,
+            "{file}: the methods of .route({}) changed; update GENERATED",
+            GENERATED[i].0
+        );
+    }
+    assert!(
+        used.iter().all(|u| *u),
+        "{file}: a GENERATED route is no longer registered"
+    );
+    let mut out = BTreeSet::new();
+    for spec in ownhealth_core::health_log::KINDS {
+        for (_, suffix, methods) in GENERATED {
+            for m in methods {
+                out.insert(format!("{m} /profiles/{{p}}/{}{suffix}", spec.path));
+            }
+        }
+    }
+    out
+}
+
 /// Every `METHOD path` one Rust source registers. Panics on a `.route` whose path is not a string
 /// literal or that binds no method the scan recognises, and on an unknown `.nest`, `.nest_service`,
 /// `.fallback` or `.fallback_service`: a router the scan cannot read must not pass as covered.
 fn routes_in(file: &str, source: &str) -> BTreeSet<String> {
+    if file.ends_with(GENERATED_FILE) {
+        return generated_routes(file, source);
+    }
     let start = regex::Regex::new(r#"\.route(_service)?\(\s*"([^"]+)"\s*,"#).expect("route pattern");
     let any_route = regex::Regex::new(r"\.route(_service)?\(").expect("any route pattern");
     let unscanned = regex::Regex::new(r"\.(nest|nest_service|fallback|fallback_service)\(").expect("unscanned pattern");
-    let method = regex::Regex::new(r"(?:^|[^A-Za-z0-9_])(get|post|put|delete|patch|any|head|options)\s*\(")
-        .expect("method pattern");
+    let method = method_pattern();
     let literal: BTreeSet<usize> = start.find_iter(source).map(|m| m.start()).collect();
     for m in any_route.find_iter(source) {
         assert!(
@@ -57,22 +148,9 @@ fn routes_in(file: &str, source: &str) -> BTreeSet<String> {
             out.insert(format!("ANY {path}"));
             continue;
         }
-        // the arguments of this .route( call, up to its closing parenthesis
-        let rest = &source[m.get(0).expect("whole match").end()..];
-        let mut depth = 1;
-        let end = rest
-            .char_indices()
-            .find(|(_, c)| {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
-                depth == 0
-            })
-            .map_or(rest.len(), |(i, _)| i);
+        let args = call_args(&source[m.get(0).expect("whole match").end()..]);
         let before = out.len();
-        for mm in method.captures_iter(&rest[..end]) {
+        for mm in method.captures_iter(args) {
             out.insert(format!("{} {path}", mm[1].to_uppercase()));
         }
         assert!(
@@ -158,6 +236,8 @@ fn a_router_the_scan_cannot_read_fails_the_scan() {
         r#"Router::new().nest("/v2", other())"#,
         r#"Router::new().nest_service("/files", ServeDir::new("x"))"#,
         r#"Router::new().fallback(handler)"#,
+        // a path built at run time passes only in the health log router
+        r#"Router::new().route(&base, get(one).post(add))"#,
     ] {
         let caught = std::panic::catch_unwind(|| routes_in("example.rs", src));
         assert!(caught.is_err(), "the scan accepted {src}");
@@ -180,4 +260,47 @@ fn a_new_route_without_a_policy_fails_the_check() {
         policy: Policy::NoProfileData,
     }];
     assert!(surfaces::audit_against(Transport::Http, served(), &declared, surfaces::UNCONVERTED).is_err());
+}
+
+#[test]
+fn the_health_log_router_is_read_from_its_source_and_kinds() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes/health_log.rs");
+    let name = file.display().to_string();
+    let source = std::fs::read_to_string(&file).expect("health log router");
+    let found = routes_in(&name, &source);
+    for spec in ownhealth_core::health_log::KINDS {
+        let base = format!("/profiles/{{p}}/{}", spec.path);
+        for want in [
+            format!("GET {base}"),
+            format!("POST {base}"),
+            format!("GET {base}/{{log_id}}"),
+            format!("POST {base}/{{log_id}}/correct"),
+            format!("POST {base}/{{log_id}}/retract"),
+        ] {
+            assert!(found.contains(&want), "{want} missing from {found:?}");
+        }
+    }
+    assert_eq!(found.len(), 5 * ownhealth_core::health_log::KINDS.len());
+    // a route the exception does not know, a changed method or a dropped route fails the scan
+    let extra = source.replacen(
+        "            .route(\n                &base,",
+        "            .route(&format!(\"{base}/export\"), get(export))\n            .route(\n                &base,",
+        1,
+    );
+    let changed = source.replacen(
+        "            .route(\n                &format!(\"{base}/{{log_id}}/retract\"),\n                post(",
+        "            .route(\n                &format!(\"{base}/{{log_id}}/retract\"),\n                delete(",
+        1,
+    );
+    let dropped = source.replacen(
+        "&format!(\"{base}/{{log_id}}/correct\"),",
+        "&format!(\"{base}/{{log_id}}\"),",
+        1,
+    );
+    let nested = format!("{source}\nfn x() {{ Router::new().nest(\"/v2\", router()); }}");
+    for broken in [extra, changed, dropped, nested] {
+        assert_ne!(broken, source, "the planted change did not apply");
+        let caught = std::panic::catch_unwind(|| routes_in(&name, &broken));
+        assert!(caught.is_err(), "the scan accepted a changed health log router");
+    }
 }
