@@ -1,7 +1,7 @@
 //! One document reference for every tool that takes one (get_document_page, propose, a medication
 //! label in propose_change). Each accepts every form another answer hands out: the catalogue's
 //! `doc_<day|undated|redacted>_<8 hex>`, a record's `record_document_<digest>` (minimal and pseudonymous
-//! modes), and a full document id. A reference names a document only when exactly one active
+//! modes), and (full identity mode only) a document id. A reference names a document only when exactly one active
 //! document matches; the caller then applies its own visibility rules.
 
 use std::sync::LazyLock;
@@ -69,6 +69,11 @@ pub(crate) async fn candidates(
     let Some(wanted) = parse(raw) else {
         return Ok(Vec::new());
     };
+    // a document id names a document only in full identity mode: the other modes never hand one out,
+    // so a guessed id must not tell an existing document from a missing one
+    if matches!(wanted, Wanted::Id(_)) && principal.identity_mode != "full" {
+        return Ok(Vec::new());
+    }
     let (profile, household) = match within {
         Within::Profile(p) => (Some(p), None),
         Within::Household(h) => (None, Some(h)),

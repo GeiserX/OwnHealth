@@ -360,9 +360,6 @@ async fn label_document(
         return Ok(None);
     };
     // the catalogue's doc_id, a record's label_document_ids entry, or (full mode) the document id
-    if ctx.principal.identity_mode != "full" && Uuid::parse_str(label).is_ok() {
-        return Err(unknown().into());
-    }
     let ids = super::super::doc_ref::candidates(
         conn,
         &ctx.runtime.settings.secret_key,

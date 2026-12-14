@@ -953,6 +953,7 @@ async fn document_ids(
     }
     let mut ids = Vec::new();
     let perm = ctx.permission;
+    let full = ctx.principal.identity_mode == "full";
     if shared {
         let actor = ctx.principal.user_id.ok_or_else(unknown_record)?;
         let detach_from = if key == "detach_document_ids" {
@@ -961,7 +962,7 @@ async fn document_ids(
             None
         };
         let secret = &ctx.runtime.settings.secret_key;
-        let restricted = ctx.principal.identity_mode != "full";
+        let restricted = !full;
         let visible = if !restricted {
             Vec::new()
         } else if let Some(ancestor) = detach_from {
@@ -986,7 +987,7 @@ async fn document_ids(
         for handle in handles {
             // a shared link can hold its own profile documents, kept from a promotion
             if let (Some(_), Some(member)) = (detach_from, member)
-                && let Some(id) = openable_profile_document(&mut *conn, perm, &handle).await?
+                && let Some(id) = openable_profile_document(&mut *conn, perm, &handle, full).await?
                 && !family::attached_documents(&mut *conn, member, &[id]).await?.is_empty()
             {
                 ids.push(id);
@@ -1009,7 +1010,7 @@ async fn document_ids(
         return Ok(ids);
     }
     for handle in handles {
-        ids.push(profile_document(&mut *conn, perm, &handle).await?);
+        ids.push(profile_document(&mut *conn, perm, &handle, full).await?);
     }
     Ok(ids)
 }
@@ -1038,8 +1039,8 @@ async fn agent_documents_for(
 
 /// The profile document a handle (or, in full identity mode, a UUID) names, when the caller can open it
 /// and MCP may show it ([`records::document_visible`]).
-async fn profile_document(conn: &mut PgConnection, perm: &Permission, handle: &str) -> ToolResult<Uuid> {
-    openable_profile_document(conn, perm, handle)
+async fn profile_document(conn: &mut PgConnection, perm: &Permission, handle: &str, full: bool) -> ToolResult<Uuid> {
+    openable_profile_document(conn, perm, handle, full)
         .await?
         .ok_or_else(|| unknown_record().into())
 }
@@ -1050,9 +1051,15 @@ async fn openable_profile_document(
     conn: &mut PgConnection,
     perm: &Permission,
     handle: &str,
+    full: bool,
 ) -> ToolResult<Option<Uuid>> {
     if let Ok(id) = Uuid::parse_str(handle) {
-        return Ok(records::document_visible(&mut *conn, perm, id).await?.then_some(id));
+        // a document id names a document only in full identity mode; elsewhere it is unknown
+        return Ok(if full && records::document_visible(&mut *conn, perm, id).await? {
+            Some(id)
+        } else {
+            None
+        });
     }
     // dated, undated or redacted: the one reading of a document handle
     let Some(prefix) = super::observations::doc_handle_digits(handle) else {

@@ -654,14 +654,23 @@ async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<D
         )
         .into());
     }
-    let Some(id) = ids.first() else {
+    let Some(&id) = ids.first() else {
         return Ok(None);
     };
+    load_document(call, id).await
+}
+
+/// The active document of this profile with this id, before visibility.
+async fn load_document(call: &mut Call<'_>, id: Uuid) -> ToolResult<Option<Doc>> {
+    let pid = call.profile_id()?;
     type Row = (Uuid, Option<i32>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
-    let row: Option<Row> = sqlx::query_as("select id, pages, collected_at, reported_at from document where id = $1")
-        .bind(id)
-        .fetch_optional(&mut *call.conn)
-        .await?;
+    let row: Option<Row> = sqlx::query_as(
+        "select id, pages, collected_at, reported_at from document where id = $1 and profile_id = $2 and status = 'active'",
+    )
+    .bind(id)
+    .bind(pid)
+    .fetch_optional(&mut *call.conn)
+    .await?;
     Ok(row.map(|(id, pages, collected_at, reported_at)| Doc {
         id,
         pages,
@@ -725,7 +734,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
         // A move can finish while this call waits. Re-read the active document and its owner
         // before resolving any rows and before the proposal acquires its review item lock.
         doc = if lock_document_for_profile(call.conn, found.id, pid).await? {
-            find_document(call, &found.id.to_string()).await?
+            load_document(call, found.id).await?
         } else {
             None
         };
