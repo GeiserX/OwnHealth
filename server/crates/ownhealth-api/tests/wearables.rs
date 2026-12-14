@@ -970,3 +970,95 @@ async fn a_daily_csv_original_does_not_move_to_another_profile() -> R {
     assert_eq!(series["items"][0]["value"], 38.5);
     Ok(())
 }
+
+async fn post_json(a: &App, who: &str, uri: &str, body: Value) -> anyhow::Result<(StatusCode, Value)> {
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, a.family.user(who), None, None, "passkey").await?;
+    let req = Request::post(uri)
+        .header(header::COOKIE, format!("{COOKIE}={secret}"))
+        .header(header::ORIGIN, a.rt.settings.base_url.as_str())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 26).await?;
+    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+#[tokio::test]
+async fn a_daily_csv_original_does_not_move_to_another_profile() -> R {
+    let a = app().await?;
+    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let document: uuid::Uuid = sqlx::query_scalar("select document_id from wearable_derivation")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let lucia = a.family.profile("lucia");
+    let assign = |profile: &'static str| {
+        let uri = format!("/documents/{document}/assign");
+        let a = &a;
+        async move { post_json(a, "sam", &uri, serde_json::json!({"profile": profile})).await }
+    };
+    let (status, refused) = assign("sam").await?;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a daily CSV moved away from its series: {refused}"
+    );
+    let owners: (Option<uuid::Uuid>, uuid::Uuid) = sqlx::query_as(
+        "select d.profile_id, w.profile_id from wearable_derivation w join document d on d.id = w.document_id",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        owners,
+        (Some(lucia), lucia),
+        "the refusal changed the document or its series"
+    );
+    let jobs: i64 = sqlx::query_scalar("select count(*) from job where payload->>'document_id' = $1")
+        .bind(document.to_string())
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(jobs, 0, "the refusal queued a re-import");
+    // Confirming the profile it is on still works.
+    let (status, kept) = assign("lucia").await?;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    let uri = format!(
+        "/profiles/lucia/wearables/derived/{}?metric=hrv_rmssd&statistic=median&from=2026-03-29&to=2026-03-30",
+        saved["id"].as_str().unwrap_or_default()
+    );
+    let (status, series) = get(&a, "sam", &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    assert_eq!(series["items"][0]["value"], 38.5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_read_without_a_cutoff_returns_a_correction_committed_after_its_transaction_began() -> R {
+    use ownhealth_core::derived_wearables as dw;
+    let a = app().await?;
+    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let series: uuid::Uuid = saved["id"].as_str().unwrap_or_default().parse()?;
+    let pid = a.family.profile("lucia");
+    let date = |d| NaiveDate::from_ymd_opt(2026, 3, d).expect("synthetic date");
+    // The REST read's transaction starts, as a permission check starts it, before the correction.
+    let mut read = a.rt.pool.begin().await?;
+    sqlx::query("select now()").execute(&mut *read).await?;
+    let mut correction = a.rt.pool.begin().await?;
+    let day: uuid::Uuid = sqlx::query_scalar("select id from wearable_derived_day where source_row = 2")
+        .fetch_one(&mut *correction)
+        .await?;
+    let original = dw::target(&mut correction, pid, day).await?.expect("stored day");
+    dw::correct(&mut correction, &original, Some(41.0), "Synthetic correction").await?;
+    correction.commit().await?;
+    let rows = dw::series(&mut read, series, "hrv_rmssd", "median", date(29), date(29), None).await?;
+    let seen: Vec<_> = rows.iter().map(|r| (r.day.value, r.status.as_str())).collect();
+    assert_eq!(
+        seen,
+        vec![(Some(41.0), "current")],
+        "a read without a cutoff returned a superseded value"
+    );
+    read.commit().await?;
+    Ok(())
+}

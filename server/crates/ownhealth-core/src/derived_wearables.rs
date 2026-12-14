@@ -716,7 +716,8 @@ pub async fn series(
     lock_revisions(&mut *conn, id, false).await?;
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{DAYS_QUERY} where derivation_id = $1 and metric = $2 and statistic = $3 and local_date between $4 and $5
-         and recorded_at <= coalesce($6, now()) and (superseded_at is null or superseded_at > coalesce($6, now()))
+         and case when $6::timestamptz is null then status = 'current'
+             else recorded_at <= $6 and (superseded_at is null or superseded_at > $6) end
          order by local_date"
     )))
     .bind(id)
