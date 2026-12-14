@@ -1661,38 +1661,49 @@ async fn a_retraction_runs_again_an_export_whose_last_run_again_died() -> R {
 }
 
 /// Send the stored file `sha` to Lucía as the upload route does, with the browser's `zone`; its job id.
+/// `reread`: the person asked to read the file again in that zone.
 async fn send_in_zone(env: &Env, sha: &str, size: usize, zone: &str) -> anyhow::Result<Option<i64>> {
+    send(env, sha, size, zone, false).await
+}
+
+async fn send(env: &Env, sha: &str, size: usize, zone: &str, reread: bool) -> anyhow::Result<Option<i64>> {
     let mut c = env.db.pool.acquire().await?;
-    let out = documents::dispatch_upload_in_zone(
-        &mut c,
-        &env.blobs,
-        env.fam.household_id,
-        env.fam.profile("lucia"),
-        &[StoredFile {
-            filename: "clarity.csv".into(),
-            sha256: sha.to_string(),
-            size: size as i64,
-        }],
-        None,
-        Some(zone),
-    )
-    .await?;
+    let files = [StoredFile {
+        filename: "clarity.csv".into(),
+        sha256: sha.to_string(),
+        size: size as i64,
+    }];
+    let (hh, lucia) = (env.fam.household_id, env.fam.profile("lucia"));
+    let out = if reread {
+        documents::dispatch_upload_rereading_zone(&mut c, &env.blobs, hh, lucia, &files, zone).await?
+    } else {
+        documents::dispatch_upload_in_zone(&mut c, &env.blobs, hh, lucia, &files, None, Some(zone)).await?
+    };
     Ok(out["items"][0]["job_id"].as_i64())
 }
 
-/// The same file sent again from a browser in another zone while the job of the first sending still
-/// waits: it is a job of its own, so the file ends read in the zone it was sent in last. Sent again in
-/// the same zone, it is still the one job.
+async fn file_zone(env: &Env) -> anyhow::Result<Value> {
+    Ok(
+        sqlx::query_scalar("select flags->'cgm_csv'->'timezone' from document where profile_id = $1")
+            .bind(env.fam.profile("lucia"))
+            .fetch_one(&env.db.pool)
+            .await?,
+    )
+}
+
+/// A request to read the file again in another zone while the job of the first sending still waits: it
+/// is a job of its own, so the file ends read in the zone asked for. Asked again in the same zone, it is
+/// still the one job.
 #[tokio::test]
-async fn the_same_file_sent_again_in_another_zone_before_its_job_runs_is_read_in_that_zone() -> R {
+async fn a_reread_in_another_zone_before_the_first_job_runs_is_read_in_that_zone() -> R {
     let env = Env::new().await?;
     let bytes = fixture("clarity-en-mgdl.csv")?;
     let sha = env
         .blobs
         .put_bytes(BlobOwner::Profile(env.fam.profile("lucia")), &bytes)?;
-    let mut ids = Vec::new();
-    for zone in ["UTC", "Europe/Madrid", "Europe/Madrid"] {
-        ids.push(send_in_zone(&env, &sha, bytes.len(), zone).await?);
+    let mut ids = vec![send_in_zone(&env, &sha, bytes.len(), "UTC").await?];
+    for _ in 0..2 {
+        ids.push(send(&env, &sha, bytes.len(), "Europe/Madrid", true).await?);
     }
     jobs::drain(&env.ctx, "core", 5, None).await?;
     // 20:00:17 in Madrid in November is 19:00:17 UTC (CET, +60)
@@ -1702,11 +1713,7 @@ async fn the_same_file_sent_again_in_another_zone_before_its_job_runs_is_read_in
         (8, Some((utc(2026, 11, 14, 19, 0, 17), 120.0, Some(60)))),
         "{ids:?}"
     );
-    let zone: Value = sqlx::query_scalar("select flags->'cgm_csv'->'timezone' from document where profile_id = $1")
-        .bind(env.fam.profile("lucia"))
-        .fetch_one(&env.db.pool)
-        .await?;
-    assert_eq!(zone, json!("Europe/Madrid"));
+    assert_eq!(file_zone(&env).await?, json!("Europe/Madrid"));
     assert!(ids[0].is_some() && ids[1].is_some() && ids[2].is_none(), "{ids:?}");
     Ok(())
 }
@@ -1757,6 +1764,39 @@ async fn a_move_between_the_owner_read_and_the_peer_query_takes_no_peer_of_the_n
     let (summary, _) =
         done.map_err(|e| anyhow::anyhow!("the run waited for a peer of the export's new owner: {e:?}"))?;
     assert_eq!(summary.reasons.get("moved"), Some(&1));
+    Ok(())
+}
+
+/// The same file uploaded again from a browser in another zone moves nothing: the readings stay at the
+/// instants of the zone the file was first read in. Only an explicit request reads it in the new zone.
+#[tokio::test]
+async fn the_same_file_from_a_browser_in_another_zone_keeps_its_readings_where_they_are() -> R {
+    let env = Env::new().await?;
+    let bytes = fixture("clarity-en-mgdl.csv")?;
+    let sha = env
+        .blobs
+        .put_bytes(BlobOwner::Profile(env.fam.profile("lucia")), &bytes)?;
+    send_in_zone(&env, &sha, bytes.len(), "Europe/Madrid").await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?;
+    let madrid = readings(&env, "lucia").await?;
+    assert_eq!(
+        madrid.first().copied(),
+        Some((utc(2026, 11, 14, 19, 0, 17), 120.0, Some(60)))
+    );
+    // on a trip to New York: the same file again moves nothing
+    send_in_zone(&env, &sha, bytes.len(), "America/New_York").await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?;
+    assert_eq!(readings(&env, "lucia").await?, madrid);
+    assert_eq!(file_zone(&env).await?, json!("Europe/Madrid"));
+    // asked for: the file is read again in New York, one copy at the new instants (EST, -300)
+    send(&env, &sha, bytes.len(), "America/New_York", true).await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?;
+    let r = readings(&env, "lucia").await?;
+    assert_eq!(
+        (r.len(), r.first().copied()),
+        (8, Some((utc(2026, 11, 15, 1, 0, 17), 120.0, Some(-300))))
+    );
+    assert_eq!(file_zone(&env).await?, json!("America/New_York"));
     Ok(())
 }
 

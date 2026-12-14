@@ -85,14 +85,15 @@ async fn a_generated_fit_file_gives_per_minute_heart_rate_and_one_distance_and_e
     assert_eq!(rows(&env, "distance").await?, [(at(fw::RUN_START), end, 5.23)]);
     assert_eq!(rows(&env, "active_energy").await?, [(at(fw::RUN_START), end, 312.0)]);
     assert_eq!(samples(&env).await?, 32);
-    // FIT times are UTC: no offset is stored, even though the activity message carries a local time
+    // FIT times are UTC; the activity message's local time says the watch was at +01:00, and every
+    // sample keeps that offset, so the run falls on its local day
     assert_eq!(
         env.count(
-            "select count(*) from wearable_sample where profile_id = $1 and tz_offset_min is not null",
+            "select count(*) from wearable_sample where profile_id = $1 and tz_offset_min = 60",
             env.fam.profile("lucia"),
         )
         .await?,
-        0
+        32
     );
     // one device, named by the file, its serial number as the external id
     let sources: Vec<(String, Option<String>, Option<String>)> =
@@ -698,6 +699,87 @@ async fn a_refused_upload_is_deleted_and_bytes_another_import_waits_for_stay() -
         .await?,
         2
     );
+    Ok(())
+}
+
+/// A one-minute run at `start` (unix seconds) whose activity message says the watch was `offset`
+/// minutes from UTC.
+fn zoned_run(start: i64, offset: i64) -> Vec<u8> {
+    let mut w = fw::Writer::default();
+    fw::file_id(&mut w, 4, fw::SERIAL, fw::WATCH, start);
+    w.define(1, fw::RECORD, &[(253, 4, fw::UINT32), (3, 1, fw::UINT8)]);
+    for s in [0, 30] {
+        w.data(1, &[fw::V::U32(fw::fit_time(start + s)), fw::V::U8(130)]);
+    }
+    w.define(
+        2,
+        fw::SESSION,
+        &[
+            (253, 4, fw::UINT32),
+            (2, 4, fw::UINT32),
+            (5, 1, fw::ENUM),
+            (7, 4, fw::UINT32),
+            (9, 4, fw::UINT32),
+            (11, 2, fw::UINT16),
+        ],
+    );
+    let end = fw::fit_time(start + 60);
+    w.data(
+        2,
+        &[
+            fw::V::U32(end),
+            fw::V::U32(fw::fit_time(start)),
+            fw::V::U8(fw::RUNNING),
+            fw::V::U32(60_000),
+            fw::V::U32(100_000),
+            fw::V::U16(80),
+        ],
+    );
+    w.define(3, fw::ACTIVITY, &[(253, 4, fw::UINT32), (5, 4, fw::UINT32)]);
+    let local = u32::try_from(i64::from(end) + offset * 60).unwrap_or_default();
+    w.data(3, &[fw::V::U32(end), fw::V::U32(local)]);
+    w.finish()
+}
+
+#[test]
+fn chained_activities_keep_the_offset_each_one_states() -> R {
+    // the night the clocks go back: a run at 23:00 +02:00 on 26 October, and a second file chained
+    // after it, a run at 23:30 +01:00 on 27 October (22:30 UTC); each keeps its own offset, so the
+    // second stays on the 27th
+    let first = 1_729_976_400; // 2024-10-26T21:00:00Z
+    let second = 1_730_068_200; // 2024-10-27T22:30:00Z
+    let mut chained = zoned_run(first, 120);
+    chained.extend(zoned_run(second, 60));
+    let read = fit::read_fit(&chained)?;
+    let (samples, _) = fit::samples(&read, Utc::now() + chrono::Duration::days(1));
+    let mut got: Vec<(&str, i64, Option<i16>)> = samples.iter().map(|s| (s.metric, s.t.timestamp(), s.tz)).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("active_energy", first, Some(120)),
+            ("active_energy", second, Some(60)),
+            ("distance", first, Some(120)),
+            ("distance", second, Some(60)),
+            ("hr", first, Some(120)),
+            ("hr", second, Some(60)),
+        ]
+    );
+    // a file whose activity states no offset keeps none, even after one that does
+    let mut plain = zoned_run(first, 120);
+    let mut w = fw::Writer::default();
+    fw::file_id(&mut w, 4, fw::SERIAL, fw::WATCH, second);
+    w.define(1, fw::RECORD, &[(253, 4, fw::UINT32), (3, 1, fw::UINT8)]);
+    w.data(1, &[fw::V::U32(fw::fit_time(second)), fw::V::U8(130)]);
+    plain.extend(w.finish());
+    let read = fit::read_fit(&plain)?;
+    let (samples, _) = fit::samples(&read, Utc::now() + chrono::Duration::days(1));
+    let hr: Vec<(i64, Option<i16>)> = samples
+        .iter()
+        .filter(|s| s.metric == "hr")
+        .map(|s| (s.t.timestamp(), s.tz))
+        .collect();
+    assert_eq!(hr, [(first, Some(120)), (second, None)]);
     Ok(())
 }
 

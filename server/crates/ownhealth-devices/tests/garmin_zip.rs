@@ -597,3 +597,21 @@ async fn an_arrival_an_import_holding_its_key_and_a_removal_do_not_deadlock() ->
     assert!(matches!(arrived, Arrived::Queued { .. }), "{arrived:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn an_impossible_sample_is_reported_with_its_reason_not_as_imported() -> R {
+    let env = Env::new().await?;
+    // a 25-hour night: its time in bed (1,500 minutes) is more than a day holds, so the store rejects
+    // it, while the 7.5 hours asleep are kept
+    let sleep = br#"[{"calendarDate":"2024-01-04","sleepStartTimestampGMT":"2024-01-03T05:00:00Z","sleepEndTimestampGMT":"2024-01-04T06:00:00Z","deepSleepSeconds":3600,"lightSleepSeconds":18000,"remSleepSeconds":5400}]"#;
+    let archive = zip(&[
+        (UDS, &uds(&[("2024-01-04", 6200)])),
+        ("DI_CONNECT/DI-Connect-Wellness/123_sleepData.json", sleep),
+    ])?;
+    let (id, _) = upload(&env, &archive).await?;
+    let result = result(&env, id).await?;
+    assert_eq!(result["accepted"], json!(2), "{result}");
+    assert_eq!(result["skipped"], json!(1), "{result}");
+    assert_eq!(result["reasons"], json!({"invalid_value": 1}), "{result}");
+    Ok(())
+}

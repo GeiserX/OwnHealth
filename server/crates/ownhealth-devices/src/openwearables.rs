@@ -587,18 +587,31 @@ impl Pull<'_> {
                     *out.skipped.entry("computed_by_open_wearables".into()).or_default() += 1;
                     return false;
                 }
-                if !scores::is_score_key(&row.series) && metric(&row.series, &row.unit, row.value).is_none() {
+                if scores::is_score_key(&row.series) {
+                    return true;
+                }
+                match metric(&row.series, &row.unit, row.value) {
                     // A series OwnHealth maps, in a unit it does not take, is this vendor's data that does
                     // not arrive: it counts as a row that does not read, so its clock starts.
-                    if METRICS.iter().any(|m| m.0 == row.series) {
+                    None if METRICS.iter().any(|m| m.0 == row.series) => {
                         *out.skipped.entry("unsupported_unit".into()).or_default() += 1;
                         self.unreadable += 1;
-                    } else {
-                        *out.skipped.entry("unsupported_series".into()).or_default() += 1;
+                        false
                     }
-                    return false;
+                    None => {
+                        *out.skipped.entry("unsupported_series".into()).or_default() += 1;
+                        false
+                    }
+                    // A value nothing could measure (a negative count, an SpO2 above 100 %) is counted,
+                    // never stored or averaged; it is this vendor's data that does not arrive too, so
+                    // its clock starts, and a usable row that arrives later stops it as before.
+                    Some((key, value)) if !ownhealth_ingest_structured::wearables::plausible(key, value) => {
+                        *out.skipped.entry(store::INVALID_VALUE.into()).or_default() += 1;
+                        self.unreadable += 1;
+                        false
+                    }
+                    Some(_) => true,
                 }
-                true
             }));
             if !page.pagination.has_more {
                 return Ok(rows);
@@ -1321,6 +1334,7 @@ async fn write(
             );
             continue;
         }
+        // the read (`Pull::series`) left out the rows that do not map or hold no possible value
         let Some((key, value)) = metric(&row.series, &row.unit, row.value) else {
             continue;
         };
@@ -1382,6 +1396,7 @@ async fn write(
         );
     }
     let written = store::write(conn, profile, None, values, store::Conflict::Refresh).await?;
+    written.count_rejected(&mut out.skipped);
     let score_count = vendor.len() as i64;
     let score_written = if vendor.is_empty() {
         scores::Written::default()
