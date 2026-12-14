@@ -145,12 +145,15 @@ fn reads_as_proposed(words: &[Word], hit: &[f64; 4], value: &str, unit: Option<&
 
 /// Whether the words printed after a value show another unit than `unit`: None when they show it
 /// or show none. OCR keeps the words a lab spaced apart (`mg / dL`), so a unit is put back together
-/// first: a `/` joins the words on both sides of it.
+/// first: a `/` joins the words on both sides of it. A range or a flag is no unit part, so a
+/// per-volume unit printed after one (`4000-10000 /µL`, `H /µL`) stands alone. `L` stays
+/// joinable: it can be litre (`L / min`).
 fn printed_unit_mismatch(tokens: &[&str], unit: &str) -> Option<&'static str> {
+    let unit_part = |w: &str| w == "L" || !matches!(printed_token(w), PrintedToken::Range | PrintedToken::Flag);
     let mut words: Vec<String> = Vec::new();
     for token in tokens.iter().copied().filter(|t| !t.is_empty()) {
         match words.last_mut() {
-            Some(last) if last.ends_with('/') || token.starts_with('/') => last.push_str(token),
+            Some(last) if last.ends_with('/') || (token.starts_with('/') && unit_part(last)) => last.push_str(token),
             _ => words.push(token.to_string()),
         }
     }
@@ -461,6 +464,10 @@ mod tests {
             ("70-100 mg / dL", "mg/dL"),
             ("L / min", "L/min"),
             ("x10^3 / µL", "10*3/uL"),
+            ("4000-10000 /µL", "/µL"),
+            ("4000-10000 / µL", "/µL"),
+            ("H /µL", "/µL"),
+            ("H / µL 4000-10000", "/µL"),
         ] {
             assert_eq!(unit_mismatch(tail, proposed), None, "{tail} vs {proposed}");
         }
@@ -470,6 +477,8 @@ mod tests {
             ("mmol / L", "mg/dL"),
             ("H mg / dL 70-100", "mmol/L"),
             ("L / min", "mL/min"),
+            ("4000-10000 /µL", "/mL"),
+            ("H /µL", "mg/dL"),
         ] {
             assert_eq!(unit_mismatch(tail, wrong), Some("unit"), "{tail} vs {wrong}");
         }
