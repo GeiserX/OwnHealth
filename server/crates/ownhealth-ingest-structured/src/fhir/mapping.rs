@@ -116,6 +116,7 @@ pub struct ObsRow {
     pub unit_ucum: Option<String>,
     pub interpretation: Option<String>,
     pub effective_at: Option<DateTime<FixedOffset>>,
+    pub effective_precision: ownhealth_core::observations::EffectivePrecision,
     pub checks: Vec<Check>,
 }
 
@@ -685,6 +686,7 @@ fn obs_row(
         unit_ucum: val.unit_ucum,
         interpretation: interp(src),
         effective_at: when,
+        effective_precision: Default::default(),
         checks,
     })
 }
@@ -725,6 +727,20 @@ pub fn observation(r: &Value) -> Mapped {
             return skip("panel_grouping"); // its members arrive as their own resources
         }
         return unmapped("Observation without a value");
+    }
+    use ownhealth_core::observations::{EffectivePrecision, exact_offset_minutes};
+    // The precision describes the `effective*` value only when that value parsed: a time taken from
+    // `issued` (or none at all) states no timing of the measurement. Nor does a time whose offset
+    // the record cannot keep (beyond ±14:00, or with seconds): it stays the instant, unstated.
+    // Length counts chars, as `parse_datetime` does.
+    let parsed = effective.and_then(|v| Some((v.as_str()?.chars().count(), parse_datetime(Some(v))?)));
+    let precision = match parsed {
+        Some((10, _)) => EffectivePrecision::Date,
+        Some((n, at)) if n > 10 && exact_offset_minutes(&at).is_ok() => EffectivePrecision::Exact,
+        _ => EffectivePrecision::Unspecified,
+    };
+    for row in &mut rows {
+        row.effective_precision = precision;
     }
     Mapped::Observations(rows)
 }
@@ -1524,6 +1540,57 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The precision of an Observation describes its `effective*` value only when that value parsed.
+    /// A time taken from `issued` instead states nothing about the measurement's timing.
+    #[test]
+    fn observation_precision_comes_only_from_a_parsed_effective_time() {
+        use ownhealth_core::observations::EffectivePrecision;
+        let issued = "2026-06-03T09:15:00+02:00";
+        let precision_and_time = |effective: &str| {
+            let r = json!({
+                "resourceType": "Observation",
+                "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+                "effectiveDateTime": effective,
+                "issued": issued,
+                "valueQuantity": {"value": 95, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+            });
+            match observation(&r) {
+                Mapped::Observations(rows) => (rows[0].effective_precision, rows[0].effective_at),
+                other => panic!("{other:?}"),
+            }
+        };
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).ok();
+        // controls: a parsed time is exact, a parsed date is a date
+        assert_eq!(
+            precision_and_time("2026-06-02T08:00:00+02:00"),
+            (EffectivePrecision::Exact, at("2026-06-02T08:00:00+02:00"))
+        );
+        assert_eq!(precision_and_time("2026-06-02").0, EffectivePrecision::Date);
+        // an offset the record cannot keep: the instant stays, its timing is unstated
+        for (odd, utc) in [
+            ("2026-06-02T08:00:00+15:00", "2026-06-01T17:00:00Z"),
+            ("2026-06-02T08:00:00+01:00:30", "2026-06-02T06:59:30Z"),
+        ] {
+            let (precision, time) = precision_and_time(odd);
+            assert_eq!(precision, EffectivePrecision::Unspecified, "{odd}");
+            assert_eq!(time.map(|t| t.to_utc()), at(utc).map(|t| t.to_utc()), "{odd}");
+        }
+        // a time or a date that does not parse falls back to `issued`, with no stated timing
+        for bad in [
+            "2026-13-45T99:00:00Z",
+            "not a real timestamp",
+            "2026-02-30",
+            "02/06/2026",
+        ] {
+            assert_eq!(
+                precision_and_time(bad),
+                (EffectivePrecision::Unspecified, at(issued)),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn smart_name_keeps_non_ascii_letters_and_initials() {

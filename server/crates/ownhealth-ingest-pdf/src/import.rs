@@ -20,7 +20,7 @@ use ownhealth_core::observations::{
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
-    submit_candidate,
+    payload_precision, put_precision, submit_candidate,
 };
 use ownhealth_core::review_locks::DocumentState;
 use ownhealth_core::{Error, Result};
@@ -436,8 +436,14 @@ async fn import_locked(
     let (effective_at, date_check) = effective_at(&ext, &profile);
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
-    // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart
-    let time_known = ext.cls.collected_at.is_some_and(|t| t.time() != chrono::NaiveTime::MIN);
+    // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart.
+    // A printed 00:00 is a time. With no collection date the fallback date states no timing.
+    let time_known = ext.cls.collected_at.is_some() && ext.cls.collected_clock;
+    let effective_precision = match ext.cls.collected_at {
+        None => ownhealth_core::observations::EffectivePrecision::Unspecified,
+        Some(_) if time_known => ownhealth_core::observations::EffectivePrecision::Exact,
+        Some(_) => ownhealth_core::observations::EffectivePrecision::Date,
+    };
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 
@@ -461,6 +467,7 @@ async fn import_locked(
             printed_range: Some(row.text("ref_range")).filter(|s| !s.is_empty()),
             printed_flag: Some(row.text("flag")).filter(|s| !s.is_empty()),
             effective_at,
+            effective_precision,
             lang: locale,
             specimen: row.specimen.as_deref(),
             provider: provider.as_deref(),
@@ -588,6 +595,7 @@ async fn import_locked(
             cells: row.cells.as_dict(),
             row_conf,
             observation,
+            effective_precision,
             checks,
         };
         if doc.reviewed_ingest {
@@ -1182,24 +1190,28 @@ async fn amended_item(
     .validate()?;
     let mut reasons: BTreeSet<String> = failed_reasons(&cand.checks).into_iter().collect();
     reasons.insert("amended_value".into());
+    let mut payload = json!({
+        "observation": serde_json::to_value(&obs)?,
+        "src": serde_json::to_value(&src)?,
+        "checks": serde_json::to_value(&cand.checks)?,
+        "cells": cand.cells,
+        "page_no": cand.page_no,
+        "bbox": cand.bbox,
+        "old_observation_id": old.id.to_string(),
+        "old_printed_value": old.printed_value,
+        "old_document_id": old.document_id.map(|d| d.to_string()),
+        "provisional": provisional,
+    });
+    if let Value::Object(m) = &mut payload {
+        put_precision(m, cand.effective_precision);
+    }
     create_item(
         conn,
         &ReviewItemIn {
             kind: "amended_report".into(),
             household_id: Some(doc.household_id),
             profile_id: doc.profile_id,
-            payload: json!({
-                "observation": serde_json::to_value(&obs)?,
-                "src": serde_json::to_value(&src)?,
-                "checks": serde_json::to_value(&cand.checks)?,
-                "cells": cand.cells,
-                "page_no": cand.page_no,
-                "bbox": cand.bbox,
-                "old_observation_id": old.id.to_string(),
-                "old_printed_value": old.printed_value,
-                "old_document_id": old.document_id.map(|d| d.to_string()),
-                "provisional": provisional,
-            }),
+            payload,
             reasons: reasons.into_iter().collect(),
             document_id: Some(doc.id),
             candidate_row_id: Some(row_id),
@@ -1255,6 +1267,7 @@ pub(crate) async fn accept_amended(
         &CommitOptions {
             status,
             reviewed_by: Some(user_id),
+            effective_precision: payload_precision(p)?,
             ..CommitOptions::new("person")
         },
     )
