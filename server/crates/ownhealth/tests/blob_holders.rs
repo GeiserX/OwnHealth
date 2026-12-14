@@ -363,28 +363,21 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
         tx.commit().await?;
         anyhow::Ok(landed)
     });
-    // the landing holds the hold's job (a probe that skips locked rows does not see it) and then waits
-    // for the spool's bytes
+    // the landing takes the hold's job, then waits for the spool's bytes
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let mut probe = f.db.pool.begin().await?;
-        let free: Option<i64> = sqlx::query_scalar(
-            "select id from job where kind = $1 and state = 'queued' and payload->>'blob_sha256' = $2 for update skip locked",
-        )
-        .bind(ownhealth_core::blobs::HOLD_JOB)
-        .bind(&sha)
-        .fetch_optional(&mut *probe)
-        .await?;
-        probe.rollback().await?;
-        if free.is_none() {
-            break;
-        }
+    while !hold_taken(&f, &sha).await? {
         anyhow::ensure!(std::time::Instant::now() < deadline, "the landing never took its hold");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    // the caller goes away, and the worker comes for the due hold while the landing still waits
+    // the caller goes away; a landing that outlives it would let its transaction end, and the hold go,
+    // while it still waits for the bytes
     landing.abort();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while hold_taken(&f, &sha).await? && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // the worker comes for the due hold while the landing still waits
     let ran_while_landing = run_removals(&f).await?;
     // the spool's bytes arrive: whatever still lands, lands now
     let writer = std::thread::spawn(move || std::fs::write(&pipe, &bytes));
@@ -405,6 +398,20 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
          landed, {ran_after} after)"
     );
     Ok(())
+}
+
+/// Whether a transaction holds the queued hold of `sha` (a probe that skips locked rows does not see it).
+async fn hold_taken(f: &Fixture, sha: &str) -> Result<bool> {
+    let mut probe = f.db.pool.begin().await?;
+    let free: Option<i64> = sqlx::query_scalar(
+        "select id from job where kind = $1 and state = 'queued' and payload->>'blob_sha256' = $2 for update skip locked",
+    )
+    .bind(ownhealth_core::blobs::HOLD_JOB)
+    .bind(sha)
+    .fetch_optional(&mut *probe)
+    .await?;
+    probe.rollback().await?;
+    Ok(free.is_none())
 }
 
 /// A hold that met a backup on its way (a wait, with a retry error) and is then ended by the request
