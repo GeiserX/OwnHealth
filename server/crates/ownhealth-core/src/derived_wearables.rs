@@ -400,6 +400,18 @@ pub fn require_import(perm: &Permission, sensitive: bool) -> Result<()> {
     }
 }
 
+/// The catalogue turn of one profile's daily series: exclusive while an import stamps a new series,
+/// shared while a read compares series against a cutoff. Held to the end of the transaction.
+pub async fn lock_catalogue(conn: &mut PgConnection, profile: Uuid, exclusive: bool) -> Result<()> {
+    let sql = if exclusive {
+        "select pg_advisory_xact_lock(hashtextextended($1, 1602))"
+    } else {
+        "select pg_advisory_xact_lock_shared(hashtextextended($1, 1602))"
+    };
+    sqlx::query(sql).bind(profile.to_string()).execute(conn).await?;
+    Ok(())
+}
+
 /// Serialize a source's imports before taking any original document lock.
 pub(crate) async fn lock_import(conn: &mut PgConnection, profile: Uuid, source: &str) -> Result<()> {
     sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 1600))")
@@ -526,9 +538,14 @@ pub async fn save(
             .execute(&mut *conn)
             .await?;
     }
+    // Stamp the series after taking the catalogue's turn, not at the transaction's start: a catalogue
+    // page that pinned an earlier cutoff either waited for this commit or holds the turn until it ends,
+    // so no cutoff it handed to a later page admits a series it did not list ([`lock_catalogue`]).
+    lock_catalogue(&mut *conn, pid, true).await?;
     let id: Uuid = sqlx::query_scalar(
         "insert into wearable_derivation(profile_id, source_id, document_id, method_key, method_version,
-         config_digest, timezone, boundary, providers, sensitive) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         config_digest, timezone, boundary, providers, sensitive, created_at)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp())
          returning id",
     )
     .bind(pid)

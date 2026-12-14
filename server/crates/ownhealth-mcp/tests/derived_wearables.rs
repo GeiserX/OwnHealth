@@ -92,3 +92,87 @@ async fn a_daily_correction_needs_the_proposers_write_role() -> R {
     );
     Ok(())
 }
+
+/// File the synthetic CSV under `source` on Alex's profile, in `tx`, with the series id `id`.
+async fn series_with_id(tx: &mut sqlx::PgConnection, w: &World, source: &str, id: &str) -> anyhow::Result<Uuid> {
+    let principal = Principal::session(w.user("alex"), w.family.household_id);
+    let perm = lock_own_permission(&mut *tx, &principal, w.pid("alex")).await?;
+    let csv = DAILY_CSV.replace("Sample phone", source);
+    let preview = dw::parse(csv.as_bytes())?;
+    let file = format!("{source}.csv");
+    let saved = dw::save(&mut *tx, &perm, &file, csv.as_bytes(), &preview).await?;
+    assert_eq!(saved.to_string(), id, "the series took the id the test chose");
+    Ok(saved)
+}
+
+async fn next_series_id(w: &World, id: &str) -> R {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "alter table wearable_derivation alter column id set default '{id}'::uuid"
+    )))
+    .execute(&w.db.pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_series_committed_after_a_catalogue_page_stays_out_of_its_continuation() -> R {
+    const A: &str = "00000000-0000-4000-8000-000000000001";
+    const B: &str = "80000000-0000-4000-8000-000000000000";
+    const C: &str = "ffffffff-ffff-4fff-bfff-ffffffffffff";
+    const D: &str = "40000000-0000-4000-8000-000000000000";
+    let w = world().await?;
+    for (source, id) in [("Phone A", A), ("Phone C", C)] {
+        next_series_id(&w, id).await?;
+        let mut tx = w.db.pool.begin().await?;
+        series_with_id(&mut tx, &w, source, id).await?;
+        tx.commit().await?;
+    }
+    let cl = w.connect(&w.tok().await?).await?;
+    let catalogue = json!({"profile": "alex", "view": "derived", "from": "2026-03-29", "to": "2026-03-29", "limit": 1});
+    let ids = |page: &Value| -> Vec<String> {
+        page["data"]["series"]
+            .as_array()
+            .map(|s| {
+                s.iter()
+                    .map(|e| e["id"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // B's import starts before the first page and commits after it.
+    next_series_id(&w, B).await?;
+    let mut import = w.db.pool.begin().await?;
+    sqlx::query("select 1").execute(&mut *import).await?;
+    let first = cl.call("get_wearables", catalogue.clone()).await?.ok();
+    assert_eq!(ids(&first), vec![A.to_string()], "{first}");
+    series_with_id(&mut import, &w, "Phone B", B).await?;
+    import.commit().await?;
+    let mut next = catalogue.clone();
+    next["cursor"] = first["next_cursor"].clone();
+    assert!(next["cursor"].is_string(), "{first}");
+    let second = cl.call("get_wearables", next).await?.ok();
+    assert_eq!(
+        ids(&second),
+        vec![C.to_string()],
+        "a continuation admitted a series its first page did not see"
+    );
+
+    // A page read while an import is stamping a series waits for it, so it lists the committed series.
+    next_series_id(&w, D).await?;
+    let mut stamping = w.db.pool.begin().await?;
+    series_with_id(&mut stamping, &w, "Phone D", D).await?;
+    let all = json!({"profile": "alex", "view": "derived", "from": "2026-03-29", "to": "2026-03-29", "limit": 10});
+    let waiting = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        cl.call("get_wearables", all.clone()),
+    )
+    .await;
+    assert!(waiting.is_err(), "a catalogue page went past an import in progress");
+    stamping.commit().await?;
+    let listed = cl.call("get_wearables", all).await?.ok();
+    assert_eq!(ids(&listed), [A, D, B, C], "{listed}");
+    sqlx::raw_sql("alter table wearable_derivation alter column id set default gen_random_uuid()")
+        .execute(&w.db.pool)
+        .await?;
+    Ok(())
+}

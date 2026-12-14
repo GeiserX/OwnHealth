@@ -268,6 +268,9 @@ async fn derived_read(
     let statistic = call.arg_str("statistic").map(str::to_owned);
     let now = call.as_of.at_utc();
     let limit = v2::collection_limit(&call.args);
+    // Wait for an import still stamping a series: it stamps under the exclusive side and commits before
+    // letting go, so a series a cutoff admits was visible to every page read at that cutoff.
+    dw::lock_catalogue(&mut *call.conn, perm.profile.id, false).await?;
     let mut available = dw::derivations(call.conn, &perm, selected).await?;
     available.retain(|d| now.is_none_or(|end| d.created_at <= end));
     if view == "derived" && selected.is_none() && statistic.is_none() {
