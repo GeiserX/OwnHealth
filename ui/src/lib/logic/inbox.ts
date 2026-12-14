@@ -550,6 +550,15 @@ export function birthDateHold(item: { kind: string; reasons: string[]; payload: 
 }
 
 /**
+ * The accept edits for a held Apple Health export: the two dates exactly as this page shows them. The
+ * server confirms only this pair, so a page left open while the profile's birth date changed is
+ * refused (409 `birth_date_changed`) instead of confirming dates it never showed.
+ */
+export function birthDateConfirmEdits(item: { payload: Record<string, unknown> }): { birth_dates: { export: string; profile: string } } {
+	return { birth_dates: { export: String(item.payload.export_birth_date ?? ''), profile: String(item.payload.profile_birth_date ?? '') } };
+}
+
+/**
  * A sync-gap alert's text (source_gap): which connection stopped and what to do, written by the server
  * in es and en. In the reader's language, else in English; empty for any other item or no text.
  */

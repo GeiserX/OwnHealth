@@ -2948,6 +2948,28 @@ async fn held_apple_export(a: &App, slug: &str, born: chrono::NaiveDate, days: i
     Ok((doc, item))
 }
 
+/// The accept body of a reviewer who was shown these two birth dates.
+fn shown(export: &str, profile: &str) -> serde_json::Value {
+    json!({"edits": {"birth_dates": {"export": export, "profile": profile}}})
+}
+
+async fn confirm_audits(a: &App) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(args_summary, '') from audit_event where action = 'apple_health_birth_date_confirm' order by id",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?)
+}
+
+async fn confirmed_flag(a: &App, doc: Uuid) -> anyhow::Result<bool> {
+    Ok(
+        sqlx::query_scalar("select flags ? 'birth_date_confirmed' from document where id = $1")
+            .bind(doc)
+            .fetch_one(&a.rt.pool)
+            .await?,
+    )
+}
+
 async fn samples_of(a: &App, slug: &str) -> anyhow::Result<i64> {
     count(a, "wearable_sample", a.family.profile(slug)).await
 }
@@ -2974,7 +2996,11 @@ async fn an_apple_export_one_day_off_is_confirmed_by_who_may_import_and_audited(
 
     // alex owns the profile: the same stored export imports, on the same profile
     let (s, v) = a
-        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-14")),
+        )
         .await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v, json!({"id": item, "status": "accepted", "result_ids": []}));
@@ -3008,7 +3034,11 @@ async fn an_apple_export_one_day_off_is_confirmed_by_who_may_import_and_audited(
     let carmen_born = chrono::NaiveDate::from_ymd_opt(1955, 1, 30).unwrap_or_default();
     let (_, carmen_item) = held_apple_export(&a, "carmen", carmen_born, 2).await?;
     let (s, v) = a
-        .post("alex", &format!("/review/{carmen_item}/accept"), Some(json!({})))
+        .post(
+            "alex",
+            &format!("/review/{carmen_item}/accept"),
+            Some(shown("1955-01-29", "1955-01-30")),
+        )
         .await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
@@ -3060,7 +3090,11 @@ async fn confirming_an_apple_export_after_the_profile_birth_date_changed_asks_ag
         .execute(&a.rt.pool)
         .await?;
     let (s, v) = a
-        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-14")),
+        )
         .await?;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["detail"]["code"], "birth_date_changed", "{v}");
@@ -3084,9 +3118,17 @@ async fn confirming_an_apple_export_after_the_profile_birth_date_changed_asks_ag
 
     // the owner confirms the current pair: the export imports and no second item is filed
     let (s, v) = a
-        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-12")),
+        )
         .await?;
     assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        confirm_audits(&a).await?,
+        vec!["export birth date 1979-05-13; profile birth date 1979-05-12".to_string()]
+    );
     ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
     assert!(samples_of(&a, "alex").await? > 0);
     let open: i64 = sqlx::query_scalar("select count(*) from review_item where document_id = $1 and status = 'open'")
@@ -3094,5 +3136,102 @@ async fn confirming_an_apple_export_after_the_profile_birth_date_changed_asks_ag
         .fetch_one(&a.rt.pool)
         .await?;
     assert_eq!(open, 0);
+    Ok(())
+}
+
+/// Two review pages show the same held export with 1979-05-13 against 1979-05-14. The profile's birth
+/// date then moves to 1979-05-12. The first page's accept is refused and the item now names
+/// 1979-05-12. The second page still shows 1979-05-14: its accept must not confirm the new pair, which
+/// it never displayed.
+#[tokio::test]
+async fn a_stale_review_page_cannot_confirm_dates_it_never_showed() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    sqlx::query("update profile set birth_date = '1979-05-12' where id = $1")
+        .bind(alex)
+        .execute(&a.rt.pool)
+        .await?;
+    let accept = format!("/review/{item}/accept");
+    // the first page: refused, and the item is refreshed to the current dates
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-14"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-12");
+    // the second, stale page sends what it showed: refused too, before anything is recorded
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-14"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["code"], "birth_date_changed", "{v}");
+    // an accept that names no dates is refused: it could only act on what the item says by then
+    for body in [json!({}), json!({"edits": {"birth_dates": {"export": "1979-05-13"}}})] {
+        let (s, v) = a.post("alex", &accept, Some(body)).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(v.to_string().contains("edits.birth_dates"), "{v}");
+    }
+    // so is one about another export date
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-11", "1979-05-12"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert!(!confirmed_flag(&a, doc).await?);
+    assert!(confirm_audits(&a).await?.is_empty());
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+
+    // a page showing the current dates confirms them, and the record and audit name exactly those
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-12"))).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let flag: serde_json::Value =
+        sqlx::query_scalar("select flags -> 'birth_date_confirmed' from document where id = $1")
+            .bind(doc)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(
+        (&flag["export"], &flag["profile"]),
+        (&json!("1979-05-13"), &json!("1979-05-12"))
+    );
+    assert_eq!(
+        confirm_audits(&a).await?,
+        vec!["export birth date 1979-05-13; profile birth date 1979-05-12".to_string()]
+    );
+    Ok(())
+}
+
+/// The profile's birth date meanwhile became the export's: nothing is left to confirm. The accept keeps
+/// the export and imports it, and the audit says only that the item was accepted, never that a pair of
+/// dates one day apart was confirmed.
+#[tokio::test]
+async fn accepting_once_the_profile_carries_the_export_date_confirms_nothing() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    sqlx::query("update profile set birth_date = '1979-05-13' where id = $1")
+        .bind(alex)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-14")),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(status_of(&a, item).await?, "accepted");
+    assert!(!confirmed_flag(&a, doc).await?);
+    assert!(confirm_audits(&a).await?.is_empty());
+    let accepts = a
+        .count("select count(*) from audit_event where action = 'review_accept'")
+        .await?;
+    assert_eq!(accepts, 1);
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert!(samples_of(&a, "alex").await? > 0);
     Ok(())
 }

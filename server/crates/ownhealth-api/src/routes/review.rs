@@ -631,10 +631,12 @@ async fn accept(
         Err(error) => return Err(error.into()),
     };
     audit(&mut tx, principal, &item, "review_accept").await?;
-    if ownhealth_ingest_structured::apple_health::holds_birth_date(&item)
-        && ownhealth_ingest_pdf::identity_destination(&item, edits.as_ref())? == item.profile_id
+    // the owner kept an export whose birth date is one day off the profile's: the audit names the pair
+    // this accept stored on the document, which is the pair the owner was shown. None when nothing was
+    // left to confirm (the profile meanwhile carries the export's date) or the export moved instead.
+    if birth_date_hold
+        && let Some(pair) = ownhealth_ingest_structured::apple_health::recorded_by(&mut tx, &item).await?
     {
-        // the owner kept an export whose birth date is one day off the profile's: both dates on record
         let mut e = review_audit(principal, "apple_health_birth_date_confirm");
         e.profile_id = item.profile_id;
         e.resource_type = Some("document".into());
@@ -647,8 +649,7 @@ async fn accept(
         );
         e.args_summary = Some(format!(
             "export birth date {}; profile birth date {}",
-            item.payload["export_birth_date"].as_str().unwrap_or("?"),
-            item.payload["profile_birth_date"].as_str().unwrap_or("?"),
+            pair.export, pair.profile
         ));
         write_audit(&mut tx, &e).await?;
     }

@@ -2,7 +2,7 @@
 // document_identity item: both dates in the reader's language, and its words in every language.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { birthDateHold } from '../src/lib/logic/inbox.ts';
+import { birthDateConfirmEdits, birthDateHold } from '../src/lib/logic/inbox.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const held = {
@@ -14,6 +14,10 @@ const held = {
 test('a held export shows both birth dates, long, in the reader language', () => {
 	assert.deepEqual(birthDateHold(held, 'en'), { export: '8 March 2001', profile: '9 March 2001' });
 	assert.deepEqual(birthDateHold(held, 'es'), { export: '8 de marzo de 2001', profile: '9 de marzo de 2001' });
+});
+
+test('confirming sends the two dates the page shows, as stored', () => {
+	assert.deepEqual(birthDateConfirmEdits(held), { birth_dates: { export: '2001-03-08', profile: '2001-03-09' } });
 });
 
 test('any other item, or one without both dates, is no held export', () => {

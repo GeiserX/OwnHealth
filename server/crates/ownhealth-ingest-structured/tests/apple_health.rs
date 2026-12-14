@@ -971,7 +971,9 @@ async fn identity_items(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Ve
 
 #[tokio::test]
 async fn an_export_one_day_off_waits_for_its_owner_and_imports_once_confirmed() -> R {
-    use ownhealth_ingest_structured::apple_health::{BIRTH_DATE_REASON, confirm_birth_date};
+    use ownhealth_ingest_structured::apple_health::{
+        BIRTH_DATE_CHANGED, BIRTH_DATE_REASON, BirthDates, confirm_birth_date,
+    };
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -1007,7 +1009,23 @@ async fn an_export_one_day_off_waits_for_its_owner_and_imports_once_confirmed() 
     let item = ownhealth_core::review::get_item(&mut tx, *item_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("no item"))?;
-    let job = confirm_birth_date(&mut tx, &item, fam.user("alex")).await?;
+    // a reviewer who was shown another profile date confirms nothing
+    let stale = BirthDates {
+        export: alex_dob() - Duration::days(1),
+        profile: alex_dob() + Duration::days(1),
+    };
+    let refused = confirm_birth_date(&mut tx, &item, fam.user("alex"), stale).await;
+    assert!(
+        matches!(&refused, Err(ownhealth_core::Error::Review(m)) if m == BIRTH_DATE_CHANGED),
+        "{refused:?}"
+    );
+    let shown = BirthDates {
+        export: alex_dob() - Duration::days(1),
+        profile: alex_dob(),
+    };
+    let confirmed = confirm_birth_date(&mut tx, &item, fam.user("alex"), shown).await?;
+    assert_eq!(confirmed.recorded, Some(shown));
+    let job = confirmed.job;
     assert!(job.is_some());
     let payload: Value = sqlx::query_scalar("select payload from job where id = $1")
         .bind(job)
