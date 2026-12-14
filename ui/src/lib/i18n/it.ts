@@ -47,6 +47,15 @@ export const it: Table = {
 	arc_kind_encounter: "Visita",
 	arc_kind_appointment: "Appuntamento",
 	arc_kind_supplement_plan: "Piano di integratori",
+	// ---- Import review: Apple Health birth date one day off ----
+	i2_bd_t: "Questa esportazione di Apple Health è tua?",
+	i2_bd_d: "L'esportazione indica il {export} come data di nascita e questo profilo il {profile}. Un giorno di differenza dipende spesso da un cambio di fuso orario sul telefono. Nulla viene importato prima della decisione, e la data di nascita del profilo non cambia.",
+	i2_bd_yes: "Sì, è la mia esportazione",
+	i2_bd_discard: "Scartare l'esportazione",
+	i2_bd_discard_d: "L'esportazione esce da Documenti e non ne viene importato nulla.",
+	i2_bd_far_t: "Questa esportazione di Apple Health indica un'altra data di nascita",
+	i2_bd_far_d: "L'esportazione indica il {export} come data di nascita e questo profilo ora il {profile}. Due o più giorni di differenza indicano di solito che l'esportazione appartiene a un'altra persona, quindi non si può confermare per questo profilo. Scartandola non viene importato nulla, e il file si può poi caricare nel profilo giusto.",
+	i2_act_apple_health_birth_date_confirm: "Esportazione di Apple Health mantenuta con un giorno di differenza nella data di nascita",
 	// ---- Health log ----
 	hl_nav: "Diario della salute",
 	hl_intro: "Ciò che registri nel tempo, ognuno con la sua data. Una correzione conserva la versione precedente nella cronologia.",
