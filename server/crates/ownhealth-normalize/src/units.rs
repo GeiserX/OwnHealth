@@ -187,7 +187,7 @@ re!(TEN_POWER, r"^(?:x|\*)?10(?:\^|e|\*|exp)(\d{1,2})/(.+)$");
 // `10` then plain digits that are not zeros: a literal count (`103`) or an exponent whose superscript
 // was lost (`10³` read as `103`). The two differ by orders of magnitude, so the unit is unreadable.
 re!(LOST_EXPONENT, r"^(?:x|\*)?10[1-9]\d?/");
-re!(SUPERSCRIPT_POWER, r"10([⁰¹²³⁴⁵⁶⁷⁸⁹]+)");
+re!(SUPERSCRIPT_POWER, r"10\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+)");
 re!(PER_AREA, r"/1[.,]73(?:m2|m\^2|sqm|msq)?$");
 re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s+)?(?:creat\w*|crea)\.?\s*$");
 re!(
@@ -449,8 +449,16 @@ pub fn dims_name(dims: Option<Dims>) -> String {
 // -------------------------------------------------------------- printed -> UCUM ----
 
 pub fn fold_unit(printed: &str) -> String {
-    // `10³` is a power: keep it as `10^3` before superscripts fold into plain digits (`103`).
-    let printed = SUPERSCRIPT_POWER.replace_all(printed, |m: &regex::Captures<'_>| {
+    // `10³` is a power: keep it as `10^3` before superscripts fold into plain digits (`103`). Fold
+    // every other character first, so a full-width `１０³` or a spaced `10 ³` keeps its power too.
+    let printed: String = printed
+        .chars()
+        .map(|c| match superscript(c) {
+            d if d != c => c.to_string(),
+            _ => std::iter::once(c).nfkc().collect(),
+        })
+        .collect();
+    let printed = SUPERSCRIPT_POWER.replace_all(&printed, |m: &regex::Captures<'_>| {
         format!("10^{}", m[1].chars().map(superscript).collect::<String>())
     });
     let s: String = printed.chars().map(superscript).collect::<String>().nfkc().collect();

@@ -939,7 +939,7 @@ fn test_count_multipliers_and_powers_of_ten() {
         conv(d("250"), &ucum, "10*3/uL", "platelets")
     };
     // Each spelling means 250 thousand per µL.
-    for printed in [
+    let misread: Vec<&str> = [
         "1000/µL",
         "×1000/µL",
         "x1000/ul",
@@ -947,9 +947,13 @@ fn test_count_multipliers_and_powers_of_ten() {
         "10^3/µL",
         "10*3/uL",
         "x10³/µL",
-    ] {
-        assert_eq!(platelets(printed), Some(d("250")), "{printed}");
-    }
+        "10 ³/µL",
+        "１０³/µL",
+    ]
+    .into_iter()
+    .filter(|printed| platelets(printed) != Some(d("250")))
+    .collect();
+    assert_eq!(misread, Vec::<&str>::new());
     assert_eq!(to_ucum("10³/µL").as_deref(), Some("10*3/uL"));
     assert_ne!(to_ucum("1000/µL").as_deref(), Some("10*0/uL"));
     // a literal 100 stays 100
