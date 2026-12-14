@@ -1052,22 +1052,14 @@ async fn openable_profile_document(
     ctx: &ChangeContext<'_>,
     handle: &str,
 ) -> ToolResult<Option<Uuid>> {
-    let perm = ctx.permission;
-    let ids = super::doc_ref::candidates(
+    Ok(super::doc_ref::one_visible(
         &mut *conn,
         &ctx.runtime.settings.secret_key,
         ctx.principal,
+        ctx.permission,
         handle,
-        super::doc_ref::Within::Profile(perm.profile.id),
     )
-    .await?;
-    let mut found = None;
-    for id in ids {
-        if records::document_visible(&mut *conn, perm, id).await? && found.replace(id).is_some() {
-            return Ok(None);
-        }
-    }
-    Ok(found)
+    .await?)
 }
 
 fn optional_field<T: DeserializeOwned>(patch: &Map<String, Value>, key: &str, old: Option<T>) -> ToolResult<Option<T>> {

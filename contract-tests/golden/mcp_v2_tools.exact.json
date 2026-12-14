@@ -2427,6 +2427,14 @@
                     ],
                     "minLength": 1,
                     "maxLength": 500
+                  },
+                  "note_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 80,
+                    "description": "With note, when list_records showed this reading a note: its fields.note_id. The change is refused as stale_version if that note changed since."
                   }
                 },
                 "additionalProperties": false

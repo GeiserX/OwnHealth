@@ -5,17 +5,10 @@
 //! day. A reference names a document only when exactly one active document matches; the caller then
 //! applies its own visibility rules.
 
-use std::sync::LazyLock;
-
 use chrono::NaiveDate;
-use ownhealth_core::access::Principal;
-use regex::Regex;
+use ownhealth_core::access::{Permission, Principal};
 use sqlx::PgConnection;
 use uuid::Uuid;
-
-#[allow(clippy::unwrap_used)] // a source literal
-static CATALOGUE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^doc_(\d{4}-\d{2}-\d{2}|undated|redacted)_([0-9a-f]{8})$").unwrap());
 
 enum Wanted<'a> {
     Id(Uuid),
@@ -31,19 +24,33 @@ fn parse(raw: &str) -> Option<Wanted<'_>> {
     if let Ok(id) = Uuid::parse_str(raw) {
         return Some(Wanted::Id(id));
     }
-    if let Some(m) = CATALOGUE_RE.captures(raw) {
-        let day = m.get(1)?.as_str();
-        let day = if day == "undated" || day == "redacted" {
-            None
-        } else {
-            Some(NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?)
-        };
-        return Some(Wanted::Catalogue {
-            day,
-            hex: m.get(2)?.as_str(),
-        });
+    if let Some((day, hex)) = catalogue(raw) {
+        return Some(Wanted::Catalogue { day, hex });
     }
     raw.starts_with("record_document_").then_some(Wanted::Record(raw))
+}
+
+/// `doc_<YYYY-MM-DD|undated|redacted>_<8 lowercase hex>`: the handle's day (none for `undated` and
+/// `redacted`) and its hex.
+fn catalogue(raw: &str) -> Option<(Option<NaiveDate>, &str)> {
+    let (day, hex) = raw.strip_prefix("doc_")?.rsplit_once('_')?;
+    if hex.len() != 8 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let day = match day {
+        "undated" | "redacted" => None,
+        // exactly YYYY-MM-DD: chrono alone would also read unpadded fields such as 2026-3-1
+        _ if day.len() == 10
+            && day.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            }) =>
+        {
+            Some(NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?)
+        }
+        _ => return None,
+    };
+    Some((day, hex))
 }
 
 /// Whether the text has the shape of a document reference at all.
@@ -125,4 +132,54 @@ pub(crate) async fn candidates(
                 .collect()
         }
     })
+}
+
+/// The one document of the profile a reference names among those the caller may open, or none when
+/// no visible document or more than one matches. A match the caller cannot open neither names a
+/// document nor makes a visible one ambiguous, so an answer never tells a hidden document apart.
+pub(crate) async fn one_visible(
+    conn: &mut PgConnection,
+    secret: &str,
+    principal: &Principal,
+    perm: &Permission,
+    raw: &str,
+) -> ownhealth_core::Result<Option<Uuid>> {
+    let mut found = None;
+    for id in candidates(&mut *conn, secret, principal, raw, Within::Profile(perm.profile.id)).await? {
+        if super::records::document_visible(&mut *conn, perm, id).await? && found.replace(id).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::catalogue;
+
+    #[test]
+    fn catalogue_handles_keep_their_exact_form() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 1);
+        assert_eq!(catalogue("doc_2026-03-01_0a1b2c3d"), Some((day, "0a1b2c3d")));
+        assert_eq!(catalogue("doc_undated_0a1b2c3d"), Some((None, "0a1b2c3d")));
+        assert_eq!(catalogue("doc_redacted_ffffffff"), Some((None, "ffffffff")));
+        for bad in [
+            "doc_2026-3-01_0a1b2c3d",
+            "doc_2026-03-1_0a1b2c3d",
+            "doc_2026-02-30_0a1b2c3d",
+            "doc_2026/03/01_0a1b2c3d",
+            "doc_+026-03-01_0a1b2c3d",
+            "doc_undated_0A1B2C3D",
+            "doc_undated_0a1b2c3",
+            "doc_undated_0a1b2c3d4",
+            "doc_undated_0a1b2c3g",
+            "doc_someday_0a1b2c3d",
+            "doc__0a1b2c3d",
+            "doc_undated",
+            "xdoc_undated_0a1b2c3d",
+            "doc_undated_0a1b2c3d ",
+        ] {
+            assert_eq!(catalogue(bad), None, "{bad}");
+        }
+    }
 }

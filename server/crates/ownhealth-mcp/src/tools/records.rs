@@ -578,6 +578,7 @@ async fn observation_views(
 #[derive(sqlx::FromRow)]
 struct LinkedNote {
     id: Uuid,
+    kind: String,
     attach_to: String,
     body: String,
     author_kind: String,
@@ -626,7 +627,7 @@ async fn add_links(
         .map(|row| &row.1)
         .collect();
     let mut notes = sqlx::query_as::<_, LinkedNote>(
-        "select id, attach_to, body, author_kind, src_id from note \
+        "select id, kind, attach_to, body, author_kind, src_id from note \
          where profile_id = $1 and attach_to = any($2) and src_id is not null and status = 'current' \
          and recorded_at <= $3 and ($4 or sensitivity = '{}') order by recorded_at desc, id",
     )
@@ -643,8 +644,10 @@ async fn add_links(
     for row in records {
         let Some(src) = row["src"].as_str() else { continue };
         let linked: Vec<_> = notes.iter().filter(|note| note.attach_to == src).collect();
+        // the note a note correction replaces (changes.rs `shown_note`): the newest journal note;
+        // notes of other kinds are listed in note_ids only
         if kind == "observation"
-            && let Some(note) = linked.first()
+            && let Some(note) = linked.iter().find(|note| note.kind == "journal")
         {
             let origin = match note.author_kind.as_str() {
                 "agent" => "agent_note",
@@ -652,6 +655,7 @@ async fn add_links(
                 _ => "fhir_note",
             };
             row["fields"]["note"] = untrusted(Some(&note.body), origin)?;
+            row["fields"]["note_id"] = json!(handle(secret, call.principal, "note", note.id));
         }
         let handles: Vec<_> = linked
             .into_iter()

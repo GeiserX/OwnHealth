@@ -11,7 +11,7 @@ use ownhealth_core::records::{
     self, RecordIn, RecordOptions, add_record, editable_fields, get_record_for_profile, prepare_record_patch,
     retract_record, supersede_record_with_decision,
 };
-use ownhealth_core::review::{ChangeDraft, McpChange};
+use ownhealth_core::review::{ChangeDraft, McpChange, ReplacedNote};
 use ownhealth_ingest_structured::manual;
 use ownhealth_normalize::{
     DerivedIdentity, RowIn, SMOKING, SMOKING_LOINC, apply_derived_identity, normalize_correction, normalize_row,
@@ -95,7 +95,16 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
         },
         prepare: |conn, ctx, mut draft| {
             Box::pin(async move {
-                let (candidate, before, note) = prepare(conn, ctx, &draft).await?;
+                // the note the agent read guards the change; the stored patch keeps only the note
+                let note_id = draft.fields.as_mut().and_then(|fields| fields.shift_remove("note_id"));
+                let (candidate, before, note) = prepare(conn, ctx, &draft, note_id.as_ref()).await?;
+                let replaces_note = draft
+                    .fields
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key("note"))
+                    .then(|| ReplacedNote {
+                        note: note.as_ref().map(|note| note.id),
+                    });
                 let sources = procedure_sources(&draft, candidate.old.as_ref());
                 let sensitive = candidate.sensitive
                     || note.as_ref().is_some_and(|note| note.sensitive)
@@ -118,7 +127,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         previous_fields: before,
                         next_fields: None,
                         required_documents: Vec::new(),
-                        replaces_note: note.map(|note| note.id),
+                        replaces_note,
                     },
                 })
             })
@@ -197,6 +206,9 @@ fn observation_schema() -> Value {
                       "description": "LOINC code, with or without the LOINC: prefix (8480-6 or LOINC:8480-6)."},
             "value_code": text_schema(40, true),
             "note": text_schema(500, true),
+            "note_id": {"type": ["string", "null"], "maxLength": 80,
+                        "description": "With note, when list_records showed this reading a note: its fields.note_id. \
+    The change is refused as stale_version if that note changed since."},
         },
         "additionalProperties": false
     })
@@ -360,23 +372,15 @@ async fn label_document(
         return Ok(None);
     };
     // the catalogue's doc_id, a record's label_document_ids entry, or (full mode) the document id
-    let ids = super::super::doc_ref::candidates(
+    let id = super::super::doc_ref::one_visible(
         conn,
         &ctx.runtime.settings.secret_key,
         ctx.principal,
+        ctx.permission,
         label,
-        super::super::doc_ref::Within::Profile(ctx.permission.profile.id),
     )
     .await?;
-    let id = match ids.as_slice() {
-        [id] => Some(*id),
-        _ => None,
-    };
-    let id = id.ok_or_else(unknown)?;
-    if !document_visible(conn, ctx.permission, id).await? {
-        return Err(unknown().into());
-    }
-    Ok(Some(id))
+    Ok(Some(id.ok_or_else(unknown)?))
 }
 
 struct Authorized {
@@ -438,8 +442,9 @@ async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Cha
     })
 }
 
-/// The journal note `list_records` showed as an observation's `fields.note`: the newest current note
-/// on its source that the caller may read. A note correction replaces this one note and no other.
+/// The journal note `list_records` showed as an observation's `fields.note`: the newest current
+/// journal note on its source that the caller may read. A note correction replaces this one note and
+/// no other; notes of other kinds stay listed in `note_ids` only.
 struct ShownNote {
     id: Uuid,
     body: String,
@@ -453,7 +458,7 @@ async fn shown_note(conn: &mut PgConnection, perm: &Permission, src: &str) -> To
     let notes: Vec<(Uuid, String, String, bool)> = sqlx::query_as(
         "select id, body, src_id, sensitivity <> '{}' from note \
          where profile_id = $1 and attach_to = $2 and src_id is not null and status = 'current' \
-         and ($3 or sensitivity = '{}') order by recorded_at desc, id",
+         and kind = 'journal' and ($3 or sensitivity = '{}') order by recorded_at desc, id",
     )
     .bind(perm.profile.id)
     .bind(src)
@@ -474,9 +479,15 @@ async fn prepare(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
+    note_id: Option<&Value>,
 ) -> ToolResult<(Authorized, Map<String, Value>, Option<ShownNote>)> {
     let auth = authorize(conn, ctx, draft).await?;
     check_version(ctx, draft, auth.old.as_ref())?;
+    let changes_note = draft.fields.as_ref().is_some_and(|fields| fields.contains_key("note"));
+    let note_id = note_id.filter(|id| !id.is_null());
+    if note_id.is_some() && !changes_note {
+        return Err(v2::bad_input_at("fields.note_id", "only goes with fields.note", None).into());
+    }
     let mut note = None;
     let before = match &auth.old {
         Some(Target::Clinical { row, .. }) => {
@@ -490,7 +501,7 @@ async fn prepare(
         }
         Some(Target::Observation(row)) if auth.scope == category_scope(&row.category) => {
             let mut before = observation_previous(row);
-            if draft.fields.as_ref().is_some_and(|fields| fields.contains_key("note")) {
+            if changes_note {
                 note = shown_note(conn, ctx.permission, &row.src_id).await?;
                 if let Some(shown) = &note {
                     before.insert("note".into(), json!(shown.body));
@@ -500,6 +511,9 @@ async fn prepare(
         }
         _ => Map::new(),
     };
+    if changes_note {
+        check_shown_note(ctx, note.as_ref(), note_id)?;
+    }
     match &draft.fields {
         Some(fields) if draft.record_kind == "observation" => {
             let old = match &auth.old {
@@ -514,6 +528,24 @@ async fn prepare(
         None => {}
     }
     Ok((auth, before, note))
+}
+
+/// A note change names the note the agent read (`fields.note_id` from `list_records`): the
+/// observation's version does not change when a person edits its note, so without it a change based
+/// on an older note would replace the newer one.
+fn check_shown_note(ctx: &ChangeContext<'_>, shown: Option<&ShownNote>, note_id: Option<&Value>) -> ToolResult<()> {
+    let expected = shown.map(|shown| handle(&ctx.runtime.settings.secret_key, ctx.principal, "note", shown.id));
+    match (expected, note_id) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(v2::bad_input_at(
+            "fields.note_id",
+            "is required to change a note list_records shows: send that reading's fields.note_id",
+            None,
+        )
+        .into()),
+        (Some(expected), Some(given)) if given.as_str() == Some(expected.as_str()) => Ok(()),
+        _ => Err(v2::stale_version().into()),
+    }
 }
 
 fn check_version(ctx: &ChangeContext<'_>, draft: &ChangeDraft, old: Option<&Target>) -> ToolResult<()> {
@@ -876,8 +908,10 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     {
         return Err(v2::scope_missing().into());
     }
+    // the label resolves again here: it must still name the document the proposal named
     if let Some(label) = auth.label
-        && (!ctx.locked_documents.contains(&label)
+        && (!ctx.submitted_documents.contains(&label)
+            || !ctx.locked_documents.contains(&label)
             || label_document(conn, proposer, draft).await? != Some(label)
             || label_document(conn, &reviewer, draft).await? != reviewer_auth.label)
     {
@@ -922,7 +956,13 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
             if let Some(old) = old {
                 // only the note the proposer saw is replaced; any other note, including one added
                 // while the proposal waited, follows the corrected reading
-                let replaced = fields.contains_key("note").then_some(proposal.replaces_note).flatten();
+                let replaced = match proposal.replaces_note {
+                    Some(replaced) => replaced.note,
+                    // made before OwnHealth recorded which note a change replaces: the note the
+                    // proposer saw cannot be told from one added since, so nothing is overwritten
+                    None if fields.contains_key("note") => return Err(note_unresolved().into()),
+                    None => None,
+                };
                 copy_journal_notes(conn, old, &saved.src_id, replaced).await?;
             }
             if let Some(note) = fields.get("note").and_then(Value::as_str) {
@@ -990,6 +1030,14 @@ async fn clear_visible_labels(
         }
     }
     Ok(())
+}
+
+fn note_unresolved() -> crate::envelope::ToolError {
+    crate::envelope::ToolError::fix(
+        v2::STALE_VERSION,
+        "This proposal does not say which note it replaces.",
+        "Reject it and ask the agent to propose the note change again.",
+    )
 }
 
 async fn copy_journal_notes(

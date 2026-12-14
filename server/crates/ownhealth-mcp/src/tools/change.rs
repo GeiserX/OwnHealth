@@ -24,6 +24,8 @@ pub struct ReviewContext<'a> {
     pub reviewer_permission: &'a Permission,
     pub proposal_id: Uuid,
     pub(super) locked_documents: &'a BTreeSet<Uuid>,
+    /// The documents the proposal named when it was made (a medication label's document).
+    pub(super) submitted_documents: &'a [Uuid],
 }
 
 pub type AuthorizeChange =
@@ -726,6 +728,7 @@ pub async fn accept_queued(
         reviewer_permission: &permission,
         proposal_id: item_id,
         locked_documents: &locked_documents,
+        submitted_documents: item.context_documents.as_deref().unwrap_or_default(),
     };
     let result = (domain.apply)(&mut *conn, &review_context, &change).await?;
     mark_mcp_change_accepted(&mut *conn, &item, user_id, &result.ids).await?;
