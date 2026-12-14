@@ -159,3 +159,42 @@ async fn a_person_who_manages_no_profile_gets_no_directory_and_makes_none() -> R
     assert_eq!(sam.get("/api/brands?q=va").await?.status, StatusCode::OK);
     Ok(())
 }
+
+/// A vendor's only matching clinic is found even when 50 shorter names of another vendor match the
+/// same words: the vendor is chosen before the limit (devices-29).
+#[tokio::test]
+async fn a_vendor_search_is_never_filled_by_another_vendors_names() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex.post0("/api/brands").await?;
+    let source: Uuid = r.json["directory"]["source_id"].as_str().unwrap_or_default().parse()?;
+    let mut tx = env.pool().begin().await?;
+    let many: Vec<Brand> = (0..51)
+        .map(|i| Brand {
+            name: format!("North {i}"),
+            endpoint: format!("https://fhir{i}.north.example/r4/"),
+            state: None,
+        })
+        .collect();
+    brands::replace(&mut tx, source, "epic", &many).await?;
+    let one = [Brand {
+        name: "North Valley Family Clinic".into(),
+        endpoint: "https://fhir.valley.example/r4/".into(),
+        state: Some("OR".into()),
+    }];
+    brands::replace(&mut tx, source, "cerner", &one).await?;
+    tx.commit().await?;
+    let r = alex.get("/api/brands?q=north&limit=50").await?;
+    assert!(
+        !names(&r.json).contains(&"North Valley Family Clinic".to_string()),
+        "{}",
+        r.json
+    );
+    let r = alex.get("/api/brands?q=north&vendor=cerner&limit=50").await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(names(&r.json), vec!["North Valley Family Clinic"]);
+    assert_eq!(r.json["results"][0]["vendor"], "cerner");
+    let r = alex.get("/api/brands?q=north&vendor=epic&limit=50").await?;
+    assert_eq!(names(&r.json).len(), 50);
+    Ok(())
+}

@@ -16,6 +16,7 @@
 	import { hoursMinutes } from '#lib/logic/duration';
 	import { sliceSources, sliceStats } from '#lib/logic/health';
 	import { todayIso } from '#lib/logic/people';
+	import { canImport } from '#lib/logic/grants';
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
@@ -217,10 +218,24 @@
 	<div class="card">
 		<div class="empty">
 			{t('h1_w_none')}
-			<div class="p2row" style="justify-content:center;margin-top:10px">
-				<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
-				<a class="btn sm" href="/connections/wearables">{t('h1_w_connect')}</a>
-			</div>
+			<!-- Each way in this person can use, by name: uploading goes with the roles that import
+			     (canImport, as the server decides it); phone push, Nightscout and connections with can_manage. -->
+			{#if profile?.can_manage}
+				{t('h1_w_options')}
+				<div class="p2row" style="justify-content:center;margin-top:10px">
+					<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
+					<a class="btn sm" href="/inbox">{t('h1_w_phone')}</a>
+					<a class="btn sm" href="/connections/wearables">{t('h1_w_connect')}</a>
+				</div>
+			{:else if profile && canImport(profile)}
+				{t('h1_w_upload')}
+				<div class="p2row" style="justify-content:center;margin-top:10px">
+					<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
+				</div>
+				<div class="note" style="margin-top:10px">{tf('h1_w_more', { name: profile.display_name })}</div>
+			{:else}
+				<div class="note" style="margin-top:10px">{tf('h1_w_read_only', { name: profile?.display_name ?? '' })}</div>
+			{/if}
 		</div>
 	</div>
 {:else if w.data}

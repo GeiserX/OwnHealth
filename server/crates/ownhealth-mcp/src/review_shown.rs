@@ -167,6 +167,28 @@ pub async fn opens_review_documents(
     perm: &Permission,
     allow_detach_receipt: bool,
 ) -> Result<bool> {
+    // Import proposals keep a snapshot for display. A label added to the linked
+    // course after queuing must still hide both the proposal and its count.
+    if item.payload["projection"] == "health_log"
+        && let Some(id) = item.payload["supersedes"].as_str()
+    {
+        let Some(spec) = item.payload["record_kind"]
+            .as_str()
+            .and_then(ownhealth_core::health_log::kind)
+        else {
+            return Ok(false);
+        };
+        let Ok(id) = id.parse() else { return Ok(false) };
+        return Ok(ownhealth_core::health_log::get(
+            conn,
+            spec,
+            perm.profile.id,
+            id,
+            perm.may_read_sensitive("read:records"),
+        )
+        .await?
+        .is_some());
+    }
     match (item.kind.as_str(), item.document_id) {
         (ownhealth_core::review::MCP_CHANGE_KIND, _) => {
             let perm = perm.own_only();
@@ -218,7 +240,7 @@ async fn opens_document_once(
     perm: &Permission,
     decided: &mut Opens,
 ) -> Result<bool> {
-    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
+    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND || item.payload["projection"] == "health_log" {
         return opens_document(conn, item, perm).await;
     }
     let Some(doc) = item.document_id.filter(|_| item.kind == "fhir_unmapped_summary") else {

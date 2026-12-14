@@ -92,6 +92,9 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
     domains.insert("note", &super::notes::NOTE);
     domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);
+    for domain in super::health_log::DOMAINS {
+        domains.insert(domain.kind, *domain);
+    }
     RwLock::new(domains)
 });
 
@@ -141,11 +144,14 @@ fn input_schema() -> Value {
             "then": {"required": ["target", "reason"], "not": {"required": ["fields"]}}
         }),
     ]);
-    let add_required = super::care_plans::ADD_REQUIRED
+    let health_log = super::health_log::add_required();
+    let required = super::care_plans::ADD_REQUIRED
         .iter()
         .chain(super::records::ADD_REQUIRED.iter())
-        .chain(super::notes::ADD_REQUIRED.iter());
-    branches.extend(add_required.map(|(kind, required)| {
+        .chain(&super::notes::ADD_REQUIRED)
+        .map(|(kind, required)| (*kind, required.to_vec()))
+        .chain(health_log);
+    branches.extend(required.map(|(kind, required)| {
         json!({
             "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
             "then": {"properties": {"fields": {"required": required}}}
@@ -480,6 +486,32 @@ pub(crate) async fn review_record_sources_visible(
     let Some(access) = RecordSourceAccess::from_payload(payload)? else {
         return Ok(true);
     };
+    // A pending add has no parent row yet. Its pinned course can acquire a
+    // sensitive successor while it waits for review.
+    if !perm.may_read_sensitive("read:records")
+        && let Some(spec) = payload
+            .pointer("/draft/record_kind")
+            .and_then(Value::as_str)
+            .and_then(ownhealth_core::health_log::kind)
+    {
+        for (_, target) in spec.links() {
+            let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "select id from {} where profile_id = $1 and src_id = any($2)",
+                target.table
+            )))
+            .bind(perm.profile.id)
+            .bind(&access.sources)
+            .fetch_all(&mut *conn)
+            .await?;
+            if ownhealth_core::health_log::visible_links(conn, target, perm.profile.id, &ids, false)
+                .await?
+                .len()
+                != ids.len()
+            {
+                return Ok(false);
+            }
+        }
+    }
     Ok(crate::gate::hidden_record_sources(conn, perm, &access.sources)
         .await?
         .is_empty())
@@ -525,12 +557,14 @@ pub(super) async fn sources_require_sensitive_review(
 }
 
 /// A change made sensitive by a link or citation its proposer cannot see: a care plan's linked
-/// record, or a note's kept citations and appointment. Its proposer keeps the right to have it applied.
+/// record, a health-log entry's linked record, or a note's kept citations and appointment. Its
+/// proposer keeps the right to have it applied.
 fn hidden_link_recheck(change: &McpChange) -> bool {
-    matches!(
+    (matches!(
         change.draft.record_kind.as_str(),
         "appointment" | "supplement_plan" | "note"
-    ) && change.sensitive
+    ) || ownhealth_core::health_log::kind(&change.draft.record_kind).is_some())
+        && change.sensitive
         && !change.manage
 }
 
