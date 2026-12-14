@@ -3044,3 +3044,55 @@ async fn discarding_an_apple_export_one_day_off_retracts_it_and_closes_its_item(
     assert_eq!(confirms, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn confirming_an_apple_export_after_the_profile_birth_date_changed_asks_again() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    // the export says 1979-05-13; the item is filed against 1979-05-14
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    // while the item is open, the profile's birth date moves to the other side of the export's
+    sqlx::query("update profile set birth_date = '1979-05-12' where id = $1")
+        .bind(alex)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, v) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["code"], "birth_date_changed", "{v}");
+    // nothing of the confirmation is kept: the item stays open and now names the current dates
+    assert_eq!(status_of(&a, item).await?, "open");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(listed["payload"]["export_birth_date"], "1979-05-13");
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-12");
+    let flagged: bool = sqlx::query_scalar("select flags ? 'birth_date_confirmed' from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(!flagged);
+    let confirms = a
+        .count("select count(*) from audit_event where action = 'apple_health_birth_date_confirm'")
+        .await?;
+    assert_eq!(confirms, 0);
+    let kinds = ["import.apple_health".to_string()];
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+
+    // the owner confirms the current pair: the export imports and no second item is filed
+    let (s, v) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+    assert!(samples_of(&a, "alex").await? > 0);
+    let open: i64 = sqlx::query_scalar("select count(*) from review_item where document_id = $1 and status = 'open'")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(open, 0);
+    Ok(())
+}

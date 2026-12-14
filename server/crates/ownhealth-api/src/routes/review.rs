@@ -601,15 +601,35 @@ async fn accept(
         }
     }
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_document)
-    let created = review::accept_with(
-        &mut tx,
+    let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
+    let mut apply = (*tx).begin().await?;
+    let accepted = review::accept_with(
+        &mut apply,
         &rt.blobs,
         item_id,
         principal.user_id.unwrap_or_default(),
         edits.as_ref(),
         locked_move.as_ref(),
     )
-    .await?;
+    .await;
+    let created = match accepted {
+        Ok(ids) => {
+            apply.commit().await?;
+            ids
+        }
+        // the profile's birth date changed while the export waited: nothing of the confirmation is
+        // kept, the item now names the current dates (under the profile lock still held), and the
+        // owner is asked again
+        Err(Error::Review(m))
+            if birth_date_hold && m == ownhealth_ingest_structured::apple_health::BIRTH_DATE_CHANGED =>
+        {
+            apply.rollback().await?;
+            ownhealth_ingest_structured::apple_health::refresh_birth_date_hold(&mut tx, &item).await?;
+            tx.commit().await?;
+            return Err(Error::Review(m).into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     audit(&mut tx, principal, &item, "review_accept").await?;
     if ownhealth_ingest_structured::apple_health::holds_birth_date(&item)
         && ownhealth_ingest_pdf::identity_destination(&item, edits.as_ref())? == item.profile_id

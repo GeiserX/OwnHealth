@@ -418,6 +418,10 @@ pub(crate) async fn parse_export(blobs: &BlobStore, owner: BlobOwner, sha: &str)
 pub const BIRTH_DATE_REASON: &str = "birth_date_one_day";
 /// The document flag a confirmation sets: `{"export": date, "profile": date}`.
 const BIRTH_DATE_FLAG: &str = "birth_date_confirmed";
+/// The refusal of a confirmation made against a profile birth date that changed while the item was
+/// open (see [`confirm_birth_date`] and [`refresh_birth_date_hold`]).
+pub const BIRTH_DATE_CHANGED: &str =
+    "the profile's birth date changed while this export waited for review: check the dates shown now and confirm again";
 
 /// How the birth date in `<Me>` compares with the profile's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,6 +508,8 @@ pub fn holds_birth_date(item: &ownhealth_core::review::ReviewItem) -> bool {
 
 /// The owner says the held export is theirs: record the two dates on the document and run the same
 /// import again from the stored file. The profile's birth date does not change. Returns the job id.
+/// When the profile's birth date changed while the item was open and the export is no longer one day
+/// off that same date, it writes nothing and fails with [`BIRTH_DATE_CHANGED`].
 pub async fn confirm_birth_date(
     conn: &mut PgConnection,
     item: &ownhealth_core::review::ReviewItem,
@@ -537,12 +543,28 @@ pub async fn confirm_birth_date(
             "this export was removed or moved to another profile".into(),
         ));
     }
-    sqlx::query("update document set flags = flags || jsonb_build_object($2::text, $3::jsonb) where id = $1")
-        .bind(document_id)
-        .bind(BIRTH_DATE_FLAG)
-        .bind(json!({"export": export.to_string(), "profile": profile.to_string(), "by": user_id}))
-        .execute(&mut *conn)
+    // The item names the dates as they were when it was filed. The caller holds the profile row (the
+    // review accept locks the item's profile before the document), so its birth date cannot change
+    // between this read and the commit.
+    let current: Option<NaiveDate> = sqlx::query_scalar("select birth_date from profile where id = $1")
+        .bind(profile_id)
+        .fetch_one(&mut *conn)
         .await?;
+    let confirmed = match check_birth_date(Some(export), current) {
+        BirthDateCheck::OneDayOff { profile: now, .. } if now == profile => true,
+        // the profile now carries the export's date, or none: nothing is left to confirm, the import runs
+        BirthDateCheck::Matched | BirthDateCheck::Missing => false,
+        // another pair, or two days apart: this answer was about dates that no longer hold
+        _ => return Err(Error::Review(BIRTH_DATE_CHANGED.into())),
+    };
+    if confirmed {
+        sqlx::query("update document set flags = flags || jsonb_build_object($2::text, $3::jsonb) where id = $1")
+            .bind(document_id)
+            .bind(BIRTH_DATE_FLAG)
+            .bind(json!({"export": export.to_string(), "profile": profile.to_string(), "by": user_id}))
+            .execute(&mut *conn)
+            .await?;
+    }
     crate::retract::queue_after(
         conn,
         "import.apple_health",
@@ -554,6 +576,34 @@ pub async fn confirm_birth_date(
         }),
     )
     .await
+}
+
+/// After a confirmation refused with [`BIRTH_DATE_CHANGED`]: write the profile's current birth date
+/// on the still-open item, so the owner is asked about the dates as they are now. Run it under the
+/// same profile lock as the refused confirmation. Returns whether the item changed.
+pub async fn refresh_birth_date_hold(
+    conn: &mut PgConnection,
+    item: &ownhealth_core::review::ReviewItem,
+) -> Result<bool> {
+    let Some(profile_id) = item.profile_id else {
+        return Ok(false);
+    };
+    let current: Option<Option<NaiveDate>> = sqlx::query_scalar("select birth_date from profile where id = $1")
+        .bind(profile_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(Some(now)) = current else {
+        return Ok(false);
+    };
+    let changed = sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{profile_birth_date}', to_jsonb($2::text)) \
+         where id = $1 and status = 'open' and payload->>'profile_birth_date' is distinct from $2",
+    )
+    .bind(item.id)
+    .bind(now.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(changed.rows_affected() > 0)
 }
 
 fn not_assigned_or_retracted(document_id: Uuid) -> ImportSummary {
