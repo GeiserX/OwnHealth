@@ -934,6 +934,23 @@ pub async fn dispatch_upload_in_zone(
     dispatch_classified_upload_in_zone(conn, household_id, profile_id, files, &kinds, zone).await
 }
 
+/// [`dispatch_upload_in_zone`] for a person who asked to read a CGM export again in `zone`: a file read
+/// before in another zone has its readings replaced at the new instants. An ordinary upload keeps the
+/// zone the file was first read in, so uploading the same file from another place moves nothing. A test
+/// helper, as [`dispatch_upload`]; the upload route files with [`dispatch_classified_upload_rereading_zone`].
+#[cfg(any(test, feature = "testing"))]
+pub async fn dispatch_upload_rereading_zone(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    household_id: Uuid,
+    profile_id: Uuid,
+    files: &[StoredFile],
+    zone: &str,
+) -> Result<Value> {
+    let kinds = classify_uploads(blobs, profile_id, files).await?;
+    dispatch_classified_upload_rereading_zone(conn, household_id, profile_id, files, &kinds, zone).await
+}
+
 /// The kind of each stored file, in order. It reads the files and no database rows, so a caller can
 /// classify before it takes any lock.
 pub async fn classify_uploads(blobs: &BlobStore, profile_id: Uuid, files: &[StoredFile]) -> Result<Vec<UploadKind>> {
@@ -969,6 +986,28 @@ pub async fn dispatch_classified_upload_in_zone(
     dispatch_classified_uploads(conn, household_id, profile_id, &kinds, zone, IntakePolicy::Ordinary).await
 }
 
+/// [`dispatch_classified_upload_in_zone`] for a request to read a CGM export again in `zone`
+/// ([`dispatch_upload_rereading_zone`]). The caller holds the upload's locks.
+pub async fn dispatch_classified_upload_rereading_zone(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    profile_id: Uuid,
+    files: &[StoredFile],
+    kinds: &[UploadKind],
+    zone: &str,
+) -> Result<Value> {
+    let kinds: Vec<(&StoredFile, UploadKind)> = files.iter().zip(kinds.iter().copied()).collect();
+    dispatch_classified_uploads(
+        conn,
+        household_id,
+        profile_id,
+        &kinds,
+        Some(zone),
+        IntakePolicy::RereadZone,
+    )
+    .await
+}
+
 /// The refusals of a classified upload, in the caller's order, before it takes any lock: a batch that
 /// holds a file no importer takes waits for no row of its other files.
 pub fn refuse_uploads<'f>(filenames: impl IntoIterator<Item = &'f str>, kinds: &[UploadKind]) -> Result<()> {
@@ -982,7 +1021,11 @@ pub fn refuse_uploads<'f>(filenames: impl IntoIterator<Item = &'f str>, kinds: &
 #[derive(Clone, Copy)]
 enum IntakePolicy {
     Ordinary,
-    Reviewed { existing: Option<Uuid> },
+    /// Ordinary intake whose CGM exports are read again in the upload's zone on request.
+    RereadZone,
+    Reviewed {
+        existing: Option<Uuid>,
+    },
 }
 
 async fn dispatch_classified_uploads(
@@ -1067,9 +1110,14 @@ async fn dispatch_classified_uploads(
                     && let Some(z) = zone
                 {
                     payload["timezone"] = json!(z);
-                    // the same file sent again in another zone is read again in it, even while the job
+                    // a request to read the file again in this zone: its own job, even while the job
                     // of the first sending is still queued or running
-                    key = format!("{key}:{z}");
+                    if matches!(policy, IntakePolicy::RereadZone) {
+                        payload["timezone_reread"] = json!(true);
+                        key = format!("{key}:{z}:reread");
+                    } else {
+                        key = format!("{key}:{z}");
+                    }
                 }
                 if *kind == "genome_facts" {
                     let attached: Map<String, Value> = kinds
@@ -1172,9 +1220,11 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
 
 /// The rule of `document_is_sensitive` as a SQL boolean over `doc` (a bind like `$1` or a column
 /// like `d.id`), for queries that must leave sensitive documents out. The rule lives once, in the
-/// SQL function `oh_document_is_sensitive` (migration 1394), because the shared family views use it
-/// too: a fact table row, a held review row (an observation, a record or a relative), a medication
-/// label, the document's `unprojected`/`sensitive` flags, or a family source observation it holds.
+/// SQL function `oh_document_is_sensitive` (migration 1394, with the health log since 1799), because
+/// the shared family views use it too: a fact table row or a health log record (with the labels of
+/// the course it links), a held review row (an observation, a record or a relative, or a held change
+/// to a sensitive health log record), a medication label, the document's `unprojected`/`sensitive`
+/// flags, or a family source observation it holds.
 /// A held raw resource (`payload->'resource'`) is not read: the importer counts every labelled or
 /// restricted entry of a file into the `sensitive` flag before any entry routes.
 pub fn sensitive_document_sql(doc: &str) -> String {
@@ -1775,6 +1825,37 @@ pub async fn rekey_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SQL rule (`oh_document_is_sensitive`, as the last migration that defines it leaves it)
+    /// reads every health log table through its sources: a dose read from a file keeps that file
+    /// closed, for document access and the family views alike.
+    #[test]
+    fn the_sql_rule_reads_every_health_log_table() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../migrations");
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .expect("migrations")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+            .collect();
+        files.sort();
+        let rule = files
+            .iter()
+            .rev()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .find_map(|sql| {
+                let def = &sql[sql.find("function oh_document_is_sensitive(")?..];
+                let body = &def[def.find("$$")? + 2..];
+                Some(body[..body.find("$$")?].to_string())
+            })
+            .expect("the rule");
+        for table in crate::health_log::tables() {
+            assert!(
+                rule.contains(&format!("from {table} f join src s on s.id = f.src_id")),
+                "{table} is missing from oh_document_is_sensitive"
+            );
+        }
+    }
 
     /// An end record alone whose central directory is one byte over the upload budget.
     fn end_record_over_the_directory_budget() -> Vec<u8> {

@@ -352,6 +352,11 @@ fn is_context(rtype: &str) -> bool {
     mapping::SUPPORTING.contains(&rtype) || rtype == "DiagnosticReport"
 }
 
+/// Whether entry `e` is only context for the others: a context type that no health log kind reads.
+fn context_entry(e: &Entry) -> bool {
+    is_context(e.rtype()) && ownhealth_core::health_log::kind_for_fhir(&e.resource).is_none()
+}
+
 /// `sha-<16 hex>` of a resource's JSON, keys sorted.
 fn json_sha(r: &Value) -> String {
     format!(
@@ -1261,7 +1266,7 @@ impl Run<'_> {
     /// tally of [`Run::one`] and the scan before any entry routes ([`Run::scan`]) both count with it.
     fn marks(&self, e: &Entry, m: Option<&Mapped>) -> (bool, bool) {
         let labelled = labelled(e);
-        if is_context(e.rtype()) {
+        if context_entry(e) {
             return (labelled, false);
         }
         let unprojected = self.pull.is_some() && matches!(m, None | Some(Mapped::Unmapped(_) | Mapped::Skip(_)));
@@ -1275,7 +1280,7 @@ impl Run<'_> {
     fn scan(&self, entries: &[Entry]) -> (i64, i64) {
         let mut out = (0, 0);
         for e in entries {
-            let m = if is_context(e.rtype()) { None } else { self.map(e) };
+            let m = if context_entry(e) { None } else { self.map(e) };
             let (sensitive, unprojected) = self.marks(e, m.as_ref());
             out.0 += i64::from(sensitive);
             out.1 += i64::from(unprojected);
@@ -1288,7 +1293,7 @@ impl Run<'_> {
         let pulled = self.pull.as_ref().map(|p| (p.source_id, p.sha.to_string()));
         // the stored file, a pull's bundle or an upload, holds every entry as received, whatever this
         // run does with it below
-        if is_context(rtype) {
+        if context_entry(e) {
             self.tally.context += 1;
             self.tally.sensitive += i64::from(self.marks(e, None).0);
             return Ok(()); // context for the others; kept in the stored bundle
@@ -1475,6 +1480,10 @@ impl Run<'_> {
             Some(Mapped::Family { member, checks }) => {
                 held(self.family(conn, e, &member, checks, &tail, &reference).await?)
             }
+            Some(Mapped::Log { spec, fields, labels }) => held(
+                self.log_record(conn, e, spec, fields, labels, &tail, &reference)
+                    .await?,
+            ),
         })
     }
 
@@ -2058,6 +2067,183 @@ impl Run<'_> {
         }
     }
 
+    /// Use the same issuer and revision checks as clinical records. A changed resource waits for review.
+    #[allow(clippy::too_many_arguments)]
+    async fn log_record(
+        &mut self,
+        conn: &mut PgConnection,
+        e: &Entry,
+        spec: &'static ownhealth_core::health_log::KindSpec,
+        mut fields: Map<String, Value>,
+        mut labels: Vec<String>,
+        tail: &str,
+        reference: &str,
+    ) -> Result<bool> {
+        let mut checks = Vec::new();
+        let identity = ResourceIdentity {
+            table: spec.table,
+            tail,
+            resource: &e.resource,
+            medicine: dose_identity(&e.resource, &fields),
+        };
+        let (skip, previous) = self.dedupe(conn, &identity, &mut checks).await?;
+        if skip {
+            self.skipped("duplicate");
+            return Ok(false);
+        }
+        let allowance = if checks.is_empty() {
+            "structured_valid"
+        } else {
+            "structured_partial"
+        };
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
+        let identity = self.identity_of(e);
+        let decision = auto_accept(1.0, &checks, allowance, &identity, DEFAULT_THRESHOLD);
+        let when = spec
+            .when_fields
+            .iter()
+            .find_map(|f| fields.get(*f).and_then(Value::as_str))
+            .and_then(|w| ownhealth_core::pyjson::parse_datetime(w).ok());
+        let src = self.src(reference, when);
+        if decision.auto {
+            let mut opts = ownhealth_core::health_log::WriteOptions::new("import", false);
+            opts.fhir = Some(e.resource.clone());
+            ownhealth_core::health_log::add(conn, spec, self.profile.id, &fields, &labels, &SrcRef::New(src), &opts)
+                .await?;
+            self.summary.accepted += 1;
+            return Ok(true);
+        }
+        // Review visibility and document access both read record.sensitivity.
+        if let Some(id) = previous
+            && let Some(row) = ownhealth_core::health_log::get(conn, spec, self.profile.id, id, true).await?
+        {
+            labels.extend(ownhealth_core::health_log::row_labels(&row));
+            labels.sort();
+            labels.dedup();
+        }
+        fields.insert("sensitivity".into(), json!(labels));
+        fields.insert("fhir".into(), e.resource.clone());
+        create_item(
+            conn,
+            &ReviewItemIn {
+                kind: "fhir_unmapped".into(),
+                household_id: Some(self.profile.household_id),
+                profile_id: Some(self.profile.id),
+                document_id: Some(self.document_id),
+                reasons: decision.reasons.clone(),
+                row_conf: Some(1.0),
+                payload: json!({
+                    "projection": "health_log",
+                    "record_kind": spec.kind,
+                    "record": fields,
+                    "src": serde_json::to_value(&src)?,
+                    "supersedes": previous,
+                    "checks": checks,
+                    "identity": identity,
+                    "why_not": decision.why_not,
+                    "resource_type": e.rtype(),
+                    "json_pointer": e.pointer,
+                }),
+                ..ReviewItemIn::default()
+            },
+        )
+        .await?;
+        self.summary.queued += 1;
+        self.count(&decision.reasons);
+        Ok(true)
+    }
+}
+
+fn dose_identity<'a>(resource: &Value, fields: &'a Map<String, Value>) -> Option<(&'a str, Option<&'a str>)> {
+    if resource["resourceType"] == "MedicationAdministration" && by_reference(resource) {
+        return fields.get("medicine")?.as_str().map(|name| (name, None));
+    }
+    None
+}
+
+/// A held health log record becomes a record: the reviewer's edits are field changes.
+async fn accept_log_item(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    edits: Option<&Value>,
+) -> Result<Vec<Uuid>> {
+    let payload = &item.payload;
+    let spec = payload
+        .get("record_kind")
+        .and_then(Value::as_str)
+        .and_then(ownhealth_core::health_log::kind)
+        .ok_or_else(|| Error::Review("the held record has no known kind".into()))?;
+    let profile_id = item
+        .profile_id
+        .ok_or_else(|| Error::Review("the held record has no profile".into()))?;
+    use ownhealth_core::health_log as log;
+    let mut fields = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut labels = log::row_labels(&fields);
+    fields.shift_remove("sensitivity");
+    let received = fields.shift_remove("fhir");
+    let original = fields.clone();
+    if let Some(Value::Object(e)) = edits {
+        // Local identifiers from an untrusted bundle or review edit cannot set a profile link.
+        if spec.link_fields().iter().any(|link| e.contains_key(link.root())) {
+            return Err(Error::Review("Add links from the health log after import.".into()));
+        }
+        fields.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let src = SrcRef::New(held_src(payload, user_id)?);
+    lock_versions(conn, profile_id).await?;
+    let version = held_version(
+        conn,
+        item,
+        user_id,
+        spec.table,
+        received.as_ref(),
+        received.as_ref().and_then(|r| dose_identity(r, &original)),
+        original != fields,
+    )
+    .await?;
+    let mut opts = log::WriteOptions::new("person", false);
+    opts.fhir = received;
+    let committed = match version {
+        Version::Unchanged => return Ok(Vec::new()),
+        Version::New => log::add(conn, spec, profile_id, &fields, &labels, &src, &opts).await?,
+        Version::Changed(id) => {
+            // A later export may omit security labels. Keep those of the earlier version.
+            let previous = log::get(conn, spec, profile_id, id, true)
+                .await?
+                .ok_or_else(|| Error::Review("The earlier version is no longer available.".into()))?;
+            labels.extend(log::row_labels(&previous));
+            // A local retraction is final for that version. Only explicit approval can
+            // restore the newly received administration as a separate record.
+            if previous["status"] == "retracted" {
+                return Ok(vec![
+                    log::add(conn, spec, profile_id, &fields, &labels, &src, &opts)
+                        .await?
+                        .id,
+                ]);
+            }
+            log::correct(
+                conn,
+                spec,
+                profile_id,
+                id,
+                &fields,
+                Some(&labels),
+                &src,
+                &opts,
+                "updated at the source",
+            )
+            .await?
+        }
+    };
+    Ok(vec![committed.id])
+}
+
+impl Run<'_> {
     /// A relative (v0.3): auto-accepted under the same rule as records, held in review otherwise.
     async fn family(
         &mut self,
@@ -2193,7 +2379,7 @@ pub(crate) fn fhir_id(s: &str) -> bool {
 pub(crate) fn by_reference(r: &Value) -> bool {
     matches!(
         r.get("resourceType").and_then(Value::as_str),
-        Some("MedicationStatement" | "MedicationRequest")
+        Some("MedicationStatement" | "MedicationRequest" | "MedicationAdministration")
     ) && r.get("medicationCodeableConcept").is_none_or(Value::is_null)
         && truthy(r.get("medicationReference"))
 }
@@ -2207,6 +2393,10 @@ fn map_with<'a>(e: &'a Entry, pid: Uuid, resolve: impl Fn(Option<&str>) -> Optio
     if let Some(screened) = mapping::archive_screen(r) {
         return Some(screened);
     }
+    // A health log kind marked on a type mapped below (a symptom episode as an Observation).
+    if ownhealth_core::health_log::kind_for_fhir(r).is_some_and(|k| k.fhir_marker.is_some()) {
+        return mapping::health_log(r, None);
+    }
     match e.rtype() {
         "Observation" => Some(mapping::observation(r)),
         "Condition" => Some(mapping::condition(r, pid)),
@@ -2216,7 +2406,10 @@ fn map_with<'a>(e: &'a Entry, pid: Uuid, resolve: impl Fn(Option<&str>) -> Optio
         "Encounter" => Some(mapping::encounter(r, pid)),
         "MedicationStatement" | "MedicationRequest" => Some(mapping::medication(r, pid, resolve)),
         "FamilyMemberHistory" => Some(mapping::family_member_history(r, pid)),
-        _ => None,
+        "MedicationAdministration" if by_reference(r) => {
+            mapping::health_log(r, resolve(r["medicationReference"]["reference"].as_str()))
+        }
+        _ => mapping::health_log(r, None),
     }
 }
 
@@ -2237,7 +2430,7 @@ pub fn file_sensitive(file: &Read, profile: Uuid) -> i64 {
         .iter()
         .filter(|e| {
             labelled(e)
-                || (!is_context(e.rtype())
+                || (!context_entry(e)
                     && mapped_sensitive(map_with(e, profile, |reference| index.resolve(reference)).as_ref()))
         })
         .count();
@@ -2249,6 +2442,7 @@ fn mapped_sensitive(m: Option<&Mapped>) -> bool {
         // gate: labels, a clinical record has no restriction; a relative's is in `is_sensitive`
         Some(Mapped::Record { record, .. }) => !record.common().sensitivity.is_empty(),
         Some(Mapped::Family { member, .. }) => member.is_sensitive(),
+        Some(Mapped::Log { spec, labels, .. }) => !labels.is_empty() || !spec.forced_labels.is_empty(),
         _ => false,
     }
 }
@@ -2380,6 +2574,9 @@ async fn accept_fhir_item(
     let payload = &item.payload;
     if payload.get("projection").and_then(Value::as_str) == Some("family_member") {
         return accept_family_item(conn, item, user_id, edits).await;
+    }
+    if payload.get("projection").and_then(Value::as_str) == Some("health_log") {
+        return accept_log_item(conn, item, user_id, edits).await;
     }
     if payload.get("projection").and_then(Value::as_str) != Some("record") {
         return Err(Error::Review(

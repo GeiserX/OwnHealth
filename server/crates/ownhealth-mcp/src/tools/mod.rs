@@ -17,6 +17,7 @@ pub mod drug;
 pub mod family_records;
 pub mod genome;
 pub mod genome_comparisons;
+pub mod health_log;
 pub mod imports;
 pub mod notes;
 pub mod observations;
@@ -1020,6 +1021,11 @@ fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
         let instance = Value::Object(args.clone());
         if let Some(e) = v.iter_errors(&instance).next() {
             if v2 {
+                if spec.name == change::SPEC.name
+                    && let Some(detail) = health_log::schema_error(args, e.instance_path().as_str())
+                {
+                    return Err(detail.into());
+                }
                 return Err(v2_schema_error(v, &instance)
                     .unwrap_or_else(v2_contract::bad_input)
                     .into());

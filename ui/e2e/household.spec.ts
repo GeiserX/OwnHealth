@@ -243,3 +243,46 @@ test('on a phone an errored row reads as a sentence, not one letter per line, in
 	const [scroll, client] = await section(page).evaluate((el) => [el.scrollWidth, el.clientWidth]);
 	expect(scroll).toBeLessThanOrEqual(client);
 });
+
+test('the empty Wearables page offers each person the ways in their role allows', async ({ page, browser, baseURL }) => {
+	// Other tests import readings into Alex's profile. Keep the real grants and return an empty summary.
+	async function openEmptyWearables(p: Page) {
+		const summary = '**/api/profiles/alex/wearables/summary*';
+		await p.route(summary, async (route) => {
+			const response = await route.fetch();
+			await route.fulfill({ response, json: { ...(await response.json()), metrics: [], devices: [] } });
+		});
+		const [response] = await Promise.all([p.waitForResponse(summary), p.goto('/wearables?lang=en')]);
+		expect(response.ok()).toBe(true);
+		const empty = p.locator('.empty').filter({ hasText: 'No device data for this profile yet.' });
+		await expect(empty).toBeVisible();
+		return empty;
+	}
+
+	const manager = await openEmptyWearables(page);
+	await expect(manager.getByRole('link', { name: 'Upload an export' })).toHaveAttribute('href', '/import-review');
+	await expect(manager.getByRole('link', { name: 'Phone push or Nightscout' })).toHaveAttribute('href', '/inbox');
+	await expect(manager.getByRole('link', { name: 'Connect through Open Wearables' })).toHaveAttribute('href', '/connections/wearables');
+
+	// A caregiver imports files (the upload endpoint takes the import role) but manages no inbox or connection.
+	const carer = await invited(browser, baseURL!, [{ profile: 'alex', role: 'caregiver', categories: ['read:summary', 'read:wearables'] }]);
+	try {
+		const caregiver = await openEmptyWearables(await carer.newPage());
+		await expect(caregiver.getByRole('link', { name: 'Upload an export' })).toHaveAttribute('href', '/import-review');
+		await expect(caregiver.getByRole('link')).toHaveCount(1);
+		await expect(caregiver).toContainText("Phone push, Nightscout and device connections are set up by someone who manages Alex Rivera's profile.");
+		await expect(caregiver).not.toContainText('Only someone who manages');
+	} finally {
+		await carer.close();
+	}
+
+	const pat = await invited(browser, baseURL!, [{ profile: 'alex', role: 'viewer', categories: ['read:summary', 'read:wearables'] }]);
+	try {
+		const viewer = await openEmptyWearables(await pat.newPage());
+		await expect(viewer).toContainText("Your access to Alex Rivera's profile is read-only, so you cannot add device data.");
+		await expect(viewer).not.toContainText('Upload an export');
+		await expect(viewer.getByRole('link')).toHaveCount(0);
+	} finally {
+		await pat.close();
+	}
+});
