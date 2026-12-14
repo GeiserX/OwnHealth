@@ -1226,6 +1226,36 @@ async fn a_household_alias_keeps_its_unit_and_specimen() -> R {
     Ok(())
 }
 
+/// The query's language picks between household aliases that tie on everything else; aliases that
+/// still tie after it name no group.
+#[tokio::test]
+async fn the_query_language_breaks_an_alias_tie() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let in_lang = |lang, group| AliasIn {
+        lang,
+        ..alias(f.household_id, "Synth LGX", group, None)
+    };
+    add_alias(&mut tx, &in_lang(Some("en"), "glucose")).await?;
+    add_alias(&mut tx, &in_lang(Some("es"), "total_protein")).await?;
+    let query = |lang| ResolveQuery {
+        lang,
+        unit: Some("mg/dL"),
+        household_id: Some(f.household_id),
+        ..Default::default()
+    };
+    let en = resolve_analyte(Some(&mut tx), "Synth LGX", &query("en")).await?;
+    assert_eq!(en.alias_group, "glucose");
+    let es = resolve_analyte(Some(&mut tx), "Synth LGX", &query("es")).await?;
+    assert_eq!(es.alias_group, "total_protein");
+    // an alias with no language fits every query: it ties with the English one
+    add_alias(&mut tx, &in_lang(None, "albumin")).await?;
+    let en = resolve_analyte(Some(&mut tx), "Synth LGX", &query("en")).await?;
+    assert!(en.candidates.is_empty(), "{:?}", en.candidates);
+    Ok(())
+}
+
 /// core-data-23: an alias saved for one profile resolves only for that profile; a shared one
 /// resolves for every profile of the household.
 #[tokio::test]

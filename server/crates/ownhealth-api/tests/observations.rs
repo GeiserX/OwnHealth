@@ -1648,3 +1648,23 @@ async fn an_alias_stays_inside_the_reviewers_remit() -> R {
     assert_eq!(group_of(&sam), "glucose", "{sam}");
     Ok(())
 }
+
+/// A trend code names no unit or specimen, so an alias saved with one still finds its group there;
+/// two such aliases naming different groups still find none.
+#[tokio::test]
+async fn a_trend_code_finds_an_alias_saved_with_a_unit() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/trend?code=Synth%20TRX&window=all";
+    let body = json!({"profile": "alex", "alias": "Synth TRX", "alias_group": "ldl_c", "lang": "es", "unit": "mg/dL"});
+    let (s, r) = post(&a, "alex", "/aliases", body).await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (s, trend) = get(&a, "alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["alias_group"], json!("ldl_c"), "{trend}");
+    let body = json!({"profile": "alex", "alias": "Synth TRX", "alias_group": "hdl_c", "lang": "es", "unit": "mmol/L"});
+    let (s, r) = post(&a, "alex", "/aliases", body).await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (s, trend) = get(&a, "alex", uri).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{trend}");
+    Ok(())
+}

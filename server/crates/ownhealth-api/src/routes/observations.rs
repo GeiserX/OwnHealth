@@ -333,6 +333,7 @@ async fn query_groups(
             lang: "es",
             household_id: Some(household_id),
             profile_id: Some(profile_id),
+            lookup: true,
             ..Default::default()
         },
     )
@@ -494,6 +495,7 @@ async fn group_for_code(
             lang: "es",
             household_id: Some(household_id),
             profile_id: Some(profile_id),
+            lookup: true,
             ..Default::default()
         },
     )

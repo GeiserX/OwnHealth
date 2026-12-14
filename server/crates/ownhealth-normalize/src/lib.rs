@@ -156,6 +156,9 @@ pub struct ResolveQuery<'a> {
     pub profile_id: Option<Uuid>,
     /// Negativo, trazas: picks the group's ordinal code.
     pub text_result: bool,
+    /// A name lookup (search, trend code), not a measured row: an alias saved for a unit or a
+    /// specimen still applies when the lookup states none.
+    pub lookup: bool,
 }
 
 /// One printed row to normalize (`normalize_row` keyword arguments).
@@ -328,6 +331,7 @@ pub async fn resolve_analyte(
         household_id: q.household_id,
         profile_id: q.profile_id,
         text_result: q.text_result,
+        lookup: q.lookup,
     };
     let (cands, refused, folded) = resolve::resolve(conn, printed_name, &query).await?;
     if refused {
@@ -532,6 +536,7 @@ async fn derive_measurement(
             household_id: x.household_id,
             profile_id: x.profile_id,
             text_result,
+            lookup: false,
         },
     )
     .await?;
