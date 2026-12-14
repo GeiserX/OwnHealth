@@ -18,6 +18,15 @@
     ]
   },
   {
+    "name": "cancel_import",
+    "any": [
+      "read:records"
+    ],
+    "all": [
+      "write:propose"
+    ]
+  },
+  {
     "name": "check_drug",
     "any": [
       "read:genome",
@@ -90,9 +99,7 @@
     "name": "get_timeline",
     "any": [
       "read:labs",
-      "read:vitals",
-      "read:records",
-      "read:wearables"
+      "read:records"
     ],
     "all": []
   },
