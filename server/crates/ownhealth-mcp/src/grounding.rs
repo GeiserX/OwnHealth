@@ -1,10 +1,11 @@
 //! Grounding for `propose` (ingestion.md 7.2, ROADMAP v0.2): a proposed value counts only where the
-//! agent says it is. The analyte's own cell must show its name words before the value,
-//! and, when the agent gives a `bbox`, also inside that box (`ownhealth_ocr::grounding`). A box never
-//! replaces the name: the same number printed under another analyte grounds nothing, however large
-//! the box, and neither does the right row outside the claimed box. A cell runs from a name to the
-//! next name printed after a value (`Glucosa <0,5 mg/dL Creatinina 0,5 mg/dL` holds two), so nothing
-//! in a neighbour's cell names or grounds.
+//! agent says it is. The analyte's own cell starts at the matched proposed name sequence on the
+//! line and ends at the next analyte's name after a value (`Glucosa <0,5 mg/dL Creatinina 0,5 mg/dL`
+//! holds two), and, when the agent gives a `bbox`, also inside that box (`ownhealth_ocr::grounding`).
+//! A box never replaces the name: the same number printed under another analyte grounds nothing,
+//! however large the box, and neither does the right row outside the claimed box. Numbers inside the
+//! matched name span (`25` in `Vitamin 25 OH D`, `A1c` in `Hb A1c`) belong to the name, never the
+//! value.
 
 use ownhealth_ingest_pdf::Word;
 use ownhealth_ingest_pdf::classify::fold;
@@ -35,11 +36,13 @@ pub fn ground_row(
         .map(|l| l.bbox)
 }
 
-/// Locating a number is not verifying a result: this finds where `value` is printed in a cell that
-/// names the analyte (inside `near` when a box is claimed), then checks that the cell reads as
-/// proposed. Every word of the proposed name is in the cell before the value, the comparator is the
-/// same, and a unit printed beside the value is the proposed one. The best location wins: one that
-/// reads as proposed, then the one sharing the most name words.
+/// Locating a number is not verifying a result: this finds where `value` is printed in the cell
+/// right after the matched proposed name sequence (inside `near` when a box is claimed), then
+/// checks that the cell reads as proposed. The comparator must match, and a unit printed beside the
+/// value must be the proposed one. When the proposed name does not appear as a sequence on a line,
+/// a partial name word before the value still keeps the location with a `name` mismatch for manual
+/// comparison. The best location wins: one that reads as proposed, then the one sharing the most
+/// name words.
 pub fn locate_row(
     words: &[Word],
     name: &str,
@@ -47,97 +50,173 @@ pub fn locate_row(
     unit: Option<&str>,
     near: Option<[f64; 4]>,
 ) -> Option<Located> {
-    let want = name_tokens(name);
-    let named = |w: &&Word| w.hidden.is_none() && tokens(&w.text).iter().any(|t| want.contains(t));
+    let want_seq = tokens(name);
+    if want_seq.is_empty() {
+        return None;
+    }
+    let want_partial = name_tokens(name);
     let mut best: Option<(Located, usize)> = None;
-    for anchor in words.iter().filter(named) {
-        // the rest of the anchor's cell, to its right
-        let cell = cell(words, anchor);
-        let mut rest = [anchor.bbox[2], anchor.bbox[1], cell[1], anchor.bbox[3]];
-        if let Some(b) = near {
-            // and inside the claimed box (`ground` pads it, so a box a little off still counts)
-            rest = [
-                rest[0].max(b[0]),
-                rest[1].max(b[1]),
-                rest[2].min(b[2]),
-                rest[3].min(b[3]),
-            ];
+    let mut record = |located: Located, matched: usize| {
+        let better = best.is_none_or(|(l, s)| (located.mismatch.is_none(), matched) > (l.mismatch.is_none(), s));
+        if better {
+            best = Some((located, matched));
         }
-        // every place the value is printed in the cell: a first one that reads otherwise (`<0,5`
-        // before `0,5`) must not hide a later one that reads as proposed
-        for hit in occurrences(words, value, unit, Some(rest)) {
-            let names: Vec<&Word> = words
-                .iter()
-                .filter(named)
-                .filter(|w| same_line(&w.bbox, &hit) && w.bbox[0] >= cell[0] && w.bbox[2] <= hit[0])
-                .collect();
-            let mut seen: Vec<String> = names
-                .iter()
-                .flat_map(|w| tokens(&w.text))
-                .filter(|t| want.contains(t))
-                .collect();
-            seen.sort();
-            seen.dedup();
-            let mismatch = if seen.len() < unique(&want) {
-                Some("name")
-            } else {
-                reads_as_proposed(words, cell, &hit, value, unit)
-            };
-            let b = names.iter().fold(hit, |b, w| {
-                [
-                    b[0].min(w.bbox[0]),
-                    b[1].min(w.bbox[1]),
-                    b[2].max(w.bbox[2]),
-                    b[3].max(w.bbox[3]),
-                ]
-            });
-            let better = best.is_none_or(|(l, s)| (mismatch.is_none(), seen.len()) > (l.mismatch.is_none(), s));
-            if better {
-                best = Some((Located { bbox: b, mismatch }, seen.len()));
+    };
+
+    for line in lines(words) {
+        let spans = name_spans(&line, &want_seq);
+        if !spans.is_empty() {
+            for (name_start, name_end) in spans {
+                let end = cell_end(&line, name_end);
+                let value_slice = &line[name_end..end];
+                let value_words: Vec<Word> = value_slice.iter().map(|w| (*w).clone()).collect();
+                // every place the value is printed in the cell: a first one that reads otherwise
+                // (`<0,5` before `0,5`) must not hide a later one that reads as proposed
+                for hit in occurrences(&value_words, value, unit, near) {
+                    let mismatch = reads_as_proposed(value_slice, &hit, value, unit);
+                    let bbox = union_words(&line[name_start..name_end], hit);
+                    record(Located { bbox, mismatch }, want_seq.len());
+                }
+            }
+            continue;
+        }
+
+        // The proposed name was not found as a sequence on this line: if a name word appears
+        // before the value in its cell, report a `name` mismatch with its location.
+        for (i, w) in line.iter().enumerate() {
+            if !tokens(&w.text).iter().any(|t| want_partial.contains(t)) {
+                continue;
+            }
+            let end = cell_end(&line, i + 1);
+            let value_slice = &line[i + 1..end];
+            let value_words: Vec<Word> = value_slice.iter().map(|w| (*w).clone()).collect();
+            for hit in occurrences(&value_words, value, unit, near) {
+                let start = partial_cell_start(&line, i);
+                let names: Vec<&Word> = line[start..=i]
+                    .iter()
+                    .copied()
+                    .filter(|w| tokens(&w.text).iter().any(|t| want_partial.contains(t)))
+                    .collect();
+                let mut seen: Vec<String> = names
+                    .iter()
+                    .flat_map(|w| tokens(&w.text))
+                    .filter(|t| want_partial.contains(t))
+                    .collect();
+                seen.sort();
+                seen.dedup();
+                let bbox = union_words(&names, hit);
+                record(
+                    Located {
+                        bbox,
+                        mismatch: Some("name"),
+                    },
+                    seen.len(),
+                );
             }
         }
     }
     best.map(|(l, _)| l)
 }
 
-/// The left and right edge of the cell that holds `anchor` on its line. A row can print several
-/// analytes; a new cell starts at a label word printed after a value of the current one. A label word
-/// starts with a letter and reads as no unit, flag or range (`Creatinina`, `HbA1c`); a value starts
-/// with a digit or reads as a range or bound (`92`, `<0,5`, `92H`).
-fn cell(words: &[Word], anchor: &Word) -> [f64; 2] {
-    let mut line: Vec<&Word> = words
-        .iter()
-        .filter(|w| w.hidden.is_none() && same_line(&w.bbox, &anchor.bbox))
-        .collect();
-    line.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
-    let read: Vec<Printed<'_>> = line.iter().map(|w| classify(w.text.trim())).collect();
-    let mut edges = [f64::NEG_INFINITY, f64::INFINITY];
-    let (mut labelled, mut valued) = (false, false);
-    for (i, w) in line.iter().enumerate() {
+/// Every occurrence of `want` as a contiguous, word-boundary-aligned token sequence on `line`,
+/// returned as half-open word index spans `name_start..name_end`.
+fn name_spans(line: &[&Word], want: &[String]) -> Vec<(usize, usize)> {
+    if want.is_empty() {
+        return Vec::new();
+    }
+    let mut toks: Vec<(String, usize)> = Vec::new();
+    for (word_idx, w) in line.iter().enumerate() {
+        for t in tokens(&w.text) {
+            toks.push((t, word_idx));
+        }
+    }
+    if toks.len() < want.len() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    for start in 0..=toks.len() - want.len() {
+        let end = start + want.len();
+        let starts_word = start == 0 || toks[start - 1].1 != toks[start].1;
+        let ends_word = end == toks.len() || toks[end - 1].1 != toks[end].1;
+        if starts_word && ends_word && toks[start..end].iter().zip(want).all(|((t, _), w)| t == w) {
+            spans.push((toks[start].1, toks[end - 1].1 + 1));
+        }
+    }
+    spans
+}
+
+/// Whether `line[i]` is a label word that can start a new analyte: starts with a letter, reads as
+/// no unit, flag or range, and is not joined to a unit by a slash (`x10^3 / µL`).
+fn is_label(line: &[&Word], read: &[Printed<'_>], i: usize) -> bool {
+    let text = line[i].text.trim();
+    text.starts_with(char::is_alphabetic)
+        && matches!(read[i], Printed::Other(_))
+        && !matches!(read.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/'))
+        && !(i > 0 && matches!(read.get(i - 1), Some(Printed::Unit(u)) if u.ends_with('/')))
+}
+
+/// Index where the cell whose matched name ends at `name_end` stops: the first label word printed
+/// after a value of this analyte, or the end of the line.
+fn cell_end(line: &[&Word], name_end: usize) -> usize {
+    let tail = &line[name_end..];
+    let read: Vec<Printed<'_>> = tail.iter().map(|w| classify(w.text.trim())).collect();
+    let mut valued = false;
+    for (i, w) in tail.iter().enumerate() {
         let text = w.text.trim();
-        // other text joined to a unit by a slash (`x10^3 / µL`) is that unit, not a label
-        let label = text.starts_with(char::is_alphabetic)
-            && matches!(read[i], Printed::Other(_))
-            && !matches!(read.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/'));
+        if is_label(tail, &read, i) && valued {
+            return name_end + i;
+        }
+        valued |= read[i] == Printed::Range || text.starts_with(|c: char| c.is_ascii_digit());
+    }
+    line.len()
+}
+
+/// Start index of the cell that holds `anchor_idx` on `line`, used only for partial-name mismatch
+/// boxes when the full proposed name sequence is absent.
+fn partial_cell_start(line: &[&Word], anchor_idx: usize) -> usize {
+    let prefix = &line[..=anchor_idx];
+    let read: Vec<Printed<'_>> = prefix.iter().map(|w| classify(w.text.trim())).collect();
+    let (mut start, mut labelled, mut valued) = (0, false, false);
+    for (i, w) in prefix.iter().enumerate() {
+        let label = is_label(prefix, &read, i);
         if label && valued {
-            if w.bbox[0] > anchor.bbox[0] {
-                edges[1] = w.bbox[0];
-                break;
-            }
-            edges[0] = w.bbox[0];
+            start = i;
             valued = false;
         }
         labelled |= label;
-        valued |= labelled && (read[i] == Printed::Range || text.starts_with(|c: char| c.is_ascii_digit()));
+        valued |= labelled && (read[i] == Printed::Range || w.text.trim().starts_with(|c: char| c.is_ascii_digit()));
     }
-    edges
+    start
 }
 
-fn unique(tokens: &[String]) -> usize {
-    let mut t = tokens.to_vec();
-    t.sort();
-    t.dedup();
-    t.len()
+fn union_words(names: &[&Word], hit: [f64; 4]) -> [f64; 4] {
+    names.iter().fold(hit, |b, w| {
+        [
+            b[0].min(w.bbox[0]),
+            b[1].min(w.bbox[1]),
+            b[2].max(w.bbox[2]),
+            b[3].max(w.bbox[3]),
+        ]
+    })
+}
+
+/// Visible words grouped into lines (vertical overlap of at least half the smaller height), each
+/// sorted left to right.
+fn lines(words: &[Word]) -> Vec<Vec<&Word>> {
+    let mut sorted: Vec<&Word> = words.iter().filter(|w| w.hidden.is_none()).collect();
+    sorted.sort_by(|a, b| a.bbox[1].total_cmp(&b.bbox[1]));
+    let mut out: Vec<Vec<&Word>> = Vec::new();
+    for w in sorted {
+        let line = out.iter_mut().find(|l| l.iter().any(|o| same_line(&o.bbox, &w.bbox)));
+        match line {
+            Some(l) => l.push(w),
+            None => out.push(vec![w]),
+        }
+    }
+    for l in &mut out {
+        l.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+    }
+    out
 }
 
 /// The comparator a printed or proposed value starts with, spelled one way: the leading symbols read
@@ -148,23 +227,11 @@ fn comparator(text: &str) -> Option<&'static str> {
     ownhealth_core::titre::normalize_comparator(&t[..end])
 }
 
-/// Whether the words at `hit` read as `value` and `unit`: None when they do, else what differs. Only
-/// the words of `cell` are read.
-fn reads_as_proposed(
-    words: &[Word],
-    cell: [f64; 2],
-    hit: &[f64; 4],
-    value: &str,
-    unit: Option<&str>,
-) -> Option<&'static str> {
-    let mut line: Vec<&Word> = words
-        .iter()
-        .filter(|w| w.hidden.is_none() && same_line(&w.bbox, hit))
-        .filter(|w| w.bbox[0] >= cell[0] && w.bbox[0] < cell[1])
-        .collect();
-    line.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
-    let first = line.iter().position(|w| w.bbox[0] >= hit[0] - 0.01)?;
-    let printed = read_printed(&line, first, value.split_whitespace().count().max(1));
+/// Whether the words at `hit` read as `value` and `unit`: None when they do, else what differs.
+/// Only the words of the analyte's value cell (`cell_words`, sorted left to right) are read.
+fn reads_as_proposed(cell_words: &[&Word], hit: &[f64; 4], value: &str, unit: Option<&str>) -> Option<&'static str> {
+    let first = cell_words.iter().position(|w| w.bbox[0] >= hit[0] - 0.01)?;
+    let printed = read_printed(cell_words, first, value.split_whitespace().count().max(1));
     if printed.comparator != comparator(value) {
         return Some("comparator");
     }
@@ -638,6 +705,7 @@ mod tests {
         let at = locate_row(&two, "Glucosa", "0.5", Some("mg/dL"), None).expect("printed <0,5");
         assert_eq!(at.mismatch, Some("comparator"));
         assert_eq!(at.bbox[2], 352.0, "the place stays in Glucosa's cell");
+        assert_eq!(ground_row(&two, "Glucosa", "0.5", Some("mg/dL"), None), None);
         assert!(ground_row(&two, "Creatinina", "0.5", Some("mg/dL"), None).is_some());
         // a name word in the previous cell does not complete this cell's name
         let lipids = line(
@@ -668,6 +736,52 @@ mod tests {
             150.0,
         );
         assert!(ground_row(&a1c, "Hb A1c", "5.6", Some("10*3/uL"), None).is_some());
+        let a1c_pct = line(
+            &[
+                ("Hb", 56.0, 70.0),
+                ("A1c", 74.0, 90.0),
+                ("5,6", 300.0, 315.0),
+                ("%", 320.0, 328.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&a1c_pct, "Hb A1c", "5.6", Some("%"), None).is_some());
+        // standalone numbers inside a multi-word name stay part of the name, never a value
+        let vit_d = line(
+            &[
+                ("Vitamin", 56.0, 100.0),
+                ("25", 104.0, 118.0),
+                ("OH", 122.0, 140.0),
+                ("D", 144.0, 154.0),
+                ("32", 300.0, 312.0),
+                ("ng/mL", 320.0, 355.0),
+            ],
+            150.0,
+        );
+        assert!(
+            ground_row(&vit_d, "Vitamin 25 OH D", "32", Some("ng/mL"), None).is_some(),
+            "Vitamin 25 OH D 32 ng/mL should ground"
+        );
+        assert_eq!(
+            ground_row(&vit_d, "Vitamin 25 OH D", "25", Some("ng/mL"), None),
+            None,
+            "25 is part of the analyte name, never the measured value"
+        );
+        // repeated name on the same line: each occurrence is tried and the matching one wins
+        let repeated = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("<0,5", 110.0, 130.0),
+                ("mg/dL", 135.0, 165.0),
+                ("Glucosa", 200.0, 244.0),
+                ("0,5", 254.0, 270.0),
+                ("mg/dL", 275.0, 305.0),
+            ],
+            150.0,
+        );
+        let at = ground_row(&repeated, "Glucosa", "0.5", Some("mg/dL"), None).expect("second Glucosa");
+        assert_eq!(at[0], 200.0);
+        assert_eq!(at[2], 305.0);
     }
 
     #[test]
