@@ -29,4 +29,4 @@ Gadgetbridge writes 0 or 255 where a device measured nothing; OwnHealth drops th
 
 The readings appear on the profile's **Wearables** page.
 
-Gadgetbridge does not record the phone's time zone, so daily totals and resting heart rate from it fall on UTC days. In Madrid, steps taken between midnight and 01:00 (02:00 in summer) count to the day before.
+Most Gadgetbridge tables do not record the phone's time zone, so daily totals from them fall on UTC days. In Madrid, steps taken between midnight and 01:00 (02:00 in summer) count to the day before. Tables that record the phone's offset (resting heart rate and sleeping respiratory rate on Huami and Zepp bands) keep it, and those readings fall on their local day.

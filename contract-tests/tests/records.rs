@@ -324,7 +324,7 @@ async fn manual_observations_resolve_and_show_everywhere() -> anyhow::Result<()>
 
 #[tokio::test]
 #[ignore = "needs a running backend: contract-tests/run.sh rust"]
-async fn household_aliases_map_new_names() -> anyhow::Result<()> {
+async fn profile_aliases_map_new_names() -> anyhow::Result<()> {
     let c = Client::new()?;
     let p = c.new_relative().await?;
     let r = c
@@ -333,7 +333,7 @@ async fn household_aliases_map_new_names() -> anyhow::Result<()> {
         .expect(200)?;
     assert_shape("alias_added", &r.json)?;
     assert_eq!(r.json["alias_group"], "ldl_c");
-    // the alias re-derives every household profile, so the count depends on what other tests left
+    // the alias is for this profile only and re-derives just it
     assert!(r.json["rederived"].is_u64(), "{}", r.json);
     let r = c
         .post(

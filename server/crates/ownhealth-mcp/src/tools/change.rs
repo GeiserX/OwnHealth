@@ -24,6 +24,8 @@ pub struct ReviewContext<'a> {
     pub reviewer_permission: &'a Permission,
     pub proposal_id: Uuid,
     pub(super) locked_documents: &'a BTreeSet<Uuid>,
+    /// The documents the proposal named when it was made (a medication label's document).
+    pub(super) submitted_documents: &'a [Uuid],
 }
 
 pub type AuthorizeChange =
@@ -92,6 +94,9 @@ static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> 
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
     domains.insert("note", &super::notes::NOTE);
     domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);
+    for domain in super::health_log::DOMAINS {
+        domains.insert(domain.kind, *domain);
+    }
     RwLock::new(domains)
 });
 
@@ -141,10 +146,14 @@ fn input_schema() -> Value {
             "then": {"required": ["target", "reason"], "not": {"required": ["fields"]}}
         }),
     ]);
-    let add_required = super::care_plans::ADD_REQUIRED
+    let health_log = super::health_log::add_required();
+    let required = super::care_plans::ADD_REQUIRED
         .iter()
-        .chain(&super::notes::ADD_REQUIRED);
-    branches.extend(add_required.map(|(kind, required)| {
+        .chain(super::records::ADD_REQUIRED.iter())
+        .chain(&super::notes::ADD_REQUIRED)
+        .map(|(kind, required)| (*kind, required.to_vec()))
+        .chain(health_log);
+    branches.extend(required.map(|(kind, required)| {
         json!({
             "if": {"properties": {"record_kind": {"const": kind}, "op": {"const": "add"}}},
             "then": {"properties": {"fields": {"required": required}}}
@@ -198,7 +207,7 @@ from get_family_history view members; for a family_edge, from get_family_history
 record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a \
 repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it \
 in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off \
-a document page, notes and genome finding statuses go through propose.",
+a document page and notes go through propose. A genome finding status cannot be proposed.",
     input_schema,
     any_scope: &[
         "read:summary",
@@ -249,10 +258,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     use sha2::{Digest, Sha256};
 
     use crate::v2_contract as v2;
-    let request_id = call
-        .arg_str("request_id")
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(v2::bad_input)?;
+    let request_id = v2::uuid_arg(&call.args, "request_id")?;
     let profile_id = call.profile_id()?;
     let mut args = call.args.clone();
     args.shift_remove("request_id");
@@ -482,6 +488,32 @@ pub(crate) async fn review_record_sources_visible(
     let Some(access) = RecordSourceAccess::from_payload(payload)? else {
         return Ok(true);
     };
+    // A pending add has no parent row yet. Its pinned course can acquire a
+    // sensitive successor while it waits for review.
+    if !perm.may_read_sensitive("read:records")
+        && let Some(spec) = payload
+            .pointer("/draft/record_kind")
+            .and_then(Value::as_str)
+            .and_then(ownhealth_core::health_log::kind)
+    {
+        for (_, target) in spec.links() {
+            let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "select id from {} where profile_id = $1 and src_id = any($2)",
+                target.table
+            )))
+            .bind(perm.profile.id)
+            .bind(&access.sources)
+            .fetch_all(&mut *conn)
+            .await?;
+            if ownhealth_core::health_log::visible_links(conn, target, perm.profile.id, &ids, false)
+                .await?
+                .len()
+                != ids.len()
+            {
+                return Ok(false);
+            }
+        }
+    }
     Ok(crate::gate::hidden_record_sources(conn, perm, &access.sources)
         .await?
         .is_empty())
@@ -527,12 +559,14 @@ pub(super) async fn sources_require_sensitive_review(
 }
 
 /// A change made sensitive by a link or citation its proposer cannot see: a care plan's linked
-/// record, or a note's kept citations and appointment. Its proposer keeps the right to have it applied.
+/// record, a health-log entry's linked record, or a note's kept citations and appointment. Its
+/// proposer keeps the right to have it applied.
 fn hidden_link_recheck(change: &McpChange) -> bool {
-    matches!(
+    (matches!(
         change.draft.record_kind.as_str(),
         "appointment" | "supplement_plan" | "note"
-    ) && change.sensitive
+    ) || ownhealth_core::health_log::kind(&change.draft.record_kind).is_some())
+        && change.sensitive
         && !change.manage
 }
 
@@ -694,6 +728,7 @@ pub async fn accept_queued(
         reviewer_permission: &permission,
         proposal_id: item_id,
         locked_documents: &locked_documents,
+        submitted_documents: item.context_documents.as_deref().unwrap_or_default(),
     };
     let result = (domain.apply)(&mut *conn, &review_context, &change).await?;
     mark_mcp_change_accepted(&mut *conn, &item, user_id, &result.ids).await?;

@@ -32,6 +32,8 @@ const GET_ROUTES: &[&str] = &[
     "/documents/{document_id}/file",
     "/documents/{document_id}/pages/{page_no}/words",
     "/documents/{document_id}/pages/{page}",
+    "/documents/{id}/archive",
+    "/documents/{id}/facts",
     "/genome/carrier-couple",
     "/household",
     "/ics/{file}",
@@ -62,6 +64,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/directives",
     "/profiles/{p}/directives/{directive_id}",
     "/profiles/{p}/documents",
+    "/profiles/{p}/dose-events",
+    "/profiles/{p}/dose-events/{log_id}",
     "/profiles/{p}/drug-check",
     "/profiles/{p}/due",
     "/profiles/{p}/family",
@@ -127,6 +131,11 @@ fn emergency_use_sweep_covers_every_registered_get_route() {
         &pattern,
         &mut routes,
     );
+    // Health log kinds share one generic router: each adds its list and its record.
+    for spec in ownhealth_core::health_log::KINDS {
+        routes.insert(format!("/profiles/{{p}}/{}", spec.path));
+        routes.insert(format!("/profiles/{{p}}/{}/{{log_id}}", spec.path));
+    }
     assert_eq!(routes, GET_ROUTES.iter().map(|route| route.to_string()).collect());
 }
 
@@ -295,12 +304,29 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
     assert_eq!(cycle.status, 201, "{:?}", cycle.json);
     let entry_id = cycle.json["id"].as_str().expect("cycle entry id").to_string();
 
+    let dose = b
+        .alex
+        .post(
+            "/api/profiles/alex/dose-events",
+            &json!({
+                "medicine": "Synthetic sertraline",
+                "dose_state": "taken",
+                "occurred_at": "2026-11-20T08:00:00Z",
+                "sensitivity": ["mental_health"],
+            }),
+        )
+        .await?;
+    assert_eq!(dose.status, 201, "{:?}", dose.json);
+    let log_id = dose.json["id"].as_str().expect("dose id").to_string();
+
     let unavailable = Uuid::nil().to_string();
     let doc = doc.to_string();
     let item = item.to_string();
+    let document_path = format!("/documents/{doc}/");
     let mut paths = Vec::new();
     for &route in GET_ROUTES {
         let path = route
+            .replace("/documents/{id}/", &document_path)
             .replace("{p}", "alex")
             .replace("{document_id}", &doc)
             .replace("{doc}", &doc)
@@ -320,6 +346,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{note_id}", &note_id)
             .replace("{directive_id}", &directive_id)
             .replace("{entry_id}", &entry_id)
+            .replace("{log_id}", &log_id)
             .replace("{token_id}", &unavailable)
             .replace("{ticket}", "unavailable")
             .replace("{code}", "unavailable");
@@ -431,6 +458,8 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     assert!(changed.contains(&("read:records", "/profiles/{p}/supplement-plans/{plan_id}")));
     assert!(changed.contains(&("read:documents_text", "/profiles/{p}/documents")));
     assert!(changed.contains(&("read:wearables", "/jobs")));
+    assert!(changed.contains(&("read:labs", "/documents/{id}/facts")));
+    assert!(!changed.iter().any(|(_, route)| *route == "/documents/{id}/archive"));
     assert!(changed.contains(&("read:labs", "/jobs")));
     assert!(changed.contains(&("read:labs", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}")));

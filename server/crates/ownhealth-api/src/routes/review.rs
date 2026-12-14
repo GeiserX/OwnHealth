@@ -41,6 +41,8 @@ use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
 use crate::validate::{Errors, Params, body_str, json_object, param, pydantic_datetimes, uuid_path};
 
+pub const ARCHIVE_REVIEW_REQUIRED: &str = "Open the clinical archive preview to reconcile this row.";
+
 pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/review", get(list))
@@ -600,17 +602,62 @@ async fn accept(
             }
         }
     }
+    if review::archive_pdf(&item) {
+        return Err(Error::Review(ARCHIVE_REVIEW_REQUIRED.into()).into());
+    }
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_document)
-    let created = review::accept_with(
-        &mut tx,
+    let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
+    let mut apply = (*tx).begin().await?;
+    let accepted = review::accept_with(
+        &mut apply,
         &rt.blobs,
         item_id,
         principal.user_id.unwrap_or_default(),
         edits.as_ref(),
         locked_move.as_ref(),
     )
-    .await?;
+    .await;
+    let created = match accepted {
+        Ok(ids) => {
+            apply.commit().await?;
+            ids
+        }
+        // the profile's birth date changed while the export waited: nothing of the confirmation is
+        // kept, the item now names the current dates (under the profile lock still held), and the
+        // owner is asked again
+        Err(Error::Review(m))
+            if birth_date_hold && m == ownhealth_ingest_structured::apple_health::BIRTH_DATE_CHANGED =>
+        {
+            apply.rollback().await?;
+            ownhealth_ingest_structured::apple_health::refresh_birth_date_hold(&mut tx, &item).await?;
+            tx.commit().await?;
+            return Err(Error::Review(m).into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     audit(&mut tx, principal, &item, "review_accept").await?;
+    // the owner kept an export whose birth date is one day off the profile's: the audit names the pair
+    // this accept stored on the document, which is the pair the owner was shown. None when nothing was
+    // left to confirm (the profile meanwhile carries the export's date) or the export moved instead.
+    if birth_date_hold
+        && let Some(pair) = ownhealth_ingest_structured::apple_health::recorded_by(&mut tx, &item).await?
+    {
+        let mut e = review_audit(principal, "apple_health_birth_date_confirm");
+        e.profile_id = item.profile_id;
+        e.resource_type = Some("document".into());
+        e.resource_ids = Some(
+            item.document_id
+                .iter()
+                .map(Uuid::to_string)
+                .chain([item.id.to_string()])
+                .collect(),
+        );
+        e.args_summary = Some(format!(
+            "export birth date {}; profile birth date {}",
+            pair.export, pair.profile
+        ));
+        write_audit(&mut tx, &e).await?;
+    }
     tx.commit().await?;
     Ok(Json(
         json!({"id": item_id, "status": "accepted", "result_ids": created}),
@@ -799,8 +846,9 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     }
     let doc = changeable_document(&mut tx, principal, document_id, "review", "review on this profile").await?;
     let own = doc.perm.own_only();
+    // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
     let items = review::lock_bulk_candidates(&mut tx, document_id, profile_id, min_row_conf, |item| {
-        visible(item, &own)
+        visible(item, &own) && !review::archive_pdf(item)
     })
     .await?;
     let mut accepted = Vec::new();

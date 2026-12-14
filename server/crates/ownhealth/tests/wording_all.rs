@@ -30,6 +30,7 @@ const SLUGS: [&str; 4] = ["alex", "sam", "lucia", "carmen"];
 /// Every user-facing output we compute. One line per source.
 const SOURCES: &[(&str, Source)] = &[
     ("status", |s| Box::pin(status(s))),
+    ("clinical_archive", |_| Box::pin(async { archive_words() })),
     ("fitbit_takeout", |_| Box::pin(async { fitbit_takeout_words() })),
     ("dashboard", |s| Box::pin(dashboards(s))),
     ("check_drug", |s| Box::pin(drug_checks(s))),
@@ -97,6 +98,7 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async { dict_words("i2_transfer_") })
     }),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
+    ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
     ("project_support", |_| {
         Box::pin(async { dict_words("st_project_support") })
@@ -105,6 +107,13 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async {
             let mut words = dict_words("cp_")?;
             words.push(ownhealth_api::routes::care_plans::phrases());
+            Ok(words)
+        })
+    }),
+    ("health_log", |_| {
+        Box::pin(async {
+            let mut words = dict_words("hl_")?;
+            words.push(json!({"link_read_only": ownhealth_api::routes::health_log::LINK_READ_ONLY}));
             Ok(words)
         })
     }),
@@ -267,6 +276,40 @@ fn rust_message_sentences(code: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+fn archive_words() -> anyhow::Result<Vec<Value>> {
+    use ownhealth_api::routes::review::ARCHIVE_REVIEW_REQUIRED;
+    use ownhealth_core::documents::{
+        ARCHIVE_EXISTING_PDF, ARCHIVE_EXISTING_SIDECAR, ARCHIVE_FILE_UNAVAILABLE, ARCHIVE_INVALID_SIDECAR,
+        ARCHIVE_REMOVED_FHIR, ARCHIVE_SIDECAR_TOO_LARGE, ARCHIVE_UNSUPPORTED_FILE,
+    };
+    let mut words = dict_words("arc_")?;
+    // The archive route and the core archive module, whose sidecar refusals the upload route forwards.
+    for code in [
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ownhealth-api/src/routes/archive.rs"
+        )),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../ownhealth-core/src/archive.rs")),
+    ] {
+        words.extend(rust_message_sentences(code).into_iter().map(Value::String));
+    }
+    words.extend(
+        [
+            ARCHIVE_REVIEW_REQUIRED,
+            ARCHIVE_EXISTING_PDF,
+            ARCHIVE_EXISTING_SIDECAR,
+            ARCHIVE_SIDECAR_TOO_LARGE,
+            ARCHIVE_INVALID_SIDECAR,
+            ARCHIVE_UNSUPPORTED_FILE,
+            ARCHIVE_FILE_UNAVAILABLE,
+            ARCHIVE_REMOVED_FHIR,
+        ]
+        .into_iter()
+        .map(|message| json!(message)),
+    );
+    Ok(words)
 }
 
 fn session_report_words() -> anyhow::Result<Vec<Value>> {

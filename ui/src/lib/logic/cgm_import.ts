@@ -47,6 +47,10 @@ export function cgmLines(result: unknown): CgmLine[] | null {
 	const unknown = Array.isArray(details.unknown_columns) ? details.unknown_columns.filter((c): c is string => typeof c === 'string') : [];
 	if (unknown.length) lines.push({ key: 'i2_cgm_unknown_cols', n: unknown.length, vars: { cols: unknown.join(', ') } });
 	lines.push(zoneLine(details.timezone));
+	// dates that read two ways and nothing in the file to say which: the order used, to check
+	if (details.date_order_assumed === 'day_first' || details.date_order_assumed === 'month_first') {
+		lines.push({ key: 'i2_cgm_date_' + details.date_order_assumed });
+	}
 	// the same file read before in another zone: its readings were replaced, never stored twice
 	const replaced = num(details.replaced);
 	if (replaced > 0) {
@@ -103,4 +107,16 @@ export function tileIds(devices: TileDevice[]): Record<number, string> {
 	const out: Record<number, string> = {};
 	for (const d of devices) if ((count.get(label(d)) ?? 0) > 1 && d.device_id) out[d.source_id] = d.device_id;
 	return out;
+}
+
+/** What the CGM card shows for the time with readings: the percent, whole, and whether it is shown as
+ * "below" 70 %. A summary the server found under 70 % never rounds up to the 70 % it missed (69.99 % is
+ * "< 70 %", not "70 %"), so the figure and the "less than 70 %" note always agree. */
+export function wearShown(g: { wear_fraction: number; valid: boolean; invalid_reason?: string | null }): {
+	pct: number;
+	below: boolean;
+} {
+	const pct = Math.round(g.wear_fraction * 100);
+	if (!g.valid && g.invalid_reason === 'insufficient_wear' && pct >= 70) return { pct: 70, below: true };
+	return { pct, below: false };
 }

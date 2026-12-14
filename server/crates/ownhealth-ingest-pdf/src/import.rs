@@ -7,6 +7,7 @@ use std::sync::RwLock;
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
+use ownhealth_core::archive::PrintedTiming;
 use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
@@ -15,12 +16,12 @@ use ownhealth_core::dedup::{
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
-    CommitOptions, ObservationIn, confirm_observation, supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, supersede_observation_with_options,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
-    submit_candidate,
+    payload_precision, put_precision, submit_archive_candidate, submit_candidate,
 };
 use ownhealth_core::review_locks::DocumentState;
 use ownhealth_core::{Error, Result};
@@ -31,7 +32,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use crate::classify::{HouseholdMember, fold, identity_match_in_household, name_tokens};
+use crate::classify::{HouseholdMember, PrintedClock, fold, identity_match_in_household, name_tokens};
 use crate::extract::{Extraction, extract, extract_model};
 use crate::pages::page_phashes;
 use crate::tables::Row;
@@ -91,13 +92,15 @@ struct Doc {
     /// The locked original of an email PDF (`flags.encrypted`); its unlocked copy is the one read.
     encrypted: bool,
     reviewed_ingest: bool,
+    archive_source: bool,
 }
 
 async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
     let row = sqlx::query(
         "select id, household_id, profile_id, status, mime, blob_sha256, doc_type, created_at, \
          coalesce(flags->>'encrypted' = 'true', false) as encrypted, \
-         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest from document where id = $1",
+         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest, \
+         coalesce(flags->'archive_source' = 'true'::jsonb, false) as archive_source from document where id = $1",
     )
     .bind(document_id)
     .fetch_optional(conn)
@@ -114,6 +117,7 @@ async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Opti
             created_at: r.try_get("created_at")?,
             encrypted: r.try_get("encrypted")?,
             reviewed_ingest: r.try_get("reviewed_ingest")?,
+            archive_source: r.try_get("archive_source")?,
         })
     })
     .transpose()
@@ -436,8 +440,8 @@ async fn import_locked(
     let (effective_at, date_check) = effective_at(&ext, &profile);
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
-    // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart
-    let time_known = ext.cls.collected_at.is_some_and(|t| t.time() != chrono::NaiveTime::MIN);
+    let (effective_precision, timing) = printed_timing(&ext.cls);
+    let time_known = timing == PrintedTiming::Exact;
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 
@@ -461,6 +465,7 @@ async fn import_locked(
             printed_range: Some(row.text("ref_range")).filter(|s| !s.is_empty()),
             printed_flag: Some(row.text("flag")).filter(|s| !s.is_empty()),
             effective_at,
+            effective_precision,
             lang: locale,
             specimen: row.specimen.as_deref(),
             provider: provider.as_deref(),
@@ -588,10 +593,15 @@ async fn import_locked(
             cells: row.cells.as_dict(),
             row_conf,
             observation,
+            effective_precision,
             checks,
         };
-        if doc.reviewed_ingest {
-            let result = submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?;
+        if doc.reviewed_ingest || doc.archive_source {
+            let result = if doc.archive_source {
+                submit_archive_candidate(&mut *conn, run_id, &cand, identity, threshold, provisional, timing).await?
+            } else {
+                submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
+            };
             summary.queued += 1;
             for reason in &result.reasons {
                 bump(&mut summary, reason);
@@ -1182,24 +1192,28 @@ async fn amended_item(
     .validate()?;
     let mut reasons: BTreeSet<String> = failed_reasons(&cand.checks).into_iter().collect();
     reasons.insert("amended_value".into());
+    let mut payload = json!({
+        "observation": serde_json::to_value(&obs)?,
+        "src": serde_json::to_value(&src)?,
+        "checks": serde_json::to_value(&cand.checks)?,
+        "cells": cand.cells,
+        "page_no": cand.page_no,
+        "bbox": cand.bbox,
+        "old_observation_id": old.id.to_string(),
+        "old_printed_value": old.printed_value,
+        "old_document_id": old.document_id.map(|d| d.to_string()),
+        "provisional": provisional,
+    });
+    if let Value::Object(m) = &mut payload {
+        put_precision(m, cand.effective_precision);
+    }
     create_item(
         conn,
         &ReviewItemIn {
             kind: "amended_report".into(),
             household_id: Some(doc.household_id),
             profile_id: doc.profile_id,
-            payload: json!({
-                "observation": serde_json::to_value(&obs)?,
-                "src": serde_json::to_value(&src)?,
-                "checks": serde_json::to_value(&cand.checks)?,
-                "cells": cand.cells,
-                "page_no": cand.page_no,
-                "bbox": cand.bbox,
-                "old_observation_id": old.id.to_string(),
-                "old_printed_value": old.printed_value,
-                "old_document_id": old.document_id.map(|d| d.to_string()),
-                "provisional": provisional,
-            }),
+            payload,
             reasons: reasons.into_iter().collect(),
             document_id: Some(doc.id),
             candidate_row_id: Some(row_id),
@@ -1255,6 +1269,7 @@ pub(crate) async fn accept_amended(
         &CommitOptions {
             status,
             reviewed_by: Some(user_id),
+            effective_precision: payload_precision(p)?,
             ..CommitOptions::new("person")
         },
     )
@@ -1286,6 +1301,13 @@ pub(crate) async fn accept_identity(
         .document_id
         .ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
     let locked = locked.ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
+    // an Apple Health export held for a birth date one day off: kept on its profile, the owner
+    // confirms the two dates they were shown, and its import runs again
+    if ownhealth_ingest_structured::apple_health::holds_birth_date(item) && Some(target) == item.profile_id {
+        use ownhealth_ingest_structured::apple_health::{BirthDates, confirm_birth_date};
+        confirm_birth_date(conn, item, user_id, BirthDates::seen(edits)?).await?;
+        return Ok(Vec::new());
+    }
     assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id)).await?;
     Ok(Vec::new())
 }
@@ -1522,6 +1544,20 @@ fn row_checks(row: &Row, page: &PageModel, uncertain_visibility: bool) -> Vec<Ch
         });
     }
     checks
+}
+
+/// The one rule for how much of a reading's collection time the report states. A collection date
+/// printed without a clock reads as midnight: level 3 cannot tell two draws apart. A printed 00:00 is
+/// a time. A clock in another zone keeps its date only. With no collection date the fallback date
+/// states no timing, and with no date at all the reading is undated: its date would be invented.
+fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision, PrintedTiming) {
+    match (cls.collected_at, cls.collected_clock) {
+        (None, _) if cls.reported_at.is_none() => (EffectivePrecision::Unspecified, PrintedTiming::Undated),
+        (None, _) => (EffectivePrecision::Unspecified, PrintedTiming::Date),
+        (Some(_), PrintedClock::Utc) => (EffectivePrecision::Exact, PrintedTiming::Exact),
+        (Some(_), PrintedClock::OtherZone) => (EffectivePrecision::Date, PrintedTiming::ClockDropped),
+        (Some(_), PrintedClock::None) => (EffectivePrecision::Date, PrintedTiming::Date),
+    }
 }
 
 fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check) {

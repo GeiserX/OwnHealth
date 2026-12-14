@@ -341,6 +341,7 @@ pub async fn list_appointments(call: &mut Call<'_>) -> ToolResult<Answer> {
     let limit = v2::collection_limit(&call.args);
     let more = records.len() > limit;
     records.truncate(limit);
+    super::records::add_corroborating(call, &perm, &mut records, &backing).await?;
     let audit = records
         .iter()
         .filter_map(|row| {
@@ -515,6 +516,7 @@ pub async fn list_supplement_plans(call: &mut Call<'_>) -> ToolResult<Answer> {
     let limit = v2::collection_limit(&call.args);
     let more = records.len() > limit;
     records.truncate(limit);
+    super::records::add_corroborating(call, &perm, &mut records, &backing).await?;
     let audit = records
         .iter()
         .filter_map(|row| {
@@ -559,6 +561,7 @@ pub static APPOINTMENT: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                     next_fields: None,
                     required_documents: Vec::new(),
+                    replaces_note: None,
                 },
                 sources: candidate.sources,
             })
@@ -952,6 +955,7 @@ pub static SUPPLEMENT_PLAN: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                     next_fields: None,
                     required_documents: Vec::new(),
+                    replaces_note: None,
                 },
                 sources: candidate.sources,
             })

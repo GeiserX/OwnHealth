@@ -102,7 +102,7 @@ const AUDITED: &[(&str, &str)] = &[
     // Rederivation locks the observations it rewrites (`of o`); the document is read for its language.
     (
         "ownhealth-normalize/src/store.rs",
-        "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, p.sex_at_birth, p.birth_date, s.kind as src_kind, o.effective_at::date as effective_date from observation o join profile p on p.id = o.profile_id left join src s on s.id = o.src_id left join document d on d.id = o.document_id where o.status = 'current' and o.superseded_at is null and o.category = 'laboratory' and ($1::uuid is null or o.profile_id = $1) and ($2::timestamptz is null or o.effective_at >= $2) order by o.profile_id, o.effective_at, o.id for update of o",
+        "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, p.sex_at_birth, p.birth_date, s.kind as src_kind from observation o join profile p on p.id = o.profile_id left join src s on s.id = o.src_id left join document d on d.id = o.document_id where o.status = 'current' and o.superseded_at is null and o.category = 'laboratory' and ($1::uuid is null or o.profile_id = $1) and ($2::timestamptz is null or o.effective_at >= $2) order by o.profile_id, o.effective_at, o.id for update of o",
     ),
     // Partition maintenance locks the wearable sample tables (`partition::TABLE`, `AHEAD` and their
     // partitions) and no row of the order.
@@ -168,11 +168,6 @@ const AUDITED: &[(&str, &str)] = &[
     (
         "ownhealth-core/src/quarantine.rs",
         "select {cols} from quarantine_item where id = $1 for update",
-    ),
-    // Not a `format!` string: `'{}'` is SQL's empty array. A journal note row, none of the review order.
-    (
-        "ownhealth-mcp/src/tools/records/changes.rs",
-        "select id, src_id, sensitivity <> '{}' from note where profile_id = $1 and attach_to = $2 and status = 'current' and kind = 'journal' for share",
     ),
 ];
 
