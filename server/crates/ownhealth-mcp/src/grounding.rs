@@ -6,7 +6,7 @@
 
 use ownhealth_ingest_pdf::Word;
 use ownhealth_ingest_pdf::classify::fold;
-use ownhealth_ocr::grounding::{Grounding, ground};
+use ownhealth_ocr::grounding::occurrences;
 
 /// Where a proposed value sits on the page, and whether the row there reads as proposed.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,37 +60,38 @@ pub fn locate_row(
                 rest[3].min(b[3]),
             ];
         }
-        let Some(hit) = bbox_of(ground(words, value, unit, Some(rest))) else {
-            continue;
-        };
-        let names: Vec<&Word> = words
-            .iter()
-            .filter(named)
-            .filter(|w| same_line(&w.bbox, &hit) && w.bbox[2] <= hit[0])
-            .collect();
-        let mut seen: Vec<String> = names
-            .iter()
-            .flat_map(|w| tokens(&w.text))
-            .filter(|t| want.contains(t))
-            .collect();
-        seen.sort();
-        seen.dedup();
-        let mismatch = if seen.len() < unique(&want) {
-            Some("name")
-        } else {
-            reads_as_proposed(words, &hit, value, unit)
-        };
-        let b = names.iter().fold(hit, |b, w| {
-            [
-                b[0].min(w.bbox[0]),
-                b[1].min(w.bbox[1]),
-                b[2].max(w.bbox[2]),
-                b[3].max(w.bbox[3]),
-            ]
-        });
-        let better = best.is_none_or(|(l, s)| (mismatch.is_none(), seen.len()) > (l.mismatch.is_none(), s));
-        if better {
-            best = Some((Located { bbox: b, mismatch }, seen.len()));
+        // every place the value is printed there: a first one that reads otherwise (`<0,5` before
+        // `0,5`) must not hide a later one that reads as proposed
+        for hit in occurrences(words, value, unit, Some(rest)) {
+            let names: Vec<&Word> = words
+                .iter()
+                .filter(named)
+                .filter(|w| same_line(&w.bbox, &hit) && w.bbox[2] <= hit[0])
+                .collect();
+            let mut seen: Vec<String> = names
+                .iter()
+                .flat_map(|w| tokens(&w.text))
+                .filter(|t| want.contains(t))
+                .collect();
+            seen.sort();
+            seen.dedup();
+            let mismatch = if seen.len() < unique(&want) {
+                Some("name")
+            } else {
+                reads_as_proposed(words, &hit, value, unit)
+            };
+            let b = names.iter().fold(hit, |b, w| {
+                [
+                    b[0].min(w.bbox[0]),
+                    b[1].min(w.bbox[1]),
+                    b[2].max(w.bbox[2]),
+                    b[3].max(w.bbox[3]),
+                ]
+            });
+            let better = best.is_none_or(|(l, s)| (mismatch.is_none(), seen.len()) > (l.mismatch.is_none(), s));
+            if better {
+                best = Some((Located { bbox: b, mismatch }, seen.len()));
+            }
         }
     }
     best.map(|(l, _)| l)
@@ -119,83 +120,129 @@ fn reads_as_proposed(words: &[Word], hit: &[f64; 4], value: &str, unit: Option<&
         .collect();
     line.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
     let first = line.iter().position(|w| w.bbox[0] >= hit[0] - 0.01)?;
-    let printed = line[first];
-    // a comparator printed apart (`< 0,5`) sits just left of the value
-    let before = first
-        .checked_sub(1)
-        .map(|i| line[i])
-        .filter(|w| comparator(&w.text).is_some_and(|_| w.text.trim().chars().all(|c| "<>=≤≥".contains(c))));
-    let shown = before
-        .and_then(|w| comparator(&w.text))
-        .or_else(|| comparator(&printed.text));
-    if shown != comparator(value) {
+    let printed = read_printed(&line, first, value.split_whitespace().count().max(1));
+    if printed.comparator != comparator(value) {
         return Some("comparator");
     }
     let unit = unit.map(str::trim).filter(|u| !u.is_empty())?;
-    let n = value.split_whitespace().count().max(1);
-    // Include the suffix of a numeric value (92H, 92g) in the same scan as separate words.
-    let glued = printed.text.trim_start_matches(|c: char| "<>=≤≥+-~ ".contains(c));
+    let shown = units_shown(&printed.after);
+    (!shown.is_empty() && !shown.iter().any(|s| same_unit(s, unit))).then_some("unit")
+}
+
+/// A printed value as the page shows it: the comparator before it (printed apart or glued) and
+/// every word after it, each read once.
+struct PrintedRow<'a> {
+    comparator: Option<&'static str>,
+    after: Vec<Printed<'a>>,
+}
+
+/// What one word printed after a value is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Printed<'a> {
+    /// A bound, a comparator or a dash of the reference range: `70-100`, `<100`, `70`, `–`.
+    Range,
+    /// A printed flag: `H`, `*`, `↑`.
+    Flag,
+    /// `L`: a low flag or litre. The proposed unit decides.
+    FlagOrLitre,
+    /// A unit or a piece of one: `mg/dL`, `mg`, `/`, `/µL`, `%`.
+    Unit(&'a str),
+    Other(&'a str),
+}
+
+/// Read the words of a line from the value at `line[first]` (`n` words long) on.
+fn read_printed<'a>(line: &[&'a Word], first: usize, n: usize) -> PrintedRow<'a> {
+    let printed = line[first].text.as_str();
+    // a comparator printed apart (`< 0,5`) sits just left of the value
+    let apart = first
+        .checked_sub(1)
+        .map(|i| line[i].text.trim())
+        .filter(|t| !t.is_empty() && t.chars().all(|c| "<>=≤≥".contains(c)))
+        .and_then(comparator);
+    // a numeric value may carry a suffix (92H, 92g) in the same word
+    let glued = printed.trim().trim_start_matches(|c: char| "<>=≤≥+-~ ".contains(c));
     let suffix = glued.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
-    let tokens: Vec<&str> = std::iter::once(suffix)
+    let after = std::iter::once(suffix)
         .filter(|s| !s.is_empty() && s.len() < glued.len())
         .chain(line.iter().skip(first + n).map(|w| w.text.trim()))
+        .filter(|t| !t.is_empty())
+        .map(classify)
         .collect();
-    printed_unit_mismatch(&tokens, unit)
-}
-
-/// Whether the words printed after a value show another unit than `unit`: None when they show it
-/// or show none. OCR keeps the words a lab spaced apart (`mg / dL`), so a unit is put back together
-/// first: a `/` joins the words on both sides of it. A range or a flag is no unit part, so a
-/// per-volume unit printed after one (`4000-10000 /µL`, `H /µL`) stands alone. `L` stays
-/// joinable: it can be litre (`L / min`).
-fn printed_unit_mismatch(tokens: &[&str], unit: &str) -> Option<&'static str> {
-    let unit_part = |w: &str| w == "L" || !matches!(printed_token(w), PrintedToken::Range | PrintedToken::Flag);
-    let mut words: Vec<String> = Vec::new();
-    for token in tokens.iter().copied().filter(|t| !t.is_empty()) {
-        match words.last_mut() {
-            Some(last) if last.ends_with('/') || (token.starts_with('/') && unit_part(last)) => last.push_str(token),
-            _ => words.push(token.to_string()),
-        }
+    PrintedRow {
+        comparator: apart.or_else(|| comparator(printed)),
+        after,
     }
-    let mut candidate = None;
-    for token in words.iter().map(String::as_str) {
-        match printed_token(token) {
-            // L can mean low or litre. A following unit resolves it as a flag.
-            PrintedToken::Flag if token == "L" => candidate = Some(token),
-            PrintedToken::Flag | PrintedToken::Range => continue,
-            PrintedToken::Unit => {
-                candidate = Some(token);
-                break;
-            }
-            PrintedToken::Other => break,
-        }
-    }
-    candidate.filter(|shown| !same_unit(shown, unit)).map(|_| "unit")
 }
 
-enum PrintedToken {
-    Flag,
-    Range,
-    Unit,
-    Other,
-}
-
-fn printed_token(text: &str) -> PrintedToken {
+fn classify(text: &str) -> Printed<'_> {
     use ownhealth_normalize::text::{looks_like_range, printed_flag_code};
 
-    if looks_like_range(text)
+    if text == "L" {
+        Printed::FlagOrLitre
+    } else if looks_like_range(text)
         || comparator(text).is_some()
         || matches!(text, "-" | "–" | "—")
-        || (!text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',')))
+        || text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
     {
-        PrintedToken::Range
+        Printed::Range
     } else if !matches!(text, "h" | "l") && printed_flag_code(Some(text)).is_some() {
-        PrintedToken::Flag
+        Printed::Flag
     } else if ownhealth_normalize::to_ucum(text).is_some() || text.contains(['/', '%']) {
-        PrintedToken::Unit
+        Printed::Unit(text)
     } else {
-        PrintedToken::Other
+        Printed::Other(text)
     }
+}
+
+/// The units the words after a value can show: none, one, or two when an `L` may be a low flag or
+/// litre. Ranges and flags are skipped; the first unit ends the search, and so does other text.
+fn units_shown(after: &[Printed<'_>]) -> Vec<String> {
+    let mut shown = Vec::new();
+    for (i, word) in after.iter().enumerate() {
+        match word {
+            Printed::Range | Printed::Flag => {}
+            Printed::FlagOrLitre => {
+                // litre, unless another unit follows it; a low flag is read on by the loop
+                let (litre, next) = assemble(after, i);
+                if !matches!(after.get(next), Some(Printed::Unit(_) | Printed::FlagOrLitre)) {
+                    shown.push(litre);
+                }
+            }
+            Printed::Unit(_) => {
+                shown.push(assemble(after, i).0);
+                break;
+            }
+            // other text starts a unit only when a slash joins it to one (`x10^3 / µL`)
+            Printed::Other(_) if matches!(after.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/')) => {
+                shown.push(assemble(after, i).0);
+                break;
+            }
+            Printed::Other(_) => break,
+        }
+    }
+    shown
+}
+
+/// The unit that starts at `after[start]`, put back together: OCR keeps the words a lab spaced
+/// apart (`mg / dL`), and a `/` joins the unit words on both sides of it. A range or a flag is never
+/// part of a unit. Returns the unit and the index after it.
+fn assemble(after: &[Printed<'_>], start: usize) -> (String, usize) {
+    let text = |p: &Printed<'_>| match *p {
+        Printed::Unit(t) | Printed::Other(t) => Some(t.to_string()),
+        Printed::FlagOrLitre => Some("L".to_string()),
+        Printed::Range | Printed::Flag => None,
+    };
+    let mut unit = text(&after[start]).unwrap_or_default();
+    let mut next = start + 1;
+    while let Some(part) = after.get(next).and_then(|p| text(p).map(|t| (p, t))) {
+        let joins = unit.ends_with('/') || matches!(part.0, Printed::Unit(u) if u.starts_with('/'));
+        if !joins {
+            break;
+        }
+        unit.push_str(&part.1);
+        next += 1;
+    }
+    (unit, next)
 }
 
 /// Two spellings of one unit: the same UCUM code, or the same letters once folded.
@@ -210,13 +257,6 @@ fn same_unit(a: &str, b: &str) -> bool {
     match (ownhealth_normalize::to_ucum(a), ownhealth_normalize::to_ucum(b)) {
         (Some(x), Some(y)) => x == y,
         _ => fold_unit(a) == fold_unit(b),
-    }
-}
-
-fn bbox_of(g: Grounding) -> Option<[f64; 4]> {
-    match g {
-        Grounding::Grounded { bbox } => Some(bbox),
-        Grounding::Ungrounded | Grounding::UngroundedNoWordLayer => None,
     }
 }
 
@@ -468,6 +508,9 @@ mod tests {
             ("4000-10000 / µL", "/µL"),
             ("H /µL", "/µL"),
             ("H / µL 4000-10000", "/µL"),
+            ("L /µL", "/µL"),
+            ("L / µL", "/µL"),
+            ("L / µL 4000-10000", "/µL"),
         ] {
             assert_eq!(unit_mismatch(tail, proposed), None, "{tail} vs {proposed}");
         }
@@ -479,9 +522,32 @@ mod tests {
             ("L / min", "mL/min"),
             ("4000-10000 /µL", "/mL"),
             ("H /µL", "mg/dL"),
+            ("L /µL", "mL"),
+            ("L / µL", "mg/dL"),
         ] {
             assert_eq!(unit_mismatch(tail, wrong), Some("unit"), "{tail} vs {wrong}");
         }
+    }
+
+    #[test]
+    fn a_later_place_that_reads_as_proposed_wins() {
+        let twice = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("<0,5", 300.0, 318.0),
+                ("mg/dL", 322.0, 352.0),
+                ("0,5", 360.0, 375.0),
+                ("mg/dL", 380.0, 410.0),
+            ],
+            150.0,
+        );
+        let later = ground_row(&twice, "Glucosa", "0.5", Some("mg/dL"), None).expect("the printed 0,5");
+        assert_eq!(later[2], 410.0, "the box ends at the second unit");
+        let first = ground_row(&twice, "Glucosa", "<0,5", Some("mg/dL"), None).expect("the printed <0,5");
+        assert_eq!(first[2], 352.0, "the box ends at the first unit");
+        // no place reads as proposed: the mismatch is kept, with a place to compare
+        let other = locate_row(&twice, "Glucosa", "0.5", Some("mmol/L"), None).expect("located");
+        assert!(other.mismatch.is_some(), "{other:?}");
     }
 
     #[test]
