@@ -250,20 +250,32 @@ fn lose(out: &mut Parsed, name: &str, key: String) {
     out.lost += 1;
 }
 
-/// One of our metrics lost the point a sleep row held for it; the row's other points still read.
-fn lose_sleep(out: &mut Parsed, metric: &'static str) {
-    bump(&mut out.skipped, "bad_point:sleep_analysis".into());
-    out.lossy.insert(metric);
-    out.lost += 1;
+/// A point of HAE metric `name` that held only our `metric` was lost: count it under `key` and mark
+/// that metric lossy; a point that names none marks every metric of `name` ([`lose`]).
+fn lose_in(out: &mut Parsed, name: &str, metric: Option<&'static str>, key: String) {
+    match metric {
+        Some(metric) => {
+            bump(&mut out.skipped, key);
+            out.lossy.insert(metric);
+            out.lost += 1;
+        }
+        None => lose(out, name, key),
+    }
 }
 
-/// How a sleep row read: every point it holds arrived or was lost on its own (`Read`), or the whole
-/// row is lost to a value that does not read (`Bad`) or to a unit we do not know that it needed to
-/// convert (`Unit`).
+/// One of our metrics lost the point a sleep row held for it; the row's other points still read.
+fn lose_sleep(out: &mut Parsed, metric: &'static str) {
+    lose_in(out, "sleep_analysis", Some(metric), "bad_point:sleep_analysis".into());
+}
+
+/// How a sleep row read: every point it holds arrived or was lost on its own (`Read`), or the row is
+/// lost to a value that does not read (`Bad`) or to a unit we do not know that it needed to convert
+/// (`Unit`). A lost row names the metric it held when it says one (a stage), and only that metric
+/// loses a point; a row that names none (a night's summary) loses a point of both.
 enum SleepRow {
     Read,
-    Bad,
-    Unit,
+    Bad(Option<&'static str>),
+    Unit(Option<&'static str>),
 }
 
 /// Hours per unit of a sleep metric's `units`; None for a unit we do not know.
@@ -275,13 +287,29 @@ fn sleep_hours_per(units: &str) -> Option<f64> {
     }
 }
 
+/// A point's end as sent, against its start: None when it is not sent, Err when it is sent and does
+/// not read or comes before the start. Either way an end that is sent and wrong loses the point,
+/// never keeps it as a point without its end: a reading placed at the wrong length would retire stored
+/// readings it does not replace.
+fn end_after(
+    item: &Value,
+    keys: &[&str],
+    start: DateTime<Utc>,
+) -> std::result::Result<Option<(DateTime<Utc>, i16)>, ()> {
+    match optional_time(item, keys)? {
+        Some(end) if end.0 < start => Err(()),
+        end => Ok(end),
+    }
+}
+
 /// Sleep, summarized (one row per night: totals with start and end) or per segment. `per_hour`: hours
 /// per unit of the row's totals, None for a unit we do not know; a row needs it only when it converts
-/// a quantity (a stage with its start and end reads from them). A row does not read without its length,
-/// with a length of a day or more, with a stage we do not know, or as a segment without a time or a
-/// length. Awake and a night of no sleep at all read, and bring nothing. A point of the row whose end
-/// or time in bed is sent and does not read is lost alone: its metric is lossy, the row's other point
-/// stays.
+/// a quantity that is not zero (a stage with its start and end reads from them). A row does not read
+/// without its length, with a length of a day or more, with a stage we do not know, or as a segment
+/// without a time or a length. Awake and a night of no sleep at all read, and bring nothing. A point of
+/// the row whose end or time in bed is sent and does not read (or ends before it starts) is lost
+/// alone: its metric is lossy, the row's other point stays. A night without its time asleep still
+/// brings its time in bed; it is lost only when neither reads.
 ///
 /// A night counts on the local day it ends (the rollup dates sleep on waking, by the sample's offset),
 /// so the point keeps the offset of its end when the end has one: a night from 20:00 +00:00 to
@@ -314,56 +342,77 @@ fn sleep(
             true
         };
     if let Some(start) = time(item, "sleepStart") {
-        let Some(per_hour) = per_hour else {
-            return SleepRow::Unit;
-        };
-        let Some(total) = num(item, "totalSleep").or_else(|| num(item, "asleep")) else {
-            return SleepRow::Bad;
+        let total = num(item, "totalSleep").or_else(|| num(item, "asleep"));
+        let bed = num(item, "inBed");
+        // a quantity of zero needs no unit to read: only one that converts does
+        let per_hour = match per_hour {
+            Some(per_hour) => per_hour,
+            None if total.is_some_and(|q| q != 0.0) || bed.is_some_and(|q| q != 0.0) => {
+                return SleepRow::Unit(None);
+            }
+            None => 1.0,
         };
         let mut read = true;
-        match optional_time(item, &["sleepEnd"]) {
-            Ok(end) => read &= total == 0.0 || put(out, "sleep_asleep", start, end, total * per_hour),
-            Err(()) => lose_sleep(out, "sleep_asleep"),
+        if let Some(total) = total {
+            match end_after(item, &["sleepEnd"], start.0) {
+                Ok(end) => read &= total == 0.0 || put(out, "sleep_asleep", start, end, total * per_hour),
+                Err(()) => lose_sleep(out, "sleep_asleep"),
+            }
         }
         // A time in bed that is sent and does not read, or a positive one without a start or with an
         // end that does not read: the night's asleep point still reads, but the push no longer holds
         // every in-bed point of its range, so its in-bed readings retire nothing.
         let bed_sent = item.get("inBed").is_some_and(|v| !v.is_null());
-        match num(item, "inBed") {
+        let mut in_bed = false;
+        match bed {
             None if bed_sent => lose_sleep(out, "sleep_in_bed"),
-            Some(bed) if bed != 0.0 => match (time(item, "inBedStart"), optional_time(item, &["inBedEnd"])) {
-                (Some(bed_start), Ok(end)) => read &= put(out, "sleep_in_bed", bed_start, end, bed * per_hour),
-                _ => lose_sleep(out, "sleep_in_bed"),
+            Some(bed) if bed != 0.0 => match time(item, "inBedStart") {
+                Some(bed_start) => match end_after(item, &["inBedEnd"], bed_start.0) {
+                    Ok(end) => {
+                        in_bed = put(out, "sleep_in_bed", bed_start, end, bed * per_hour);
+                        read &= in_bed;
+                    }
+                    Err(()) => lose_sleep(out, "sleep_in_bed"),
+                },
+                None => lose_sleep(out, "sleep_in_bed"),
             },
             _ => {}
         }
-        return if read { SleepRow::Read } else { SleepRow::Bad };
+        if total.is_none() {
+            // no time asleep: the night still brings its time in bed, and loses its asleep point alone
+            if !in_bed {
+                return SleepRow::Bad(None);
+            }
+            lose_sleep(out, "sleep_asleep");
+        }
+        return if read { SleepRow::Read } else { SleepRow::Bad(None) };
     }
     let stage = item.get("value").and_then(Value::as_str).unwrap_or_default();
     let metric = match stage {
         "In Bed" => "sleep_in_bed",
         "Asleep" | "Core" | "Deep" | "REM" | "Unspecified" => "sleep_asleep",
         "Awake" => return SleepRow::Read,
-        _ => return SleepRow::Bad,
+        _ => return SleepRow::Bad(None),
     };
+    // from here on the row is a stage of one metric: what it loses, only that metric loses
     let Some(start) = time(item, "startDate")
         .or_else(|| time(item, "start"))
         .or_else(|| time(item, "date"))
     else {
-        return SleepRow::Bad;
+        return SleepRow::Bad(Some(metric));
     };
-    let Ok(end) = optional_time(item, &["endDate", "end"]) else {
-        return SleepRow::Bad;
+    let Ok(end) = end_after(item, &["endDate", "end"], start.0) else {
+        return SleepRow::Bad(Some(metric));
     };
     let hours = match (end, per_hour) {
         (Some(e), _) if e.0 > start.0 => (e.0 - start.0).num_seconds() as f64 / 3600.0,
         (_, Some(per_hour)) => num(item, "qty").unwrap_or(0.0) * per_hour,
-        (_, None) => return SleepRow::Unit,
+        (_, None) => return SleepRow::Unit(Some(metric)),
     };
     if put(out, metric, start, end, hours) {
         SleepRow::Read
     } else {
-        SleepRow::Bad
+        SleepRow::Bad(Some(metric))
     }
 }
 
@@ -430,15 +479,20 @@ pub fn parse_at(body: &[u8], now: DateTime<Utc>) -> Result<Parsed> {
             if name == "sleep_analysis" {
                 match sleep(item, device, &mut out, latest, sleep_per_hour) {
                     SleepRow::Read => {}
-                    SleepRow::Bad => lose(&mut out, name, format!("bad_point:{name}")),
-                    SleepRow::Unit => lose(&mut out, name, format!("unit:{name}")),
+                    SleepRow::Bad(metric) => lose_in(&mut out, name, metric, format!("bad_point:{name}")),
+                    SleepRow::Unit(metric) => lose_in(&mut out, name, metric, format!("unit:{name}")),
                 }
                 continue;
             }
-            let (Some((t, tz)), Ok(t_end)) = (time(item, "date"), optional_time(item, &["end"])) else {
+            let Some((t, tz)) = time(item, "date") else {
                 lose(&mut out, name, format!("bad_point:{name}"));
                 continue;
             };
+            let Ok(t_end) = end_after(item, &["end"], t) else {
+                lose(&mut out, name, format!("bad_point:{name}"));
+                continue;
+            };
+            // an end at the start says no length: the point is an instant
             let t_end = t_end.map(|e| e.0).filter(|e| *e > t);
             let mut point = |metric: &'static str, v: f64| {
                 out.add(
@@ -572,6 +626,8 @@ async fn import_push_in(
     }
     if replay.is_none() {
         seen_at(&mut *conn, source.id, &item, now).await?;
+        // a fresh delivery decides every point again: what retries of an earlier one wrote is history
+        forget_late(&mut *conn, source.id, std::slice::from_ref(&sha)).await?;
     }
     prune_pushes(&mut *conn, source, profile_id, &item).await?;
     let raw = body.to_vec();
@@ -632,15 +688,17 @@ async fn import_push_in(
     let lost = parsed.lost;
     if let Some(before) = replay {
         // The points the earlier deliveries refused as dated ahead (`due` past their clock and a day)
-        // and the clock now takes. Each is decided once: written, or left out because a later delivery
+        // and the clock now takes. Each is decided: written, or left out because a later delivery
         // revised its range (`store::covered`). `seen_at` then moves only as far as every point left
-        // out stays refused at it, so a later delivery of the body decides those again; a point
-        // written here and offered again is a duplicate (`Conflict::Keep`).
+        // out stays refused at it, so a later delivery of the body decides those again. A point a
+        // retry wrote is recorded ([`written_late`]) and never decided again: a newer push may have
+        // retired it since, and it must stay retired. Offered again, it is a duplicate.
         let cutoff = before + Duration::days(1);
+        let written = written_late(&mut *conn, source.id, &sha).await?;
         let late: Vec<(Sample, DateTime<Utc>)> = samples
             .iter()
             .zip(&dues)
-            .filter(|(_, due)| **due > cutoff)
+            .filter(|(s, due)| **due > cutoff && !written.contains(&(s.metric.to_string(), s.t)))
             .map(|(s, due)| (s.clone(), *due))
             .collect();
         let mut new = 0;
@@ -658,6 +716,7 @@ async fn import_push_in(
                 }
             }
             revised = store::distinct(&candidates) - store::distinct(&write);
+            record_late(&mut *conn, source.id, &sha, &write).await?;
             if !write.is_empty() {
                 // a newer push may hold the same bucket by now: it keeps its value, and nothing retires
                 let w = store::write(&mut *conn, profile_id, None, write, Conflict::Keep).await?;
@@ -696,6 +755,61 @@ async fn import_push_in(
         skipped,
         ..RunOutcome::default()
     })
+}
+
+/// The points of push `sha` (metric, start) that a retry of it wrote, kept in its inbox's cursor
+/// (`late.<sha>`) for as long as the push body is: a later retry offers them again, and they are
+/// duplicates then, never decided again.
+async fn written_late(
+    conn: &mut PgConnection,
+    source_id: uuid::Uuid,
+    sha: &str,
+) -> Result<BTreeSet<(String, DateTime<Utc>)>> {
+    let keys: Option<Value> = sqlx::query_scalar("select cursor -> 'late' -> $2 from source where id = $1")
+        .bind(source_id)
+        .bind(sha)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+    let keys: Vec<(String, DateTime<Utc>)> = keys.map(serde_json::from_value).transpose()?.unwrap_or_default();
+    Ok(keys.into_iter().collect())
+}
+
+/// Add the points a retry of push `sha` wrote to [`written_late`]. Runs under the inbox lock the
+/// push holds (`PushLocks`), so two pushes never record at once.
+async fn record_late(conn: &mut PgConnection, source_id: uuid::Uuid, sha: &str, wrote: &[Sample]) -> Result<()> {
+    if wrote.is_empty() {
+        return Ok(());
+    }
+    let mut keys = written_late(&mut *conn, source_id, sha).await?;
+    keys.extend(wrote.iter().map(|s| (s.metric.to_string(), s.t)));
+    let keys: Vec<(String, DateTime<Utc>)> = keys.into_iter().collect();
+    sqlx::query(
+        "update source set cursor = coalesce(cursor, '{}'::jsonb) || jsonb_build_object('late', \
+         coalesce(cursor -> 'late', '{}'::jsonb) || jsonb_build_object(cast($2 as text), $3::jsonb)) where id = $1",
+    )
+    .bind(source_id)
+    .bind(sha)
+    .bind(serde_json::to_value(keys)?)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Drop the [`written_late`] records of pushes `shas`: delivered fresh, or pruned.
+async fn forget_late(conn: &mut PgConnection, source_id: uuid::Uuid, shas: &[String]) -> Result<()> {
+    if shas.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "update source set cursor = jsonb_set(cursor, '{late}', (cursor -> 'late') - cast($2 as text[])) \
+         where id = $1 and jsonb_typeof(cursor -> 'late') = 'object' and (cursor -> 'late') ?| cast($2 as text[])",
+    )
+    .bind(source_id)
+    .bind(shas)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Record that the push `item` was delivered with the clock at `now`: a later delivery of the same body
@@ -781,11 +895,14 @@ async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::U
     .bind(PRUNE_BATCH)
     .fetch_all(&mut *conn)
     .await?;
+    let mut pruned = Vec::new();
     for (filed, sha) in gone {
         let Some(sha) = sha else { continue };
         let owner = filed.unwrap_or(profile);
         ownhealth_core::blobs::queue_upload_removal(&mut *conn, source.household_id, owner, &sha).await?;
+        pruned.push(sha);
     }
+    forget_late(&mut *conn, source.id, &pruned).await?;
     ownhealth_core::blobs::requeue_dead_upload_removals(&mut *conn, profile).await?;
     Ok(())
 }

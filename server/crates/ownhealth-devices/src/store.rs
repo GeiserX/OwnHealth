@@ -591,6 +591,10 @@ pub async fn move_legacy_details(
 /// a delivery that came later revised that range (a night moved from 01:00 to 01:30), so a retried
 /// older push must not put its interval back. A sample at the very start a stored one holds is not
 /// covered (the insert's conflict rule settles it).
+///
+/// A stored bucket without its end lasts as [`windows`] reads one: until the next bucket of its metric
+/// and source, but never longer than the step to its neighbours (an hourly bucket covers its hour, and
+/// a half hour sent late inside it is covered too). A bucket with no neighbour covers its start only.
 pub async fn covered(conn: &mut PgConnection, profile_id: Uuid, samples: &[Sample]) -> Result<BTreeSet<usize>> {
     if samples.is_empty() {
         return Ok(BTreeSet::new());
@@ -604,7 +608,12 @@ pub async fn covered(conn: &mut PgConnection, profile_id: Uuid, samples: &[Sampl
          cast($4 as timestamptz[]), cast($5 as smallint[])) with ordinality as x(m, t, te, s, i) \
          where exists (select 1 from wearable_sample w where w.profile_id = $1 and w.source_id = x.s \
          and w.metric = x.m and w.t <> x.t and w.t < coalesce(x.te, x.t + interval '1 microsecond') \
-         and coalesce(w.t_end, w.t + interval '1 microsecond') > x.t)",
+         and coalesce(w.t_end, least( \
+           (select min(n.t) from wearable_sample n where n.profile_id = w.profile_id \
+            and n.source_id = w.source_id and n.metric = w.metric and n.t > w.t), \
+           w.t + (w.t - (select max(p.t) from wearable_sample p where p.profile_id = w.profile_id \
+            and p.source_id = w.source_id and p.metric = w.metric and p.t < w.t))), \
+           w.t + interval '1 microsecond') > x.t)",
     )
     .bind(profile_id)
     .bind(&metrics)

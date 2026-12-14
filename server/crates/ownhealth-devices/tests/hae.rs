@@ -1639,3 +1639,179 @@ async fn a_late_point_a_retry_left_out_is_decided_again_at_the_next_retry() -> R
     );
     Ok(())
 }
+
+fn skipped(o: &RunOutcome) -> Vec<&str> {
+    o.problems.iter().map(|p| p.message.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_night_of_no_sleep_needs_no_unit_to_read() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let night = |asleep: f64| {
+        json!({"data": {"metrics": [{"name": "sleep_analysis", "units": "s", "data": [
+            {"date": "2026-11-02 00:00:00 +0100", "sleepStart": "2026-11-01 23:00:00 +0100",
+             "sleepEnd": "2026-11-02 06:00:00 +0100", "totalSleep": asleep, "inBed": 0}]}]}})
+    };
+    // nothing to convert: an empty sync, whatever the unit
+    let o = import(&env, &source, &night(0.0)).await?;
+    assert_eq!((o.seen, o.new), (0, 0), "{o:?}");
+    assert!(o.problems.is_empty(), "{o:?}");
+    // a quantity to convert in a unit we do not know is still lost
+    let o = import(&env, &source, &night(25_200.0)).await?;
+    assert_eq!(skipped(&o), ["unit:sleep_analysis x1"], "{o:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_night_without_its_time_asleep_keeps_its_time_in_bed() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = sleep_push(vec![json!({"date": "2026-11-02 00:00:00 +0100",
+        "sleepStart": "2026-11-01 23:00:00 +0100", "sleepEnd": "2026-11-02 06:00:00 +0100",
+        "inBed": 8.0, "inBedStart": "2026-11-01 22:45:00 +0100", "inBedEnd": "2026-11-02 06:45:00 +0100"})]);
+    let o = import(&env, &source, &body).await?;
+    // the asleep point is lost alone; the time in bed arrives
+    assert_eq!((o.seen, o.new), (2, 1), "{o:?}");
+    assert_eq!(skipped(&o), ["bad_point:sleep_analysis x1"], "{o:?}");
+    assert_eq!(
+        stored(&env, "sleep_in_bed").await?,
+        vec![("11-01 21:45".into(), Some("11-02 05:45".into()), 480.0)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_in_bed_stage_leaves_a_revised_asleep_stage_to_retire_its_old_range() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let stage = |from: &str, to: &str, value: &str| json!({"startDate": format!("2026-11-02 {from}:00 +0100"), "endDate": format!("2026-11-02 {to}:00 +0100"), "value": value});
+    import(&env, &source, &sleep_push(vec![stage("01:00", "03:00", "Core")])).await?;
+    // the Core stage moves to 01:30, beside an In Bed stage whose end does not read
+    let bed = json!({"startDate": "2026-11-02 01:00:00 +0100", "endDate": "unknown", "value": "In Bed"});
+    let o = import(&env, &source, &sleep_push(vec![stage("01:30", "03:00", "Core"), bed])).await?;
+    assert_eq!(skipped(&o), ["bad_point:sleep_analysis x1"], "{o:?}");
+    // only the in-bed metric lost a point: the asleep range is revised, and counts once
+    assert_eq!(
+        stored(&env, "sleep_asleep").await?,
+        vec![("11-02 00:30".into(), Some("11-02 02:00".into()), 90.0)]
+    );
+    assert_eq!(day_total(&env, "sleep_asleep").await?, Some(90.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_end_before_the_start_loses_the_point_and_retires_nothing() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let energy = |from: &str, to: &str, qty: f64| {
+        json!({"data": {"metrics": [{"name": "active_energy", "units": "kcal", "data": [
+            {"date": format!("2026-11-02 {from}:00 +0100"), "end": format!("2026-11-02 {to}:00 +0100"), "qty": qty}]}]}})
+    };
+    import(&env, &source, &energy("10:00", "11:00", 100.0)).await?;
+    let o = import(&env, &source, &energy("10:30", "10:00", 50.0)).await?;
+    assert_eq!((o.seen, o.new), (1, 0), "{o:?}");
+    assert_eq!(skipped(&o), ["bad_point:active_energy x1"], "{o:?}");
+    assert_eq!(
+        stored(&env, "active_energy").await?,
+        vec![("11-02 09:00".into(), Some("11-02 10:00".into()), 100.0)]
+    );
+    // a sleep stage that ends before it starts is lost too, never stored backwards
+    let stage = json!({"startDate": "2026-11-02 02:00:00 +0100", "endDate": "2026-11-02 01:00:00 +0100",
+        "qty": 1.0, "value": "Core"});
+    let o = import(&env, &source, &sleep_push(vec![stage])).await?;
+    assert_eq!(skipped(&o), ["bad_point:sleep_analysis x1"], "{o:?}");
+    assert!(stored(&env, "sleep_asleep").await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_point_a_retry_wrote_stays_retired_once_a_newer_push_retires_it() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let t0 = Utc::now().duration_trunc(Duration::minutes(1))?;
+    let at = |h: i64, m: i64| t0 + Duration::hours(h) + Duration::minutes(m);
+    let stages = |spans: &[(DateTime<Utc>, DateTime<Utc>)]| {
+        let rows: Vec<Value> = spans
+            .iter()
+            .map(|(from, to)| json!({"startDate": fmt(*from), "endDate": fmt(*to), "value": "Core"}))
+            .collect();
+        serde_json::to_vec(&sleep_push(rows))
+    };
+    let mut c = env.db.pool.acquire().await?;
+    hae::import_push_at(
+        &mut c,
+        &env.blobs,
+        &source,
+        &stages(&[(at(24, 0), at(25, 0))])?,
+        at(1, 0),
+    )
+    .await?;
+    // push A, its clock behind: both stages refused as ahead
+    let a = stages(&[(at(24, 30), at(25, 30)), (at(26, 0), at(26, 30))])?;
+    hae::import_push_at(&mut c, &env.blobs, &source, &a, t0).await?;
+    // A again: the later stage is written, the first is left out (a stored stage overlaps it)
+    let first = hae::import_push_at(&mut c, &env.blobs, &source, &a, at(3, 0)).await?;
+    assert_eq!((first.seen, first.new), (2, 1), "{first:?}");
+    // a fresh push revises that range: two stages around the one A wrote, which it retires
+    hae::import_push_at(
+        &mut c,
+        &env.blobs,
+        &source,
+        &stages(&[(at(25, 45), at(26, 0)), (at(26, 30), at(26, 45))])?,
+        at(3, 0),
+    )
+    .await?;
+    // A once more: the stage it wrote stays retired; the one left out is still left out
+    let second = hae::import_push_at(&mut c, &env.blobs, &source, &a, at(4, 0)).await?;
+    assert_eq!((second.seen, second.new, second.duplicate), (2, 0, 1), "{second:?}");
+    let hm = |t: DateTime<Utc>| t.format("%m-%d %H:%M").to_string();
+    assert_eq!(
+        stored(&env, "sleep_asleep").await?,
+        vec![
+            (hm(at(24, 0)), Some(hm(at(25, 0))), 60.0),
+            (hm(at(25, 45)), Some(hm(at(26, 0))), 15.0),
+            (hm(at(26, 30)), Some(hm(at(26, 45))), 15.0),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_half_hour_inside_a_newer_hourly_bucket_is_left_out_on_retry() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let t0 = Utc::now().duration_trunc(Duration::hours(1))?;
+    let at = |h: i64, m: i64| t0 + Duration::hours(h) + Duration::minutes(m);
+    let steps_at = |points: &[(DateTime<Utc>, f64)]| {
+        let data: Vec<Value> = points.iter().map(|(t, q)| json!({"date": fmt(*t), "qty": q})).collect();
+        serde_json::to_vec(&json!({"data": {"metrics": [{"name": "step_count", "units": "count", "data": data}]}}))
+    };
+    let mut c = env.db.pool.acquire().await?;
+    // push A, its clock behind: a half-hour bucket refused as ahead
+    let a = steps_at(&[(at(25, 30), 40.0)])?;
+    hae::import_push_at(&mut c, &env.blobs, &source, &a, t0).await?;
+    // two hours later the phone sends hourly buckets over that hour
+    hae::import_push_at(
+        &mut c,
+        &env.blobs,
+        &source,
+        &steps_at(&[(at(25, 0), 100.0), (at(26, 0), 70.0)])?,
+        at(2, 0),
+    )
+    .await?;
+    // A again: its half hour lies inside the newer hourly bucket, so it does not come back
+    let again = hae::import_push_at(&mut c, &env.blobs, &source, &a, at(3, 0)).await?;
+    assert_eq!((again.seen, again.new), (1, 0), "{again:?}");
+    let hm = |t: DateTime<Utc>| t.format("%m-%d %H:%M").to_string();
+    assert_eq!(
+        stored(&env, "steps").await?,
+        vec![(hm(at(25, 0)), None, 100.0), (hm(at(26, 0)), None, 70.0)]
+    );
+    // a late bucket outside the newer coverage is still taken
+    let b = steps_at(&[(at(28, 0), 30.0)])?;
+    hae::import_push_at(&mut c, &env.blobs, &source, &b, at(2, 0)).await?;
+    let late = hae::import_push_at(&mut c, &env.blobs, &source, &b, at(4, 0)).await?;
+    assert_eq!((late.seen, late.new), (1, 1), "{late:?}");
+    Ok(())
+}
