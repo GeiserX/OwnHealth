@@ -843,11 +843,9 @@ async fn a_legacy_row_is_compared_on_the_incoming_rows_day() -> R {
     };
     let again = row_with(&mut tx, &f, "Glucosa", "92", Some("mg/dL"), None, again).await?;
     assert!(has(&again, "duplicate"), "{:?}", failed(&again));
-    for precision in [
-        EffectivePrecision::Unspecified,
-        EffectivePrecision::Date,
-        EffectivePrecision::Exact,
-    ] {
+    // a date-only row carries no real offset (it arrives at 00:00 or 12:00 UTC), so it is checked in
+    // a_date_only_row_still_finds_a_legacy_draw_east_of_utc
+    for precision in [EffectivePrecision::Unspecified, EffectivePrecision::Exact] {
         let next_morning = Opt {
             at: at("2026-09-15T08:00:00-05:00")?,
             precision,
@@ -860,6 +858,113 @@ async fn a_legacy_row_is_compared_on_the_incoming_rows_day() -> R {
             failed(&next)
         );
     }
+    Ok(())
+}
+
+/// Stores a legacy row: precision 'unspecified', no date and no offset, as before migration 1310.
+async fn legacy_row(c: &mut PgConnection, f: &Family, at: &str) -> anyhow::Result<()> {
+    let o = Opt {
+        at: Some(DateTime::parse_from_rfc3339(at)?),
+        ..Default::default()
+    };
+    let legacy = row_with(c, f, "Glucosa", "92", Some("mg/dL"), None, o).await?;
+    commit_observation(
+        c,
+        &legacy.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let stored: (String, Option<chrono::NaiveDate>) =
+        sqlx::query_as("select effective_precision, effective_date from observation where profile_id = $1")
+            .bind(f.profile("alex"))
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(stored, ("unspecified".to_string(), None));
+    Ok(())
+}
+
+/// The same value for Glucosa at `at` with `precision`, checked against what is stored.
+async fn glucose_at(
+    c: &mut PgConnection,
+    f: &Family,
+    at: &str,
+    precision: ownhealth_core::observations::EffectivePrecision,
+) -> anyhow::Result<Normalized> {
+    let o = Opt {
+        at: Some(DateTime::parse_from_rfc3339(at)?),
+        precision,
+        ..Default::default()
+    };
+    row_with(c, f, "Glucosa", "92", Some("mg/dL"), None, o).await
+}
+
+/// Every legacy date-only row (PDF, FHIR, a manual date) is stored at 00:00 UTC. That row is a day,
+/// not an instant: a draw that day west of UTC is its duplicate.
+#[tokio::test]
+async fn a_legacy_date_only_row_matches_a_draw_that_day_west_of_utc() -> R {
+    use ownhealth_core::observations::EffectivePrecision;
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    legacy_row(&mut tx, &f, "2026-09-14T00:00:00Z").await?;
+    let same_day = glucose_at(&mut tx, &f, "2026-09-14T08:00:00-05:00", EffectivePrecision::Exact).await?;
+    assert!(has(&same_day, "duplicate"), "{:?}", failed(&same_day));
+    Ok(())
+}
+
+/// A legacy date-only row for the next day is not a draw the day before, west of UTC.
+#[tokio::test]
+async fn a_legacy_date_only_row_does_not_match_the_day_before_west_of_utc() -> R {
+    use ownhealth_core::observations::EffectivePrecision;
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    legacy_row(&mut tx, &f, "2026-09-15T00:00:00Z").await?;
+    let day_before = glucose_at(&mut tx, &f, "2026-09-14T08:00:00-05:00", EffectivePrecision::Exact).await?;
+    assert!(
+        !has(&day_before, "duplicate") && !has(&day_before, "conflict"),
+        "{:?}",
+        failed(&day_before)
+    );
+    Ok(())
+}
+
+/// East of UTC a draw that day is already the day before in UTC: it still matches the legacy day, and
+/// a draw the day before does not. A legacy instant at exactly 00:00 UTC still matches its own
+/// re-import.
+#[tokio::test]
+async fn a_legacy_date_only_row_matches_its_day_east_of_utc() -> R {
+    use ownhealth_core::observations::EffectivePrecision;
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    legacy_row(&mut tx, &f, "2026-09-14T00:00:00Z").await?;
+    let same_day = glucose_at(&mut tx, &f, "2026-09-14T08:00:00+09:00", EffectivePrecision::Exact).await?;
+    assert!(has(&same_day, "duplicate"), "{:?}", failed(&same_day));
+    let day_before = glucose_at(&mut tx, &f, "2026-09-13T20:00:00+09:00", EffectivePrecision::Exact).await?;
+    assert!(
+        !has(&day_before, "duplicate") && !has(&day_before, "conflict"),
+        "{:?}",
+        failed(&day_before)
+    );
+    let same_instant = glucose_at(&mut tx, &f, "2026-09-13T19:00:00-05:00", EffectivePrecision::Exact).await?;
+    assert!(has(&same_instant, "duplicate"), "{:?}", failed(&same_instant));
+    Ok(())
+}
+
+/// A date-only row arrives at 00:00 UTC with no real offset, and a legacy timed row kept none either.
+/// Neither side knows its zone, so the ±1 day window of the old rule stays: a draw at 08:00 at +09:00
+/// (23:00 UTC the day before) is still found by the report that prints only its date.
+#[tokio::test]
+async fn a_date_only_row_still_finds_a_legacy_draw_east_of_utc() -> R {
+    use ownhealth_core::observations::EffectivePrecision;
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    legacy_row(&mut tx, &f, "2026-09-14T08:00:00+09:00").await?;
+    let report = glucose_at(&mut tx, &f, "2026-09-14T00:00:00Z", EffectivePrecision::Date).await?;
+    assert!(has(&report, "duplicate"), "{:?}", failed(&report));
     Ok(())
 }
 

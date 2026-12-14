@@ -3265,6 +3265,7 @@ async fn timed_fhir_results_on_one_day_stay_two_collections() -> R {
         .filter(|i| i["id"] == "homa_ir")
         .collect();
     // the morning insulin and the evening glucose are two draws: never one HOMA-IR value
+    assert!(!homa.is_empty(), "HOMA-IR is not in the calculator output: {calc}");
     assert!(
         homa.iter()
             .all(|h| h["status"] == "refused" && h["reason_code"] == "inputs_not_same_draw"),
