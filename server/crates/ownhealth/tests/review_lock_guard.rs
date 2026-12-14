@@ -169,10 +169,10 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-core/src/quarantine.rs",
         "select {cols} from quarantine_item where id = $1 for update",
     ),
-    // Not a `format!` string: `'{}'` is SQL's empty array. A journal note row, none of the review order.
+    // A journal note row, none of the review order.
     (
         "ownhealth-mcp/src/tools/records/changes.rs",
-        "select id, src_id, sensitivity <> '{}' from note where profile_id = $1 and attach_to = $2 and status = 'current' and kind = 'journal' for share",
+        "select id, src_id from note where profile_id = $1 and attach_to = $2 and status = 'current' and kind = 'journal' for share",
     ),
 ];
 
