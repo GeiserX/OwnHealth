@@ -83,4 +83,35 @@ mod tests {
         rt.pool.close().await;
         Ok(())
     }
+
+    /// A request cancelled while its BEGIN is on the wire (a browser that navigates away) must not
+    /// hand the pool a connection still inside that transaction. With sqlx-postgres 0.9.0 it did:
+    /// the next request's caller lookup read inside it, and its own `set transaction isolation
+    /// level` then failed with "must be called before any query".
+    #[tokio::test]
+    async fn a_begin_cancelled_on_the_wire_leaves_no_transaction_in_the_pool() -> anyhow::Result<()> {
+        use futures::FutureExt;
+        use sqlx::Connection;
+        let db = TestDb::new().await?;
+        // one connection, so every borrow below gets the one the cancelled BEGIN went out on
+        let pool = PgPoolOptions::new().max_connections(1).connect(&db.url).await?;
+        let mut conn = pool.acquire().await?;
+        // the first poll sends BEGIN and waits for its answer; dropping it there is the cancel
+        let answered = Connection::begin(&mut *conn).now_or_never().is_some();
+        assert!(
+            !answered,
+            "BEGIN answered within its first poll, so nothing was cancelled"
+        );
+        drop(conn);
+        // the next request reads on a plain connection first (the caller lookup) ...
+        sqlx::query("select 1").execute(&pool).await?;
+        // ... then its handler opens a transaction with its own snapshot
+        let mut tx = pool.begin().await?;
+        sqlx::query("set transaction isolation level repeatable read")
+            .execute(&mut *tx)
+            .await?;
+        tx.rollback().await?;
+        pool.close().await;
+        Ok(())
+    }
 }

@@ -10,7 +10,7 @@
 	import TrendChart from '#lib/components/TrendChart.svelte';
 	import { axisTicks } from '#lib/logic/axis';
 	import { cgmBands } from '#lib/logic/inbox';
-	import { tileIds } from '#lib/logic/cgm_import';
+	import { tileIds, wearShown } from '#lib/logic/cgm_import';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { hoursMinutes } from '#lib/logic/duration';
@@ -352,11 +352,12 @@
 		{:else if cgmShown && cgmShown.readings > 0}
 			{@const g = cgmShown}
 			{@const bands = cgmBands(g, CGM_BANDS.map(([k]) => k))}
+			{@const wear = wearShown(g)}
 			<div class="cgm">
 				<div><div class="dim">{t('h1_cgm_tir')}</div><b class="num">{g.in_range_pct == null ? '—' : fmtNum(g.in_range_pct, 1) + ' %'}</b></div>
 				<div><div class="dim">{t('h1_cgm_mean')}</div><b class="num" style="white-space:nowrap">{g.mean_mg_dl == null ? '—' : fmtNum(g.mean_mg_dl, 0) + ' mg/dL'}</b></div>
 				<div><div class="dim">GMI</div><b class="num">{g.gmi_percent == null ? '—' : fmtNum(g.gmi_percent, 1) + ' %'}</b></div>
-				<div><div class="dim">{t('h1_cgm_wear')}</div><b class="num">{fmtNum(g.wear_fraction * 100, 0)} %</b></div>
+				<div><div class="dim">{t('h1_cgm_wear')}</div><b class="num">{wear.below ? '< ' : ''}{fmtNum(wear.pct, 0)} %</b></div>
 			</div>
 			<!-- Not valid: the server gives no range figures, so no bar and no legend (a missing band is not 0 %). -->
 			{#if bands}
