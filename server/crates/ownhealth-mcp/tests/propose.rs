@@ -232,6 +232,109 @@ async fn proposals_treat_withheld_pages_like_an_unknown_document() -> R {
 }
 
 #[tokio::test]
+async fn a_document_id_opens_and_grounds_only_in_full_identity_mode() -> R {
+    let w = world().await?;
+    let page = |id: String| json!({"doc_id": id, "page": 1});
+    let rows = |profile: &str, id: String| {
+        json!({"profile": profile, "request_id": Uuid::new_v4(), "kind": "observations", "payload": {
+            "doc_id": id, "rows": [
+                {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
+            ]
+        }})
+    };
+    let full = w.connect(&w.tok().await?).await?;
+    let opened = full.call_tool("get_document_page", page(w.doc_id.to_string())).await?;
+    assert!(!opened.is_error, "{}", opened.raw);
+    let grounded = full
+        .call_tool("propose", rows("alex", w.doc_id.to_string()))
+        .await?
+        .ok();
+    assert_eq!(grounded["data"]["rows"][0]["grounded"], true);
+    // the other modes never hand out a document id, so one must not tell an existing document from a missing one
+    for mode in ["pseudonymous", "minimal"] {
+        let token = w
+            .token(Tok {
+                identity_mode: mode,
+                ..Tok::default()
+            })
+            .await?;
+        let alex = w.handle(&token, "alex").await?;
+        let c = w.connect(&token).await?;
+        let existing = c
+            .call_tool("get_document_page", page(w.doc_id.to_string()))
+            .await?
+            .err();
+        let missing = c
+            .call_tool("get_document_page", page(Uuid::new_v4().to_string()))
+            .await?
+            .err();
+        assert_eq!(existing["code"], "unknown", "{mode}: {existing}");
+        assert_eq!(existing, missing, "{mode}");
+        let refused = c.call_tool("propose", rows(&alex, w.doc_id.to_string())).await?.ok();
+        let unknown = c.call_tool("propose", rows(&alex, Uuid::nil().to_string())).await?.ok();
+        assert_eq!(refused["data"]["rows"][0]["grounded"], false, "{mode}");
+        assert_eq!(refused["data"]["rows"], unknown["data"]["rows"], "{mode}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dated_handle_is_no_date_oracle_in_minimal_mode() -> R {
+    let w = world().await?;
+    let day: String =
+        sqlx::query_scalar("select to_char(collected_at at time zone 'UTC', 'YYYY-MM-DD') from document where id = $1")
+            .bind(w.doc_id)
+            .fetch_one(&w.db.pool)
+            .await?;
+    let hex = &w.doc_id.simple().to_string()[..8];
+    let (right, wrong, redacted) = (
+        format!("doc_{day}_{hex}"),
+        format!("doc_2001-01-01_{hex}"),
+        format!("doc_redacted_{hex}"),
+    );
+    let page = |id: &str| json!({"doc_id": id, "page": 1});
+    let rows = |profile: &str, id: &str| {
+        json!({"profile": profile, "request_id": Uuid::new_v4(), "kind": "observations", "payload": {
+            "doc_id": id, "rows": [
+                {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
+            ]
+        }})
+    };
+    let token_for = |mode: &'static str| {
+        w.token(Tok {
+            identity_mode: mode,
+            ..Tok::default()
+        })
+    };
+    // pseudonymous mode shows the day, so the day still tells two documents apart there
+    let token = token_for("pseudonymous").await?;
+    let c = w.connect(&token).await?;
+    assert!(!c.call_tool("get_document_page", page(&right)).await?.is_error);
+    assert_eq!(
+        c.call_tool("get_document_page", page(&wrong)).await?.err()["code"],
+        "unknown"
+    );
+    // minimal mode hands out only the redacted form: a guessed day must not tell right from wrong
+    let token = token_for("minimal").await?;
+    let alex = w.handle(&token, "alex").await?;
+    let c = w.connect(&token).await?;
+    let opened = c.call_tool("get_document_page", page(&redacted)).await?;
+    assert!(!opened.is_error, "{}", opened.raw);
+    for handle in [&right, &wrong] {
+        let other = c.call_tool("get_document_page", page(handle)).await?;
+        assert!(!other.is_error, "{handle}: {}", other.raw);
+        assert_eq!(other.ok()["data"], opened.ok()["data"], "{handle}");
+    }
+    let grounded = c.call_tool("propose", rows(&alex, &redacted)).await?.ok();
+    assert_eq!(grounded["data"]["rows"][0]["grounded"], true, "{grounded}");
+    for handle in [&right, &wrong] {
+        let other = c.call_tool("propose", rows(&alex, handle)).await?.ok();
+        assert_eq!(other["data"]["rows"][0]["grounded"], true, "{handle}: {other}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn note_medication_and_finding_status() -> R {
     let w = world().await?;
     let before = counts(&w, w.pid("alex")).await?;
@@ -258,7 +361,7 @@ async fn note_medication_and_finding_status() -> R {
             "propose",
             p(
                 "medication",
-                json!({"action": "stop", "name": "Atorvastatin", "date": "2026-11-01", "reason": "muscle pain"}),
+                json!({"action": "stop", "name": "Atorvastatin 20 mg", "date": "2026-11-01", "reason": "muscle pain"}),
             ),
         )
         .await?
@@ -284,8 +387,8 @@ async fn note_medication_and_finding_status() -> R {
         .bind(w.s("slco1b1"))
         .fetch_one(&w.db.pool)
         .await?;
-    let apoe: String = sqlx::query_scalar("select fact_id from genome_finding where src_id = $1")
-        .bind(w.s("apoe"))
+    // no writer applies a genome finding status: refused before the queue and the daily count
+    let open: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")
         .fetch_one(&w.db.pool)
         .await?;
     let fs = c
@@ -297,35 +400,14 @@ async fn note_medication_and_finding_status() -> R {
             ),
         )
         .await?
-        .ok();
-    let oks: Vec<Value> = fs["data"]["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|x| x["ok"].clone())
-        .collect();
-    assert_eq!(oks, [json!(true), json!(true)]);
-    let hidden = c
-        .call_tool(
-            "propose",
-            p(
-                "finding_status",
-                json!({"finding_id": apoe, "verification": "confirmed", "reason": "x"}),
-            ),
-        )
-        .await?
-        .ok();
-    assert_eq!(hidden["data"]["checks"][0]["ok"], false);
+        .err();
+    assert_eq!(fs["code"], "bad_input", "{fs}");
+    let open_after: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(open_after, open);
     let e = c
         .call_tool("propose", p("note", json!({"text": "x".repeat(4001)})))
-        .await?
-        .err();
-    assert_eq!(e["code"], "bad_input");
-    let e = c
-        .call_tool(
-            "propose",
-            p("finding_status", json!({"finding_id": fid, "reason": "x"})),
-        )
         .await?
         .err();
     assert_eq!(e["code"], "bad_input");
@@ -378,6 +460,224 @@ async fn propose_needs_write_scope_and_row_cap() -> R {
         .await?
         .err();
     assert_eq!(e["code"], "propose_cap");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retry_with_the_same_request_id_returns_the_decided_proposal() -> R {
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    for decision in ["accept", "reject", "dismiss"] {
+        let request_id = Uuid::new_v4();
+        let call = json!({"profile": "alex", "kind": "note", "request_id": request_id,
+                          "payload": {"text": format!("Synthetic retry note {decision}")}});
+        let first = c.call_tool("propose", call.clone()).await?.ok();
+        let handle = first["data"]["proposal_id"].as_str().unwrap_or_default().to_string();
+        let it = item(&w, &handle).await?;
+        let id = item_id(&it)?;
+        match decision {
+            "accept" => {
+                review::accept(&mut conn, id, w.user("alex"), None).await?;
+            }
+            "reject" => review::reject(&mut conn, id, w.user("alex"), "synthetic").await?,
+            _ => review::dismiss(&mut conn, id, w.user("alex"), None).await?,
+        }
+        let open_before: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")
+            .fetch_one(&w.db.pool)
+            .await?;
+        let again = c.call_tool("propose", call).await?.ok();
+        assert_eq!(again["data"]["proposal_id"], json!(handle), "{decision}");
+        let status = match decision {
+            "accept" => "accepted",
+            "reject" => "rejected",
+            _ => "dismissed",
+        };
+        assert_eq!(again["data"]["review_status"], status, "{again}");
+        let open_after: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(open_after, open_before, "{decision}: a retry queued a second proposal");
+    }
+    let notes: i64 = sqlx::query_scalar("select count(*) from note where body like 'Synthetic retry note%'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(notes, 1);
+    // the same request id with another payload is a conflict, not a new proposal
+    let request_id = Uuid::new_v4();
+    let a = json!({"profile": "alex", "kind": "note", "request_id": request_id, "payload": {"text": "Synthetic A"}});
+    c.call_tool("propose", a).await?.ok();
+    let b = json!({"profile": "alex", "kind": "note", "request_id": request_id, "payload": {"text": "Synthetic B"}});
+    assert_eq!(c.call_tool("propose", b).await?.err()["code"], "idempotency_conflict");
+    let bad = json!({"profile": "alex", "kind": "note", "request_id": "z".repeat(36), "payload": {"text": "x"}});
+    let e = c.call_tool("propose", bad).await?.err();
+    assert_eq!(e["code"], "bad_input");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_document_prefix_never_picks_the_older_report() -> R {
+    let w = world().await?;
+    let older = Uuid::parse_str("abcd1234-0000-4000-8000-000000000001")?;
+    let newer = Uuid::parse_str("abcd1234-0000-4000-8000-000000000002")?;
+    for (id, day) in [(older, "2026-01-05"), (newer, "2026-03-07")] {
+        sqlx::query(
+            "insert into document (id, household_id, profile_id, blob_sha256, filename, title, mime, size_bytes, \
+             doc_type, collected_at) values ($1, $2, $3, sha256(convert_to($1::text, 'UTF8')), 'x.pdf', 'x', \
+             'application/pdf', 10, 'lab_report', $4::date)",
+        )
+        .bind(id)
+        .bind(w.family.household_id)
+        .bind(w.pid("alex"))
+        .bind(day)
+        .execute(&w.db.pool)
+        .await?;
+    }
+    let c = w.connect(&w.tok().await?).await?;
+    let rows = json!([{"name": "Synthetic analyte", "value": 1, "unit": "g", "date": "2026-03-07", "page": 1}]);
+    let open = || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from review_item where status = 'open'")
+            .fetch_one(&w.db.pool)
+            .await
+    };
+    let before = open().await?;
+    // a handle without its day matches both reports: refused, nothing queued
+    let e = c
+        .call_tool(
+            "propose",
+            json!({"profile": "alex", "kind": "observations",
+                   "payload": {"doc_id": "doc_undated_abcd1234", "rows": rows}}),
+        )
+        .await?
+        .err();
+    assert_eq!(e["code"], "bad_input", "{e}");
+    assert_eq!(open().await?, before);
+    // the catalogue handle of the newer report names the newer report
+    let handle = "doc_2026-03-07_abcd1234";
+    let queued = c
+        .call_tool(
+            "propose",
+            json!({"profile": "alex", "kind": "observations", "based_on": [handle],
+                   "payload": {"doc_id": handle, "rows": rows}}),
+        )
+        .await?
+        .ok();
+    let it = item(&w, queued["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    let context = it["context_documents"].as_array().cloned().unwrap_or_default();
+    assert!(context.contains(&json!(newer)), "{it}");
+    assert!(!context.contains(&json!(older)), "{it}");
+    assert_ne!(it["document_id"], json!(older));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_misspelt_or_boolean_payload_field_is_refused_before_the_queue() -> R {
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let open = || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from review_item where status = 'open'")
+            .fetch_one(&w.db.pool)
+            .await
+    };
+    let before = open().await?;
+    let tools = c.list_tools().await?;
+    let propose = tools
+        .iter()
+        .find(|t| t["name"] == "propose")
+        .ok_or_else(|| anyhow::anyhow!("propose listed"))?;
+    // discovery names the payload of each kind, rows included
+    let schema = propose["inputSchema"].to_string();
+    for field in ["attach_to", "doc_id", "bbox", "prescriber"] {
+        assert!(schema.contains(field), "{field} missing from {schema}");
+    }
+    for (kind, payload, field) in [
+        (
+            "note",
+            json!({"text": "Synthetic", "attachTo": w.s("vitd")}),
+            "attachTo",
+        ),
+        (
+            "observations",
+            json!({"doc_id": "doc_undated_00000000", "rows": [{"name": "A", "value": false, "date": "2026-01-01", "page": 1}]}),
+            "value",
+        ),
+    ] {
+        let e = c
+            .call_tool("propose", json!({"profile": "alex", "kind": kind, "payload": payload}))
+            .await?
+            .err();
+        assert_eq!(e["code"], "bad_input", "{e}");
+        assert!(e["message"].as_str().unwrap_or_default().contains(field), "{e}");
+    }
+    assert_eq!(open().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_large_batch_pages_its_checks_without_a_second_proposal() -> R {
+    let w = world().await?;
+    let token = w.tok().await?;
+    w.set_limit(&token, "rate_per_min", 1000).await?;
+    // the pages come back to back; refill the call bucket so its burst of 20 never ends the walk
+    let refill = || {
+        sqlx::query("update mcp_rate set tokens = 20 from api_token t where mcp_rate.token_id = t.id and t.prefix = $1")
+            .bind(&token[..15])
+            .execute(&w.db.pool)
+    };
+    let c = w.connect(&token).await?;
+    let doc = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
+    let rows: Vec<Value> = (0..100)
+        .map(|i| json!({"name": format!("Synthetic {i}"), "value": i, "unit": "g", "date": "2026-09-14", "page": 1}))
+        .collect();
+    let mut call = json!({"profile": "alex", "kind": "observations", "request_id": Uuid::new_v4(),
+                          "payload": {"doc_id": doc, "rows": rows}});
+    refill().await?;
+    let first = c.call_tool("propose", call.clone()).await?.ok();
+    assert_eq!(first["data"]["summary"]["rows"], 100, "{}", first["data"]["summary"]);
+    assert_eq!(first["budget"]["truncated"], true, "{}", first["budget"]);
+    assert!(first["budget"]["tokens_est"].as_u64().is_some_and(|n| n <= 1000));
+    let proposal = first["data"]["proposal_id"].clone();
+    let open: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    let mut names: Vec<Value> = first["data"]["rows"].as_array().cloned().unwrap_or_default();
+    let mut cursor = first["next_cursor"].clone();
+    while let Some(next) = cursor.as_str() {
+        call["cursor"] = json!(next);
+        refill().await?;
+        let page = c.call_tool("propose", call.clone()).await?.ok();
+        assert_eq!(page["data"]["proposal_id"], proposal);
+        assert!(page["budget"]["tokens_est"].as_u64().is_some_and(|n| n <= 1000));
+        let rows = page["data"]["rows"].as_array().cloned().unwrap_or_default();
+        assert!(!rows.is_empty() && names.len() + rows.len() <= 100);
+        names.extend(rows);
+        cursor = page["next_cursor"].clone();
+    }
+    assert_eq!(names.len(), 100);
+    let after: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(after, open, "reading the checks queued another proposal");
+
+    // Without a request id, the cursor must still never create another write.
+    let mut legacy = json!({"profile": "alex", "kind": "observations", "payload": call["payload"]});
+    refill().await?;
+    let pending = c.call_tool("propose", legacy.clone()).await?.ok();
+    assert_eq!(pending["data"]["proposal_id"], proposal);
+    legacy["cursor"] = pending["next_cursor"].clone();
+    refill().await?;
+    let second = c.call_tool("propose", legacy.clone()).await?.ok();
+    assert_eq!(second["data"]["proposal_id"], proposal);
+    let it = item(&w, proposal.as_str().unwrap_or_default()).await?;
+    let mut conn = w.conn().await?;
+    review::dismiss(&mut conn, item_id(&it)?, w.user("alex"), None).await?;
+    refill().await?;
+    let refused = c.call_tool("propose", legacy).await?.err();
+    assert_eq!(refused["code"], "bad_input");
+    let remaining: i64 = sqlx::query_scalar("select count(*) from review_item where status = 'open'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(remaining, open - 1);
     Ok(())
 }
 
@@ -522,5 +822,107 @@ async fn a_retry_whose_original_is_settled_meanwhile_queues_nothing_new() -> R {
     // the rows this retry computed are no part of the proposal the reviewer decided
     assert!(answer["data"].get("rows").is_none(), "{answer}");
     assert!(answer["data"].get("checks").is_none(), "{answer}");
+    Ok(())
+}
+
+/// A request_id names its own proposal: a new one queues a new review item even while an open one
+/// holds the same payload. The same request_id replays, and a call without one still finds the open item.
+#[tokio::test]
+async fn a_new_request_id_queues_its_own_proposal() -> R {
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let args = |request_id: Option<Uuid>| {
+        let mut a = json!({"profile": "alex", "kind": "note", "payload": {"text": "Synthetic note to review"}});
+        if let Some(id) = request_id {
+            a["request_id"] = json!(id);
+        }
+        a
+    };
+    let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = c.call_tool("propose", args(Some(one))).await?.ok();
+    let second = c.call_tool("propose", args(Some(two))).await?.ok();
+    assert_ne!(second["data"]["proposal_id"], first["data"]["proposal_id"], "{second}");
+    assert!(second["data"].get("duplicate_of_open_proposal").is_none(), "{second}");
+    let replay = c.call_tool("propose", args(Some(one))).await?.ok();
+    assert_eq!(replay["data"]["proposal_id"], first["data"]["proposal_id"]);
+    assert_eq!(replay["data"]["replayed"], true);
+    let plain = c.call_tool("propose", args(None)).await?.ok();
+    assert_eq!(plain["data"]["duplicate_of_open_proposal"], true, "{plain}");
+    Ok(())
+}
+
+/// A proposal's cursor reads the rows its first page was checked against. When a retry without a
+/// cursor checks the rows again and refreshes the open item, the old cursor is refused instead of
+/// paging into the new checks.
+#[tokio::test]
+async fn a_cursor_from_before_a_refresh_is_refused() -> R {
+    let w = world().await?;
+    let token = w.tok().await?;
+    w.set_limit(&token, "rate_per_min", 1000).await?;
+    let c = w.connect(&token).await?;
+    let rows: Vec<Value> = (0..100)
+        .map(|i| json!({"name": format!("Synthetic {i}"), "value": i, "unit": "g", "date": "2026-09-14", "page": 1}))
+        .collect();
+    let mut call = json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": w.doc_id, "rows": rows}});
+    let first = c.call_tool("propose", call.clone()).await?.ok();
+    let proposal = first["data"]["proposal_id"].clone();
+    let cursor = first["next_cursor"].clone();
+    assert!(cursor.is_string(), "{first}");
+
+    // the unchanged proposal pages normally
+    call["cursor"] = cursor.clone();
+    let page = c.call_tool("propose", call.clone()).await?.ok();
+    assert_eq!(page["data"]["proposal_id"], proposal);
+
+    // the report's day moves, so every row's date check fails; a cursorless retry refreshes the item
+    sqlx::query(
+        "update document set collected_at = '2020-01-01T12:00:00Z', reported_at = '2020-01-01T12:00:00Z' where id = $1",
+    )
+    .bind(w.doc_id)
+    .execute(&w.db.pool)
+    .await?;
+    let mut retry = call.clone();
+    if let Some(args) = retry.as_object_mut() {
+        args.shift_remove("cursor");
+    }
+    let refreshed = c.call_tool("propose", retry).await?.ok();
+    assert_eq!(refreshed["data"]["proposal_id"], proposal);
+    assert_ne!(
+        refreshed["data"]["rows"][0], first["data"]["rows"][0],
+        "the checks did not change"
+    );
+
+    let stale = c.call_tool("propose", call).await?.err();
+    assert_eq!(stale["code"], "bad_input", "{stale}");
+    Ok(())
+}
+
+/// The page and box numbers an agent sends as numeric strings pass the schema; the parser reads
+/// them and keeps its own range checks.
+#[tokio::test]
+async fn numeric_strings_for_page_and_bbox_are_read_as_numbers() -> R {
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let row = |page: Value, bbox: Value| {
+        json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": w.doc_id, "rows": [
+            {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": page, "bbox": bbox}
+        ]}})
+    };
+    let queued = c
+        .call_tool("propose", row(json!("1"), json!(["10", "20", "30.5", "40"])))
+        .await?
+        .ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review", "{queued}");
+    let stored = item(&w, queued["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    assert_eq!(stored["payload"]["payload"]["rows"][0]["page"], 1, "{stored}");
+    for (page, bbox, field) in [
+        (json!("0"), Value::Null, "page"),
+        (json!("one"), Value::Null, "page"),
+        (json!(1), json!(["10", "x", "30", "40"]), "bbox"),
+    ] {
+        let e = c.call_tool("propose", row(page, bbox)).await?.err();
+        assert_eq!(e["code"], "bad_input", "{e}");
+        assert!(e["message"].as_str().unwrap_or_default().contains(field), "{e}");
+    }
     Ok(())
 }

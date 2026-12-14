@@ -238,11 +238,18 @@ async fn transfer_requires_an_import_role_on_the_selected_profile() -> R {
         "append_import_chunk",
         "submit_import",
         "get_import_status",
+        "cancel_import",
     ] {
         assert!(!description(name)?.contains("  "), "{name}");
     }
     let begin = description("begin_import")?;
-    for term in ["purpose to document", "24 hours", "four open transfers"] {
+    for term in [
+        "purpose to document",
+        "24 hours",
+        "four open transfers",
+        "glucose monitor export",
+        "Import & review",
+    ] {
         assert!(begin.contains(term), "{begin}");
     }
     assert!(description("get_import_status")?.contains("unknown after 24 hours"));

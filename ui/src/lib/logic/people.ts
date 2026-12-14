@@ -101,6 +101,26 @@ export function liveConsents<T extends { revoked_at: string | null; expires_at: 
 	return (list ?? []).filter((c) => !c.revoked_at && new Date(c.expires_at) > now);
 }
 
+type TokenTimes = { id: string; revoked_at: string | null; expires_at: string; last_used_at: string | null };
+
+/** Personal access tokens an agent can still use: not revoked and not expired. */
+export function liveTokens<T extends TokenTimes>(list: T[] | null | undefined, now = new Date()): T[] {
+	return liveConsents(list, now);
+}
+
+/** Tokens that ran out on their own: listed apart, never counted as access. */
+export function expiredTokens<T extends TokenTimes>(list: T[] | null | undefined, now = new Date()): T[] {
+	return (list ?? []).filter((x) => !x.revoked_at && new Date(x.expires_at) <= now);
+}
+
+/** The live token whose daily budget the screen shows: the one picked, else the one used last, else the first. */
+export function budgetToken<T extends TokenTimes>(live: T[], picked: string | null): T | null {
+	const chosen = live.find((x) => x.id === picked);
+	if (chosen) return chosen;
+	const used = live.filter((x) => x.last_used_at).sort((a, b) => Date.parse(b.last_used_at ?? '') - Date.parse(a.last_used_at ?? ''));
+	return used[0] ?? live[0] ?? null;
+}
+
 /** True when removing this passkey leaves no way in but the recovery codes. */
 export function lastSignIn(passkeys: number, password: boolean, oidc: boolean): boolean {
 	return passkeys <= 1 && !password && !oidc;

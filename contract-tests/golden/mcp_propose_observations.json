@@ -47,7 +47,12 @@
         }
       }
     },
-    "status": "=queued_for_review"
+    "status": "=queued_for_review",
+    "summary": {
+      "grounded": "int",
+      "rows": "int",
+      "with_failed_checks": "int"
+    }
   },
   "db_versions": {},
   "evidence": {
