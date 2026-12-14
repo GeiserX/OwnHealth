@@ -109,6 +109,13 @@ const SOURCES: &[(&str, Source)] = &[
             Ok(words)
         })
     }),
+    ("health_log", |_| {
+        Box::pin(async {
+            let mut words = dict_words("hl_")?;
+            words.push(json!({"link_read_only": ownhealth_api::routes::health_log::LINK_READ_ONLY}));
+            Ok(words)
+        })
+    }),
     ("review_source_conflicts", |_| {
         Box::pin(async {
             Ok(vec![json!([
