@@ -14,7 +14,7 @@ This document is the build spec for v0.1 (8 tools over personal access tokens) a
 | Transport | Streamable HTTP only. Canonical resource URI `https://<host>/mcp` (no trailing slash) |
 | Origin check | `Origin` header validated against the configured public URL; mismatch is 403 |
 | Bind | Container listens on the compose network; the reverse proxy terminates TLS. The docs recommend LAN or VPN exposure only |
-| Server state | None between requests. Pagination positions are signed opaque cursors passed as tool arguments |
+| Server state | None between requests. Pagination positions are sealed opaque cursors passed as tool arguments |
 | Tool order | `tools/list` sorted by name, so the list is deterministic |
 | Caching | List and resource results carry `ttlMs` and `cacheScope: "private"` (never shared) |
 | Deprecated features we do not use | Sampling, Roots, Logging (deprecated in 2026-07-28). Server logs go to stderr and OpenTelemetry |
@@ -171,7 +171,7 @@ Common fields:
 | Summary first | `detail: "summary"` by default. `"full"` adds per-row metadata and normal values |
 | Token budget | Default ~4k tokens, hard max 15k (under Claude Code's default 25k `MAX_MCP_OUTPUT_TOKENS`). The server estimates tokens as `len(json)/3.5` and stops adding rows before the cap, setting `truncated: true` and a `next_cursor` |
 | Citations | Every fact carries `src` (one id or a list). Ids match `^src_[a-z0-9_]+$` (for example `src_a12`, or `src_g_2b3c4d5e` for genome facts), resolve through `get_source` or `ownhealth://source/{src_id}`, and stay stable for the life of the row |
-| Pagination | Opaque `cursor` / `next_cursor`: base64url of `{query_hash, as_of, last_key}` with an HMAC. Stateless. A cursor from a different query or token is rejected |
+| Pagination | Opaque `cursor` / `next_cursor`: the read cutoff and the last sort key, encrypted and authenticated with the query hash bound in. Stateless. An agent cannot read a raw id or date from it. A cursor from a different query or token is rejected |
 | `as_of` | ISO date or datetime. Means "what the store knew then": rows with `recorded_at <= as_of` and `effective_at <= as_of`, minus rows retracted or superseded before `as_of`. A record with no `effective_at` (a condition or medication with an unknown start) counts once its `recorded_at <= as_of`, so current status and `check_drug` still see it. Same `as_of` and same rule pack give the same answer. A re-derivation supersedes the rows it changes ([architecture.md section 13](architecture.md#13-upgrades-and-migrations)), so a past `as_of` returns the derived values (LOINC, canonical value and unit, interpretation) known then |
 | Lifecycle | Every fact has a lifecycle `status`: `provisional` (waiting in the review queue or not yet confirmed), `current`, `superseded` or `retracted`. Clinical verification (`provisional`, `confirmed`) is a separate field beside it. Tools return `current` facts by default; `provisional` ones appear only in `pending[]`. Rows open in the review queue are not facts: `get_health_status` only counts them, in `review_open` (the open rows of that profile whose kind the token's scopes would read), and no tool returns their values |
 | Units | Every value carries the printed `value` and `unit` (the truth layer). A `canonical` block adds the converted value in the token's unit preference (`si`, `conventional` or `as_reported`). Unconvertible units are never dropped: they come back with `canonical: null` and a `limitations` entry |

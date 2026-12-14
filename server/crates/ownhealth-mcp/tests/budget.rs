@@ -172,9 +172,10 @@ async fn cursor_is_bound_to_query_and_token() -> R {
     a["query"] = json!("otro");
     a["cursor"] = json!(cursor);
     assert_eq!(c.call_tool("search_observations", a).await?.err()["code"], "bad_input");
-    let (body, mac) = cursor.split_once('.').expect("body.mac");
-    let tail = if &body[body.len() - 2..] != "AA" { "AA" } else { "BB" };
-    let forged = format!("{}{tail}.{mac}", &body[..body.len() - 2]);
+    // the cursor is sealed: one changed character must not open
+    let mid = cursor.len() / 2;
+    let flip = if &cursor[mid..mid + 1] == "A" { "B" } else { "A" };
+    let forged = format!("{}{flip}{}", &cursor[..mid], &cursor[mid + 1..]);
     let mut a = args.clone();
     a["cursor"] = json!(forged);
     assert_eq!(c.call_tool("search_observations", a).await?.err()["code"], "bad_input");

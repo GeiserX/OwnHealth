@@ -5,6 +5,8 @@ mod common;
 
 use std::collections::BTreeSet;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -81,6 +83,62 @@ async fn every_pending_document_is_listed_once_while_the_queue_changes() -> R {
     let unique: BTreeSet<String> = seen.iter().cloned().collect();
     assert_eq!(unique.len(), seen.len(), "a document was listed twice");
     assert_eq!(unique, wanted, "documents missing from the listing");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_cursor_hides_document_ids_and_dates_outside_full_mode() -> R {
+    let w = world().await?;
+    let docs = scans(&w, 210, 1, json!({"pages": [1]})).await?;
+    let day: String =
+        sqlx::query_scalar("select to_char(min(created_at) at time zone 'utc', 'YYYY-MM-DD') from document")
+            .fetch_one(&w.db.pool)
+            .await?;
+    for mode in ["pseudonymous", "minimal"] {
+        let token = w
+            .token(Tok {
+                identity_mode: mode,
+                ..Tok::default()
+            })
+            .await?;
+        roomy_token(&w).await?;
+        let alex = w.handle(&token, "alex").await?;
+        let c = w.connect(&token).await?;
+        let args = json!({"profile": alex, "state": "unparsed"});
+        let first = c.call("list_pending_documents", args.clone()).await?.ok();
+        let cursor = first["next_cursor"].as_str().unwrap_or_default().to_string();
+        assert!(!cursor.is_empty(), "{mode}: one page held every document");
+        // whatever an agent can decode from the cursor, raw or as base64url
+        let mut readable = vec![cursor.clone()];
+        readable.extend(
+            cursor
+                .split('.')
+                .filter_map(|part| URL_SAFE_NO_PAD.decode(part.trim_end_matches('=')).ok())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+        );
+        for text in &readable {
+            assert!(!text.contains(&day), "{mode}: the cursor shows the date: {text}");
+            for id in &docs {
+                assert!(
+                    !text.contains(&id.to_string()) && !text.contains(&id.simple().to_string()),
+                    "{mode}: the cursor shows a document id: {text}"
+                );
+            }
+        }
+        let mut next = args.clone();
+        next["cursor"] = json!(cursor);
+        let second = c.call("list_pending_documents", next).await?.ok();
+        let ids = |page: &Value| -> BTreeSet<String> {
+            page["data"]["documents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d["doc_id"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert!(!ids(&second).is_empty(), "{mode}: the cursor did not page on");
+        assert!(ids(&first).is_disjoint(&ids(&second)), "{mode}: a page repeated");
+    }
     Ok(())
 }
 

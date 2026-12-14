@@ -38,7 +38,6 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset,
 use ownhealth_core::access::{self, Permission, Principal, ProfileRef, Scopes};
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
 use ownhealth_core::mcp_receipts::lock_token;
-use ownhealth_core::pyjson::py_isoformat;
 use ownhealth_core::{Error, Runtime};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -47,8 +46,7 @@ use uuid::Uuid;
 
 use crate::egress::{Admission, Egress, Sealed};
 use crate::envelope::{
-    self, Fields, ToolError, collect_src_ids, count_facts, decode_cursor, dumps, encode_cursor, estimate_tokens,
-    query_hash, tokens_of,
+    self, Fields, ToolError, collect_src_ids, count_facts, dumps, estimate_tokens, query_hash, tokens_of,
 };
 use crate::gate::{self, GenomeGate, Withheld};
 use crate::limits::{self, Limits, Usage};
@@ -1166,37 +1164,22 @@ async fn run(
         as_of.at = Some(db_now(&mut *conn).await?);
     }
     let secret = rt.settings.secret_key.clone();
-    if v2 && let Some(cursor) = args.get("cursor").and_then(Value::as_str) {
+    // Every cursor is sealed: its sort key can hold a raw id or date that a pseudonymous or minimal
+    // token must never read, so no tool hands out a cursor an agent can decode.
+    if let Some(cursor) = args
+        .get("cursor")
+        .and_then(Value::as_str)
+        .filter(|c| v2 || !c.is_empty())
+    {
         let page = v2_contract::decode_page(&secret, &qhash, cursor)?;
-        as_of.day = page.cutoff.date_naive();
-        as_of.label = as_of.day.to_string();
         as_of.at = Some(page.cutoff);
-        inner = Some(page.after);
-    } else if let Some(cursor) = args.get("cursor").and_then(Value::as_str).filter(|c| !c.is_empty()) {
-        let (cur_as_of, key) = decode_cursor(&secret, cursor, &qhash).map_err(|e| {
-            ToolError::fix(
-                "bad_input",
-                format!("Bad cursor: {e}."),
-                "Repeat the call without cursor.",
-            )
-        })?;
-        offset = match key.get("off") {
-            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
-            _ => 0,
-        };
-        inner = key.get("inner").cloned().filter(|v| !v.is_null());
-        if let Some(a) = cur_as_of {
-            let at = DateTime::parse_from_rfc3339(&a)
-                .ok()
-                .or_else(|| parse_iso_datetime(&a))
-                .ok_or_else(|| {
-                    ToolError::fix(
-                        "bad_input",
-                        "Bad cursor: malformed cursor.",
-                        "Repeat the call without cursor.",
-                    )
-                })?;
-            as_of.at = Some(at);
+        if v2 {
+            as_of.day = page.cutoff.date_naive();
+            as_of.label = as_of.day.to_string();
+            inner = Some(page.after);
+        } else {
+            offset = page.after.get("off").and_then(Value::as_u64).unwrap_or(0) as usize;
+            inner = page.after.get("inner").cloned().filter(|v| !v.is_null());
         }
     }
 
@@ -1496,7 +1479,7 @@ async fn finish_envelope(
         Some(a) => a,
         None => db_now(&mut *call.conn).await?,
     };
-    let pin_s = py_isoformat(&pin);
+    let seal = |after: Value| v2_contract::encode_page(secret, qhash, &v2_contract::Cursor { cutoff: pin, after });
     let profile = match call.perm.as_ref() {
         // a slug is a first name: minimal mode names the profile by its opaque handle on every tool;
         // a legacy tool with a keyset (list_pending_documents) otherwise keeps naming it by slug
@@ -1543,24 +1526,17 @@ async fn finish_envelope(
                     .as_ref()
                     .and_then(|keys| n.checked_sub(1).and_then(|i| keys.get(i)))
             {
-                Some(if v2_cursor {
-                    v2_contract::encode_page(
-                        secret,
-                        qhash,
-                        &v2_contract::Cursor {
-                            cutoff: pin,
-                            after: last.clone(),
-                        },
-                    )?
+                // a legacy tool reads its key back as the inner cursor
+                Some(seal(if v2_cursor {
+                    last.clone()
                 } else {
-                    // a legacy tool keeps its cursor format; the key rides as its inner cursor
-                    encode_cursor(secret, qhash, &pin_s, &json!({"inner": last}))
-                })
+                    json!({"inner": last})
+                })?)
             } else {
                 None
             }
         } else {
-            cursor_key.map(|k| encode_cursor(secret, qhash, &pin_s, &k))
+            cursor_key.map(seal).transpose()?
         };
         if let Some(f) = answer.finalize {
             d = f(d);
@@ -1664,6 +1640,7 @@ pub async fn finish(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use ownhealth_core::pyjson::py_isoformat;
 
     #[tokio::test]
     async fn submit_proposal_cap_uses_the_day_charged_by_the_pipeline() -> anyhow::Result<()> {
