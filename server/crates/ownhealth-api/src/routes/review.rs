@@ -601,16 +601,58 @@ async fn accept(
         }
     }
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_document)
-    let created = review::accept_with(
-        &mut tx,
+    let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
+    let mut apply = (*tx).begin().await?;
+    let accepted = review::accept_with(
+        &mut apply,
         &rt.blobs,
         item_id,
         principal.user_id.unwrap_or_default(),
         edits.as_ref(),
         locked_move.as_ref(),
     )
-    .await?;
+    .await;
+    let created = match accepted {
+        Ok(ids) => {
+            apply.commit().await?;
+            ids
+        }
+        // the profile's birth date changed while the export waited: nothing of the confirmation is
+        // kept, the item now names the current dates (under the profile lock still held), and the
+        // owner is asked again
+        Err(Error::Review(m))
+            if birth_date_hold && m == ownhealth_ingest_structured::apple_health::BIRTH_DATE_CHANGED =>
+        {
+            apply.rollback().await?;
+            ownhealth_ingest_structured::apple_health::refresh_birth_date_hold(&mut tx, &item).await?;
+            tx.commit().await?;
+            return Err(Error::Review(m).into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     audit(&mut tx, principal, &item, "review_accept").await?;
+    // the owner kept an export whose birth date is one day off the profile's: the audit names the pair
+    // this accept stored on the document, which is the pair the owner was shown. None when nothing was
+    // left to confirm (the profile meanwhile carries the export's date) or the export moved instead.
+    if birth_date_hold
+        && let Some(pair) = ownhealth_ingest_structured::apple_health::recorded_by(&mut tx, &item).await?
+    {
+        let mut e = review_audit(principal, "apple_health_birth_date_confirm");
+        e.profile_id = item.profile_id;
+        e.resource_type = Some("document".into());
+        e.resource_ids = Some(
+            item.document_id
+                .iter()
+                .map(Uuid::to_string)
+                .chain([item.id.to_string()])
+                .collect(),
+        );
+        e.args_summary = Some(format!(
+            "export birth date {}; profile birth date {}",
+            pair.export, pair.profile
+        ));
+        write_audit(&mut tx, &e).await?;
+    }
     tx.commit().await?;
     Ok(Json(
         json!({"id": item_id, "status": "accepted", "result_ids": created}),
