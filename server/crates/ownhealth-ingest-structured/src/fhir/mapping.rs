@@ -673,9 +673,16 @@ pub fn observation(r: &Value) -> Mapped {
         return unmapped("Observation without a value");
     }
     use ownhealth_core::observations::EffectivePrecision;
-    let precision = match effective.and_then(Value::as_str) {
-        Some(s) if s.len() == 10 => EffectivePrecision::Date,
-        Some(s) if s.len() > 10 => EffectivePrecision::Exact,
+    // The precision describes the `effective*` value only when that value parsed: a time taken from
+    // `issued` (or none at all) states no timing of the measurement. Length counts chars, as
+    // `parse_datetime` does.
+    let precision = match effective
+        .filter(|v| parse_datetime(Some(v)).is_some())
+        .and_then(Value::as_str)
+        .map(|s| s.chars().count())
+    {
+        Some(10) => EffectivePrecision::Date,
+        Some(n) if n > 10 => EffectivePrecision::Exact,
         _ => EffectivePrecision::Unspecified,
     };
     for row in &mut rows {
@@ -1478,6 +1485,48 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The precision of an Observation describes its `effective*` value only when that value parsed.
+    /// A time taken from `issued` instead states nothing about the measurement's timing.
+    #[test]
+    fn observation_precision_comes_only_from_a_parsed_effective_time() {
+        use ownhealth_core::observations::EffectivePrecision;
+        let issued = "2026-06-03T09:15:00+02:00";
+        let precision_and_time = |effective: &str| {
+            let r = json!({
+                "resourceType": "Observation",
+                "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+                "effectiveDateTime": effective,
+                "issued": issued,
+                "valueQuantity": {"value": 95, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+            });
+            match observation(&r) {
+                Mapped::Observations(rows) => (rows[0].effective_precision, rows[0].effective_at),
+                other => panic!("{other:?}"),
+            }
+        };
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).ok();
+        // controls: a parsed time is exact, a parsed date is a date
+        assert_eq!(
+            precision_and_time("2026-06-02T08:00:00+02:00"),
+            (EffectivePrecision::Exact, at("2026-06-02T08:00:00+02:00"))
+        );
+        assert_eq!(precision_and_time("2026-06-02").0, EffectivePrecision::Date);
+        // a time or a date that does not parse falls back to `issued`, with no stated timing
+        for bad in [
+            "2026-13-45T99:00:00Z",
+            "not a real timestamp",
+            "2026-02-30",
+            "02/06/2026",
+        ] {
+            assert_eq!(
+                precision_and_time(bad),
+                (EffectivePrecision::Unspecified, at(issued)),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn smart_name_keeps_non_ascii_letters_and_initials() {
