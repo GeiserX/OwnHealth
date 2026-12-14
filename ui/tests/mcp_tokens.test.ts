@@ -32,3 +32,19 @@ test('a picked token wins while it is live; once it expires the default comes ba
 	assert.equal(budgetToken(liveTokens(list, later), 'live-recent-use')?.id, 'live-old-use');
 	assert.equal(budgetToken(liveTokens(list, new Date('2027-04-01T00:00:00Z')), null), null);
 });
+
+test('the page tool names the five scopes an unextracted page needs, in every language', async () => {
+	const { dict } = await import('../src/lib/i18n/dict.ts');
+	const tables: Record<string, { i2_tool_page: string }> = { en: dict.en, es: dict.es };
+	for (const code of ['ca', 'de', 'fr', 'it', 'pt']) {
+		tables[code] = (await import(`../src/lib/i18n/${code}.ts`))[code];
+	}
+	for (const [code, table] of Object.entries(tables)) {
+		const text = table.i2_tool_page;
+		// gate.rs PAGE_ALL_SCOPES; read:genome_raw and read:wearables are not needed
+		for (const scope of ['read:labs', 'read:vitals', 'read:records', 'read:genome', 'read:sensitive']) {
+			assert.ok(text.includes(scope), `${code}: ${scope} in ${text}`);
+		}
+		assert.ok(!text.includes('read:wearables') && !text.includes('genome_raw'), `${code}: ${text}`);
+	}
+});

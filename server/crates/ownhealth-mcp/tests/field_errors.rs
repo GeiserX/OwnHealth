@@ -118,3 +118,28 @@ async fn malformed_ids_dates_and_metrics_name_the_field_and_the_form() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_malformed_transfer_id_points_back_at_begin_import() -> R {
+    let w = world().await?;
+    let c = w
+        .connect(&w.tok_scopes(scopes(&["read:records", "write:propose"])).await?)
+        .await?;
+    // as long as a UUID, so it passes the schema and reaches the tool
+    let status = json!({"profile": "alex", "transfer_id": "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"});
+    let e = c.call("get_import_status", status).await?.err();
+    names(&e, "transfer_id");
+    let fix = e["fix"].as_str().unwrap_or_default();
+    assert!(fix.contains("begin_import") && !fix.contains("random"), "{e}");
+    let e = c
+        .call(
+            "propose_change",
+            json!({"profile": "alex", "request_id": "not-a-uuid", "record_kind": "condition", "op": "add",
+                   "fields": {"text": "Synthetic rash"}}),
+        )
+        .await?
+        .err();
+    names(&e, "request_id");
+    assert!(e["fix"].as_str().unwrap_or_default().contains("random"), "{e}");
+    Ok(())
+}

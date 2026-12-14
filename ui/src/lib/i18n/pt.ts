@@ -1716,7 +1716,7 @@ export const pt: Table = {
 	i2_tool_cited: "a permissão do dado citado (+ read:documents_text para o seu texto)",
 	i2_tool_queue: "fila de revisão",
 	i2_tool_perday: "{n}/dia",
-	i2_tool_page: "{n}/dia; uma página ainda não extraída também precisa de todas as permissões de leitura, do interruptor de genoma para agentes e de um perfil adulto",
+	i2_tool_page: "{n}/dia; uma página ainda não extraída também precisa de read:labs, read:vitals, read:records, read:genome e read:sensitive, do interruptor de genoma para agentes e de um perfil adulto",
 	i2_revoke_failed: "Não foi possível revogar «{label}»: {msg}",
 	i2_audit_show: "Mostrar",
 	i2_audit_agents: "Agentes (MCP)",

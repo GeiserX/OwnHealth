@@ -1716,7 +1716,7 @@ export const de: Table = {
 	i2_tool_cited: "die Berechtigung der zitierten Angabe (+ read:documents_text für ihren Text)",
 	i2_tool_queue: "Prüfwarteschlange",
 	i2_tool_perday: "{n}/Tag",
-	i2_tool_page: "{n}/Tag; eine noch nicht ausgelesene Seite braucht zusätzlich jeden Lese-Scope, den Genom-Schalter für Agenten und ein erwachsenes Profil",
+	i2_tool_page: "{n}/Tag; eine noch nicht ausgelesene Seite braucht zusätzlich read:labs, read:vitals, read:records, read:genome und read:sensitive, den Genom-Schalter für Agenten und ein erwachsenes Profil",
 	i2_revoke_failed: "„{label}“ ließ sich nicht widerrufen: {msg}",
 	i2_audit_show: "Zeigen",
 	i2_audit_agents: "Agenten (MCP)",

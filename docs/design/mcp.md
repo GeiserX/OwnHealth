@@ -593,7 +593,7 @@ Purpose: the only write tool. The agent proposes; OwnHealth validates; a person 
 
 | Field | Value |
 |---|---|
-| Annotations | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` (with a `request_id`, a retry from the same token with the same resolved profile, `kind`, payload and `based_on` returns the first answer and the proposal's current `review_status`, after a decision too; without one, a retry matches only a proposal that is still open; a call from another token, or with different `based_on`, creates its own review item; the authorization check runs first), `openWorldHint: false` |
+| Annotations | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` (with a `request_id`, a retry from the same token with the same resolved profile, `kind`, payload and `based_on` returns the first answer and the proposal's current `review_status`, after a decision too; a new `request_id` always creates its own review item, and reusing a `request_id` with a changed `kind`, payload or `based_on` answers `idempotency_conflict`; without a `request_id`, a retry matches only a proposal that is still open, and a call from another token or with different `based_on` creates its own review item; the authorization check runs first), `openWorldHint: false` |
 | Budget | 1k |
 | Limits | Per-day and per-call caps in section 9.4 |
 

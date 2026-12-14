@@ -84,9 +84,9 @@ Every tool returns `structuredContent` plus a text block with the same facts, on
 
 ## Tools
 
-Start with `list_profiles`: it takes no `profile` and names every profile the token may read. Every other tool takes `profile`, except `get_source` and `get_document_page`, which take an id. In full and pseudonymous mode `profile` is a slug such as `alex`, or `me`; in minimal mode it is the `profile_…` handle `list_profiles` returns, and slugs are refused. With no `profile`, a tool that allows it uses the token's default profile. Writes use `propose`, `propose_change` or the reviewed import tools below.
+Start with `list_profiles`: it takes no `profile`, needs `read:summary`, and names every profile where the token holds `read:summary`. A token without `read:summary` names a profile by its slug or `me` in full and pseudonymous mode. In minimal mode it learns the handles from a refusal: a `profile` that is not a handle answers `profile_not_granted`, with the handles the token may use in `allowed`. Every other tool takes `profile`, except `get_source` and `get_document_page`, which take an id. In full and pseudonymous mode `profile` is a slug such as `alex`, or `me`; in minimal mode it is the `profile_…` handle `list_profiles` returns, and slugs are refused. With no `profile`, a tool that allows it uses the token's default profile. Writes use `propose`, `propose_change` or the reviewed import tools below.
 
-A typical correction runs read, correct, review, retry: `list_records` with `kind` and `id` gives the record's `id` and `version`; `propose_change` with `op: "correct"`, `target: {id, version}`, the changed `fields`, a `reason` and a fresh UUID `request_id` queues it; a person accepts or rejects it in Import & review; if the response is lost, the same call with the same `request_id` returns the first answer, and a changed call with that id is refused.
+A typical correction runs read, correct, review, retry: `list_records` with `kind` and `id` gives the record's `id` and `version`; `propose_change` with `op: "correct"`, `target: {id, version}`, the changed `fields`, a `reason` and a fresh UUID `request_id` queues it (to change an observation's note, also send the reading's `fields.note_id`, so a note a person edited since is not overwritten); a person accepts or rejects it in Import & review; if the response is lost, the same call with the same `request_id` returns the first answer, and a changed call with that id is refused.
 
 ### get_health_status
 
@@ -299,7 +299,7 @@ These tools need an import role, `read:records` and `write:propose` on the same 
 4. Call `get_import_status` with `profile` and `transfer_id` to resume at `next_offset` or check the review decision. An expired, unsubmitted transfer returns `unknown`. A person reviews the proposed file before the importer runs.
 5. To give up on a transfer that is not submitted (a checksum or format error, or a file you no longer want to send), call `cancel_import` with `profile` and `transfer_id`. Its staged bytes are erased and its slot is free at once; cancelling twice gives the same answer. A submitted transfer cannot be cancelled: it stays in Import & review until a person decides it.
 
-When all four slots are taken, `begin_import` answers `staging_quota`. Cancel an unsubmitted transfer, submit it, or wait: an unsubmitted transfer frees its slot 24 hours after `begin_import`. A submitted transfer counts until a person decides it.
+When all four slots are taken, `begin_import` answers `staging_quota`. Cancel an unsubmitted transfer, or wait: an unsubmitted transfer frees its slot 24 hours after `begin_import`. Submitting a transfer does not free its slot: a submitted transfer counts until a person decides it in Import & review.
 
 Use a fresh request ID for each operation. To retry after losing a response, send the same request ID and arguments. A `begin_import` retry reports the current status and offset. Submitting the same transfer with a fresh request ID returns its original proposal and current review state. Reusing the submit request ID replays that request’s original response.
 
@@ -383,7 +383,7 @@ Dated events of one profile: lab draws, conditions, medications, immunizations, 
 
 ### get_family_history
 
-A profile's family history: relatives (`view: "relatives"`), the parent-link pedigree, or derived clinical family patterns. `staged_evidence` finds files uploaded for an ancestor. Sensitive branches and evidence need `read:sensitive`. Needs `read:records`; changes go through `propose_change` with a family record kind.
+A profile's family history: relatives (`view: "members"`, the default), the parent-link pedigree, or derived clinical family patterns. `staged_evidence` finds files uploaded for an ancestor. Sensitive branches and evidence need `read:sensitive`. Needs `read:records`; changes go through `propose_change` with a family record kind.
 
 ### get_wearables
 

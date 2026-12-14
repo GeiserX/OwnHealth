@@ -1716,7 +1716,7 @@ export const ca: Table = {
 	i2_tool_cited: "el permís de la dada citada (+ read:documents_text per al seu text)",
 	i2_tool_queue: "cua de revisió",
 	i2_tool_perday: "{n}/dia",
-	i2_tool_page: "{n}/dia; una pàgina encara sense extreure també necessita tots els permisos de lectura, l’interruptor de genoma per a agents i un perfil adult",
+	i2_tool_page: "{n}/dia; una pàgina encara sense extreure també necessita read:labs, read:vitals, read:records, read:genome i read:sensitive, l’interruptor de genoma per a agents i un perfil adult",
 	i2_revoke_failed: "No s'ha pogut revocar «{label}»: {msg}",
 	i2_audit_show: "Mostrar",
 	i2_audit_agents: "Agents (MCP)",

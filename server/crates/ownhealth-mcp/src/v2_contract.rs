@@ -192,11 +192,21 @@ pub fn uuid_arg(args: &Map<String, Value>, field: &str) -> ToolResult<Uuid> {
             ToolError::fix(
                 BAD_INPUT,
                 format!("Invalid {field}: it is a UUID such as 3f2c9a4e-8b1d-4c7a-9e2f-5a6b7c8d9e0f."),
-                format!("Send a new random UUID as {field}."),
+                uuid_fix(field),
             )
             .with("field", json!(field))
             .into()
         })
+}
+
+/// How to correct a UUID argument: a request ID is the caller's own, any other ID names something
+/// an earlier answer returned, and a new random one would name nothing.
+fn uuid_fix(field: &str) -> String {
+    match field {
+        "request_id" => "Send a new random UUID as request_id.".into(),
+        "transfer_id" => "Send the transfer_id that begin_import returned for this file.".into(),
+        _ => format!("Send the {field} an earlier answer returned."),
+    }
 }
 
 /// A YYYY-MM-DD argument, or an error that names the field.
