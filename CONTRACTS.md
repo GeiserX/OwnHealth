@@ -154,7 +154,7 @@ never collide:
 | 1270-1279 | v1.0 Connected, sharing: SMART Health Links and the ICE card |
 | 1280-1289 | v1.0 Connected, ops: languages, partitions and other operations |
 | 1290-1299 | v1.0 Connected, after 1280: per-profile and pending-item data keys (1290, 1291), CGM CSV exports as wearables documents (1292), the Open Wearables user bound to a profile (1298) |
-| 1720 | wearables: daily values imported from a CSV, kept apart from device samples (1720: `wearable_derivation`, its method and time zone, and `wearable_derived_day`, one revisioned row per local date with its CSV row citation) |
+| 1600-1609 | wearables: daily values imported from a CSV, kept apart from device samples (1600: `wearable_derivation`, its method and time zone, and `wearable_derived_day`, one revisioned row per local date with its CSV row citation) |
 
 H and I have no migrations. Every new phase numbers after the highest shipped file: the migrator applies
 missing files in number order, so a lower number would run before files it depends on. Inside a phase,
@@ -216,7 +216,7 @@ Rules every tool follows (mcp.md 3, 9):
   hashed with `hash_arg`).
 - `propose` never auto-accepts; failed rows are queued and marked, never dropped.
 
-Derived wearable series (1720):
+Derived wearable series (1600):
 
 - `get_wearables` takes `view: derived` to list the series the token may read, and
   `derived_series`, `metric` and `statistic` with `view: series`, `from` and `to` (at most 366 local
