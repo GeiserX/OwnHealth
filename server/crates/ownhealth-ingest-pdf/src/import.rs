@@ -1304,6 +1304,13 @@ pub(crate) async fn accept_identity(
         .document_id
         .ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
     let locked = locked.ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
+    // an Apple Health export held for a birth date one day off: kept on its profile, the owner
+    // confirms the two dates they were shown, and its import runs again
+    if ownhealth_ingest_structured::apple_health::holds_birth_date(item) && Some(target) == item.profile_id {
+        use ownhealth_ingest_structured::apple_health::{BirthDates, confirm_birth_date};
+        confirm_birth_date(conn, item, user_id, BirthDates::seen(edits)?).await?;
+        return Ok(Vec::new());
+    }
     assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id)).await?;
     Ok(Vec::new())
 }
