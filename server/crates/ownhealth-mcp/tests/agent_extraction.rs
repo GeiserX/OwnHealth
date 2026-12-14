@@ -378,7 +378,8 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
         .await?;
     assert_eq!(r.sc["code"], "bad_input");
 
-    // pseudonymous: words yes, pixels no
+    // pseudonymous: words yes, pixels no. This mode never sees a document id, only its handle.
+    let handle = format!("doc_undated_{}", &doc.simple().to_string()[..8]);
     let pseudo = w
         .token(Tok {
             identity_mode: "pseudonymous",
@@ -389,14 +390,14 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
     let r = cp
         .call_tool(
             "get_document_page",
-            json!({"doc_id": doc.to_string(), "page": 1, "include": ["image"]}),
+            json!({"doc_id": handle, "page": 1, "include": ["image"]}),
         )
         .await?;
     assert!(!r.is_error, "{}", r.raw);
     assert_eq!(r.sc["data"]["image"], Value::Null);
     assert_eq!(r.raw["content"].as_array().map(Vec::len), Some(1));
     // a wordless page sends only a reader who gets pixels to the image; the others get a step they can take
-    let words = json!({"doc_id": doc.to_string(), "page": 1});
+    let words = json!({"doc_id": handle, "page": 1});
     let pseudo_advice = cp.call_tool("get_document_page", words.clone()).await?.sc["limitations"].to_string();
     assert!(!pseudo_advice.contains("read it from the image"), "{pseudo_advice}");
     assert!(pseudo_advice.contains("Import & review"), "{pseudo_advice}");
