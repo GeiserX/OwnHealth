@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ownhealth_contract_tests::{Client, Mcp, assert_envelope};
+use ownhealth_contract_tests::{Client, Mcp, assert_envelope, psql};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -34,6 +34,7 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
         "append_import_chunk",
         "submit_import",
         "get_import_status",
+        "cancel_import",
     ] {
         assert!(tools.iter().any(|tool| tool == name), "{name} missing");
     }
@@ -89,6 +90,8 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
         other.call("get_import_status", absent).await?.sc
     );
     assert_eq!(foreign.code(), Some("unknown"));
+    let refused = other.call("cancel_import", query.clone()).await?;
+    assert_eq!(refused.code(), Some("unknown"));
 
     let mut submit = query.clone();
     submit["request_id"] = json!("c52c1939-a477-4cd5-a0a8-d449a7a0f773");
@@ -99,6 +102,9 @@ async fn document_transfer_is_reviewed_resumable_and_discoverable() -> anyhow::R
     let receipt = &first["data"];
     assert_eq!(*receipt, retry["data"]);
     let proposal = receipt["proposal_id"].as_str().context("proposal id")?;
+    // The token can discard staging bytes only until the person owns the decision.
+    let refused = modern.call("cancel_import", query.clone()).await?;
+    assert_eq!(refused.code(), Some("bad_input"));
     let staged = api
         .get(&format!("/api/imports/review/{proposal}"))
         .await?
@@ -250,9 +256,10 @@ async fn document_transfer_applies_size_caps() -> anyhow::Result<()> {
 async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::Result<()> {
     let api = Client::new()?;
     let profile = api.new_relative().await?;
-    let mcp = api
-        .mcp(&["read:records", "write:propose"], &[&profile])
+    let (_, plain) = api
+        .token(json!({"scopes": ["read:records", "write:propose"], "profiles": [&profile]}))
         .await?;
+    let mcp = Mcp::new(&plain)?;
     let bytes = b"Fake image from a synthetic fixture";
     let declare = json!({
         "profile": profile, "purpose": "document", "format": "image", "filename": "synthetic.png",
@@ -330,7 +337,7 @@ async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::R
     assert_eq!(staged["data"]["status"], "staging");
     assert_eq!(staged["data"]["next_offset"], bytes.len());
 
-    let mut bad_hash = declare;
+    let mut bad_hash = declare.clone();
     bad_hash["request_id"] = json!("1cda8b4d-f67c-4ecf-a384-bba5d3fccf73");
     bad_hash["sha256"] = json!("0".repeat(64));
     let transfer = mcp.ok("begin_import", bad_hash).await?;
@@ -357,6 +364,38 @@ async fn document_transfer_rejects_invalid_declarations_and_bytes() -> anyhow::R
             .as_str()
             .is_some_and(|m| m.contains("checksum"))
     );
+
+    // This test makes more calls than the rate bucket's burst of 20; refill it so the quota checks
+    // below never meet rate_limited on a fast machine.
+    psql(&format!(
+        "update mcp_rate set tokens = 20 from api_token t where mcp_rate.token_id = t.id and t.prefix = '{}'",
+        &plain[..15]
+    ))?;
+    // The two rejected files hold two of the token's four slots. Fill the rest: the next begin is
+    // refused, and its remedy names cancel_import.
+    let mut fill = declare.clone();
+    for request in [
+        "1cda8b4d-f67c-4ecf-a384-bba5d3fccf74",
+        "1cda8b4d-f67c-4ecf-a384-bba5d3fccf75",
+    ] {
+        fill["request_id"] = json!(request);
+        mcp.ok("begin_import", fill.clone()).await?;
+    }
+    fill["request_id"] = json!("1cda8b4d-f67c-4ecf-a384-bba5d3fccf76");
+    let full = mcp.call("begin_import", fill.clone()).await?;
+    assert_eq!(full.code(), Some("staging_quota"));
+    assert!(full.sc.to_string().contains("cancel_import"), "{}", full.sc);
+    // Cancelling the checksum failure frees its slot at once; cancelling again is the same answer.
+    let cancel = json!({"profile": profile, "transfer_id": id});
+    for _ in 0..2 {
+        let cancelled = mcp.ok("cancel_import", cancel.clone()).await?;
+        assert_eq!(cancelled["data"]["status"], "cancelled");
+    }
+    assert_eq!(
+        mcp.call("get_import_status", cancel).await?.code(),
+        Some("unknown")
+    );
+    mcp.ok("begin_import", fill).await?;
     Ok(())
 }
 

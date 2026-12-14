@@ -238,6 +238,7 @@ async fn transfer_requires_an_import_role_on_the_selected_profile() -> R {
         "append_import_chunk",
         "submit_import",
         "get_import_status",
+        "cancel_import",
     ] {
         assert!(!description(name)?.contains("  "), "{name}");
     }
@@ -248,6 +249,8 @@ async fn transfer_requires_an_import_role_on_the_selected_profile() -> R {
         "format to wearable_daily_csv",
         "24 hours",
         "four open transfers",
+        "glucose monitor export",
+        "Import & review",
     ] {
         assert!(begin.contains(term), "{begin}");
     }

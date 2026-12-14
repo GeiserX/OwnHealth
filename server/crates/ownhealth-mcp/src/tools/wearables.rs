@@ -45,7 +45,8 @@ fn input_schema() -> Value {
         ),
         (
             "metric".into(),
-            json!({"type": "string", "minLength": 1, "maxLength": 64}),
+            json!({"enum": w::METRICS.iter().map(|m| m.0).collect::<Vec<_>>(),
+                   "description": "Required when view is series; omitted in summary: every metric."}),
         ),
         ("derived_series".into(), json!({"type": "string", "format": "uuid"})),
         ("statistic".into(), json!({"enum": ["mean", "median", "sum"]})),
@@ -56,6 +57,8 @@ fn input_schema() -> Value {
     json!({
         "type": "object",
         "required": ["profile", "from", "to"],
+        "if": {"properties": {"view": {"const": "series"}}, "required": ["view"]},
+        "then": {"required": ["metric"]},
         "properties": properties,
         "additionalProperties": false,
     })
@@ -347,25 +350,18 @@ async fn derived_read(
 }
 
 pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let date_arg = |name| {
-        call.arg_str(name)
-            .and_then(v2::date)
-            .ok_or_else(|| super::Fail::from(v2::bad_input()))
-    };
-    let (from, to) = (date_arg("from")?, date_arg("to")?);
-    if from > to {
-        return Err(v2::bad_input().into());
-    }
+    let (from, to) = v2::date_window(&call.args)?;
     let view = call.arg_str("view").unwrap_or("summary").to_string();
     let metric = call.arg_str("metric").map(str::to_owned);
+    let metrics: Vec<Value> = w::METRICS.iter().map(|m| json!(m.0)).collect();
     if metric.as_deref().is_some_and(|m| w::metric_info(m).is_none()) {
-        return Err(v2::bad_input().into());
+        return Err(v2::bad_input_at("metric", "is not a metric OwnHealth keeps", Some(&metrics)).into());
     }
     if view == "derived" || call.args.contains_key("derived_series") || call.args.contains_key("statistic") {
         return derived_read(call, &view, metric.as_deref(), from, to).await;
     }
     if view == "series" && metric.is_none() {
-        return Err(v2::bad_input().into());
+        return Err(v2::bad_input_at("metric", "is required when view is series", Some(&metrics)).into());
     }
     let after: Option<(String, String)> = call
         .inner_cursor

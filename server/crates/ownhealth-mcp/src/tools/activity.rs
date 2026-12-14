@@ -26,9 +26,10 @@ pub static SPEC: ToolSpec = ToolSpec {
     title: "Dated history",
     description: "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, \
 visits, imaging studies and documents (lab report files included), each with its source citation and the handle of the record behind \
-it. Events are derived views: read or correct the record by its handle.",
+it. Events are derived views: read or correct the record by its handle. Vitals and wearable data are \
+not events here: read them with search_observations or get_wearables.",
     input_schema,
-    any_scope: &["read:labs", "read:vitals", "read:records", "read:wearables"],
+    any_scope: &["read:labs", "read:records"],
     all_scopes: &[],
     profile_bound: true,
     read_only: true,
@@ -569,22 +570,26 @@ fn key(row: &Value) -> Value {
 }
 
 pub async fn get_timeline(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let date_arg = |name| {
-        call.arg_str(name)
-            .map(|value| v2::date(value).ok_or_else(|| super::Fail::from(v2::bad_input())))
+    let date_arg = |name: &str| {
+        call.args
+            .contains_key(name)
+            .then(|| v2::date_arg(&call.args, name))
             .transpose()
     };
     let (from, to) = (date_arg("from")?, date_arg("to")?);
-    if from.zip(to).is_some_and(|(from, to)| from > to) {
-        return Err(v2::bad_input().into());
+    if let Some((from, to)) = from.zip(to)
+        && from > to
+    {
+        return Err(v2::bad_input_at("to", &format!("{to} is before from ({from}); send from <= to"), None).into());
     }
+    let kinds: Vec<Value> = KINDS.iter().map(|k| json!(k)).collect();
     let raw: Vec<&str> = match call.args.get("kinds") {
         None => KINDS.to_vec(),
         Some(Value::Array(kinds)) => kinds.iter().filter_map(Value::as_str).collect(),
-        Some(_) => return Err(v2::bad_input().into()),
+        Some(_) => return Err(v2::bad_input_at("kinds", "is a list of kinds", Some(&kinds)).into()),
     };
-    if raw.iter().any(|k| !KINDS.contains(k)) {
-        return Err(v2::bad_input().into());
+    if let Some(unknown) = raw.iter().find(|k| !KINDS.contains(k)) {
+        return Err(v2::bad_input_at("kinds", &format!("{unknown} is not an accepted value"), Some(&kinds)).into());
     }
     // the 'static names, so the set outlives the mutable borrows of the call below
     let asked: BTreeSet<&'static str> = raw

@@ -75,18 +75,21 @@ async fn argument_errors_read_as_python_jsonschema_wrote_them() -> R {
     Ok(())
 }
 
-/// Shipped schemas and simpler v2 schemas remain covered by the legacy walker.
+/// Conditional schemas use the JSON Schema validator. Simple schemas keep the legacy wording.
 #[test]
-fn every_tool_schema_is_walked() {
+fn every_tool_schema_is_walked() -> R {
     use ownhealth_mcp::tools::{REGISTRY, pyschema};
-    for spec in REGISTRY
-        .into_iter()
-        .filter(|spec| !matches!(spec.name, "propose_change" | "begin_import"))
-    {
+    let invalid = json!({"profile": 1, "unexpected": [1.5, null]});
+    for spec in REGISTRY {
         let schema = (spec.input_schema)();
-        let walked = pyschema::iter_errors(&json!({"profile": 1, "unexpected": [1.5, null]}), &schema);
-        assert!(walked.is_some_and(|e| !e.is_empty()), "{}", spec.name);
+        if schema.get("allOf").is_some() || schema.get("if").is_some() {
+            assert!(!jsonschema::validator_for(&schema)?.is_valid(&invalid), "{}", spec.name);
+        } else {
+            let walked = pyschema::iter_errors(&invalid, &schema);
+            assert!(walked.is_some_and(|e| !e.is_empty()), "{}", spec.name);
+        }
     }
+    Ok(())
 }
 
 /// Conditional limits in the import schema use the v2 JSON Schema validator.

@@ -106,7 +106,9 @@ pub static BEGIN: ToolSpec = spec(
      Supply the filename, byte length and SHA-256. \
      Use transfer_id with append_import_chunk. Staging expires after 24 hours. \
      Each token can have four open transfers, including those waiting for review. \
-     Requires an import role and write:propose, plus read:records for documents or read:wearables for CSV.",
+     Requires an import role and write:propose, plus read:records for documents or read:wearables for CSV. \
+     A glucose monitor export (LibreView or Dexcom Clarity CSV) or another device export is not a document: \
+     ask the person to upload it in Import & review in the app, which reads its wall-clock times in their time zone.",
     begin_schema,
     false,
 );
@@ -130,6 +132,17 @@ pub static SUBMIT: ToolSpec = spec(
     false,
 );
 
+pub static CANCEL: ToolSpec = spec(
+    "cancel_import",
+    "Cancel a file import",
+    "Discard a transfer you started with this token that is not submitted yet: its staged bytes are \
+     erased and its staging slot is free at once. Use it after a checksum or format error, or for a file \
+     you no longer want to send, then start again with begin_import. Cancelling twice gives the same answer. \
+     A submitted transfer stays in Import & review until a person decides it.",
+    status_schema,
+    false,
+);
+
 pub static STATUS: ToolSpec = spec(
     "get_import_status",
     "Check a file import",
@@ -143,19 +156,12 @@ pub static STATUS: ToolSpec = spec(
 pub fn is_transfer(name: &str) -> bool {
     matches!(
         name,
-        "begin_import" | "append_import_chunk" | "submit_import" | "get_import_status"
+        "begin_import" | "append_import_chunk" | "submit_import" | "get_import_status" | "cancel_import"
     )
 }
 
 fn field_error(message: &'static str) -> ToolError {
     ToolError::fix("bad_input", message, "Check the tool's input schema.")
-}
-
-fn uuid(args: &Map<String, Value>, field: &'static str) -> ToolResult<Uuid> {
-    args.get(field)
-        .and_then(Value::as_str)
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| v2::bad_input().into())
 }
 
 fn transfer_error(error: TransferError) -> super::Fail {
@@ -181,18 +187,25 @@ fn transfer_error(error: TransferError) -> super::Fail {
         }
         TransferError::BadInput => ("bad_input", "Check filename, bytes and sha256 in the input schema."),
         TransferError::TooLarge => ("bad_input", "Check the declared bytes and the bytes_base64 chunk size."),
-        TransferError::Quota => ("staging_quota", "Finish an open transfer or wait for one to expire."),
+        TransferError::Quota => (
+            "staging_quota",
+            "Each token holds four transfers. Discard an unsubmitted one with cancel_import, or submit it; \
+             an unsubmitted transfer also frees its slot 24 hours after begin_import. A submitted transfer \
+             counts until a person decides it in Import & review.",
+        ),
         TransferError::Incomplete => (
             "bad_input",
             "Send the remaining bytes from next_offset before submitting.",
         ),
         TransferError::Checksum => (
             "bad_input",
-            "Start a new transfer using the SHA-256 of the complete file.",
+            "Discard this transfer with cancel_import, then start a new one with the SHA-256 of the complete file.",
         ),
         TransferError::Unsupported => (
             "bad_input",
-            "Set format to pdf, image (PNG or JPEG), fhir_json, fhir_ndjson, ccda or wearable_daily_csv and send matching bytes.",
+            "Discard this transfer with cancel_import, then begin again with format pdf, image (PNG or JPEG), \
+             fhir_json, fhir_ndjson, ccda or wearable_daily_csv and matching bytes. A glucose monitor or other \
+             device export goes through Import & review in the app instead.",
         ),
         TransferError::DailyCsv(issue) => {
             return ToolError::fix("bad_input", issue.to_string(), "Use the Wearables daily CSV template.").into();
@@ -251,7 +264,7 @@ pub(super) async fn begin_submit(
     args: &Map<String, Value>,
 ) -> ToolResult<Transaction<'static, Postgres>> {
     let token = token.ok_or_else(v2::scope_missing)?;
-    let id = uuid(args, "transfer_id")?;
+    let id = v2::uuid_arg(args, "transfer_id")?;
     loop {
         let mut tx = pool.begin().await?;
         let claimed: bool = sqlx::query_scalar(
@@ -282,8 +295,8 @@ pub(super) async fn verify_submit(
 ) -> ToolResult<Verification> {
     let profile = args.get("profile").and_then(Value::as_str).ok_or_else(v2::bad_input)?;
     let token = principal.token_id.ok_or_else(v2::scope_missing)?;
-    let id = uuid(args, "transfer_id")?;
-    let request_id = uuid(args, "request_id")?;
+    let id = v2::uuid_arg(args, "transfer_id")?;
+    let request_id = v2::uuid_arg(args, "request_id")?;
     let fingerprint = fingerprint(args, Some(id))?;
 
     let mut preflight = conn.begin().await?;
@@ -327,8 +340,14 @@ pub(super) async fn write(
     let access = access(call.conn, token, profile_id).await?;
     let tool = call.tool.as_str();
     let id = (tool != BEGIN.name)
-        .then(|| uuid(&call.args, "transfer_id"))
+        .then(|| v2::uuid_arg(&call.args, "transfer_id"))
         .transpose()?;
+    if let Some(id) = id.filter(|_| tool == CANCEL.name) {
+        import_transfer::cancel(call.conn, &access, id)
+            .await
+            .map_err(transfer_error)?;
+        return answer(json!({"transfer_id": id, "status": "cancelled"}));
+    }
     let submit = match id {
         Some(id) if tool == APPEND.name => {
             import_transfer::check_owner(call.conn, &access, id)
@@ -346,7 +365,7 @@ pub(super) async fn write(
     let key = ReceiptKey {
         tool,
         profile_id,
-        request_id: uuid(&call.args, "request_id")?,
+        request_id: v2::uuid_arg(&call.args, "request_id")?,
         fingerprint: &fingerprint(&call.args, id)?,
     };
     match lock.receipt(call.conn, &key).await? {
@@ -445,7 +464,7 @@ pub async fn status(call: &mut Call<'_>) -> ToolResult<Answer> {
     let profile = call.profile_id()?;
     let token = call.principal.token_id.ok_or_else(v2::scope_missing)?;
     let access = access(call.conn, token, profile).await?;
-    let id = uuid(&call.args, "transfer_id")?;
+    let id = v2::uuid_arg(&call.args, "transfer_id")?;
     let status = import_transfer::inspect(call.conn, &access, id)
         .await
         .map_err(transfer_error)?;
