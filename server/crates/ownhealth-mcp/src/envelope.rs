@@ -1,6 +1,6 @@
 //! The MCP response envelope (`mcp/envelope.py`, mcp.md 3, 9.1): the common shape, Python's compact
-//! JSON (byte for byte, so budgets and hashes match the Python server), the token estimate, signed
-//! cursors and the walkers that count facts and collect src ids.
+//! JSON (byte for byte, so budgets and hashes match the Python server), the token estimate
+//! and the walkers that count facts and collect src ids.
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};

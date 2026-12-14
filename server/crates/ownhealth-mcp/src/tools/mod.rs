@@ -1424,7 +1424,7 @@ async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> 
     Ok(gate::prune_v2(data, &hidden, withheld))
 }
 
-/// Prune, redact, cut to the budget, sign the cursor, render the text block.
+/// Prune, redact, cut to the budget, seal the cursor, render the text block.
 async fn finish_envelope(
     call: &mut Call<'_>,
     mut answer: Answer,
