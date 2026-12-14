@@ -513,14 +513,14 @@ async fn individual_decisions_require_a_compatible_target_and_can_close_a_linked
 
 #[tokio::test]
 async fn archive_pdf_needs_archive_approval_and_saves_with_collection_precision() -> R {
-    for (time_known, precision) in [(false, "date"), (true, "exact")] {
+    for (timing, precision) in [("date", "date"), ("exact", "exact")] {
         let app = app().await?;
         let (file, _) = original(&app).await?;
         let doc = serde_json::from_value(file["document_id"].clone())?;
         let (id, _) = candidate(&app, doc).await?;
         // the importer writes both keys from the same printed collection clock
-        sqlx::query("update review_item set payload = payload || jsonb_build_object('archive_time_known', $2::boolean, 'effective_precision', $3::text) where id = $1")
-            .bind(id).bind(time_known).bind(precision).execute(&app.rt.pool).await?;
+        sqlx::query("update review_item set payload = payload || jsonb_build_object('archive_timing', $2::text, 'effective_precision', $3::text) where id = $1")
+            .bind(id).bind(timing).bind(precision).execute(&app.rt.pool).await?;
         assert_eq!(
             app.post("alex", &format!("/review/{id}/accept"), Some(json!({})))
                 .await?
@@ -1048,10 +1048,35 @@ async fn ordinary_and_reviewed_reuploads_clear_retracted_archive_pdf_intake() ->
         let (_, doc) = app.get("alex", &format!("/documents/{id}")).await?;
         assert_eq!(doc["status"], "active", "{doc}");
         assert_eq!(doc["flags"]["archive_source"], Value::Null, "{doc}");
+        // Archive intake also forced reviewed ingest; only a reviewed reupload keeps it.
+        assert_eq!(
+            doc["flags"]["reviewed_ingest"],
+            json!(reviewed.then_some(true)),
+            "{doc}"
+        );
         assert_eq!(
             app.get("alex", &format!("/documents/{id}/archive")).await?.0,
             StatusCode::NOT_FOUND
         );
+        if !reviewed {
+            // The ordinary reupload imports as a fresh ordinary upload: its clean row saves itself.
+            let doc_id: Uuid = id.parse()?;
+            let mut tx = app.rt.pool.begin().await?;
+            let summary = ownhealth_ingest_pdf::import_pdf(&mut tx, &app.rt.blobs, doc_id, true).await?;
+            tx.commit().await?;
+            let open = app
+                .count(&format!(
+                    "select count(*) from review_item where document_id = '{doc_id}' and status = 'open'
+                     and kind = 'candidate_row'"
+                ))
+                .await?;
+            let saved = app
+                .count(&format!(
+                    "select count(*) from observation where document_id = '{doc_id}' and status = 'current'"
+                ))
+                .await?;
+            assert_eq!((open, saved), (0, 1), "{}", summary.to_value());
+        }
     }
     Ok(())
 }
@@ -1580,4 +1605,220 @@ fn each_record_kind_locks_its_own_table_with_a_fixed_statement() {
         assert!(sql.contains(&from), "{kind:?}: {sql}");
         assert_eq!(sql.matches(" from ").count(), 1, "{kind:?}: {sql}");
     }
+}
+
+#[tokio::test]
+async fn a_target_without_a_row_key_is_refused_before_any_approval() -> R {
+    let app = app().await?;
+    let target = saved_lab(&app, "92").await?;
+    let (file, _) = original(&app).await?;
+    let path = format!(
+        "/documents/{}/archive",
+        file["document_id"].as_str().context("document id")?
+    );
+    let (_, preview) = app.get("alex", &path).await?;
+    let (status, body) = app
+        .post(
+            "alex",
+            &path,
+            Some(json!({"version":preview["version"], "target":target})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        app.count("select count(*) from audit_event where action = 'archive_approve'")
+            .await?,
+        0
+    );
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pdf_clock_in_another_zone_needs_an_individual_link_to_a_date_only_reading() -> R {
+    let app = app().await?;
+    let target = saved_lab(&app, "92").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026 08:15 +02:00", "")).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["outcome"], "ambiguous", "{row}");
+    assert_eq!(row["matches"], json!([{"id":target,"exact":true}]), "{row}");
+    assert!(
+        row["reasons"]
+            .as_array()
+            .context("reasons")?
+            .contains(&json!("clock_not_kept")),
+        "{row}"
+    );
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":0}))
+    );
+    assert_eq!(
+        app.post(
+            "alex",
+            &path,
+            Some(json!({"version":preview["version"], "key":row["key"], "target":target}))
+        )
+        .await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pdf_clock_seconds_are_kept_and_read_before_the_zone() -> R {
+    for (collected, date) in [
+        ("14/09/2026 08:15:30", "2026-09-14T08:15:30+00:00"),
+        ("14/09/2026 08:15:30 +02:00", "2026-09-14"),
+    ] {
+        let app = app().await?;
+        let id = upload_archive_pdf(&app, &glucose_report(collected, "")).await?;
+        let (_, preview) = app.get("alex", &format!("/documents/{id}/archive")).await?;
+        assert_eq!(preview["rows"][0]["date"], date, "{collected}: {preview}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_undated_pdf_reading_cannot_be_edited_or_saved_on_the_import_day() -> R {
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("", "70 - 110")).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert!(
+        row["reasons"]
+            .as_array()
+            .context("reasons")?
+            .contains(&json!("date_invalid")),
+        "{row}"
+    );
+    assert_eq!(row["outcome"], "skipped", "{row}");
+    assert_eq!(row["can_edit"], false, "{row}");
+    let decision = json!({"version":preview["version"], "key":row["key"], "edits":{"value_num":"94"}});
+    assert_eq!(app.post("alex", &path, Some(decision)).await?.0, StatusCode::CONFLICT);
+    assert_eq!(
+        app.count("select count(*) from observation where document_id is not null")
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edit_that_still_exceeds_the_printed_range_keeps_the_printed_critical_flag() -> R {
+    for (value, interpretation) in [("310", "HH"), ("100", "N")] {
+        let app = app().await?;
+        saved_lab(&app, "103").await?;
+        let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+        // The demo PDF has no flag header, so its flag column is not read: give the queued row the
+        // print a lab with a critical flag makes, a value of 300 marked HH above 70 - 110.
+        sqlx::query(
+            "update review_item set payload = jsonb_set(jsonb_set(jsonb_set(jsonb_set(payload,
+               '{observation,printed_value}', '\"300\"'), '{observation,value_num}', '\"300\"'),
+               '{observation,printed_flag}', '\"HH\"'), '{observation,interpretation}', '\"HH\"')
+             where document_id = $1 and kind = 'candidate_row'",
+        )
+        .bind(id)
+        .execute(&app.rt.pool)
+        .await?;
+        let path = format!("/documents/{id}/archive");
+        let (_, preview) = app.get("alex", &path).await?;
+        let row = &preview["rows"][0];
+        assert_eq!(row["can_edit"], true, "{row}");
+        let decision = json!({"version":preview["version"], "key":row["key"], "edits":{"value_num":value}});
+        assert_eq!(
+            app.post("alex", &path, Some(decision)).await?,
+            (StatusCode::OK, json!({"accepted":1}))
+        );
+        let saved: Option<String> =
+            sqlx::query_scalar("select interpretation from observation where document_id is not null")
+                .fetch_one(&app.rt.pool)
+                .await?;
+        assert_eq!(saved.as_deref(), Some(interpretation), "{value}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_facts_show_the_saved_reading_beside_the_print() -> R {
+    let app = app().await?;
+    edit_conflicting_glucose(&app, json!({"value_num":"94"})).await?;
+    let doc: Uuid = sqlx::query_scalar("select document_id from observation where document_id is not null")
+        .fetch_one(&app.rt.pool)
+        .await?;
+    let (_, facts) = app.get("alex", &format!("/documents/{doc}/facts")).await?;
+    let fact = &facts["facts"][0];
+    assert_eq!(
+        (&fact["value"], &fact["saved_value"], &fact["saved_unit"]),
+        (&json!("92"), &json!("94"), &json!("mg/dL")),
+        "{facts}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_rows_on_distinct_pages_read_each_saved_record_once_and_keep_page_citations() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::archive::{ComparisonInput, RecordKind, compare_many};
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    let target = saved_record(&app, "allergy", json!({"substance":"Pollen"})).await?;
+    let page = || vec![LabRow::new("Glucosa", "92", "mg/dL", "")];
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026",
+        report_id: "LN-PAGES",
+        pages: vec![page(), page(), page()],
+    });
+    let doc = upload_archive_pdf(&app, &pdf).await?;
+    let sha = sha256_hex(&pdf)?;
+    let row = |page: i32| {
+        json!({
+            "source":{"sha256":sha, "page":page}, "kind":"allergy", "fields":{"substance":"Pollen"}
+        })
+    };
+    let path = sidecar_path(&app, &[row(1), row(2), row(3)]).await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    let decision = json!({"version":preview["version"], "key":preview["rows"][0]["key"], "target":target});
+    assert_eq!(
+        app.post("alex", &path, Some(decision)).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    let (_, preview) = app.get("alex", &path).await?;
+    let outcomes: Vec<_> = (0..3).map(|index| preview["rows"][index]["outcome"].clone()).collect();
+    assert_eq!(
+        outcomes,
+        [json!("linked"), json!("ambiguous"), json!("ambiguous")],
+        "{preview}"
+    );
+
+    let mut conn = app.rt.pool.acquire().await?;
+    let principal = Principal::session(app.family.user("alex"), app.family.household_id);
+    let perm = effective_permission(&mut conn, &principal, app.family.profile("alex")).await?;
+    let fields = json!({"substance":"Pollen"});
+    let fields = fields.as_object().context("fields")?;
+    let inputs: Vec<_> = (1..=3)
+        .map(|page| ComparisonInput {
+            kind: RecordKind::Allergy,
+            lab: None,
+            provider: None,
+            fields: Some(fields),
+            record_id: None,
+            source: Some((doc, page)),
+        })
+        .collect();
+    let compared = compare_many(&mut conn, &perm, &inputs).await?;
+    assert_eq!(compared.records_read, 1);
+    let linked: Vec<_> = compared.rows.iter().map(|row| row.matches[0].linked).collect();
+    assert_eq!(linked, [true, false, false]);
+    Ok(())
 }

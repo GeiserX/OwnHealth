@@ -8,7 +8,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, lock_own_permission};
-use ownhealth_core::archive::{self, Candidate, ComparisonInput, Fact, Lab, Locator, Outcome, Page, RecordKind};
+use ownhealth_core::archive::{
+    self, Candidate, ComparisonInput, Fact, Lab, Locator, Outcome, Page, PrintedTiming, RecordKind,
+};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::observations::ObservationIn;
@@ -288,7 +290,7 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
             continue;
         }
         let observation = ObservationIn::from_json(item.payload["observation"].clone())?;
-        let lab = Lab::from_pdf(&observation, item.payload["archive_time_known"] == true);
+        let lab = Lab::from_pdf(&observation, PrintedTiming::of_payload(&item.payload));
         let mut entry = Entry::skipped(item.id.to_string(), None);
         entry.kind = Some(RecordKind::Observation);
         entry.label = Some(lab.name.clone());
@@ -297,6 +299,9 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
         entry.detail = lab.range.clone();
         entry.date = Some(lab.at.map_or_else(|| lab.date.to_string(), |time| time.to_rfc3339()));
         entry.reasons.clone_from(&item.reasons);
+        if lab.timing == PrintedTiming::ClockDropped {
+            entry.reasons.push("clock_not_kept".into());
+        }
         entry.page = item.payload["page_no"]
             .as_i64()
             .and_then(|page| i32::try_from(page).ok());
@@ -370,7 +375,11 @@ async fn entries(
         if entry.matches_truncated {
             entry.reasons.push("too_many_matches".into());
         }
-        entry.can_edit = entry.pdf.is_some()
+        // An undated reading would be saved on the import day, and the editor cannot set a date.
+        entry.can_edit = entry
+            .pdf
+            .as_ref()
+            .is_some_and(|item| PrintedTiming::of_payload(&item.payload) != PrintedTiming::Undated)
             && perm.may_read_sensitive("read:labs")
             && matches!(
                 entry.outcome,
@@ -459,7 +468,9 @@ async fn edited_measurement(
     item: &ReviewItem,
     mut edits: serde_json::Map<String, Value>,
 ) -> R<Value> {
-    use ownhealth_normalize::{canonical_unit, convert, derivation_version, interpret, parse_range, range_language};
+    use ownhealth_normalize::{
+        canonical_unit, convert, derivation_version, interpret, parse_range, range_language, with_printed_critical,
+    };
     if edits.is_empty() {
         return Ok(Value::Object(edits));
     }
@@ -506,11 +517,15 @@ async fn edited_measurement(
             (value, from, to) if from == to => value,
             _ => None,
         };
-        interpret(
-            value,
-            updated.value_code.as_deref(),
-            range,
-            updated.value_cmp.as_deref(),
+        // The printed range still applies, so the lab's printed critical flag keeps its rule.
+        with_printed_critical(
+            interpret(
+                value,
+                updated.value_code.as_deref(),
+                range,
+                updated.value_cmp.as_deref(),
+            ),
+            original.printed_flag.as_deref(),
         )
     } else {
         None
@@ -567,6 +582,9 @@ async fn approve(
     Path(id): Path<Uuid>,
     Json(decision): Json<Decision>,
 ) -> R<Response> {
+    if decision.target.is_some() && decision.key.is_none() {
+        return Err(Error::Invalid("A target needs the key of the archive row that cites it.".into()).into());
+    }
     if let Some(edits) = &decision.edits
         && (decision.key.is_none()
             || decision.target.is_some()
@@ -616,7 +634,7 @@ async fn approve(
                     let observation = ObservationIn::from_json(item.payload["observation"].clone())?;
                     ownhealth_core::dedup::lock_manual_entry(&mut tx, perm.profile.id, &observation.alias_group)
                         .await?;
-                    let lab = Lab::from_pdf(&observation, item.payload["archive_time_known"] == true);
+                    let lab = Lab::from_pdf(&observation, PrintedTiming::of_payload(&item.payload));
                     let input = ComparisonInput {
                         kind: RecordKind::Observation,
                         lab: Some(&lab),

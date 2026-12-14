@@ -7,6 +7,7 @@ use std::sync::RwLock;
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
+use ownhealth_core::archive::PrintedTiming;
 use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
@@ -15,7 +16,7 @@ use ownhealth_core::dedup::{
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
-    CommitOptions, ObservationIn, confirm_observation, supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, supersede_observation_with_options,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
@@ -31,7 +32,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use crate::classify::{HouseholdMember, fold, identity_match_in_household, name_tokens};
+use crate::classify::{HouseholdMember, PrintedClock, fold, identity_match_in_household, name_tokens};
 use crate::extract::{Extraction, extract, extract_model};
 use crate::pages::page_phashes;
 use crate::tables::Row;
@@ -439,14 +440,8 @@ async fn import_locked(
     let (effective_at, date_check) = effective_at(&ext, &profile);
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
-    // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart.
-    // A printed 00:00 is a time. With no collection date the fallback date states no timing.
-    let time_known = ext.cls.collected_at.is_some() && ext.cls.collected_clock;
-    let effective_precision = match ext.cls.collected_at {
-        None => ownhealth_core::observations::EffectivePrecision::Unspecified,
-        Some(_) if time_known => ownhealth_core::observations::EffectivePrecision::Exact,
-        Some(_) => ownhealth_core::observations::EffectivePrecision::Date,
-    };
+    let (effective_precision, timing) = printed_timing(&ext.cls);
+    let time_known = timing == PrintedTiming::Exact;
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 
@@ -603,8 +598,7 @@ async fn import_locked(
         };
         if doc.reviewed_ingest || doc.archive_source {
             let result = if doc.archive_source {
-                submit_archive_candidate(&mut *conn, run_id, &cand, identity, threshold, provisional, time_known)
-                    .await?
+                submit_archive_candidate(&mut *conn, run_id, &cand, identity, threshold, provisional, timing).await?
             } else {
                 submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
             };
@@ -1550,6 +1544,20 @@ fn row_checks(row: &Row, page: &PageModel, uncertain_visibility: bool) -> Vec<Ch
         });
     }
     checks
+}
+
+/// The one rule for how much of a reading's collection time the report states. A collection date
+/// printed without a clock reads as midnight: level 3 cannot tell two draws apart. A printed 00:00 is
+/// a time. A clock in another zone keeps its date only. With no collection date the fallback date
+/// states no timing, and with no date at all the reading is undated: its date would be invented.
+fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision, PrintedTiming) {
+    match (cls.collected_at, cls.collected_clock) {
+        (None, _) if cls.reported_at.is_none() => (EffectivePrecision::Unspecified, PrintedTiming::Undated),
+        (None, _) => (EffectivePrecision::Unspecified, PrintedTiming::Date),
+        (Some(_), PrintedClock::Utc) => (EffectivePrecision::Exact, PrintedTiming::Exact),
+        (Some(_), PrintedClock::OtherZone) => (EffectivePrecision::Date, PrintedTiming::ClockDropped),
+        (Some(_), PrintedClock::None) => (EffectivePrecision::Date, PrintedTiming::Date),
+    }
 }
 
 fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check) {
