@@ -1668,3 +1668,59 @@ async fn a_trend_code_finds_an_alias_saved_with_a_unit() -> R {
     assert_eq!(s, StatusCode::NOT_FOUND, "{trend}");
     Ok(())
 }
+
+/// Two household aliases spell the same name in two languages for two groups: a name lookup on
+/// the trend and the search reads the alias of the language the request asks for.
+#[tokio::test]
+async fn a_name_lookup_reads_the_alias_of_the_requested_language() -> R {
+    let a = app().await?;
+    {
+        let mut tx = a.rt.pool.begin().await?;
+        row(&mut tx, &a.family, "2026-05-04", "Glucosa", "92", "mg/dL", "70 - 110").await?;
+        row(
+            &mut tx,
+            &a.family,
+            "2026-05-04",
+            "Proteínas totales",
+            "7,1",
+            "g/dL",
+            "6,4 - 8,3",
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    for (lang, group) in [("en", "glucose"), ("es", "total_protein")] {
+        let body = json!({"profile": "alex", "alias": "Synth X", "alias_group": group, "lang": lang});
+        let (s, r) = post(&a, "alex", "/aliases", body).await?;
+        assert_eq!(s, StatusCode::OK, "{r}");
+    }
+    let groups = |rows: &Value| -> Vec<String> {
+        rows["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i["alias_group"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for (tail, group) in [
+        ("&lang=en", "glucose"),
+        ("&lang=es", "total_protein"),
+        ("", "total_protein"),
+    ] {
+        let (s, t) = get(
+            &a,
+            "alex",
+            &format!("/profiles/alex/trend?code=Synth%20X&window=all{tail}"),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{tail}: {t}");
+        assert_eq!(t["alias_group"], json!(group), "{tail}: {t}");
+        let (s, o) = get(&a, "alex", &format!("/profiles/alex/observations?q=Synth%20X{tail}")).await?;
+        assert_eq!(s, StatusCode::OK, "{tail}: {o}");
+        assert_eq!(groups(&o), vec![group.to_string()], "{tail}: {o}");
+    }
+    Ok(())
+}

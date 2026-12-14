@@ -325,12 +325,13 @@ async fn query_groups(
     q: &str,
     household_id: Uuid,
     profile_id: Uuid,
+    lang: &str,
 ) -> ApiResult<BTreeSet<String>> {
     let res = normalize::resolve_analyte(
         Some(conn),
         q,
         &ResolveQuery {
-            lang: "es",
+            lang,
             household_id: Some(household_id),
             profile_id: Some(profile_id),
             lookup: true,
@@ -402,7 +403,7 @@ async fn observations(
         .filter(|r| behind.as_ref().is_none_or(|b| b.contains(&r.alias_group)))
         .collect();
     if let Some(text_q) = text_q {
-        let groups = query_groups(&mut tx, text_q, perm.profile.household_id, perm.profile.id).await?;
+        let groups = query_groups(&mut tx, text_q, perm.profile.household_id, perm.profile.id, lang).await?;
         let fq = tables::fold(text_q);
         rows.retain(|r| groups.contains(&r.alias_group) || tables::fold(&r.printed_name).contains(&fq));
     }
@@ -463,6 +464,7 @@ async fn group_for_code(
     profile_id: Uuid,
     code: &str,
     household_id: Uuid,
+    lang: &str,
     visible: impl Fn(&str, bool) -> bool,
 ) -> ApiResult<Option<String>> {
     let c = code.strip_prefix("LOINC:").unwrap_or(code);
@@ -492,7 +494,7 @@ async fn group_for_code(
         Some(conn),
         code,
         &ResolveQuery {
-            lang: "es",
+            lang,
             household_id: Some(household_id),
             profile_id: Some(profile_id),
             lookup: true,
@@ -820,7 +822,7 @@ async fn trend(
     let behind = groups_named(&mut tx, &perm, profile_id, code, None, visible).await?;
     let found = match &behind {
         Some(b) => b.first().cloned(),
-        None => group_for_code(&mut tx, profile_id, code, perm.profile.household_id, visible).await?,
+        None => group_for_code(&mut tx, profile_id, code, perm.profile.household_id, lang, visible).await?,
     };
     let Some(group) = found else {
         return Err(ApiError::new(
