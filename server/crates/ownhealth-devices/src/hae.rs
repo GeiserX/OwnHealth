@@ -161,8 +161,8 @@ pub struct Point {
 
 /// What a push held: mapped points, and what was skipped by reason (`metric:<name>`, `unit:<name>`,
 /// `bad_point:<name>`, `invalid:<name>` for a value nothing could measure, `bad_time`). `lossy` names
-/// our metrics that lost a point of this push: their
-/// stored samples are never retired on this push's word (`import_push`).
+/// our metrics that lost a point of this push: their stored samples are never retired on this push's
+/// word (`import_push`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Parsed {
     pub points: Vec<Point>,

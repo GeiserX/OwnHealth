@@ -1057,6 +1057,36 @@ async fn an_hour_sent_in_halves_and_then_whole_counts_once() -> R {
 }
 
 #[tokio::test]
+async fn a_refused_value_never_revises_the_reading_it_replaces() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    import(&env, &source, &steps(&[("10:00", 40.0), ("10:30", 60.0)])).await?;
+    // hourly buckets again, but the 10:30 half arrives as a count no body could make: it is refused,
+    // and the push no longer holds every steps bucket of its range, so the stored half stays
+    let o = import(
+        &env,
+        &source,
+        &steps(&[("10:00", 100.0), ("10:30", -5.0), ("11:00", 70.0)]),
+    )
+    .await?;
+    assert_eq!((o.seen, o.new, o.duplicate), (3, 1, 1), "{o:?}");
+    assert_eq!(
+        o.problems.iter().map(|p| p.message.as_str()).collect::<Vec<_>>(),
+        ["invalid:step_count x1"],
+        "{o:?}"
+    );
+    assert_eq!(
+        stored(&env, "steps").await?,
+        vec![
+            ("11-02 09:00".into(), None, 100.0),
+            ("11-02 09:30".into(), None, 60.0),
+            ("11-02 10:00".into(), None, 70.0),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_last_hour_of_a_push_covers_its_halves_too() -> R {
     let env = Env::new().await?;
     let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
