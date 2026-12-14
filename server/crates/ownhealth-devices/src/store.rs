@@ -13,7 +13,8 @@
 //!   retracting an older export leaves what a newer one still holds.
 //! - `Newer`: account exports (Garmin, Fitbit, Strava) are snapshots, and a later one can correct a
 //!   day an earlier one held unfinished. The export with the later generation owns a key both hold:
-//!   its newest reading, then its upload. Its document's flags keep it (`<flag>.latest`), so an older
+//!   its newest reading, then its archive's first upload. Its document's flags keep it (`<flag>.latest`,
+//!   `<flag>.uploaded`), so an older
 //!   snapshot uploaded again, or imported again after a retraction, never takes a key back.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,15 +65,32 @@ fn generation_sql(flag: &str) -> String {
     format!("coalesce(cast(d.flags -> cast({flag} as text) ->> 'latest' as timestamptz), 'infinity'::timestamptz)")
 }
 
+/// SQL: when the archive of export document `{d}` was first uploaded (`<flag>.uploaded`, the earliest
+/// upload of the same archive file), else the document's own upload. The same archive sent again later
+/// is filed as a new document when its projection changed (a day that ended since), and it must keep
+/// the place of its first upload, or it would pass the exports that came between.
+pub(crate) fn uploaded_sql(d: &str, flag: &str) -> String {
+    format!("coalesce(cast({d}.flags -> cast({flag} as text) ->> 'uploaded' as timestamptz), {d}.created_at)")
+}
+
+/// SQL: the end of a day total that starts at `{t}`: 24 elapsed hours, as the import sets it, whatever
+/// the session's time zone (`interval '1 day'` follows the zone's clock across a DST change).
+fn day_after(t: &str) -> String {
+    format!("({t} + interval '24 hours')")
+}
+
 /// SQL: the export that owns sample row `{row}` is of an older generation than this one, or there is
-/// no active one. A generation is the export's newest reading, then its upload. `flag`, `latest` and
-/// `doc` name the parameters holding the export flag, this export's newest reading and its document.
+/// no active one. A generation is the export's newest reading, then its archive's first upload
+/// ([`uploaded_sql`]). `flag`, `latest` and `doc` name the parameters holding the export flag, this
+/// export's newest reading and its document.
 fn older_owner(row: &str, flag: &str, latest: &str, doc: &str) -> String {
     format!(
         "not exists (select 1 from document d where d.id = {row}.document_id and d.status = 'active' \
-         and ({generation}, d.created_at) >= (cast({latest} as timestamptz), \
-         (select created_at from document where id = {doc})))",
-        generation = generation_sql(flag)
+         and ({generation}, {owner_uploaded}) >= (cast({latest} as timestamptz), \
+         (select {uploaded} from document u where u.id = {doc})))",
+        generation = generation_sql(flag),
+        owner_uploaded = uploaded_sql("d", flag),
+        uploaded = uploaded_sql("u", flag),
     )
 }
 
@@ -85,9 +103,10 @@ fn older_owner(row: &str, flag: &str, latest: &str, doc: &str) -> String {
 fn takes_over(row: &str, end: &str, flag: &str, latest: &str, doc: &str) -> String {
     format!(
         "(({row}.t_end is null and {end} is not null and not exists (select 1 from document d \
-         where d.id = {row}.document_id and d.status = 'active' and {generation} >= {row}.t + interval '1 day')) \
+         where d.id = {row}.document_id and d.status = 'active' and {generation} >= {end_of_day})) \
          or {older})",
         generation = generation_sql(flag),
+        end_of_day = day_after(&format!("{row}.t")),
         older = older_owner(row, flag, latest, doc)
     )
 }
@@ -387,10 +406,11 @@ pub async fn settle_local_days(
         "select cast(x.i as bigint), w.t, w.t = x.t, {lw} = {lx}, {takes} from unnest(cast($3 as text[]), \
          cast($4 as timestamptz[]), cast($5 as smallint[]), cast($9 as timestamptz[])) with ordinality \
          as x(m, t, tz, te, i) join (select s.*, s.tz_offset_min as tz from wearable_sample s \
-         where s.profile_id = $1 and s.source_id = $6 and (s.t_end is null or s.t_end = s.t + interval '1 day')) w \
+         where s.profile_id = $1 and s.source_id = $6 and (s.t_end is null or s.t_end = {closed})) w \
          on w.metric = x.m and w.t > x.t - interval '2 days' and w.t < x.t + interval '2 days' \
          and (w.t = x.t or {lw} = {lx})",
         takes = takes_over("w", "x.te", "$7", "$8", "$2"),
+        closed = day_after("s.t"),
         lw = local_day_sql("w"),
         lx = local_day_sql("x"),
     );
@@ -490,8 +510,10 @@ pub struct SettledDays {
 /// own source `primary` before details had a source of their own, to `detail`. The caller reads the
 /// keys from the export's own record of which file each reading came from, never from the time of
 /// day. Without the move, a window spanning both keeps only one of the two sources and the older days
-/// drop out of the series. A key `detail` already holds stays there and the older copy goes. Returns
-/// how many readings moved or went.
+/// drop out of the series. A key both sources hold keeps the copy of the later generation
+/// (`Conflict::Newer`): `conflict` is the legacy export's own, its generation read from its stored
+/// readings. Returns how many readings moved or went.
+#[allow(clippy::too_many_arguments)]
 pub async fn move_legacy_details(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -499,15 +521,41 @@ pub async fn move_legacy_details(
     primary: i16,
     detail: i16,
     keys: &[(&'static str, DateTime<Utc>)],
+    conflict: Conflict,
     touched: &mut Touched,
 ) -> Result<i64> {
     if keys.is_empty() || primary == detail {
         return Ok(0);
     }
+    let Conflict::Newer { flag, latest } = conflict else {
+        return Err(Error::Invalid(
+            "a legacy export moves its details by its generation".into(),
+        ));
+    };
     let metrics: Vec<&str> = keys.iter().map(|k| k.0).collect();
     let ts: Vec<DateTime<Utc>> = keys.iter().map(|k| k.1).collect();
     let of_doc = "s.profile_id = $1 and s.source_id = $2 and s.document_id = $4 \
          and (s.metric, s.t) in (select * from unnest(cast($5 as text[]), cast($6 as timestamptz[])))";
+    // a detail copy an export of an older generation wrote while the legacy one could not be read
+    let older: Vec<(String, DateTime<Utc>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "delete from wearable_sample x where x.profile_id = $1 and x.source_id = $3 \
+         and exists (select 1 from wearable_sample s where {of_doc} and s.metric = x.metric and s.t = x.t) \
+         and {older} returning x.metric, x.t",
+        older = older_owner("x", "$7", "$8", "$4"),
+    )))
+    .bind(profile_id)
+    .bind(primary)
+    .bind(detail)
+    .bind(document_id)
+    .bind(&metrics)
+    .bind(&ts)
+    .bind(flag)
+    .bind(latest)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (metric, t) in &older {
+        touched.mark(metric.clone(), detail, *t);
+    }
     let gone: Vec<(String, DateTime<Utc>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "delete from wearable_sample s where {of_doc} and exists (select 1 from wearable_sample d \
          where d.profile_id = s.profile_id and d.metric = s.metric and d.source_id = $3 and d.t = s.t) \
@@ -536,7 +584,7 @@ pub async fn move_legacy_details(
         touched.mark(metric.clone(), primary, *t);
         touched.mark(metric.clone(), detail, *t);
     }
-    Ok((gone.len() + moved.len()) as i64)
+    Ok((older.len() + gone.len() + moved.len()) as i64)
 }
 
 /// The indexes of the `samples` a stored reading of their metric and source overlaps at another start:
