@@ -661,18 +661,24 @@ fn zone_not_utc(after_clock: &str) -> bool {
     })
 }
 
+/// The date with its printed clock, and whether that clock is a known UTC time (00:00 included).
 fn datetime_with_clock(s: &str) -> Option<(NaiveDateTime, bool)> {
     let d = parse_date(s)?;
+    let clock = parse_clock(s);
+    Some((
+        d.and_time(clock.map_or(NaiveTime::MIN, |(t, _)| t)),
+        clock.is_some_and(|(_, utc)| utc),
+    ))
+}
+
+/// The clock time printed beside a date, 00:00 included, and whether it reads as UTC; None when only
+/// a date is printed.
+fn parse_clock(s: &str) -> Option<(NaiveTime, bool)> {
     let rest = DATE_NUM.replace_all(&fold(s), " ").into_owned();
-    let clock = TIME.captures(&rest);
-    let t = clock
-        .as_ref()
-        .and_then(|m| NaiveTime::from_hms_opt(num(m, 1)? as u32, num(m, 2)? as u32, 0));
-    let zoned = clock
-        .as_ref()
-        .and_then(|m| m.get(0))
-        .is_some_and(|m| zone_not_utc(&rest[m.end()..]));
-    Some((d.and_time(t.unwrap_or(NaiveTime::MIN)), t.is_some() && !zoned))
+    let m = TIME.captures(&rest)?;
+    let t = NaiveTime::from_hms_opt(num(&m, 1)? as u32, num(&m, 2)? as u32, 0)?;
+    let utc = m.get(0).is_some_and(|all| !zone_not_utc(&rest[all.end()..]));
+    Some((t, utc))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -684,7 +690,9 @@ pub struct Classification {
     pub birth_date: Option<NaiveDate>,
     pub sample_id: Option<String>,
     pub collected_at: Option<NaiveDateTime>,
-    pub collection_clock_printed: bool,
+    /// `collected_at` was printed with a UTC clock time (00:00 included), not as a date alone or with a
+    /// clock in another zone.
+    pub collected_clock: bool,
     pub reported_at: Option<NaiveDateTime>,
     pub report_status: String,
 }
@@ -699,7 +707,7 @@ impl Default for Classification {
             birth_date: None,
             sample_id: None,
             collected_at: None,
-            collection_clock_printed: false,
+            collected_clock: false,
             reported_at: None,
             report_status: "final".into(),
         }
@@ -1027,9 +1035,9 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
                     }
                 }
                 "collected" if c.collected_at.is_none() => {
-                    if let Some((date, clock_printed)) = datetime_with_clock(&value) {
+                    if let Some((date, clock)) = datetime_with_clock(&value) {
                         c.collected_at = Some(date);
-                        c.collection_clock_printed = clock_printed;
+                        c.collected_clock = clock;
                     }
                 }
                 "reported" if c.reported_at.is_none() => c.reported_at = parse_datetime(&value),
@@ -1233,7 +1241,7 @@ mod tests {
         assert_eq!(c.patient_name.as_deref(), Some("RIVERA, ALEX"));
         assert_eq!(c.birth_date, Some(d(1979, 5, 14)));
         assert_eq!(c.collected_at, d(2026, 9, 14).and_hms_opt(8, 15, 0));
-        assert!(c.collection_clock_printed);
+        assert!(c.collected_clock);
         assert_eq!(c.reported_at, d(2026, 9, 14).and_hms_opt(13, 40, 0));
         assert_eq!(c.sample_id.as_deref(), Some("LN-1"));
     }

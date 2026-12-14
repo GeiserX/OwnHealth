@@ -518,8 +518,9 @@ async fn archive_pdf_needs_archive_approval_and_saves_with_collection_precision(
         let (file, _) = original(&app).await?;
         let doc = serde_json::from_value(file["document_id"].clone())?;
         let (id, _) = candidate(&app, doc).await?;
-        sqlx::query("update review_item set payload = payload || jsonb_build_object('archive_time_known', $2::boolean) where id = $1")
-            .bind(id).bind(time_known).execute(&app.rt.pool).await?;
+        // the importer writes both keys from the same printed collection clock
+        sqlx::query("update review_item set payload = payload || jsonb_build_object('archive_time_known', $2::boolean, 'effective_precision', $3::text) where id = $1")
+            .bind(id).bind(time_known).bind(precision).execute(&app.rt.pool).await?;
         assert_eq!(
             app.post("alex", &format!("/review/{id}/accept"), Some(json!({})))
                 .await?
