@@ -191,10 +191,49 @@ fn same_feed(source: &Source, profile_id: Option<Uuid>, config: &Value) -> bool 
         && (source.kind != "nightscout" || site_address(&source.config) == site_address(config))
 }
 
+/// Why a personal feed's delivery is refused when its inbox moved, was switched off or went while the
+/// delivery waited. Nothing of the delivery is stored.
+pub const STALE_DELIVERY: &str = "This delivery is out of date. Check the connection and try again.";
+
+/// Why a personal feed cannot be pointed at another person or site.
+pub const FEED_KEEPS_ITS_BINDING: &str = "This connection keeps its person, address and history. Switch it off and add \
+                                          a new connection for another person or site.";
+
+/// Refuse a change of a personal feed's person or site (`None`: that part stays). Other kinds pass.
+pub fn check_feed_binding(source: &Source, profile_id: Option<Option<Uuid>>, config: Option<&Value>) -> Result<()> {
+    if PERSONAL_FEED_KINDS.contains(&source.kind.as_str())
+        && !same_feed(
+            source,
+            profile_id.unwrap_or(source.profile_id),
+            config.unwrap_or(&source.config),
+        )
+    {
+        return Err(Error::Lifecycle(FEED_KEEPS_ITS_BINDING.into()));
+    }
+    Ok(())
+}
+
 /// Recheck a snapshot in the transaction that writes its delivery. A late poll must not write over
 /// another run's watermark, and switching off the old feed also stops deliveries already in flight.
+///
+/// The profile first, then the source row, as profile deletion takes them: the delivery then writes
+/// rows of the profile (its foreign keys lock it) and files documents (`arrive` locks it `FOR SHARE`),
+/// so a delivery that held the source while it waited for the profile would wait in a cycle with a
+/// deletion. `FOR SHARE` is the strongest mode the delivery asks for later, so it never upgrades.
 pub async fn lock_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> Result<()> {
-    crate::lock_set::lock_source(&mut *conn, snapshot.id, crate::lock_set::RowMode::Update).await?;
+    let stale = || Error::Lifecycle(STALE_DELIVERY.into());
+    let profile = snapshot.profile_id.ok_or_else(stale)?;
+    let alive = crate::review_locks::lock_connector_source(
+        &mut *conn,
+        profile,
+        crate::lock_set::RowMode::Share,
+        snapshot.id,
+        crate::lock_set::RowMode::Update,
+    )
+    .await?;
+    if !alive {
+        return Err(stale());
+    }
     check_personal_feed(conn, snapshot).await
 }
 
@@ -211,9 +250,7 @@ pub async fn check_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> 
             && s.token_prefix == snapshot.token_prefix
             && (s.kind != "nightscout" || s.cursor == snapshot.cursor)
     }) {
-        return Err(Error::Lifecycle(
-            "This delivery is out of date. Check the connection and try again.".into(),
-        ));
+        return Err(Error::Lifecycle(STALE_DELIVERY.into()));
     }
     Ok(())
 }
@@ -247,19 +284,7 @@ pub async fn update_source(conn: &mut PgConnection, id: Uuid, p: &SourcePatch) -
         let current = query_source(&mut tx, id, false)
             .await?
             .ok_or_else(|| Error::NotFound("Unknown source.".into()))?;
-        if PERSONAL_FEED_KINDS.contains(&current.kind.as_str())
-            && !same_feed(
-                &current,
-                p.profile_id.unwrap_or(current.profile_id),
-                p.config.as_ref().unwrap_or(&current.config),
-            )
-        {
-            return Err(Error::Lifecycle(
-                "This connection keeps its person, address and history. Switch it off and add a new connection \
-                 for another person or site."
-                    .into(),
-            ));
-        }
+        check_feed_binding(&current, p.profile_id, p.config.as_ref())?;
     }
     let row: Option<Source> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(id)

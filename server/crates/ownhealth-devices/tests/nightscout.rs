@@ -556,11 +556,7 @@ async fn stale_nightscout_poll_cannot_write_samples_or_move_the_cursor() -> R {
     let mut conn = env.db.pool.acquire().await?;
     let advanced = json!({"date_ms": now.timestamp_millis()});
     sources::save_cursor(&mut conn, source.id, &advanced).await?;
-    assert!(
-        nightscout::poll_nightscout(env.ctx.clone(), source.clone())
-            .await
-            .is_err()
-    );
+    stale_refusal(nightscout::poll_nightscout(env.ctx.clone(), source.clone()).await)?;
     let latest = sources::get_source(&mut conn, source.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("source"))?;
@@ -570,7 +566,7 @@ async fn stale_nightscout_poll_cannot_write_samples_or_move_the_cursor() -> R {
         .await?;
     let replacement = ns_source(&env, &new, "v1", Some(TOKEN), true).await?;
     assert_eq!(poll(&env, replacement.id).await?["items_new"], 2);
-    assert!(nightscout::poll_nightscout(env.ctx.clone(), latest).await.is_err());
+    stale_refusal(nightscout::poll_nightscout(env.ctx.clone(), latest).await)?;
     let values: Vec<f64> = sqlx::query_scalar("select v::float8 from wearable_sample where profile_id = $1 order by t")
         .bind(env.fam.profile("lucia"))
         .fetch_all(&mut *conn)
@@ -579,6 +575,19 @@ async fn stale_nightscout_poll_cannot_write_samples_or_move_the_cursor() -> R {
     assert_eq!(
         sources::get_source(&mut conn, source.id).await?.and_then(|s| s.cursor),
         Some(advanced)
+    );
+    Ok(())
+}
+
+/// A poll refused because its feed changed while it read the site: the lifecycle refusal, by its text.
+fn stale_refusal(polled: Result<sources::RunOutcome, jobs::JobError>) -> R {
+    let Err(refused) = polled else {
+        anyhow::bail!("a stale poll was let through: {polled:?}");
+    };
+    assert_eq!(
+        (refused.type_name.as_str(), refused.message.as_str()),
+        ("LifecycleError", sources::STALE_DELIVERY),
+        "{refused:?}"
     );
     Ok(())
 }

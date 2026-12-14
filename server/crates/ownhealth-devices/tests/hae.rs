@@ -978,12 +978,23 @@ async fn stale_phone_delivery_cannot_write_after_the_inbox_is_switched_off() -> 
         .execute(&mut *tx)
         .await?;
     let body = serde_json::to_vec(&push(start() + Duration::hours(10)))?;
-    assert!(hae::import_push(&mut tx, &env.blobs, &source, &body).await.is_err());
+    let refused = hae::import_push(&mut tx, &env.blobs, &source, &body).await.err();
+    assert!(
+        matches!(&refused, Some(ownhealth_core::Error::Lifecycle(m)) if m == ownhealth_core::sources::STALE_DELIVERY),
+        "{refused:?}"
+    );
     tx.commit().await?;
     let items: i64 = sqlx::query_scalar("select count(*) from source_item where source_id = $1")
         .bind(source.id)
         .fetch_one(&env.db.pool)
         .await?;
     assert_eq!(items, 0);
+    // nor its body: the refusal comes before the file is written
+    use sha2::Digest as _;
+    let sha = hex::encode(sha2::Sha256::digest(&body));
+    assert!(
+        !env.blobs
+            .exists(ownhealth_core::blobs::BlobOwner::Profile(env.fam.profile("alex")), &sha)
+    );
     Ok(())
 }
