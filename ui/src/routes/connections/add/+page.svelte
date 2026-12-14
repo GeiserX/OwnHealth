@@ -18,7 +18,7 @@
 	import { t } from '#lib/i18n/index.svelte';
 	import { copyText, manageable } from '#lib/logic/inbox';
 	import { app } from '#lib/state/app.svelte';
-	import { clientFor, defaultLabel, hitsOf, needsSecret, saveIssuer, scopeLine, serverPick, tokenFacts, typedServer } from './wizard';
+	import { clientFor, defaultLabel, feedState, hitsOf, needsSecret, saveIssuer, scopeLine, serverPick, sharedOnce, tokenFacts, typedServer } from './wizard';
 
 	const profiles = new Loader<ConnectorProfiles>();
 	const clients = new Loader<SavedClient[]>();
@@ -43,7 +43,7 @@
 
 	// The server: a directory hit, one of the vendor's servers, or an address the person typed.
 	let directory = $state<BrandDirectory | null>(null);
-	let opened = $state(false);
+	const feed = $derived(vendor ? feedState(directory, vendor.key) : 'loading');
 	let q = $state('');
 	let hits = $state<BrandHit[] | null>(null);
 	let searching = $state(false);
@@ -106,16 +106,17 @@
 
 	// The first open makes the household's directory source, so only this wizard contacts US vendors. It
 	// counts as open only once the server said so: after a failed open, the next search tries again.
-	async function openDirectory(): Promise<boolean> {
-		if (opened) return true;
+	// Overlapping vendor picks and searches share the open in flight, so an older open that fails can
+	// never leave its error under a directory a newer one opened.
+	const openDirectory = sharedOnce(async () => {
 		try {
 			directory = (await openBrands()).directory;
-			opened = true;
+			return true;
 		} catch (e) {
 			searchError = failure(e);
+			return false;
 		}
-		return opened;
-	}
+	});
 
 	async function search(e: SubmitEvent) {
 		e.preventDefault();
@@ -314,10 +315,11 @@
 					<label class="grow">{t('cw_search')}<input class="p2in" bind:value={q} maxlength="120" autocomplete="off" /></label>
 					<button class="btn" type="submit" disabled={searching || !q.trim()}>{t('cw_search_go')}</button>
 				</form>
-				{#if directory && !directory.ready}<div class="note">{t('cw_dir_wait')}</div>{:else if directory?.stale}<div class="note" style="color:var(--watch)">{t('cw_dir_stale')}</div>{/if}
+				<!-- This vendor's copy decides: another vendor's file can be in while this one still loads. -->
+				{#if directory && feed === 'loading'}<div class="note">{t('cw_dir_wait')}</div>{:else if directory && feed === 'none'}<div class="note" style="color:var(--watch)">{t('cw_dir_vendor_none')}</div>{:else if directory?.stale}<div class="note" style="color:var(--watch)">{t('cw_dir_stale')}</div>{/if}
 				{#if searchError}<div class="p2err" role="alert" title={searchError.raw}>{searchError.text}</div>{/if}
-				<!-- "No match" only from a directory that is read: one still filling says so above instead. -->
-				{#if hits && !hits.length && directory?.ready}<div class="note" role="status">{t('cw_search_none')}</div>{/if}
+				<!-- "No match" only from this vendor's copy once it is read: the note above covers the rest. -->
+				{#if hits && !hits.length && feed === 'ready'}<div class="note" role="status">{t('cw_search_none')}</div>{/if}
 				{#if hits?.length}
 					<fieldset class="list">
 						<legend class="sr">{t('cw_search')}</legend>

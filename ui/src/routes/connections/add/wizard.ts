@@ -2,7 +2,7 @@
 // data/connectors/connectors.yaml (GET /api/connectors/profiles), which saved client a server uses,
 // and what the launch sends. No browser and no Svelte here, so tests/connector_wizard.test.ts runs it.
 
-import type { SavedClient, VendorProfile } from '#lib/api/types';
+import type { BrandDirectory, SavedClient, VendorProfile } from '#lib/api/types';
 
 export type { SavedClient, VendorProfile };
 
@@ -42,6 +42,36 @@ export function saveIssuer(
 ): string | null | undefined {
 	if (replacing) return replacing.issuer;
 	return v.client_type === 'confidential' ? bare(server) : undefined;
+}
+
+/**
+ * Where one vendor's copy of the US directory stands. Each vendor file is fetched and saved on its
+ * own, so another vendor's copy says nothing about this one: `ready` once this vendor's copy holds
+ * entries, `none` when a run ended without one (or the vendor file was empty), else `loading`.
+ */
+export function feedState(d: Pick<BrandDirectory, 'feeds'> | null, vendor: string): 'ready' | 'loading' | 'none' {
+	const f = d?.feeds.find((x) => x.vendor === vendor);
+	// the server lists every vendor file it fetches, so a vendor it does not list has no copy to wait for
+	if (!f) return d ? 'none' : 'loading';
+	if (f.entries > 0) return 'ready';
+	return f.stale || f.fetched_at != null ? 'none' : 'loading';
+}
+
+/**
+ * One call at a time: callers that overlap share the call in flight, so an older call can never
+ * answer after a newer one. Once a call returns true, every later caller gets true without a call; a
+ * call that returns false (or throws) leaves the next caller free to try again.
+ */
+export function sharedOnce(run: () => Promise<boolean>): () => Promise<boolean> {
+	let done = false;
+	let pending: Promise<boolean> | null = null;
+	return () => {
+		if (done) return Promise.resolve(true);
+		pending ??= run()
+			.then((ok) => (done = ok))
+			.finally(() => (pending = null));
+		return pending;
+	};
 }
 
 /** Directory hits of this vendor only: the US directory lists every vendor's facilities. */
