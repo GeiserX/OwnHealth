@@ -30,8 +30,12 @@
 //! blanked when its description names a position or says it stands for a profile position field
 //! ([`PROFILE_POSITIONS`]), even when the description comes after its values.
 //!
-//! Times: FIT timestamps are UTC (seconds since 1989-12-31 00:00 UTC), so no time zone is read or
-//! guessed and samples keep no offset. A time before 2000 (a device whose clock was never set writes
+//! Times: FIT timestamps are UTC (seconds since 1989-12-31 00:00 UTC). The `activity` message also
+//! carries the watch's local time (`local_timestamp`): the two give the offset the watch was in, which
+//! every sample of that file keeps ([`Read::offsets`]), so a run at 00:30 +02:00 falls on its own
+//! local day. Each file of a chain keeps the offset its own `activity` message states. A file without
+//! it, or with a difference that is no real offset (not a quarter hour, past ±14 h), keeps no offset;
+//! nothing is guessed. A time before 2000 (a device whose clock was never set writes
 //! times near 1990) or more than a day ahead, an activity that ends more than a day ahead or lasts more
 //! than [`MAX_SPAN_DAYS`] days, is counted as `bad_time`.
 //!
@@ -193,11 +197,106 @@ pub struct Read {
     pub bad_time: i64,
     /// Readings and activities past [`MAX_MINUTES`] and [`MAX_ACTIVITIES`].
     pub over_limit: i64,
+    /// The UTC offsets in minutes the file states, each with the times it holds for (FIT
+    /// `activity.local_timestamp` per file of a chain, the explicit offset of each GPX or TCX time).
+    pub offsets: Offsets,
     /// The file held at least one position (never its value).
     pub positions: bool,
     /// (global message number, field number) of the profile fields that held a position: what
     /// [`strip`] blanks in the stored copy.
     pub position_fields: BTreeSet<(u16, u8)>,
+}
+
+/// The UTC offsets a file states, each with the instants it holds for: one span per file of a FIT
+/// chain (its `activity` message), one per run of GPX or TCX times written with the same offset. A
+/// sample keeps the offset of the span that holds its time ([`Offsets::at`]); a time no span holds
+/// keeps none, so an offset one part of a file states never spreads to another.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Offsets {
+    /// `[from, to]` in unix seconds, and the offset in minutes; sorted by `from`.
+    spans: Vec<(i64, i64, i16)>,
+    /// The latest `to` of `spans[..=i]`: a lookup stops at the first span no earlier one reaches past.
+    reach: Vec<i64>,
+}
+
+impl Offsets {
+    /// `offset` holds from `from` through `to`. `from` is taken back to the start of its minute, so the
+    /// minute a heart rate reading is kept on finds it. A span that continues the last one (the same
+    /// offset, starting within a minute of its end) extends it: the times of a file read in order make
+    /// one span per offset.
+    pub fn note(&mut self, from: DateTime<Utc>, to: DateTime<Utc>, offset: i16) {
+        let from = from.timestamp().div_euclid(60) * 60;
+        let to = to.timestamp().max(from);
+        if let Some(last) = self.spans.last_mut()
+            && last.2 == offset
+            && from >= last.0
+            && from <= last.1 + 60
+        {
+            last.1 = last.1.max(to);
+            if let Some(r) = self.reach.last_mut() {
+                *r = (*r).max(to);
+            }
+            return;
+        }
+        let at = self.spans.partition_point(|s| s.0 <= from);
+        self.spans.insert(at, (from, to, offset));
+        self.reach.truncate(at);
+        let mut reach = self.reach.last().copied().unwrap_or(i64::MIN);
+        for s in &self.spans[at..] {
+            reach = reach.max(s.1);
+            self.reach.push(reach);
+        }
+    }
+
+    /// The offset stated for `t`: the latest-starting span that holds it, or None.
+    pub fn at(&self, t: DateTime<Utc>) -> Option<i16> {
+        let t = t.timestamp();
+        let mut i = self.spans.partition_point(|s| s.0 <= t);
+        while i > 0 {
+            i -= 1;
+            if self.reach[i] < t {
+                return None;
+            }
+            if self.spans[i].1 >= t {
+                return Some(self.spans[i].2);
+            }
+        }
+        None
+    }
+}
+
+/// An RFC 3339 time and the offset it is written in, in minutes: None for `Z` (UTC says no local zone)
+/// or for an offset that is no real zone's ([`whole_offset`]).
+pub(crate) fn zoned_time(text: &str) -> Option<(DateTime<Utc>, Option<i16>)> {
+    let t = DateTime::parse_from_rfc3339(text).ok()?;
+    let offset = (!text.ends_with(['Z', 'z']))
+        .then(|| whole_offset(i64::from(t.offset().local_minus_utc())))
+        .flatten();
+    Some((t.to_utc(), offset))
+}
+
+/// The times one file of a FIT chain holds, and the offset its `activity` message states: noted in
+/// [`Read::offsets`] when the file ends.
+#[derive(Default)]
+struct ChainedFile {
+    span: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    offset: Option<i16>,
+}
+
+impl ChainedFile {
+    /// The file holds a reading at `t`; a time no reading can have (a clock never set) widens nothing.
+    fn holds(&mut self, t: DateTime<Utc>, latest: DateTime<Utc>) {
+        if in_time(t, latest) {
+            self.span = Some(self.span.map_or((t, t), |(a, b)| (a.min(t), b.max(t))));
+        }
+    }
+
+    fn close(&mut self, out: &mut Read) {
+        if let (Some((from, to)), Some(offset)) = (self.span, self.offset) {
+            out.offsets.note(from, to, offset);
+        }
+        *self = Self::default();
+    }
 }
 
 fn unreadable(why: &str) -> Error {
@@ -246,6 +345,24 @@ fn timestamp(v: &FitValue) -> Option<DateTime<Utc>> {
         FitValue::Timestamp(t) => Some(t.with_timezone(&Utc)),
         _ => None,
     }
+}
+
+/// The offset between a FIT UTC time and its local time, in minutes, when it is a real zone's offset.
+/// fitparser turns both into instants of the server's own zone from the FIT epoch, so the seconds each
+/// is past that epoch are compared, never the server's clock.
+fn local_offset(utc: &DateTime<chrono::Local>, local: &DateTime<chrono::Local>) -> Option<i16> {
+    let epoch = chrono::NaiveDate::from_ymd_opt(1989, 12, 31)?.and_hms_opt(0, 0, 0)?;
+    let utc_secs = (utc.with_timezone(&Utc) - epoch.and_utc()).num_seconds();
+    let local_epoch = chrono::Local.from_local_datetime(&epoch).earliest()?;
+    let local_secs = (*local - local_epoch).num_seconds();
+    whole_offset(local_secs - utc_secs)
+}
+
+/// `seconds` as an offset in minutes, when it is a whole quarter hour within ±14 h.
+pub(crate) fn whole_offset(seconds: i64) -> Option<i16> {
+    (seconds % 900 == 0 && seconds.abs() <= 14 * 3600)
+        .then(|| i16::try_from(seconds / 60).ok())
+        .flatten()
 }
 
 fn number(v: &FitValue) -> Option<f64> {
@@ -341,6 +458,7 @@ pub fn read_fit(bytes: &[u8]) -> Result<Read> {
     let mut p = FitStreamProcessor::new();
     let mut rest = bytes;
     let mut closed = false;
+    let mut file = ChainedFile::default();
     while !rest.is_empty() {
         let (next, obj) = p.deserialize_next(rest).map_err(|e| fit_error(&e))?;
         rest = next;
@@ -349,11 +467,13 @@ pub fn read_fit(bytes: &[u8]) -> Result<Read> {
             FitObject::Crc(_) => {
                 p.reset();
                 closed = true;
+                // each file of a chain keeps the offset its own activity message states
+                file.close(&mut out);
             }
             FitObject::DefinitionMessage(_) => {}
             FitObject::DataMessage(m) => {
                 let rec = p.decode_message(m).map_err(|e| fit_error(&e))?;
-                take(&mut out, rec.kind(), rec.fields(), latest);
+                take(&mut out, &mut file, rec.kind(), rec.fields(), latest);
             }
         }
     }
@@ -371,7 +491,13 @@ fn fit_error(e: &ErrorKind) -> Error {
     }
 }
 
-fn take(out: &mut Read, kind: MesgNum, fields: &[fitparser::FitDataField], latest: DateTime<Utc>) {
+fn take(
+    out: &mut Read,
+    file: &mut ChainedFile,
+    kind: MesgNum,
+    fields: &[fitparser::FitDataField],
+    latest: DateTime<Utc>,
+) {
     let global = kind.as_u16();
     for f in fields {
         // an empty string is what a blanked text field reads as: it holds nothing
@@ -410,7 +536,15 @@ fn take(out: &mut Read, kind: MesgNum, fields: &[fitparser::FitDataField], lates
                 out.bad_time += 1;
                 return;
             };
+            file.holds(t, latest);
             archive_heart_rate(out, t, hr, latest);
+        }
+        MesgNum::Activity => {
+            if let (Some(FitValue::Timestamp(utc)), Some(FitValue::Timestamp(local))) =
+                (get("timestamp"), get("local_timestamp"))
+            {
+                file.offset = file.offset.or_else(|| local_offset(utc, local));
+            }
         }
         MesgNum::Session => {
             if out.sessions.len() >= MAX_ACTIVITIES {
@@ -433,6 +567,9 @@ fn take(out: &mut Read, kind: MesgNum, fields: &[fitparser::FitDataField], lates
                     false,
                 ),
             };
+            for t in start.into_iter().chain(end) {
+                file.holds(t, latest);
+            }
             out.sessions.push(Session {
                 start,
                 end,
@@ -732,7 +869,7 @@ pub fn samples(read: &Read, latest: DateTime<Utc>) -> (Vec<Sample>, BTreeMap<&'s
             t,
             t_end: None,
             v: (sum / f64::from(*n)).round(),
-            tz: None,
+            tz: read.offsets.at(t),
             source: 0,
         });
     }
@@ -771,7 +908,7 @@ pub fn samples(read: &Read, latest: DateTime<Utc>) -> (Vec<Sample>, BTreeMap<&'s
                     t: start,
                     t_end: end,
                     v: (km * 1000.0).round() / 1000.0,
-                    tz: None,
+                    tz: read.offsets.at(start),
                     source: 0,
                 });
             } else {
@@ -786,7 +923,7 @@ pub fn samples(read: &Read, latest: DateTime<Utc>) -> (Vec<Sample>, BTreeMap<&'s
                     t: start,
                     t_end: end,
                     v: kcal.round(),
-                    tz: None,
+                    tz: read.offsets.at(start),
                     source: 0,
                 });
             } else {
@@ -924,7 +1061,7 @@ async fn import_read(
     let started = first(false).or_else(|| first(true));
     let mut touched = store::Touched::default();
     let mut new: BTreeMap<&'static str, i64> = BTreeMap::new();
-    let mut duplicate = 0i64;
+    let mut written = store::Written::default();
     for metric in ["hr", "distance", "active_energy"] {
         let batch = by_metric.remove(metric).unwrap_or_default();
         let w = store::insert(
@@ -937,11 +1074,11 @@ async fn import_read(
         )
         .await?;
         new.insert(metric, w.new);
-        duplicate += w.duplicate();
+        written.add(w);
     }
     store::rebuild(&mut *conn, profile.id, touched).await?;
-    if duplicate > 0 {
-        *reasons.entry("duplicate").or_default() += duplicate;
+    for (reason, n) in written.left_out() {
+        *reasons.entry(reason).or_default() += n;
     }
     let count = |m: &str| held.get(m).copied().unwrap_or_default();
     let holds = json!({

@@ -496,3 +496,94 @@ test('deleting a client lets a person hide its switched-off connection and keeps
 		sql(`delete from connector_client where id = '${client.id}'`);
 	}
 });
+
+/** A directory as /api/brands answers it, with one feed per vendor file; healow's copy in only when `healow`. */
+function dir(healow: boolean, others = 0, healowRanOut = false) {
+	const feed = (vendor: string, entries: number, stale = false) => ({ vendor, entries, stale, fetched_at: entries ? '2026-01-02T03:04:05Z' : null });
+	const feeds = [feed('epic', others), feed('healow', healow ? 3 : 0, healowRanOut), feed('meditech', others), feed('oracle', others)];
+	return { source_id: '00000000-0000-4000-8000-000000000001', enabled: true, last_run_at: null, feeds, stale: healowRanOut, ready: feeds.some((f) => f.entries > 0) };
+}
+
+test('a search retries a failed directory open and waits for a ready directory before reporting no match', async ({ page }) => {
+	let opens = 0;
+	let ready = false;
+	const vendors: (string | null)[] = [];
+	await page.route('**/api/brands*', (route) => {
+		if (route.request().method() === 'POST') {
+			if (++opens === 1) return route.fulfill({ status: 503, json: { detail: { code: 'unavailable' } } });
+			return route.fulfill({ json: { created: false, directory: dir(ready) } });
+		}
+		vendors.push(new URL(route.request().url()).searchParams.get('vendor'));
+		return route.fulfill({ json: { directory: dir(ready), results: [] } });
+	});
+	await page.goto('/connections/add?lang=en');
+	await page.locator('label[data-vendor="healow"]').click();
+	await expect(page.getByRole('alert')).toBeVisible();
+	await page.getByLabel('Hospital or clinic name').fill('North');
+	const search = page.getByRole('button', { name: 'Search', exact: true });
+	const noMatch = page.getByText('No facility of this vendor matches that name.');
+	await search.click();
+	await expect(search).toBeEnabled();
+	expect(opens).toBe(2);
+	expect(vendors).toEqual(['healow']);
+	await expect(page.getByRole('alert')).toHaveCount(0);
+	await expect(page.getByText('The directory is being fetched', { exact: false })).toBeVisible();
+	await expect(noMatch).toHaveCount(0);
+	ready = true;
+	await search.click();
+	await expect(noMatch).toBeVisible();
+	expect(opens).toBe(2);
+});
+
+test("a vendor's search reads its own copy: another vendor's copy in never makes it report no match", async ({ page }) => {
+	let state: 'loading' | 'none' | 'ready' = 'loading';
+	const answer = () => dir(state === 'ready', 900, state === 'none');
+	await page.route('**/api/brands*', (route) =>
+		route.request().method() === 'POST'
+			? route.fulfill({ json: { created: false, directory: answer() } })
+			: route.fulfill({ json: { directory: answer(), results: [] } })
+	);
+	await page.goto('/connections/add?lang=en');
+	await page.locator('label[data-vendor="healow"]').click();
+	await page.getByLabel('Hospital or clinic name').fill('North');
+	const search = page.getByRole('button', { name: 'Search', exact: true });
+	const noMatch = page.getByText('No facility of this vendor matches that name.');
+	// epic's copy is in (the directory reads ready), healow's is still loading
+	await search.click();
+	await expect(search).toBeEnabled();
+	await expect(page.getByText('The directory is being fetched', { exact: false })).toBeVisible();
+	await expect(noMatch).toHaveCount(0);
+	// the run ended without healow's file: say so, and point to typing the address
+	state = 'none';
+	await search.click();
+	await expect(page.getByText("This vendor's directory file could not be fetched.", { exact: false })).toBeVisible();
+	await expect(noMatch).toHaveCount(0);
+	state = 'ready';
+	await search.click();
+	await expect(noMatch).toBeVisible();
+});
+
+test('overlapping vendor picks share one directory open, so a later failure cannot leave an error', async ({ page }) => {
+	let opens = 0;
+	let release: () => void = () => {};
+	const held = new Promise<void>((r) => (release = r));
+	await page.route('**/api/brands*', async (route) => {
+		if (route.request().method() !== 'POST') return route.fulfill({ json: { directory: dir(true), results: [] } });
+		// the first open answers late and opens the directory; a second open (if one were sent) fails
+		if (++opens === 1) {
+			await held;
+			return route.fulfill({ json: { created: true, directory: dir(true) } });
+		}
+		return route.fulfill({ status: 503, json: { detail: { code: 'unavailable' } } });
+	});
+	await page.goto('/connections/add?lang=en');
+	await page.locator('label[data-vendor="healow"]').click();
+	await page.locator('label[data-vendor="epic"]').click();
+	await page.waitForTimeout(300);
+	release();
+	await expect(page.getByLabel('Hospital or clinic name')).toBeVisible();
+	await expect.poll(() => opens).toBe(1);
+	await page.waitForTimeout(300);
+	expect(opens).toBe(1);
+	await expect(page.getByRole('alert')).toHaveCount(0);
+});

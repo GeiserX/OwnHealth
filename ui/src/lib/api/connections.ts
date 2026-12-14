@@ -23,8 +23,9 @@ export const hideConnection = (id: Uuid) => post<{ id: Uuid }>(`/connectors/${id
 
 /** The US connection wizard was opened: makes the household's directory source on the first call. */
 export const openBrands = () => post<BrandsOpened>('/brands');
-/** Searches the directory by facility name; never makes the source. */
-export const searchBrands = (q: string, limit?: number) => get<BrandsFound>("/brands", { q, limit });
+/** Searches the directory by facility name, of `vendor` only when given (the server picks it before
+ * the limit); never makes the source. */
+export const searchBrands = (q: string, limit?: number, vendor?: string) => get<BrandsFound>("/brands", { q, vendor, limit });
 
 /** The vendor profiles the add wizard offers, and the redirect URI every vendor app registers. */
 export const getConnectorProfiles = () => get<ConnectorProfiles>('/connectors/profiles');

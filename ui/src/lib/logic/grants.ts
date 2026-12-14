@@ -13,3 +13,10 @@ export function roleCell(grants: Grant[], m: Member, slug: string, callerManages
 	if (m.own_profile === slug) return 'owner';
 	return callerManages ? '' : '?';
 }
+
+/**
+ * Whether a grant may upload files to the profile: the roles the server's `access::can(role, "import")`
+ * allows (core/src/access.rs). Importing is decided by role, not by read scopes, and it is wider than
+ * managing the profile: a caregiver imports, while connections and inboxes stay with `can_manage`.
+ */
+export const canImport = (p: { role: string }): boolean => ['owner', 'guardian', 'caregiver'].includes(p.role);

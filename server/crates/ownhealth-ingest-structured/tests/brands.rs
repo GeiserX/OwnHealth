@@ -241,7 +241,7 @@ impl Fx {
 
     async fn hits(&self, q: &str) -> anyhow::Result<Vec<brands::Hit>> {
         let mut c = self.e.db.pool.acquire().await?;
-        Ok(brands::search(&mut c, self.fam.household_id, q, 50).await?)
+        Ok(brands::search(&mut c, self.fam.household_id, q, None, 50).await?)
     }
 }
 
@@ -611,11 +611,11 @@ async fn the_wizard_entry_point_makes_one_source_queues_one_pull_and_reads_stale
     // another household searches its own directory only
     let other = family(&mut c).await?;
     assert!(
-        brands::search(&mut c, other.household_id, "rivera", 50)
+        brands::search(&mut c, other.household_id, "rivera", None, 50)
             .await?
             .is_empty()
     );
-    assert!(!brands::search(&mut c, household, "rivera", 50).await?.is_empty());
+    assert!(!brands::search(&mut c, household, "rivera", None, 50).await?.is_empty());
     // removing the source removes its directory
     sources::delete_source(&mut c, id).await?;
     let left: i64 = sqlx::query_scalar("select count(*) from fhir_brand")
