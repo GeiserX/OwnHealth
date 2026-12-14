@@ -4465,6 +4465,7 @@ dependencies = [
  "image",
  "ownhealth-core",
  "ownhealth-normalize",
+ "ownhealth-rules",
  "p256",
  "qrcode",
  "quick-xml",

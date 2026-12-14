@@ -641,12 +641,14 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
 
 pub fn parse_datetime(s: &str) -> Option<NaiveDateTime> {
     let d = parse_date(s)?;
+    Some(d.and_time(parse_clock(s).unwrap_or(NaiveTime::MIN)))
+}
+
+/// The clock time printed beside a date, 00:00 included; None when only a date is printed.
+fn parse_clock(s: &str) -> Option<NaiveTime> {
     let rest = DATE_NUM.replace_all(&fold(s), " ").into_owned();
-    let t = TIME
-        .captures(&rest)
+    TIME.captures(&rest)
         .and_then(|m| NaiveTime::from_hms_opt(num(&m, 1)? as u32, num(&m, 2)? as u32, 0))
-        .unwrap_or(NaiveTime::MIN);
-    Some(d.and_time(t))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -658,6 +660,8 @@ pub struct Classification {
     pub birth_date: Option<NaiveDate>,
     pub sample_id: Option<String>,
     pub collected_at: Option<NaiveDateTime>,
+    /// `collected_at` was printed with a clock time (00:00 included), not as a date alone.
+    pub collected_clock: bool,
     pub reported_at: Option<NaiveDateTime>,
     pub report_status: String,
 }
@@ -672,6 +676,7 @@ impl Default for Classification {
             birth_date: None,
             sample_id: None,
             collected_at: None,
+            collected_clock: false,
             reported_at: None,
             report_status: "final".into(),
         }
@@ -998,7 +1003,10 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
                         c.sample_id = Some(tok.to_string());
                     }
                 }
-                "collected" if c.collected_at.is_none() => c.collected_at = parse_datetime(&value),
+                "collected" if c.collected_at.is_none() => {
+                    c.collected_at = parse_datetime(&value);
+                    c.collected_clock = c.collected_at.is_some() && parse_clock(&value).is_some();
+                }
                 "reported" if c.reported_at.is_none() => c.reported_at = parse_datetime(&value),
                 _ => {}
             }

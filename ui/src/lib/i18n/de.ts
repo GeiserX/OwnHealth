@@ -57,6 +57,15 @@ export const de: Table = {
 	wd_mean: "Durchschnitt",
 	wd_median: "Median",
 	wd_sum: "Summe",
+	// ---- Import review: Apple Health birth date one day off ----
+	i2_bd_t: "Ist dieser Apple-Health-Export deiner?",
+	i2_bd_d: "Der Export nennt den {export} als Geburtsdatum, dieses Profil den {profile}. Ein Tag Unterschied kommt oft von einer Zeitzonenverschiebung auf dem Telefon. Bis zur Entscheidung wird nichts importiert, und das Geburtsdatum des Profils bleibt, wie es ist.",
+	i2_bd_yes: "Ja, das ist mein Export",
+	i2_bd_discard: "Export verwerfen",
+	i2_bd_discard_d: "Der Export verschwindet aus Dokumente, und nichts daraus wird importiert.",
+	i2_bd_far_t: "Dieser Apple-Health-Export nennt ein anderes Geburtsdatum",
+	i2_bd_far_d: "Der Export nennt den {export} als Geburtsdatum, dieses Profil jetzt den {profile}. Zwei oder mehr Tage Unterschied bedeuten meist, dass der Export zu einer anderen Person gehört, daher lässt er sich für dieses Profil nicht bestätigen. Beim Verwerfen wird nichts importiert, und die Datei lässt sich danach in das richtige Profil hochladen.",
+	i2_act_apple_health_birth_date_confirm: "Apple-Health-Export trotz einem Tag Unterschied im Geburtsdatum behalten",
 	// ---- Health log ----
 	hl_nav: "Gesundheitstagebuch",
 	hl_intro: "Was du mit der Zeit festhältst, jeweils mit Datum. Eine Korrektur behält die frühere Version im Verlauf.",
