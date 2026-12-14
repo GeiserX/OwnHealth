@@ -436,8 +436,9 @@ async fn a_withdrawn_lab_value_leaves_the_rules_the_export_and_mcp() -> R {
     let a = app().await?;
     let alex = a.family.profile("alex");
     let today = chrono::Utc::now().date_naive();
+    // with its range, so the rules judge the one value (a lone value with no range or flag is unassessed)
     let body = json!({"name": "Glucose", "loinc": "2345-7", "value": "141.7", "unit": "mg/dL",
-                      "effective_at": "2026-11-06T08:00:00+01:00"});
+                      "ref_low": "70", "ref_high": "99", "effective_at": "2026-11-06T08:00:00+01:00"});
     let (s, made) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
     assert_eq!(s, StatusCode::CREATED, "{made}");
     let id = made["id"].as_str().unwrap_or_default().to_string();
@@ -4317,8 +4318,10 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": entries});
             let doc = document("application/fhir+json", None, 0x60 + n as u8).await?;
             let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+            // an import takes its review-order locks inside a transaction
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
             ownhealth_ingest_structured::fhir::import_read(
-                &mut conn,
+                &mut tx,
                 &file,
                 &profile,
                 doc,
@@ -4326,6 +4329,7 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
                 "FHIR",
             )
             .await?;
+            tx.commit().await?;
             for writer in writers {
                 let item: Option<Uuid> = sqlx::query_scalar(
                     "select id from review_item where profile_id = $1 and status = 'open' \
@@ -4667,8 +4671,11 @@ async fn a_correction_to_text_keeps_the_bounds_a_fhir_source_sent() -> R {
     Ok(())
 }
 
+/// A date-only correction is stored as a new row even when its instant is the old row's. Naming a day
+/// the row shows (its local day or the UTC day the trend dates it by) keeps the stored time; another
+/// day is stored as that date.
 #[tokio::test]
-async fn an_explicit_corrected_date_is_stored_even_when_its_instant_matches_the_old_row() -> R {
+async fn a_corrected_date_is_stored_and_keeps_the_time_only_on_a_day_the_row_shows() -> R {
     use ownhealth_core::observations::{CommitOptions, EffectivePrecision, ObservationIn, commit_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
 
@@ -4701,12 +4708,29 @@ async fn an_explicit_corrected_date_is_stored_even_when_its_instant_matches_the_
     .await?;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id: Uuid = serde_json::from_value(body["id"].clone())?;
+    assert_ne!(id, old.id, "the correction is a new row");
+    let saved = get_observation(&mut *a.rt.pool.acquire().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved"))?;
+    // 2025-06-15 is the UTC day the trend shows for the old row: its stored time stays
+    assert_eq!(saved.effective_precision, "exact");
+    assert_eq!(saved.effective_at.to_rfc3339(), "2025-06-15T12:00:00+00:00");
+    assert_eq!(saved.local_date().to_string(), "2025-06-16");
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic dated", "value": "5", "date": "2025-06-14", "corrects": id}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id: Uuid = serde_json::from_value(body["id"].clone())?;
     let saved = get_observation(&mut *a.rt.pool.acquire().await?, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("saved"))?;
     assert_eq!(saved.effective_precision, "date");
-    assert_eq!(saved.local_date().to_string(), "2025-06-15", "the submitted date wins");
-    assert_eq!(saved.fhir["effectiveDateTime"], json!("2025-06-15"));
+    assert_eq!(saved.local_date().to_string(), "2025-06-14", "another day wins");
+    assert_eq!(saved.fhir["effectiveDateTime"], json!("2025-06-14"));
     Ok(())
 }
 
@@ -4806,7 +4830,10 @@ async fn received_bounds_kept_on_a_text_result_assess_nothing() -> R {
     ]});
     let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
     let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
-    ownhealth_ingest_structured::fhir::import_read(&mut conn, &file, &profile, doc, "synthetic-text", "FHIR").await?;
+    // an import takes its review-order locks inside a transaction
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "synthetic-text", "FHIR").await?;
+    tx.commit().await?;
     let queued: Option<Uuid> = sqlx::query_scalar(
         "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
     )
@@ -7089,15 +7116,11 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
             ]});
             let doc = document(None, "application/fhir+json").await?;
             let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
-            ownhealth_ingest_structured::fhir::import_read(
-                &mut conn,
-                &file,
-                &profile,
-                doc,
-                "synthetic-fixpoint",
-                "FHIR",
-            )
-            .await?;
+            // an import takes its review-order locks inside a transaction
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "synthetic-fixpoint", "FHIR")
+                .await?;
+            tx.commit().await?;
             let queued: Option<Uuid> = sqlx::query_scalar(
                 "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
             )
@@ -7475,7 +7498,10 @@ async fn an_edited_fhir_flag_is_exported_as_the_flag_the_row_stores() -> R {
     ]});
     let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
     let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
-    ownhealth_ingest_structured::fhir::import_read(&mut conn, &file, &profile, doc, "synthetic-export", "FHIR").await?;
+    // an import takes its review-order locks inside a transaction
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "synthetic-export", "FHIR").await?;
+    tx.commit().await?;
     let item: Uuid = sqlx::query_scalar(
         "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
     )
@@ -7542,7 +7568,10 @@ async fn a_fhir_value_sent_with_a_ucum_code_draws_its_bounds() -> R {
     ]});
     let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
     let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
-    ownhealth_ingest_structured::fhir::import_read(&mut conn, &file, &profile, doc, "synthetic-coded", "FHIR").await?;
+    // an import takes its review-order locks inside a transaction
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "synthetic-coded", "FHIR").await?;
+    tx.commit().await?;
     let queued: Option<Uuid> = sqlx::query_scalar(
         "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
     )

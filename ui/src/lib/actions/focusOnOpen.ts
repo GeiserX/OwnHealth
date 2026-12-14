@@ -18,13 +18,9 @@ export const focusOnOpen: Action<HTMLElement, { oncancel?: () => void } | undefi
 	const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
 	// After the browser has laid the panel out, so the scroll lands on its final place.
 	const raf = requestAnimationFrame(() => {
-		// A field chosen before this frame already has the next keystroke. Moving focus now
-		// can put the correction reason into the name field.
-		const active = document.activeElement;
-		if (active && node.contains(active) && active.matches(FIELD)) return;
 		const target = node.querySelector<HTMLElement>(FIELD) ?? node.querySelector<HTMLElement>('button:not([disabled])');
-		// The user may have reached another field before this frame. Moving focus now
-		// would send their next keystroke to the first field instead.
+		// A field chosen before this frame (a dose, a correction reason) already has the next keystroke.
+		// Moving focus now would send it to the first field instead.
 		const active = document.activeElement;
 		if (active && active !== target && node.contains(active) && active.matches(FIELD)) return;
 		// The field that takes focus decides: when it is already on screen the page stays where it is, even
