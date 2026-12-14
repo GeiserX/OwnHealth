@@ -1297,6 +1297,14 @@
                           "minLength": 0,
                           "maxLength": 80
                         },
+                        "flag": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "minLength": 0,
+                          "maxLength": 10
+                        },
                         "date": {
                           "type": "string",
                           "format": "date",

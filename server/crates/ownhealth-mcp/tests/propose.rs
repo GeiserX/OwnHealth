@@ -926,3 +926,31 @@ async fn numeric_strings_for_page_and_bbox_are_read_as_numbers() -> R {
     }
     Ok(())
 }
+
+/// An observation row may carry the flag the lab printed beside it; an unknown key is still refused.
+#[tokio::test]
+async fn a_row_with_a_printed_flag_is_queued() -> R {
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let row = |key: &str| {
+        let mut r = json!({"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "range": "< 90",
+                           "date": "2026-09-14", "page": 1});
+        r[key] = json!("H");
+        json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": w.doc_id, "rows": [r]}})
+    };
+    let tools = c.list_tools().await?;
+    let schema = tools
+        .iter()
+        .find(|t| t["name"] == "propose")
+        .map(|t| t["inputSchema"].to_string())
+        .unwrap_or_default();
+    assert!(schema.contains("\"flag\""), "flag missing from {schema}");
+    let queued = c.call_tool("propose", row("flag")).await?.ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review", "{queued}");
+    let stored = item(&w, queued["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    assert_eq!(stored["payload"]["payload"]["rows"][0]["flag"], "H", "{stored}");
+    let e = c.call_tool("propose", row("flags")).await?.err();
+    assert_eq!(e["code"], "bad_input", "{e}");
+    assert!(e["message"].as_str().unwrap_or_default().contains("flags"), "{e}");
+    Ok(())
+}

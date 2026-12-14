@@ -132,6 +132,7 @@ fn observations_schema() -> Value {
                         "value": {"type": ["string", "number"], "description": "As printed: 97, \"1,62\", \"<5\"."},
                         "unit": text(0, Some(40), true),
                         "range": text(0, Some(80), true),
+                        "flag": text(0, Some(10), true),
                         "date": {"type": "string", "format": "date", "description": "YYYY-MM-DD, the day measured."},
                         "page": {"type": ["integer", "string"], "minimum": 1, "maximum": 10000,
                                  "description": "The page, from 1. A whole number in a string, such as \"2\", is read as that number."},
@@ -387,7 +388,7 @@ struct ObsRow {
 impl ObsRow {
     fn parse(v: &Value, at: &str) -> std::result::Result<ObsRow, Invalid> {
         let o = Obj::of(v, at, "ObsRow")?;
-        o.closed(&["name", "value", "unit", "range", "date", "page", "bbox"])?;
+        o.closed(&["name", "value", "unit", "range", "flag", "date", "page", "bbox"])?;
         let name = o.str_req("name", 1, Some(200), None)?;
         let value = match o.present("value") {
             None => return Err(o.err("value", "Field required")),
