@@ -407,16 +407,27 @@ const DAILY_CSV: &str = concat!(
 );
 
 async fn daily_csv(a: &App, endpoint: &str, csv: &str, preview: Option<&Value>) -> anyhow::Result<(StatusCode, Value)> {
-    let mut c = a.rt.pool.acquire().await?;
-    let secret = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    daily_csv_on(&a.rt, &a.family, endpoint, csv, preview).await
+}
+
+async fn daily_csv_on(
+    rt: &Runtime,
+    family: &Family,
+    endpoint: &str,
+    csv: &str,
+    preview: Option<&Value>,
+) -> anyhow::Result<(StatusCode, Value)> {
+    let mut c = rt.pool.acquire().await?;
+    let secret = create_session(&mut c, family.user("sam"), None, None, "passkey").await?;
+    drop(c);
     let req = Request::post(format!("/profiles/lucia/wearables/derived/{endpoint}"))
         .header(header::COOKIE, format!("{COOKIE}={secret}"))
-        .header(header::ORIGIN, a.rt.settings.base_url.as_str())
+        .header(header::ORIGIN, rt.settings.base_url.as_str())
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             serde_json::json!({"filename": "sample.csv", "csv": csv, "checksum": preview}).to_string(),
         ))?;
-    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let res = ownhealth_api::router().with_state(rt.clone()).oneshot(req).await?;
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 26).await?;
     Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
@@ -971,68 +982,6 @@ async fn a_daily_csv_original_does_not_move_to_another_profile() -> R {
     Ok(())
 }
 
-async fn post_json(a: &App, who: &str, uri: &str, body: Value) -> anyhow::Result<(StatusCode, Value)> {
-    let mut c = a.rt.pool.acquire().await?;
-    let secret = create_session(&mut c, a.family.user(who), None, None, "passkey").await?;
-    let req = Request::post(uri)
-        .header(header::COOKIE, format!("{COOKIE}={secret}"))
-        .header(header::ORIGIN, a.rt.settings.base_url.as_str())
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))?;
-    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
-    let status = res.status();
-    let bytes = axum::body::to_bytes(res.into_body(), 1 << 26).await?;
-    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
-}
-
-#[tokio::test]
-async fn a_daily_csv_original_does_not_move_to_another_profile() -> R {
-    let a = app().await?;
-    let (status, saved) = import_daily(&a, DAILY_CSV).await?;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    let document: uuid::Uuid = sqlx::query_scalar("select document_id from wearable_derivation")
-        .fetch_one(&a.rt.pool)
-        .await?;
-    let lucia = a.family.profile("lucia");
-    let assign = |profile: &'static str| {
-        let uri = format!("/documents/{document}/assign");
-        let a = &a;
-        async move { post_json(a, "sam", &uri, serde_json::json!({"profile": profile})).await }
-    };
-    let (status, refused) = assign("sam").await?;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "a daily CSV moved away from its series: {refused}"
-    );
-    let owners: (Option<uuid::Uuid>, uuid::Uuid) = sqlx::query_as(
-        "select d.profile_id, w.profile_id from wearable_derivation w join document d on d.id = w.document_id",
-    )
-    .fetch_one(&a.rt.pool)
-    .await?;
-    assert_eq!(
-        owners,
-        (Some(lucia), lucia),
-        "the refusal changed the document or its series"
-    );
-    let jobs: i64 = sqlx::query_scalar("select count(*) from job where payload->>'document_id' = $1")
-        .bind(document.to_string())
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert_eq!(jobs, 0, "the refusal queued a re-import");
-    // Confirming the profile it is on still works.
-    let (status, kept) = assign("lucia").await?;
-    assert_eq!(status, StatusCode::OK, "{kept}");
-    let uri = format!(
-        "/profiles/lucia/wearables/derived/{}?metric=hrv_rmssd&statistic=median&from=2026-03-29&to=2026-03-30",
-        saved["id"].as_str().unwrap_or_default()
-    );
-    let (status, series) = get(&a, "sam", &uri).await?;
-    assert_eq!(status, StatusCode::OK, "{series}");
-    assert_eq!(series["items"][0]["value"], 38.5);
-    Ok(())
-}
-
 #[tokio::test]
 async fn a_read_without_a_cutoff_returns_a_correction_committed_after_its_transaction_began() -> R {
     use ownhealth_core::derived_wearables as dw;
@@ -1060,5 +1009,30 @@ async fn a_read_without_a_cutoff_returns_a_correction_committed_after_its_transa
         "a read without a cutoff returned a superseded value"
     );
     read.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_daily_import_needs_only_one_pool_connection_at_a_time() -> R {
+    let a = app().await?;
+    // One connection: an import that keeps its decision open while it waits for another to stage the
+    // original cannot finish.
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with((*a.rt.pool.connect_options()).clone())
+        .await?;
+    let narrow = Runtime::with_pool((*a.rt.settings).clone(), one)?;
+    let (status, preview) = daily_csv_on(&narrow, &a.family, "preview", DAILY_CSV, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let (status, saved) = daily_csv_on(&narrow, &a.family, "import", DAILY_CSV, Some(&preview["checksum"])).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an import on a one-connection pool failed: {saved}"
+    );
+    let (status, catalog) = get(&a, "sam", "/profiles/lucia/wearables/derived").await?;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert_eq!(catalog[0]["id"], saved["id"]);
     Ok(())
 }

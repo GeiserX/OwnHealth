@@ -59,11 +59,18 @@ async fn preview(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String
 }
 
 async fn import(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>, Json(body): Json<Import>) -> Answer {
-    let mut tx = rt.pool.begin().await?;
-    let permission = caller
-        .require(&mut tx, &p, Some("read:wearables"), Some("import"))
-        .await?;
-    let perm = lock_own_permission(&mut tx, &caller.0, permission.profile.id).await?;
+    // Check the permission on a transaction of its own and let its connection go: the import stages
+    // the original on one connection and decides on another, never holding both
+    // ([`dw::import`] checks again under lock).
+    let perm = {
+        let mut tx = rt.pool.begin().await?;
+        let permission = caller
+            .require(&mut tx, &p, Some("read:wearables"), Some("import"))
+            .await?;
+        let perm = lock_own_permission(&mut tx, &caller.0, permission.profile.id).await?;
+        tx.commit().await?;
+        perm
+    };
     let data = body.csv.as_bytes();
     let ready = dw::parse(data).map_err(invalid_csv)?;
     if body.checksum.as_deref() != Some(&ready.checksum) {
@@ -73,6 +80,7 @@ async fn import(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>
             "Preview this file before saving.",
         ));
     }
+    dw::require_import(&perm, ready.sensitive)?;
     let mut event = AuditEvent::new(caller.0.actor_kind(), "ui", "import");
     event.actor_id = caller.0.user_id;
     event.profile_id = Some(perm.profile.id);
@@ -82,7 +90,7 @@ async fn import(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>
         bytes: data,
         preview: &ready,
     };
-    let id = dw::import(&rt.pool, tx, &rt.blobs, &perm, file, event).await?;
+    let id = dw::import(&rt.pool, &rt.blobs, &caller.0, perm.profile.id, file, event).await?;
     Ok(Json(json!({"id": id})))
 }
 

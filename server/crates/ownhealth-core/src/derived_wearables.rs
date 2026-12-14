@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::access::Permission;
+use crate::access::{Permission, Principal, lock_own_permission};
 use crate::audit::{AuditEvent, write_audit};
 use crate::blobs::BlobStore;
 use crate::documents::import_transfer::StagedOriginal;
@@ -586,15 +586,17 @@ pub async fn save(
     Ok(id)
 }
 
-/// Import a previewed CSV without review, in `tx`, which holds the caller's locked permission. The
-/// original is staged first and published with the decision ([`StagedOriginal`]): a rollback leaves no
-/// file, and a retry whose original went missing stores it again. Writes `event` with the series id
-/// and commits.
+/// Import a previewed CSV without review, for `principal` on `profile_id`. The caller checked the
+/// permission before reading the file; this checks it again under lock before saving. The original is
+/// staged and its cleanup job committed first, on a connection of its own, and published with the
+/// decision ([`StagedOriginal`]): no import holds two connections at once, a rollback leaves no file,
+/// and a retry whose original went missing stores it again. Writes `event` with the series id and
+/// commits.
 pub async fn import(
     pool: &sqlx::PgPool,
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     blobs: &BlobStore,
-    perm: &Permission,
+    principal: &Principal,
+    profile_id: Uuid,
     file: CsvFile<'_>,
     mut event: AuditEvent,
 ) -> Result<Uuid> {
@@ -603,28 +605,36 @@ pub async fn import(
         bytes,
         preview,
     } = file;
-    require_import(perm, preview.sensitive)?;
-    let staged = StagedOriginal::stage(&mut *pool.acquire().await?, blobs, perm.profile.id, bytes).await?;
+    let staged = {
+        let mut conn = pool.acquire().await?;
+        StagedOriginal::stage(&mut conn, blobs, profile_id, bytes).await?
+    };
     let decided = async {
-        // The series turn, then the file, as a reviewed approval takes them.
-        lock_import(&mut tx, perm.profile.id, &preview.source).await?;
-        staged.lock(&mut tx).await?;
-        let id = save(&mut tx, perm, filename, bytes, preview).await?;
-        event.resource_ids = Some(vec![id.to_string()]);
-        write_audit(&mut tx, &event).await?;
-        staged.publish(blobs)?;
-        Ok::<_, Error>(id)
+        let mut tx = pool.begin().await?;
+        let saved = async {
+            let perm = lock_own_permission(&mut tx, principal, profile_id).await?;
+            require_import(&perm, preview.sensitive)?;
+            // The series turn, then the file, as a reviewed approval takes them.
+            lock_import(&mut tx, profile_id, &preview.source).await?;
+            staged.lock(&mut tx).await?;
+            let id = save(&mut tx, &perm, filename, bytes, preview).await?;
+            event.resource_ids = Some(vec![id.to_string()]);
+            write_audit(&mut tx, &event).await?;
+            staged.publish(blobs)?;
+            Ok::<_, Error>(id)
+        }
+        .await;
+        match saved {
+            Ok(id) => tx.commit().await.map(|()| id).map_err(Error::from),
+            Err(error) => tx.rollback().await.map_err(Error::from).and(Err(error)),
+        }
     }
     .await;
-    let result = match decided {
-        Ok(id) => tx.commit().await.map(|()| id).map_err(Error::from),
-        Err(error) => tx.rollback().await.map_err(Error::from).and(Err(error)),
-    };
     // Without a connection the staged file's job settles it.
     if let Ok(mut conn) = pool.acquire().await {
         staged.settle(&mut conn, blobs).await;
     }
-    result
+    decided
 }
 
 /// A previewed CSV and the name it was uploaded under.
