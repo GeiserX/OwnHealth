@@ -8,11 +8,13 @@ import {
 	bare,
 	clientFor,
 	defaultLabel,
+	feedState,
 	hitsOf,
 	needsSecret,
 	saveIssuer,
 	scopeLine,
 	serverPick,
+	sharedOnce,
 	tokenFacts,
 	typedServer,
 	type SavedClient,
@@ -147,4 +149,70 @@ test('every code of the client save and the wizard launch reads in es and en', (
 	const en = dict.en as Record<string, string>;
 	const es = dict.es as Record<string, string>;
 	assert.deepEqual([...codes].filter((c) => !en['con_err_' + c] || !es['con_err_' + c] || en['con_err_' + c] === es['con_err_' + c]), []);
+});
+
+test('the directory search sends the vendor, and a failed first open is tried again (devices-29)', () => {
+	const page = readFileSync(new URL('../src/routes/connections/add/+page.svelte', import.meta.url), 'utf8');
+	const api = readFileSync(new URL('../src/lib/api/connections.ts', import.meta.url), 'utf8');
+	assert.match(api, /get<BrandsFound>\("\/brands", \{ q, vendor, limit \}\)/);
+	assert.match(page, /searchBrands\(q\.trim\(\), 50, asked\.key\)/);
+	// opened only after the server answered (sharedOnce counts a true answer), and a search opens a
+	// directory that is not open yet
+	assert.match(page, /const openDirectory = sharedOnce\(async \(\) => \{\s*try \{\s*directory = \(await openBrands\(\)\)\.directory;\s*return true;/);
+	assert.match(page, /if \(!\(await openDirectory\(\)\)\) return;/);
+	// "no match" only from the picked vendor's own copy, once it is read
+	assert.match(page, /hits && !hits\.length && feed === 'ready'/);
+	assert.match(page, /const feed = \$derived\(vendor \? feedState\(directory, vendor\.key\) : 'loading'\);/);
+});
+
+// A directory as GET/POST /brands returns it: one feed per vendor file, saved one vendor at a time.
+const feed = (vendor: string, entries: number, fetched_at: string | null = null, stale = false) => ({ vendor, entries, fetched_at, stale });
+
+test("a vendor's directory search reads its own copy: another vendor's copy never makes it ready", () => {
+	const firstPull = { feeds: [feed('epic', 900, '2026-01-02T03:04:05Z'), feed('healow', 0), feed('meditech', 0), feed('oracle', 0)] };
+	assert.equal(feedState(firstPull, 'epic'), 'ready');
+	// epic is in, healow still loading: a search for healow must not read as "no match"
+	assert.equal(feedState(firstPull, 'healow'), 'loading');
+	// a run ended without healow's file: it has no copy, and saying "loading" would wait for nothing
+	assert.equal(feedState({ feeds: [feed('epic', 900, '2026-01-02T03:04:05Z'), feed('healow', 0, null, true)] }, 'healow'), 'none');
+	// fetched but empty is no copy either
+	assert.equal(feedState({ feeds: [feed('healow', 0, '2026-01-02T03:04:05Z')] }, 'healow'), 'none');
+	// an old copy with entries still answers searches (the stale note says it is old)
+	assert.equal(feedState({ feeds: [feed('healow', 12, '2025-01-02T03:04:05Z', true)] }, 'healow'), 'ready');
+	// no directory yet: still opening; a vendor the directory does not list has nothing to wait for
+	assert.equal(feedState(null, 'healow'), 'loading');
+	assert.equal(feedState({ feeds: [feed('epic', 900, '2026-01-02T03:04:05Z')] }, 'healow'), 'none');
+});
+
+test('overlapping directory opens share one call, and only a failed one is tried again', async () => {
+	let calls = 0;
+	const answers: Array<(ok: boolean) => void> = [];
+	const open = sharedOnce(() => {
+		calls += 1;
+		return new Promise<boolean>((resolve) => answers.push(resolve));
+	});
+	// two vendor picks before the first open answers: one call, one answer for both
+	const first = open();
+	const second = open();
+	assert.equal(calls, 1);
+	assert.equal(first, second);
+	answers[0](false);
+	assert.deepEqual(await Promise.all([first, second]), [false, false]);
+	// a failed open is retried by the next caller
+	const retry = open();
+	assert.equal(calls, 2);
+	answers[1](true);
+	assert.equal(await retry, true);
+	// once open, no further call
+	assert.equal(await open(), true);
+	assert.equal(calls, 2);
+	// a call that throws is retried too
+	const failing = sharedOnce(async () => {
+		calls += 1;
+		if (calls === 3) throw new Error('down');
+		return true;
+	});
+	await assert.rejects(failing());
+	assert.equal(await failing(), true);
+	assert.equal(calls, 4);
 });

@@ -129,3 +129,45 @@ async fn a_write_rebuilds_only_the_buckets_it_reaches_and_matches_a_full_rebuild
     }
     Ok(())
 }
+
+/// The offset of Sam's one sample and the day bucket of its rollup.
+async fn adopted(env: &Env, sam: uuid::Uuid) -> anyhow::Result<Vec<(Option<i16>, DateTime<Utc>)>> {
+    Ok(sqlx::query_as(
+        "select s.tz_offset_min, r.t from wearable_sample s join wearable_rollup r on r.profile_id = s.profile_id \
+         and r.metric = s.metric and r.source_id = s.source_id and r.bucket = 'day' where s.profile_id = $1",
+    )
+    .bind(sam)
+    .fetch_all(&env.db.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn an_adopted_reading_takes_a_known_offset_and_moves_to_its_local_day() -> R {
+    let env = Env::new().await?;
+    let sam = env.fam.profile("sam");
+    let mut c = env.db.pool.acquire().await?;
+    let src = store::device_source(&mut c, sam, "gadgetbridge", Some("Band"), Some("adopt-tz"), None).await?;
+    // 23:30 UTC on 3 July is 01:30 on 4 July at +02:00
+    let t = Utc.with_ymd_and_hms(2024, 7, 3, 23, 30, 0).single().unwrap_or_default();
+    let steps = |tz: Option<i16>| Sample {
+        metric: "steps",
+        t,
+        t_end: None,
+        v: 500.0,
+        tz,
+        source: src,
+    };
+    let day = |d: u32| Utc.with_ymd_and_hms(2024, 7, d, 0, 0, 0).single().unwrap_or_default();
+    // an export from before offsets were kept: no offset, the UTC day
+    store::write(&mut c, sam, None, vec![steps(None)], Conflict::Adopt).await?;
+    assert_eq!(adopted(&env, sam).await?, [(None, day(3))]);
+    // a newer cumulative export of the same reading states its offset: the reading takes it and the
+    // day rollup moves to the local day
+    let w = store::write(&mut c, sam, None, vec![steps(Some(120))], Conflict::Adopt).await?;
+    assert_eq!((w.new, w.refreshed), (0, 1));
+    assert_eq!(adopted(&env, sam).await?, [(Some(120), day(4))]);
+    // an export without an offset keeps the one already known
+    store::write(&mut c, sam, None, vec![steps(None)], Conflict::Adopt).await?;
+    assert_eq!(adopted(&env, sam).await?, [(Some(120), day(4))]);
+    Ok(())
+}
