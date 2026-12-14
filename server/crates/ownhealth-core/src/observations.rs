@@ -165,6 +165,18 @@ impl ObservationIn {
         Ok(())
     }
 
+    /// Drop the reference range and everything derived from it: the numeric bounds and the
+    /// interpretation of a numeric value, which only a range can give. A non-numeric value keeps
+    /// its interpretation, since a printed qualitative result can carry one without a range.
+    /// Returns whether the interpretation changed.
+    pub fn clear_reference_range(&mut self) -> bool {
+        self.printed_ref_range = None;
+        self.ref_low = None;
+        self.ref_high = None;
+        self.ref_applies = None;
+        self.value_num.is_some() && self.interpretation.take().is_some()
+    }
+
     /// `ObservationIn.model_validate(dict)`.
     pub fn from_json(v: Value) -> Result<ObservationIn> {
         let obs: ObservationIn = serde_json::from_value(v).map_err(|e| Error::Invalid(e.to_string()))?;

@@ -1188,7 +1188,7 @@
       "readOnlyHint": false,
       "title": "Propose a change for review"
     },
-    "description": "Propose, for a person to review, one of three things: observations read off a stored document (kind observations, with doc_id, page, bbox and value), a note (kind note), or a medication start, stop or change (kind medication). OwnHealth checks each row (code, unit, plausibility, the value grounded on the page) and queues the proposal; rows that fail a check are still queued and marked. To add, correct or retract any other record (conditions, allergies, immunizations, procedures, visits, appointments, supplement plans, family history, or one observation by its record id), use propose_change. Nothing is saved until a person confirms it in the review queue. The answer's proposal_id is prop_ and 8 hex digits; review_url opens the item. List in based_on the src or doc ids you read. Never propose a value that is not on the page.",
+    "description": "Propose, for a person to review, one of three things: observations read off a stored document (kind observations, with doc_id, page, bbox and value), a note (kind note), or a medication start, stop or change (kind medication). OwnHealth checks each row (code, unit, plausibility, the value grounded on the page) and queues the proposal; rows that fail a check are still queued and marked. An observation row may also carry the printed range and flag. Each row's read_as shows the number, comparator and unit it would be stored as; numbers are read with the report's separators, and when the report's language is unknown a number that reads two ways (6.800) is held for a person. To add, correct or retract any other record (conditions, allergies, immunizations, procedures, visits, appointments, supplement plans, family history, or one observation by its record id), use propose_change. Nothing is saved until a person confirms it in the review queue. The answer's proposal_id is prop_ and 8 hex digits; review_url opens the item. List in based_on the src or doc ids you read. Never propose a value that is not on the page.",
     "inputSchema": {
       "properties": {
         "profile": {
@@ -1296,6 +1296,14 @@
                           ],
                           "minLength": 0,
                           "maxLength": 80
+                        },
+                        "flag": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "minLength": 0,
+                          "maxLength": 10
                         },
                         "date": {
                           "type": "string",
