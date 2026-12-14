@@ -4,7 +4,7 @@
 //! | Route | What |
 //! |---|---|
 //! | `POST /brands` | the wizard was opened: make the household's directory source on the first call and queue its first pull; `{created, directory}` (201 when made) |
-//! | `GET /brands?q=&limit=` | `{directory, results: [{name, endpoint, state, vendor}]}`; `directory` is null and nothing is fetched before the first POST |
+//! | `GET /brands?q=&vendor=&limit=` | `{directory, results: [{name, endpoint, state, vendor}]}`, of `vendor` only when given; `directory` is null and nothing is fetched before the first POST |
 //!
 //! An owner or guardian of the household, as for every connection. A GET never makes the source, so
 //! only opening the wizard can make this install contact a US vendor.
@@ -86,11 +86,13 @@ async fn search(State(rt): State<Runtime>, Caller(p): Caller, Query(q): Params) 
             .ok_or_else(|| Error::Invalid(format!("limit must be 1 to {}", brands::LIMIT_MAX)))?,
     };
     let query = q.get("q").map(String::as_str).unwrap_or_default();
+    // the wizard's vendor: its entries only, chosen before the limit
+    let vendor = q.get("vendor").map(String::as_str).filter(|v| !v.is_empty());
     let mut tx = rt.pool.begin().await?;
     let household = manager(&mut tx, &p).await?;
     let directory = brands::directory(&mut tx, household).await?;
     let results = match &directory {
-        Some(_) => brands::search(&mut tx, household, query, limit).await?,
+        Some(_) => brands::search(&mut tx, household, query, vendor, limit).await?,
         None => Vec::new(),
     };
     // a read of the household's directory: one audit row in the same transaction (the query names

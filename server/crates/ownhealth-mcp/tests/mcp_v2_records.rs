@@ -1740,6 +1740,7 @@ async fn a_date_only_correction_refreshes_full_derived_identity_after_mapping_ch
             &mut conn,
             &AliasIn {
                 household_id: w.family.household_id,
+                profile_id: None,
                 alias: "Coles LDL hoja",
                 alias_group: "ldl_c",
                 lang: None,
@@ -2182,6 +2183,7 @@ async fn held_candidate_with_a_range(w: &World, conn: &mut sqlx::PgConnection) -
         conn,
         RouteFact::new(
             &candidate,
+            ownhealth_core::observations::EffectivePrecision::Unspecified,
             &src,
             &[Check::fail("range", "range_parse")],
             0.99,

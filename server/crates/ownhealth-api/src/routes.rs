@@ -20,6 +20,7 @@ pub mod family;
 pub mod family_history;
 pub mod gaps;
 pub mod genome;
+pub mod health_log;
 pub mod ice;
 pub mod ics;
 pub mod imaging;
@@ -67,6 +68,7 @@ pub fn all() -> Router<Runtime> {
         .merge(genome::router())
         .merge(genome::couple::router())
         .merge(genome::events::router())
+        .merge(health_log::router())
         .merge(ice::router())
         .merge(ics::router())
         .merge(imaging::router())
