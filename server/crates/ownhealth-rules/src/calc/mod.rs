@@ -11,15 +11,15 @@
 //!
 //! `converted` is an input in the formula's unit, shown to 3 decimals; the formula reads it unrounded.
 //!
-//! Every input of one result comes from one draw: the observation's `report_key`, else its document
-//! and day, else its day. A document alone is no draw: a FHIR bundle or an Apple Health export with
-//! no DiagnosticReport holds years of values under one document. A draw whose inputs still carry
+//! Every input of one result comes from one draw: the observation's `report_key` or else its
+//! document, each with the collection time (day if untimed), else the collection time or day alone.
+//! A FHIR bundle or export with no DiagnosticReport holds years of values under one document. A draw whose inputs still carry
 //! different days is refused as `inputs_not_same_draw`. A formula runs once per draw that holds all its
 //! inputs; with no such draw the calculator gives one item saying why. A failed validity rule is
 //! `refused`, a missing input `not_assessed`; neither ever carries a value.
 //!
 //! The arithmetic is `rust_decimal` (exp and ln through its maths feature), never f64, and the value
-//! is quantised to the row's precision. The document holds codes, numbers, dates and ids only:
+//! uses the row's precision unless it would obscure a cutoff. The document holds codes, numbers, dates and ids only:
 //! `render` adds the words in one language, so the hash is the same for every caller.
 
 pub mod cardio;
@@ -30,7 +30,7 @@ pub mod prevent;
 pub mod score2;
 pub mod units;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -276,6 +276,15 @@ pub struct Obs {
 pub struct Draw {
     pub date: Option<NaiveDate>,
     pub obs: BTreeMap<String, Obs>,
+    /// Repeated inputs cannot be paired unambiguously within this collection.
+    pub ambiguous: BTreeSet<String>,
+}
+
+impl Draw {
+    /// The value of `group` when this draw holds exactly one collection of it.
+    pub fn one(&self, group: &str) -> Option<&Obs> {
+        self.obs.get(group).filter(|_| !self.ambiguous.contains(group))
+    }
 }
 
 /// The draws holding any calculator input, oldest first. Retracted, superseded and sensitive values
@@ -289,10 +298,14 @@ async fn draws(
 ) -> Result<Vec<Draw>> {
     let sql = format!(
         "select o.alias_group, o.value_num, o.value_cmp, o.printed_value, coalesce(o.unit_ucum, o.printed_unit) as unit, \
-         o.effective_at, o.src_id, o.method, coalesce(o.report_key, o.document_id::text || ':' || o.effective_at::date::text, o.effective_at::date::text) as draw \
+         case when o.effective_precision = 'date' then o.effective_date else (o.effective_at at time zone 'UTC')::date end as day, \
+         o.src_id, o.method, coalesce('report:' || o.report_key || ':' || {when}, o.document_id::text || ':' || {when}, {when}) as draw \
          from observation o where o.profile_id = $1 and {} and o.effective_at < $3 and o.alias_group = any($4) \
          and cardinality(o.sensitivity) = 0 order by o.effective_at, o.recorded_at, o.id",
-        visible_sql("o", "$2")
+        visible_sql("o", "$2"),
+        // a timed result is its own collection: the instant, whatever offset it was typed in, also
+        // inside a report that holds more than one collection
+        when = "(case when o.effective_precision = 'exact' then o.effective_dedup_key else coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date)::text end)",
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(profile_id)
@@ -303,19 +316,22 @@ async fn draws(
         .await?;
     let mut by_key: BTreeMap<String, Draw> = BTreeMap::new();
     for r in rows {
-        let effective: DateTime<Utc> = r.try_get("effective_at")?;
         let o = Obs {
             group: r.try_get("alias_group")?,
             value: r.try_get("value_num")?,
             comparator: r.try_get("value_cmp")?,
             printed: r.try_get("printed_value")?,
             unit: r.try_get("unit")?,
-            date: effective.date_naive(),
+            date: r.try_get("day")?,
             src: r.try_get("src_id")?,
             method: r.try_get("method")?,
         };
         let d = by_key.entry(r.try_get("draw")?).or_default();
         d.date = Some(d.date.map_or(o.date, |x| x.max(o.date)));
+        // The order in which two active results were recorded cannot establish which to use.
+        if d.obs.contains_key(&o.group) {
+            d.ambiguous.insert(o.group.clone());
+        }
         d.obs.insert(o.group.clone(), o);
     }
     let mut out: Vec<(String, Draw)> = by_key.into_iter().collect();
@@ -459,12 +475,12 @@ pub fn raw(
 
 /// One calculator on one draw that holds all its inputs.
 pub fn on_draw(data: &Data, calc: &Calc, draw: &Draw, person: &Person) -> Value {
-    let found: Vec<&Obs> = calc.inputs.iter().filter_map(|g| draw.obs.get(g)).collect();
+    let found: Vec<&Obs> = calc.inputs.iter().filter_map(|g| draw.one(g)).collect();
     // the date of this calculator's own inputs: another calculator's values in the same report
     // neither move nor refuse it
     let date = found.iter().map(|o| o.date).max().or(draw.date).unwrap_or_default();
     let plain = |found: &[&Obs]| found.iter().map(|o| input_json(o, None)).collect::<Vec<_>>();
-    if found.iter().any(|o| o.date != date) {
+    if found.len() != calc.inputs.len() || found.iter().any(|o| o.date != date) {
         let why = json!({"groups": calc.inputs});
         return refused(
             calc,
@@ -509,7 +525,16 @@ pub fn on_draw(data: &Data, calc: &Calc, draw: &Draw, person: &Person) -> Value 
     let Some(raw) = compute(&calc.id, &values, age, person.sex) else {
         return refused(calc, "refused", ("out_of_range", json!({})), Some(date), inputs);
     };
-    let value = quantize(raw, calc.precision);
+    // If rounding hides which side of a cutoff the result falls on, keep just enough digits.
+    let category = fib4_band(data, &calc.id, age, raw);
+    let mut value = quantize(raw, calc.precision);
+    if let Some((band, cutoff)) = category {
+        let mut places = calc.precision;
+        while cutoff.band(value) != band && places < raw.scale() {
+            places += 1;
+            value = quantize(raw, places);
+        }
+    }
     let mut m = item(calc, "ok");
     m.insert("value".into(), json!(num(&value)));
     m.insert(
@@ -534,28 +559,13 @@ pub fn on_draw(data: &Data, calc: &Calc, draw: &Draw, person: &Person) -> Value 
     let src: Vec<Value> = inputs.iter().map(|i| i["src"].clone()).collect();
     m.insert("inputs".into(), Value::Array(inputs));
     m.insert("src".into(), Value::Array(src));
-    if calc.id == "fib4" {
-        let age = age.unwrap_or_default();
-        if let Some(c) = data
-            .cutoffs
-            .iter()
-            .filter(|c| c.from_age <= age)
-            .max_by_key(|c| c.from_age)
-        {
-            let band = if value < c.low {
-                "fib4.low"
-            } else if value > c.high {
-                "fib4.high"
-            } else {
-                "fib4.mid"
-            };
-            m.insert(
-                "category".into(),
-                json!({"code": band, "low": num(&c.low), "high": num(&c.high), "cite": c.cite}),
-            );
-            if c.from_age > 0 {
-                limitations.push("fib4_age_65".into());
-            }
+    if let Some((band, c)) = category {
+        m.insert(
+            "category".into(),
+            json!({"code": band, "low": num(&c.low), "high": num(&c.high), "cite": c.cite}),
+        );
+        if c.from_age > 0 {
+            limitations.push("fib4_age_65".into());
         }
     }
     if calc.id == "homa_ir" && draw.obs.get("glucose").and_then(|g| g.method.as_deref()) != Some("fasting") {
@@ -565,11 +575,37 @@ pub fn on_draw(data: &Data, calc: &Calc, draw: &Draw, person: &Person) -> Value 
     Value::Object(m)
 }
 
+/// The FIB-4 band of `value` at `age`, with the cutoff row that decided it.
+fn fib4_band<'a>(data: &'a Data, id: &str, age: Option<i32>, value: Decimal) -> Option<(&'static str, &'a Cutoff)> {
+    if id != "fib4" {
+        return None;
+    }
+    let age = age.unwrap_or_default();
+    let c = data
+        .cutoffs
+        .iter()
+        .filter(|c| c.from_age <= age)
+        .max_by_key(|c| c.from_age)?;
+    Some((c.band(value), c))
+}
+
+impl Cutoff {
+    fn band(&self, value: Decimal) -> &'static str {
+        if value < self.low {
+            "fib4.low"
+        } else if value > self.high {
+            "fib4.high"
+        } else {
+            "fib4.mid"
+        }
+    }
+}
+
 /// Every item of one calculator: one per complete draw, or one that says why there is none.
 pub fn evaluate(data: &Data, calc: &Calc, draws: &[Draw], person: &Person, as_of: NaiveDate) -> Vec<Value> {
     let complete: Vec<&Draw> = draws
         .iter()
-        .filter(|d| calc.inputs.iter().all(|g| d.obs.contains_key(g)))
+        .filter(|d| calc.inputs.iter().all(|g| d.one(g).is_some()))
         .collect();
     if !complete.is_empty() {
         // oldest first by each result's own date (a draw sorts by its newest value of any group);
