@@ -1,14 +1,12 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
-use chrono::{Datelike, Local, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::fhir::received_ucum;
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
-use ownhealth_core::observations::{
-    EffectivePrecision, Observation, ObservationIn, supersede_observation_with_precision,
-};
+use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation_with_precision};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -375,33 +373,30 @@ async fn duplicates(
     pv: &ParsedValue,
 ) -> Result<Vec<Check>> {
     let (profile_id, effective_at, document_id) = (row.profile_id, row.effective_at, row.document_id);
-    // Exact times match by instant, including a collection at midnight. Date-only results
-    // match by calendar day. A legacy row ('unspecified') kept no date and no offset:
-    // - the same instant is the same collection;
-    // - 00:00 UTC is how every date-only source stored a day, so that row is a date, compared as one;
-    // - any other instant is read in the incoming row's offset when that offset is real;
-    // - a date-only incoming row carries no real offset, so neither side knows its zone: the
-    //   ±1 day window of the old rule stays.
+    // When both sides state their timing, exact times match by instant, or by the same wall-clock
+    // time (a PDF prints its time without a zone and is stored at +00:00), and any other pair matches
+    // by calendar day. A legacy row ('unspecified', on either side) has no zone, so no day rule is
+    // right for it: it keeps the old rule, 24 hours either side of the incoming instant, bound as
+    // fixed instants so the session's time zone never changes the window.
     let rows: Vec<Accepted> = sqlx::query_as(
         "select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
          method, document_id from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
          and superseded_at is null and case \
-           when effective_precision = 'exact' and $4 then effective_at = $3 \
-           when effective_date is not null then effective_date = $5 \
-           when effective_at = $3 then true \
-           when (effective_at at time zone 'UTC')::time = time '00:00' then (effective_at at time zone 'UTC')::date = $5 \
-           when $7 then ((effective_at at time zone 'UTC') + $6 * interval '1 second')::date = $5 \
-           else effective_at between $3 - interval '1 day' and $3 + interval '1 day' end \
+           when effective_precision = 'unspecified' or $4 = 'unspecified' then effective_at between $5 and $6 \
+           when effective_precision = 'exact' and $4 = 'exact' then effective_at = $3 \
+             or (effective_at at time zone 'UTC') + effective_offset_minutes * interval '1 minute' = $7 \
+           else effective_date = $8 end \
          order by effective_at, id",
     )
     .bind(profile_id)
     .bind(&derived.alias_group)
     .bind(effective_at)
-    .bind(row.effective_precision == EffectivePrecision::Exact)
+    .bind(row.effective_precision.as_str())
+    .bind(effective_at - Duration::hours(24))
+    .bind(effective_at + Duration::hours(24))
+    .bind(effective_at.naive_local())
     .bind(effective_at.date_naive())
-    .bind(effective_at.offset().local_minus_utc())
-    .bind(row.effective_precision != EffectivePrecision::Date)
     .fetch_all(conn)
     .await?;
     if rows.is_empty() {
