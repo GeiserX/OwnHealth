@@ -3,6 +3,15 @@
 
 export const dict = {
 	en: {
+		// ---- Import review: Apple Health birth date one day off ----
+		i2_bd_t: "Is this Apple Health export yours?",
+		i2_bd_d: "The export gives {export} as the birth date, and this profile gives {profile}. A one-day difference often comes from a time-zone shift on the phone. Nothing is imported until a decision is made, and the profile's birth date stays as it is.",
+		i2_bd_yes: "Yes, it's my export",
+		i2_bd_discard: "Discard export",
+		i2_bd_discard_d: "The export leaves Documents and nothing from it is imported.",
+		i2_bd_far_t: "This Apple Health export gives another birth date",
+		i2_bd_far_d: "The export gives {export} as the birth date, and this profile now gives {profile}. Two or more days apart usually means the export belongs to someone else, so it cannot be confirmed for this profile. Discarding it imports nothing, and the file can then be uploaded to the right profile.",
+		i2_act_apple_health_birth_date_confirm: "Apple Health export kept with a birth date one day apart",
 		// ---- Health log ----
 		hl_nav: "Health log",
 		hl_intro: "Things you log over time, each with its own date. A correction keeps the earlier version in its history.",
@@ -2982,6 +2991,15 @@ export const dict = {
 		fu_mon_token_d: "A token an uptime monitor (Uptime Kuma or similar) uses to read whether this inbox works. It reads nothing else.",
 	},
 	es: {
+		// ---- Import review: Apple Health birth date one day off ----
+		i2_bd_t: "¿Es tuya esta exportación de Apple Health?",
+		i2_bd_d: "La exportación indica {export} como fecha de nacimiento y este perfil indica {profile}. Un día de diferencia suele venir de un cambio de zona horaria en el teléfono. No se importa nada hasta que se decida, y la fecha de nacimiento del perfil no cambia.",
+		i2_bd_yes: "Sí, es mi exportación",
+		i2_bd_discard: "Descartar la exportación",
+		i2_bd_discard_d: "La exportación sale de Documentos y no se importa nada de ella.",
+		i2_bd_far_t: "Esta exportación de Apple Health indica otra fecha de nacimiento",
+		i2_bd_far_d: "La exportación indica {export} como fecha de nacimiento y este perfil indica ahora {profile}. Dos o más días de diferencia suelen significar que la exportación es de otra persona, así que no se puede confirmar para este perfil. Al descartarla no se importa nada, y el archivo se puede subir después al perfil correcto.",
+		i2_act_apple_health_birth_date_confirm: "Exportación de Apple Health conservada con un día de diferencia en la fecha de nacimiento",
 		// ---- Health log ----
 		hl_nav: "Diario de salud",
 		hl_intro: "Lo que registras con el tiempo, cada cosa con su fecha. Una corrección guarda la versión anterior en el historial.",
