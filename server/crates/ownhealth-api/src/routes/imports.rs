@@ -10,6 +10,8 @@
 //! `timezone` reads a CGM export's wall-clock times when the server has no `OWNHEALTH_TIMEZONE`, or one
 //! Postgres does not know. An old name the tz database links to a current one (`Asia/Calcutta`) travels
 //! as the current name; a zone still unknown travels as no zone, and the upload goes in all the same.
+//! A CGM export uploaded again keeps the zone it was first read in; `timezone_reread=true` asks to read
+//! it again in `timezone`, which then wins over `OWNHEALTH_TIMEZONE`.
 //!
 //! Files are spooled to disk while the form is read, then land in the blob store once the caller may
 //! import on the profile; the dispatcher creates documents and enqueues each lane's import job.
@@ -31,7 +33,9 @@ use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::import_transfer::review_details;
-use ownhealth_core::documents::{StoredFile, classify_uploads, dispatch_classified_upload_in_zone};
+use ownhealth_core::documents::{
+    StoredFile, classify_uploads, dispatch_classified_upload_in_zone, dispatch_classified_upload_rereading_zone,
+};
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
@@ -128,6 +132,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let principal = &caller.0;
     let mut profile: Option<String> = None;
     let mut timezone: Option<String> = None;
+    let mut reread = false;
     let mut files: Vec<Spool> = Vec::new();
     // a body that is not multipart has neither field, which FastAPI reports as two missing fields
     if let Ok(mut form) = Multipart::from_request(req, &rt).await {
@@ -150,6 +155,10 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                 Some("timezone") if !is_file => {
                     let bytes = read_capped(&mut field).await?;
                     timezone = Some(String::from_utf8(bytes).map_err(|_| bad_body())?);
+                }
+                Some("timezone_reread") if !is_file => {
+                    let bytes = read_capped(&mut field).await?;
+                    reread = matches!(bytes.as_slice(), b"true" | b"1");
                 }
                 Some("files") => {
                     let filename = field
@@ -226,16 +235,32 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         // between storing a file and these locks, which it takes too. Under them, store again what it
         // removed, from the spooled copy: the jobs below then name files that exist.
         restage_removed(&rt.blobs, perm.profile.id, &stored, &files).await?;
-        let result_for_attempt = match dispatch_classified_upload_in_zone(
-            &mut attempt,
-            perm.profile.household_id,
-            perm.profile.id,
-            &stored,
-            &kinds,
-            zone.as_deref(),
-        )
-        .await
-        {
+        let dispatched = match zone.as_deref() {
+            // an explicit request to read a CGM export again in this zone
+            Some(z) if reread => {
+                dispatch_classified_upload_rereading_zone(
+                    &mut attempt,
+                    perm.profile.household_id,
+                    perm.profile.id,
+                    &stored,
+                    &kinds,
+                    z,
+                )
+                .await
+            }
+            _ => {
+                dispatch_classified_upload_in_zone(
+                    &mut attempt,
+                    perm.profile.household_id,
+                    perm.profile.id,
+                    &stored,
+                    &kinds,
+                    zone.as_deref(),
+                )
+                .await
+            }
+        };
+        let result_for_attempt = match dispatched {
             Ok(r) => r,
             Err(Error::Upload(m)) => {
                 return Err(Fail::Api(ApiError::new(

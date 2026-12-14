@@ -156,6 +156,23 @@ async fn a_gadgetbridge_database_imports_its_device_tables() -> R {
         weight_at,
         Utc.timestamp_opt(T0 + 25_200, 0).single().unwrap_or_default()
     );
+    // a table that records the phone's offset keeps it; the others keep none
+    let offsets: Vec<(String, Option<i16>)> =
+        sqlx::query_as("select distinct metric, tz_offset_min from wearable_sample where profile_id = $1 order by 1")
+            .bind(sam)
+            .fetch_all(&env.db.pool)
+            .await?;
+    assert_eq!(
+        offsets,
+        vec![
+            ("hr".into(), None),
+            ("hr_resting".into(), Some(60)),
+            ("resp_rate".into(), Some(60)),
+            ("spo2".into(), None),
+            ("steps".into(), None),
+            ("weight".into(), None),
+        ]
+    );
     // one wearable source per device, named by its alias, keyed by its identifier
     let devices: Vec<(String, Option<String>, Option<String>)> =
         sqlx::query_as("select provider, device, external_id from wearable_source where profile_id = $1 order by id")
@@ -402,4 +419,20 @@ async fn an_export_deleted_before_its_queued_import_again_stays_deleted() -> R {
         .await?;
     assert_eq!(left, 0, "a deleted export brings nothing back");
     Ok(())
+}
+
+#[test]
+fn a_utc_offset_reads_in_minutes_seconds_or_milliseconds() {
+    use gadgetbridge::offset_minutes;
+    assert_eq!(offset_minutes(60), Some(60));
+    assert_eq!(offset_minutes(-300), Some(-300));
+    assert_eq!(offset_minutes(3_600), Some(60));
+    assert_eq!(offset_minutes(19_800), Some(330));
+    assert_eq!(offset_minutes(7_200_000), Some(120));
+    assert_eq!(offset_minutes(-18_000_000), Some(-300));
+    assert_eq!(offset_minutes(0), Some(0));
+    // not a quarter hour, or past ±14 h in every unit: no offset
+    assert_eq!(offset_minutes(7), None);
+    assert_eq!(offset_minutes(1_000), None);
+    assert_eq!(offset_minutes(90_000_000), None);
 }
