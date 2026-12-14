@@ -2320,10 +2320,11 @@ async fn held_candidate_with_a_range(w: &World, conn: &mut sqlx::PgConnection) -
         "value_num": "92",
         "alias_group": "synthetic",
         "derivation_version": "test",
-        "printed_ref_range": "70 - 100",
+        "printed_ref_range": "70 - 90",
         "ref_low": "70",
-        "ref_high": "100",
+        "ref_high": "90",
         "ref_applies": {"sex": "M"},
+        "interpretation": "H",
         "effective_at": "2024-03-03T00:00:00Z"
     }))?;
     let src = SrcIn::manual(Some(w.user("alex")));
@@ -2382,6 +2383,8 @@ async fn clearing_a_printed_range_in_review_clears_its_bounds() -> R {
     assert_eq!(accepted.printed_ref_range, None);
     assert_eq!((accepted.ref_low, accepted.ref_high), (None, None));
     assert_eq!(accepted.ref_applies, None);
+    // the high flag came from the range: without the range it is unsupported
+    assert_eq!(accepted.interpretation, None);
     Ok(())
 }
 
@@ -2403,8 +2406,9 @@ async fn a_null_range_correction_clears_stale_bounds() -> R {
             "value_num": "92",
             "printed_ref_range": null,
             "ref_low": "70",
-            "ref_high": "100",
-            "ref_applies": {"sex": "M"}
+            "ref_high": "90",
+            "ref_applies": {"sex": "M"},
+            "interpretation": "H"
         }),
         SrcIn::manual(Some(w.user("alex"))),
     )
@@ -2417,6 +2421,7 @@ async fn a_null_range_correction_clears_stale_bounds() -> R {
     assert_eq!(corrected.printed_ref_range, None);
     assert_eq!((corrected.ref_low, corrected.ref_high), (None, None));
     assert_eq!(corrected.ref_applies, None);
+    assert_eq!(corrected.interpretation, None);
     Ok(())
 }
 

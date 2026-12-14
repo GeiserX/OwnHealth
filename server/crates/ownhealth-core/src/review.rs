@@ -585,9 +585,9 @@ async fn accept_candidate(
                 "a cleared printed range cannot keep reference bounds".into(),
             ));
         }
-        obs.ref_low = None;
-        obs.ref_high = None;
-        obs.ref_applies = None;
+        if obs.clear_reference_range() {
+            edited.insert("interpretation".into());
+        }
         edited.extend(bound.map(String::from));
     }
     let precision = payload_precision(payload)?;
