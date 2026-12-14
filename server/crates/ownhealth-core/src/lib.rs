@@ -4,6 +4,7 @@
 pub mod acceptance;
 pub mod access;
 pub mod afm;
+pub mod archive;
 pub mod arrive;
 pub mod audit;
 pub mod blobs;

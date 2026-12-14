@@ -73,6 +73,8 @@ pub fn profile_summary(perm: &Permission, principal: &Principal, on: NaiveDate, 
         "genome_sensitive_ui": p.genome_sensitive_ui,
         "scopes": scopes,
         "break_glass": perm.break_glass,
+        // The upload route checks the same rule on the caller's own grant.
+        "archive_intake": ownhealth_core::archive::may_intake(perm),
     })
 }
 
@@ -482,6 +484,14 @@ async fn source(
     };
     let mut document = resolved.document.map_or(Value::Null, Value::Object);
     pydantic_datetimes(&mut document, &["collected_at", "reported_at"]);
+    let mut import_ref = field("import_ref");
+    if import_ref
+        .as_str()
+        .is_some_and(|reference| reference.starts_with("archive:"))
+        && !perm.own_only().may_read_sensitive("read:records")
+    {
+        import_ref = Value::Null;
+    }
     let mut out = json!({
         "src_id": src_id,
         "kind": field("kind"),
@@ -490,7 +500,7 @@ async fn source(
         "facts": facts,
         "document": document,
         "location": location,
-        "import_ref": field("import_ref"),
+        "import_ref": import_ref,
         "created_at": field("created_at"),
         "text": text,
     });

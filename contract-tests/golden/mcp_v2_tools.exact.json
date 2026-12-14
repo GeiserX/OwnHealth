@@ -1124,6 +1124,14 @@
                   "fields": {
                     "type": "object"
                   },
+                  "corroborating_sources": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^src_[a-z0-9_]+$",
+                      "maxLength": 128
+                    }
+                  },
                   "src": {
                     "type": "string",
                     "pattern": "^src_[a-z0-9_]+$",

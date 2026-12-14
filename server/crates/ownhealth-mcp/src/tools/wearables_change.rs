@@ -134,6 +134,7 @@ fn prepare<'a>(
                 ]),
                 next_fields: None,
                 required_documents: vec![d.document_id],
+                replaces_note: None,
             },
             document: Some(d.document_id),
             sources: vec![day.src],

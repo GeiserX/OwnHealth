@@ -29,8 +29,8 @@ fn begin_schema() -> Value {
             "profile": v2::id_schema(),
             "request_id": uuid_schema(),
             "purpose": {"enum": ["document", daily::KIND]},
-            "format": {"enum": ["pdf", "image", "fhir_json", "fhir_ndjson", "ccda", daily::FORMAT],
-                       "description": "Use image for a PNG or JPEG file."},
+            "format": {"enum": ["pdf", "image", "fhir_json", "fhir_ndjson", "ccda", "clinical_archive_jsonl", daily::FORMAT],
+                       "description": "Use image for PNG or JPEG. clinical_archive_jsonl uses the ownhealth.clinical-archive/v1 header, up to 8 MiB, and also needs read:sensitive."},
             "filename": {"type": "string", "minLength": 1, "maxLength": 255,
                          "description": "Base filename with extension."},
             "bytes": {"type": "integer", "minimum": 1, "maximum": DOCUMENT_BYTES_MAX},
@@ -38,12 +38,16 @@ fn begin_schema() -> Value {
                        "description": "Lowercase hex SHA-256 of the whole file."}
         },
         "required": ["profile", "request_id", "purpose", "format", "filename", "bytes", "sha256"],
-        "allOf": [
-            {"if": {"properties": {"format": {"enum": ["fhir_json", "fhir_ndjson"]}}},
-             "then": {"properties": {"bytes": {"maximum": FHIR_BYTES_MAX}}}},
-            {"if": {"properties": {"format": {"const": daily::FORMAT}}},
-             "then": {"properties": {"bytes": {"maximum": daily::MAX_BYTES}}}}
-        ],
+        "if": {"properties": {"format": {"enum": ["fhir_json", "fhir_ndjson"]}}},
+        "then": {"properties": {"bytes": {"maximum": FHIR_BYTES_MAX}}},
+        "else": {
+            "if": {"properties": {"format": {"const": ownhealth_core::archive::FORMAT}}},
+            "then": {"properties": {"bytes": {"maximum": ownhealth_core::archive::MAX_BYTES}}},
+            "else": {
+                "if": {"properties": {"format": {"const": daily::FORMAT}}},
+                "then": {"properties": {"bytes": {"maximum": daily::MAX_BYTES}}}
+            }
+        },
         "additionalProperties": false
     })
 }
@@ -204,8 +208,8 @@ fn transfer_error(error: TransferError) -> super::Fail {
         TransferError::Unsupported => (
             "bad_input",
             "Discard this transfer with cancel_import, then begin again with format pdf, image (PNG or JPEG), \
-             fhir_json, fhir_ndjson, ccda or wearable_daily_csv and matching bytes. A glucose monitor or other \
-             device export goes through Import & review in the app instead.",
+             fhir_json, fhir_ndjson, ccda, clinical_archive_jsonl or wearable_daily_csv and matching bytes. \
+             A glucose monitor or other device export goes through Import & review in the app instead.",
         ),
         TransferError::DailyCsv(issue) => {
             return ToolError::fix("bad_input", issue.to_string(), "Use the Wearables daily CSV template.").into();
@@ -362,6 +366,11 @@ pub(super) async fn write(
         ),
         None => None,
     };
+    if tool == BEGIN.name && call.arg_str("format") == Some(ownhealth_core::archive::FORMAT) {
+        access
+            .require_archive_access()
+            .map_err(|error| transfer_error(error.into()))?;
+    }
     let key = ReceiptKey {
         tool,
         profile_id,
