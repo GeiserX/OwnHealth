@@ -654,23 +654,32 @@ async fn typed_result(
     exact: bool,
 ) -> R {
     // a hand-typed result: no document and no report, timed or date-only
-    sqlx::query(
-        "insert into observation (profile_id, category, source_kind, printed_name, printed_value, printed_unit, \
-         value_num, alias_group, unit_ucum, derivation_version, effective_at, effective_precision, effective_date, \
-         effective_offset_minutes, src_id, accepted_by, fhir) \
-         values ($1, 'laboratory', 'clinical', $2, $3, $4, $3::numeric, $2, $4, 'test', $5::timestamptz, \
-         case when $6 then 'exact' else 'date' end, ($5::timestamptz at time zone 'UTC')::date, \
-         case when $6 then 0 end, $7, 'person', '{}')",
-    )
-    .bind(profile)
-    .bind(group)
-    .bind(value)
-    .bind(unit)
-    .bind(at)
-    .bind(exact)
-    .bind(src)
-    .execute(&mut *tx)
-    .await?;
+    in_report(tx, profile, src, (group, value, unit), at, exact, None).await
+}
+
+/// One result through the production writer, which keeps the entered offset and local date.
+async fn in_report(
+    tx: &mut sqlx::PgConnection,
+    profile: uuid::Uuid,
+    src: &str,
+    (group, value, unit): (&str, &str, &str),
+    at: &str,
+    exact: bool,
+    report_key: Option<&str>,
+) -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectivePrecision, ObservationIn, commit_observation};
+    let o = ObservationIn::from_json(json!({
+        "profile_id": profile, "printed_name": group, "printed_value": value, "printed_unit": unit,
+        "value_num": value, "alias_group": group, "unit_ucum": unit, "derivation_version": "test",
+        "effective_at": at, "report_key": report_key,
+    }))?;
+    let mut opts = CommitOptions::new("person");
+    opts.effective_precision = if exact {
+        EffectivePrecision::Exact
+    } else {
+        EffectivePrecision::Date
+    };
+    commit_observation(tx, &o, &ownhealth_core::provenance::SrcRef::Id(src.into()), opts).await?;
     Ok(())
 }
 
@@ -702,6 +711,14 @@ async fn typed_results_pair_by_their_collection_time() -> R {
     typed_result(&mut tx, sam, &src, glucose("90"), "2025-06-02T08:00:00Z", true).await?;
     // the same morning instant typed with another offset
     typed_result(&mut tx, sam, &src, insulin("9"), "2025-06-02T10:00:00+02:00", true).await?;
+    let (offset, day): (Option<i16>, Option<NaiveDate>) = sqlx::query_as(
+        "select effective_offset_minutes, effective_date from observation where profile_id = $1 \
+         and alias_group = 'insulin' and effective_precision = 'exact'",
+    )
+    .bind(sam)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!((offset, day), (Some(120), NaiveDate::from_ymd_opt(2025, 6, 2)));
     typed_result(&mut tx, sam, &src, glucose("180"), "2025-06-02T19:00:00Z", true).await?;
     let got = calc::document(&mut tx, sam, as_of()).await?;
     let homa = homa_on(&got, "2025-06-02");
@@ -772,4 +789,36 @@ fn rounding_for_display_never_changes_the_fib4_band() {
         assert_eq!(at_precision("33.3333333", &older, precision).1, "fib4.low");
         assert_eq!(at_precision("33.3333334", &older, precision).1, "fib4.mid");
     }
+}
+
+/// One report can hold two timed collections: each pairs on its own, and neither refuses the other.
+#[tokio::test]
+async fn one_report_keeps_its_timed_collections_apart() -> R {
+    install_fake_genome();
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let sam = s.pid("sam");
+    let src: String = sqlx::query_scalar("select src_id from observation where profile_id = $1 limit 1")
+        .bind(sam)
+        .fetch_one(&mut *tx)
+        .await?;
+    let report = Some("synthetic-report-1");
+    for (group, value, unit, at) in [
+        ("glucose", "90", "mg/dL", "2025-06-02T08:00:00Z"),
+        ("insulin", "9", "u[IU]/mL", "2025-06-02T08:00:00Z"),
+        ("glucose", "180", "mg/dL", "2025-06-02T19:00:00Z"),
+        ("insulin", "18", "u[IU]/mL", "2025-06-02T19:00:00Z"),
+    ] {
+        in_report(&mut tx, sam, &src, (group, value, unit), at, true, report).await?;
+    }
+    let got = calc::document(&mut tx, sam, as_of()).await?;
+    let homa = homa_on(&got, "2025-06-02");
+    assert_eq!(homa.len(), 2, "{homa:?}");
+    let mut values: Vec<Decimal> = homa
+        .iter()
+        .map(|h| h["value"].as_str().map(d).unwrap_or_default().normalize())
+        .collect();
+    values.sort();
+    assert_eq!(values, vec![d("2"), d("8")], "{homa:?}");
+    Ok(())
 }
