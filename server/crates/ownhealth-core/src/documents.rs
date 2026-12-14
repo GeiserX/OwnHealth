@@ -9,7 +9,7 @@ pub mod page_words;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -345,7 +345,82 @@ pub fn sniff(filename: &str, head: &[u8], blob_path: Option<&Path>) -> UploadKin
     })
 }
 
+fn jsonl_name(filename: &str) -> bool {
+    filename
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson"))
+}
+
+fn archive_header(reader: impl Read) -> Result<bool> {
+    let mut line = Vec::new();
+    BufReader::new(reader.take(crate::archive::MAX_BYTES as u64)).read_until(b'\n', &mut line)?;
+    Ok(crate::archive::has_header(&line))
+}
+
+pub const ARCHIVE_SIDECAR_TOO_LARGE: &str = "A clinical archive sidecar can hold up to 8 MiB.";
+pub const ARCHIVE_EXISTING_PDF: &str = "This PDF is already in Documents and was not staged for archive review.";
+pub const ARCHIVE_EXISTING_SIDECAR: &str = "These sidecar bytes are already stored as another kind of document.";
+pub const ARCHIVE_INVALID_SIDECAR: &str = "Archive JSONL files need a valid format and Clinical archive mode.";
+pub const ARCHIVE_UNSUPPORTED_FILE: &str =
+    "Clinical archive accepts PDF, image, FHIR, C-CDA, JSONL, text, Markdown and HTML files.";
+pub const ARCHIVE_FILE_UNAVAILABLE: &str = "An archive file is unavailable on this profile.";
+pub const ARCHIVE_REMOVED_FHIR: &str =
+    "This FHIR file was removed from Documents. Clinical archive mode cannot restore it.";
+
+/// Check a spooled upload with the same rules dispatch applies to the stored blob, so a file that
+/// dispatch refuses is refused before its blob is published. Ordinary uploads only need the check
+/// for JSONL names: that is the only refusal by format that applies to them here.
+pub fn check_upload_spool(filename: &str, path: &Path, archive: bool) -> Result<()> {
+    if !archive && !jsonl_name(filename) {
+        return Ok(());
+    }
+    let mut file = std::fs::File::open(path)?;
+    if jsonl_name(filename) && file.metadata()?.len() > crate::archive::MAX_BYTES as u64 {
+        if archive_header(&mut file)? {
+            return Err(Error::Upload(ARCHIVE_SIDECAR_TOO_LARGE.into()));
+        }
+        file.rewind()?;
+    }
+    let policy = if archive {
+        IntakePolicy::Archive
+    } else {
+        IntakePolicy::Ordinary
+    };
+    upload_kind(filename, file, policy).map(|_| ())
+}
+
+/// The kind of an upload under an intake policy, or the refusal for it.
+fn upload_kind(name: &str, mut reader: impl Read + Seek, policy: IntakePolicy) -> Result<UploadKind> {
+    let reviewed = matches!(policy, IntakePolicy::Archive | IntakePolicy::Reviewed { .. });
+    let kind = sniff_reader(name, &mut reader)?;
+    if kind == crate::archive::FORMAT {
+        if !reviewed || !crate::archive::valid_archive(&mut reader)? {
+            return Err(Error::Upload(ARCHIVE_INVALID_SIDECAR.into()));
+        }
+        return Ok(kind);
+    }
+    if matches!(policy, IntakePolicy::Archive) {
+        if kind == "unknown"
+            && [".txt", ".md", ".html", ".htm"]
+                .iter()
+                .any(|ext| name.to_ascii_lowercase().ends_with(ext))
+        {
+            return Ok("archive_support");
+        }
+        if !matches!(kind, "pdf" | "image" | "fhir_json" | "fhir_ndjson" | "ccda") {
+            return Err(Error::Upload(ARCHIVE_UNSUPPORTED_FILE.into()));
+        }
+    }
+    Ok(kind)
+}
+
 pub(crate) fn sniff_reader(filename: &str, mut reader: impl Read + Seek) -> Result<UploadKind> {
+    if jsonl_name(filename) {
+        if archive_header(&mut reader)? {
+            return Ok(crate::archive::FORMAT);
+        }
+        reader.rewind()?;
+    }
     let mut head = Vec::with_capacity(4096);
     (&mut reader).take(4096).read_to_end(&mut head)?;
     Ok(sniff_with_zip(filename, &head, || classify_zip(reader)))
@@ -353,6 +428,9 @@ pub(crate) fn sniff_reader(filename: &str, mut reader: impl Read + Seek) -> Resu
 
 fn sniff_with_zip(filename: &str, head: &[u8], zip_kind: impl FnOnce() -> UploadKind) -> UploadKind {
     let name = filename.to_lowercase();
+    if jsonl_name(filename) && crate::archive::has_header(head) {
+        return crate::archive::FORMAT;
+    }
     if head.starts_with(b"%PDF-") {
         return "pdf";
     }
@@ -945,6 +1023,53 @@ pub async fn dispatch_upload_in_zone(
     dispatch_classified_upload_in_zone(conn, household_id, profile_id, files, &kinds, zone).await
 }
 
+/// Stage browser archive originals. The worker queues PDF rows for a reviewer.
+///
+/// The caller classified the files with [`classify_archive_uploads`] before any lock, took the
+/// profile's archive turn (`archive::lock_profile`, right after its profile and grant locks) and then
+/// the upload's locks (`review_locks::lock_upload_profiles`): the profile, the files and the documents
+/// that hold them. So the reads here need no lock of their own.
+pub async fn dispatch_archive_upload(
+    conn: &mut PgConnection,
+    permission: &crate::access::Permission,
+    files: &[StoredFile],
+    kinds: &[UploadKind],
+) -> Result<Value> {
+    if !crate::archive::may_intake(permission) {
+        return Err(Error::access_denied(
+            "insufficient_scope",
+            "Clinical archive intake needs read:records and read:sensitive.",
+        ));
+    }
+    for (file, kind) in files.iter().zip(kinds) {
+        let existing: Option<(Uuid, String)> =
+            sqlx::query_as("select id, status from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')")
+                .bind(permission.profile.id)
+                .bind(&file.sha256)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some((id, status)) = existing {
+            if !file_opens(conn, permission, id).await? {
+                return Err(Error::Upload(ARCHIVE_FILE_UNAVAILABLE.into()));
+            }
+            // A reviewed FHIR job never restores a removed document, so its readings would stay out.
+            if status == "retracted" && matches!(*kind, "fhir_json" | "fhir_ndjson") {
+                return Err(Error::Upload(ARCHIVE_REMOVED_FHIR.into()));
+            }
+        }
+    }
+    let kinds: Vec<(&StoredFile, UploadKind)> = files.iter().zip(kinds.iter().copied()).collect();
+    dispatch_classified_uploads(
+        conn,
+        permission.profile.household_id,
+        permission.profile.id,
+        &kinds,
+        None,
+        IntakePolicy::Archive,
+    )
+    .await
+}
+
 /// [`dispatch_upload_in_zone`] for a person who asked to read a CGM export again in `zone`: a file read
 /// before in another zone has its readings replaced at the new instants. An ordinary upload keeps the
 /// zone the file was first read in, so uploading the same file from another place moves nothing. A test
@@ -965,6 +1090,25 @@ pub async fn dispatch_upload_rereading_zone(
 /// The kind of each stored file, in order. It reads the files and no database rows, so a caller can
 /// classify before it takes any lock.
 pub async fn classify_uploads(blobs: &BlobStore, profile_id: Uuid, files: &[StoredFile]) -> Result<Vec<UploadKind>> {
+    classify_with_policy(blobs, profile_id, files, IntakePolicy::Ordinary).await
+}
+
+/// [`classify_uploads`] under the clinical archive's rules: the archive's own formats, and a refusal
+/// for a file the archive does not take.
+pub async fn classify_archive_uploads(
+    blobs: &BlobStore,
+    profile_id: Uuid,
+    files: &[StoredFile],
+) -> Result<Vec<UploadKind>> {
+    classify_with_policy(blobs, profile_id, files, IntakePolicy::Archive).await
+}
+
+async fn classify_with_policy(
+    blobs: &BlobStore,
+    profile_id: Uuid,
+    files: &[StoredFile],
+    policy: IntakePolicy,
+) -> Result<Vec<UploadKind>> {
     let mut kinds = Vec::with_capacity(files.len());
     for f in files {
         let (store, owner, sha, name) = (
@@ -975,7 +1119,7 @@ pub async fn classify_uploads(blobs: &BlobStore, profile_id: Uuid, files: &[Stor
         );
         // Off the runtime: a plain file of an older install is hashed once when it opens.
         // ZIP classification reads the central directory and the first bytes of a few XML members.
-        let kind = tokio::task::spawn_blocking(move || sniff_reader(&name, store.open_seek(owner, &sha)?))
+        let kind = tokio::task::spawn_blocking(move || upload_kind(&name, store.open_seek(owner, &sha)?, policy))
             .await
             .map_err(std::io::Error::other)??;
         kinds.push(kind);
@@ -984,10 +1128,16 @@ pub async fn classify_uploads(blobs: &BlobStore, profile_id: Uuid, files: &[Stor
 }
 
 /// The kind of an upload that is not in the blob store yet, read from the file its request spooled: the
-/// same bytes [`classify_uploads`] reads once they land, read before the upload takes any lock.
-pub async fn classify_spooled(filename: &str, path: &Path) -> Result<UploadKind> {
+/// same bytes and rules as [`classify_uploads`], or [`classify_archive_uploads`] when `archive`, read
+/// before the upload takes any lock.
+pub async fn classify_spooled(filename: &str, path: &Path, archive: bool) -> Result<UploadKind> {
     let (name, path) = (filename.to_string(), path.to_path_buf());
-    let kind = tokio::task::spawn_blocking(move || sniff_reader(&name, std::fs::File::open(&path)?))
+    let policy = if archive {
+        IntakePolicy::Archive
+    } else {
+        IntakePolicy::Ordinary
+    };
+    let kind = tokio::task::spawn_blocking(move || upload_kind(&name, std::fs::File::open(&path)?, policy))
         .await
         .map_err(std::io::Error::other)??;
     Ok(kind)
@@ -1044,6 +1194,8 @@ enum IntakePolicy {
     Ordinary,
     /// Ordinary intake whose CGM exports are read again in the upload's zone on request.
     RereadZone,
+    /// Browser clinical-archive originals: their rows wait for a reviewer.
+    Archive,
     Reviewed {
         existing: Option<Uuid>,
     },
@@ -1057,7 +1209,8 @@ async fn dispatch_classified_uploads(
     zone: Option<&str>,
     policy: IntakePolicy,
 ) -> Result<Value> {
-    let reviewed = matches!(policy, IntakePolicy::Reviewed { .. });
+    // Archive intake is reviewed too: its rows wait for a reviewer.
+    let reviewed = matches!(policy, IntakePolicy::Archive | IntakePolicy::Reviewed { .. });
     let has_facts = kinds.iter().any(|(_, k)| *k == "genome_facts");
     // Refuse in the caller's order, before any row is written.
     for (f, kind) in kinds {
@@ -1076,6 +1229,52 @@ async fn dispatch_classified_uploads(
             "vcf" | "tbi" => {
                 item.insert("attached_to".into(), json!("genome_facts"));
             }
+            crate::archive::FORMAT | "archive_support" => {
+                let mime = if *kind == crate::archive::FORMAT {
+                    crate::archive::MIME
+                } else {
+                    "application/octet-stream"
+                };
+                let r = create_document(
+                    &mut *conn,
+                    &NewDocument {
+                        filename: Some(&f.filename),
+                        doc_type: Some("other"),
+                        ..NewDocument::upload(household_id, Some(profile_id), &f.sha256, mime, f.size)
+                    },
+                )
+                .await?;
+                if r.created {
+                    sqlx::query("update document set flags = flags || $2 where id = $1")
+                        .bind(r.id)
+                        .bind(json!({"sensitive": true, "archive_private": true, "clinical_archive": *kind == crate::archive::FORMAT}))
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                let mut promoted = false;
+                if !r.created && *kind == crate::archive::FORMAT {
+                    let flags: Value = sqlx::query_scalar("select flags from document where id = $1")
+                        .bind(r.id)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    if flags["clinical_archive"] != true {
+                        if flags["archive_private"] != true {
+                            return Err(Error::Lifecycle(ARCHIVE_EXISTING_SIDECAR.into()));
+                        }
+                        sqlx::query(
+                            "update document set flags = flags || '{\"clinical_archive\":true}', mime = $2, filename = $3 where id = $1",
+                        )
+                        .bind(r.id)
+                        .bind(mime)
+                        .bind(short_filename(Some(&f.filename)))
+                        .execute(&mut *conn)
+                        .await?;
+                        promoted = true;
+                    }
+                }
+                item.insert("document_id".into(), json!(r.id));
+                item.insert("duplicate".into(), json!(!(r.created || r.reactivated || promoted)));
+            }
             "pdf" | "image" => {
                 let m = mime(kind).unwrap_or(if f.filename.to_lowercase().ends_with(".png") {
                     "image/png"
@@ -1090,12 +1289,43 @@ async fn dispatch_classified_uploads(
                     },
                 )
                 .await?;
+                let archive_pdf = matches!(policy, IntakePolicy::Archive) && *kind == "pdf";
+                if archive_pdf && !(r.created || r.reactivated) {
+                    let archived: bool = sqlx::query_scalar(
+                        "select flags->'archive_source' is not distinct from 'true'::jsonb from document where id = $1",
+                    )
+                    .bind(r.id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    if !archived {
+                        return Err(Error::Lifecycle(ARCHIVE_EXISTING_PDF.into()));
+                    }
+                }
                 item.insert("document_id".into(), json!(r.id.to_string()));
                 item.insert("duplicate".into(), json!(!(r.created || r.reactivated)));
                 // Images too: the PDF handler files them as pending_document items.
                 if r.created || r.reactivated {
                     if reviewed {
                         mark_reviewed_ingest(&mut *conn, r.id).await?;
+                    }
+                    if archive_pdf {
+                        sqlx::query("update document set flags = flags || '{\"archive_source\":true}' where id = $1")
+                            .bind(r.id)
+                            .execute(&mut *conn)
+                            .await?;
+                    } else if r.reactivated && *kind == "pdf" {
+                        // Archive intake also set reviewed_ingest. An ordinary reupload routes the PDF
+                        // as an ordinary upload again; a reviewed one has just set the flag itself.
+                        sqlx::query(
+                            "update document set flags = flags - 'archive_source'
+                               - (case when not $2 and flags->'archive_source' = 'true'::jsonb
+                                  then 'reviewed_ingest' else '' end)
+                             where id = $1",
+                        )
+                        .bind(r.id)
+                        .bind(reviewed)
+                        .execute(&mut *conn)
+                        .await?;
                     }
                     let mut payload = json!({
                         "document_id": r.id.to_string(),
@@ -1122,6 +1352,10 @@ async fn dispatch_classified_uploads(
                 });
                 if reviewed {
                     payload["reviewed_ingest"] = json!(true);
+                    if job == "import.fhir_bundle" {
+                        // An unbound reviewed job checks the file before publishing its document.
+                        payload["document_id"] = Value::Null;
+                    }
                 }
                 if *kind == "fhir_ndjson" {
                     payload["format"] = json!("ndjson");
@@ -1210,6 +1444,8 @@ fn refusal(filename: &str, kind: UploadKind, has_facts: bool) -> Result<()> {
         "broken_zip" => "this ZIP could not be read; it may be incomplete",
         "vcf" | "tbi" if !has_facts => "upload it together with its genome-facts.json",
         "vcf" | "tbi" | "pdf" | "image" => return Ok(()),
+        // archive sidecars and support files are filed as documents, with no import job
+        crate::archive::FORMAT | "archive_support" => return Ok(()),
         _ if job_kind(kind).is_none() => "no importer",
         _ => return Ok(()),
     };
@@ -1914,6 +2150,18 @@ mod tests {
         end.extend(0u32.to_le_bytes());
         end.extend(0u16.to_le_bytes());
         end
+    }
+
+    #[test]
+    fn a_large_ndjson_spool_is_classified_from_its_first_line() -> anyhow::Result<()> {
+        // The size probe reads up to MAX_BYTES. A later resource is not the file header.
+        let mut bytes = br#"{"resourceType":"Patient"}"#.to_vec();
+        bytes.resize(crate::archive::MAX_BYTES - 1, b' ');
+        bytes.extend_from_slice(b"\n{\"resourceType\":\"Basic\",\"schema\":\"ownhealth.clinical-archive/v1\"}\n");
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), bytes)?;
+        check_upload_spool("records.ndjson", file.path(), true)?;
+        Ok(())
     }
 
     #[test]

@@ -32,7 +32,7 @@ use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::documents::import_transfer::review_details;
 use ownhealth_core::documents::{
-    StoredFile, dispatch_classified_upload_in_zone, dispatch_classified_upload_rereading_zone,
+    StoredFile, dispatch_archive_upload, dispatch_classified_upload_in_zone, dispatch_classified_upload_rereading_zone,
 };
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
@@ -53,6 +53,7 @@ pub fn router() -> Router<Runtime> {
         .route("/imports", post(upload).layer(DefaultBodyLimit::disable()))
         .route("/jobs", get(jobs))
         .route("/imports/review/{proposal_id}", get(transfer_review))
+        .merge(super::archive::router())
 }
 
 async fn transfer_review(
@@ -94,6 +95,15 @@ fn profile_changed() -> Fail {
     ))
 }
 
+/// A clinical archive upload from someone without both read scopes.
+fn archive_scope() -> Fail {
+    Error::access_denied(
+        "insufficient_scope",
+        "Clinical archive intake needs read:records and read:sensitive.",
+    )
+    .into()
+}
+
 fn bad_body() -> Fail {
     Fail::Api(ApiError::new(
         StatusCode::BAD_REQUEST,
@@ -133,6 +143,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let principal = &caller.0;
     let mut profile: Option<String> = None;
     let mut timezone: Option<String> = None;
+    let mut archive = false;
     let mut reread = false;
     let mut files: Vec<Spool> = Vec::new();
     // a body that is not multipart has neither field, which FastAPI reports as two missing fields
@@ -152,6 +163,9 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                 Some("profile") => {
                     let bytes = read_capped(&mut field).await?;
                     profile = Some(String::from_utf8(bytes).map_err(|_| bad_body())?);
+                }
+                Some("archive") if !is_file => {
+                    archive = read_capped(&mut field).await? == b"true";
                 }
                 Some("timezone") if !is_file => {
                     let bytes = read_capped(&mut field).await?;
@@ -194,18 +208,53 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let profile = profile.unwrap_or_default();
 
     use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
-    // A caller who may not import here hears that first, whatever the files hold: the same check as the
-    // filing transaction below, which makes it again, in a connection that holds no lock.
+    // A caller who may not import here (or, for the clinical archive, lacks its read scopes) hears that
+    // first, whatever the files hold: the same checks as the filing transaction below, which makes them
+    // again, in a short transaction of their own that ends before the files are read.
     let (household, owner_profile) = {
         let mut conn = rt.pool.acquire().await?;
-        let perm = caller.require(&mut conn, &profile, None, Some("import")).await?;
+        let mut check = sqlx::Connection::begin(&mut *conn).await?;
+        let perm = caller.require(&mut check, &profile, None, Some("import")).await?;
+        if archive {
+            let permission =
+                ownhealth_core::access::lock_own_permission(&mut check, principal, perm.profile.id).await?;
+            if !ownhealth_core::archive::may_intake(&permission) {
+                return Err(archive_scope());
+            }
+        }
+        check.rollback().await?;
         (perm.profile.household_id, perm.profile.id)
     };
+    // The format checks dispatch applies run on the spool first, so a refused file never publishes a blob.
+    for file in &files {
+        let (filename, path) = (file.filename.clone(), file.tmp.path().to_path_buf());
+        let result = tokio::task::spawn_blocking(move || {
+            ownhealth_core::documents::check_upload_spool(&filename, &path, archive)
+        })
+        .await
+        .map_err(|error| Error::Other(error.into()))?;
+        match result {
+            Err(Error::Upload(message)) => {
+                return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_file", message).into());
+            }
+            other => other?,
+        }
+    }
     // Read the files before any lock, once for every attempt below, from the spooled bytes the attempts
     // land.
     let mut kinds = Vec::with_capacity(files.len());
     for f in &files {
-        kinds.push(ownhealth_core::documents::classify_spooled(&f.filename, f.tmp.path()).await?);
+        match ownhealth_core::documents::classify_spooled(&f.filename, f.tmp.path(), archive).await {
+            Ok(kind) => kinds.push(kind),
+            Err(Error::Upload(m)) => {
+                return Err(Fail::Api(ApiError::new(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "unsupported_file",
+                    m,
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     // A batch with a file no importer takes is refused before it stores anything or waits for any lock.
     if let Err(Error::Upload(m)) =
@@ -260,8 +309,23 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             if perm.profile.id != owner_profile {
                 return Err(profile_changed());
             }
+            let archive_permission = if archive {
+                let permission =
+                    ownhealth_core::access::lock_own_permission(&mut tx, principal, perm.profile.id).await?;
+                if !ownhealth_core::archive::may_intake(&permission) {
+                    return Err(archive_scope());
+                }
+                Some(permission)
+            } else {
+                None
+            };
             // never a refusal: a zone Postgres does not know, even by its current name, is no zone
             let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
+            if let Some(permission) = &archive_permission {
+                // The profile's archive turn: after its profile and grant locks (`lock_own_permission` above),
+                // before any later lock of the order, as archive review takes it.
+                ownhealth_core::archive::lock_profile(&mut tx, permission.profile.id).await?;
+            }
             let (locked, claim) = lock_upload_profiles(&mut tx, perm.profile.id, &hashes).await?;
             // None: the hold's time came first; this attempt rolls back and the next holds the files again
             let Some(landed) = ownhealth_core::blobs::land_held(&mut tx, &rt.blobs, claim, &held, &sources).await?
@@ -278,9 +342,10 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                     size: i64::try_from(size).unwrap_or(i64::MAX),
                 })
                 .collect();
-            let dispatched = match zone.as_deref() {
+            let dispatched = match (&archive_permission, zone.as_deref()) {
+                (Some(permission), _) => dispatch_archive_upload(&mut tx, permission, &stored, &kinds).await,
                 // an explicit request to read a CGM export again in this zone
-                Some(z) if reread => {
+                (None, Some(z)) if reread => {
                     dispatch_classified_upload_rereading_zone(
                         &mut tx,
                         perm.profile.household_id,

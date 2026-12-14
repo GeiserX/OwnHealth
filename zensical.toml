@@ -75,6 +75,7 @@ nav = [
       { "iOS Shortcut" = "recipes/ios-shortcut.md" },
       { "claude.ai remote connector" = "recipes/claude-connector.md" },
     ] },
+    { "Clinical archive import" = "clinical-archive.md" },
     { "Agent-assisted extraction with Claude Code" = "agent-extraction.md" },
   ] },
   { "Reference" = [
