@@ -2113,7 +2113,12 @@ async fn a_failed_fitbit_export_still_lists_omissions_to_people_with_read_wearab
     assert_eq!(failed["last_error"], "PermanentJobError: fitbit_takeout_no_readings");
     assert_eq!(
         failed["result"]["fitbit_takeout"],
-        json!({"files_imported": 0, "not_imported": [{"member": member, "reason": "no_readings"}], "rows_left_out": 0}),
+        json!({
+            "files_imported": 0,
+            "not_imported": [{"member": member, "reason": "no_readings"}],
+            "rows_left_out": 0,
+            "values_rejected": 0,
+        }),
         "{failed}"
     );
     assert!(failed["result"].get("document_id").is_none());
