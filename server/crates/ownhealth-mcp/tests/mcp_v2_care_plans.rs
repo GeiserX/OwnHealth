@@ -901,6 +901,13 @@ async fn correcting_hidden_care_links_is_indistinguishable_from_a_missing_link()
     let w = world().await?;
     let pid = w.pid("alex");
     let mut conn = w.conn().await?;
+    // Force every proposal UUID to begin with a valid YYYYMMDD date so minimal-mode redaction
+    // exercises date-like UUID prefixes deterministically on every run.
+    sqlx::query(
+        "alter table review_item alter column id set default ('20180312-' || substr(gen_random_uuid()::text, 10))::uuid",
+    )
+    .execute(&mut *conn)
+    .await?;
     let src = SrcRef::Id(ownhealth_core::provenance::create_src(&mut conn, &manual(pid)).await?);
     let mut mismatches = Vec::new();
 
@@ -977,6 +984,18 @@ async fn correcting_hidden_care_links_is_indistinguishable_from_a_missing_link()
                             };
                             let (reply, usage, audit) =
                                 record_call(&mut conn, token_id, &mcp, "propose_change", args).await?;
+                            if version == "current" && !reply.is_error {
+                                let proposal_id = reply.sc["data"]["proposal_id"].as_str().context("proposal_id")?;
+                                assert!(
+                                    proposal_id.starts_with("20180312-"),
+                                    "expected date-prefixed proposal_id: {proposal_id}"
+                                );
+                                let review_url = reply.sc["data"]["review_url"].as_str().context("review_url")?;
+                                assert!(
+                                    review_url.ends_with(&format!("/import-review?item={proposal_id}")),
+                                    "{kind} {mode} {op}: review_url corrupted: {review_url}"
+                                );
+                            }
                             let outcome = if reply.is_error {
                                 &reply.sc["code"]
                             } else {
