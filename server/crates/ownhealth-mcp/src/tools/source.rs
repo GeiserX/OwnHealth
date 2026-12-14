@@ -512,7 +512,8 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
             data.insert("text".into(), untrusted(Some(&body), "pdf_text_layer")?);
         }
     }
-    if facts.is_empty() {
+    // A daily CSV row is no fact table row: its citation is live while authorize_source let it through.
+    if facts.is_empty() && csv_line(&resolved).is_none() {
         limitations.push(json!("The fact this id cited was deleted."));
     }
     withheld.insert("by_scope".into(), json!(by_scope));

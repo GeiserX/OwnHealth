@@ -44,7 +44,7 @@
 	import { shcCards, shcWaiting, shcWithheld } from '#lib/logic/shc';
 	import { cgmDoc, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocLines } from '#lib/logic/fit_import';
-	import { changeRows, storedValuesUnknown } from '#lib/logic/mcp_change';
+	import { changeRows, dailySeriesLabel, storedValuesUnknown } from '#lib/logic/mcp_change';
 	import { fieldKey, kindUi, optionKey, reviewFields } from '../health-log/kinds';
 	import { proposalTitle, type FamilyProposal } from '#lib/logic/gedcom';
 	import { focusOrder } from '#lib/logic/imaging';
@@ -818,6 +818,7 @@
 									{#if storedValuesUnknown(change)}<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_mc_stored_unknown')}</div>{/if}
 									{#if change.draft.record_kind === 'wearable_derived_day'}
 										<p>{changeValue(change.previous_fields.date)} · {t('wd_' + changeValue(change.previous_fields.metric))} · {t('wd_' + changeValue(change.previous_fields.statistic))} · {changeValue(change.previous_fields.unit)} · {t('wd_csv_row')} {changeValue(change.previous_fields.row)}</p>
+										{#if dailySeriesLabel(change)}<p class="dim" style="overflow-wrap:anywhere">{t('wd_imported_source')} · {dailySeriesLabel(change)}</p>{/if}
 									{/if}
 									<dl class="mcp-change-fields">
 										<!-- the fields the proposal names and the ones approval changes with them -->

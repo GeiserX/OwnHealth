@@ -42,6 +42,9 @@ create table wearable_derived_day (
 create unique index wearable_derived_day_current
   on wearable_derived_day (derivation_id, metric, statistic, local_date) where status = 'current';
 create index wearable_derived_day_src on wearable_derived_day (src_id);
+-- A day changes only by a new revision: an update may move status, status_reason and superseded_at only.
+create trigger wearable_derived_day_lifecycle before update on wearable_derived_day
+  for each row execute function oh_clinical_lifecycle_guard();
 
 alter table import_transfer drop constraint import_transfer_kind_check;
 alter table import_transfer add constraint import_transfer_kind_check

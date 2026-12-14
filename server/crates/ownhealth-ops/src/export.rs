@@ -652,6 +652,14 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
         exported_evidence.insert(row.try_get("id")?);
     }
 
+    // A daily CSV's citations go only with its document: active, and readable with the caller's
+    // wearable scopes. The same rule filters the raw `src` rows below.
+    let allowed_daily_docs: Vec<Uuid> = docs.iter().filter(|doc| doc.6 == "active").map(|doc| doc.0).collect();
+    let hidden_daily_src = |import_ref: Option<&str>, document: Option<Uuid>| {
+        import_ref.is_some_and(|reference| reference.starts_with("csv:line:"))
+            && !document.is_some_and(|id| allowed_daily_docs.contains(&id))
+    };
+
     // provenance: one per src id of the profile
     w.touch("fhir/Provenance.ndjson");
     {
@@ -669,6 +677,9 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
             let page_no: Option<i32> = s.try_get("page_no")?;
             let bbox: Option<Vec<f32>> = s.try_get("bbox")?;
             let import_ref: Option<String> = s.try_get("import_ref")?;
+            if hidden_daily_src(import_ref.as_deref(), document_id) {
+                continue;
+            }
             let created_at: DateTime<Utc> = s.try_get("created_at")?;
             let targets: Vec<Value> = match cites.get(&id) {
                 Some(refs) if !refs.is_empty() => refs.iter().map(|r| json!({"reference": r})).collect(),
@@ -723,7 +734,6 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
         }
     }
 
-    let allowed_daily_docs: Vec<Uuid> = docs.iter().filter(|doc| doc.6 == "active").map(|doc| doc.0).collect();
     let daily_sources = export_daily(conn, &mut w, &mut counts, pid, &patient_ref, &allowed_daily_docs).await?;
     // everything else, as stored
     for table in &raw_tables {
@@ -760,13 +770,10 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                 continue;
             }
             if table == "src"
-                && row["import_ref"]
-                    .as_str()
-                    .is_some_and(|reference| reference.starts_with("csv:line:"))
-                && !row["document_id"]
-                    .as_str()
-                    .and_then(|id| id.parse().ok())
-                    .is_some_and(|id| allowed_daily_docs.contains(&id))
+                && hidden_daily_src(
+                    row["import_ref"].as_str(),
+                    row["document_id"].as_str().and_then(|id| id.parse().ok()),
+                )
             {
                 continue;
             }

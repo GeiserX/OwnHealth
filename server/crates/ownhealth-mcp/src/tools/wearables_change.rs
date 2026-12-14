@@ -12,7 +12,7 @@ use crate::{envelope::ToolError, v2_contract as v2};
 
 pub static DAY: ChangeDomain = ChangeDomain {
     kind: dw::DAY_KIND,
-    available: |perm| perm.has("read:wearables"),
+    available: |perm| perm.has("read:wearables") && perm.can("write"),
     action: |_| "write",
     fields_schema: || {
         json!({
@@ -78,12 +78,23 @@ async fn available(
     Ok((day, d))
 }
 
+/// A correction is a write: its proposer needs the write role as well as the scope, as every other
+/// write domain asks. The reviewer's own write role is checked when the review decides.
+fn proposer_may_write(perm: &Permission) -> ToolResult<()> {
+    if perm.has("read:wearables") && perm.can("write") {
+        Ok(())
+    } else {
+        Err(v2::scope_missing_on(perm, &["read:wearables", v2::WRITE_GRANT]).into())
+    }
+}
+
 fn authorize<'a>(
     conn: &'a mut PgConnection,
     ctx: &'a ChangeContext<'a>,
     draft: &'a ChangeDraft,
 ) -> BoxFuture<'a, ToolResult<()>> {
     Box::pin(async move {
+        proposer_may_write(ctx.permission)?;
         patch(draft)?;
         available(conn, ctx.permission, draft, Reader::Shared).await?;
         Ok(())
@@ -96,6 +107,7 @@ fn prepare<'a>(
     draft: ChangeDraft,
 ) -> BoxFuture<'a, ToolResult<PreparedChange>> {
     Box::pin(async move {
+        proposer_may_write(ctx.permission)?;
         let (day, d) = available(conn, ctx.permission, &draft, Reader::Shared).await?;
         if day.status != "current" {
             return Err(v2::stale_version().into());
@@ -115,6 +127,10 @@ fn prepare<'a>(
                     ("statistic".into(), json!(day.statistic)),
                     ("unit".into(), json!(day.unit)),
                     ("row".into(), json!(day.day.row)),
+                    // Two series can share every field above: the source and method tell them apart.
+                    ("source".into(), json!(d.source)),
+                    ("method_key".into(), json!(d.method.method_key)),
+                    ("method_version".into(), json!(d.method.method_version)),
                 ]),
                 next_fields: None,
                 required_documents: vec![d.document_id],

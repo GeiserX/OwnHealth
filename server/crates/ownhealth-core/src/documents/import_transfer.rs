@@ -1324,6 +1324,122 @@ async fn settle_after_decision(conn: &mut PgConnection, blobs: &BlobStore, job: 
     }
 }
 
+/// An original file that becomes visible only with the database decision that names it, the way a
+/// reviewed approval publishes its upload. [`StagedOriginal::stage`] seals the bytes for their profile
+/// into a private spool and commits the cleanup job first, outside the decision. The decision takes
+/// the blob lock ([`StagedOriginal::lock`]), writes its rows and then publishes
+/// ([`StagedOriginal::publish`]). After its commit or rollback, [`StagedOriginal::settle`] keeps the file
+/// only when a committed row names it; a lost request leaves the job, which settles it the same way.
+/// A publication over a file that is already there keeps that file, and one over a missing file of a
+/// committed row stores it again.
+pub struct StagedOriginal {
+    spool: SniffFile,
+    file: std::fs::File,
+    sha: [u8; 32],
+    key: Arc<Dek>,
+    publication: Publication,
+    job: i64,
+}
+
+impl StagedOriginal {
+    /// Seal `bytes` for `profile_id` and commit their cleanup job on `conn`, which holds no open
+    /// transaction of the decision: a rollback of the decision must not take the job with it.
+    pub async fn stage(conn: &mut PgConnection, blobs: &BlobStore, profile_id: Uuid, bytes: &[u8]) -> Result<Self> {
+        let key = profile_key(blobs, profile_id, true).await?;
+        let spool = Uuid::new_v4();
+        let path = Publication::spool_path(blobs, spool)?;
+        let staged = SniffFile(path.clone());
+        let (sealing, data) = (key.clone(), bytes.to_vec());
+        let (file, sha, header) =
+            tokio::task::spawn_blocking(move || seal_spool(&path, &sealing, Slot::Profile(profile_id), &data))
+                .await
+                .map_err(|error| Error::Other(error.into()))??;
+        let publication = Publication {
+            profile_id,
+            sha: hex::encode(sha),
+            seal: Sha256::digest(header).into(),
+            spool,
+        };
+        let job = publication.reserve(conn, &key).await?;
+        Ok(Self {
+            spool: staged,
+            file,
+            sha,
+            key,
+            publication,
+            job,
+        })
+    }
+
+    /// The plaintext digest, hex, as a document row stores it.
+    pub fn sha256(&self) -> &str {
+        &self.publication.sha
+    }
+
+    /// Take the profile's blob lock exclusively in the decision transaction, in the review lock order:
+    /// after the profile and before any document.
+    pub async fn lock(&self, conn: &mut PgConnection) -> Result<()> {
+        crate::lock_set::lock_blob(
+            conn,
+            self.publication.profile_id,
+            &self.publication.sha,
+            crate::lock_set::BlobMode::Exclusive,
+        )
+        .await
+    }
+
+    /// Publish after every write of the decision, holding [`StagedOriginal::lock`].
+    pub fn publish(&self, blobs: &BlobStore) -> Result<()> {
+        Ok(blobs.land_reviewed(
+            &self.spool.0,
+            Slot::Profile(self.publication.profile_id),
+            &self.key,
+            &self.sha,
+        )?)
+    }
+
+    /// Settle after the decision ended, committed or rolled back, on a connection outside it.
+    pub async fn settle(self, conn: &mut PgConnection, blobs: &BlobStore) {
+        let Self {
+            spool,
+            file,
+            publication,
+            job,
+            ..
+        } = self;
+        drop(file);
+        drop(spool);
+        settle_after_decision(conn, blobs, job, publication).await;
+    }
+}
+
+/// Seal `bytes` for `slot` into a new locked spool at `path`: the file, the plaintext digest and the
+/// header, as [`verify`] writes a reviewed upload.
+fn seal_spool(
+    path: &std::path::Path,
+    key: &Dek,
+    slot: Slot,
+    bytes: &[u8],
+) -> Result<(std::fs::File, [u8; 32], [u8; HEADER])> {
+    use std::io::Write;
+    let mut file = create_locked_private(path)?;
+    file.write_all(&[0; HEADER])?;
+    let mut sealer = Sealer::new(key, slot.id());
+    let sha: [u8; 32] = Sha256::digest(bytes).into();
+    let mut records = bytes.chunks(RECORD).peekable();
+    if bytes.is_empty() {
+        file.write_all(&sealer.seal(&[], true)?)?;
+    }
+    while let Some(record) = records.next() {
+        file.write_all(&sealer.seal(record, records.peek().is_none())?)?;
+    }
+    let header = sealer.header(&sha);
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header)?;
+    file.sync_all()?;
+    Ok((file, sha, header))
+}
+
 /// Decide the approval under its locks.
 async fn approve_locked(
     conn: &mut PgConnection,
@@ -1427,13 +1543,12 @@ async fn approve_locked(
         }
         None => true,
     };
-    let daily = daily_csv.is_some();
     let (document_id, job_id) = if let Some((bytes, preview)) = daily_csv {
         if !visible {
             return Err(approval_conflict());
         }
         // A daily CSV becomes a derived series: its own document and rows, filed from the verified bytes.
-        let saved = daily::save(conn, blobs, &reviewer_permission, &metadata.filename, &bytes, &preview).await?;
+        let saved = daily::save(conn, &reviewer_permission, &metadata.filename, &bytes, &preview).await?;
         let document_id: Uuid = sqlx::query_scalar("select document_id from wearable_derivation where id = $1")
             .bind(saved)
             .fetch_one(&mut *conn)
@@ -1489,8 +1604,9 @@ async fn approve_locked(
             .collect(),
     );
     write_audit(conn, &applied).await?;
-    if visible && !daily {
-        // Publish only after every decision write. A daily CSV's series stored its own copy. The job for this exact spool is already durable.
+    if visible {
+        // Publish only after every decision write, a daily CSV's original too. The job for this exact
+        // spool is already durable.
         blobs.land_reviewed(&upload.path.0, Slot::Profile(profile_id), &key, &upload.sha)?;
     }
     Ok(())

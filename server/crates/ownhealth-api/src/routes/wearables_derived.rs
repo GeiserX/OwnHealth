@@ -6,7 +6,7 @@ use axum::{Json, Router};
 use chrono::{Days, NaiveDate, Utc};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::lock_own_permission;
-use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::audit::AuditEvent;
 use ownhealth_core::derived_wearables as dw;
 use ownhealth_ingest_structured::wearables as w;
 use serde::Deserialize;
@@ -73,14 +73,16 @@ async fn import(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>
             "Preview this file before saving.",
         ));
     }
-    let id = dw::save(&mut tx, &rt.blobs, &perm, &body.filename, data, &ready).await?;
     let mut event = AuditEvent::new(caller.0.actor_kind(), "ui", "import");
     event.actor_id = caller.0.user_id;
     event.profile_id = Some(perm.profile.id);
     event.resource_type = Some("wearable_derivation".into());
-    event.resource_ids = Some(vec![id.to_string()]);
-    write_audit(&mut tx, &event).await?;
-    tx.commit().await?;
+    let file = dw::CsvFile {
+        filename: &body.filename,
+        bytes: data,
+        preview: &ready,
+    };
+    let id = dw::import(&rt.pool, tx, &rt.blobs, &perm, file, event).await?;
     Ok(Json(json!({"id": id})))
 }
 

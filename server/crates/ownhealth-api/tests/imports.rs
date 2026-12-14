@@ -4445,3 +4445,74 @@ async fn staged_approval_waiting_for_its_turn_holds_no_connection() -> R {
     assert_eq!(second?, (status, body));
     Ok(())
 }
+
+/// A reviewed daily CSV publishes its original only with the approval, as every reviewed upload
+/// does: an approval that fails to commit leaves no file.
+#[tokio::test]
+async fn reviewed_daily_csv_commit_failure_leaves_no_original() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::import_transfer::{
+        BeginImport, DocumentFormat, ImportKind, TransferAccess, append, begin_document, queue,
+    };
+
+    let a = app().await?;
+    let csv = concat!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+        "2026-03-29,steps,sum,560,count,Sample phone,apple_health,step-sum,1,null,Europe/Madrid,day,0.25,18,false\n",
+    )
+    .as_bytes();
+    let sha = transfer_digest(csv);
+    let token = {
+        let mut conn = a.rt.pool.acquire().await?;
+        ownhealth_auth::tokens::create_token(
+            &mut conn,
+            &ownhealth_auth::tokens::TokenIn {
+                user_id: a.family.user("alex"),
+                label: "Synthetic daily token",
+                profile_ids: vec![a.family.profile("alex")],
+                scopes: vec!["write:propose".into(), "read:wearables".into()],
+                default_profile: None,
+                days: 30,
+                identity_mode: "full",
+                lang: "en",
+                units: "si",
+            },
+        )
+        .await?
+        .id
+    };
+    let mut tx = a.rt.pool.begin().await?;
+    let access = TransferAccess::for_mcp_token(&mut tx, token, a.family.profile("alex")).await?;
+    let staged = begin_document(
+        &mut tx,
+        &a.rt.blobs,
+        &access,
+        BeginImport {
+            kind: ImportKind::WearableDerivedImport,
+            filename: "synthetic-steps.csv",
+            bytes: csv.len() as i64,
+            sha256: &sha,
+            timezone: None,
+        },
+        DocumentFormat::WearableDailyCsv,
+    )
+    .await?;
+    append(&mut tx, &a.rt.blobs, &access, staged.upload_id, 0, csv).await?;
+    let queued = queue(&mut tx, &a.rt.blobs, &access, staged.upload_id).await?;
+    tx.commit().await?;
+    let (gate, _) = fail_staged_approval_commit(&a).await?;
+    gate.rollback().await?;
+    let (status, body) = a
+        .post(
+            "alex",
+            &format!("/review/{}/accept", queued.proposal_id),
+            Some(json!({})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(a.count("select count(*) from document").await?, 0);
+    assert_eq!(a.count("select count(*) from wearable_derivation").await?, 0);
+    let owner = BlobOwner::Profile(a.family.profile("alex"));
+    assert!(!a.rt.blobs.exists(owner, &sha), "the rolled-back approval left the CSV");
+    Ok(())
+}

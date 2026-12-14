@@ -10,7 +10,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::access::Permission;
-use crate::blobs::{BlobOwner, BlobStore};
+use crate::audit::{AuditEvent, write_audit};
+use crate::blobs::BlobStore;
+use crate::documents::import_transfer::StagedOriginal;
 use crate::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document_without_reactivation};
 use crate::provenance::{SrcIn, create_src};
 use crate::providers::{self, Reader};
@@ -320,14 +322,31 @@ pub fn parse(bytes: &[u8]) -> std::result::Result<Preview, CsvIssue> {
 }
 
 fn period(date: NaiveDate, zone: Tz, boundary: &str) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    let (start, end, hour) = match boundary {
-        "day" => (date, date.checked_add_days(Days::new(1))?, 0),
-        "night" => (date.checked_sub_days(Days::new(1))?, date, 12),
+    let (start, end, hour, named) = match boundary {
+        "day" => (date, date.checked_add_days(Days::new(1))?, 0, [date, date]),
+        "night" => {
+            let before = date.checked_sub_days(Days::new(1))?;
+            (before, date, 12, [before, date])
+        }
         _ => return None,
     };
+    // A boundary on a date the clocks skipped entirely would move to the next date that exists.
+    if !named.into_iter().all(|d| date_exists(zone, d)) {
+        return None;
+    }
     let local = |d: NaiveDate| local_instant(zone, d.and_hms_opt(hour, 0, 0)?);
     let (start, end) = (local(start)?, local(end)?);
     (start < end).then_some((start, end))
+}
+
+/// Whether some instant falls on local `date` in `zone`. Pacific/Apia skipped all of 2011-12-30; a
+/// date whose midnight alone is skipped (America/Havana) still exists.
+fn date_exists(zone: Tz, date: NaiveDate) -> bool {
+    let midnight = |d: NaiveDate| local_instant(zone, d.and_hms_opt(0, 0, 0)?);
+    match (midnight(date), date.checked_add_days(Days::new(1)).and_then(midnight)) {
+        (Some(start), Some(end)) => start < end,
+        _ => false,
+    }
 }
 
 /// The instant a local wall time names in `zone`. A time that happens twice (clocks go back)
@@ -391,9 +410,10 @@ pub(crate) async fn lock_import(conn: &mut PgConnection, profile: Uuid, source: 
 }
 
 /// The original bytes have been parsed against this preview before this operation.
+/// The original file is the caller's to publish, with the decision ([`import`] and the reviewed
+/// approval both publish a [`StagedOriginal`]): this writes rows only.
 pub async fn save(
     conn: &mut PgConnection,
-    blobs: &BlobStore,
     perm: &Permission,
     filename: &str,
     bytes: &[u8],
@@ -407,15 +427,29 @@ pub async fn save(
         ));
     }
     lock_import(conn, pid, &preview.source).await?;
-    let source_id: i16 = sqlx::query_scalar(
-        "insert into wearable_source(profile_id, provider, external_id) values ($1, 'derived_csv', $2)
-         on conflict (profile_id, provider, coalesce(device, ''), coalesce(external_id, ''))
-         do update set external_id = excluded.external_id returning id",
+    // Read before inserting, under the source's lock: an insert takes a value from the shared source
+    // sequence even when it conflicts, and a retry must not use one up.
+    let existing: Option<i16> = sqlx::query_scalar(
+        "select id from wearable_source where profile_id = $1 and provider = 'derived_csv'
+         and device is null and external_id = $2",
     )
     .bind(pid)
     .bind(&preview.source)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
+    let source_id: i16 = match existing {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar(
+                "insert into wearable_source(profile_id, provider, external_id) values ($1, 'derived_csv', $2)
+                 returning id",
+            )
+            .bind(pid)
+            .bind(&preview.source)
+            .fetch_one(&mut *conn)
+            .await?
+        }
+    };
     let m = &preview.method;
     let prior = sqlx::query_as::<_, (Uuid, Uuid, bool)>(
         "select w.id, w.document_id, d.profile_id is not distinct from $1 and d.status = 'active'
@@ -492,11 +526,6 @@ pub async fn save(
             .execute(&mut *conn)
             .await?;
     }
-    let blob = blobs.clone();
-    let original = bytes.to_vec();
-    tokio::task::spawn_blocking(move || blob.put_bytes(BlobOwner::Profile(pid), &original))
-        .await
-        .map_err(|error| Error::Other(error.into()))??;
     let id: Uuid = sqlx::query_scalar(
         "insert into wearable_derivation(profile_id, source_id, document_id, method_key, method_version,
          config_digest, timezone, boundary, providers, sensitive) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -538,6 +567,54 @@ pub async fn save(
         .await?;
     }
     Ok(id)
+}
+
+/// Import a previewed CSV without review, in `tx`, which holds the caller's locked permission. The
+/// original is staged first and published with the decision ([`StagedOriginal`]): a rollback leaves no
+/// file, and a retry whose original went missing stores it again. Writes `event` with the series id
+/// and commits.
+pub async fn import(
+    pool: &sqlx::PgPool,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    blobs: &BlobStore,
+    perm: &Permission,
+    file: CsvFile<'_>,
+    mut event: AuditEvent,
+) -> Result<Uuid> {
+    let CsvFile {
+        filename,
+        bytes,
+        preview,
+    } = file;
+    require_import(perm, preview.sensitive)?;
+    let staged = StagedOriginal::stage(&mut *pool.acquire().await?, blobs, perm.profile.id, bytes).await?;
+    let decided = async {
+        // The series turn, then the file, as a reviewed approval takes them.
+        lock_import(&mut tx, perm.profile.id, &preview.source).await?;
+        staged.lock(&mut tx).await?;
+        let id = save(&mut tx, perm, filename, bytes, preview).await?;
+        event.resource_ids = Some(vec![id.to_string()]);
+        write_audit(&mut tx, &event).await?;
+        staged.publish(blobs)?;
+        Ok::<_, Error>(id)
+    }
+    .await;
+    let result = match decided {
+        Ok(id) => tx.commit().await.map(|()| id).map_err(Error::from),
+        Err(error) => tx.rollback().await.map_err(Error::from).and(Err(error)),
+    };
+    // Without a connection the staged file's job settles it.
+    if let Ok(mut conn) = pool.acquire().await {
+        staged.settle(&mut conn, blobs).await;
+    }
+    result
+}
+
+/// A previewed CSV and the name it was uploaded under.
+pub struct CsvFile<'a> {
+    pub filename: &'a str,
+    pub bytes: &'a [u8],
+    pub preview: &'a Preview,
 }
 
 async fn row_source(conn: &mut PgConnection, pid: Uuid, document: Uuid, row: i32) -> Result<String> {
@@ -633,6 +710,10 @@ pub async fn series(
     to: NaiveDate,
     snapshot: Option<DateTime<Utc>>,
 ) -> Result<Vec<StoredDay>> {
+    // Wait for a correction of this series still in progress: it stamps its revision under the
+    // exclusive side of this lock and commits before letting go, so a revision a cutoff admits was
+    // visible to every read made at that cutoff ([`correct`]).
+    lock_revisions(&mut *conn, id, false).await?;
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{DAYS_QUERY} where derivation_id = $1 and metric = $2 and statistic = $3 and local_date between $4 and $5
          and recorded_at <= coalesce($6, now()) and (superseded_at is null or superseded_at > coalesce($6, now()))
@@ -646,6 +727,18 @@ pub async fn series(
     .bind(snapshot)
     .fetch_all(conn)
     .await?)
+}
+
+/// The revision lock of one series: shared for a read, exclusive for a correction. Held to the
+/// end of the transaction.
+async fn lock_revisions(conn: &mut PgConnection, derivation: Uuid, exclusive: bool) -> Result<()> {
+    let sql = if exclusive {
+        "select pg_advisory_xact_lock(hashtextextended($1, 1601))"
+    } else {
+        "select pg_advisory_xact_lock_shared(hashtextextended($1, 1601))"
+    };
+    sqlx::query(sql).bind(derivation.to_string()).execute(conn).await?;
+    Ok(())
 }
 
 pub async fn target(conn: &mut PgConnection, pid: Uuid, id: Uuid) -> Result<Option<StoredDay>> {
@@ -664,11 +757,19 @@ pub async fn correct(conn: &mut PgConnection, original: &StoredDay, value: Optio
             "value must be a finite non-negative number or null".into(),
         ));
     }
+    // Stamp the revision after taking the series' revision lock, not at the transaction's start: a
+    // read that pinned an earlier cutoff either waited for this commit or holds the lock until it
+    // ends, so no cutoff it handed to a later page can admit a revision it did not see.
+    lock_revisions(&mut *conn, original.derivation_id, true).await?;
+    let stamped: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
     let changed = sqlx::query(
-        "update wearable_derived_day set status = 'superseded', superseded_at = now()
+        "update wearable_derived_day set status = 'superseded', superseded_at = $2
          where id = $1 and status = 'current'",
     )
     .bind(original.id)
+    .bind(stamped)
     .execute(&mut *conn)
     .await?;
     if changed.rows_affected() == 0 {
@@ -678,14 +779,16 @@ pub async fn correct(conn: &mut PgConnection, original: &StoredDay, value: Optio
     }
     Ok(sqlx::query_scalar(
         "insert into wearable_derived_day(profile_id, derivation_id, metric, local_date, statistic, value_numeric,
-         unit, sample_count, coverage, quality, source_row, src_id, supersedes, status_reason, starts_at, ends_at)
+         unit, sample_count, coverage, quality, source_row, src_id, supersedes, status_reason, starts_at, ends_at,
+         recorded_at)
          select profile_id, derivation_id, metric, local_date, statistic, $2,
-         unit, sample_count, coverage, 'corrected', source_row, src_id, id, $3, starts_at, ends_at
+         unit, sample_count, coverage, 'corrected', source_row, src_id, id, $3, starts_at, ends_at, $4
          from wearable_derived_day where id = $1 returning id",
     )
     .bind(original.id)
     .bind(value)
     .bind(reason)
+    .bind(stamped)
     .fetch_one(conn)
     .await?)
 }
@@ -773,6 +876,23 @@ mod tests {
         let before = day(apia, 2011, 12, 29);
         let after = day(apia, 2011, 12, 31);
         assert_eq!(before.1, after.0, "the days either side stay contiguous");
+    }
+
+    #[test]
+    fn a_night_that_names_a_skipped_date_has_no_period() {
+        // Pacific/Apia skipped 2011-12-30: the night of the 30th ends, and the night of the 31st
+        // starts, at a noon that never happened.
+        let apia = chrono_tz::Pacific::Apia;
+        let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("synthetic date");
+        assert!(period(date(2011, 12, 30), apia, "night").is_none());
+        assert!(period(date(2011, 12, 31), apia, "night").is_none());
+        assert!(period(date(2011, 12, 29), apia, "night").is_some());
+        assert!(period(date(2012, 1, 1), apia, "night").is_some());
+        // A date whose midnight alone is skipped still exists, by day and by night.
+        let havana = chrono_tz::America::Havana;
+        assert!(period(date(2026, 3, 8), havana, "night").is_some());
+        assert!(period(date(2026, 3, 9), havana, "night").is_some());
+        assert!(period(date(2026, 3, 8), havana, "day").is_some());
     }
 
     #[test]
