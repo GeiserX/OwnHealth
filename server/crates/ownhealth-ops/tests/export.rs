@@ -113,6 +113,7 @@ async fn export_zip() -> R {
             cells: json!({"value": {"text": v}}),
             row_conf: conf,
             observation: obs(pid, v, "2026-09-14")?,
+            effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
             checks: vec![],
         })
     };

@@ -128,6 +128,7 @@ async fn test_review_api_and_source_lookup() -> R {
             cells: json!({}),
             row_conf: 0.99,
             observation: obs(a.family.profile("alex"), "97", json!({})),
+            effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
             checks: vec![Check::fail("loinc", "loinc_unknown")],
         },
         "rules_text",

@@ -1249,7 +1249,15 @@ impl Run<'_> {
             RouteFact {
                 provisional: resource.get("status").and_then(Value::as_str) == Some("preliminary"),
                 extra_payload: Some(extra),
-                ..RouteFact::new(&obs, &src, &checks, 1.0, allowance, self.identity)
+                ..RouteFact::new(
+                    &obs,
+                    row.effective_precision,
+                    &src,
+                    &checks,
+                    1.0,
+                    allowance,
+                    self.identity,
+                )
             },
         )
         .await?;

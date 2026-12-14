@@ -624,7 +624,15 @@ async fn test_clean_row_auto_accepts_through_route_fact() -> R {
     let n = row(&mut tx, &f, "Colesterol LDL", "97", "mg/dL", Some("< 130")).await?;
     let res = route_fact(
         &mut tx,
-        RouteFact::new(&n.observation, &src, &n.checks, 0.99, "structured_valid", "matched"),
+        RouteFact::new(
+            &n.observation,
+            ownhealth_core::observations::EffectivePrecision::Unspecified,
+            &src,
+            &n.checks,
+            0.99,
+            "structured_valid",
+            "matched",
+        ),
     )
     .await?;
     assert_eq!(res.state, "auto_accepted");
@@ -641,6 +649,7 @@ async fn test_clean_row_auto_accepts_through_route_fact() -> R {
         &mut tx,
         RouteFact::new(
             &shifted.observation,
+            ownhealth_core::observations::EffectivePrecision::Unspecified,
             &src,
             &shifted.checks,
             0.99,
@@ -663,7 +672,15 @@ async fn a_titre_in_a_quantitative_glucose_row_goes_to_review() -> R {
     assert!(n.observation.value_num.is_none());
     let res = route_fact(
         &mut tx,
-        RouteFact::new(&n.observation, &src, &n.checks, 0.99, "structured_valid", "matched"),
+        RouteFact::new(
+            &n.observation,
+            ownhealth_core::observations::EffectivePrecision::Unspecified,
+            &src,
+            &n.checks,
+            0.99,
+            "structured_valid",
+            "matched",
+        ),
     )
     .await?;
     assert_eq!(res.state, "in_review");

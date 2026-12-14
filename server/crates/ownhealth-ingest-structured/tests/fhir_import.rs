@@ -3165,3 +3165,110 @@ async fn a_valid_loinc_outside_the_cut_needs_review() -> R {
     assert_eq!(row["fhir"]["code"]["coding"][0]["code"], "99999-5");
     Ok(())
 }
+
+/// A lab bundle for alex: one Observation per `(id, loinc, value, unit, effectiveDateTime)`.
+fn lab_bundle(bundle_id: &str, results: &[(&str, &str, u32, &str, &str)]) -> anyhow::Result<Value> {
+    let ips: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
+    let patient = ips["entry"]
+        .as_array()
+        .and_then(|e| e.iter().find(|x| x["resource"]["resourceType"] == "Patient"))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("patient"))?;
+    let mut entries = vec![patient];
+    for (id, loinc, value, unit, at) in results {
+        entries.push(json!({"resource": {
+            "resourceType": "Observation",
+            "id": id,
+            "status": "final",
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
+            "code": {"coding": [{"system": "http://loinc.org", "code": loinc}]},
+            "subject": {"reference": "Patient/alex-rivera"},
+            "effectiveDateTime": at,
+            "valueQuantity": {"value": value, "unit": unit, "system": "http://unitsofmeasure.org", "code": unit},
+        }}));
+    }
+    Ok(json!({"resourceType": "Bundle", "id": bundle_id, "type": "collection", "entry": entries}))
+}
+
+/// core-data-06 through the real import: a timed FHIR result keeps its exact time, whether it is
+/// accepted at once or after review. Two draws on one day are then two collections: the evening
+/// glucose is no duplicate of the morning one and never completes the morning insulin.
+#[tokio::test]
+async fn timed_fhir_results_on_one_day_stay_two_collections() -> R {
+    const GLUCOSE: &str = "2345-7";
+    const INSULIN: &str = "20448-7";
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let import = async |tx: &mut PgConnection, name: &str, bundle: Value| -> anyhow::Result<_> {
+        let doc = store_doc(
+            &mut *tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            bundle.to_string().as_bytes(),
+            name,
+            JSON,
+        )
+        .await?;
+        Ok((doc, import_fhir(&mut *tx, &env.blobs, doc).await?))
+    };
+    // one bundle: insulin drawn in the morning, glucose in the evening
+    let morning_and_evening = lab_bundle(
+        "draws-1",
+        &[
+            ("insulin-am", INSULIN, 9, "u[IU]/mL", "2026-06-02T08:00:00+02:00"),
+            ("glucose-pm", GLUCOSE, 180, "mg/dL", "2026-06-02T18:00:00+02:00"),
+        ],
+    )?;
+    let (_, s) = import(&mut *tx, "draws-1.json", morning_and_evening).await?;
+    assert_eq!((s.accepted, s.queued), (2, 0), "{:?}", s.reasons);
+    // another bundle: the same glucose value drawn that morning
+    let morning = lab_bundle(
+        "draws-2",
+        &[("glucose-am", GLUCOSE, 180, "mg/dL", "2026-06-02T08:00:00+02:00")],
+    )?;
+    let (_, s) = import(&mut *tx, "draws-2.json", morning).await?;
+    assert_eq!((s.accepted, s.queued), (1, 0), "{:?}", s.reasons);
+    // the evening glucose again from a third source: a duplicate a person accepts
+    let again = lab_bundle(
+        "draws-3",
+        &[("glucose-pm-copy", GLUCOSE, 180, "mg/dL", "2026-06-02T18:00:00+02:00")],
+    )?;
+    let (doc, s) = import(&mut *tx, "draws-3.json", again).await?;
+    assert_eq!((s.accepted, s.queued), (0, 1), "{:?}", s.reasons);
+    let held = items(&mut tx, doc, Some("candidate_row")).await?;
+    assert_eq!(held[0].payload["effective_precision"], "exact");
+    review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+
+    let stored: Vec<(String, String, Option<i16>)> = sqlx::query_as(
+        "select alias_group, effective_precision, effective_offset_minutes from observation \
+         where profile_id = $1 order by alias_group, effective_at, recorded_at",
+    )
+    .bind(p)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(stored.len(), 4, "{stored:?}");
+    assert!(
+        stored
+            .iter()
+            .all(|(_, precision, offset)| precision == "exact" && *offset == Some(120)),
+        "{stored:?}"
+    );
+    let as_of = chrono::NaiveDate::from_ymd_opt(2026, 7, 1).ok_or_else(|| anyhow::anyhow!("date"))?;
+    let calc = ownhealth_rules::calc::document(&mut tx, p, as_of).await?;
+    let homa: Vec<&Value> = calc["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["id"] == "homa_ir")
+        .collect();
+    // the morning insulin and the evening glucose are two draws: never one HOMA-IR value
+    assert!(
+        homa.iter()
+            .all(|h| h["status"] == "refused" && h["reason_code"] == "inputs_not_same_draw"),
+        "{homa:?}"
+    );
+    Ok(())
+}
