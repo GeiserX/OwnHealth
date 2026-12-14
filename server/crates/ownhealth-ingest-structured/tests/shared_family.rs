@@ -979,12 +979,13 @@ async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
     let mut tx = env.tx().await?;
     let fam = own_family(&mut tx).await?;
     let user = fam.user("alex");
-    // Alex's file makes the relative (1951); two more streams each give another death year, and the
-    // reviewer takes each one, so the last one taken decides
+    // Alex's file makes the relative (1951); three more streams each give another death year, and
+    // the reviewer takes each one, so the last one taken decides
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let mut docs = Vec::new();
     for (slug, patient, died) in [
         ("lucia", "synthetic-lucia", "1950"),
+        ("lucia", "synthetic-lucia-b", "1948"),
         ("alex", "synthetic-alex-b", "1949"),
     ] {
         let (doc, _) = upload(&mut tx, &env, &fam, slug, Some(patient), &[Rel { died, ..TOMAS }]).await?;
@@ -992,9 +993,9 @@ async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
         approve(&mut tx, &item, user, json!({"choices": {"death": "take"}})).await?;
         docs.push(doc);
     }
-    // the file that decided leaves: 1951 and 1950 disagree and nobody chose between them
-    retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
-    // the item on Alex's profile, which keeps showing the relative while Lucía's file leaves below
+    // the file that decided leaves: 1951, 1950 and 1948 disagree and nobody chose between them
+    retract_document_facts(&mut tx, docs[2], "synthetic withdrawal").await?;
+    // the item on Alex's profile, which keeps showing the relative while Lucía's files leave below
     let id: Uuid = sqlx::query_scalar(
         "select id from review_item where kind = 'family_conflict' and status = 'open' and profile_id = $1",
     )
@@ -1013,10 +1014,25 @@ async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
     assert!(matches!(blind, Some(Error::Lifecycle(_))), "{blind:?}");
     assert!(try_accept(&mut tx, id, user, choose(offered.clone())).await?.is_none());
 
-    // a file event after the preview: Lucía's file leaves and her value is no longer on offer
-    retract_document_facts(&mut tx, docs[0], "synthetic withdrawal").await?;
-    let stale = try_accept(&mut tx, id, user, choose(offered)).await?;
+    // a file event after the preview: one of Lucía's files leaves; 1951 and 1950 still disagree, so
+    // the item stays open and refuses an approval made against the old values
+    retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
+    let stale = try_accept(&mut tx, id, user, choose(offered.clone())).await?;
     assert!(matches!(stale, Some(Error::Lifecycle(_))), "{stale:?}");
+
+    // her other file leaves too: only 1951 is left, the files no longer disagree and the item closes
+    retract_document_facts(&mut tx, docs[0], "synthetic withdrawal").await?;
+    let (status, reason): (String, Option<String>) =
+        sqlx::query_as("select status, decision_reason from review_item where id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(
+        (status.as_str(), reason.as_deref()),
+        ("rejected", Some(intake::SETTLED))
+    );
+    let closed = try_accept(&mut tx, id, user, choose(offered)).await?;
+    assert!(matches!(closed, Some(Error::Review(_))), "{closed:?}");
     Ok(())
 }
 
@@ -1146,14 +1162,16 @@ async fn a_correction_that_settles_a_conflict_closes_its_item() -> R {
             "positive control: two fields disagree: {preview}"
         );
 
-        // the editor settles the death date (and, in one case, the notes) in the family editor
+        // the editor settles the death date (and, in one case, the notes) in the family editor with a
+        // value no file offers; saving the value already shown authors nothing and settles nothing
         let current = the_shared(&mut tx, alex).await?;
         let mut edit = family::MemberIn::new(alex, "GGRFTH");
         edit.display_name = current.display_name.clone();
         edit.deceased = true;
-        edit.death_date = Some("1951".into());
+        edit.death_date = Some("1948".into());
+        edit.notes = current.notes.clone();
         if settles_all {
-            edit.notes = Some("Synthetic note A".into());
+            edit.notes = Some("Synthetic note D".into());
         }
         ancestors::correct(&mut tx, &current, &edit, user).await?;
         let (status, reason): (String, Option<String>) =
@@ -1372,7 +1390,16 @@ async fn a_tagged_relative_with_a_failed_check_waits_for_review() -> R {
         onset(&mut file, age);
         let (doc, summary) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
         let ancestors_after = count(&mut tx, "select count(*) from family_ancestor").await?;
-        let items = open_items(&mut tx, doc).await?;
+        // every open item of the file, family or not: an unknown tag holds the relative as fhir_unmapped
+        let items = review::list_items(
+            &mut tx,
+            &ItemQuery {
+                document_id: Some(doc),
+                status: Some("open".into()),
+                ..ItemQuery::default()
+            },
+        )
+        .await?;
         let case = format!("known tag {known}, onset {age}");
         if age == 60 {
             if (summary.accepted, summary.queued) != (1, 0) {
