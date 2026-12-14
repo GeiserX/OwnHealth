@@ -284,8 +284,7 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     } else {
         folder_name(&files[0].name, files.len())
     };
-    let (blobs, owner) = (rt.blobs.clone(), BlobOwner::Profile(profile_id));
-    let (count, staged) = tokio::task::spawn_blocking(move || -> Result<_, Fail> {
+    let (count, zip, sha) = tokio::task::spawn_blocking(move || -> Result<_, Fail> {
         // The blocking task owns every input and the generated ZIP, even if the request ends.
         let (count, zip) = if let Some(path) = folder_path {
             let parts: Vec<_> = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
@@ -307,40 +306,51 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             })?;
             (count, zip)
         };
-        let staged = blobs.stage(owner, std::fs::File::open(&zip.path).map_err(Error::from)?).map_err(Error::from)?;
-        Ok((count, staged))
+        let sha = ownhealth_core::blobs::sha256_file(&zip.path).map_err(Error::from)?;
+        Ok((count, zip, sha))
     })
     .await
     .map_err(|e| Error::Other(e.into()))??;
-    // The same check again in the transaction that records the upload.
-    let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
-    if perm.profile.id != profile_id {
-        return Err(Fail::Api(ApiError::new(
-            StatusCode::CONFLICT,
-            "profile_changed",
-            "The profile changed during the upload. Upload the disc again.",
-        )));
-    }
-    // the zip lands under the upload's claim, held exclusively until the row that names it commits, as
-    // the upload's own lock takes it (`review_locks::add_imaging_import`), and under a hold committed
-    // before it lands, which that row's transaction ends (`blobs::land_held`): an upload that does not
-    // commit leaves the hold, which removes the zip at its time
+    // The zip's hold commits on a connection of its own before the transaction that records the upload
+    // opens, so the upload holds one connection at a time. That transaction makes the same check again,
+    // lands the zip under the upload's claim, held exclusively until the row that names it commits, as
+    // the upload's own lock takes it (`review_locks::add_imaging_import`), and ends the hold
+    // (`blobs::land_held`): an upload that does not commit leaves the hold, which removes the zip at its
+    // time. A hold whose time came before the zip landed is taken again.
     let owner = BlobOwner::Profile(profile_id);
-    let hold = {
-        let mut c = rt.pool.acquire().await?;
-        ownhealth_core::blobs::hold_request_files(&mut c, perm.profile.household_id, profile_id, &[staged.sha256()])
-            .await?
-    };
-    let claim = ownhealth_core::blobs::claim_writes(
-        &mut tx,
-        &[(owner, staged.sha256())],
-        ownhealth_core::blobs::ClaimMode::WriteAlone,
-    )
-    .await?;
-    let (sha256, size) = ownhealth_core::blobs::land_held(&mut tx, claim, &hold, vec![staged])
-        .await?
-        .remove(0);
+    let mut filing = None;
+    for _ in 0..HOLD_TRIES {
+        let hold = {
+            let mut c = rt.pool.acquire().await?;
+            let perm = caller.require(&mut c, &profile, None, Some("import")).await?;
+            if perm.profile.id != profile_id {
+                return Err(profile_changed());
+            }
+            ownhealth_core::blobs::hold_request_files(&mut c, perm.profile.household_id, profile_id, &[sha.as_str()])
+                .await?
+        };
+        let mut tx = rt.pool.begin().await?;
+        let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
+        if perm.profile.id != profile_id {
+            return Err(profile_changed());
+        }
+        let claim = ownhealth_core::blobs::claim_writes(
+            &mut tx,
+            &[(owner, sha.as_str())],
+            ownhealth_core::blobs::ClaimMode::WriteAlone,
+        )
+        .await?;
+        if let Some(mut landed) =
+            ownhealth_core::blobs::land_held(&mut tx, &rt.blobs, claim, &hold, &[zip.path.as_path()]).await?
+        {
+            filing = Some((tx, perm, landed.remove(0)));
+            break;
+        }
+    }
+    drop(zip);
+    let (mut tx, perm, (sha256, size)) = filing.ok_or_else(|| {
+        Error::Lifecycle("The upload waited too long to file its disc. Upload the disc again.".into())
+    })?;
     let recorded = upload::record(
         &mut tx,
         &rt.blobs,
@@ -366,6 +376,18 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         "job_id": recorded.job_id,
         "files": count,
     })))
+}
+
+/// How many times an upload holds its zip again when the hold's time came before the zip landed.
+const HOLD_TRIES: usize = 3;
+
+/// The profile the caller named resolved to another one during the upload.
+fn profile_changed() -> Fail {
+    Fail::Api(ApiError::new(
+        StatusCode::CONFLICT,
+        "profile_changed",
+        "The profile changed during the upload. Upload the disc again.",
+    ))
 }
 
 /// A folder upload's name: the folder the first part sits in (`CD/DICOM/IM1` is `CD.zip`), or the

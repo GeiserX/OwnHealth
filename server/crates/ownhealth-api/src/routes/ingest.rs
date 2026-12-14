@@ -149,54 +149,84 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
     Ok(out)
 }
 
-/// Put the spooled files in the blob store: staged off the async threads, then landed under the write
-/// claims of `conn`'s transaction, which the arrivals of the same transaction hold until they commit.
-/// The export keys of the account exports among them come first (`arrive::lock_arrival`): the lock
-/// order puts them before file claims. A hold committed before the files land keeps them until `conn`'s
-/// transaction commits and ends it (`blobs::land_held`); when it does not commit, the hold removes them
-/// at its time.
-async fn store(
-    rt: &Runtime,
-    conn: &mut sqlx::PgConnection,
-    household: Uuid,
-    profile: Uuid,
-    files: &[Spool],
-) -> R<Vec<StoredFile>> {
-    let owner = BlobOwner::Profile(profile);
-    let mut staged = Vec::with_capacity(files.len());
-    let mut exports = std::collections::BTreeSet::new();
+/// What the spooled files land as, read off the async threads before any connection is held: each
+/// file's sha256, and the export keys of the account exports among them (`arrive::export_of`).
+struct Spooled {
+    shas: Vec<String>,
+    exports: std::collections::BTreeSet<&'static str>,
+}
+
+async fn read_spools(files: &[Spool]) -> R<Spooled> {
+    let mut read = Spooled {
+        shas: Vec::with_capacity(files.len()),
+        exports: std::collections::BTreeSet::new(),
+    };
     for f in files {
-        let (blobs, path, name) = (rt.blobs.clone(), f.tmp.path().to_path_buf(), f.filename.clone());
-        let (one, export) = tokio::task::spawn_blocking(move || -> ownhealth_core::error::Result<_> {
-            let one = blobs.stage(owner, std::fs::File::open(&path)?)?;
+        let (path, name) = (f.tmp.path().to_path_buf(), f.filename.clone());
+        let (sha, export) = tokio::task::spawn_blocking(move || -> ownhealth_core::error::Result<_> {
+            let sha = ownhealth_core::blobs::sha256_file(&path)?;
             let export = ownhealth_core::arrive::export_of(&name, std::fs::File::open(&path)?)?;
-            Ok((one, export))
+            Ok((sha, export))
         })
         .await
         .map_err(|e| Error::Other(e.into()))??;
-        staged.push(one);
-        exports.extend(export);
+        read.shas.push(sha);
+        read.exports.extend(export);
     }
-    let shas: Vec<String> = staged.iter().map(|one| one.sha256().to_string()).collect();
-    let shas: Vec<&str> = shas.iter().map(String::as_str).collect();
-    let hold = {
-        let mut c = rt.pool.acquire().await?;
-        ownhealth_core::blobs::hold_request_files(&mut c, household, profile, &shas).await?
-    };
-    ownhealth_core::arrive::lock_arrival(&mut *conn, profile, exports).await?;
-    let pairs: Vec<(BlobOwner, &str)> = shas.iter().map(|sha| (owner, *sha)).collect();
+    Ok(read)
+}
+
+/// How many times a push holds its files again when their hold's time came before they landed.
+const HOLD_TRIES: usize = 3;
+
+/// Hold the spooled files of `profile` ([`read_spools`]), committed on a connection of its own before the
+/// filing transaction opens, so a push holds one connection at a time.
+async fn hold(rt: &Runtime, household: Uuid, profile: Uuid, read: &Spooled) -> R<ownhealth_core::blobs::Hold> {
+    let shas: Vec<&str> = read.shas.iter().map(String::as_str).collect();
+    let mut c = rt.pool.acquire().await?;
+    Ok(ownhealth_core::blobs::hold_request_files(&mut c, household, profile, &shas).await?)
+}
+
+/// Put the spooled files in the blob store under the write claims of `conn`'s transaction, which the
+/// arrivals of the same transaction hold until they commit, each staged from its spool as it lands. The
+/// export keys of the account exports among them come first (`arrive::lock_arrival`): the lock order
+/// puts them before file claims. `hold`, committed before the transaction opened ([`hold`]), keeps the
+/// files until the transaction commits and ends it (`blobs::land_held`); when it does not commit, the
+/// hold removes them at its time. None, with nothing landed, when the hold's time came first: roll back
+/// and hold them again.
+async fn store(
+    rt: &Runtime,
+    conn: &mut sqlx::PgConnection,
+    hold: &ownhealth_core::blobs::Hold,
+    profile: Uuid,
+    files: &[Spool],
+    read: &Spooled,
+) -> R<Option<Vec<StoredFile>>> {
+    let owner = BlobOwner::Profile(profile);
+    ownhealth_core::arrive::lock_arrival(&mut *conn, profile, read.exports.iter().copied()).await?;
+    let pairs: Vec<(BlobOwner, &str)> = read.shas.iter().map(|sha| (owner, sha.as_str())).collect();
     let claim =
         ownhealth_core::blobs::claim_writes(&mut *conn, &pairs, ownhealth_core::blobs::ClaimMode::Write).await?;
-    let landed = ownhealth_core::blobs::land_held(conn, claim, &hold, staged).await?;
-    Ok(files
-        .iter()
-        .zip(landed)
-        .map(|(f, (sha256, size))| StoredFile {
-            filename: f.filename.clone(),
-            sha256,
-            size: i64::try_from(size).unwrap_or(i64::MAX),
-        })
-        .collect())
+    let sources: Vec<&std::path::Path> = files.iter().map(|f| f.tmp.path()).collect();
+    let Some(landed) = ownhealth_core::blobs::land_held(conn, &rt.blobs, claim, hold, &sources).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        files
+            .iter()
+            .zip(landed)
+            .map(|(f, (sha256, size))| StoredFile {
+                filename: f.filename.clone(),
+                sha256,
+                size: i64::try_from(size).unwrap_or(i64::MAX),
+            })
+            .collect(),
+    ))
+}
+
+/// The push's files outlived [`HOLD_TRIES`] holds before they could land.
+fn hold_lapsed() -> Fail {
+    Error::Lifecycle("The push waited too long to file its files. Send it again.".into()).into()
 }
 
 fn items(stored: &[StoredFile], arrived: &[Arrived]) -> R<Value> {
@@ -219,31 +249,51 @@ async fn share_target(State(rt): State<Runtime>, caller: Caller, headers: Header
         .clone()
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| "me".into());
-    let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, profile.trim(), None, Some("import")).await?;
+    // the profile is resolved, and the files held, before the filing transaction opens ([`hold`])
+    let (household, profile_id) = {
+        let mut c = rt.pool.acquire().await?;
+        let perm = caller.require(&mut c, profile.trim(), None, Some("import")).await?;
+        (perm.profile.household_id, perm.profile.id)
+    };
     // the files land before the transaction that names them commits: when it does not, their hold
     // removes them (`store`)
     let filed = async {
-        let stored = store(&rt, &mut tx, perm.profile.household_id, perm.profile.id, &form.files).await?;
-        let arrived = share::ingest_files(
-            &mut tx,
-            &rt.blobs,
-            perm.profile.household_id,
-            perm.profile.id,
-            None,
-            "share",
-            &stored,
-        )
-        .await?;
-        let mut audit = AuditEvent::new(caller.0.actor_kind(), "ui", "import");
-        audit.actor_id = caller.0.user_id;
-        audit.tool = Some("POST /api/ingest/share".into());
-        audit.profile_id = Some(perm.profile.id);
-        audit.resource_type = Some("upload".into());
-        audit.resource_ids = Some(stored.iter().map(|s| s.sha256.clone()).collect());
-        write_audit(&mut tx, &audit).await?;
-        tx.commit().await?;
-        Ok::<_, Fail>((stored, arrived))
+        let read = read_spools(&form.files).await?;
+        for _ in 0..HOLD_TRIES {
+            let held = hold(&rt, household, profile_id, &read).await?;
+            let mut tx = rt.pool.begin().await?;
+            let perm = caller.require(&mut tx, profile.trim(), None, Some("import")).await?;
+            if perm.profile.id != profile_id {
+                return Err(Fail::Api(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "profile_changed",
+                    "The profile changed during the upload. Share the files again.",
+                )));
+            }
+            let Some(stored) = store(&rt, &mut tx, &held, profile_id, &form.files, &read).await? else {
+                continue;
+            };
+            let arrived = share::ingest_files(
+                &mut tx,
+                &rt.blobs,
+                perm.profile.household_id,
+                perm.profile.id,
+                None,
+                "share",
+                &stored,
+            )
+            .await?;
+            let mut audit = AuditEvent::new(caller.0.actor_kind(), "ui", "import");
+            audit.actor_id = caller.0.user_id;
+            audit.tool = Some("POST /api/ingest/share".into());
+            audit.profile_id = Some(perm.profile.id);
+            audit.resource_type = Some("upload".into());
+            audit.resource_ids = Some(stored.iter().map(|s| s.sha256.clone()).collect());
+            write_audit(&mut tx, &audit).await?;
+            tx.commit().await?;
+            return Ok::<_, Fail>((stored, arrived));
+        }
+        Err(hold_lapsed())
     }
     .await;
     drop(form);
@@ -263,23 +313,30 @@ async fn shortcut_push(rt: &Runtime, source: &Source, req: Request) -> R<(RunOut
         ))
     })?;
     let form = read_form(rt, req, &["file", "files"]).await?;
-    let mut tx = rt.pool.begin().await?;
     // the files land before the transaction that names them commits: when it does not, their hold
-    // removes them (`store`)
+    // removes them (`store`); the hold commits before that transaction opens ([`hold`])
     let filed = async {
-        let stored = store(rt, &mut tx, source.household_id, profile_id, &form.files).await?;
-        let arrived = share::ingest_files(
-            &mut tx,
-            &rt.blobs,
-            source.household_id,
-            profile_id,
-            Some(source.id),
-            "shortcut",
-            &stored,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok::<_, Fail>((stored, arrived))
+        let read = read_spools(&form.files).await?;
+        for _ in 0..HOLD_TRIES {
+            let held = hold(rt, source.household_id, profile_id, &read).await?;
+            let mut tx = rt.pool.begin().await?;
+            let Some(stored) = store(rt, &mut tx, &held, profile_id, &form.files, &read).await? else {
+                continue;
+            };
+            let arrived = share::ingest_files(
+                &mut tx,
+                &rt.blobs,
+                source.household_id,
+                profile_id,
+                Some(source.id),
+                "shortcut",
+                &stored,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok::<_, Fail>((stored, arrived));
+        }
+        Err(hold_lapsed())
     }
     .await;
     drop(form);

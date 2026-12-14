@@ -30,7 +30,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::import_transfer::review_details;
 use ownhealth_core::documents::{
     StoredFile, dispatch_classified_upload_in_zone, dispatch_classified_upload_rereading_zone,
@@ -84,6 +83,15 @@ async fn transfer_review(
 struct Spool {
     filename: String,
     tmp: ownhealth_core::blobs::TmpFile,
+}
+
+/// The profile the caller named resolved to another one between the files' hold and their filing.
+fn profile_changed() -> Fail {
+    Fail::Api(ApiError::new(
+        StatusCode::CONFLICT,
+        "profile_changed",
+        "The profile changed during the upload. Upload the files again.",
+    ))
 }
 
 fn bad_body() -> Fail {
@@ -188,10 +196,11 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
     // A caller who may not import here hears that first, whatever the files hold: the same check as the
     // filing transaction below, which makes it again, in a connection that holds no lock.
-    {
+    let (household, owner_profile) = {
         let mut conn = rt.pool.acquire().await?;
-        caller.require(&mut conn, &profile, None, Some("import")).await?;
-    }
+        let perm = caller.require(&mut conn, &profile, None, Some("import")).await?;
+        (perm.profile.household_id, perm.profile.id)
+    };
     // Read the files before any lock, once for every attempt below, from the spooled bytes the attempts
     // land.
     let mut kinds = Vec::with_capacity(files.len());
@@ -216,48 +225,49 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     // upload, then sees its rows. An attempt whose studies moved to a profile it did not lock rolls back
     // whole, claim and files' rows with it, and the next one lands the files again.
     //
-    // The files land before the transaction that names them commits, under a hold committed before they
-    // land (`blobs::hold_request_files`), which that transaction ends (`blobs::land_held`). When it does
-    // not commit (a file of the upload refused, the linked studies changing on every attempt, a failed
-    // commit, a caller gone while the files land), the hold stays and removes them at its time, keeping a
-    // copy another row holds by then.
+    // The files land before the transaction that names them commits, under a hold committed before that
+    // transaction opens (`blobs::hold_request_files`), on a connection of its own, so the request holds one
+    // connection at a time. The transaction ends the hold (`blobs::land_held`). When it does not commit (a
+    // file of the upload refused, the linked studies changing on every attempt, a failed commit, a caller
+    // gone while the files land), the hold stays and removes them at its time, keeping a copy another row
+    // holds by then. Each file is staged from its spool as it lands, so the batch keeps no second open
+    // file per part.
+    let mut hashes = Vec::with_capacity(files.len());
+    for f in &files {
+        let path = f.tmp.path().to_path_buf();
+        hashes.push(
+            tokio::task::spawn_blocking(move || ownhealth_core::blobs::sha256_file(&path))
+                .await
+                .map_err(|e| Error::Other(e.into()))?
+                .map_err(Error::from)?,
+        );
+    }
+    let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
     async {
+        let sources: Vec<&std::path::Path> = files.iter().map(|f| f.tmp.path()).collect();
         let mut hold: Option<ownhealth_core::blobs::Hold> = None;
         let mut done = None;
         for _ in 0..MAX_REASSIGN_RETRIES {
-            let mut tx = rt.pool.begin().await?;
-            let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
-            // never a refusal: a zone Postgres does not know, even by its current name, is no zone
-            let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
-            let owner = BlobOwner::Profile(perm.profile.id);
-            let mut staged = Vec::with_capacity(files.len());
-            for f in &files {
-                let blobs = rt.blobs.clone();
-                let path = f.tmp.path().to_path_buf();
-                let one = tokio::task::spawn_blocking(move || blobs.stage(owner, std::fs::File::open(&path)?))
-                    .await
-                    .map_err(|e| Error::Other(e.into()))?
-                    .map_err(Error::from)?;
-                staged.push(one);
-            }
-            let hashes: Vec<String> = staged.iter().map(|one| one.sha256().to_string()).collect();
-            let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
-            // the hold of an earlier attempt covers the same files unless the profile changed
             let held = match hold.take() {
-                Some(h) if hashes.iter().all(|sha| h.covers(owner, sha)) => h,
-                _ => {
+                Some(h) => h,
+                None => {
                     let mut c = rt.pool.acquire().await?;
-                    ownhealth_core::blobs::hold_request_files(
-                        &mut c,
-                        perm.profile.household_id,
-                        perm.profile.id,
-                        &hashes,
-                    )
-                    .await?
+                    ownhealth_core::blobs::hold_request_files(&mut c, household, owner_profile, &hashes).await?
                 }
             };
+            let mut tx = rt.pool.begin().await?;
+            let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
+            if perm.profile.id != owner_profile {
+                return Err(profile_changed());
+            }
+            // never a refusal: a zone Postgres does not know, even by its current name, is no zone
+            let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
             let (locked, claim) = lock_upload_profiles(&mut tx, perm.profile.id, &hashes).await?;
-            let landed = ownhealth_core::blobs::land_held(&mut tx, claim, &held, staged).await?;
+            // None: the hold's time came first; this attempt rolls back and the next holds the files again
+            let Some(landed) = ownhealth_core::blobs::land_held(&mut tx, &rt.blobs, claim, &held, &sources).await?
+            else {
+                continue;
+            };
             hold = Some(held);
             let stored: Vec<StoredFile> = files
                 .iter()
@@ -399,11 +409,14 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
          payload->>'profile_id' as profile_id, payload->>'filename' as filename, \
          payload->>'document_id' as document_id from job \
          where payload->>'profile_id' = any($1) and ($2::bigint[] is null or id = any($2)) \
+         and ($2::bigint[] is not null or kind <> $4) \
          order by id desc limit $3",
     )
     .bind(&pids)
     .bind(&ids)
     .bind(limit)
+    // a file's hold is no import: the list leaves it out, so it takes none of the newest imports' places
+    .bind(ownhealth_core::blobs::HOLD_JOB)
     .fetch_all(&mut *tx)
     .await?;
     let mut jobs = rows

@@ -801,27 +801,72 @@ pub async fn land_all_claimed(
     land_all(claim, staged).await
 }
 
-/// Land every staged file of a request under `claim`, in `conn`, the transaction whose rows will name
-/// them, while `hold` keeps them ([`hold_files`]). The hold ends in this transaction ([`Hold::release`]):
-/// when it commits, its rows hold the files; when it does not (an error, a rollback, a request dropped
-/// while the files land), the hold stays and removes them at its time. Returns `(sha256 hex, size)` of
-/// each, in order.
+/// Land the spooled files at `sources` under `claim`, in `conn`, the transaction whose rows will name
+/// them, while `hold` keeps them ([`hold_files`]). Each file is staged as it lands, so a batch keeps one
+/// open file of its own at a time beside its spools. Returns `(sha256 hex, size)` of each, in order, or
+/// None, with nothing landed, when the hold's time already came: its job removes, or removed, what
+/// nobody holds, so roll back and hold the files again before the next try.
+///
+/// The hold's jobs are locked in this transaction while they still wait, and the files land in place on
+/// this thread, never on one of their own: no job of the hold can start until this transaction ends, and
+/// no file lands after it ends (a request dropped mid-landing drops the landing with it). The hold ends
+/// in this transaction ([`Hold::release`]): when it commits, its rows hold the files; when it does not
+/// (an error, a rollback, a request dropped while the files land), the hold stays and removes them at
+/// its time.
 pub async fn land_held(
     conn: &mut sqlx::PgConnection,
+    blobs: &BlobStore,
     claim: Claim,
     hold: &Hold,
-    staged: Vec<Staged>,
-) -> crate::Result<Vec<(String, u64)>> {
-    if let Some(s) = staged.iter().find(|s| !hold.covers(s.owner, &s.sha)) {
-        return Err(crate::Error::Other(anyhow::anyhow!(
-            "no hold of {:?}'s copy of {}: hold the files before they land",
-            s.owner,
-            s.sha
-        )));
+    sources: &[&Path],
+) -> crate::Result<Option<Vec<(String, u64)>>> {
+    if !hold.lock_waiting(conn).await? {
+        return Ok(None);
     }
-    let landed = land_all(claim, staged).await?;
+    let owner = BlobOwner::Profile(hold.profile);
+    let landed = in_place(|| -> crate::Result<Vec<(String, u64)>> {
+        let mut out = Vec::with_capacity(sources.len());
+        for source in sources {
+            let staged = blobs.stage(owner, File::open(source)?)?;
+            if !hold.covers(owner, &staged.sha) {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "no hold of {owner:?}'s copy of {}: hold the files before they land",
+                    staged.sha
+                )));
+            }
+            out.push((staged.sha.clone(), staged.size));
+            staged.land(&claim)?;
+        }
+        Ok(out)
+    })?;
     hold.release(conn).await?;
-    Ok(landed)
+    Ok(Some(landed))
+}
+
+/// Run the blocking `f` on this task's own thread, with no await inside it: a caller dropped meanwhile
+/// cannot leave it running on its own, as a `spawn_blocking` task would be left. On the server's
+/// multi-threaded runtime the other tasks move off this thread while `f` runs.
+fn in_place<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+/// The sha256 hex of the file at `path`, read in chunks: what a spool will land as, known before its
+/// hold is committed ([`hold_files`]).
+pub fn sha256_file(path: &Path) -> Result<String, BlobError> {
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    Ok(hex::encode(digest.finalize()))
 }
 
 /// Land every staged file under `claim`, off the async runtime. Returns `(sha256 hex, size)` of each.
@@ -1213,6 +1258,65 @@ pub async fn queue_removal(
     Ok(())
 }
 
+/// [`queue_removal`] of each `(profile, sha)` of `removals`, once each, in one order: by profile, then by
+/// hash. A request folds into a queued removal by taking that job's row until it commits, so two
+/// transactions that queue the same removals in opposite orders would wait on each other; in one order,
+/// the second waits for the first and then goes on.
+pub async fn queue_removals(
+    conn: &mut sqlx::PgConnection,
+    household: Uuid,
+    removals: impl IntoIterator<Item = (Uuid, String)>,
+) -> crate::Result<()> {
+    let mut keys = BTreeSet::new();
+    for (profile, sha) in removals {
+        keys.insert((profile, sha256_hex(&sha)?));
+    }
+    for (profile, sha) in keys {
+        queue_removal(&mut *conn, household, profile, &sha).await?;
+    }
+    Ok(())
+}
+
+/// Every file the payload of `job` names, in the shapes of [`JOB_BLOB_SHAPES`]: what it held while it
+/// waited or ran.
+pub fn job_files(payload: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for shape in JOB_BLOB_SHAPES {
+        match shape {
+            JobBlob::Field(key) => out.extend(payload.get(*key).and_then(|v| v.as_str()).map(str::to_string)),
+            JobBlob::ObjectValues(key) => out.extend(
+                payload
+                    .get(*key)
+                    .and_then(|v| v.as_object())
+                    .into_iter()
+                    .flat_map(|files| files.values())
+                    .filter_map(|v| v.as_str().map(str::to_string)),
+            ),
+        }
+    }
+    out.retain(|sha| sha256_hex(sha).is_ok());
+    out
+}
+
+/// A job that names files ([`JOB_BLOB_SHAPES`]) died before any row of its own named them: queue the
+/// removal of each, in `conn`'s transaction, the one that ends the job. While the job waited, it kept the
+/// files from every removal ([`holders`]), and a removal that skipped them then (a profile deletion, an
+/// earlier release) does not come back. The removal reads the holders again, so a file a row names
+/// stays.
+pub async fn queue_dead_job_removals(
+    conn: &mut sqlx::PgConnection,
+    household: Uuid,
+    profile: Uuid,
+    payload: &serde_json::Value,
+) -> crate::Result<()> {
+    queue_removals(
+        conn,
+        household,
+        job_files(payload).into_iter().map(|sha| (profile, sha)),
+    )
+    .await
+}
+
 /// A hold of some files ([`Hold`]): it names its file as `blob_sha256`, so [`holders`] counts it while it
 /// waits, and it runs as a removal of that file ([`remove_queued_upload`]).
 pub const HOLD_JOB: &str = "blobs.hold";
@@ -1244,13 +1348,28 @@ impl Hold {
         owner == BlobOwner::Profile(self.profile) && self.shas.contains(&sha256.to_ascii_lowercase())
     }
 
+    /// Lock this hold's jobs in `conn`'s transaction while every one of them still waits: true when they
+    /// do, and then none of them starts until the transaction ends (a worker skips a locked job). False
+    /// when one already ran or runs: its time came, so it may have removed the files already, or be about
+    /// to, and a file landed under it now could outlive it with nothing left to remove it.
+    pub async fn lock_waiting(&self, conn: &mut sqlx::PgConnection) -> crate::Result<bool> {
+        let waiting: Vec<i64> = sqlx::query_scalar(
+            "select id from job where id = any($1) and kind = $2 and state = 'queued' order by id for update",
+        )
+        .bind(&self.jobs)
+        .bind(HOLD_JOB)
+        .fetch_all(conn)
+        .await?;
+        Ok(waiting.len() == self.jobs.len())
+    }
+
     /// End the hold in `conn`'s transaction, the one whose rows name the files: if it commits, the rows
-    /// hold them; if not, the hold stays. A hold that already runs is left to finish: it waits for this
-    /// transaction's write claim and then sees its rows.
+    /// hold them; if not, the hold stays. The retry error of a wait it met (a backup that was copying)
+    /// goes with it, as a finished job's does (`jobs::complete`).
     pub async fn release(&self, conn: &mut sqlx::PgConnection) -> crate::Result<()> {
         sqlx::query(
-            "update job set state = 'done', finished_at = now(), result = '{\"released\": true}' \
-             where id = any($1) and kind = $2 and state = 'queued'",
+            "update job set state = 'done', finished_at = now(), result = '{\"released\": true}', \
+             last_error = null where id = any($1) and kind = $2 and state = 'queued'",
         )
         .bind(&self.jobs)
         .bind(HOLD_JOB)

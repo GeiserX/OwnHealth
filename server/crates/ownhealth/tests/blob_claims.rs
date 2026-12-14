@@ -143,7 +143,9 @@ fn without_test_items(source: &str) -> String {
 }
 
 /// The spans of every item under `#[cfg(test)]` in `stream` and in its groups, in source order: from the
-/// attribute's `#` to the end of the item's first brace group, or of its `;`.
+/// attribute's `#` to the end of the item's first brace group, or of its `;`. A match arm (a `=>` before
+/// either) ends with its body: a brace group right after the `=>`, or else the arm's `,` (the end of the
+/// group when it has none), so the arms after it stay.
 fn test_items(stream: TokenStream, cuts: &mut Vec<(proc_macro2::LineColumn, proc_macro2::LineColumn)>) {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     let mut i = 0;
@@ -151,11 +153,22 @@ fn test_items(stream: TokenStream, cuts: &mut Vec<(proc_macro2::LineColumn, proc
         if is_cfg_test(&trees, i) {
             let start = trees[i].span().start();
             let mut j = i + 2;
+            let mut arm = false;
             let end = loop {
                 match trees.get(j) {
                     None => break trees[trees.len() - 1].span().end(),
-                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => break g.span().end(),
-                    Some(TokenTree::Punct(p)) if p.as_char() == ';' => break p.span().end(),
+                    Some(TokenTree::Punct(_)) if !arm && is_fat_arrow(&trees, j) => {
+                        arm = true;
+                        j += 2;
+                        if let Some(TokenTree::Group(g)) = trees.get(j)
+                            && g.delimiter() == Delimiter::Brace
+                        {
+                            break g.span().end();
+                        }
+                    }
+                    Some(TokenTree::Group(g)) if !arm && g.delimiter() == Delimiter::Brace => break g.span().end(),
+                    Some(TokenTree::Punct(p)) if !arm && p.as_char() == ';' => break p.span().end(),
+                    Some(TokenTree::Punct(p)) if arm && p.as_char() == ',' => break p.span().end(),
                     Some(_) => j += 1,
                 }
             };
@@ -168,6 +181,15 @@ fn test_items(stream: TokenStream, cuts: &mut Vec<(proc_macro2::LineColumn, proc
         }
         i += 1;
     }
+}
+
+/// Whether `trees[i..]` starts with `=>`: a `=` joined to a `>`.
+fn is_fat_arrow(trees: &[TokenTree], i: usize) -> bool {
+    matches!(
+        (trees.get(i), trees.get(i + 1)),
+        (Some(TokenTree::Punct(eq)), Some(TokenTree::Punct(gt)))
+            if eq.as_char() == '=' && eq.spacing() == proc_macro2::Spacing::Joint && gt.as_char() == '>'
+    )
 }
 
 /// Whether `trees[i..]` starts with the outer attribute `#[cfg(test)]`.
@@ -269,6 +291,22 @@ macro_rules! write_unclaimed {
         store.write_bytes(&Claim::unclaimed($why), o, b)
     };
 }
+fn arms(k: u8) {
+    match k {
+        #[cfg(test)]
+        0 => (),
+        1 => {
+            let _ = Claim::unclaimed("after a test arm");
+        }
+        #[cfg(test)]
+        2 => {
+            let _ = Claim::unclaimed("in a test arm");
+        }
+        _ => {
+            let _ = Claim::unclaimed("after a test arm with a block");
+        }
+    }
+}
 "##;
     let mut sources = BTreeMap::new();
     sources.insert("a.rs".to_string(), without_test_items(source));
@@ -277,6 +315,8 @@ macro_rules! write_unclaimed {
         (("a.rs".to_string(), "after a test module".to_string()), 1),
         (("a.rs".to_string(), "under a doc comment".to_string()), 1),
         (("a.rs".to_string(), "not a literal".to_string()), 1),
+        (("a.rs".to_string(), "after a test arm".to_string()), 1),
+        (("a.rs".to_string(), "after a test arm with a block".to_string()), 1),
     ]
     .into_iter()
     .collect();

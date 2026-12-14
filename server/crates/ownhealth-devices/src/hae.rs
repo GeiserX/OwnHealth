@@ -621,15 +621,17 @@ async fn import_push_in(
     // as dated ahead and the clock now takes. `seen_at` is the clock of the last delivery that wrote.
     let replay = before.and_then(|(owner, seen)| (owner == Some(profile_id)).then_some(seen));
     ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
-    if let Some((Some(old), _)) = before.filter(|(old, _)| *old != Some(profile_id)) {
-        ownhealth_core::blobs::queue_removal(&mut *conn, source.household_id, old, &sha).await?;
-    }
+    // queued with the expired bodies' removals, in one order (`prune_pushes`)
+    let moved = match before {
+        Some((Some(old), _)) if old != profile_id => Some((old, sha.clone())),
+        _ => None,
+    };
     if replay.is_none() {
         seen_at(&mut *conn, source.id, &item, now).await?;
         // a fresh delivery decides every point again: what retries of an earlier one wrote is history
         forget_late(&mut *conn, source.id, std::slice::from_ref(&sha)).await?;
     }
-    prune_pushes(&mut *conn, source, profile_id, &item).await?;
+    prune_pushes(&mut *conn, source, profile_id, &item, moved).await?;
     let raw = body.to_vec();
     let parsed = tokio::task::spawn_blocking(move || parse_at(&raw, now))
         .await
@@ -882,10 +884,20 @@ impl LockPlan for PushLocks<'_> {
 /// inboxes, a document of it), and the shared plain copy once no row at all does (another person's
 /// inbox, a held mail).
 ///
+/// `moved` is the removal of the old profile's copy of this push's own body, when its inbox moved: all
+/// of them are queued in one order (`blobs::queue_removals`), so two pushes that queue the same removals
+/// never wait on each other.
+///
 /// A removal whose unlink kept failing ends `dead`, and its job row is then the only record of a file
 /// no row names. Each push puts the profile's dead removals back in the queue, at most once a day each
 /// (`blobs::requeue_dead_upload_removals`), so the files go once the disk works again.
-async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, current: &str) -> Result<()> {
+async fn prune_pushes(
+    conn: &mut PgConnection,
+    source: &Source,
+    profile: uuid::Uuid,
+    current: &str,
+    moved: Option<(uuid::Uuid, String)>,
+) -> Result<()> {
     let gone: Vec<(Option<uuid::Uuid>, Option<String>)> = sqlx::query_as(
         "delete from source_item where (source_id, external_id) in (select source_id, external_id \
          from source_item where source_id = $1 and external_id like 'push:%' and external_id <> $2 \
@@ -899,12 +911,13 @@ async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::U
     .fetch_all(&mut *conn)
     .await?;
     let mut pruned = Vec::new();
+    let mut removals: Vec<(uuid::Uuid, String)> = moved.into_iter().collect();
     for (filed, sha) in gone {
         let Some(sha) = sha else { continue };
-        let owner = filed.unwrap_or(profile);
-        ownhealth_core::blobs::queue_removal(&mut *conn, source.household_id, owner, &sha).await?;
+        removals.push((filed.unwrap_or(profile), sha.clone()));
         pruned.push(sha);
     }
+    ownhealth_core::blobs::queue_removals(&mut *conn, source.household_id, removals).await?;
     forget_late(&mut *conn, source.id, &pruned).await?;
     ownhealth_core::blobs::requeue_dead_upload_removals(&mut *conn, profile).await?;
     Ok(())

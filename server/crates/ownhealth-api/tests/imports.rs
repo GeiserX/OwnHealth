@@ -4512,3 +4512,47 @@ async fn staged_approval_waiting_for_its_turn_holds_no_connection() -> R {
     assert_eq!(second?, (status, body));
     Ok(())
 }
+
+/// An upload holds one connection at a time: its files' hold commits before its filing transaction
+/// opens, so a pool with one connection left still files it.
+#[tokio::test]
+async fn an_upload_files_on_a_pool_of_one_connection() -> R {
+    let mut a = app().await?;
+    a.on_one_connection().await?;
+    let pdf = glucose_pdf("LN-ONE-CONN");
+    let (s, v) = a.upload("alex", &[("profile", "alex")], &[("one.pdf", &pdf)]).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["kind"], "pdf", "{v}");
+    Ok(())
+}
+
+/// The job list shows imports: a file's hold (an internal job that removes the file of a request that
+/// never commits) takes none of the newest places, so a short list still shows the newest import.
+#[tokio::test]
+async fn the_job_list_leaves_out_the_holds_of_files() -> R {
+    let a = app().await?;
+    let (s, v) = a
+        .upload(
+            "alex",
+            &[("profile", "alex")],
+            &[("labnorte.pdf", &glucose_pdf("LN-HOLDS"))],
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let job = v["items"][0]["job_id"].as_i64().unwrap_or_default();
+    // a later request of Alex's holds a file, and its hold is the newest job of the profile
+    let mut c = a.conn().await?;
+    let sha = "ab".repeat(32);
+    let _hold = ownhealth_core::blobs::hold_request_files(
+        &mut c,
+        a.family.household_id,
+        a.family.profile("alex"),
+        &[sha.as_str()],
+    )
+    .await?;
+    let (s, jobs) = a.get("alex", "/jobs?limit=1").await?;
+    assert_eq!(s, StatusCode::OK, "{jobs}");
+    assert_eq!(jobs["jobs"][0]["id"], json!(job), "{jobs}");
+    assert_eq!(jobs["jobs"][0]["kind"], "import.pdf", "{jobs}");
+    Ok(())
+}

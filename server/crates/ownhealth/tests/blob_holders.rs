@@ -228,13 +228,13 @@ async fn a_landing_that_never_commits_leaves_its_hold_which_removes_the_file() -
     let owner = BlobOwner::Profile(alex);
     for commits in [false, true] {
         let bytes = format!("%PDF-1.4 synthetic LabNorte report, committed: {commits}");
-        let staged = f.blobs.stage(owner, bytes.as_bytes())?;
-        let sha = staged.sha256().to_string();
+        let (_dir, spool, sha) = spool(bytes.as_bytes())?;
         let mut conn = f.db.pool.acquire().await?;
         let hold = hold_request_files(&mut conn, hh, alex, &[sha.as_str()]).await?;
         let mut tx = f.db.pool.begin().await?;
         let claim = claim_writes(&mut tx, &[(owner, sha.as_str())], ClaimMode::Write).await?;
-        land_held(&mut tx, claim, &hold, vec![staged]).await?;
+        let landed = land_held(&mut tx, &f.blobs, claim, &hold, &[spool.as_path()]).await?;
+        assert!(landed.is_some(), "a waiting hold refused its landing");
         if commits {
             // the request's row: its import, which names the file
             enqueue(
@@ -266,6 +266,251 @@ async fn a_landing_that_never_commits_leaves_its_hold_which_removes_the_file() -
             "committed: {commits}: the file after the hold's time"
         );
     }
+    Ok(())
+}
+
+/// A spooled request file with `bytes`, as a route keeps it before it lands, and its sha256.
+fn spool(bytes: &[u8]) -> Result<(tempfile::TempDir, std::path::PathBuf, String)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("upload");
+    std::fs::write(&path, bytes)?;
+    let sha = ownhealth_core::blobs::sha256_file(&path)?;
+    Ok((dir, path, sha))
+}
+
+/// The state and retry error of the holds of `sha`.
+async fn hold_rows(f: &Fixture, sha: &str) -> Result<Vec<(String, Option<String>)>> {
+    Ok(
+        sqlx::query_as(
+            "select state, last_error from job where kind = $1 and payload->>'blob_sha256' = $2 order by id",
+        )
+        .bind(ownhealth_core::blobs::HOLD_JOB)
+        .bind(sha)
+        .fetch_all(&f.db.pool)
+        .await?,
+    )
+}
+
+/// A hold whose time came before its files landed (the worker ran it while the request waited for a
+/// lock) covers nothing any more: its job removed, or is removing, what no row names. The landing
+/// refuses it and publishes nothing, so the request holds its files again; a hold still waiting lets
+/// them land.
+#[tokio::test]
+async fn a_landing_refuses_a_hold_whose_time_already_came() -> Result<()> {
+    use ownhealth_core::blobs::{ClaimMode, claim_writes, hold_request_files, land_held};
+    let f = Fixture::new().await?;
+    let (hh, alex) = (f.family.household_id, f.family.profile("alex"));
+    let owner = BlobOwner::Profile(alex);
+    let (_dir, spool, sha) = spool(b"%PDF-1.4 synthetic report of a slow request")?;
+    let mut conn = f.db.pool.acquire().await?;
+    let hold = hold_request_files(&mut conn, hh, alex, &[sha.as_str()]).await?;
+    // the request waits on a lock past the hold's time, and the worker runs the hold meanwhile
+    holds_end(&f, &sha).await?;
+    assert_eq!(run_removals(&f).await?, 1);
+    let mut tx = f.db.pool.begin().await?;
+    let claim = claim_writes(&mut tx, &[(owner, sha.as_str())], ClaimMode::Write).await?;
+    let landed = land_held(&mut tx, &f.blobs, claim, &hold, &[spool.as_path()]).await?;
+    assert_eq!(landed, None, "the landing took a hold whose job had already run");
+    tx.rollback().await?;
+    assert!(
+        !f.blobs.exists(owner, &sha),
+        "a file landed under a hold that no longer runs"
+    );
+    // a fresh hold, as the request takes on its next try, lets it land
+    let hold = hold_request_files(&mut conn, hh, alex, &[sha.as_str()]).await?;
+    let mut tx = f.db.pool.begin().await?;
+    let claim = claim_writes(&mut tx, &[(owner, sha.as_str())], ClaimMode::Write).await?;
+    assert!(
+        land_held(&mut tx, &f.blobs, claim, &hold, &[spool.as_path()])
+            .await?
+            .is_some()
+    );
+    tx.rollback().await?;
+    assert!(f.blobs.exists(owner, &sha));
+    holds_end(&f, &sha).await?;
+    run_removals(&f).await?;
+    assert!(
+        !f.blobs.exists(owner, &sha),
+        "the fresh hold did not remove the file it kept"
+    );
+    Ok(())
+}
+
+/// A request dropped while its files land takes the landing with it: no file is published after its
+/// transaction ended, so the hold, which cannot run while that transaction holds it, removes every file
+/// the landing published. The spool is a pipe here, so the landing waits for its bytes while the request
+/// is dropped and its hold falls due.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -> Result<()> {
+    use ownhealth_core::blobs::{ClaimMode, claim_writes, hold_files, land_held};
+    let f = Fixture::new().await?;
+    let (hh, alex) = (f.family.household_id, f.family.profile("alex"));
+    let owner = BlobOwner::Profile(alex);
+    let bytes = b"%PDF-1.4 synthetic report of a request that is dropped".to_vec();
+    let (dir, _plain, sha) = spool(&bytes)?;
+    let pipe = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status()?;
+    anyhow::ensure!(made.success(), "mkfifo failed");
+    let mut conn = f.db.pool.acquire().await?;
+    // a hold whose time has already come: only the landing's lock keeps its job from running
+    let hold = hold_files(&mut conn, hh, alex, &[sha.as_str()], chrono::Utc::now()).await?;
+    let (pool, blobs, source, held) = (f.db.pool.clone(), f.blobs.clone(), pipe.clone(), sha.clone());
+    let landing = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let claim = claim_writes(&mut tx, &[(owner, held.as_str())], ClaimMode::Write).await?;
+        let landed = land_held(&mut tx, &blobs, claim, &hold, &[source.as_path()]).await?;
+        tx.commit().await?;
+        anyhow::Ok(landed)
+    });
+    // the landing holds the hold's job (a probe that skips locked rows does not see it) and then waits
+    // for the spool's bytes
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let mut probe = f.db.pool.begin().await?;
+        let free: Option<i64> = sqlx::query_scalar(
+            "select id from job where kind = $1 and state = 'queued' and payload->>'blob_sha256' = $2 for update skip locked",
+        )
+        .bind(ownhealth_core::blobs::HOLD_JOB)
+        .bind(&sha)
+        .fetch_optional(&mut *probe)
+        .await?;
+        probe.rollback().await?;
+        if free.is_none() {
+            break;
+        }
+        anyhow::ensure!(std::time::Instant::now() < deadline, "the landing never took its hold");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // the caller goes away, and the worker comes for the due hold while the landing still waits
+    landing.abort();
+    let ran_while_landing = run_removals(&f).await?;
+    // the spool's bytes arrive: whatever still lands, lands now
+    let writer = std::thread::spawn(move || std::fs::write(&pipe, &bytes));
+    let _ = landing.await;
+    writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("the pipe writer panicked"))??;
+    // the hold runs once the landing's transaction is gone
+    let mut ran_after = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while f.blobs.exists(owner, &sha) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        ran_after += run_removals(&f).await?;
+    }
+    assert!(
+        !f.blobs.exists(owner, &sha),
+        "a dropped landing published a file after its hold ran ({ran_while_landing} holds ran while it \
+         landed, {ran_after} after)"
+    );
+    Ok(())
+}
+
+/// A hold that met a backup on its way (a wait, with a retry error) and is then ended by the request
+/// that commits its files ends as a finished job does: done, without the error.
+#[tokio::test]
+async fn a_released_hold_ends_without_its_retry_error() -> Result<()> {
+    use ownhealth_core::blobs::{ClaimMode, claim_writes, hold_request_files, land_held};
+    let f = Fixture::new().await?;
+    let (hh, alex) = (f.family.household_id, f.family.profile("alex"));
+    let owner = BlobOwner::Profile(alex);
+    let (_dir, spool, sha) = spool(b"%PDF-1.4 synthetic report filed during a backup")?;
+    let mut conn = f.db.pool.acquire().await?;
+    let hold = hold_request_files(&mut conn, hh, alex, &[sha.as_str()]).await?;
+    sqlx::query("update job set last_error = 'BlobBusy: a backup copies the files' where kind = $1 and payload->>'blob_sha256' = $2")
+        .bind(ownhealth_core::blobs::HOLD_JOB)
+        .bind(&sha)
+        .execute(&f.db.pool)
+        .await?;
+    let mut tx = f.db.pool.begin().await?;
+    let claim = claim_writes(&mut tx, &[(owner, sha.as_str())], ClaimMode::Write).await?;
+    assert!(
+        land_held(&mut tx, &f.blobs, claim, &hold, &[spool.as_path()])
+            .await?
+            .is_some()
+    );
+    tx.commit().await?;
+    assert_eq!(hold_rows(&f, &sha).await?, vec![("done".to_string(), None)]);
+    Ok(())
+}
+
+/// A job that named a file and died before a row of its own named it lets the file go: a removal that
+/// skipped the file while the job waited (a profile deletion) does not come back, so the job's end
+/// queues the file's removal. A file a row names stays.
+#[tokio::test]
+async fn a_dead_job_queues_the_removal_of_the_files_it_held() -> Result<()> {
+    use ownhealth_core::jobs::{JobContext, JobError, register_handler, run_one};
+    let f = Fixture::new().await?;
+    let (hh, alex) = (f.family.household_id, f.family.profile("alex"));
+    let owner = BlobOwner::Profile(alex);
+    register_handler("test.dies_holding_a_file", |_ctx, _job| {
+        Box::pin(async { Err(JobError::permanent("synthetic bundle that does not parse")) })
+    });
+    let sha = f.store(alex, b"{\"resourceType\": \"Bundle\"").await?;
+    f.queue(
+        "test.dies_holding_a_file",
+        json!({"profile_id": alex.to_string(), "household_id": hh.to_string(), "blob_sha256": sha}),
+    )
+    .await?;
+    let ctx = JobContext::new(f.db.pool.clone(), f.settings.clone().into(), f.blobs.clone());
+    let kinds = ["test.dies_holding_a_file".to_string()];
+    let job = run_one(&ctx, "core", Some(&kinds)).await?;
+    assert!(job.is_some(), "the job did not run");
+    let state: String = sqlx::query_scalar("select state from job where kind = 'test.dies_holding_a_file'")
+        .fetch_one(&f.db.pool)
+        .await?;
+    assert_eq!(state, "dead");
+    assert!(run_removals(&f).await? >= 1, "the dead job queued no removal");
+    assert!(
+        !f.blobs.exists(owner, &sha),
+        "the file of a dead job stayed with nothing to name it"
+    );
+    Ok(())
+}
+
+/// Two requests that queue the removals of the same files, in opposite orders, both commit: the
+/// removals are queued in one order (profile, then hash), so the second waits for the first instead of
+/// each waiting for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removals_queued_in_opposite_orders_never_wait_on_each_other() -> Result<()> {
+    use ownhealth_core::blobs::{queue_removal, queue_removals};
+    let f = Fixture::new().await?;
+    let (hh, alex) = (f.family.household_id, f.family.profile("alex"));
+    let (first, second) = ("1a".repeat(32), "2b".repeat(32));
+    let mut one = f.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '10s'").execute(&mut *one).await?;
+    queue_removal(&mut one, hh, alex, &first).await?;
+    // the other request lists the second file first
+    let (pool, a, b) = (f.db.pool.clone(), first.clone(), second.clone());
+    let other = tokio::spawn(async move {
+        let mut two = pool.begin().await?;
+        sqlx::query("set local lock_timeout = '10s'").execute(&mut *two).await?;
+        queue_removals(&mut two, hh, [(alex, b), (alex, a)]).await?;
+        two.commit().await?;
+        anyhow::Ok(())
+    });
+    // wait until the other request waits for a lock
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database()",
+        )
+        .fetch_one(&f.db.pool)
+        .await?;
+        if waiting > 0 {
+            break;
+        }
+        anyhow::ensure!(std::time::Instant::now() < deadline, "the other request never waited");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    queue_removal(&mut one, hh, alex, &second).await?;
+    one.commit().await?;
+    other.await??;
+    let jobs: i64 = sqlx::query_scalar("select count(*) from job where kind = 'blobs.remove_upload'")
+        .fetch_one(&f.db.pool)
+        .await?;
+    assert_eq!(jobs, 2);
     Ok(())
 }
 

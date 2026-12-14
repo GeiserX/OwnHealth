@@ -432,6 +432,7 @@ async fn record_failure(
         return Ok("lost");
     }
     job_failed_item(conn, job, &text).await;
+    release_dead_job_files(conn, job).await;
     Ok("dead")
 }
 
@@ -499,6 +500,49 @@ async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) {
     .await;
     if let Err(e) = filed {
         tracing::error!(job = job.id, error = %e, "could not file its job_failed item");
+    }
+}
+
+/// A dead job that named files ([`crate::blobs::JOB_BLOB_SHAPES`]) let them go: queue their removal in
+/// the transaction that ends it ([`crate::blobs::queue_dead_job_removals`]). While it waited it kept them
+/// from every removal, and one that skipped them then (a profile deletion) does not come back. In a
+/// savepoint, as the review item is: the job is dead either way.
+async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) {
+    let p = &job.payload;
+    // a dead removal or hold already is the removal of its file: it comes back once a day
+    // (`blobs::requeue_dead_upload_removals`), never at once, which would loop on a failing disk
+    let removal = [crate::blobs::HOLD_JOB, crate::blobs::REMOVE_UPLOAD_JOB].contains(&job.kind.as_str());
+    if removal || crate::blobs::job_files(p).is_empty() {
+        return;
+    }
+    let Some(profile) = p
+        .get("profile_id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
+        return;
+    };
+    let queued: crate::Result<()> = async {
+        let mut sp = conn.begin().await?;
+        let named = p
+            .get("household_id")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let household = match named {
+            Some(h) => h,
+            None => sqlx::query_scalar("select household_id from profile where id = $1")
+                .bind(profile)
+                .fetch_optional(&mut *sp)
+                .await?
+                .unwrap_or_default(),
+        };
+        crate::blobs::queue_dead_job_removals(&mut sp, household, profile, p).await?;
+        sp.commit().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = queued {
+        tracing::error!(job = job.id, error = %e, "could not queue the removal of a dead job's files");
     }
 }
 

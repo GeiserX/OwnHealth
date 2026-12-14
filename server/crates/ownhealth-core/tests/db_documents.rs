@@ -365,9 +365,16 @@ async fn a_removal_leaves_the_plain_copy_another_profile_s_writer_claims() -> R 
     )
     .await;
     upload.commit().await?;
-    removed
+    let removed = removed
         .map_err(|_| anyhow::anyhow!("the removal waited for a writer of another profile"))?
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Lucía's row was not committed when the removal read the holders: only her claim kept the plain
+    // copy, so the removal must say to come back for it
+    assert_eq!(
+        removed,
+        ownhealth_core::blobs::Removed::PlainBusy,
+        "the removal left the plain copy without asking to run again"
+    );
     assert!(
         blobs.exists(BlobOwner::Profile(lucia), &sha),
         "the removal of Alex's upload deleted the plain copy Lucía's upload had just filed"
