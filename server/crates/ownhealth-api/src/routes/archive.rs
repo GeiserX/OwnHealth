@@ -1,6 +1,6 @@
 //! Browser review for stored archive originals, PDF candidates, and JSONL sidecars.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use axum::extract::{Path, State};
 use axum::http::header;
@@ -58,6 +58,11 @@ struct Entry {
     pdf: Option<ReviewItem>,
     #[serde(skip)]
     locator: Option<Locator>,
+    /// A lab row's reading and pinned record, to compare again under the manual-entry turn.
+    #[serde(skip)]
+    lab: Option<Lab>,
+    #[serde(skip)]
+    record_id: Option<Uuid>,
 }
 
 impl Entry {
@@ -82,6 +87,8 @@ impl Entry {
             source_page: None,
             pdf: None,
             locator: None,
+            lab: None,
+            record_id: None,
         }
     }
 
@@ -246,6 +253,8 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
                     entry.locator = Some(row.source.clone());
                     entry.source_page = Some(page.clone());
                     entry.identity_confirmed = page.identity_match.as_deref() == Some("matched");
+                    entry.lab.clone_from(&row.lab);
+                    entry.record_id = row.record_id;
                 } else {
                     entry.outcome = Outcome::SourceUnavailable;
                     entry.reasons.push("bad_source".into());
@@ -320,6 +329,7 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
         } else if item.reasons.iter().all(|reason| reason == "identity_missing") {
             entry.identity_confirmed =
                 identity == Some("matched") && item.row_conf.is_some_and(|confidence| confidence >= 0.95);
+            entry.lab = Some(lab.clone());
             candidates.push((entries.len(), lab));
         }
         entry.pdf = Some(item);
@@ -569,6 +579,43 @@ async fn edited_measurement(
     Ok(Value::Object(edits))
 }
 
+/// A batch links each exact lab row to its one match. Hold the manual-entry turn of every analyte it
+/// links, in name order, and compare again: a reading saved after the preview can make a row ambiguous.
+async fn recheck_exact(conn: &mut PgConnection, perm: &Permission, doc: &Doc, entries: &[Entry]) -> R<()> {
+    let exact: Vec<(&Entry, &Lab)> = entries
+        .iter()
+        .filter(|entry| entry.outcome == Outcome::Exact)
+        .filter_map(|entry| Some((entry, entry.lab.as_ref()?)))
+        .collect();
+    let groups: BTreeSet<&str> = exact.iter().map(|(_, lab)| lab.alias_group.as_str()).collect();
+    for group in groups {
+        ownhealth_core::dedup::lock_manual_entry(&mut *conn, perm.profile.id, group).await?;
+    }
+    let inputs: Vec<_> = exact
+        .iter()
+        .map(|(entry, lab)| ComparisonInput {
+            kind: RecordKind::Observation,
+            lab: Some(lab),
+            provider: entry
+                .source_page
+                .as_ref()
+                .map_or(doc.row["provider_name"].as_str(), |page| page.provider_name.as_deref()),
+            fields: None,
+            record_id: entry.record_id,
+            source: None,
+        })
+        .collect();
+    let compared = archive::compare_many(conn, perm, &inputs).await?;
+    for ((entry, _), now) in exact.iter().zip(compared.rows) {
+        if now.outcome != Outcome::Exact
+            || now.matches.first().map(|fact| fact.id) != entry.matches.first().map(|fact| fact.id)
+        {
+            return Err(Error::Review("The saved records changed. Refresh the preview.".into()).into());
+        }
+    }
+    Ok(())
+}
+
 async fn save_pdf_reading(
     conn: &mut PgConnection,
     item: Uuid,
@@ -611,6 +658,9 @@ async fn approve(
     let preview = entries(&mut tx, &rt, &doc, &perm, id, true).await?;
     if version(&preview)? != decision.version {
         return Err(Error::Review("The archive preview changed. Refresh it before approving.".into()).into());
+    }
+    if decision.key.is_none() {
+        recheck_exact(&mut tx, &perm, &doc, &preview.entries).await?;
     }
     let mut n = 0;
     let mut citations = Vec::new();

@@ -1882,3 +1882,48 @@ async fn accepted_facts_keep_the_saved_comparator_and_no_other_pages_print() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn batch_approval_rechecks_an_exact_match_after_waiting_for_a_manual_entry() -> R {
+    use std::time::Duration;
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (file, _) = original(&app).await?;
+    let path = format!(
+        "/documents/{}/archive",
+        file["document_id"].as_str().context("uploaded document id")?
+    );
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    let mut blocker = app.rt.pool.begin().await?;
+    ownhealth_core::dedup::lock_manual_entry(&mut blocker, app.family.profile("alex"), "glucose").await?;
+    let (result, inserted) = tokio::join!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]}))),
+        async {
+            let wait = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists (select 1 from pg_locks waiting join pg_locks held using (database, classid, objid, objsubid)
+                         where waiting.locktype = 'advisory' and held.locktype = 'advisory'
+                         and held.pid = pg_backend_pid() and not waiting.granted)",
+                    ).fetch_one(&mut *blocker).await?;
+                    if waiting {
+                        break Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            let result = if matches!(wait, Ok(Ok(()))) {
+                saved_lab(&app, "92").await.map(|_| ())
+            } else {
+                anyhow::bail!("Batch approval did not wait for the manual entry lock");
+            };
+            blocker.commit().await?;
+            result
+        }
+    );
+    inserted?;
+    assert_eq!(result?.0, StatusCode::CONFLICT);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    Ok(())
+}

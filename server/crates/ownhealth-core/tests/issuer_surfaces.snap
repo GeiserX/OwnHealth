@@ -30,6 +30,7 @@ doc.row.insert("provider_name".into(), json!(provider));
 provider: page.provider_name.as_deref(),
 let provider = doc.row["provider_name"].as_str();
 provider: doc.row["provider_name"].as_str(),
+.map_or(doc.row["provider_name"].as_str(), |page| page.provider_name.as_deref()),
 -- the string names an allowed edit field
 .any(|key| !["value_num", "unit_ucum", "loinc", "alias_group"].contains(&key.as_str())))
 -- the LOINC table supplies the analyte group for the edited value
