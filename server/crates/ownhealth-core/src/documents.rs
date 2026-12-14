@@ -378,7 +378,7 @@ pub fn check_upload_spool(filename: &str, path: &Path, archive: bool) -> Result<
 
 /// The kind of an upload under an intake policy, or the refusal for it.
 fn upload_kind(name: &str, mut reader: impl Read + Seek, policy: IntakePolicy) -> Result<UploadKind> {
-    let reviewed = !matches!(policy, IntakePolicy::Ordinary);
+    let reviewed = matches!(policy, IntakePolicy::Archive | IntakePolicy::Reviewed { .. });
     let kind = sniff_reader(name, &mut reader)?;
     if kind == crate::archive::FORMAT {
         if !reviewed || !crate::archive::valid_archive(&mut reader)? {
@@ -1010,13 +1010,6 @@ pub async fn dispatch_upload_in_zone(
     dispatch_classified_upload_in_zone(conn, household_id, profile_id, files, &kinds, zone).await
 }
 
-#[derive(Clone, Copy)]
-enum IntakePolicy {
-    Ordinary,
-    Archive,
-    Reviewed { existing: Option<Uuid> },
-}
-
 /// Stage browser archive originals. The worker queues PDF rows for a reviewer.
 ///
 /// The caller classified the files with [`classify_archive_uploads`] before any lock, took the
@@ -1058,6 +1051,23 @@ pub async fn dispatch_archive_upload(
         IntakePolicy::Archive,
     )
     .await
+}
+
+/// [`dispatch_upload_in_zone`] for a person who asked to read a CGM export again in `zone`: a file read
+/// before in another zone has its readings replaced at the new instants. An ordinary upload keeps the
+/// zone the file was first read in, so uploading the same file from another place moves nothing. A test
+/// helper, as [`dispatch_upload`]; the upload route files with [`dispatch_classified_upload_rereading_zone`].
+#[cfg(any(test, feature = "testing"))]
+pub async fn dispatch_upload_rereading_zone(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    household_id: Uuid,
+    profile_id: Uuid,
+    files: &[StoredFile],
+    zone: &str,
+) -> Result<Value> {
+    let kinds = classify_uploads(blobs, profile_id, files).await?;
+    dispatch_classified_upload_rereading_zone(conn, household_id, profile_id, files, &kinds, zone).await
 }
 
 /// The kind of each stored file, in order. It reads the files and no database rows, so a caller can
@@ -1114,6 +1124,28 @@ pub async fn dispatch_classified_upload_in_zone(
     dispatch_classified_uploads(conn, household_id, profile_id, &kinds, zone, IntakePolicy::Ordinary).await
 }
 
+/// [`dispatch_classified_upload_in_zone`] for a request to read a CGM export again in `zone`
+/// ([`dispatch_upload_rereading_zone`]). The caller holds the upload's locks.
+pub async fn dispatch_classified_upload_rereading_zone(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    profile_id: Uuid,
+    files: &[StoredFile],
+    kinds: &[UploadKind],
+    zone: &str,
+) -> Result<Value> {
+    let kinds: Vec<(&StoredFile, UploadKind)> = files.iter().zip(kinds.iter().copied()).collect();
+    dispatch_classified_uploads(
+        conn,
+        household_id,
+        profile_id,
+        &kinds,
+        Some(zone),
+        IntakePolicy::RereadZone,
+    )
+    .await
+}
+
 /// The refusals of a classified upload, in the caller's order, before it takes any lock: a batch that
 /// holds a file no importer takes waits for no row of its other files.
 pub fn refuse_uploads<'f>(filenames: impl IntoIterator<Item = &'f str>, kinds: &[UploadKind]) -> Result<()> {
@@ -1122,6 +1154,18 @@ pub fn refuse_uploads<'f>(filenames: impl IntoIterator<Item = &'f str>, kinds: &
         refusal(filename, kind, has_facts)?;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum IntakePolicy {
+    Ordinary,
+    /// Ordinary intake whose CGM exports are read again in the upload's zone on request.
+    RereadZone,
+    /// Browser clinical-archive originals: their rows wait for a reviewer.
+    Archive,
+    Reviewed {
+        existing: Option<Uuid>,
+    },
 }
 
 async fn dispatch_classified_uploads(
@@ -1133,7 +1177,7 @@ async fn dispatch_classified_uploads(
     policy: IntakePolicy,
 ) -> Result<Value> {
     // Archive intake is reviewed too: its rows wait for a reviewer.
-    let reviewed = !matches!(policy, IntakePolicy::Ordinary);
+    let reviewed = matches!(policy, IntakePolicy::Archive | IntakePolicy::Reviewed { .. });
     let has_facts = kinds.iter().any(|(_, k)| *k == "genome_facts");
     // Refuse in the caller's order, before any row is written.
     for (f, kind) in kinds {
@@ -1280,9 +1324,14 @@ async fn dispatch_classified_uploads(
                     && let Some(z) = zone
                 {
                     payload["timezone"] = json!(z);
-                    // the same file sent again in another zone is read again in it, even while the job
+                    // a request to read the file again in this zone: its own job, even while the job
                     // of the first sending is still queued or running
-                    key = format!("{key}:{z}");
+                    if matches!(policy, IntakePolicy::RereadZone) {
+                        payload["timezone_reread"] = json!(true);
+                        key = format!("{key}:{z}:reread");
+                    } else {
+                        key = format!("{key}:{z}");
+                    }
                 }
                 if *kind == "genome_facts" {
                     let attached: Map<String, Value> = kinds
