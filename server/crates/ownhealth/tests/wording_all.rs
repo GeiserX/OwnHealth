@@ -282,7 +282,7 @@ fn archive_words() -> anyhow::Result<Vec<Value>> {
     use ownhealth_api::routes::review::ARCHIVE_REVIEW_REQUIRED;
     use ownhealth_core::documents::{
         ARCHIVE_EXISTING_PDF, ARCHIVE_EXISTING_SIDECAR, ARCHIVE_FILE_UNAVAILABLE, ARCHIVE_INVALID_SIDECAR,
-        ARCHIVE_SIDECAR_TOO_LARGE, ARCHIVE_UNSUPPORTED_FILE,
+        ARCHIVE_REMOVED_FHIR, ARCHIVE_SIDECAR_TOO_LARGE, ARCHIVE_UNSUPPORTED_FILE,
     };
     let mut words = dict_words("arc_")?;
     // The archive route and the core archive module, whose sidecar refusals the upload route forwards.
@@ -304,6 +304,7 @@ fn archive_words() -> anyhow::Result<Vec<Value>> {
             ARCHIVE_INVALID_SIDECAR,
             ARCHIVE_UNSUPPORTED_FILE,
             ARCHIVE_FILE_UNAVAILABLE,
+            ARCHIVE_REMOVED_FHIR,
         ]
         .into_iter()
         .map(|message| json!(message)),
