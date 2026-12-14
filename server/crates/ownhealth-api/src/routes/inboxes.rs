@@ -456,6 +456,9 @@ async fn patch(State(rt): State<Runtime>, Caller(p): Caller, Path(id): Path<Stri
     let mut tx = rt.pool.begin().await?;
     let s = managed_source(&mut tx, &p, &id).await?;
     let label = b.label.as_deref().map(check_label).transpose()?;
+    // A personal feed keeps its person and site whatever else the change carries: say so before asking
+    // for a password that could not move it anyway (`update_source` checks again under its lock).
+    sources::check_feed_binding(&s, b.profile_id, b.config.as_ref())?;
     if let Some(c) = &b.config {
         check_config(&s.kind, c)?;
         plain_http(&s.kind, c)?;

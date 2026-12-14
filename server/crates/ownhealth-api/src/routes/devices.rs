@@ -49,16 +49,17 @@ async fn health_auto_export(
         Ok::<_, Error>(o)
     }
     .await;
-    match &result {
-        Ok(o) => finish_run(&mut conn, run, Ok(o)).await?,
-        Err(Error::Invalid(m)) => finish_run(&mut conn, run, Err(m)).await?,
+    let finished = match &result {
+        Ok(o) => finish_run(&mut conn, run, Ok(o)).await,
+        // a refusal records its reason (a stale push says its inbox changed while it waited)
+        Err(Error::Invalid(m) | Error::Lifecycle(m) | Error::NotFound(m)) => finish_run(&mut conn, run, Err(m)).await,
+        Err(_) => finish_run(&mut conn, run, Err("internal error")).await,
+    };
+    match finished {
         // The inbox was deleted while the push waited, and its run went with it by cascade. The push
-        // answers NotFound; a run that is gone cannot be finished, and that is no new fault.
-        Err(Error::NotFound(m)) => match finish_run(&mut conn, run, Err(m)).await {
-            Err(Error::Db(sqlx::Error::RowNotFound)) => {}
-            finished => finished?,
-        },
-        Err(_) => finish_run(&mut conn, run, Err("internal error")).await?,
+        // answers its refusal; a run that is gone cannot be finished, and that is no new fault.
+        Err(Error::Db(sqlx::Error::RowNotFound)) => {}
+        finished => finished?,
     }
     let o = result?;
     Ok(Json(

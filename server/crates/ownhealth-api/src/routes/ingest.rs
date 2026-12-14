@@ -270,10 +270,16 @@ async fn shortcut(State(rt): State<Runtime>, SourceCaller(source): SourceCaller,
     };
     let result = shortcut_push(&rt, &source, req).await;
     let mut conn = rt.pool.acquire().await?;
-    match &result {
-        Ok((o, _)) => finish_run(&mut conn, run_id, Ok(o)).await?,
-        Err(Fail::Api(e)) => finish_run(&mut conn, run_id, Err(&e.message)).await?,
-        Err(Fail::Invalid(_)) => finish_run(&mut conn, run_id, Err("invalid request")).await?,
+    let finished = match &result {
+        Ok((o, _)) => finish_run(&mut conn, run_id, Ok(o)).await,
+        Err(Fail::Api(e)) => finish_run(&mut conn, run_id, Err(&e.message)).await,
+        Err(Fail::Invalid(_)) => finish_run(&mut conn, run_id, Err("invalid request")).await,
+    };
+    match finished {
+        // The source was deleted while the push waited, and its run went with it by cascade. The push
+        // answers its refusal; a run that is gone cannot be finished, and that is no new fault.
+        Err(Error::Db(sqlx::Error::RowNotFound)) => {}
+        finished => finished?,
     }
     result.map(|(_, v)| Json(v))
 }

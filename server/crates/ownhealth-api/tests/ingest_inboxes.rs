@@ -817,6 +817,82 @@ async fn the_shortcut_pushes_with_a_token_bound_to_one_profile() -> R {
     Ok(())
 }
 
+/// A Shortcut push begins its run, then reads its file. An inbox moved to another person, or deleted,
+/// while the file was still on its way refuses the push: nothing is stored or filed, and the run says
+/// why (a deleted inbox took its run with it, which is no fault of the push).
+#[tokio::test]
+async fn a_shortcut_push_whose_inbox_changed_while_it_was_sent_files_nothing() -> R {
+    for change in ["moved", "deleted"] {
+        let a = app().await?;
+        let (source, token) = push_source(&a, "shortcut", Some("lucia")).await?;
+        let pdf = report("LN-SC-STALE");
+        let body = multipart(&[], &[("file", "Foto.pdf", &pdf)]);
+        let (head, tail) = body.split_at(body.len() / 2);
+        let (send, rx) = futures::channel::mpsc::unbounded::<Result<Vec<u8>, std::io::Error>>();
+        send.unbounded_send(Ok(head.to_vec()))?;
+        let req = Request::post("/ingest/shortcut")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from_stream(rx))?;
+        let change_it = async {
+            let started = Instant::now();
+            loop {
+                let runs: i64 = sqlx::query_scalar("select count(*) from source_run where source_id = $1")
+                    .bind(source.id)
+                    .fetch_one(&a.rt.pool)
+                    .await?;
+                if runs > 0 {
+                    break;
+                }
+                anyhow::ensure!(
+                    started.elapsed() < Duration::from_secs(15),
+                    "the push never began its run"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let changed = match change {
+                "moved" => sqlx::query("update source set profile_id = $2 where id = $1")
+                    .bind(source.id)
+                    .bind(a.family.profile("carmen")),
+                _ => sqlx::query("delete from source where id = $1").bind(source.id),
+            };
+            changed.execute(&a.rt.pool).await?;
+            send.unbounded_send(Ok(tail.to_vec()))?;
+            send.close_channel();
+            anyhow::Ok(())
+        };
+        let (pushed, changed) = tokio::join!(a.send(req), change_it);
+        changed?;
+        let (s, v) = pushed?;
+        assert_eq!(
+            (s, v["detail"]["message"].as_str()),
+            (StatusCode::CONFLICT, Some(sources::STALE_DELIVERY)),
+            "{change}: {v}"
+        );
+        assert_eq!(a.count("select count(*) from document").await?, 0, "{change}");
+        let sha: String = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(&pdf).iter().map(|b| format!("{b:02x}")).collect()
+        };
+        for who in ["lucia", "carmen"] {
+            let owner = ownhealth_core::blobs::BlobOwner::Profile(a.family.profile(who));
+            assert!(!a.rt.blobs.exists(owner, &sha), "{change}: a copy for {who}");
+        }
+        if change == "moved" {
+            let run = last_run(&a, source.id).await?;
+            assert_eq!(
+                (&run["status"], &run["error"]),
+                (&json!("error"), &json!(sources::STALE_DELIVERY)),
+                "{run}"
+            );
+        }
+    }
+    Ok(())
+}
+
 // --------------------------------------------- dedup across the inboxes ----
 
 fn b64(data: &[u8]) -> String {
