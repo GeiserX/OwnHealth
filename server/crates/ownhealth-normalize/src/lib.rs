@@ -321,6 +321,15 @@ pub fn interpret(
     text::interpret(value, text_code, r, comparator)
 }
 
+/// The interpretation with the lab's printed critical flag: `HH` or `LL` only when the lab printed it
+/// and the range gives the same direction (`H` or `L`). Otherwise the interpretation stands.
+pub fn with_printed_critical(interp: Option<&'static str>, printed_flag: Option<&str>) -> Option<&'static str> {
+    match text::printed_flag_code(printed_flag) {
+        Some(flag @ ("HH" | "LL")) if interp == Some(&flag[..1]) => Some(flag),
+        _ => interp,
+    }
+}
+
 pub use text::{
     ParsedTitre, interpret_titre, is_meaningful_text, normalize_comparator, parse_manual_decimal, parse_manual_range,
     parse_titre,
@@ -733,11 +742,7 @@ async fn derive_measurement(
         interp = None;
     }
     let flag = text::printed_flag_code(x.printed_flag);
-    if let Some(f @ ("HH" | "LL")) = flag
-        && interp == Some(&f[..1])
-    {
-        interp = Some(f); // critical only when the lab prints it
-    }
+    interp = with_printed_critical(interp, x.printed_flag); // critical only when the lab prints it
     if text::flag_disagrees(flag, interp) {
         checks.push(fail(
             "flag",
