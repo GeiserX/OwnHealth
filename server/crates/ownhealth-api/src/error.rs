@@ -66,6 +66,12 @@ impl From<Error> for ApiError {
             Error::Upload(m) => ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_upload", m),
             Error::Invalid(m) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m),
             Error::BadRequest(m) => ApiError::new(StatusCode::BAD_REQUEST, "bad_request", m),
+            // an end before the start: its own code and both fields, so a form can mark the end date
+            Error::DateRange { start, end } => {
+                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "date_range", e.to_string())
+                    .with("field", json!(end))
+                    .with("start_field", json!(start))
+            }
             Error::WearableIngestDenied { .. } => {
                 ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e.to_string())
             }
@@ -81,6 +87,17 @@ impl From<Error> for ApiError {
                 "profile_deleted",
                 "This profile was deleted. A restore brought its records back; delete it again to remove them.",
             ),
+            // The server's own keys (a keyring folder with the wrong owner or mode, another secrets
+            // key): the person cannot change that and a retry does not help, so the page says who
+            // must act. The log carries the fix, and /readyz fails until it is made.
+            Error::Key(k) => {
+                tracing::error!(error = %k.0, "the profile keys cannot be used");
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "keys_unavailable",
+                    "The server cannot use its encryption keys, so it stores no new file. Its administrator must fix this: the server log says what to change (deploy/README.md, \"The keyring\").",
+                )
+            }
             Error::NotImplemented(what) => ApiError::new(
                 StatusCode::NOT_IMPLEMENTED,
                 "not_implemented",

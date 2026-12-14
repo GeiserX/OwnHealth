@@ -312,7 +312,7 @@ pub struct Observation {
     #[serde(serialize_with = "row::decimal")]
     pub ref_high: Option<Decimal>,
     pub ref_applies: Option<Value>,
-    /// What the reference range is read with; none on rows stored before migration 1394.
+    /// What the reference range is read with; none on rows stored before migration 1780.
     #[serde(skip_serializing)]
     #[sqlx(default)]
     pub ref_basis: Option<sqlx::types::Json<RefBasis>>,
@@ -349,7 +349,7 @@ pub struct Observation {
     /// row's judgment decides built from the row (`fhir::stored_observation`).
     pub fhir: Value,
     /// The resource exactly as its source sent it, for a row from a structured source written
-    /// since migration 1395; none for a row built from its
+    /// since migration 1781; none for a row built from its
     /// columns. Read it through [`Observation::source_resource`].
     #[serde(skip_serializing)]
     #[sqlx(default)]
@@ -399,13 +399,13 @@ impl Observation {
         EffectivePrecision::parse(&self.effective_precision).unwrap_or(EffectivePrecision::Unspecified)
     }
 
-    /// The stored [`RefBasis`], or none for a row stored before migration 1394.
+    /// The stored [`RefBasis`], or none for a row stored before migration 1780.
     pub fn basis(&self) -> Option<&RefBasis> {
         self.ref_basis.as_ref().map(|b| &b.0)
     }
 
     /// The resource as its source sent it: `source_fhir`, else (a row stored before migration
-    /// 1395, whose `fhir` was stored as received) `fhir`. The source's UCUM code, language and
+    /// 1781, whose `fhir` was stored as received) `fhir`. The source's UCUM code, language and
     /// version identity are read from this, never from the exported resource.
     pub fn source_resource(&self) -> &Value {
         self.source_fhir.as_ref().unwrap_or(&self.fhir)
@@ -536,7 +536,7 @@ pub struct KeptBound {
     pub high: bool,
     pub value: Decimal,
     /// The unit of the basis it was read in (`Some(None)` for unitless bounds); none when the row
-    /// carries no basis (an item queued before migration 1394), so the judge reads it from the
+    /// carries no basis (an item queued before migration 1780), so the judge reads it from the
     /// range its source sent.
     pub unit: Option<Option<String>>,
 }

@@ -1,0 +1,1 @@
+- **Agent links open what they name.** A review link from an agent opens its item on the right profile, even past the first page of the queue, and says when the item was already handled. A citation link selects the cited box on its page, or says that only the page is known.

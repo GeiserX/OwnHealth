@@ -680,16 +680,18 @@ fn unrelated_patch(kind: &str) -> Value {
     }
 }
 
+// Every token here is alex's own, so `me` names alex's profile in every identity mode (minimal
+// mode takes no slug).
 fn care_add(kind: &str, fields: serde_json::Value) -> serde_json::Value {
     json!({
-        "profile": "alex", "request_id": Uuid::new_v4(),
+        "profile": "me", "request_id": Uuid::new_v4(),
         "record_kind": kind, "op": "add", "fields": fields
     })
 }
 
 fn care_correct(kind: &str, target: &serde_json::Value, fields: serde_json::Value) -> serde_json::Value {
     json!({
-        "profile": "alex", "request_id": Uuid::new_v4(),
+        "profile": "me", "request_id": Uuid::new_v4(),
         "record_kind": kind, "op": "correct", "target": target,
         "reason": "Synthetic correction", "fields": fields
     })
@@ -698,7 +700,7 @@ fn care_correct(kind: &str, target: &serde_json::Value, fields: serde_json::Valu
 #[tokio::test]
 async fn sensitive_care_links_hide_proposals_and_prevent_review_acceptance() -> R {
     use ownhealth_core::access::{effective_permission, set_grant};
-    use ownhealth_core::review::lock_mcp_change;
+    use ownhealth_core::review::get_item;
 
     let w = world().await?;
     let owner = Principal::session(w.user("alex"), w.family.household_id);
@@ -767,7 +769,9 @@ async fn sensitive_care_links_hide_proposals_and_prevent_review_acceptance() -> 
         ];
         for (op, proposal) in proposals {
             let mut tx = w.db.pool.begin().await?;
-            let item = lock_mcp_change(&mut tx, proposal).await?;
+            let item = get_item(&mut tx, proposal)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing queued change"))?;
             if ownhealth_mcp::review_shown::visible(&item, &perm) {
                 disclosed.push(format!("{kind} {op} visible"));
             }
@@ -806,7 +810,7 @@ fn normalize_change_reply(reply: &ToolRes) -> String {
 
 fn care_retract(kind: &str, target: &Value) -> Value {
     json!({
-        "profile": "alex", "request_id": Uuid::new_v4(),
+        "profile": "me", "request_id": Uuid::new_v4(),
         "record_kind": kind, "op": "retract", "target": target, "reason": "Synthetic retraction",
     })
 }
@@ -897,6 +901,13 @@ async fn correcting_hidden_care_links_is_indistinguishable_from_a_missing_link()
     let w = world().await?;
     let pid = w.pid("alex");
     let mut conn = w.conn().await?;
+    // Force every proposal UUID to begin with a valid YYYYMMDD date so minimal-mode redaction
+    // exercises date-like UUID prefixes deterministically on every run.
+    sqlx::query(
+        "alter table review_item alter column id set default ('20180312-' || substr(gen_random_uuid()::text, 10))::uuid",
+    )
+    .execute(&mut *conn)
+    .await?;
     let src = SrcRef::Id(ownhealth_core::provenance::create_src(&mut conn, &manual(pid)).await?);
     let mut mismatches = Vec::new();
 
@@ -936,7 +947,7 @@ async fn correcting_hidden_care_links_is_indistinguishable_from_a_missing_link()
                     let listed = mcp
                         .call(
                             "list_records",
-                            json!({"profile": "alex", "kind": kind, "id": handle(kind, id)}),
+                            json!({"profile": "me", "kind": kind, "id": handle(kind, id)}),
                         )
                         .await?
                         .ok();
@@ -973,6 +984,18 @@ async fn correcting_hidden_care_links_is_indistinguishable_from_a_missing_link()
                             };
                             let (reply, usage, audit) =
                                 record_call(&mut conn, token_id, &mcp, "propose_change", args).await?;
+                            if version == "current" && !reply.is_error {
+                                let proposal_id = reply.sc["data"]["proposal_id"].as_str().context("proposal_id")?;
+                                assert!(
+                                    proposal_id.starts_with("20180312-"),
+                                    "expected date-prefixed proposal_id: {proposal_id}"
+                                );
+                                let review_url = reply.sc["data"]["review_url"].as_str().context("review_url")?;
+                                assert!(
+                                    review_url.ends_with(&format!("/import-review?item={proposal_id}")),
+                                    "{kind} {mode} {op}: review_url corrupted: {review_url}"
+                                );
+                            }
                             let outcome = if reply.is_error {
                                 &reply.sc["code"]
                             } else {
@@ -1289,7 +1312,7 @@ async fn propose_care_clearing_lab_link(w: &World, mcp: &Client) -> anyhow::Resu
 #[tokio::test]
 async fn review_queue_requires_live_access_to_care_plan_sources() -> R {
     use ownhealth_core::access::{effective_permission, set_grant};
-    use ownhealth_core::review::{MCP_CHANGE_KIND, lock_mcp_change};
+    use ownhealth_core::review::{MCP_CHANGE_KIND, get_item};
     use ownhealth_mcp::review_shown::{count_shown_by_kind, opens_document, visible};
 
     let w = world().await?;
@@ -1331,7 +1354,9 @@ async fn review_queue_requires_live_access_to_care_plan_sources() -> R {
     assert_eq!(lab_counts.get(MCP_CHANGE_KIND), Some(&2));
     for (proposal, link, linked_id) in proposals {
         let mut tx = w.db.pool.begin().await?;
-        let item = lock_mcp_change(&mut tx, proposal).await?;
+        let item = get_item(&mut tx, proposal)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued change"))?;
         assert_eq!(item.payload["previous_fields"][link], json!(linked_id));
         assert!(visible(&item, &full) && opens_document(&mut tx, &item, &full).await?);
         assert!(!(visible(&item, &limited) && opens_document(&mut tx, &item, &limited).await?));
@@ -1345,7 +1370,9 @@ async fn review_queue_requires_live_access_to_care_plan_sources() -> R {
         .await?;
     for (proposal, link, _) in propose_care_clearing_lab_link(&w, &records_only).await? {
         let mut tx = w.db.pool.begin().await?;
-        let item = lock_mcp_change(&mut tx, proposal).await?;
+        let item = get_item(&mut tx, proposal)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued change"))?;
         assert!(item.payload["previous_fields"].get(link).is_none());
         assert_eq!(item.payload["sensitive"], false);
         assert!(visible(&item, &lab_reader) && opens_document(&mut tx, &item, &lab_reader).await?);
@@ -1716,7 +1743,7 @@ async fn protect_source(conn: &mut sqlx::PgConnection, profile: Uuid, source: &S
 #[tokio::test]
 async fn source_hidden_links_are_omitted_refused_and_require_sensitive_review() -> R {
     use ownhealth_core::access::{effective_permission, set_grant};
-    use ownhealth_core::review::lock_mcp_change;
+    use ownhealth_core::review::get_item;
 
     let w = world().await?;
     let pid = w.pid("alex");
@@ -1799,7 +1826,9 @@ async fn source_hidden_links_are_omitted_refused_and_require_sensitive_review() 
         let inherited = proposed_id(&limited, care_correct(kind, &target, unrelated_patch(kind))).await?;
         for (operation, proposal) in [("add", privileged_add), ("inherited correction", inherited)] {
             let mut tx = w.db.pool.begin().await?;
-            let item = lock_mcp_change(&mut tx, proposal).await?;
+            let item = get_item(&mut tx, proposal)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing queued change"))?;
             if ownhealth_mcp::review_shown::visible(&item, &reviewer_perm) {
                 failures.push(format!("{kind} {operation}: proposal visible to limited reviewer"));
             }
@@ -2081,7 +2110,7 @@ async fn care_plan_links_round_trip_as_token_bound_handles_in_private_identity_m
                 )
                 .await?;
             let listed = mcp
-                .call("list_records", json!({"profile": "alex", "kind": kind}))
+                .call("list_records", json!({"profile": "me", "kind": kind}))
                 .await?
                 .ok();
             let row = &listed["data"]["records"][0];

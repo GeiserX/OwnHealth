@@ -108,11 +108,39 @@ const SOURCES: &[(&str, Source)] = &[
             Ok(words)
         })
     }),
+    ("health_log", |_| {
+        Box::pin(async {
+            let mut words = dict_words("hl_")?;
+            words.push(json!({"link_read_only": ownhealth_api::routes::health_log::LINK_READ_ONLY}));
+            Ok(words)
+        })
+    }),
+    ("review_source_conflicts", |_| {
+        Box::pin(async {
+            Ok(vec![json!([
+                ownhealth_core::review_locks::SOURCE_CHANGED,
+                ownhealth_mcp::tools::propose::PROPOSAL_SOURCE_MISMATCH
+            ])])
+        })
+    }),
     ("mcp_v2_review", |_| {
         Box::pin(async {
             let mut words = dict_words("i2_mc_")?;
             let tool = &ownhealth_mcp::tools::change::SPEC;
             words.push(json!({"title": tool.title, "description": tool.description}));
+            Ok(words)
+        })
+    }),
+    ("notes_and_directives", |_| {
+        Box::pin(async {
+            let mut words = dict_words("notes_")?;
+            words.extend(dict_words("dr_")?);
+            use ownhealth_mcp::tools::notes::{DIRECTIVES_SPEC, GET_SPEC, LIST_SPEC};
+            for tool in [&LIST_SPEC, &GET_SPEC, &DIRECTIVES_SPEC] {
+                words.push(json!({"title": tool.title, "description": tool.description}));
+            }
+            // What the REST API answers when a note change is refused.
+            words.push(ownhealth_core::notes::phrases());
             Ok(words)
         })
     }),

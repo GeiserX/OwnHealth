@@ -1,6 +1,7 @@
 // REST API types. This file mirrors CONTRACTS.md "REST API": change both together.
 // Ids are UUID strings, dates ISO 8601 strings, decimals arrive as JSON numbers or strings.
 
+import type { Features } from '#lib/logic/features';
 import type { Lang, Localized, McpLang } from '../i18n/langs';
 
 export type Uuid = string;
@@ -62,6 +63,8 @@ export interface Me {
 	profiles: ProfileSummary[];
 	review_open: number;
 	demo: boolean;
+	/** The install's optional features (ownhealth-core features.rs); an older server sends none. */
+	features?: Features;
 }
 
 export type SourceContentWithheld = 'step_up_required' | 'consent_required' | 'minor_rule' | 'insufficient_scope' | 'sensitive';
@@ -260,6 +263,8 @@ export interface ObservationOut {
 }
 
 export interface TrendPoint {
+	/** The observation the point draws, for its Correct and Withdraw. */
+	id: Uuid;
 	date: IsoDate;
 	value: number | null;
 	comparator?: '<' | '<=' | '>' | '>=' | null;
@@ -363,11 +368,16 @@ export interface WearableMetric {
 	agg: 'sum' | 'mean';
 	latest: number | null;
 	latest_date: IsoDate | null;
+	/** the mean of the 30 days to as_of, whatever window was read; `avg_30d_days` days had a value */
 	avg_30d: number | null;
-	series: { date: IsoDate; value: number | null; min: number | null; max: number | null }[];
+	avg_30d_days: number;
+	/** each day comes from the highest-priority source that has data, named on the day */
+	series: { date: IsoDate; value: number | null; min: number | null; max: number | null; source_id: number | null; device: string | null }[];
 	coverage_pct: number;
-	/** device of the newest point; each day comes from the highest-priority source that has data */
-	source: string;
+	/** the one source of the days read, or null when several (or none) gave them */
+	source: string | null;
+	/** each source of the days read and how many days it gave */
+	sources: { source_id: number; device: string | null; days: number }[];
 	/** only when an HRV source was left out of this entry */
 	limitations?: string[];
 }

@@ -62,6 +62,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/directives",
     "/profiles/{p}/directives/{directive_id}",
     "/profiles/{p}/documents",
+    "/profiles/{p}/dose-events",
+    "/profiles/{p}/dose-events/{log_id}",
     "/profiles/{p}/drug-check",
     "/profiles/{p}/due",
     "/profiles/{p}/family",
@@ -79,6 +81,7 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/next-draw.pdf",
     "/profiles/{p}/notes",
     "/profiles/{p}/notes/{note_id}",
+    "/profiles/{p}/notes/{note_id}/history",
     "/profiles/{p}/observations",
     "/profiles/{p}/pedigree",
     "/profiles/{p}/prevention-answers",
@@ -126,6 +129,11 @@ fn emergency_use_sweep_covers_every_registered_get_route() {
         &pattern,
         &mut routes,
     );
+    // Health log kinds share one generic router: each adds its list and its record.
+    for spec in ownhealth_core::health_log::KINDS {
+        routes.insert(format!("/profiles/{{p}}/{}", spec.path));
+        routes.insert(format!("/profiles/{{p}}/{}/{{log_id}}", spec.path));
+    }
     assert_eq!(routes, GET_ROUTES.iter().map(|route| route.to_string()).collect());
 }
 
@@ -294,6 +302,21 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
     assert_eq!(cycle.status, 201, "{:?}", cycle.json);
     let entry_id = cycle.json["id"].as_str().expect("cycle entry id").to_string();
 
+    let dose = b
+        .alex
+        .post(
+            "/api/profiles/alex/dose-events",
+            &json!({
+                "medicine": "Synthetic sertraline",
+                "dose_state": "taken",
+                "occurred_at": "2026-11-20T08:00:00Z",
+                "sensitivity": ["mental_health"],
+            }),
+        )
+        .await?;
+    assert_eq!(dose.status, 201, "{:?}", dose.json);
+    let log_id = dose.json["id"].as_str().expect("dose id").to_string();
+
     let unavailable = Uuid::nil().to_string();
     let doc = doc.to_string();
     let item = item.to_string();
@@ -319,6 +342,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{note_id}", &note_id)
             .replace("{directive_id}", &directive_id)
             .replace("{entry_id}", &entry_id)
+            .replace("{log_id}", &log_id)
             .replace("{token_id}", &unavailable)
             .replace("{ticket}", "unavailable")
             .replace("{code}", "unavailable");
@@ -433,6 +457,7 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     assert!(changed.contains(&("read:labs", "/jobs")));
     assert!(changed.contains(&("read:labs", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}")));
+    assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}/history")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/directives/{directive_id}")));
     assert!(
         missing.is_empty(),
@@ -530,5 +555,83 @@ async fn a_shared_attachment_still_downloads_with_ordinary_access_during_another
     let during = sam.get(&path).await?;
     assert_eq!(during.status, 200, "{:?}", during.json);
     assert_eq!(during.bytes.as_slice(), bytes.as_slice());
+    Ok(())
+}
+
+/// A note citation that only emergency access opens: reading it is an emergency use, as opening the
+/// source directly is, and a change sees it with the writer's own grant, so emergency access neither
+/// drops it nor lets the writer add it.
+#[tokio::test]
+async fn a_note_citation_only_break_glass_opens_is_a_use_and_no_change_follows_it() -> R {
+    let mut b = setup().await?;
+    let mut sam = b.sam().await?;
+    let profile = b.alex_id();
+    let mut tx = b.env.pool().begin().await?;
+    let mut src = SrcIn::new("manual");
+    src.profile_id = Some(profile);
+    src.actor_kind = "system".into();
+    let cited = commit_observation(
+        &mut tx,
+        &lab(profile, "97", false)?,
+        &SrcRef::New(src),
+        CommitOptions::new("import"),
+    )
+    .await?
+    .src_id;
+    tx.commit().await?;
+    let note = b
+        .alex
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({"kind": "note", "body": "Synthetic note citing a lab result.", "sources": [cited]}),
+        )
+        .await?;
+    assert_eq!(note.status, 201, "{:?}", note.json);
+    let note_id = note.json["id"].as_str().expect("note id").to_string();
+
+    // Sam's own grant reads records but not labs; the request adds labs.
+    b.grant_sam("guardian", &["read:records"]).await?;
+    let request = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    for path in [
+        format!("/api/profiles/alex/notes/{note_id}"),
+        format!("/api/profiles/alex/notes/{note_id}/history"),
+    ] {
+        let before = record_uses(&b, request).await?;
+        let r = sam.get(&path).await?;
+        assert_eq!(r.status, 200, "{path}: {:?}", r.json);
+        let sources = if path.ends_with("/history") {
+            r.json["items"][0]["sources"].clone()
+        } else {
+            r.json["sources"].clone()
+        };
+        assert_eq!(sources, json!([cited]), "{path}");
+        assert_eq!(
+            record_uses(&b, request).await?,
+            (before.0 + 1, before.1 + 1),
+            "{path}: a citation only the request opens is an emergency use"
+        );
+    }
+
+    // A correction that sends no citations keeps the one Sam's own grant cannot open.
+    let r = sam
+        .post(
+            &format!("/api/profiles/alex/notes/{note_id}/correct"),
+            &json!({"kind": "note", "body": "Synthetic note, corrected by Sam.", "sources": [],
+                    "reason": "Synthetic wording"}),
+        )
+        .await?;
+    assert_eq!(r.status, 201, "{:?}", r.json);
+    let new_id = r.json["id"].as_str().expect("new note id").to_string();
+    let owner = b.alex.get(&format!("/api/profiles/alex/notes/{new_id}")).await?;
+    assert_eq!(owner.json["sources"], json!([cited]), "{:?}", owner.json);
+
+    // Nor can Sam cite it anew: emergency access only reads.
+    let r = sam
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({"kind": "note", "body": "Synthetic note by Sam.", "sources": [cited]}),
+        )
+        .await?;
+    assert_eq!((r.status.as_u16(), r.code()), (404, "unknown"), "{:?}", r.json);
     Ok(())
 }

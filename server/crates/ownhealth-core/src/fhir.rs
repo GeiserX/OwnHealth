@@ -13,6 +13,7 @@ use crate::pyjson::{py_date, py_isoformat, py_num};
 use crate::records::{AllergyIn, ConditionIn, ImmunizationIn, MedicationIn, ProcedureIn, VisitIn};
 
 pub mod file;
+pub mod local;
 pub mod time;
 pub mod versions;
 
@@ -148,7 +149,7 @@ pub fn observation_with_date(
 }
 
 /// The unit the stored bounds are exported in, as a display unit and a UCUM code. A basis keeps
-/// three cases apart, and so does this match: a row stored before migration 1394 has no basis, and
+/// three cases apart, and so does this match: a row stored before migration 1780 has no basis, and
 /// its bounds were read in the value's unit; a basis with no unit holds unitless bounds, exported
 /// with no unit whatever unit the value has; a basis with a unit holds bounds in that unit. Bounds
 /// in the value's UCUM unit carry its code with the display unit the value shows (the code alone
@@ -213,7 +214,7 @@ impl Rebuilt {
 pub struct Received {
     sent: Value,
     /// `sent` is known to be the resource as sent, so the row stores it as `source_fhir`. Only a
-    /// row stored before migration 1395 whose resource as sent could not be recovered reads its
+    /// row stored before migration 1781 whose resource as sent could not be recovered reads its
     /// own stored resource in its place, and never stores it as sent ([`Received::of_row`]).
     #[serde(skip, default = "known")]
     evidence: bool,
@@ -242,7 +243,7 @@ impl Received {
 
     /// A stored row's resource, to store the row again (rederive), continuing the resource the row
     /// is stored with, so a reviewer's earlier edit stays. As sent: its `source_fhir`. A row stored
-    /// before migration 1395 has none, and its `fhir` may hold a reviewer's edit, so it is never
+    /// before migration 1781 has none, and its `fhir` may hold a reviewer's edit, so it is never
     /// taken as sent: `recovered` is the resource as sent when its writer's evidence still holds it
     /// (the accepted review item, or an import that stored it unedited); without it the row's own
     /// resource is read in its place and the new row stores no `source_fhir`.
@@ -873,7 +874,7 @@ pub fn immunization(i: &ImmunizationIn) -> Value {
         (
             "protocolApplied",
             i.dose_number
-                .filter(|n| *n != 0)
+                .filter(|n| crate::records::valid_dose_number(i64::from(*n)))
                 .map_or(Value::Null, |n| json!([{"doseNumberPositiveInt": n}])),
         ),
     ])
@@ -1232,5 +1233,52 @@ mod tests {
         let resource = ValuePart::of_import_ref(Some("b/Observation/s"));
         assert_eq!(sent_ucum(&single, resource, Some("2345-7")).as_deref(), Some("mmol/L"));
         assert_eq!(sent_ucum(&single, ValuePart::Unknown, None).as_deref(), Some("mmol/L"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::records::RecordIn;
+
+    #[test]
+    fn a_dose_number_is_one_to_ninety_nine_or_absent_everywhere() {
+        let vaccine = |dose: Value| {
+            RecordIn::from_json(
+                "immunization",
+                json!({"profile_id": uuid::Uuid::nil(), "vaccine": "Synthetic flu", "dose_number": dose}),
+            )
+        };
+        for bad in [json!(-1), json!(0), json!(100)] {
+            let err = vaccine(bad.clone()).expect_err("refused").to_string();
+            assert!(err.contains("dose_number"), "{bad}: {err}");
+        }
+        for good in [json!(null), json!(1), json!(99)] {
+            assert!(vaccine(good.clone()).is_ok(), "{good}");
+        }
+        // a legacy row read back with a number outside the range exports no dose
+        let legacy = ImmunizationIn {
+            common: crate::records::Common {
+                profile_id: uuid::Uuid::nil(),
+                effective_at: None,
+                sensitivity: Vec::new(),
+                fhir: None,
+            },
+            vaccine: "Synthetic flu".into(),
+            code_system: None,
+            code: None,
+            occurred: None,
+            dose_number: Some(-1),
+            lot: None,
+        };
+        assert_eq!(immunization(&legacy).get("protocolApplied"), None);
+        let first = ImmunizationIn {
+            dose_number: Some(1),
+            ..legacy
+        };
+        assert_eq!(
+            immunization(&first)["protocolApplied"],
+            json!([{"doseNumberPositiveInt": 1}])
+        );
     }
 }

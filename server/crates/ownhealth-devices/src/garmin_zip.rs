@@ -13,6 +13,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{GARMIN_READINGS_MIME, GarminMember, WEARABLES_DOC_TYPE};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::lock_set::{BlobMode, Gathered, Held, LockPlan, LockSet, RowMode, lock_document, lock_planned};
 use ownhealth_core::zip_directory::{self, DIRECTORY_LIMIT, GARMIN_MAX_FILES, GARMIN_MAX_NAME_BYTES};
 use ownhealth_core::{Error, Result};
 use ownhealth_ingest_structured::fhir::mark_imported;
@@ -137,7 +138,13 @@ pub(crate) struct Report {
     readings: Vec<Readings>,
     /// Rows of a read file whose time could not be read or placed (Fitbit Takeout).
     pub(crate) rows_left_out: usize,
+    /// Rows of a read file whose value no body or device could produce (Fitbit Takeout): reported as
+    /// [`store::INVALID_VALUE`] in the import summary.
+    pub(crate) values_rejected: i64,
 }
+
+/// The key of [`Report::values_rejected`] in an archive's details, which an import again reads back.
+pub(crate) const VALUES_REJECTED: &str = "values_rejected";
 
 impl Report {
     /// The details of an archive whose files hold rows of readings (Fitbit Takeout).
@@ -146,6 +153,7 @@ impl Report {
             "files_imported": self.files_imported,
             "not_imported": self.not_imported,
             "rows_left_out": self.rows_left_out,
+            "values_rejected": self.values_rejected,
         });
         self.count_unlisted(&mut details);
         details
@@ -520,7 +528,10 @@ fn row_samples(kind: GarminMember, row: &Value, latest: DateTime<Utc>, samples: 
     };
     match kind {
         GarminMember::Daily => {
-            push("steps", None, number(row, &["totalSteps"]), 0.0, 200_000.0);
+            // a finished day's total spans its day, so that day counts as fully covered; today's total
+            // is still open and keeps no end
+            let day_end = t.checked_add_signed(Duration::days(1)).filter(|e| *e <= Utc::now());
+            push("steps", day_end, number(row, &["totalSteps"]), 0.0, 200_000.0);
             push(
                 "hr_resting",
                 None,
@@ -805,7 +816,18 @@ async fn write(
         for reading in &mut readings {
             reading.source = source;
         }
-        written.add(store::insert(&mut *conn, profile, Some(doc), readings, Conflict::Keep, &mut touched).await?);
+        // the first export keeps a sample, but a finished day total closes one first imported open
+        written.add(
+            store::insert(
+                &mut *conn,
+                profile,
+                Some(doc),
+                readings,
+                Conflict::KeepOrClose,
+                &mut touched,
+            )
+            .await?,
+        );
     }
     store::rebuild(&mut *conn, profile, touched).await?;
     sqlx::query(
@@ -817,10 +839,12 @@ async fn write(
     .bind(export.flag)
     .execute(&mut *conn)
     .await?;
+    // values the archive's own parser rejected (Fitbit Takeout) count with those the store rejected
+    written.reject(details[VALUES_REJECTED].as_i64().unwrap_or_default());
     summary.accepted = written.new;
-    summary.skipped = written.duplicate();
-    if summary.skipped > 0 {
-        summary.reasons.insert("duplicate".into(), summary.skipped);
+    for (reason, n) in written.left_out() {
+        summary.skipped += n;
+        summary.reasons.insert(reason.into(), n);
     }
     // the summary marks the document imported: a retraction of another export clears it to run again
     mark_imported(conn, doc, &summary, None).await?;
@@ -838,8 +862,11 @@ async fn import_document(
     let doc = job.uuid("document_id")?;
     let mut tx = ctx.pool.begin().await?;
     lock_export_of(&mut tx, doc).await?;
+    if !lock_document(&mut tx, doc, RowMode::Update).await?.taken() {
+        return Err(JobError::permanent(format!("the {} document is gone", export.label)));
+    }
     let row: Option<(Option<Uuid>, String, Value, String)> = sqlx::query_as(
-        "select profile_id, encode(blob_sha256, 'hex'), flags, status from document where id = $1 and mime = $2 for update",
+        "select profile_id, encode(blob_sha256, 'hex'), flags, status from document where id = $1 and mime = $2",
     )
     .bind(doc)
     .bind(export.mime)
@@ -902,6 +929,38 @@ fn archive_result(export: &ExportSettings, out: Value) -> jobs::HandlerResult {
     Ok(Some(out))
 }
 
+/// A readings import's locks before it files: the profile `FOR SHARE`, the export key and the readings
+/// file it keeps, in the lock order. Filing the readings document (`create_document`) takes the profile
+/// and the file again, and must find them held. None when the profile is gone.
+struct ReadingsFiling<'k> {
+    profile: Uuid,
+    flag: &'k str,
+    kept: Option<&'k str>,
+}
+
+impl LockPlan for ReadingsFiling<'_> {
+    type Out = ();
+
+    fn gather<'a>(&'a mut self, _: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, ()> {
+        Box::pin(async move {
+            if held.is_some_and(|held| !held.has_profile(self.profile)) {
+                return Ok(None);
+            }
+            let mut set = LockSet::new();
+            set.profile(self.profile, RowMode::Share)
+                .export(self.profile, self.flag);
+            if let Some(kept) = self.kept {
+                set.blob(self.profile, kept, BlobMode::Shared);
+            }
+            Ok(Some((set, ())))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!("the readings of profile {} could not be locked", self.profile))
+    }
+}
+
 pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jobs::HandlerResult {
     let channel = job
         .str("channel")
@@ -949,7 +1008,17 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
         Err(error) => return Err(error.into()),
     };
     let mut tx = ctx.pool.begin().await?;
-    lock_exports(&mut tx, profile, export.flag).await?;
+    let mut filing = ReadingsFiling {
+        profile,
+        flag: export.flag,
+        kept: kept_sha.as_deref(),
+    };
+    if lock_planned(&mut tx, &mut filing).await?.is_none() {
+        return Err(JobError::permanent(format!(
+            "the {} upload's profile is gone",
+            export.label
+        )));
+    }
     let (mut out, document) = if let Some(kept) = kept_sha {
         let mut payload = job.payload.clone();
         payload["blob_sha256"] = json!(kept);

@@ -135,21 +135,42 @@ fn expand(res: Value, prefix: &str, out: &mut Read) {
         });
         return;
     }
-    // A sensitive label on the Bundle covers every entry in it: each entry takes the Bundle's labels
-    // into its own `meta.security`, so its facts, its held review item and the document's
-    // `sensitive` flag read them as the entry's own. The Bundle counts on its own too, so a labelled
-    // Bundle with no entry still makes its file sensitive.
-    let inherited: Vec<Value> = if mapping::sensitivity(&res).is_empty() {
-        Vec::new()
-    } else {
+    // A sensitive label on the Bundle covers every entry in it, so its facts, its held review item
+    // and the document's `sensitive` flag read it as the entry's own. Each scope is resolved on its
+    // own first: the Bundle's tags and labels give its sensitivity, an entry's give the entry's, and
+    // the entry takes both as our exact tags. An inherited `reproductive` thus never hides the
+    // entry's own HL7 SEX label. The Bundle's HL7 labels travel too, for readers that know only
+    // those. A code under our tag system that we do not know fails closed: the Bundle counts as
+    // labelled, and the first such code travels to each entry, which is then held for a person.
+    // An entry takes at most one tag per known sensitivity plus that one code. The Bundle counts on
+    // its own too, so a labelled Bundle with no entry still makes its file sensitive.
+    let bundle = mapping::sensitivity(&res);
+    let unknown = ownhealth_core::fhir::local::exported_sensitivity(&res)
+        .1
+        .into_iter()
+        .next();
+    let labelled = !bundle.is_empty() || unknown.is_some();
+    let labels = if labelled {
         out.labelled_bundles += 1;
         mapping::sensitive_labels(py::list(res.get("meta"), "security"))
+    } else {
+        Vec::new()
     };
     if let Some(Value::Array(entries)) = res.get("entry") {
         for (i, e) in entries.iter().enumerate() {
             if let Some(r) = e.get("resource").filter(|r| r.is_object()) {
                 let mut resource = r.clone();
-                inherit_labels(&mut resource, &inherited);
+                if labelled {
+                    let mut tags: BTreeSet<String> = mapping::sensitivity(&resource).into_iter().collect();
+                    tags.extend(bundle.iter().cloned());
+                    let exact: Vec<Value> = tags
+                        .iter()
+                        .chain(unknown.as_ref())
+                        .map(|code| json!({"system": family::SENSITIVITY_TAG, "code": code}))
+                        .collect();
+                    inherit_labels(&mut resource, "security", &labels);
+                    inherit_labels(&mut resource, "tag", &exact);
+                }
                 out.entries.push(Entry {
                     pointer: format!("{prefix}/entry/{i}/resource"),
                     resource,
@@ -160,9 +181,9 @@ fn expand(res: Value, prefix: &str, out: &mut Read) {
     }
 }
 
-/// Add `labels` (a Bundle's sensitivity labels, one per code) to an entry resource's own
-/// `meta.security`, once each.
-fn inherit_labels(resource: &mut Value, labels: &[Value]) {
+/// Add `labels` (a Bundle's sensitivity labels or tags, one per code) to an entry resource's own
+/// `meta.<key>` (`security` or `tag`), once each.
+fn inherit_labels(resource: &mut Value, key: &str, labels: &[Value]) {
     if labels.is_empty() {
         return;
     }
@@ -170,11 +191,11 @@ fn inherit_labels(resource: &mut Value, labels: &[Value]) {
     if !meta.is_object() {
         *meta = json!({});
     }
-    let security = &mut meta["security"];
-    if !security.is_array() {
-        *security = json!([]);
+    let own = &mut meta[key];
+    if !own.is_array() {
+        *own = json!([]);
     }
-    if let Some(own) = security.as_array_mut() {
+    if let Some(own) = own.as_array_mut() {
         for label in labels {
             if !own.contains(label) {
                 own.push(label.clone());
@@ -433,8 +454,31 @@ pub async fn import_pull(
     import_pull_with_identity(conn, blobs, source_id, document_id, None).await
 }
 
-/// A SMART caller can supply its verified match after locking and checking the profile.
+/// A SMART caller can supply its verified match after locking and checking the profile. The pull runs
+/// in a transaction of its own: a savepoint under the caller's, a transaction under a bare connection,
+/// so a write that fails leaves nothing of the pull behind.
 pub(crate) async fn import_pull_with_identity(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    source_id: Uuid,
+    document_id: Uuid,
+    identity: Option<&str>,
+) -> Result<PullSummary> {
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_pull_in(&mut tx, blobs, source_id, document_id, identity).await {
+        Ok(summary) => {
+            tx.commit().await?;
+            Ok(summary)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_pull_in(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     source_id: Uuid,
@@ -942,8 +986,10 @@ impl Run<'_> {
         let pulled = self.pull.as_ref().map(|p| (p.source_id, p.sha.to_string()));
         // the stored file, a pull's bundle or an upload, holds every entry as received, whatever this
         // run does with it below
-        let labelled = !mapping::sensitivity(r).is_empty();
-        if is_context(rtype) {
+        // Unknown local labels must also restrict the source file, even without a projected row.
+        let labelled =
+            !mapping::sensitivity(r).is_empty() || !ownhealth_core::fhir::local::exported_sensitivity(r).1.is_empty();
+        if is_context(rtype) && ownhealth_core::health_log::kind_for_fhir(r).is_none() {
             self.tally.context += 1;
             self.tally.sensitive += i64::from(labelled);
             return Ok(()); // context for the others; kept in the stored bundle
@@ -1077,6 +1123,13 @@ impl Run<'_> {
     fn map(&self, e: &Entry) -> Option<Mapped> {
         let r = &e.resource;
         let pid = self.profile.id;
+        if let Some(screened) = mapping::archive_screen(r) {
+            return Some(screened);
+        }
+        // A health log kind marked on a type mapped below (a symptom episode as an Observation).
+        if ownhealth_core::health_log::kind_for_fhir(r).is_some_and(|k| k.fhir_marker.is_some()) {
+            return mapping::health_log(r, None);
+        }
         match e.rtype() {
             "Observation" => Some(mapping::observation(r)),
             "Condition" => Some(mapping::condition(r, pid)),
@@ -1095,7 +1148,11 @@ impl Run<'_> {
                 }))
             }
             "FamilyMemberHistory" => Some(mapping::family_member_history(r, pid)),
-            _ => None,
+            "MedicationAdministration" if by_reference(r) => {
+                let med = self.resolve_medication(e, r["medicationReference"]["reference"].as_str());
+                mapping::health_log(r, med)
+            }
+            _ => mapping::health_log(r, None),
         }
     }
 
@@ -1148,6 +1205,10 @@ impl Run<'_> {
             Some(Mapped::Family { member, checks }) => {
                 held(self.family(conn, e, &member, checks, &tail, &reference).await?)
             }
+            Some(Mapped::Log { spec, fields, labels }) => held(
+                self.log_record(conn, e, spec, fields, labels, &tail, &reference)
+                    .await?,
+            ),
         })
     }
 
@@ -1389,6 +1450,182 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
+    /// Use the same issuer and revision checks as clinical records. A changed resource waits for review.
+    #[allow(clippy::too_many_arguments)]
+    async fn log_record(
+        &mut self,
+        conn: &mut PgConnection,
+        e: &Entry,
+        spec: &'static ownhealth_core::health_log::KindSpec,
+        mut fields: Map<String, Value>,
+        mut labels: Vec<String>,
+        tail: &str,
+        reference: &str,
+    ) -> Result<bool> {
+        let mut checks = Vec::new();
+        let identity = ResourceIdentity {
+            table: spec.table,
+            tail,
+            resource: &e.resource,
+            medicine: dose_identity(&e.resource, &fields),
+        };
+        let (skip, previous) = self.dedupe(conn, &identity, &mut checks).await?;
+        if skip {
+            self.skipped("duplicate");
+            return Ok(false);
+        }
+        let allowance = if checks.is_empty() {
+            "structured_valid"
+        } else {
+            "structured_partial"
+        };
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
+        let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
+        let when = spec
+            .when_fields
+            .iter()
+            .find_map(|f| fields.get(*f).and_then(Value::as_str))
+            .and_then(|w| ownhealth_core::pyjson::parse_datetime(w).ok());
+        let src = self.src(reference, when);
+        if decision.auto {
+            let mut opts = ownhealth_core::health_log::WriteOptions::new("import", false);
+            opts.fhir = Some(e.resource.clone());
+            ownhealth_core::health_log::add(conn, spec, self.profile.id, &fields, &labels, &SrcRef::New(src), &opts)
+                .await?;
+            self.summary.accepted += 1;
+            return Ok(true);
+        }
+        // Review visibility and document access both read record.sensitivity.
+        if let Some(id) = previous
+            && let Some(row) = ownhealth_core::health_log::get(conn, spec, self.profile.id, id, true).await?
+        {
+            labels.extend(ownhealth_core::health_log::row_labels(&row));
+            labels.sort();
+            labels.dedup();
+        }
+        fields.insert("sensitivity".into(), json!(labels));
+        fields.insert("fhir".into(), e.resource.clone());
+        create_item(
+            conn,
+            &ReviewItemIn {
+                kind: "fhir_unmapped".into(),
+                household_id: Some(self.profile.household_id),
+                profile_id: Some(self.profile.id),
+                document_id: Some(self.document_id),
+                reasons: decision.reasons.clone(),
+                row_conf: Some(1.0),
+                payload: json!({
+                    "projection": "health_log",
+                    "record_kind": spec.kind,
+                    "record": fields,
+                    "src": serde_json::to_value(&src)?,
+                    "supersedes": previous,
+                    "checks": checks,
+                    "identity": self.identity,
+                    "why_not": decision.why_not,
+                    "resource_type": e.rtype(),
+                    "json_pointer": e.pointer,
+                }),
+                ..ReviewItemIn::default()
+            },
+        )
+        .await?;
+        self.summary.queued += 1;
+        self.count(&decision.reasons);
+        Ok(true)
+    }
+}
+
+fn dose_identity<'a>(resource: &Value, fields: &'a Map<String, Value>) -> Option<(&'a str, Option<&'a str>)> {
+    if resource["resourceType"] == "MedicationAdministration" && by_reference(resource) {
+        return fields.get("medicine")?.as_str().map(|name| (name, None));
+    }
+    None
+}
+
+/// A held health log record becomes a record: the reviewer's edits are field changes.
+async fn accept_log_item(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    edits: Option<&Value>,
+) -> Result<Vec<Uuid>> {
+    let payload = &item.payload;
+    let spec = payload
+        .get("record_kind")
+        .and_then(Value::as_str)
+        .and_then(ownhealth_core::health_log::kind)
+        .ok_or_else(|| Error::Review("the held record has no known kind".into()))?;
+    let profile_id = item
+        .profile_id
+        .ok_or_else(|| Error::Review("the held record has no profile".into()))?;
+    use ownhealth_core::health_log as log;
+    let mut fields = payload
+        .get("record")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut labels = log::row_labels(&fields);
+    fields.shift_remove("sensitivity");
+    let received = fields.shift_remove("fhir");
+    let original = fields.clone();
+    if let Some(Value::Object(e)) = edits {
+        // Local identifiers from an untrusted bundle or review edit cannot set a profile link.
+        if spec.link_fields().iter().any(|link| e.contains_key(link.root())) {
+            return Err(Error::Review("Add links from the health log after import.".into()));
+        }
+        fields.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let src = SrcRef::New(held_src(payload, user_id)?);
+    lock_versions(conn, profile_id).await?;
+    let version = held_version(
+        conn,
+        item,
+        user_id,
+        spec.table,
+        received.as_ref(),
+        received.as_ref().and_then(|r| dose_identity(r, &original)),
+        original != fields,
+    )
+    .await?;
+    let mut opts = log::WriteOptions::new("person", false);
+    opts.fhir = received;
+    let committed = match version {
+        Version::Unchanged => return Ok(Vec::new()),
+        Version::New => log::add(conn, spec, profile_id, &fields, &labels, &src, &opts).await?,
+        Version::Changed(id) => {
+            // A later export may omit security labels. Keep those of the earlier version.
+            let previous = log::get(conn, spec, profile_id, id, true)
+                .await?
+                .ok_or_else(|| Error::Review("The earlier version is no longer available.".into()))?;
+            labels.extend(log::row_labels(&previous));
+            // A local retraction is final for that version. Only explicit approval can
+            // restore the newly received administration as a separate record.
+            if previous["status"] == "retracted" {
+                return Ok(vec![
+                    log::add(conn, spec, profile_id, &fields, &labels, &src, &opts)
+                        .await?
+                        .id,
+                ]);
+            }
+            log::correct(
+                conn,
+                spec,
+                profile_id,
+                id,
+                &fields,
+                Some(&labels),
+                &src,
+                &opts,
+                "updated at the source",
+            )
+            .await?
+        }
+    };
+    Ok(vec![committed.id])
+}
+
+impl Run<'_> {
     /// A relative (v0.3): auto-accepted under the same rule as records, held in review otherwise.
     async fn family(
         &mut self,
@@ -1443,6 +1680,8 @@ impl Run<'_> {
         if !member.queued_before_dates {
             payload[VITAL_DATES] = json!(true);
         }
+        // every relative this release maps has had its onsets weighed (a late one is dropped and flagged)
+        payload[ONSET_LIMIT] = json!(true);
         create_item(
             conn,
             &ReviewItemIn {
@@ -1473,7 +1712,7 @@ pub(crate) fn fhir_id(s: &str) -> bool {
 pub(crate) fn by_reference(r: &Value) -> bool {
     matches!(
         r.get("resourceType").and_then(Value::as_str),
-        Some("MedicationStatement" | "MedicationRequest")
+        Some("MedicationStatement" | "MedicationRequest" | "MedicationAdministration")
     ) && r.get("medicationCodeableConcept").is_none_or(Value::is_null)
         && truthy(r.get("medicationReference"))
 }
@@ -1484,6 +1723,7 @@ fn mapped_sensitive(m: Option<&Mapped>) -> bool {
     match m {
         Some(Mapped::Record { record, .. }) => !record.common().sensitivity.is_empty(),
         Some(Mapped::Family { member, .. }) => !member.sensitivity.is_empty(),
+        Some(Mapped::Log { spec, labels, .. }) => !labels.is_empty() || !spec.forced_labels.is_empty(),
         _ => false,
     }
 }
@@ -1616,6 +1856,9 @@ async fn accept_fhir_item(
     if payload.get("projection").and_then(Value::as_str) == Some("family_member") {
         return accept_family_item(conn, item, user_id, edits).await;
     }
+    if payload.get("projection").and_then(Value::as_str) == Some("health_log") {
+        return accept_log_item(conn, item, user_id, edits).await;
+    }
     if payload.get("projection").and_then(Value::as_str) != Some("record") {
         return Err(Error::Review(
             "stored, not projected: this resource type has no table yet; dismiss the item".into(),
@@ -1640,14 +1883,21 @@ async fn accept_fhir_item(
         );
     }
     let edited = data != received;
-    let mut record = RecordIn::from_json(kind, Value::Object(data))?;
+    // Compare both endpoints with the last saved pair, after applying only the supplied edits
+    // (including explicit clears). Only an untouched legacy range may be repaired automatically.
+    let range_edited = ownhealth_core::date_range::fields(kind)
+        .is_some_and(|(start, end)| [start, end].iter().any(|key| data.get(*key) != received.get(*key)));
+    let mut record = RecordIn::parse_json(kind, Value::Object(data))?;
+    let dropped = if range_edited {
+        None
+    } else {
+        mapping::reversed_end_check(&mut record)
+    };
+    record.validate()?;
     // a visit whose period was edited: the stored resource carries the edited period, so the export
     // never says a date the visit's columns do not
     if let RecordIn::Visit(v) = &mut record
-        && let Some(Value::Object(e)) = edits
-        && ["period_start", "period_end"]
-            .iter()
-            .any(|k| e.contains_key(*k) && e.get(*k) != received.get(*k))
+        && range_edited
     {
         let period = ownhealth_core::fhir::encounter(v)["period"].clone();
         if let Some(Value::Object(resource)) = v.common.fhir.as_mut() {
@@ -1672,6 +1922,16 @@ async fn accept_fhir_item(
         Version::Changed(old) => supersede_record(conn, old, &record, &src, "person", "updated at the source").await?,
         Version::New => add_record(conn, &record, &src, RecordOptions::new("person")).await?,
     };
+    if let Some(check) = dropped {
+        sqlx::query(
+            "update review_item set payload = jsonb_set(payload, '{checks}', \
+             coalesce(payload->'checks', '[]'::jsonb) || $1::jsonb) where id = $2",
+        )
+        .bind(serde_json::to_value([check])?)
+        .bind(item.id)
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(vec![committed.id])
 }
 
@@ -1692,6 +1952,10 @@ fn held_src(payload: &Value, user_id: Uuid) -> Result<SrcIn> {
 /// of an item without it applies the checks of the release that queued it, or, for a relative the
 /// mapper read under 1.0.4's checks, those checks.
 const VITAL_DATES: &str = "vital_dates";
+
+/// Marks a held relative queued by a release that weighs each age at onset against the relative's
+/// age. 1.0.5 wrote `vital_dates` without this check, so its items keep their onsets as they came.
+const ONSET_LIMIT: &str = "onset_limit";
 
 /// A held relative becomes a family_member version (a correction when it changed upstream).
 async fn accept_family_item(
@@ -1766,6 +2030,7 @@ async fn accept_family_item(
     let mut member: MemberIn =
         serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;
     member.queued_before_dates = queued_before_dates;
+    member.queued_before_onset_limit = payload.get(ONSET_LIMIT).is_none();
     member.from_file = true;
     let member = if recorded_death_age.is_some() {
         member.normalized_with_recorded_death_age(recorded_death_age)?
@@ -1856,6 +2121,84 @@ mod inherit_tests {
                 ]
             );
             assert_eq!(mapping::sensitivity(&e.resource), ["mental_health", "sexual_health"]);
+        }
+    }
+
+    /// A Bundle marked only with our exact tags (no HL7 label) hands them to each entry, so an
+    /// entry is never imported less private than its Bundle; a tag we do not know travels too.
+    #[test]
+    fn a_bundle_hands_each_entry_its_exact_sensitivity_tags() {
+        let tag = |code: &str| json!({"system": family::SENSITIVITY_TAG, "code": code});
+        let bundle = json!({"resourceType": "Bundle", "type": "collection",
+        "meta": {"tag": [tag("mental_health"), tag("mental_health"), {"system": "urn:other", "code": "x"}]},
+        "entry": [
+            {"resource": {"resourceType": "Condition", "id": "c1"}},
+            {"resource": {"resourceType": "Condition", "id": "c2",
+                "meta": {"tag": [tag("reproductive")]}}}
+        ]});
+        let out = read(&serde_json::to_vec(&bundle).expect("bundle as bytes"), false).expect("a valid Bundle");
+        assert_eq!(out.labelled_bundles, 1);
+        assert_eq!(mapping::sensitivity(&out.entries[0].resource), ["mental_health"]);
+        assert_eq!(out.entries[0].resource["meta"]["tag"], json!([tag("mental_health")]));
+        assert_eq!(
+            mapping::sensitivity(&out.entries[1].resource),
+            ["mental_health", "reproductive"]
+        );
+        let newer = json!({"resourceType": "Bundle", "type": "collection",
+            "meta": {"tag": [tag("from_a_newer_export")]},
+            "entry": [{"resource": {"resourceType": "Condition", "id": "c3"}}]});
+        let out = read(&serde_json::to_vec(&newer).expect("bundle as bytes"), false).expect("a valid Bundle");
+        let (_, unknown) = ownhealth_core::fhir::local::exported_sensitivity(&out.entries[0].resource);
+        assert_eq!(unknown, ["from_a_newer_export"]);
+    }
+
+    /// Each scope keeps its own sensitivity: a Bundle's exact `reproductive` tag does not hide an
+    /// entry's own HL7 SEX label (sexual health), and an entry keeps the Bundle's tag too.
+    #[test]
+    fn an_inherited_tag_never_hides_an_entry_label() {
+        let tag = |code: &str| json!({"system": family::SENSITIVITY_TAG, "code": code});
+        let bundle = json!({"resourceType": "Bundle", "type": "collection",
+        "meta": {"tag": [tag("reproductive")]},
+        "entry": [{"resource": {"resourceType": "Condition", "id": "c1",
+            "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "SEX"}]}}}]});
+        let out = read(&serde_json::to_vec(&bundle).expect("bundle as bytes"), false).expect("a valid Bundle");
+        assert_eq!(
+            mapping::sensitivity(&out.entries[0].resource),
+            ["reproductive", "sexual_health"]
+        );
+    }
+
+    /// An unknown code under our tag system fails closed: a Bundle with only that tag and no entry
+    /// still counts as labelled, so its file is sensitive.
+    #[test]
+    fn a_bundle_with_only_an_unknown_tag_counts_as_labelled() {
+        let bundle = json!({"resourceType": "Bundle", "type": "collection",
+            "meta": {"tag": [{"system": family::SENSITIVITY_TAG, "code": "from_a_newer_export"}]}});
+        let out = read(&serde_json::to_vec(&bundle).expect("bundle as bytes"), false).expect("a valid Bundle");
+        assert_eq!(out.labelled_bundles, 1);
+        assert!(out.entries.is_empty());
+    }
+
+    /// Many distinct unknown codes on a Bundle cost each entry one copied code, not all of them:
+    /// the entry is still held (it carries an unknown code), and its tags stay bounded.
+    #[test]
+    fn many_unknown_bundle_tags_copy_a_bounded_set() {
+        let mut tags: Vec<Value> = (0..2000)
+            .map(|i| json!({"system": family::SENSITIVITY_TAG, "code": format!("newer_{i}")}))
+            .collect();
+        tags.push(json!({"system": family::SENSITIVITY_TAG, "code": "mental_health"}));
+        let entries: Vec<Value> = (0..20)
+            .map(|i| json!({"resource": {"resourceType": "Condition", "id": format!("c{i}")}}))
+            .collect();
+        let bundle = json!({"resourceType": "Bundle", "type": "collection", "meta": {"tag": tags}, "entry": entries});
+        let out = read(&serde_json::to_vec(&bundle).expect("bundle as bytes"), false).expect("a valid Bundle");
+        assert_eq!(out.labelled_bundles, 1);
+        for e in &out.entries {
+            let own = e.resource["meta"]["tag"].as_array().expect("tags");
+            assert!(own.len() <= 4, "entry {} got {} tags", e.pointer, own.len());
+            let (known, unknown) = ownhealth_core::fhir::local::exported_sensitivity(&e.resource);
+            assert_eq!(known, ["mental_health"]);
+            assert_eq!(unknown, ["newer_0"]);
         }
     }
 }

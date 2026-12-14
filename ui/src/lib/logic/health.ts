@@ -13,6 +13,13 @@ export function isActionable(phenotype: string | null | undefined): boolean {
 	return !/^\s*normal\b/i.test(phenotype);
 }
 
+/** The sources named on the days on screen, each once, in the order they first appear. */
+export function sliceSources(series: { device?: string | null }[]): string[] {
+	const out: string[] = [];
+	for (const p of series) if (p.device && !out.includes(p.device)) out.push(p.device);
+	return out;
+}
+
 /** Average and coverage of the days on screen: days with a value, their mean, and the share of days covered. */
 export function sliceStats(vals: (number | null)[]): { avg: number | null; days: number; coverage: number } {
 	const nums = vals.filter((v): v is number => v != null);

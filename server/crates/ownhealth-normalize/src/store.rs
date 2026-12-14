@@ -728,7 +728,7 @@ impl ResolvedRange {
 
 /// True when the row's printed range originated from a hand-entry / agent form rather than a
 /// report or structured import. Keyed on provenance (`document_id` and original `source_kind`),
-/// never on the latest correction's author. Only rows stored before migration 1394 are read this
+/// never on the latest correction's author. Only rows stored before migration 1780 are read this
 /// way; every row since stores its [`RefBasis`].
 fn is_manual_range_source(row: &Observation) -> bool {
     row.document_id.is_none() && matches!(row.source_kind.as_str(), "self_reported" | "agent_written")
@@ -816,7 +816,7 @@ pub fn read_basis(source: BoundsSource, unit: Option<&str>, lang: &str) -> RefBa
     }
 }
 
-/// The basis of a row stored before migration 1394, as its writers read it: received bounds when
+/// The basis of a row stored before migration 1780, as its writers read it: received bounds when
 /// it or a row it corrects came from a structured import, typed when its range was typed on a
 /// form, else printed; the range printed for the row's unit, read as every writer reads a stored
 /// value's unit (`units::unit_of` of the code its source sent, `source`, and its display unit); the
@@ -1868,7 +1868,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     Ok(total)
 }
 
-/// The resource a row stored before migration 1395 (no `source_fhir`) was sent as, from its
+/// The resource a row stored before migration 1781 (no `source_fhir`) was sent as, from its
 /// writer's evidence, on the row or else the nearest row it replaces: the observation of the review
 /// item whose accept stored that row, or that row's own `fhir` when a writer committed it unedited
 /// (`auto`, `import`: stored as received), or its `source_fhir`. None for a row that has

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use ownhealth_core::access::Permission;
 use ownhealth_core::observations::{
@@ -145,14 +147,16 @@ fn observation_schema() -> Value {
         "type": "object",
         "properties": {
             "name": text_schema(200, false),
-            "value": text_schema(100, false),
+            "value": {"type": "string", "minLength": 1, "maxLength": 100,
+                      "description": "The value as printed, as a string: \"124\", \"<5\"."},
             "unit": text_schema(50, true),
             "category": {"enum": ["lab", "vital", "wearable"]},
-            "timing": {"oneOf": [
+            "timing": {"description": "When it was measured: {\"date\": \"YYYY-MM-DD\"} or {\"effective_at\": \"RFC 3339 date-time\"}.", "oneOf": [
                 {"type": "object", "required": ["date"], "properties": {"date": date_schema(false, "date")}, "additionalProperties": false},
                 {"type": "object", "required": ["effective_at"], "properties": {"effective_at": date_schema(false, "date-time")}, "additionalProperties": false},
             ]},
-            "loinc": {"type": ["string", "null"], "pattern": "^[0-9]{1,7}-[0-9]$"},
+            "loinc": {"type": ["string", "null"], "pattern": v2::LOINC_PATTERN,
+                      "description": "LOINC code, with or without the LOINC: prefix (8480-6 or LOINC:8480-6)."},
             "value_code": text_schema(40, true),
             "note": text_schema(500, true),
         },
@@ -342,7 +346,16 @@ async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Cha
             perm.has(CLINICAL_SCOPE)
         }
     {
-        return Err(v2::scope_missing().into());
+        return Err(if !perm.can("write") && !observation {
+            v2::scope_missing_on(perm, &[CLINICAL_SCOPE, v2::WRITE_GRANT])
+        } else if !perm.can("write") {
+            v2::scope_missing_on(perm, &[v2::WRITE_GRANT])
+        } else if observation {
+            v2::scope_missing_for(super::OBSERVATION_SCOPES, super::OBSERVATION_SCOPES, true)
+        } else {
+            v2::scope_missing_on(perm, &[CLINICAL_SCOPE])
+        }
+        .into());
     }
     let old = target(conn, ctx, draft).await?;
     let old_observation = match &old {
@@ -357,7 +370,13 @@ async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Cha
     let sensitive = old.as_ref().is_some_and(Target::sensitive)
         || has_labels(draft.fields.as_ref().and_then(|fields| fields.get("sensitivity")));
     if !perm.has(scope) || (sensitive && !perm.may_read_sensitive(scope)) {
-        return Err(v2::scope_missing().into());
+        // a sensitive record or label needs read:sensitive on top of the category's scope
+        let needs: &[&str] = if sensitive {
+            &[scope, "read:sensitive"]
+        } else {
+            &[scope]
+        };
+        return Err(v2::scope_missing_on(perm, needs).into());
     }
     let label = label_document(conn, ctx, draft).await?;
     Ok(Authorized {
@@ -443,7 +462,7 @@ fn clinical_input(
     }
     Ok(
         prepare_record_patch(&draft.record_kind, ctx.permission.profile.id, previous, &patch)
-            .map_err(|_| v2::bad_input())?,
+            .map_err(v2::invalid_model)?,
     )
 }
 
@@ -540,18 +559,23 @@ async fn observation_input(
             .map(|value| if edited(key) { value.trim() } else { value })
             .filter(|value| !value.trim().is_empty())
     };
-    let name = required_text("name").ok_or_else(v2::bad_input)?;
-    let value = required_text("value").ok_or_else(v2::bad_input)?;
+    let missing = |key: &str| v2::bad_input_at(&format!("fields.{key}"), "required for a new observation", None);
+    let name = required_text("name").ok_or_else(|| missing("name"))?;
+    let value = required_text("value").ok_or_else(|| missing("value"))?;
     let unit = text("unit")
         .map(|unit| if edited("unit") { unit.trim() } else { unit })
         .filter(|unit| !unit.is_empty());
-    let loinc = text("loinc").map(str::trim);
+    // propose_change normalizes supplied codes before queuing. An inherited code belongs to
+    // the imported row and must not turn an unrelated correction into a code change.
+    let loinc = text("loinc");
+    // the code lookups read it trimmed: an import may have stored the code with padding
+    let loinc_code = loinc.map(str::trim);
     if fields
         .get("note")
         .and_then(Value::as_str)
         .is_some_and(|note| note.trim().is_empty())
     {
-        return Err(v2::bad_input().into());
+        return Err(v2::bad_input_at("fields.note", "is blank", None).into());
     }
 
     let value_changed = old.is_none_or(|old| old.printed_value != value);
@@ -580,7 +604,7 @@ async fn observation_input(
     if let Some(code) = explicit_code
         && validate_code
         && (!smoking_code_matches(value, code)
-            || loinc != Some(SMOKING_LOINC)
+            || loinc_code != Some(SMOKING_LOINC)
             || category_scope(&category) != "read:vitals"
             || ordinal.is_some()
             || parsed.as_ref().is_some_and(|p| p.value.is_some()))
@@ -632,7 +656,7 @@ async fn observation_input(
         lang,
         specimen: old.and_then(|row| row.specimen.as_deref()),
         provider: provider.as_deref(),
-        loinc,
+        loinc: loinc_code,
         method: old.and_then(|row| row.method.as_deref()),
         document_id: old.and_then(|row| row.document_id),
     };
@@ -704,6 +728,37 @@ fn proposal_source(ctx: &ReviewContext<'_>) -> SrcIn {
     }
 }
 
+/// Resolve label references before locking the proposal. The apply path rechecks the set
+/// after locking the record it changes.
+pub(in crate::tools) async fn label_documents_for_approval(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+) -> ToolResult<BTreeSet<Uuid>> {
+    let mut documents = BTreeSet::new();
+    if draft.record_kind != "medication" {
+        return Ok(documents);
+    }
+    if let Some(document) = label_document(conn, ctx, draft).await? {
+        documents.insert(document);
+    } else if draft
+        .fields
+        .as_ref()
+        .and_then(|fields| fields.get("label_document_id"))
+        .is_some_and(Value::is_null)
+        && let Some(old) = target(conn, ctx, draft).await?
+    {
+        for (_, ids) in records::labels_of(conn, &[old.id()]).await? {
+            for document in ids {
+                if document_visible(conn, ctx.permission, document).await? {
+                    documents.insert(document);
+                }
+            }
+        }
+    }
+    Ok(documents)
+}
+
 async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpChange) -> ToolResult<AppliedChange> {
     let draft = &proposal.draft;
     let proposer = &ctx.proposer;
@@ -732,13 +787,12 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     {
         return Err(v2::scope_missing().into());
     }
-    if let Some(label) = auth.label {
-        ownhealth_core::documents::lock_owner(conn, label).await?;
-        if label_document(conn, proposer, draft).await? != Some(label)
-            || label_document(conn, &reviewer, draft).await? != reviewer_auth.label
-        {
-            return Err(unknown().into());
-        }
+    if let Some(label) = auth.label
+        && (!ctx.locked_documents.contains(&label)
+            || label_document(conn, proposer, draft).await? != Some(label)
+            || label_document(conn, &reviewer, draft).await? != reviewer_auth.label)
+    {
+        return Err(unknown().into());
     }
     let reason = draft.reason.as_deref().unwrap_or_default();
     let source = proposal_source(ctx);
@@ -809,7 +863,7 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
             if let Some(label) = auth.label {
                 records::add_label(conn, saved.id, label).await?;
             } else if fields.get("label_document_id").is_some_and(Value::is_null) {
-                clear_visible_labels(conn, proposer.permission, saved.id).await?;
+                clear_visible_labels(conn, proposer.permission, saved.id, ctx.locked_documents).await?;
             }
             saved
         }
@@ -821,27 +875,27 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     })
 }
 
-async fn clear_visible_labels(conn: &mut PgConnection, perm: &Permission, medication: Uuid) -> ToolResult<()> {
-    for (_, mut documents) in records::labels_of(conn, &[medication]).await? {
-        documents.sort_unstable();
+async fn clear_visible_labels(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    medication: Uuid,
+    locked_documents: &BTreeSet<Uuid>,
+) -> ToolResult<()> {
+    for (_, documents) in records::labels_of(conn, &[medication]).await? {
         for document in documents {
             if !document_visible(conn, perm, document).await? {
                 continue;
             }
-            // Keep visibility stable through the delete without blocking foreign-key checks
-            // while another correction copies links to the same document.
-            let active =
-                sqlx::query_scalar::<_, Uuid>("select id from document where id = $1 and status = 'active' for share")
-                    .bind(document)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            if active.is_some() && document_visible(conn, perm, document).await? {
-                sqlx::query("delete from medication_label where medication_id = $1 and document_id = $2")
-                    .bind(medication)
-                    .bind(document)
-                    .execute(&mut *conn)
-                    .await?;
+            if !locked_documents.contains(&document) {
+                return Err(
+                    ownhealth_core::Error::Lifecycle(ownhealth_core::review_locks::SOURCE_CHANGED.into()).into(),
+                );
             }
+            sqlx::query("delete from medication_label where medication_id = $1 and document_id = $2")
+                .bind(medication)
+                .bind(document)
+                .execute(&mut *conn)
+                .await?;
         }
     }
     Ok(())
