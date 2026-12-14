@@ -188,13 +188,26 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
         .await
         .map_err(|err| Error::Other(err.into()))??;
     for lab in rows.iter_mut().filter_map(|(_, row)| row.as_mut().ok()?.lab.as_mut()) {
-        // The unit the normalizer reads from the printed one, as a PDF row's derivation does.
+        // The unit the normalizer reads from the printed one, as a PDF row's derivation does: through
+        // the LOINC code it picks for the group, so CA 125's printed U/mL reads as [arb'U]/mL there too.
+        use ownhealth_normalize::resolve;
         let printed = lab
             .unit
             .as_deref()
             .filter(|unit| !unit.is_empty())
             .and_then(ownhealth_normalize::to_ucum);
-        lab.unit_ucum = ownhealth_normalize::resolve::effective_unit(&lab.alias_group, printed.as_deref(), None);
+        let specimen = resolve::specimen_code(lab.specimen.as_deref())
+            .or_else(|| resolve::specimen_from_name(&ownhealth_normalize::tables::fold(&lab.name)).map(String::from));
+        let methods = resolve::group_methods(&lab.alias_group);
+        let method = lab.method.as_deref().filter(|method| methods.contains(method));
+        let (code, _, _) = resolve::pick_code(
+            &lab.alias_group,
+            printed.as_deref(),
+            specimen.as_deref(),
+            method,
+            !lab.states_number(),
+        );
+        lab.unit_ucum = resolve::effective_unit(&lab.alias_group, printed.as_deref(), code);
     }
     let pages = archive::resolve_pages(
         conn,

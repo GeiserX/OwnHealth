@@ -1842,6 +1842,31 @@ async fn readings_of_another_date_do_not_fill_the_candidate_list() -> R {
 }
 
 #[tokio::test]
+async fn a_sidecar_reads_its_unit_through_the_analytes_loinc_code() -> R {
+    let app = app().await?;
+    // A PDF import of CA 125 saves the printed U/mL as [arb'U]/mL, the unit its LOINC code counts in.
+    let mut obs = lab_observation(&app, "35")?;
+    obs.alias_group = "ca125".into();
+    obs.printed_name = "CA 125".into();
+    obs.printed_unit = Some("U/mL".into());
+    obs.unit_ucum = Some("[arb'U]/mL".into());
+    let target = store_lab(&app, &obs, EffectivePrecision::Date).await?;
+    let (file, _) = original(&app).await?;
+    let mut row = lab_row(&file["sha256"], "35");
+    row["lab"]["alias_group"] = json!("ca125");
+    row["lab"]["name"] = json!("CA 125");
+    row["lab"]["unit"] = json!("U/mL");
+    let mut other_print = row.clone();
+    other_print["lab"]["unit"] = json!("[arb'U]/mL");
+    let preview = sidecar_preview(&app, &[row, other_print]).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(preview["rows"][0]["matches"], json!([{"id":target,"exact":true}]));
+    // The printed unit still has to be the saved print.
+    assert_eq!(preview["rows"][1]["outcome"], "conflict", "{preview}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn accepted_facts_keep_the_saved_comparator_and_no_other_pages_print() -> R {
     use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
     let app = app().await?;

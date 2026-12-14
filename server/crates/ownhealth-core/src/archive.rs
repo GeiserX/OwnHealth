@@ -419,6 +419,12 @@ impl Lab {
         }
     }
 
+    /// Whether the row states a number: its own, or the one its printed value reads as. A row without
+    /// one is a text result.
+    pub fn states_number(&self) -> bool {
+        self.numeric_value.is_some() || printed_reading(&self.value).is_ok_and(|(_, number)| number.is_some())
+    }
+
     /// The reading this row states. `None` when it cannot match a saved number: its comparators
     /// disagree, or a sidecar's number is not what its printed value says (a PDF row's number is the
     /// normalizer's reading of its print, `1,234` is 1234 there).
