@@ -1963,6 +1963,73 @@ async fn batch_approval_rechecks_an_exact_match_after_waiting_for_a_manual_entry
 }
 
 #[tokio::test]
+async fn batch_approval_rechecks_an_exact_record_saved_while_it_waited() -> R {
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+    use std::time::Duration;
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let add_condition = || async {
+        let condition = RecordIn::from_json(
+            "condition",
+            json!({"profile_id": app.family.profile("alex"), "text": "Dermatitis", "onset": "2026-09-14"}),
+        )?;
+        let mut tx = app.rt.pool.begin().await?;
+        add_record(
+            &mut tx,
+            &condition,
+            &SrcRef::New(SrcIn::manual(Some(app.family.user("alex")))),
+            RecordOptions::new("person"),
+        )
+        .await?;
+        tx.commit().await?;
+        anyhow::Ok(())
+    };
+    add_condition().await?;
+    let (file, _) = original(&app).await?;
+    let condition = json!({
+        "kind":"condition", "source":{"sha256": file["sha256"], "page":1},
+        "fields":{"text":"Dermatitis", "onset":"2026-09-14"}
+    });
+    let path = sidecar_path(&app, &[lab_row(&file["sha256"], "92"), condition]).await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(preview["rows"][1]["outcome"], "exact", "{preview}");
+    // The batch waits for the lab row's turn; a second identical condition is saved meanwhile.
+    let mut blocker = app.rt.pool.begin().await?;
+    ownhealth_core::dedup::lock_manual_entry(&mut blocker, app.family.profile("alex"), "glucose").await?;
+    let (result, inserted) = tokio::join!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]}))),
+        async {
+            let wait = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists (select 1 from pg_locks waiting join pg_locks held using (database, classid, objid, objsubid)
+                         where waiting.locktype = 'advisory' and held.locktype = 'advisory'
+                         and held.pid = pg_backend_pid() and not waiting.granted)",
+                    ).fetch_one(&mut *blocker).await?;
+                    if waiting {
+                        break Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            let result = if matches!(wait, Ok(Ok(()))) {
+                add_condition().await
+            } else {
+                anyhow::bail!("Batch approval did not wait for the manual entry lock");
+            };
+            blocker.commit().await?;
+            result
+        }
+    );
+    inserted?;
+    assert_eq!(result?.0, StatusCode::CONFLICT);
+    assert_eq!(app.count("select count(*) from corroborated_fact").await?, 0);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn archive_mode_refuses_to_read_a_removed_fhir_file_again() -> R {
     use ownhealth_core::jobs::{JobContext, run_one};
     ownhealth_ingest_structured::register();

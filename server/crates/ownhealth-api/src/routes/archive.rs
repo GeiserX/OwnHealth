@@ -17,7 +17,7 @@ use ownhealth_core::observations::ObservationIn;
 use ownhealth_core::review::{self, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -58,9 +58,11 @@ struct Entry {
     pdf: Option<ReviewItem>,
     #[serde(skip)]
     locator: Option<Locator>,
-    /// A lab row's reading and pinned record, to compare again under the manual-entry turn.
+    /// A row's reading or fields and pinned record, to compare again before a batch links it.
     #[serde(skip)]
     lab: Option<Lab>,
+    #[serde(skip)]
+    fields: Option<Map<String, Value>>,
     #[serde(skip)]
     record_id: Option<Uuid>,
 }
@@ -88,6 +90,7 @@ impl Entry {
             pdf: None,
             locator: None,
             lab: None,
+            fields: None,
             record_id: None,
         }
     }
@@ -267,6 +270,7 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
                     entry.source_page = Some(page.clone());
                     entry.identity_confirmed = page.identity_match.as_deref() == Some("matched");
                     entry.lab.clone_from(&row.lab);
+                    entry.fields.clone_from(&row.fields);
                     entry.record_id = row.record_id;
                 } else {
                     entry.outcome = Outcome::SourceUnavailable;
@@ -592,28 +596,32 @@ async fn edited_measurement(
     Ok(Value::Object(edits))
 }
 
-/// A batch links each exact lab row to its one match. Hold the manual-entry turn of every analyte it
-/// links, in name order, and compare again: a reading saved after the preview can make a row ambiguous.
+/// A batch links each exact row to its one match. Hold the manual-entry turn of every analyte it links,
+/// in name order, then compare every exact row again, lab or not: a record saved after the preview, or
+/// while the batch waited for a turn, can make a row ambiguous.
 async fn recheck_exact(conn: &mut PgConnection, perm: &Permission, doc: &Doc, entries: &[Entry]) -> R<()> {
-    let exact: Vec<(&Entry, &Lab)> = entries
+    let exact: Vec<(&Entry, RecordKind)> = entries
         .iter()
         .filter(|entry| entry.outcome == Outcome::Exact)
-        .filter_map(|entry| Some((entry, entry.lab.as_ref()?)))
+        .filter_map(|entry| Some((entry, entry.kind?)))
         .collect();
-    let groups: BTreeSet<&str> = exact.iter().map(|(_, lab)| lab.alias_group.as_str()).collect();
+    let groups: BTreeSet<&str> = exact
+        .iter()
+        .filter_map(|(entry, _)| Some(entry.lab.as_ref()?.alias_group.as_str()))
+        .collect();
     for group in groups {
         ownhealth_core::dedup::lock_manual_entry(&mut *conn, perm.profile.id, group).await?;
     }
     let inputs: Vec<_> = exact
         .iter()
-        .map(|(entry, lab)| ComparisonInput {
-            kind: RecordKind::Observation,
-            lab: Some(lab),
+        .map(|(entry, kind)| ComparisonInput {
+            kind: *kind,
+            lab: entry.lab.as_ref(),
             provider: entry
                 .source_page
                 .as_ref()
                 .map_or(doc.row["provider_name"].as_str(), |page| page.provider_name.as_deref()),
-            fields: None,
+            fields: entry.fields.as_ref(),
             record_id: entry.record_id,
             source: None,
         })
