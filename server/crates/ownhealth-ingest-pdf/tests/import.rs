@@ -764,6 +764,44 @@ async fn a_timed_report_keeps_its_collection_time() -> R {
     Ok(())
 }
 
+/// A printed 00:00 is a collection time like any other.
+#[tokio::test]
+async fn a_printed_midnight_is_a_collection_time() -> R {
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let a = e
+        .store_pdf(&mut c, &labnorte("LN-M1", "14/09/2026 00:00", &[GLUCOSE]), "a.pdf")
+        .await?;
+    let s = import_pdf(&mut c, &e.blobs, a, false).await?;
+    assert_eq!(s.accepted, 1, "{}", s.to_value());
+    let stored = obs(&mut c, a).await?;
+    assert_eq!(stored[0]["effective_precision"], "exact", "{stored:?}");
+    Ok(())
+}
+
+/// A report with no collection date states no timing, even after a person accepts its row with the
+/// fallback date.
+#[tokio::test]
+async fn no_collection_date_states_no_timing() -> R {
+    fake_normalizer();
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let b = e
+        .store_pdf(&mut c, &labnorte("LN-U1", "pendiente", &[GLUCOSE]), "b.pdf")
+        .await?;
+    let s = import_pdf(&mut c, &e.blobs, b, false).await?;
+    assert_eq!(s.accepted, 0, "{}", s.to_value());
+    let held = items(&mut c, b, Some("candidate_row")).await?;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0]["payload"]["effective_precision"].is_null(), "{held:?}");
+    accept(&mut c, uuid(&held[0]["id"]), e.fam.user("alex"), None).await?;
+    let stored = obs(&mut c, b).await?;
+    assert_eq!(stored[0]["effective_precision"], "unspecified", "{stored:?}");
+    assert!(stored[0]["effective_date"].is_null(), "{stored:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_same_fact_again_is_linked_and_a_date_only_one_goes_to_review() -> R {
     fake_normalizer();

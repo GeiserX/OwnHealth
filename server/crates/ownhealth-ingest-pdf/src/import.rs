@@ -436,12 +436,13 @@ async fn import_locked(
     let (effective_at, date_check) = effective_at(&ext, &profile);
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
-    // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart
-    let time_known = ext.cls.collected_at.is_some_and(|t| t.time() != chrono::NaiveTime::MIN);
-    let effective_precision = if time_known {
-        ownhealth_core::observations::EffectivePrecision::Exact
-    } else {
-        ownhealth_core::observations::EffectivePrecision::Date
+    // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart.
+    // A printed 00:00 is a time. With no collection date the fallback date states no timing.
+    let time_known = ext.cls.collected_at.is_some() && ext.cls.collected_clock;
+    let effective_precision = match ext.cls.collected_at {
+        None => ownhealth_core::observations::EffectivePrecision::Unspecified,
+        Some(_) if time_known => ownhealth_core::observations::EffectivePrecision::Exact,
+        Some(_) => ownhealth_core::observations::EffectivePrecision::Date,
     };
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
