@@ -1,8 +1,10 @@
 //! Grounding for `propose` (ingestion.md 7.2, ROADMAP v0.2): a proposed value counts only where the
-//! agent says it is. The line must show the analyte's name words before the value,
+//! agent says it is. The analyte's own cell must show its name words before the value,
 //! and, when the agent gives a `bbox`, also inside that box (`ownhealth_ocr::grounding`). A box never
 //! replaces the name: the same number printed under another analyte grounds nothing, however large
-//! the box, and neither does the right row outside the claimed box.
+//! the box, and neither does the right row outside the claimed box. A cell runs from a name to the
+//! next name printed after a value (`Glucosa <0,5 mg/dL Creatinina 0,5 mg/dL` holds two), so nothing
+//! in a neighbour's cell names or grounds.
 
 use ownhealth_ingest_pdf::Word;
 use ownhealth_ingest_pdf::classify::fold;
@@ -33,9 +35,9 @@ pub fn ground_row(
         .map(|l| l.bbox)
 }
 
-/// Locating a number is not verifying a result: this finds where `value` is printed on a line that
-/// names the analyte (inside `near` when a box is claimed), then checks that the row there reads as
-/// proposed. Every word of the proposed name is on the line before the value, the comparator is the
+/// Locating a number is not verifying a result: this finds where `value` is printed in a cell that
+/// names the analyte (inside `near` when a box is claimed), then checks that the cell reads as
+/// proposed. Every word of the proposed name is in the cell before the value, the comparator is the
 /// same, and a unit printed beside the value is the proposed one. The best location wins: one that
 /// reads as proposed, then the one sharing the most name words.
 pub fn locate_row(
@@ -49,8 +51,9 @@ pub fn locate_row(
     let named = |w: &&Word| w.hidden.is_none() && tokens(&w.text).iter().any(|t| want.contains(t));
     let mut best: Option<(Located, usize)> = None;
     for anchor in words.iter().filter(named) {
-        // the rest of the anchor's line, to its right
-        let mut rest = [anchor.bbox[2], anchor.bbox[1], f64::INFINITY, anchor.bbox[3]];
+        // the rest of the anchor's cell, to its right
+        let cell = cell(words, anchor);
+        let mut rest = [anchor.bbox[2], anchor.bbox[1], cell[1], anchor.bbox[3]];
         if let Some(b) = near {
             // and inside the claimed box (`ground` pads it, so a box a little off still counts)
             rest = [
@@ -60,13 +63,13 @@ pub fn locate_row(
                 rest[3].min(b[3]),
             ];
         }
-        // every place the value is printed there: a first one that reads otherwise (`<0,5` before
-        // `0,5`) must not hide a later one that reads as proposed
+        // every place the value is printed in the cell: a first one that reads otherwise (`<0,5`
+        // before `0,5`) must not hide a later one that reads as proposed
         for hit in occurrences(words, value, unit, Some(rest)) {
             let names: Vec<&Word> = words
                 .iter()
                 .filter(named)
-                .filter(|w| same_line(&w.bbox, &hit) && w.bbox[2] <= hit[0])
+                .filter(|w| same_line(&w.bbox, &hit) && w.bbox[0] >= cell[0] && w.bbox[2] <= hit[0])
                 .collect();
             let mut seen: Vec<String> = names
                 .iter()
@@ -78,7 +81,7 @@ pub fn locate_row(
             let mismatch = if seen.len() < unique(&want) {
                 Some("name")
             } else {
-                reads_as_proposed(words, &hit, value, unit)
+                reads_as_proposed(words, cell, &hit, value, unit)
             };
             let b = names.iter().fold(hit, |b, w| {
                 [
@@ -97,6 +100,39 @@ pub fn locate_row(
     best.map(|(l, _)| l)
 }
 
+/// The left and right edge of the cell that holds `anchor` on its line. A row can print several
+/// analytes; a new cell starts at a label word printed after a value of the current one. A label word
+/// starts with a letter and reads as no unit, flag or range (`Creatinina`, `HbA1c`); a value starts
+/// with a digit or reads as a range or bound (`92`, `<0,5`, `92H`).
+fn cell(words: &[Word], anchor: &Word) -> [f64; 2] {
+    let mut line: Vec<&Word> = words
+        .iter()
+        .filter(|w| w.hidden.is_none() && same_line(&w.bbox, &anchor.bbox))
+        .collect();
+    line.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+    let read: Vec<Printed<'_>> = line.iter().map(|w| classify(w.text.trim())).collect();
+    let mut edges = [f64::NEG_INFINITY, f64::INFINITY];
+    let (mut labelled, mut valued) = (false, false);
+    for (i, w) in line.iter().enumerate() {
+        let text = w.text.trim();
+        // other text joined to a unit by a slash (`x10^3 / µL`) is that unit, not a label
+        let label = text.starts_with(char::is_alphabetic)
+            && matches!(read[i], Printed::Other(_))
+            && !matches!(read.get(i + 1), Some(Printed::Unit(u)) if u.starts_with('/'));
+        if label && valued {
+            if w.bbox[0] > anchor.bbox[0] {
+                edges[1] = w.bbox[0];
+                break;
+            }
+            edges[0] = w.bbox[0];
+            valued = false;
+        }
+        labelled |= label;
+        valued |= labelled && (read[i] == Printed::Range || text.starts_with(|c: char| c.is_ascii_digit()));
+    }
+    edges
+}
+
 fn unique(tokens: &[String]) -> usize {
     let mut t = tokens.to_vec();
     t.sort();
@@ -112,11 +148,19 @@ fn comparator(text: &str) -> Option<&'static str> {
     ownhealth_core::titre::normalize_comparator(&t[..end])
 }
 
-/// Whether the words at `hit` read as `value` and `unit`: None when they do, else what differs.
-fn reads_as_proposed(words: &[Word], hit: &[f64; 4], value: &str, unit: Option<&str>) -> Option<&'static str> {
+/// Whether the words at `hit` read as `value` and `unit`: None when they do, else what differs. Only
+/// the words of `cell` are read.
+fn reads_as_proposed(
+    words: &[Word],
+    cell: [f64; 2],
+    hit: &[f64; 4],
+    value: &str,
+    unit: Option<&str>,
+) -> Option<&'static str> {
     let mut line: Vec<&Word> = words
         .iter()
         .filter(|w| w.hidden.is_none() && same_line(&w.bbox, hit))
+        .filter(|w| w.bbox[0] >= cell[0] && w.bbox[0] < cell[1])
         .collect();
     line.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
     let first = line.iter().position(|w| w.bbox[0] >= hit[0] - 0.01)?;
@@ -548,6 +592,55 @@ mod tests {
         // no place reads as proposed: the mismatch is kept, with a place to compare
         let other = locate_row(&twice, "Glucosa", "0.5", Some("mmol/L"), None).expect("located");
         assert!(other.mismatch.is_some(), "{other:?}");
+    }
+
+    #[test]
+    fn another_analyte_on_the_line_neither_grounds_nor_names() {
+        let two = line(
+            &[
+                ("Glucosa", 56.0, 100.0),
+                ("<0,5", 300.0, 318.0),
+                ("mg/dL", 322.0, 352.0),
+                ("Creatinina", 360.0, 410.0),
+                ("0,5", 420.0, 435.0),
+                ("mg/dL", 440.0, 470.0),
+            ],
+            150.0,
+        );
+        // Glucosa's cell prints <0,5: Creatinina's 0,5 never stands in for it
+        let at = locate_row(&two, "Glucosa", "0.5", Some("mg/dL"), None).expect("printed <0,5");
+        assert_eq!(at.mismatch, Some("comparator"));
+        assert_eq!(at.bbox[2], 352.0, "the place stays in Glucosa's cell");
+        assert!(ground_row(&two, "Creatinina", "0.5", Some("mg/dL"), None).is_some());
+        // a name word in the previous cell does not complete this cell's name
+        let lipids = line(
+            &[
+                ("LDL", 56.0, 80.0),
+                ("120", 200.0, 215.0),
+                ("mg/dL", 220.0, 250.0),
+                ("HDL", 260.0, 284.0),
+                ("cholesterol", 288.0, 340.0),
+                ("50", 400.0, 412.0),
+                ("mg/dL", 420.0, 450.0),
+            ],
+            150.0,
+        );
+        let at = locate_row(&lipids, "LDL cholesterol", "50", Some("mg/dL"), None).expect("printed 50");
+        assert_eq!(at.mismatch, Some("name"));
+        assert!(ground_row(&lipids, "HDL cholesterol", "50", Some("mg/dL"), None).is_some());
+        // name words that carry digits, and a slash unit, stay in one cell
+        let a1c = line(
+            &[
+                ("Hb", 56.0, 70.0),
+                ("A1c", 74.0, 90.0),
+                ("5,6", 300.0, 315.0),
+                ("x10^3", 320.0, 345.0),
+                ("/", 348.0, 352.0),
+                ("µL", 355.0, 365.0),
+            ],
+            150.0,
+        );
+        assert!(ground_row(&a1c, "Hb A1c", "5.6", Some("10*3/uL"), None).is_some());
     }
 
     #[test]
