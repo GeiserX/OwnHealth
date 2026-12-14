@@ -1927,3 +1927,44 @@ async fn batch_approval_rechecks_an_exact_match_after_waiting_for_a_manual_entry
     assert_eq!(app.count("select count(*) from observation_link").await?, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn archive_mode_refuses_to_read_a_removed_fhir_file_again() -> R {
+    use ownhealth_core::jobs::{JobContext, run_one};
+    ownhealth_ingest_structured::register();
+    let app = app().await?;
+    let fhir: &[u8] = include_bytes!("../../../../fixtures/fhir/ips-alex.json");
+    let files = [("synthetic.json", fhir)];
+    let form = [("profile", "alex"), ("archive", "true")];
+    let upload = || app.upload("alex", &form, &files);
+    let (status, result) = upload().await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let ctx = JobContext::new(app.rt.pool.clone(), app.rt.settings.clone(), app.rt.blobs.clone());
+    run_one(&ctx, "core", Some(&["import.fhir_bundle".into()]))
+        .await?
+        .context("archive FHIR job")?;
+    let doc: Uuid = sqlx::query_scalar("select id from document")
+        .fetch_one(&app.rt.pool)
+        .await?;
+    let (status, response) = app
+        .post(
+            "alex",
+            &format!("/documents/{doc}/retract"),
+            Some(json!({"reason":"synthetic test"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (status, result) = upload().await?;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{result}");
+    assert_eq!(
+        result["detail"]["message"],
+        ownhealth_core::documents::ARCHIVE_REMOVED_FHIR,
+        "{result}"
+    );
+    assert_eq!(
+        app.count("select count(*) from job where kind = 'import.fhir_bundle'")
+            .await?,
+        1
+    );
+    Ok(())
+}

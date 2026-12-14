@@ -353,6 +353,8 @@ pub const ARCHIVE_INVALID_SIDECAR: &str = "Archive JSONL files need a valid form
 pub const ARCHIVE_UNSUPPORTED_FILE: &str =
     "Clinical archive accepts PDF, image, FHIR, C-CDA, JSONL, text, Markdown and HTML files.";
 pub const ARCHIVE_FILE_UNAVAILABLE: &str = "An archive file is unavailable on this profile.";
+pub const ARCHIVE_REMOVED_FHIR: &str =
+    "This FHIR file was removed from Documents. Clinical archive mode cannot restore it.";
 
 /// Check a spooled upload with the same rules dispatch applies to the stored blob, so a file that
 /// dispatch refuses is refused before its blob is published. Ordinary uploads only need the check
@@ -1028,17 +1030,21 @@ pub async fn dispatch_archive_upload(
             "Clinical archive intake needs read:records and read:sensitive.",
         ));
     }
-    for file in files {
-        let existing: Option<Uuid> =
-            sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')")
+    for (file, kind) in files.iter().zip(kinds) {
+        let existing: Option<(Uuid, String)> =
+            sqlx::query_as("select id, status from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')")
                 .bind(permission.profile.id)
                 .bind(&file.sha256)
                 .fetch_optional(&mut *conn)
                 .await?;
-        if let Some(id) = existing
-            && !file_opens(conn, permission, id).await?
-        {
-            return Err(Error::Upload(ARCHIVE_FILE_UNAVAILABLE.into()));
+        if let Some((id, status)) = existing {
+            if !file_opens(conn, permission, id).await? {
+                return Err(Error::Upload(ARCHIVE_FILE_UNAVAILABLE.into()));
+            }
+            // A reviewed FHIR job never restores a removed document, so its readings would stay out.
+            if status == "retracted" && matches!(*kind, "fhir_json" | "fhir_ndjson") {
+                return Err(Error::Upload(ARCHIVE_REMOVED_FHIR.into()));
+            }
         }
     }
     let kinds: Vec<(&StoredFile, UploadKind)> = files.iter().zip(kinds.iter().copied()).collect();
