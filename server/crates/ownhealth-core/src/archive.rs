@@ -230,8 +230,13 @@ fn valid_time_field(key: &str, value: &Value) -> bool {
     if value.is_null() {
         true
     } else if DATE_FIELDS.contains(&key) {
-        text.and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok())
-            .is_some_and(storable)
+        // Chrono also reads `2026-9-4`, which the saved `2026-09-04` never equals as text.
+        text.and_then(|text| {
+            NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .ok()
+                .filter(|date| date.format("%Y-%m-%d").to_string() == text)
+        })
+        .is_some_and(storable)
     } else if TIMESTAMP_FIELDS.contains(&key) {
         text.and_then(|text| DateTime::parse_from_rfc3339(text).ok())
             .is_some_and(|at| storable(at.date_naive()) && storable(at.to_utc().date_naive()))
@@ -1468,6 +1473,8 @@ mod tests {
             serde_json::json!(20_260_914),
             serde_json::json!("14/09/2026"),
             serde_json::json!("0000-09-14"),
+            serde_json::json!("2026-9-4"),
+            serde_json::json!("2026-09-4"),
         ] {
             assert_eq!(
                 row(serde_json::json!({"text": "Dermatitis", "onset": onset})),
