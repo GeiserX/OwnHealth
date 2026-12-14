@@ -721,6 +721,40 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         )
         .await?,
     );
+    // a daily CSV whose provider the policy withholds from agents, its rows naming the household,
+    // a lab and a day: the refusal says why, never which provider or what the rows held
+    let csv: &[u8] = concat!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+        "2026-09-14,steps,sum,8000,count,Alex Rivera LabNorte,oura,steps,1,null,Europe/Madrid,day,1,24,false\n",
+    )
+    .as_bytes();
+    let (tcl, talex) = transfer_client(w).await?;
+    let begun = tcl
+        .call_tool(
+            "begin_import",
+            json!({"profile": talex, "request_id": Uuid::new_v4(), "purpose": "wearable_derived_import",
+                   "format": "wearable_daily_csv", "filename": "Alex Rivera LabNorte 2026-09-14.csv",
+                   "bytes": csv.len(), "sha256": hex::encode(Sha256::digest(csv))}),
+        )
+        .await?
+        .ok();
+    let id = begun["data"]["transfer_id"].clone();
+    tcl.call_tool(
+        "append_import_chunk",
+        json!({"profile": talex, "transfer_id": id, "request_id": Uuid::new_v4(), "offset": 0,
+               "bytes_base64": STANDARD.encode(csv)}),
+    )
+    .await?
+    .ok();
+    let withheld = tcl
+        .call_tool(
+            "submit_import",
+            json!({"profile": talex, "transfer_id": id, "request_id": Uuid::new_v4()}),
+        )
+        .await?;
+    assert_eq!(withheld.err()["code"], "vendor_terms", "{}", withheld.raw);
+    assert!(!withheld.raw.to_string().contains("oura"), "{}", withheld.raw);
+    expect_error("transfer withheld provider", withheld);
     let (tcl, talex) = transfer_client(w).await?;
     for _ in 0..4 {
         staged(&tcl, &talex, PDF, PDF, false).await?;
