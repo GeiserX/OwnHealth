@@ -8,8 +8,9 @@
 //!
 //! Dates are `yyyy-MM-dd HH:mm:ss Z`; the offset is kept. Metrics we do not chart yet (workouts,
 //! nutrition, symptoms, ...) are skipped and logged by name only. Points of a metric we do chart that
-//! cannot be read (a unit we do not know, a point without a value or date) or are dated more than a day
-//! ahead are reported as run problems, so the run reads `partial` in the Runs panel.
+//! cannot be read (a unit we do not know for that metric, a point without a value or date, a value no
+//! body or device could produce) or are dated more than a day ahead are reported as run problems, so
+//! the run reads `partial` in the Runs panel.
 //!
 //! Push bodies are kept for `PUSH_KEEP_DAYS` days, then removed: every push re-sends the last day or
 //! more, so the bodies differ every time and content addressing never shares them, and at 96 pushes a
@@ -49,17 +50,49 @@ pub const PUSH_KEEP_DAYS: i64 = 30;
 /// Old push bodies removed per push at most, so the first push after an upgrade stays short.
 const PRUNE_BATCH: i64 = 500;
 
-/// HAE metric name -> (our metric, the field holding the value, [(unit as sent, factor)]). An empty
-/// unit list takes any unit.
+/// HAE metric name -> (our metric, the field holding the value, [(unit as sent, factor)]). Units are
+/// compared without case or spaces ([`unit_key`]); an empty unit is the app's default unit for the
+/// metric (older versions leave it out). A unit not in the list skips the point as `unit:<name>`.
 type Spec = (&'static str, &'static str, &'static [(&'static str, f64)]);
 
+const PER_MIN: &[(&str, f64)] = &[
+    ("", 1.0),
+    ("count/min", 1.0),
+    ("bpm", 1.0),
+    ("/min", 1.0),
+    ("beats/min", 1.0),
+];
+
 const SIMPLE: [(&str, Spec); 9] = [
-    ("step_count", ("steps", "qty", &[])),
-    ("heart_rate", ("hr", "Avg", &[])),
-    ("resting_heart_rate", ("hr_resting", "qty", &[])),
+    (
+        "step_count",
+        ("steps", "qty", &[("", 1.0), ("count", 1.0), ("steps", 1.0)]),
+    ),
+    ("heart_rate", ("hr", "Avg", PER_MIN)),
+    ("resting_heart_rate", ("hr_resting", "qty", PER_MIN)),
     ("heart_rate_variability", ("hrv_sdnn", "qty", &[("ms", 1.0)])),
-    ("vo2_max", ("vo2max", "qty", &[])),
-    ("respiratory_rate", ("resp_rate", "qty", &[])),
+    (
+        "vo2_max",
+        (
+            "vo2max",
+            "qty",
+            &[
+                ("", 1.0),
+                ("ml/(kg·min)", 1.0),
+                ("ml/kg/min", 1.0),
+                ("ml/kg·min", 1.0),
+                ("ml/min·kg", 1.0),
+            ],
+        ),
+    ),
+    (
+        "respiratory_rate",
+        (
+            "resp_rate",
+            "qty",
+            &[("", 1.0), ("count/min", 1.0), ("breaths/min", 1.0), ("/min", 1.0)],
+        ),
+    ),
     (
         "weight_body_mass",
         (
@@ -73,7 +106,7 @@ const SIMPLE: [(&str, Spec); 9] = [
         (
             "active_energy",
             "qty",
-            &[("kcal", 1.0), ("Cal", 1.0), ("kJ", 1.0 / 4.184)],
+            &[("kcal", 1.0), ("cal", 1.0), ("kj", 1.0 / 4.184)],
         ),
     ),
     (
@@ -81,6 +114,27 @@ const SIMPLE: [(&str, Spec); 9] = [
         ("distance", "qty", &[("km", 1.0), ("mi", 1.609344), ("m", 0.001)]),
     ),
 ];
+
+/// Blood pressure units: mmHg as the app sends it, kPa converted.
+const PRESSURE: &[(&str, f64)] = &[("", 1.0), ("mmhg", 1.0), ("mm[hg]", 1.0), ("kpa", 7.500_615_75)];
+/// Oxygen saturation: percent. A value of 1 or less under `%` or without a unit is the fraction older
+/// app versions send (0.97 for 97 %): no living reading is 1 % or less.
+const SATURATION: &[(&str, f64)] = &[("", 1.0), ("%", 1.0), ("percent", 1.0)];
+
+/// A unit as sent, compared without case or spaces: `count/min`, `Count/Min` and `count / min` are one.
+fn unit_key(units: &str) -> String {
+    units
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// The factor that turns `units` into the registry unit, if `table` takes it.
+fn factor(table: &[(&str, f64)], units: &str) -> Option<f64> {
+    let key = unit_key(units);
+    table.iter().find(|u| unit_key(u.0) == key).map(|u| u.1)
+}
 
 /// Metrics the app sends one bucket per local day for.
 const DAY_METRICS: [&str; 1] = ["hr_resting"];
@@ -106,7 +160,8 @@ pub struct Point {
 }
 
 /// What a push held: mapped points, and what was skipped by reason (`metric:<name>`, `unit:<name>`,
-/// `bad_point:<name>`, `bad_time`). `lossy` names our metrics that lost a point of this push: their
+/// `bad_point:<name>`, `invalid:<name>` for a value nothing could measure, `bad_time`). `lossy` names
+/// our metrics that lost a point of this push: their
 /// stored samples are never retired on this push's word (`import_push`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Parsed {
@@ -118,10 +173,20 @@ pub struct Parsed {
 }
 
 impl Parsed {
-    fn add(&mut self, mut point: Point, latest: DateTime<Utc>) {
+    /// Add a point of HAE metric `name`: a point dated ahead is `bad_time`, a value nothing could
+    /// measure (`wearables::plausible`) is `invalid:<name>`; both are run problems. Either way the
+    /// point is lost: its metric is lossy, so a value that was refused never retires the reading it
+    /// would have revised.
+    fn add(&mut self, name: &str, mut point: Point, latest: DateTime<Utc>) {
         point.due = point.t_end.map_or(point.t, |end| end.max(point.t));
         if point.due > latest {
             bump(&mut self.skipped, "bad_time".into());
+            self.lossy.insert(point.metric);
+            self.lost += 1;
+            return;
+        }
+        if !ownhealth_ingest_structured::wearables::plausible(point.metric, point.v) {
+            bump(&mut self.skipped, format!("invalid:{name}"));
             self.lossy.insert(point.metric);
             self.lost += 1;
             return;
@@ -157,10 +222,10 @@ fn time(item: &Value, key: &str) -> Option<(DateTime<Utc>, i16)> {
 /// A time a point may leave out (its end): None when it is not sent, Err when it is sent and does not
 /// read. A point whose end does not read is lost, never kept as a point without its end: a reading
 /// placed at the wrong length would retire stored readings it does not replace.
-fn optional_time(item: &Value, keys: &[&str]) -> std::result::Result<Option<DateTime<Utc>>, ()> {
+fn optional_time(item: &Value, keys: &[&str]) -> std::result::Result<Option<(DateTime<Utc>, i16)>, ()> {
     match keys.iter().find_map(|key| item.get(*key).filter(|v| !v.is_null())) {
         None => Ok(None),
-        Some(v) => v.as_str().and_then(parse_time).map(|t| Some(t.0)).ok_or(()),
+        Some(v) => v.as_str().and_then(parse_time).map(Some).ok_or(()),
     }
 }
 
@@ -217,6 +282,10 @@ fn sleep_hours_per(units: &str) -> Option<f64> {
 /// length. Awake and a night of no sleep at all read, and bring nothing. A point of the row whose end
 /// or time in bed is sent and does not read is lost alone: its metric is lossy, the row's other point
 /// stays.
+///
+/// A night counts on the local day it ends (the rollup dates sleep on waking, by the sample's offset),
+/// so the point keeps the offset of its end when the end has one: a night from 20:00 +00:00 to
+/// 00:30 +02:00 after a flight east is the next day's night. The start instant stays as sent.
 fn sleep(
     item: &Value,
     device: Option<String>,
@@ -224,24 +293,26 @@ fn sleep(
     latest: DateTime<Utc>,
     per_hour: Option<f64>,
 ) -> SleepRow {
-    let put = |out: &mut Parsed, metric, (t, tz): (DateTime<Utc>, i16), end: Option<DateTime<Utc>>, hours: f64| {
-        if !(hours > 0.0 && hours < 24.0) {
-            return false;
-        }
-        out.add(
-            Point {
-                device: device.clone(),
-                metric,
-                t,
-                t_end: end,
-                v: hours * 60.0,
-                tz,
-                due: t,
-            },
-            latest,
-        );
-        true
-    };
+    let put =
+        |out: &mut Parsed, metric, (t, tz): (DateTime<Utc>, i16), end: Option<(DateTime<Utc>, i16)>, hours: f64| {
+            if !(hours > 0.0 && hours < 24.0) {
+                return false;
+            }
+            out.add(
+                "sleep_analysis",
+                Point {
+                    device: device.clone(),
+                    metric,
+                    t,
+                    t_end: end.map(|e| e.0),
+                    v: hours * 60.0,
+                    tz: end.map_or(tz, |e| e.1),
+                    due: t,
+                },
+                latest,
+            );
+            true
+        };
     if let Some(start) = time(item, "sleepStart") {
         let Some(per_hour) = per_hour else {
             return SleepRow::Unit;
@@ -285,7 +356,7 @@ fn sleep(
         return SleepRow::Bad;
     };
     let hours = match (end, per_hour) {
-        (Some(e), _) if e > start.0 => (e - start.0).num_seconds() as f64 / 3600.0,
+        (Some(e), _) if e.0 > start.0 => (e.0 - start.0).num_seconds() as f64 / 3600.0,
         (_, Some(per_hour)) => num(item, "qty").unwrap_or(0.0) * per_hour,
         (_, None) => return SleepRow::Unit,
     };
@@ -346,6 +417,14 @@ pub fn parse_at(body: &[u8], now: DateTime<Utc>) -> Result<Parsed> {
             continue;
         }
         let sleep_per_hour = sleep_hours_per(units);
+        // one unit for every item of the metric: read once, not once per item (the unit string is the
+        // sender's, so its length is not bounded by the points it serves)
+        let table = match name {
+            "blood_pressure" => PRESSURE,
+            "blood_oxygen_saturation" => SATURATION,
+            _ => SIMPLE.iter().find(|s| s.0 == name).map_or(&[][..], |s| (s.1).2),
+        };
+        let unit = factor(table, units);
         for item in items {
             let device = device_of(item.get("source").and_then(Value::as_str));
             if name == "sleep_analysis" {
@@ -360,9 +439,10 @@ pub fn parse_at(body: &[u8], now: DateTime<Utc>) -> Result<Parsed> {
                 lose(&mut out, name, format!("bad_point:{name}"));
                 continue;
             };
-            let t_end = t_end.filter(|e| *e > t);
+            let t_end = t_end.map(|e| e.0).filter(|e| *e > t);
             let mut point = |metric: &'static str, v: f64| {
                 out.add(
+                    name,
                     Point {
                         device: device.clone(),
                         metric,
@@ -375,11 +455,15 @@ pub fn parse_at(body: &[u8], now: DateTime<Utc>) -> Result<Parsed> {
                     latest,
                 );
             };
+            let Some(f) = unit else {
+                lose(&mut out, name, format!("unit:{name}"));
+                continue;
+            };
             if name == "blood_pressure" {
                 match (num(item, "systolic"), num(item, "diastolic")) {
                     (Some(s), Some(d)) => {
-                        point("bp_systolic", s);
-                        point("bp_diastolic", d);
+                        point("bp_systolic", s * f);
+                        point("bp_diastolic", d * f);
                     }
                     _ => lose(&mut out, name, format!("bad_point:{name}")),
                 }
@@ -387,26 +471,18 @@ pub fn parse_at(body: &[u8], now: DateTime<Utc>) -> Result<Parsed> {
             }
             if name == "blood_oxygen_saturation" {
                 match num(item, "qty") {
-                    // Apple stores a fraction; the app sends percent, older versions the fraction
-                    Some(q) => point("spo2", if q <= 1.0 { q * 100.0 } else { q }),
+                    // the fraction older app versions send; a percent otherwise
+                    Some(q) if q > 0.0 && q <= 1.0 => point("spo2", q * 100.0),
+                    Some(q) => point("spo2", q),
                     None => lose(&mut out, name, format!("bad_point:{name}")),
                 }
                 continue;
             }
-            let Some((_, (metric, field, unit_table))) = SIMPLE.iter().find(|s| s.0 == name) else {
-                continue;
-            };
-            let factor = if unit_table.is_empty() {
-                Some(1.0)
-            } else {
-                unit_table.iter().find(|u| u.0 == units).map(|u| u.1)
-            };
-            let Some(factor) = factor else {
-                lose(&mut out, name, format!("unit:{name}"));
+            let Some((_, (metric, field, _))) = SIMPLE.iter().find(|s| s.0 == name) else {
                 continue;
             };
             match num(item, field).or_else(|| num(item, "qty")) {
-                Some(q) => point(metric, q * factor),
+                Some(q) => point(metric, q * f),
                 None => lose(&mut out, name, format!("bad_point:{name}")),
             }
         }
@@ -516,7 +592,7 @@ async fn import_push_in(
                 code: "points_ahead".into(),
                 message: format!("{count} points dated more than a day ahead"),
             });
-        } else if key.starts_with("unit:") || key.starts_with("bad_point:") {
+        } else if key.starts_with("unit:") || key.starts_with("bad_point:") || key.starts_with("invalid:") {
             problems.push(RunProblem {
                 code: "points_skipped".into(),
                 message: format!("{key} x{count}"),
@@ -584,9 +660,9 @@ async fn import_push_in(
             revised = store::distinct(&candidates) - store::distinct(&write);
             if !write.is_empty() {
                 // a newer push may hold the same bucket by now: it keeps its value, and nothing retires
-                new = store::write(&mut *conn, profile_id, None, write, Conflict::Keep)
-                    .await?
-                    .new;
+                let w = store::write(&mut *conn, profile_id, None, write, Conflict::Keep).await?;
+                w.count_rejected(&mut skipped);
+                new = w.new;
             }
             if next > before {
                 seen_at(&mut *conn, source.id, &item, next).await?;
@@ -610,6 +686,7 @@ async fn import_push_in(
         store::retire_superseded(&mut *conn, profile_id, wsid, &window, &mut touched).await?;
     }
     let w = store::insert(&mut *conn, profile_id, None, samples, Conflict::Refresh, &mut touched).await?;
+    w.count_rejected(&mut skipped);
     store::rebuild(&mut *conn, profile_id, touched).await?;
     Ok(RunOutcome {
         seen: n(w.seen + lost),
@@ -783,6 +860,30 @@ mod tests {
         assert_eq!(p.skipped.get("metric:dietary_energy"), Some(&1));
         assert_eq!(p.skipped.get("bad_point:step_count"), Some(&1));
         assert_eq!(p.skipped.get("workouts:all"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn one_unit_serves_every_item_of_its_metric_and_each_item_is_still_judged() -> Result<()> {
+        // the unit is read once per metric (not once per item): a padded, mixed-case unit converts every
+        // item, a bad date is still a bad point, and an unknown unit skips each dated item by name
+        let padded = format!("{}Count / MIN", " ".repeat(64));
+        let body = json!({"data": {"metrics": [
+            {"name": "resting_heart_rate", "units": padded, "data": [
+                {"date": "2026-11-02 07:00:00 +0100", "qty": 52},
+                {"date": "not a date", "qty": 53},
+                {"date": "2026-11-03 07:00:00 +0100", "qty": 54}]},
+            {"name": "weight_body_mass", "units": "stone", "data": [
+                {"date": "2026-11-02 07:00:00 +0100", "qty": 11},
+                {"date": "not a date", "qty": 12},
+                {"date": "2026-11-03 07:00:00 +0100", "qty": 13}]}
+        ]}});
+        let p = parse(&serde_json::to_vec(&body)?)?;
+        let values: Vec<(&str, f64)> = p.points.iter().map(|x| (x.metric, x.v)).collect();
+        assert_eq!(values, [("hr_resting", 52.0), ("hr_resting", 54.0)]);
+        assert_eq!(p.skipped.get("bad_point:resting_heart_rate"), Some(&1));
+        assert_eq!(p.skipped.get("bad_point:weight_body_mass"), Some(&1));
+        assert_eq!(p.skipped.get("unit:weight_body_mass"), Some(&2));
         Ok(())
     }
 

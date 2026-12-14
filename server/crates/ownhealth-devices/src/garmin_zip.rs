@@ -154,7 +154,13 @@ pub(crate) struct Report {
     readings: Vec<Readings>,
     /// Rows of a read file whose time could not be read or placed (Fitbit Takeout).
     pub(crate) rows_left_out: usize,
+    /// Rows of a read file whose value no body or device could produce (Fitbit Takeout): reported as
+    /// [`store::INVALID_VALUE`] in the import summary.
+    pub(crate) values_rejected: i64,
 }
+
+/// The key of [`Report::values_rejected`] in an archive's details, which an import again reads back.
+pub(crate) const VALUES_REJECTED: &str = "values_rejected";
 
 impl Report {
     /// The details of an archive whose files hold rows of readings (Fitbit Takeout).
@@ -163,6 +169,7 @@ impl Report {
             "files_imported": self.files_imported,
             "not_imported": self.not_imported,
             "rows_left_out": self.rows_left_out,
+            "values_rejected": self.values_rejected,
         });
         self.count_unlisted(&mut details);
         details
@@ -989,12 +996,18 @@ async fn write(
     .bind(export.flag)
     .execute(&mut *conn)
     .await?;
+    // values the archive's own parser rejected (Fitbit Takeout) count with those the store rejected
+    written.reject(details[VALUES_REJECTED].as_i64().unwrap_or_default());
     summary.accepted = written.new;
     // a day a newer export holds at another instant is one this export already has
     let duplicate = written.duplicate() + settled;
-    summary.skipped = duplicate + collisions;
+    summary.skipped = duplicate + written.rejected + collisions;
     if duplicate > 0 {
         summary.reasons.insert("duplicate".into(), duplicate);
+    }
+    if written.rejected > 0 {
+        // a value no body or device could produce: counted, never stored
+        summary.reasons.insert(store::INVALID_VALUE.into(), written.rejected);
     }
     if collisions > 0 {
         // another local day already holds this instant: the key cannot hold both days

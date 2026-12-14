@@ -8,7 +8,8 @@
 //!   an hour that was still open at the previous push), so the value, the end and the UTC offset are
 //!   replaced when one of them differs;
 //! - `Adopt`: the newest file owns the samples it holds (Gadgetbridge exports are cumulative, so each
-//!   holds the previous ones): a stored sample moves to the new document and takes its value, and
+//!   holds the previous ones): a stored sample moves to the new document and takes its value and its
+//!   UTC offset when the file states one (an offset already stored stays when it does not), and
 //!   retracting an older export leaves what a newer one still holds.
 //! - `Newer`: account exports (Garmin, Fitbit, Strava) are snapshots, and a later one can correct a
 //!   day an earlier one held unfinished. The export with the later generation owns a key both hold:
@@ -103,22 +104,30 @@ fn local_day_sql(a: &str) -> String {
     format!("cast((({a}.t at time zone 'UTC') + make_interval(mins => coalesce({a}.tz, 0))) as date)")
 }
 
-/// The distinct samples of a batch, as `insert` counts them in `Written::seen`.
+/// The distinct samples of a batch, as `insert` counts them in `Written::seen` (a value
+/// `wearables::plausible` refuses is rejected, not seen).
 pub fn distinct(samples: &[Sample]) -> i64 {
     samples
         .iter()
-        .filter(|s| s.v.is_finite())
+        .filter(|s| wearables::plausible(s.metric, s.v))
         .map(|s| (s.metric, s.source, s.t))
         .collect::<BTreeSet<_>>()
         .len() as i64
 }
 
-/// What a write did. `seen` counts distinct samples after merging repeats inside the batch.
+/// The reason code of a value no body or device could produce, in import summaries and run outcomes.
+pub const INVALID_VALUE: &str = "invalid_value";
+
+/// What a write did. `seen` counts distinct samples after merging repeats inside the batch;
+/// `rejected` counts samples no body or device could produce (`wearables::plausible`), never stored.
+/// A parser that rejects values itself adds them to `rejected` too ([`Written::reject`]), so every
+/// impossible value reaches the summary through this one counter ([`Written::left_out`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Written {
     pub seen: i64,
     pub new: i64,
     pub refreshed: i64,
+    pub rejected: i64,
 }
 
 impl Written {
@@ -127,11 +136,33 @@ impl Written {
         self.seen - self.new
     }
 
+    /// Count `n` values the parser rejected before the write as rejected by it.
+    pub fn reject(&mut self, n: i64) {
+        self.rejected += n;
+    }
+
+    /// What the write left out, by reason, for an import summary: `duplicate` (already stored) and
+    /// [`INVALID_VALUE`], each only when there are any. Their sum is the summary's skip count.
+    pub fn left_out(&self) -> impl Iterator<Item = (&'static str, i64)> + use<> {
+        [("duplicate", self.duplicate()), (INVALID_VALUE, self.rejected)]
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+    }
+
+    /// Add the rejected values to a run's skipped counts, under [`INVALID_VALUE`] (a run counts its
+    /// duplicates apart).
+    pub fn count_rejected(&self, skipped: &mut BTreeMap<String, i64>) {
+        if self.rejected > 0 {
+            *skipped.entry(INVALID_VALUE.into()).or_default() += self.rejected;
+        }
+    }
+
     /// Add another batch's counts (`insert` per batch, then one `rebuild`).
     pub fn add(&mut self, o: Written) {
         self.seen += o.seen;
         self.new += o.new;
         self.refreshed += o.refreshed;
+        self.rejected += o.rejected;
     }
 }
 
@@ -208,11 +239,20 @@ pub struct Window {
 /// until the delivery's last reading, since the push covers one range for all its metrics. A push whose
 /// only reading is one bucket without its end says nothing of where that bucket ends, and its window
 /// ends just past its start. Metrics in `lossy` lost points of the delivery, so it does not hold all of
-/// their range and they get no window.
+/// their range and they get no window; so do metrics with a value `insert` rejects
+/// (`wearables::plausible`): a refused value never revises what is stored.
 pub fn windows(samples: &[Sample], lossy: &BTreeSet<&'static str>) -> Vec<Window> {
     let mut out: BTreeMap<&'static str, Window> = BTreeMap::new();
     let mut open: BTreeMap<&'static str, BTreeSet<DateTime<Utc>>> = BTreeMap::new();
-    for s in samples.iter().filter(|s| s.v.is_finite() && !lossy.contains(s.metric)) {
+    let refused: BTreeSet<&'static str> = samples
+        .iter()
+        .filter(|s| !wearables::plausible(s.metric, s.v))
+        .map(|s| s.metric)
+        .collect();
+    for s in samples
+        .iter()
+        .filter(|s| !lossy.contains(s.metric) && !refused.contains(s.metric))
+    {
         let end = s.t_end.filter(|e| *e > s.t);
         if end.is_none() {
             open.entry(s.metric).or_default().insert(s.t);
@@ -234,7 +274,7 @@ pub fn windows(samples: &[Sample], lossy: &BTreeSet<&'static str>) -> Vec<Window
     // the delivery's last reading, of any metric: lossy ones too, they were in the push's range
     let last_reading = samples
         .iter()
-        .filter(|s| s.v.is_finite())
+        .filter(|s| wearables::plausible(s.metric, s.v))
         .map(|s| s.t_end.filter(|e| *e > s.t).unwrap_or(s.t))
         .max();
     for (metric, starts) in &open {
@@ -292,7 +332,9 @@ pub async fn retire_superseded(
 ///   key cannot hold both, and it is never an update of the same day. Two such days inside the batch
 ///   are a collision too: the later day stays.
 ///
-/// An incoming total retires a stored one only when no other stored total leaves it out.
+/// An incoming total retires a stored one only when no other stored total leaves it out. A value
+/// `wearables::plausible` refuses takes no part: it is handed on untouched, for `insert` to count as
+/// rejected, and never retires, replaces or shadows a stored total.
 ///
 /// Returns the samples to insert and how many were left out as the same day or as a collision.
 pub async fn settle_local_days(
@@ -309,8 +351,10 @@ pub async fn settle_local_days(
         out.samples = samples;
         return Ok(out);
     };
+    let (samples, refused): (Vec<Sample>, Vec<Sample>) =
+        samples.into_iter().partition(|s| wearables::plausible(s.metric, s.v));
     let mut by_day: BTreeMap<(&'static str, chrono::NaiveDate), Sample> = BTreeMap::new();
-    for s in samples.into_iter().filter(|s| s.v.is_finite()) {
+    for s in samples {
         match by_day.entry((s.metric, local_day(s.t, s.tz))) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(s);
@@ -332,6 +376,7 @@ pub async fn settle_local_days(
     }
     let samples: Vec<Sample> = by_key.into_values().collect();
     if samples.is_empty() {
+        out.samples = refused;
         return Ok(out);
     }
     let metrics: Vec<&str> = samples.iter().map(|s| s.metric).collect();
@@ -417,6 +462,7 @@ pub async fn settle_local_days(
         .filter(|(i, _)| !dropped.contains(i))
         .map(|(_, s)| s)
         .collect();
+    out.samples.extend(refused);
     Ok(out)
 }
 
@@ -566,14 +612,20 @@ pub async fn insert(
     }
 
     let mut unique: BTreeMap<(&'static str, i16, DateTime<Utc>), Sample> = BTreeMap::new();
+    let mut rejected = 0;
     for s in samples {
-        if s.v.is_finite() {
+        // the one check every device writer passes: an impossible number (a negative count, an SpO2
+        // above 100 %, a value past a 4-byte real) is counted, never stored or averaged
+        if wearables::plausible(s.metric, s.v) {
             unique.insert((s.metric, s.source, s.t), s);
+        } else {
+            rejected += 1;
         }
     }
     let rows: Vec<Sample> = unique.into_values().collect();
     let mut out = Written {
         seen: rows.len() as i64,
+        rejected,
         ..Written::default()
     };
     let on_conflict = match conflict {
@@ -585,9 +637,11 @@ pub async fn insert(
              or wearable_sample.tz_offset_min is distinct from excluded.tz_offset_min"
             .to_string(),
         Conflict::Adopt => "on conflict (profile_id, metric, source_id, t) do update set \
-             document_id = excluded.document_id, v = excluded.v \
+             document_id = excluded.document_id, v = excluded.v, \
+             tz_offset_min = coalesce(excluded.tz_offset_min, wearable_sample.tz_offset_min) \
              where wearable_sample.document_id is distinct from excluded.document_id \
-             or wearable_sample.v is distinct from excluded.v"
+             or wearable_sample.v is distinct from excluded.v \
+             or wearable_sample.tz_offset_min is distinct from coalesce(excluded.tz_offset_min, wearable_sample.tz_offset_min)"
             .to_string(),
         Conflict::Newer { .. } => format!(
             "on conflict (profile_id, metric, source_id, t) do update set document_id = excluded.document_id, \

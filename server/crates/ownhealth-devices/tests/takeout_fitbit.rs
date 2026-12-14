@@ -4,7 +4,7 @@ mod common;
 
 use std::io::{Cursor, Write};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use common::{Env, R};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{StoredFile, dispatch_upload};
@@ -463,7 +463,6 @@ async fn files_that_bring_no_readings_are_listed_with_their_reason() -> R {
                 format!("{ged}/resting_heart_rate-2024-07-06.json"),
                 "no_readings".to_string()
             ),
-            (format!("{ged}/steps-2024-07-04.json"), "unsupported".to_string()),
             (
                 "Takeout/Fitbit/Heart Rate Variability/Daily Respiratory Rate Summary - 2024-07-(4).csv".to_string(),
                 "unsupported".to_string()
@@ -474,8 +473,74 @@ async fn files_that_bring_no_readings_are_listed_with_their_reason() -> R {
             ),
         ]
     );
-    assert_eq!(result["fitbit_takeout"]["files_imported"], 1);
-    assert_readings(&env, result, &[("hr", 72.0, "2024-07-04T08:10:00Z", 120)]).await
+    assert_eq!(result["fitbit_takeout"]["files_imported"], 2);
+    assert_readings(
+        &env,
+        result,
+        &[
+            ("hr", 72.0, "2024-07-04T08:10:00Z", 120),
+            ("steps", 12.0, "2024-07-04T08:10:00Z", 120),
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn interval_steps_are_kept_by_minute_and_count_once_on_their_local_day() -> R {
+    let env = Env::new().await?;
+    let zone = profile("Europe/Madrid");
+    // 21:50 and 22:10 UTC on 4 July are 23:50 on the 4th and 00:10 on the 5th in Madrid; a half step
+    // is not a count
+    let steps = r#"[{"dateTime":"07/04/24 21:50:00","value":"40"},{"dateTime":"07/04/24 22:10:00","value":"25"},
+        {"dateTime":"07/04/24 22:20:00","value":"2.5"}]"#;
+    let members = [
+        ("Takeout/Fitbit/Your Profile/Profile.csv", zone.as_str()),
+        ("Takeout/Fitbit/Global Export Data/steps-2024-07-04.json", steps),
+    ];
+    let (state, error, result) = upload(&env, &members).await?;
+    assert_eq!(state, "done", "{error}");
+    assert_readings(
+        &env,
+        result,
+        &[
+            ("steps", 40.0, "2024-07-04T21:50:00Z", 120),
+            ("steps", 25.0, "2024-07-04T22:10:00Z", 120),
+        ],
+    )
+    .await?;
+    // the same archive again adds nothing
+    let (state, error, _) = upload(&env, &members).await?;
+    assert_eq!(state, "done", "{error}");
+    let rows = env
+        .count(
+            "select count(*) from wearable_sample where profile_id = $1 and metric = 'steps'",
+            env.fam.profile("lucia"),
+        )
+        .await?;
+    assert_eq!(rows, 2);
+    let days: Vec<(DateTime<Utc>, f32)> = sqlx::query_as(
+        "select t, v_sum from wearable_rollup where profile_id = $1 and metric = 'steps' and bucket = 'day' order by t",
+    )
+    .bind(env.fam.profile("lucia"))
+    .fetch_all(&env.db.pool)
+    .await?;
+    let day = |d: u32| Utc.with_ymd_and_hms(2024, 7, d, 0, 0, 0).single().unwrap_or_default();
+    assert_eq!(days, vec![(day(4), 40.0), (day(5), 25.0)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_impossible_step_count_beside_a_valid_one_is_counted_and_reported() -> R {
+    let env = Env::new().await?;
+    // a valid 40 and an impossible -1 at separate times of one member: the 40 is imported, the -1 is
+    // reported as an invalid value, and the member is not listed as left out
+    let steps = r#"[{"dateTime":"07/04/24 08:00:00","value":"40"},{"dateTime":"07/04/24 08:01:00","value":"-1"}]"#;
+    let members = [("Takeout/Fitbit/Global Export Data/steps-2024-07-04.json", steps)];
+    let (state, error, result) = upload(&env, &members).await?;
+    assert_eq!(state, "done", "{error}");
+    assert_eq!(result["skipped"], serde_json::json!(1), "{result}");
+    assert_eq!(result["reasons"], serde_json::json!({"invalid_value": 1}), "{result}");
+    assert_readings(&env, result, &[("steps", 40.0, "2024-07-04T08:00:00Z", 0)]).await
 }
 
 #[tokio::test]

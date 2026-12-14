@@ -335,11 +335,14 @@ pub async fn poll_nightscout(ctx: JobContext, source: Source) -> Result<RunOutco
     let w = store::write(&mut tx, profile_id, None, samples, Conflict::Keep).await?;
     tx.commit().await?;
     let n = |x: i64| i32::try_from(x).unwrap_or(i32::MAX);
+    let mut skipped = std::collections::BTreeMap::new();
+    w.count_rejected(&mut skipped);
     Ok(RunOutcome {
         seen: n(w.seen),
         new: n(w.new),
         duplicate: n(w.duplicate()),
         cursor: Some(json!({ "date_ms": newest })),
+        skipped,
         ..RunOutcome::default()
     })
 }

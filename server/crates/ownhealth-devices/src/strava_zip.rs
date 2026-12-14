@@ -368,10 +368,6 @@ fn attribute<'a>(start: &'a BytesStart<'_>, name: &str) -> Option<&'a str> {
     }
 }
 
-fn utc(text: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(text).ok().map(|t| t.to_utc())
-}
-
 fn sport(text: &str) -> Option<String> {
     let kind = match text.to_ascii_lowercase().as_str() {
         "run" | "running" | "trailrun" => "running",
@@ -395,6 +391,8 @@ fn gpx_sport(text: &str) -> Option<String> {
 #[derive(Default)]
 struct Point {
     time: Option<DateTime<Utc>>,
+    /// The offset the point's time is written in, when it states one.
+    offset: Option<i16>,
     hr: Option<f64>,
     coords: Option<Coordinates>,
 }
@@ -434,8 +432,13 @@ impl XmlReadings {
                 };
             }
             [Tcx, Activities, Activity, Lap] => {
+                let start = attribute(element, "StartTime").and_then(fit::zoned_time);
+                // a lap with no Trackpoints still brings distance and energy from its start
+                if let Some((t, Some(offset))) = start {
+                    self.out.offsets.note(t, t, offset);
+                }
                 self.lap = self::Lap {
-                    start: attribute(element, "StartTime").and_then(utc),
+                    start: start.map(|(t, _)| t),
                     ..Default::default()
                 };
             }
@@ -452,7 +455,10 @@ impl XmlReadings {
         match path {
             [Gpx, Track, Type] => self.activity.sport = gpx_sport(value),
             [Gpx, Track, Segment, Point, Time] | [Tcx, Activities, Activity, Lap, TcxTrack, TcxPoint, Time] => {
-                self.point.time = utc(value)
+                // a time written with its local offset (not `Z`) says the zone of that reading only
+                let time = fit::zoned_time(value);
+                self.point.time = time.map(|(t, _)| t);
+                self.point.offset = time.and_then(|(_, offset)| offset);
             }
             [Gpx, Track, Segment, Point, Extensions, PointExtension, Hr]
             | [Tcx, Activities, Activity, Lap, TcxTrack, TcxPoint, Bpm, Value] => self.point.hr = positive(),
@@ -473,6 +479,9 @@ impl XmlReadings {
         }
         self.previous = next;
         if let Some(time) = time {
+            if let Some(offset) = self.point.offset {
+                self.out.offsets.note(time, time, offset);
+            }
             self.include_time(time);
             if let Some(hr) = self.point.hr {
                 fit::archive_heart_rate(&mut self.out, time, hr, self.latest);
@@ -608,6 +617,81 @@ mod tests {
         );
         let (samples, _) = xml_readings(Format::Gpx, source.as_bytes()).expect("well-formed GPX");
         samples.iter().map(|s| (s.metric, s.v)).collect()
+    }
+
+    #[test]
+    fn a_gpx_time_with_its_local_offset_keeps_it_and_a_utc_time_keeps_none() {
+        let gpx = |a: &str, b: &str| {
+            format!(
+                r#"<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><type>running</type><trkseg>
+                <trkpt lat="40.0" lon="-3.0"><time>{a}</time></trkpt>
+                <trkpt lat="40.01" lon="-3.0"><time>{b}</time></trkpt></trkseg></trk></gpx>"#
+            )
+        };
+        // a run at 00:30 +02:00 on 4 July is 3 July in UTC; its offset puts it on its local day
+        let (samples, _) = xml_readings(
+            Format::Gpx,
+            gpx("2024-07-04T00:30:00+02:00", "2024-07-04T00:35:00+02:00").as_bytes(),
+        )
+        .expect("well-formed GPX");
+        assert_eq!(
+            samples.iter().map(|s| (s.t.to_rfc3339(), s.tz)).collect::<Vec<_>>(),
+            [("2024-07-03T22:30:00+00:00".to_string(), Some(120))]
+        );
+        let (samples, _) = xml_readings(
+            Format::Gpx,
+            gpx("2024-07-03T22:30:00Z", "2024-07-03T22:35:00Z").as_bytes(),
+        )
+        .expect("well-formed GPX");
+        assert_eq!(samples.iter().map(|s| s.tz).collect::<Vec<_>>(), [None]);
+    }
+
+    #[test]
+    fn each_xml_time_keeps_its_own_offset() {
+        // the night the clocks go back: a point at 00:30 +02:00 and one at 23:30 +01:00 the same
+        // day, then a point written in UTC; each heart rate minute keeps the offset its time states
+        let source = br#"<gpx xmlns="http://www.topografix.com/GPX/1/1"
+          xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1"><trk><trkseg>
+          <trkpt lat="40.0" lon="-3.0"><time>2024-10-27T00:30:00+02:00</time>
+          <extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>120</gpxtpx:hr></gpxtpx:TrackPointExtension></extensions></trkpt>
+          <trkpt lat="40.0" lon="-3.0"><time>2024-10-27T23:30:00+01:00</time>
+          <extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>125</gpxtpx:hr></gpxtpx:TrackPointExtension></extensions></trkpt>
+          <trkpt lat="40.0" lon="-3.0"><time>2024-10-27T23:00:00Z</time>
+          <extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>130</gpxtpx:hr></gpxtpx:TrackPointExtension></extensions></trkpt>
+          </trkseg></trk></gpx>"#;
+        let (samples, _) = xml_readings(Format::Gpx, source).expect("well-formed GPX");
+        assert_eq!(
+            samples
+                .iter()
+                .filter(|s| s.metric == "hr")
+                .map(|s| (s.t.to_rfc3339(), s.tz))
+                .collect::<Vec<_>>(),
+            [
+                ("2024-10-26T22:30:00+00:00".to_string(), Some(120)),
+                ("2024-10-27T22:30:00+00:00".to_string(), Some(60)),
+                ("2024-10-27T23:00:00+00:00".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tcx_lap_without_trackpoints_keeps_the_offset_of_its_start() {
+        // a lap at 00:30 +02:00 on 4 July with distance and energy but no Trackpoints: 22:30 UTC on
+        // 3 July, and its offset keeps it on 4 July
+        let source = br#"<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">
+          <Activities><Activity Sport="Running"><Lap StartTime="2024-07-04T00:30:00+02:00">
+          <TotalTimeSeconds>1800</TotalTimeSeconds><DistanceMeters>5000</DistanceMeters><Calories>300</Calories>
+          </Lap></Activity></Activities></TrainingCenterDatabase>"#;
+        let (samples, _) = xml_readings(Format::Tcx, source).expect("well-formed TCX");
+        let mut got: Vec<_> = samples.iter().map(|s| (s.metric, s.t.to_rfc3339(), s.tz)).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("active_energy", "2024-07-03T22:30:00+00:00".to_string(), Some(120)),
+                ("distance", "2024-07-03T22:30:00+00:00".to_string(), Some(120)),
+            ]
+        );
     }
 
     #[test]
