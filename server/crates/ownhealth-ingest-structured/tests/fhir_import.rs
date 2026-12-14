@@ -3242,8 +3242,8 @@ async fn timed_fhir_results_on_one_day_stay_two_collections() -> R {
     assert_eq!(held[0].payload["effective_precision"], "exact");
     review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
 
-    let stored: Vec<(String, String, Option<i16>)> = sqlx::query_as(
-        "select alias_group, effective_precision, effective_offset_minutes from observation \
+    let stored: Vec<(String, String, Option<i16>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "select alias_group, effective_precision, effective_offset_minutes, effective_at from observation \
          where profile_id = $1 order by alias_group, effective_at, recorded_at",
     )
     .bind(p)
@@ -3253,7 +3253,23 @@ async fn timed_fhir_results_on_one_day_stay_two_collections() -> R {
     assert!(
         stored
             .iter()
-            .all(|(_, precision, offset)| precision == "exact" && *offset == Some(120)),
+            .all(|(_, precision, offset, _)| precision == "exact" && *offset == Some(120)),
+        "{stored:?}"
+    );
+    // each collection keeps its instant, the reviewed evening copy included
+    let instants: Vec<(&str, String)> = stored
+        .iter()
+        .map(|(group, _, _, at)| (group.as_str(), at.to_rfc3339()))
+        .collect();
+    let utc = |t: &str| format!("2026-06-02T{t}:00+00:00");
+    assert_eq!(
+        instants,
+        vec![
+            ("glucose", utc("06:00")),
+            ("glucose", utc("16:00")),
+            ("glucose", utc("16:00")),
+            ("insulin", utc("06:00")),
+        ],
         "{stored:?}"
     );
     let as_of = chrono::NaiveDate::from_ymd_opt(2026, 7, 1).ok_or_else(|| anyhow::anyhow!("date"))?;
