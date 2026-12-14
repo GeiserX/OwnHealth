@@ -58,6 +58,21 @@ pub fn derivation_version() -> String {
 /// es | en | de | fr
 pub type Locale = str;
 
+/// A fallback lets us display a reading, but cannot settle ambiguous separators.
+pub struct PrintedLanguage<'a> {
+    pub locale: &'a str,
+    pub known: bool,
+}
+
+/// Values and ranges copied from a report use its separators whenever its language is supported.
+pub fn printed_language<'a>(report: Option<&str>, fallback: &'a str) -> PrintedLanguage<'a> {
+    let known = tables::LANGS.into_iter().find(|&lang| Some(lang) == report);
+    PrintedLanguage {
+        locale: known.unwrap_or(fallback),
+        known: known.is_some(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedValue {
     pub printed: String,
