@@ -133,9 +133,10 @@ fn observations_schema() -> Value {
                         "unit": text(0, Some(40), true),
                         "range": text(0, Some(80), true),
                         "date": {"type": "string", "format": "date", "description": "YYYY-MM-DD, the day measured."},
-                        "page": {"type": "integer", "minimum": 1, "maximum": 10000},
-                        "bbox": {"type": ["array", "null"], "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
-                                 "description": "x0 top x1 bottom from get_document_page."},
+                        "page": {"type": ["integer", "string"], "minimum": 1, "maximum": 10000,
+                                 "description": "The page, from 1. A whole number in a string, such as \"2\", is read as that number."},
+                        "bbox": {"type": ["array", "null"], "items": {"type": ["number", "string"]}, "minItems": 4, "maxItems": 4,
+                                 "description": "x0 top x1 bottom from get_document_page. Numbers in strings are read as numbers."},
                     },
                     "additionalProperties": false,
                 },
@@ -1047,12 +1048,7 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
             }
             checks.push(check("medication_found", ok, reason, detail.as_deref()));
         } else {
-            checks.push(check(
-                "medication_found",
-                false,
-                "unmapped",
-                Some("not checked: needs read:records"),
-            ));
+            checks.push(medication_unchecked());
         }
     }
     let drug = drug.unwrap_or(Value::Null);
@@ -1066,6 +1062,16 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
     }
     out.limitations = limitations;
     Ok(out)
+}
+
+/// The medication match a token without `read:records` gets: nothing about the profile's records.
+fn medication_unchecked() -> Value {
+    check(
+        "medication_found",
+        false,
+        "unmapped",
+        Some("not checked: needs read:records"),
+    )
 }
 
 /// A partial name can be another product, even if only one current row contains it.
@@ -1184,16 +1190,20 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     if !ownhealth_core::access::lock_profile_for_share(call.conn, pid).await? {
         return Err(Error::NotFound("No such profile.".into()).into());
     }
+    // A request_id names its own proposal: only a call without one finds an open duplicate. A
+    // retry with the same request_id took the receipt path above.
+    let reuse_open = receipt.is_none();
     if call.usage.proposals >= call.limits.proposals_per_day {
-        let has_duplicate: bool = sqlx::query_scalar(
-            "select exists (select 1 from review_item where kind = 'agent_proposal' and proposed_by_token = $1
+        let has_duplicate: bool = reuse_open
+            && sqlx::query_scalar(
+                "select exists (select 1 from review_item where kind = 'agent_proposal' and proposed_by_token = $1
              and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open')",
-        )
-        .bind(call.principal.token_id)
-        .bind(&phash)
-        .bind(pid)
-        .fetch_one(&mut *call.conn)
-        .await?;
+            )
+            .bind(call.principal.token_id)
+            .bind(&phash)
+            .bind(pid)
+            .fetch_one(&mut *call.conn)
+            .await?;
         if !has_duplicate {
             return Err(proposal_cap());
         }
@@ -1202,15 +1212,19 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     // The open duplicate as this call finds it before it computes the outcome, read without a lock so
     // the document locks below still come before the item's. If a reviewer settles that item while
     // the outcome is computed, this call is the request the item already answered.
-    let seen_open: Option<Uuid> = sqlx::query_scalar(
-        "select id from review_item where kind = 'agent_proposal' and proposed_by_token = $1
-         and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' order by id limit 1",
-    )
-    .bind(call.principal.token_id)
-    .bind(&phash)
-    .bind(pid)
-    .fetch_optional(&mut *call.conn)
-    .await?;
+    let seen_open: Option<Uuid> = if reuse_open {
+        sqlx::query_scalar(
+            "select id from review_item where kind = 'agent_proposal' and proposed_by_token = $1
+             and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' order by id limit 1",
+        )
+        .bind(call.principal.token_id)
+        .bind(&phash)
+        .bind(pid)
+        .fetch_optional(&mut *call.conn)
+        .await?
+    } else {
+        None
+    };
 
     let mut limitations = vec![json!(LIMITATION)];
     let out = match &payload {
@@ -1219,21 +1233,30 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
         Payload::Medication(p) => medication(call, p).await?,
     };
 
-    let existing = lock_open_agent_proposal(call.conn, call.principal.token_id, &phash, pid).await?;
+    let existing = if reuse_open {
+        lock_open_agent_proposal(call.conn, call.principal.token_id, &phash, pid).await?
+    } else {
+        None
+    };
     // Settled while this call ran: answer with that item and queue nothing new.
     let settled = if existing.is_none() { seen_open } else { None };
     if existing.is_none() && settled.is_none() && call.usage.proposals >= call.limits.proposals_per_day {
         return Err(proposal_cap());
     }
     let mut counters = crate::limits::Usage::default();
-    let unchanged = existing.as_ref().filter(|(_, document, rows)| {
-        kind != "observations" || (*document == out.document_id && rows.as_ref() == out.stored.get("rows"))
+    // The open item answers only while it holds what this call computed: its rows, checks and
+    // match. Otherwise it is refreshed below, so an answer never reports a check or a medication
+    // match the item does not hold.
+    let unchanged = existing.as_ref().filter(|(_, document, stored)| {
+        *document == out.document_id && out.stored.iter().all(|(key, value)| stored.get(key) == Some(value))
     });
     // A cursor is a read, even for an older client that omitted request_id. A changed
-    // grounding or a decision between pages must never refresh or requeue the proposal.
+    // grounding or a decision between pages must never refresh or requeue the proposal, and the
+    // cursor is sealed to the rows of the first page's answer.
     if call.offset > 0 {
         let same = unchanged.is_some_and(|(id, _, _)| {
-            call.inner_cursor.as_ref().and_then(Value::as_str) == Some(proposal_handle(*id).as_str())
+            call.inner_cursor.as_ref().and_then(Value::as_str)
+                == Some(page_seal(&proposal_handle(*id), out.shown.get("rows")).as_str())
         });
         if !same || receipt.is_some() {
             return Err(ToolError::fix(
@@ -1402,6 +1425,13 @@ fn proposal_handle(id: Uuid) -> String {
     format!("prop_{}", &id.simple().to_string()[..8])
 }
 
+/// What a proposal's cursor holds: its handle and a digest of the rows and checks the first page
+/// answered with, so a later page never mixes in rows checked again since.
+pub(super) fn page_seal(proposal: &str, rows: Option<&Value>) -> String {
+    let digest = Sha256::digest(rows.map(Value::to_string).unwrap_or_default().as_bytes());
+    format!("{proposal}.{}", &hex::encode(digest)[..16])
+}
+
 /// The first answer to a request id, with where its review stands now. Nothing is queued or charged.
 async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
     let item = stored["item"].as_str().and_then(|id| Uuid::parse_str(id).ok());
@@ -1417,6 +1447,16 @@ async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
         }
         None => None,
     };
+    // What the first answer said about the profile's records follows the current grant, as a new
+    // call's would; the receipt and the review status replay whatever the grant.
+    if data.get("kind").and_then(Value::as_str) == Some("medication") && !call.has("read:records") {
+        data.shift_remove("matched");
+        if let Some(Value::Array(checks)) = data.get_mut("checks") {
+            for c in checks.iter_mut().filter(|c| c["name"] == "medication_found") {
+                *c = medication_unchecked();
+            }
+        }
+    }
     data.insert("review_status".into(), json!(status.unwrap_or_else(|| "gone".into())));
     data.insert("replayed".into(), Value::Bool(true));
     let rows = data.contains_key("rows");

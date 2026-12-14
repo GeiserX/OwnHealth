@@ -1516,7 +1516,10 @@ async fn finish_envelope(
             if answer.keyset.is_none() && more {
                 let mut cursor = json!({"off": call.offset + n});
                 if call.tool == propose::SPEC.name {
-                    cursor["inner"] = d["proposal_id"].clone();
+                    cursor["inner"] = json!(propose::page_seal(
+                        d["proposal_id"].as_str().unwrap_or_default(),
+                        data.get(k)
+                    ));
                 }
                 cursor_key = Some(cursor);
             }

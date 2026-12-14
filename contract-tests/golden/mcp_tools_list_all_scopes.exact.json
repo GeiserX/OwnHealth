@@ -1303,9 +1303,13 @@
                           "description": "YYYY-MM-DD, the day measured."
                         },
                         "page": {
-                          "type": "integer",
+                          "type": [
+                            "integer",
+                            "string"
+                          ],
                           "minimum": 1,
-                          "maximum": 10000
+                          "maximum": 10000,
+                          "description": "The page, from 1. A whole number in a string, such as \"2\", is read as that number."
                         },
                         "bbox": {
                           "type": [
@@ -1313,11 +1317,14 @@
                             "null"
                           ],
                           "items": {
-                            "type": "number"
+                            "type": [
+                              "number",
+                              "string"
+                            ]
                           },
                           "minItems": 4,
                           "maxItems": 4,
-                          "description": "x0 top x1 bottom from get_document_page."
+                          "description": "x0 top x1 bottom from get_document_page. Numbers in strings are read as numbers."
                         }
                       },
                       "additionalProperties": false

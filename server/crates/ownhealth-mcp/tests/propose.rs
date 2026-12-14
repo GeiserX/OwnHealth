@@ -824,3 +824,105 @@ async fn a_retry_whose_original_is_settled_meanwhile_queues_nothing_new() -> R {
     assert!(answer["data"].get("checks").is_none(), "{answer}");
     Ok(())
 }
+
+/// A request_id names its own proposal: a new one queues a new review item even while an open one
+/// holds the same payload. The same request_id replays, and a call without one still finds the open item.
+#[tokio::test]
+async fn a_new_request_id_queues_its_own_proposal() -> R {
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let args = |request_id: Option<Uuid>| {
+        let mut a = json!({"profile": "alex", "kind": "note", "payload": {"text": "Synthetic note to review"}});
+        if let Some(id) = request_id {
+            a["request_id"] = json!(id);
+        }
+        a
+    };
+    let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = c.call_tool("propose", args(Some(one))).await?.ok();
+    let second = c.call_tool("propose", args(Some(two))).await?.ok();
+    assert_ne!(second["data"]["proposal_id"], first["data"]["proposal_id"], "{second}");
+    assert!(second["data"].get("duplicate_of_open_proposal").is_none(), "{second}");
+    let replay = c.call_tool("propose", args(Some(one))).await?.ok();
+    assert_eq!(replay["data"]["proposal_id"], first["data"]["proposal_id"]);
+    assert_eq!(replay["data"]["replayed"], true);
+    let plain = c.call_tool("propose", args(None)).await?.ok();
+    assert_eq!(plain["data"]["duplicate_of_open_proposal"], true, "{plain}");
+    Ok(())
+}
+
+/// A proposal's cursor reads the rows its first page was checked against. When a retry without a
+/// cursor checks the rows again and refreshes the open item, the old cursor is refused instead of
+/// paging into the new checks.
+#[tokio::test]
+async fn a_cursor_from_before_a_refresh_is_refused() -> R {
+    let w = world().await?;
+    let token = w.tok().await?;
+    w.set_limit(&token, "rate_per_min", 1000).await?;
+    let c = w.connect(&token).await?;
+    let rows: Vec<Value> = (0..100)
+        .map(|i| json!({"name": format!("Synthetic {i}"), "value": i, "unit": "g", "date": "2026-09-14", "page": 1}))
+        .collect();
+    let mut call = json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": w.doc_id, "rows": rows}});
+    let first = c.call_tool("propose", call.clone()).await?.ok();
+    let proposal = first["data"]["proposal_id"].clone();
+    let cursor = first["next_cursor"].clone();
+    assert!(cursor.is_string(), "{first}");
+
+    // the unchanged proposal pages normally
+    call["cursor"] = cursor.clone();
+    let page = c.call_tool("propose", call.clone()).await?.ok();
+    assert_eq!(page["data"]["proposal_id"], proposal);
+
+    // the report's day moves, so every row's date check fails; a cursorless retry refreshes the item
+    sqlx::query(
+        "update document set collected_at = '2020-01-01T12:00:00Z', reported_at = '2020-01-01T12:00:00Z' where id = $1",
+    )
+    .bind(w.doc_id)
+    .execute(&w.db.pool)
+    .await?;
+    let mut retry = call.clone();
+    if let Some(args) = retry.as_object_mut() {
+        args.shift_remove("cursor");
+    }
+    let refreshed = c.call_tool("propose", retry).await?.ok();
+    assert_eq!(refreshed["data"]["proposal_id"], proposal);
+    assert_ne!(
+        refreshed["data"]["rows"][0], first["data"]["rows"][0],
+        "the checks did not change"
+    );
+
+    let stale = c.call_tool("propose", call).await?.err();
+    assert_eq!(stale["code"], "bad_input", "{stale}");
+    Ok(())
+}
+
+/// The page and box numbers an agent sends as numeric strings pass the schema; the parser reads
+/// them and keeps its own range checks.
+#[tokio::test]
+async fn numeric_strings_for_page_and_bbox_are_read_as_numbers() -> R {
+    let w = world().await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let row = |page: Value, bbox: Value| {
+        json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": w.doc_id, "rows": [
+            {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": page, "bbox": bbox}
+        ]}})
+    };
+    let queued = c
+        .call_tool("propose", row(json!("1"), json!(["10", "20", "30.5", "40"])))
+        .await?
+        .ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review", "{queued}");
+    let stored = item(&w, queued["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    assert_eq!(stored["payload"]["payload"]["rows"][0]["page"], 1, "{stored}");
+    for (page, bbox, field) in [
+        (json!("0"), Value::Null, "page"),
+        (json!("one"), Value::Null, "page"),
+        (json!(1), json!(["10", "x", "30", "40"]), "bbox"),
+    ] {
+        let e = c.call_tool("propose", row(page, bbox)).await?.err();
+        assert_eq!(e["code"], "bad_input", "{e}");
+        assert!(e["message"].as_str().unwrap_or_default().contains(field), "{e}");
+    }
+    Ok(())
+}

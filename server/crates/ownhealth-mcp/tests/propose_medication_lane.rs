@@ -254,3 +254,90 @@ async fn a_stop_by_name_changes_only_the_named_medication() -> R {
     );
     Ok(())
 }
+
+/// A retry that finds the open proposal reports the match that proposal holds: when a second
+/// same-name record went away meanwhile, the open item takes the new match, so approval stops the
+/// record the answer named.
+#[tokio::test]
+async fn a_retry_reports_only_the_match_the_open_proposal_holds() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let mut ids = Vec::new(); // their sources
+    for strength in ["10 mg", "20 mg"] {
+        let id = add_record_json(
+            &mut conn,
+            "medication",
+            json!({"profile_id": alex, "kind": "medication", "name": "Synthemed Retry", "strength": strength,
+                   "started": "2026-04-01"}),
+            alex,
+        )
+        .await?;
+        ids.push(id);
+    }
+    let c = w.connect(&w.tok().await?).await?;
+    let args = json!({"profile": "alex", "kind": "medication",
+                      "payload": {"action": "stop", "name": "Synthemed Retry", "date": "2026-11-01"}});
+    let first = c.call_tool("propose", args.clone()).await?.ok();
+    assert_eq!(first["data"]["checks"][0]["reason"], "conflict", "{first}");
+    assert!(first["data"]["matched"].is_null(), "{first}");
+
+    sqlx::query("update medication_statement set status = 'retracted' where src_id = $1")
+        .bind(&ids[1])
+        .execute(&mut *conn)
+        .await?;
+    let retry = c.call_tool("propose", args).await?.ok();
+    assert_eq!(retry["data"]["proposal_id"], first["data"]["proposal_id"], "{retry}");
+    assert_eq!(retry["data"]["checks"][0]["ok"], true, "{retry}");
+    assert_eq!(retry["data"]["matched"]["name"]["text"], "Synthemed Retry", "{retry}");
+    // approval stops the medication the retry named
+    accept(&w, &retry).await?;
+    let stopped: Vec<String> = sqlx::query_scalar(
+        "select med_status from medication_statement where profile_id = $1 and name = 'Synthemed Retry' \
+         and status = 'current'",
+    )
+    .bind(alex)
+    .fetch_all(&w.db.pool)
+    .await?;
+    assert_eq!(stopped, ["stopped"]);
+    Ok(())
+}
+
+/// A replay keeps its receipt and review status, but what it said about the profile's records
+/// follows the current grant: without read:records it names no medication.
+#[tokio::test]
+async fn a_replay_names_the_matched_medication_only_while_the_token_reads_records() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    add_record_json(
+        &mut *w.conn().await?,
+        "medication",
+        json!({"profile_id": alex, "kind": "medication", "name": "Synthemed Replay", "started": "2026-04-01"}),
+        alex,
+    )
+    .await?;
+    let token = w.tok().await?;
+    let c = w.connect(&token).await?;
+    let args = json!({"profile": "alex", "kind": "medication", "request_id": Uuid::new_v4(),
+                      "payload": {"action": "stop", "name": "Synthemed Replay", "date": "2026-11-01"}});
+    let first = c.call_tool("propose", args.clone()).await?.ok();
+    assert_eq!(first["data"]["checks"][0]["ok"], true, "{first}");
+    assert!(first["data"]["matched"]["id"].is_string(), "{first}");
+
+    sqlx::query("update api_token set scopes = array_remove(scopes, 'read:records') where id = $1")
+        .bind(w.token_id(&token).await?)
+        .execute(&w.db.pool)
+        .await?;
+    let replay = c.call_tool("propose", args).await?.ok();
+    assert_eq!(replay["data"]["replayed"], true, "{replay}");
+    assert_eq!(replay["data"]["proposal_id"], first["data"]["proposal_id"]);
+    assert_eq!(replay["data"]["review_status"], "open", "{replay}");
+    assert!(replay["data"].get("matched").is_none(), "{replay}");
+    assert_eq!(
+        replay["data"]["checks"][0],
+        json!({"name": "medication_found", "ok": false, "reason": "unmapped",
+               "detail": "not checked: needs read:records"}),
+        "{replay}"
+    );
+    Ok(())
+}
