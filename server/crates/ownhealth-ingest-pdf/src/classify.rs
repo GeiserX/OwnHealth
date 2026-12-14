@@ -524,10 +524,11 @@ static DATE_NUM: LazyLock<Regex> =
     LazyLock::new(|| rx(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b|\b(\d{4})-(\d{2})-(\d{2})\b"));
 static DATE_WORD: LazyLock<Regex> =
     LazyLock::new(|| rx(r"\b(\d{1,2})\.?\s+([a-z]{3,10})\.?\s+(\d{4})\b|\b([a-z]{3,10})\.?\s+(\d{1,2}),\s*(\d{4})\b"));
-/// A clock with optional seconds: `08:15`, `08h15`, `08:15:30`.
-static TIME: LazyLock<Regex> = LazyLock::new(|| rx(r"\b([01]?\d|2[0-3])[:h]([0-5]\d)(?::([0-5]\d))?\b"));
-/// A 12-hour clock's `am` or `pm` right after it: `PM`, `p.m.`, `p. m.`.
-static MERIDIEM: LazyLock<Regex> = LazyLock::new(|| rx(r"^\s*([ap])\.?\s?m\b\.?"));
+/// A clock with optional seconds (`08:15`, `08h15`, `08:15:30`) and a 12-hour clock's `am` or `pm`,
+/// spaced or attached (`8:15 p. m.`, `08:15PM`). One token, so an attached `pm` cannot push the match
+/// past the clock to the digits of a zone offset.
+static TIME: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"\b([01]?\d|2[0-3])[:h]([0-5]\d)(?::([0-5]\d))?(?:\s*([ap])\.?\s?m\b\.?|\b)"));
 /// A zone printed right after a clock: `UTC+2`, `GMT -05:00`, `+0200`, `-03:00`, or a common abbreviation.
 static ZONE: LazyLock<Regex> = LazyLock::new(|| {
     rx(
@@ -696,14 +697,13 @@ fn parse_clock(s: &str) -> Option<(NaiveTime, bool)> {
     let m = TIME.captures(&rest)?;
     let seconds = m.get(3).map_or(Some(0), |_| num(&m, 3))?;
     let mut hour = u32::try_from(num(&m, 1)?).ok()?;
-    let mut after = &rest[m.get(0)?.end()..];
+    let after = &rest[m.get(0)?.end()..];
     let mut kept = true;
-    if let Some(meridiem) = MERIDIEM.captures(after) {
+    if let Some(meridiem) = m.get(4) {
         kept = (1..=12).contains(&hour);
         if kept {
-            hour = hour % 12 + if &meridiem[1] == "p" { 12 } else { 0 };
+            hour = hour % 12 + if meridiem.as_str() == "p" { 12 } else { 0 };
         }
-        after = &after[meridiem.get(0)?.end()..];
     }
     let t = NaiveTime::from_hms_opt(hour, num(&m, 2)? as u32, seconds as u32)?;
     Some((t, kept && !zone_not_utc(after)))
@@ -1314,6 +1314,8 @@ mod tests {
             ("14/09/2026 08:15 PM", (20, 15)),
             ("14/09/2026 8:15 p. m.", (20, 15)),
             ("14/09/2026 08:15 am", (8, 15)),
+            ("14/09/2026 08:15PM", (20, 15)),
+            ("14/09/2026 8:15p.m.", (20, 15)),
             ("14/09/2026 12:05 AM", (0, 5)),
             ("14/09/2026 12:05 p.m.", (12, 5)),
             ("14/09/2026 08:15", (8, 15)),
@@ -1325,10 +1327,14 @@ mod tests {
                 "{when}"
             );
         }
-        assert_eq!(
-            collected("14/09/2026 08:15 PM +02:00"),
-            (day.and_hms_opt(20, 15, 0), PrintedClock::OtherZone)
-        );
+        // An attached `PM` is part of the clock, so the zone after it is still read, never its digits.
+        for when in ["14/09/2026 08:15 PM +02:00", "14/09/2026 08:15PM +02:00"] {
+            assert_eq!(
+                collected(when),
+                (day.and_hms_opt(20, 15, 0), PrintedClock::OtherZone),
+                "{when}"
+            );
+        }
         // No 12-hour clock prints these: the date stays and the clock is not kept.
         for when in ["14/09/2026 20:15 PM", "14/09/2026 00:15 am"] {
             assert_eq!(collected(when).1, PrintedClock::OtherZone, "{when}");
