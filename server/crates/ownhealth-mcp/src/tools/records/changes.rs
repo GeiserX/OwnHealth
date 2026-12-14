@@ -205,6 +205,20 @@ fn observation_schema() -> Value {
             "loinc": {"type": ["string", "null"], "pattern": v2::LOINC_PATTERN,
                       "description": "LOINC code, with or without the LOINC: prefix (8480-6 or LOINC:8480-6)."},
             "value_code": text_schema(40, true),
+            "range": {
+                "type": ["string", "null"],
+                "pattern": r"\S",
+                "minLength": 1,
+                "maxLength": 80,
+                "description": "The lab's printed reference range, as printed (e.g. '70 - 100' or '< 200'). Left out: the stored range stays. null: the range is cleared.",
+            },
+            "flag": {
+                "type": ["string", "null"],
+                "pattern": r"\S",
+                "minLength": 1,
+                "maxLength": 10,
+                "description": "The lab's printed flag beside the value (e.g. 'H', 'L', '*'). Left out: the stored flag stays. null: the flag is cleared.",
+            },
             "note": text_schema(500, true),
             "note_id": {"type": ["string", "null"], "maxLength": 80,
                         "description": "With note, when list_records showed this reading a note: its fields.note_id. \
@@ -609,6 +623,8 @@ fn observation_previous(old: &Observation) -> Map<String, Value> {
         ("unit".into(), json!(old.printed_unit)),
         ("loinc".into(), json!(old.loinc)),
         ("value_code".into(), json!(old.value_code)),
+        ("range".into(), json!(old.printed_ref_range)),
+        ("flag".into(), json!(old.printed_flag)),
         ("timing".into(), observation_timing(old)),
         ("category".into(), json!(wire_category(&old.category))),
     ])
@@ -706,13 +722,25 @@ async fn observation_input(
     let loinc = text("loinc");
     // the code lookups read it trimmed: an import may have stored the code with padding
     let loinc_code = loinc.map(str::trim);
-    if fields
-        .get("note")
-        .and_then(Value::as_str)
-        .is_some_and(|note| note.trim().is_empty())
-    {
-        return Err(v2::bad_input_at("fields.note", "is blank", None).into());
+    if let Some(key) = ["range", "flag", "note"].into_iter().find(|key| {
+        fields
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().is_empty())
+    }) {
+        return Err(v2::bad_input_at(&format!("fields.{key}"), "is blank", None).into());
     }
+
+    // the lab's printed range and flag: left out keeps the stored ones, null clears them
+    let printed = |key: &str| {
+        text(key)
+            .map(|v| if edited(key) { v.trim() } else { v })
+            .filter(|v| !v.is_empty())
+    };
+    let range = printed("range");
+    let flag = printed("flag");
+    let printed_changed =
+        old.is_some_and(|old| old.printed_ref_range.as_deref() != range || old.printed_flag.as_deref() != flag);
 
     let value_changed = old.is_none_or(|old| old.printed_value != value);
     let requested_code = fields.get("value_code").and_then(Value::as_str).map(str::trim);
@@ -724,7 +752,9 @@ async fn observation_input(
 
     let lang = ctx.principal.lang.as_str();
     let clear_code = fields.get("value_code").is_some_and(Value::is_null);
-    let parsed = (edited("value_code") || (old.is_some() && value_changed))
+    // every new value is read the way hand entry reads it: a number, a qualitative result or a titre
+    let kind = manual::parse_manual_value(value, None).ok();
+    let parsed = (edited("value_code") || value_changed)
         .then(|| parse_value(value, lang, unit))
         .transpose()?;
     let ordinal = parsed.as_ref().and_then(|p| p.text_code.as_deref());
@@ -734,7 +764,7 @@ async fn observation_input(
     let validate_code =
         edited("value_code") || old.is_some_and(|old| old.loinc.as_deref() != loinc || old.category != category);
     let explicit_code = if edited("value_code") { requested_code } else { old_code }.filter(|code| !ordinal_code(code));
-    if requested_code.is_some_and(ordinal_code) && (old.is_none() || requested_code != ordinal) {
+    if requested_code.is_some_and(ordinal_code) && requested_code != ordinal {
         return Err(v2::bad_input().into());
     }
     if let Some(code) = explicit_code
@@ -758,8 +788,14 @@ async fn observation_input(
     }) {
         return Err(v2::bad_input().into());
     }
-    let numeric_value =
-        explicit_code.is_none() && ordinal.is_none() && (value_changed || (old_explicit && edited("value_code")));
+    // a qualitative result or a titre is no number: only a numeric value is checked as one
+    let numeric_value = explicit_code.is_none()
+        && ordinal.is_none()
+        && !matches!(
+            kind,
+            Some(manual::ManualValueKind::Qualitative { .. } | manual::ManualValueKind::Titre { .. })
+        )
+        && (value_changed || (old_explicit && edited("value_code")));
     validate_observation_entry(
         value,
         &timing,
@@ -786,8 +822,8 @@ async fn observation_input(
         printed_name: name,
         printed_value: value,
         printed_unit: unit,
-        printed_range: old.and_then(|row| row.printed_ref_range.as_deref()),
-        printed_flag: old.and_then(|row| row.printed_flag.as_deref()),
+        printed_range: range,
+        printed_flag: flag,
         timing,
         lang,
         specimen: old.and_then(|row| row.specimen.as_deref()),
@@ -798,25 +834,20 @@ async fn observation_input(
     };
     let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));
     let mut checks = Vec::new();
-    let mut obs = match old {
-        Some(old)
-            if !value_changed
-                && old.printed_name == name
-                && old.printed_unit.as_deref() == unit
-                && old.loinc.as_deref() == loinc
-                && requested_code.is_none_or(|code| Some(code) == old_code) =>
-        {
+    let mut obs = if let Some(old) = old {
+        let keep_fields = !value_changed
+            && !printed_changed
+            && old.printed_name == name
+            && old.printed_unit.as_deref() == unit
+            && old.loinc.as_deref() == loinc
+            && requested_code.is_none_or(|code| Some(code) == old_code);
+        let normalized =
+            normalize_correction(conn, &inputs, old, if keep_fields { None } else { corrected_value }).await?;
+        checks = range_change_checks(&normalized.checks);
+        let judged = normalized.observation;
+        let identity = DerivedIdentity::from_observation(&judged);
+        let mut observation = if keep_fields {
             let mut observation = old.correction_input(timing.at());
-            let normalized = normalize_correction(conn, &inputs, old, None).await?;
-            checks = range_change_checks(&normalized.checks);
-            let judged = normalized.observation;
-            apply_derived_identity(
-                &mut observation,
-                &DerivedIdentity::from_observation(&judged),
-                loinc,
-                false,
-                Some(old),
-            );
             // the range, bounds, flag and basis are the ones judged for the row as it is stored now
             // (a new date or sex can pick another band): the row rederive would store
             if observation.category == "laboratory" {
@@ -827,14 +858,20 @@ async fn observation_input(
                 observation.ref_basis = judged.ref_basis;
             }
             observation
-        }
-        Some(old) => {
-            let normalized = normalize_correction(conn, &inputs, old, corrected_value).await?;
-            checks = range_change_checks(&normalized.checks);
-            normalized.observation
-        }
-        None => normalize_row(conn, &inputs).await?.observation,
+        } else {
+            judged
+        };
+        // A display unit may not encode the structured source's UCUM and canonical values.
+        apply_derived_identity(&mut observation, &identity, loinc, false, Some(old));
+        observation
+    } else {
+        normalize_row(conn, &inputs).await?.observation
     };
+    // numeric bounds need a printed range: a range cleared with null takes its bounds and the
+    // interpretation they gave with it
+    if fields.get("range").is_some_and(Value::is_null) {
+        obs.clear_reference_range();
+    }
     obs.category = category;
     obs.source_kind = "agent_written".into();
     if let Some(loinc) = loinc {

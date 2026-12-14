@@ -41,21 +41,31 @@ const NEAR_PAD: f64 = 4.0;
 /// Is `value` (with `unit`, when given) on this page's words, inside `near` when given? Pure; the
 /// caller loads the words (`ownhealth_ingest_pdf::page_words`). Hidden words never ground a value.
 pub fn ground(words: &[Word], value: &str, unit: Option<&str>, near: Option<[f64; 4]>) -> Grounding {
-    let visible: Vec<&Word> = words.iter().filter(|w| w.hidden.is_none()).collect();
-    if visible.is_empty() {
+    if words.iter().all(|w| w.hidden.is_some()) {
         return Grounding::UngroundedNoWordLayer;
     }
+    match occurrences(words, value, unit, near).first() {
+        Some(&bbox) => Grounding::Grounded { bbox },
+        None => Grounding::Ungrounded,
+    }
+}
+
+/// Every place `value` is printed on these words (inside `near` when given), best first: a hit with
+/// `unit` glued to it or printed next comes before one without, then page order. [`ground`] takes the
+/// first; a caller that checks how each place reads tries them all.
+pub fn occurrences(words: &[Word], value: &str, unit: Option<&str>, near: Option<[f64; 4]>) -> Vec<[f64; 4]> {
     let want: Vec<String> = value.split_whitespace().map(String::from).collect();
     if want.is_empty() {
-        return Grounding::Ungrounded;
+        return Vec::new();
     }
-    let pool: Vec<&Word> = visible
-        .into_iter()
+    let pool: Vec<&Word> = words
+        .iter()
+        .filter(|w| w.hidden.is_none())
         .filter(|w| near.is_none_or(|b| centre_inside(&w.bbox, &b)))
         .collect();
     let lines = lines(&pool);
     let unit_key = unit.map(fold_unit).filter(|u| !u.is_empty());
-    let mut best: Option<([f64; 4], bool)> = None;
+    let mut hits: Vec<([f64; 4], bool)> = Vec::new();
     for line in &lines {
         for start in 0..line.len() {
             let Some(end) = match_at(line, start, &want) else {
@@ -73,16 +83,12 @@ pub fn ground(words: &[Word], value: &str, unit: Option<&str>, near: Option<[f64
             if let Some(w) = next {
                 bbox = union([bbox, w.bbox]);
             }
-            let with_unit = glued || next.is_some();
-            if best.is_none_or(|(_, u)| with_unit && !u) {
-                best = Some((bbox, with_unit));
-            }
+            hits.push((bbox, glued || next.is_some()));
         }
     }
-    match best {
-        Some((bbox, _)) => Grounding::Grounded { bbox },
-        None => Grounding::Ungrounded,
-    }
+    // stable: page order within each group
+    hits.sort_by_key(|&(_, with_unit)| !with_unit);
+    hits.into_iter().map(|(bbox, _)| bbox).collect()
 }
 
 /// The words `line[start..end]` spell `want`, token by token; the end index.

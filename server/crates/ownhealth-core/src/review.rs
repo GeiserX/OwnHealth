@@ -663,7 +663,23 @@ async fn accept_candidate(
     let edit = crate::observations::ObservationEdit::from_json(edits)?;
     let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
     let precision = payload_precision(payload)?;
-    let (obs, edited, reread) = edit.apply(obs, precision)?;
+    let (mut obs, mut edited, reread) = edit.apply(obs, precision)?;
+    // Numeric bounds come from the printed range: clearing the range clears them, and an edit
+    // cannot clear the range while it sets bounds.
+    if edited.contains("printed_ref_range") && obs.printed_ref_range.is_none() {
+        let bound = ["ref_low", "ref_high", "ref_applies"];
+        if let Some(m) = edits.and_then(Value::as_object)
+            && bound.iter().any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return Err(Error::Review(
+                "a cleared printed range cannot keep reference bounds".into(),
+            ));
+        }
+        if obs.clear_reference_range() {
+            edited.insert("interpretation".into());
+        }
+        edited.extend(bound.map(String::from));
+    }
     let timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
     let mut src_json = payload
         .get("src")

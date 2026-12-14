@@ -270,9 +270,17 @@ async fn normalize_with_previous(
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
     let ctx = JudgingContext::new(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date);
     let literal_result = pdf && is_literal_result(row.printed_value);
+    // Even a replacement range is copied from the report. Only an unchanged range reuses
+    // stored bounds and basis. Without a report, use the entry language.
+    let kept_range = previous.filter(|old| old.printed_ref_range.as_deref().filter(|r| !r.is_empty()) == printed_range);
+    let range_lang = match previous.and_then(|old| old.document_id) {
+        Some(id) => range_language(&mut *conn, Some(id)).await?,
+        None => row.lang,
+    };
     // judged as the row will be stored: the value it stores, in the unit saved now, with the range
-    // read on the basis it is stored with (see `RangeInput`); a correction keeps its range's basis
-    let basis = match (previous, received) {
+    // read on the basis it is stored with (see `RangeInput`); a correction that keeps its range
+    // keeps its range's basis, while a replacement range is read freshly
+    let basis = match (kept_range, received) {
         (Some(old), _) => stored_basis(&mut *conn, old).await?,
         // received bounds are on the scale of the unit sent with them, else on the value's
         (None, Some(rc)) => {
@@ -281,9 +289,9 @@ async fn normalize_with_previous(
             let unit = rc.bounds_unit.clone().filter(|_| bounds).or(value_unit);
             read_basis(BoundsSource::Received, unit.as_deref(), row.lang)
         }
-        (None, None) => read_basis(BoundsSource::Printed, row.printed_unit, row.lang),
+        (None, None) => read_basis(BoundsSource::Printed, row.printed_unit, range_lang),
     };
-    let stored = match (previous, received) {
+    let stored = match (kept_range, received) {
         (Some(old), _) => RangeInput::replacing(old, &basis, pv.value, row.printed_unit),
         (None, Some(rc)) => RangeInput::received(
             printed_range,

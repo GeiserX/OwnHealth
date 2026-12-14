@@ -132,6 +132,7 @@ fn observations_schema() -> Value {
                         "value": {"type": ["string", "number"], "description": "As printed: 97, \"1,62\", \"<5\"."},
                         "unit": text(0, Some(40), true),
                         "range": text(0, Some(80), true),
+                        "flag": text(0, Some(10), true),
                         "date": {"type": "string", "format": "date", "description": "YYYY-MM-DD, the day measured."},
                         "page": {"type": ["integer", "string"], "minimum": 1, "maximum": 10000,
                                  "description": "The page, from 1. A whole number in a string, such as \"2\", is read as that number."},
@@ -185,11 +186,14 @@ pub static SPEC: ToolSpec = ToolSpec {
     description: "Propose, for a person to review, one of three things: observations read off a stored document \
 (kind observations, with doc_id, page, bbox and value), a note (kind note), or a medication start, stop or \
 change (kind medication). OwnHealth checks each row (code, unit, plausibility, the value grounded on the page) \
-and queues the proposal; rows that fail a check are still queued and marked. To add, correct or retract any \
-other record (conditions, allergies, immunizations, procedures, visits, appointments, supplement plans, family \
-history, or one observation by its record id), use propose_change. Nothing is saved until a person confirms it \
-in the review queue. The answer's proposal_id is prop_ and 8 hex digits; review_url opens the item. List in \
-based_on the src or doc ids you read. Never propose a value that is not on the page.",
+and queues the proposal; rows that fail a check are still queued and marked. An observation row may also carry \
+the printed range and flag. Each row's read_as shows the number, comparator and unit it would be stored as; \
+numbers are read with the report's separators, and when the report's language is unknown a number that reads \
+two ways (6.800) is held for a person. To add, correct or retract any other record (conditions, allergies, \
+immunizations, procedures, visits, appointments, supplement plans, family history, or one observation by its \
+record id), use propose_change. Nothing is saved until a person confirms it in the review queue. The answer's \
+proposal_id is prop_ and 8 hex digits; review_url opens the item. List in based_on the src or doc ids you \
+read. Never propose a value that is not on the page.",
     input_schema: schema,
     any_scope: &["write:propose"],
     all_scopes: &[],
@@ -375,6 +379,7 @@ struct ObsRow {
     value: Scalar,
     unit: Option<String>,
     range: Option<String>,
+    flag: Option<String>,
     date: NaiveDate,
     page: i64,
     bbox: Option<[f64; 4]>,
@@ -383,7 +388,7 @@ struct ObsRow {
 impl ObsRow {
     fn parse(v: &Value, at: &str) -> std::result::Result<ObsRow, Invalid> {
         let o = Obj::of(v, at, "ObsRow")?;
-        o.closed(&["name", "value", "unit", "range", "date", "page", "bbox"])?;
+        o.closed(&["name", "value", "unit", "range", "flag", "date", "page", "bbox"])?;
         let name = o.str_req("name", 1, Some(200), None)?;
         let value = match o.present("value") {
             None => return Err(o.err("value", "Field required")),
@@ -399,6 +404,7 @@ impl ObsRow {
         };
         let unit = o.str_opt("unit", 0, Some(40), None)?;
         let range = o.str_opt("range", 0, Some(80), None)?;
+        let flag = o.str_opt("flag", 0, Some(10), None)?;
         let date = o.date_req("date")?;
         let page = match o.present("page") {
             None => return Err(o.err("page", "Field required")),
@@ -459,6 +465,7 @@ impl ObsRow {
             value,
             unit,
             range,
+            flag,
             date,
             page,
             bbox,
@@ -466,7 +473,7 @@ impl ObsRow {
     }
 
     fn dump(&self) -> Value {
-        json!({
+        let mut out = json!({
             "name": self.name,
             "value": self.value.json(),
             "unit": self.unit,
@@ -474,7 +481,11 @@ impl ObsRow {
             "date": self.date.format("%Y-%m-%d").to_string(),
             "page": self.page,
             "bbox": self.bbox.map(|b| b.to_vec()),
-        })
+        });
+        if let Some(flag) = &self.flag {
+            out["flag"] = json!(flag);
+        }
+        out
     }
 }
 
@@ -601,6 +612,45 @@ fn check(name: &str, ok: bool, reason: &str, detail: Option<&str>) -> Value {
     json!({"name": name, "ok": ok, "reason": if ok { None } else { Some(reason) }, "detail": detail})
 }
 
+/// When the report's language is unknown, a number whose separator reads one way in English and
+/// another in the other report languages ("6.800" is 6.8 or 6800) is held for a person to confirm.
+fn separator_ambiguity(value: &Scalar, unit: Option<&str>) -> Option<String> {
+    let Scalar::Str(printed) = value else {
+        return None;
+    };
+    let en = ownhealth_normalize::parse_value(printed, "en", unit).ok()?;
+    let other = ownhealth_normalize::parse_value(printed, "es", unit).ok()?;
+    match (en.value, other.value) {
+        (Some(a), Some(b)) if a != b => Some(format!(
+            "the report's language is unknown and {} reads as {} or {}: confirm the number",
+            dumps(&json!(printed)),
+            a.normalize(),
+            b.normalize()
+        )),
+        _ if [en.reason.as_deref(), other.reason.as_deref()].contains(&Some("ambiguous_separator")) => Some(format!(
+            "the report's language is unknown and {} has an ambiguous separator: confirm the number",
+            dumps(&json!(printed))
+        )),
+        _ => None,
+    }
+}
+
+/// How the row will be stored, shown beside what the agent copied: comparator, number or code, unit.
+/// Free text is stored as printed, so it reads as null here. The unit comes from the agent's text
+/// (a UCUM annotation such as `{any words}` is kept as written), so the reading goes out wrapped.
+fn read_as(o: &ObservationIn) -> Value {
+    let what = match (&o.value_num, &o.value_code) {
+        (Some(n), _) => format!("{}{}", o.value_cmp.as_deref().unwrap_or(""), n.normalize()),
+        (None, Some(code)) => code.clone(),
+        // free text is stored as printed, which the row already shows
+        _ => return Value::Null,
+    };
+    match o.unit_ucum.as_deref().filter(|u| !u.is_empty()) {
+        Some(unit) if o.value_num.is_some() => wrap(Some(&format!("{what} {unit}"))),
+        _ => wrap(Some(&what)),
+    }
+}
+
 fn failed_reasons(checks: &[Value]) -> Vec<String> {
     checks
         .iter()
@@ -620,6 +670,8 @@ struct Doc {
     pages: Option<i32>,
     collected_at: Option<DateTime<Utc>>,
     reported_at: Option<DateTime<Utc>>,
+    /// The report's language when the importer knew it: its numbers are read with its separators.
+    language: Option<String>,
 }
 
 /// The active documents of this profile a reference names. A sensitive document the caller cannot
@@ -664,19 +716,26 @@ async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<D
 /// The active document of this profile with this id, before visibility.
 async fn load_document(call: &mut Call<'_>, id: Uuid) -> ToolResult<Option<Doc>> {
     let pid = call.profile_id()?;
-    type Row = (Uuid, Option<i32>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+    type Row = (
+        Uuid,
+        Option<i32>,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+    );
     let row: Option<Row> = sqlx::query_as(
-        "select id, pages, collected_at, reported_at from document where id = $1 and profile_id = $2 and status = 'active'",
+        "select id, pages, collected_at, reported_at, language from document where id = $1 and profile_id = $2 and status = 'active'",
     )
     .bind(id)
     .bind(pid)
     .fetch_optional(&mut *call.conn)
     .await?;
-    Ok(row.map(|(id, pages, collected_at, reported_at)| Doc {
+    Ok(row.map(|(id, pages, collected_at, reported_at, language)| Doc {
         id,
         pages,
         collected_at,
         reported_at,
+        language,
     }))
 }
 
@@ -754,6 +813,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     let mut stored = Vec::new();
     let mut reasons = Vec::new();
     let mut any_ungrounded = false;
+    let language = ownhealth_normalize::printed_language(doc.as_ref().and_then(|d| d.language.as_deref()), &call.lang);
     for row in &p.rows {
         let page = i32::try_from(row.page).unwrap_or(i32::MAX);
         let row_doc = if let Some(doc) = &doc {
@@ -776,8 +836,10 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             printed_value: row.value.text(),
             printed_unit: row.unit.clone(),
             printed_range: row.range.clone(),
+            printed_flag: row.flag.clone(),
             effective_at: start_of_day(row.date),
-            lang: call.lang.clone(),
+            // the report's numbers are read in the report's language, never the reader's
+            lang: language.locale.to_string(),
         };
         // a savepoint, so a row the normalizer cannot read does not abort the call's transaction
         let mut observation: Option<ObservationIn> = None;
@@ -801,6 +863,12 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                     }
                 }
                 observation = Some(obs);
+                if !language.known
+                    && !checks.iter().any(|c| c["reason"] == "ambiguous_separator")
+                    && let Some(detail) = separator_ambiguity(&row.value, row.unit.as_deref())
+                {
+                    checks.push(check("value", false, "ambiguous_separator", Some(detail.as_str())));
+                }
             }
             Err(e) => {
                 sp.rollback().await?;
@@ -814,6 +882,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             }
         }
         let mut bbox = None;
+        let mut mismatch = false;
         let mut grounding = "ungrounded";
         match row_doc {
             None => checks.push(check(
@@ -846,9 +915,23 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                     )
                     .await
                 {
+                    Ok(Some(located)) if located.mismatch.is_some() => {
+                        sp.commit().await?;
+                        // the number is on the page but the words around it say something else:
+                        // keep the place so a person can compare, never certify it
+                        bbox = Some(located.bbox);
+                        mismatch = true;
+                        let what = located.mismatch.unwrap_or("result");
+                        checks.push(check(
+                            "grounding",
+                            false,
+                            "not_grounded",
+                            Some(format!("the page prints another {what} here: compare it by hand").as_str()),
+                        ));
+                    }
                     Ok(b) => {
                         sp.commit().await?;
-                        bbox = b;
+                        bbox = b.map(|l| l.bbox);
                         // a scan with no word layer yet (OCR off or pending) cannot ground anything
                         let no_layer = bbox.is_none()
                             && call
@@ -911,7 +994,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             .filter(|c| c.get("ok") != Some(&Value::Bool(true)))
             .collect();
         reasons.extend(failed_reasons(&checks));
-        let grounded = bbox.is_some();
+        let grounded = bbox.is_some() && !mismatch;
         any_ungrounded |= !grounded;
         let failed_names: Vec<Value> = failed.iter().filter_map(|c| c.get("name").cloned()).collect();
         let first_reason = failed
@@ -922,6 +1005,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             "value": match &row.value { Scalar::Str(s) => wrap(Some(s)), other => other.json() },
             "unit": wrap(row.unit.as_deref()),
             "loinc": observation.as_ref().and_then(|o| o.loinc.clone()),
+            "read_as": observation.as_ref().map_or(Value::Null, read_as),
             "grounded": grounded,
             "bbox": bbox.map(|b| b.to_vec()),
             "check": first_reason,
