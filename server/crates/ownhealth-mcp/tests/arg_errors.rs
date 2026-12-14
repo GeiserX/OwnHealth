@@ -113,3 +113,24 @@ fn begin_import_schema_enforces_the_fhir_limit() -> R {
     assert!(validator.is_valid(&arguments));
     Ok(())
 }
+
+/// A daily wearables CSV is capped at the size the import accepts, not the document cap.
+#[test]
+fn begin_import_schema_enforces_the_daily_csv_limit() -> R {
+    let schema = (ownhealth_mcp::tools::imports::BEGIN.input_schema)();
+    let validator = jsonschema::validator_for(&schema)?;
+    let maximum = ownhealth_core::derived_wearables::MAX_BYTES;
+    let mut arguments = json!({
+        "profile": "alex",
+        "request_id": "c52c1939-a477-4cd5-a0a8-d449a7a0f771",
+        "purpose": ownhealth_core::derived_wearables::KIND,
+        "format": ownhealth_core::derived_wearables::FORMAT,
+        "filename": "synthetic.csv",
+        "bytes": maximum,
+        "sha256": "0".repeat(64)
+    });
+    assert!(validator.is_valid(&arguments));
+    arguments["bytes"] = json!(maximum + 1);
+    assert!(!validator.is_valid(&arguments));
+    Ok(())
+}

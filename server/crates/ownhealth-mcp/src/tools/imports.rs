@@ -38,8 +38,12 @@ fn begin_schema() -> Value {
                        "description": "Lowercase hex SHA-256 of the whole file."}
         },
         "required": ["profile", "request_id", "purpose", "format", "filename", "bytes", "sha256"],
-        "if": {"properties": {"format": {"enum": ["fhir_json", "fhir_ndjson"]}}},
-        "then": {"properties": {"bytes": {"maximum": FHIR_BYTES_MAX}}},
+        "allOf": [
+            {"if": {"properties": {"format": {"enum": ["fhir_json", "fhir_ndjson"]}}},
+             "then": {"properties": {"bytes": {"maximum": FHIR_BYTES_MAX}}}},
+            {"if": {"properties": {"format": {"const": daily::FORMAT}}},
+             "then": {"properties": {"bytes": {"maximum": daily::MAX_BYTES}}}}
+        ],
         "additionalProperties": false
     })
 }
