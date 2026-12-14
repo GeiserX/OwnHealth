@@ -1474,7 +1474,7 @@
   {
     "name": "list_records",
     "title": "Clinical records",
-    "description": "List or read clinical records, observations, appointments, and supplement plans with their revisions and source citations. Each record has the id and version that propose_change takes. For observations, query and loinc narrow the list.",
+    "description": "List or read clinical records, observations, appointments, supplement plans and health log records (doses taken or skipped) with their revisions and source citations. Each record has the id and version that propose_change takes. For observations, query and loinc narrow the list.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -1509,7 +1509,8 @@
             "visit",
             "observation",
             "appointment",
-            "supplement_plan"
+            "supplement_plan",
+            "dose_event"
           ]
         },
         "id": {
@@ -1603,7 +1604,8 @@
                 "visit",
                 "observation",
                 "appointment",
-                "supplement_plan"
+                "supplement_plan",
+                "dose_event"
               ]
             },
             "records": {
@@ -1649,6 +1651,14 @@
                     "type": "string",
                     "pattern": "^src_[a-z0-9_]+$",
                     "maxLength": 128
+                  },
+                  "based_on": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^src_[a-z0-9_]+$",
+                      "maxLength": 128
+                    }
                   }
                 },
                 "additionalProperties": false
@@ -1758,6 +1768,7 @@
             "condition",
             "cycle_entry",
             "cycle_interval",
+            "dose_event",
             "family_edge",
             "family_member",
             "immunization",
@@ -2262,6 +2273,113 @@
                       "reported",
                       "inferred"
                     ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "dose_event"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "course_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "medicine": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "dose_state": {
+                    "type": "string",
+                    "enum": [
+                      "taken",
+                      "skipped",
+                      "unknown"
+                    ]
+                  },
+                  "scheduled_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date-time"
+                  },
+                  "occurred_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date-time"
+                  },
+                  "dose": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0.0
+                  },
+                  "unit": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 50
+                  },
+                  "route": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 4000
+                  },
+                  "sensitivity": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "mental_health",
+                        "reproductive",
+                        "sexual_health"
+                      ]
+                    }
                   }
                 }
               }
@@ -3446,6 +3564,27 @@
                 "required": [
                   "title",
                   "body"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "dose_event"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "dose_state"
                 ]
               }
             }

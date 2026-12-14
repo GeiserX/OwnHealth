@@ -1300,3 +1300,171 @@ async fn a_document_left_out_for_a_hidden_id_leaves_its_file_and_count_out_too()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_export_writes_doses_as_medication_administration_and_raw_rows() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (dose export)").await?;
+    let pid = family.profile("alex");
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(pid),
+        ..SrcIn::manual(Some(family.user("alex")))
+    });
+    let opts = WriteOptions::new("person", true);
+    let medicine = |strength: &str| {
+        RecordIn::from_json(
+            "medication",
+            json!({
+                "profile_id": pid, "kind": "medication", "name": "Synthetic ibuprofen", "strength": strength, "med_status": "active"
+            }),
+        )
+    };
+    let course = add_record(&mut tx, &medicine("400 mg")?, &src, RecordOptions::new("person"))
+        .await?
+        .id;
+    let taken = json!({"course_id": course, "dose_state": "taken", "occurred_at": "2026-03-02T08:20:00Z",
+                       "dose": "0.5", "unit": "tablet"});
+    let first = log::add(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        taken.as_object().expect("object"),
+        &[],
+        &src,
+        &opts,
+    )
+    .await?;
+    let fix = json!({"dose": 1});
+    log::correct(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        first.id,
+        fix.as_object().expect("object"),
+        None,
+        &src,
+        &opts,
+        "whole tablet",
+    )
+    .await?;
+    let skip = json!({"course_id": course, "dose_state": "skipped", "scheduled_at": "2026-03-02T20:00:00Z"});
+    let labels = ["mental_health".to_string()];
+    log::add(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        skip.as_object().expect("object"),
+        &labels,
+        &src,
+        &opts,
+    )
+    .await?;
+    supersede_record(
+        &mut tx,
+        course,
+        &medicine("600 mg")?,
+        &src,
+        "person",
+        "changed strength",
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    let manifest = export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    assert_eq!(manifest["counts"]["ownhealth/dose_event"], 3, "{manifest}");
+    let raw = ndjson(&read(&mut zip, "ownhealth/dose_event.ndjson")?)?;
+    assert_eq!(raw.len(), 3);
+    assert!(raw.iter().all(|r| r["course_id"] == json!(course)));
+    let fhir = ndjson(&read(&mut zip, "fhir/MedicationAdministration.ndjson")?)?;
+    assert_eq!(fhir.len(), 3, "every version, tagged with its lifecycle");
+    for resource in &fhir {
+        assert_eq!(
+            resource["supportingInformation"][0]["reference"],
+            format!("MedicationStatement/{course}")
+        );
+    }
+    let old = fhir
+        .iter()
+        .find(|r| r["meta"]["tag"][0]["code"] == "superseded")
+        .expect("original");
+    assert_eq!(old["dosage"]["dose"], json!({"value": 0.5, "unit": "tablet"}));
+    let current: Vec<&Value> = fhir
+        .iter()
+        .filter(|r| r["meta"]["tag"][0]["code"] == "current")
+        .collect();
+    assert_eq!(current.len(), 2);
+    let skipped = current.iter().find(|r| r["status"] == "not-done").expect("skip");
+    assert_eq!(skipped["meta"]["security"][0]["code"], "mental_health");
+    assert!(
+        skipped["subject"]["reference"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("Patient/")
+    );
+    let done = current.iter().find(|r| r["status"] == "completed").expect("dose");
+    assert_eq!(done["dosage"]["dose"]["value"], json!(1));
+    assert_eq!(done["effectiveDateTime"], "2026-03-02T08:20:00Z");
+    Ok(())
+}
+
+#[tokio::test]
+async fn exported_dose_references_the_issuer_course_id_and_inherits_live_labels() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let f = create_rivera_family(&mut tx, "Rivera (imported course)").await?;
+    let pid = f.profile("alex");
+    let src = SrcRef::New(SrcIn::manual(Some(f.user("alex"))));
+    let med = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid, "name":"Synthetic course",
+        "fhir":{"resourceType":"MedicationStatement","id":"issuer-course","status":"active"}}),
+    )?;
+    let course = add_record(&mut tx, &med, &src, RecordOptions::new("import")).await?.id;
+    let raw = json!({"course_id":course,"dose_state":"taken","occurred_at":"2026-03-02T08:00:00Z"});
+    log::add(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        raw.as_object().expect("dose"),
+        &[],
+        &src,
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    let private = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid,"name":"Synthetic course","sensitivity":["mental_health"]}),
+    )?;
+    supersede_record(&mut tx, course, &private, &src, "person", "label").await?;
+    tx.commit().await?;
+    let mut c = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let meds = ndjson(&read(&mut zip, "fhir/MedicationStatement.ndjson")?)?;
+    assert!(meds.iter().any(|m| m["id"] == "issuer-course"));
+    let doses = ndjson(&read(&mut zip, "fhir/MedicationAdministration.ndjson")?)?;
+    assert_eq!(
+        doses[0]["supportingInformation"][0]["reference"],
+        "MedicationStatement/issuer-course"
+    );
+    assert_eq!(log::fhir_labels(&doses[0]), ["mental_health"]);
+    let raw = ndjson(&read(&mut zip, "ownhealth/dose_event.ndjson")?)?;
+    assert_eq!(raw[0]["course_id"], json!(course));
+    assert_eq!(raw[0]["sensitivity"], json!(["mental_health"]));
+    Ok(())
+}

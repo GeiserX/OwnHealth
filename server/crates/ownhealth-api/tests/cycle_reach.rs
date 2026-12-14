@@ -159,13 +159,21 @@ async fn tool(a: &App, token: &str, name: &str, args: Value) -> anyhow::Result<V
 }
 
 /// Every REST route and its methods, read from the route modules the router is built from. Each
-/// `.route(` must parse, so a route written another way fails here instead of being skipped.
+/// `.route(` must parse, so a route written another way fails here instead of being skipped. The
+/// health log kinds share one generic router, so their routes come from the kind registry.
 fn rest_routes() -> Vec<(String, Method)> {
     fn walk(dir: &Path, out: &mut Vec<String>) {
         for entry in dir.read_dir().expect("route source directory") {
             let path = entry.expect("route source entry").path();
             if path.is_dir() {
                 walk(&path, out);
+            } else if path.file_name().is_some_and(|n| n == "health_log.rs") {
+                let source = std::fs::read_to_string(path).expect("route source");
+                assert_eq!(
+                    source.matches(".route(").count(),
+                    4,
+                    "the health log router changed: list its routes below"
+                );
             } else if path.extension().is_some_and(|e| e == "rs") {
                 out.push(std::fs::read_to_string(path).expect("route source"));
             }
@@ -198,6 +206,18 @@ fn rest_routes() -> Vec<(String, Method)> {
         }
     }
     assert_eq!(calls, parsed, "every .route( call parses");
+    for spec in ownhealth_core::health_log::KINDS {
+        let base = format!("/profiles/{{p}}/{}", spec.path);
+        for (path, verb) in [
+            (base.clone(), "GET"),
+            (base.clone(), "POST"),
+            (format!("{base}/{{log_id}}"), "GET"),
+            (format!("{base}/{{log_id}}/correct"), "POST"),
+            (format!("{base}/{{log_id}}/retract"), "POST"),
+        ] {
+            out.insert((path, verb.to_string()));
+        }
+    }
     assert!(out.len() > 150, "the walk found the routes ({})", out.len());
     out.into_iter()
         .map(|(path, verb)| (path, Method::from_bytes(verb.as_bytes()).expect("method")))

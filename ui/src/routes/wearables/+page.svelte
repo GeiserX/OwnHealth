@@ -10,12 +10,13 @@
 	import TrendChart from '#lib/components/TrendChart.svelte';
 	import { axisTicks } from '#lib/logic/axis';
 	import { cgmBands } from '#lib/logic/inbox';
-	import { tileIds } from '#lib/logic/cgm_import';
+	import { tileIds, wearShown } from '#lib/logic/cgm_import';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { hoursMinutes } from '#lib/logic/duration';
 	import { sliceSources, sliceStats } from '#lib/logic/health';
 	import { todayIso } from '#lib/logic/people';
+	import { canImport } from '#lib/logic/grants';
 	import { ago } from '#lib/components/pages2/fmt';
 	import { currentProfile } from '#lib/state/app.svelte';
 	import VendorScores from './VendorScores.svelte';
@@ -217,10 +218,24 @@
 	<div class="card">
 		<div class="empty">
 			{t('h1_w_none')}
-			<div class="p2row" style="justify-content:center;margin-top:10px">
-				<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
-				<a class="btn sm" href="/connections/wearables">{t('h1_w_connect')}</a>
-			</div>
+			<!-- Each way in this person can use, by name: uploading goes with the roles that import
+			     (canImport, as the server decides it); phone push, Nightscout and connections with can_manage. -->
+			{#if profile?.can_manage}
+				{t('h1_w_options')}
+				<div class="p2row" style="justify-content:center;margin-top:10px">
+					<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
+					<a class="btn sm" href="/inbox">{t('h1_w_phone')}</a>
+					<a class="btn sm" href="/connections/wearables">{t('h1_w_connect')}</a>
+				</div>
+			{:else if profile && canImport(profile)}
+				{t('h1_w_upload')}
+				<div class="p2row" style="justify-content:center;margin-top:10px">
+					<a class="btn sm pri" href="/import-review">{t('h1_w_import')}</a>
+				</div>
+				<div class="note" style="margin-top:10px">{tf('h1_w_more', { name: profile.display_name })}</div>
+			{:else}
+				<div class="note" style="margin-top:10px">{tf('h1_w_read_only', { name: profile?.display_name ?? '' })}</div>
+			{/if}
 		</div>
 	</div>
 {:else if w.data}
@@ -337,11 +352,12 @@
 		{:else if cgmShown && cgmShown.readings > 0}
 			{@const g = cgmShown}
 			{@const bands = cgmBands(g, CGM_BANDS.map(([k]) => k))}
+			{@const wear = wearShown(g)}
 			<div class="cgm">
 				<div><div class="dim">{t('h1_cgm_tir')}</div><b class="num">{g.in_range_pct == null ? '—' : fmtNum(g.in_range_pct, 1) + ' %'}</b></div>
 				<div><div class="dim">{t('h1_cgm_mean')}</div><b class="num" style="white-space:nowrap">{g.mean_mg_dl == null ? '—' : fmtNum(g.mean_mg_dl, 0) + ' mg/dL'}</b></div>
 				<div><div class="dim">GMI</div><b class="num">{g.gmi_percent == null ? '—' : fmtNum(g.gmi_percent, 1) + ' %'}</b></div>
-				<div><div class="dim">{t('h1_cgm_wear')}</div><b class="num">{fmtNum(g.wear_fraction * 100, 0)} %</b></div>
+				<div><div class="dim">{t('h1_cgm_wear')}</div><b class="num">{wear.below ? '< ' : ''}{fmtNum(wear.pct, 0)} %</b></div>
 			</div>
 			<!-- Not valid: the server gives no range figures, so no bar and no legend (a missing band is not 0 %). -->
 			{#if bands}

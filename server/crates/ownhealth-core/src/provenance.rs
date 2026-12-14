@@ -31,7 +31,7 @@ pub const SRC_KINDS: [&str; 9] = [
 ];
 
 /// Tables whose rows carry src_id, in lookup order for `resolve_src`.
-pub const FACT_TABLES: [&str; 18] = [
+pub const FACT_TABLES: [&str; 19] = [
     "observation",
     "condition",
     "medication_statement",
@@ -50,10 +50,11 @@ pub const FACT_TABLES: [&str; 18] = [
     "care_directive",
     "cycle_entry",
     "cycle_interval",
+    "dose_event",
 ];
 
 /// The subset of [`FACT_TABLES`] that carry a `supersedes` column.
-pub const SUPERSEDABLE_FACT_TABLES: [&str; 16] = [
+pub const SUPERSEDABLE_FACT_TABLES: [&str; 17] = [
     "observation",
     "condition",
     "medication_statement",
@@ -70,6 +71,7 @@ pub const SUPERSEDABLE_FACT_TABLES: [&str; 16] = [
     "cycle_interval",
     "appointment",
     "supplement_plan",
+    "dose_event",
 ];
 
 fn system() -> String {
