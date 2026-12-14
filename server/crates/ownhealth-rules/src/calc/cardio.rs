@@ -724,8 +724,8 @@ fn lipid_draw(draws: &[Draw]) -> Option<(&Obs, &Obs)> {
         .iter()
         .enumerate()
         .filter_map(|(i, d)| {
-            let tc = d.obs.get("total_cholesterol")?;
-            let hdl = d.obs.get("hdl_c")?;
+            let tc = d.one("total_cholesterol")?;
+            let hdl = d.one("hdl_c")?;
             (tc.date == hdl.date).then_some((i, tc, hdl))
         })
         .max_by_key(|(i, tc, _)| (tc.date, *i))
