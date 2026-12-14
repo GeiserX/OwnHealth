@@ -191,15 +191,19 @@ pub(crate) async fn hidden_reasons_for(
     };
     let foreign = |p: Option<Uuid>| p.is_some_and(|p| p != pid);
 
-    type SrcRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>, bool);
+    type SrcRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>, bool, bool);
     let rows: Vec<SrcRow> = sqlx::query_as(
-        "select s.id, s.kind, s.profile_id, s.document_id, d.profile_id, s.document_detached \
+        "select s.id, s.kind, s.profile_id, s.document_id, d.profile_id, s.document_detached, \
+         (s.import_ref like 'archive:%') is true \
          from src s left join document d on d.id = s.document_id where s.id = any($1)",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
-    for (id, kind, profile_id, doc_id, doc_profile_id, detached) in rows {
+    // archive sources need the corroboration check below; most calls cite none and skip that query
+    let mut archive = false;
+    for (id, kind, profile_id, doc_id, doc_profile_id, detached, from_archive) in rows {
+        archive |= from_archive;
         if detached || foreign(profile_id) || (doc_id.is_some() && doc_profile_id != Some(pid)) {
             hide(&mut out, &id, Why::Foreign);
         }
@@ -208,15 +212,19 @@ pub(crate) async fn hidden_reasons_for(
         }
     }
 
-    let attached = sqlx::query_as::<_, ownhealth_core::archive::Corroboration>(
-        "select c.src_id, c.record_id, c.profile_id, d.id as document_id, c.category, c.sensitivity
-         from corroborated_fact c join src s on s.id = c.src_id
-         left join document d on d.id = s.document_id and d.profile_id = c.profile_id and d.status = 'active'
-         where c.src_id = any($1) and s.import_ref like 'archive:%'",
-    )
-    .bind(&ids)
-    .fetch_all(&mut *conn)
-    .await?;
+    let attached = if archive {
+        sqlx::query_as::<_, ownhealth_core::archive::Corroboration>(
+            "select c.src_id, c.record_id, c.profile_id, d.id as document_id, c.category, c.sensitivity
+             from corroborated_fact c join src s on s.id = c.src_id
+             left join document d on d.id = s.document_id and d.profile_id = c.profile_id and d.status = 'active'
+             where c.src_id = any($1) and s.import_ref like 'archive:%'",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+    } else {
+        Vec::new()
+    };
     let docs: Vec<_> = attached.iter().filter_map(|r| r.document_id).collect();
     let opened = ownhealth_core::documents::files_open(conn, perm, &docs).await?;
     for row in attached {
