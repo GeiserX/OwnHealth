@@ -172,9 +172,10 @@ async fn cursor_is_bound_to_query_and_token() -> R {
     a["query"] = json!("otro");
     a["cursor"] = json!(cursor);
     assert_eq!(c.call_tool("search_observations", a).await?.err()["code"], "bad_input");
-    let (body, mac) = cursor.split_once('.').expect("body.mac");
-    let tail = if &body[body.len() - 2..] != "AA" { "AA" } else { "BB" };
-    let forged = format!("{}{tail}.{mac}", &body[..body.len() - 2]);
+    // the cursor is sealed: one changed character must not open
+    let mid = cursor.len() / 2;
+    let flip = if &cursor[mid..mid + 1] == "A" { "B" } else { "A" };
+    let forged = format!("{}{flip}{}", &cursor[..mid], &cursor[mid + 1..]);
     let mut a = args.clone();
     a["cursor"] = json!(forged);
     assert_eq!(c.call_tool("search_observations", a).await?.err()["code"], "bad_input");
@@ -638,5 +639,25 @@ async fn the_family_section_is_on_the_first_status_page_only() -> R {
         .await?
         .ok();
     assert!(next["data"].get("family").is_none(), "{next}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_fit_says_so() -> R {
+    let w = world().await?;
+    w.fakes.set_state(StateMode::Crowded);
+    let c = w.connect(&w.token(carmen_tok()).await?).await?;
+    let env = c
+        .call_tool("get_health_status", json!({"profile": "carmen"}))
+        .await?
+        .ok();
+    assert_eq!(env["budget"]["over_budget"], true, "{}", env["budget"]);
+    // an answer that fits carries no such mark
+    w.fakes.set_state(StateMode::Normal);
+    let env = c
+        .call_tool("get_health_status", json!({"profile": "carmen"}))
+        .await?
+        .ok();
+    assert!(env["budget"].get("over_budget").is_none(), "{}", env["budget"]);
     Ok(())
 }

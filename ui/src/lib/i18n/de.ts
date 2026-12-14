@@ -2,6 +2,15 @@
 import type { Table } from './langs.ts';
 
 export const de: Table = {
+	// ---- Import review: Apple Health birth date one day off ----
+	i2_bd_t: "Ist dieser Apple-Health-Export deiner?",
+	i2_bd_d: "Der Export nennt den {export} als Geburtsdatum, dieses Profil den {profile}. Ein Tag Unterschied kommt oft von einer Zeitzonenverschiebung auf dem Telefon. Bis zur Entscheidung wird nichts importiert, und das Geburtsdatum des Profils bleibt, wie es ist.",
+	i2_bd_yes: "Ja, das ist mein Export",
+	i2_bd_discard: "Export verwerfen",
+	i2_bd_discard_d: "Der Export verschwindet aus Dokumente, und nichts daraus wird importiert.",
+	i2_bd_far_t: "Dieser Apple-Health-Export nennt ein anderes Geburtsdatum",
+	i2_bd_far_d: "Der Export nennt den {export} als Geburtsdatum, dieses Profil jetzt den {profile}. Zwei oder mehr Tage Unterschied bedeuten meist, dass der Export zu einer anderen Person gehört, daher lässt er sich für dieses Profil nicht bestätigen. Beim Verwerfen wird nichts importiert, und die Datei lässt sich danach in das richtige Profil hochladen.",
+	i2_act_apple_health_birth_date_confirm: "Apple-Health-Export trotz einem Tag Unterschied im Geburtsdatum behalten",
 	// ---- Health log ----
 	hl_nav: "Gesundheitstagebuch",
 	hl_intro: "Was du mit der Zeit festhältst, jeweils mit Datum. Eine Korrektur behält die frühere Version im Verlauf.",
@@ -915,7 +924,9 @@ export const de: Table = {
 	i2_egress_none: "Kein aktives Token, also kann nichts hinausgehen.",
 	i2_egress_facts: "von {max} Fakten · {mb} von {maxmb} MB",
 	i2_egress_lookups: "von {max} Variantenabfragen",
-	i2_egress_note: "Ratenlimit 60 Aufrufe/min, Burst 20. Antworten haben standardmäßig ~4k Tokens, höchstens 15k. Die Standards lassen sich pro Token ändern.",
+	i2_egress_note: "Ratenlimit 60 Aufrufe/min, Burst 20. Antworten haben standardmäßig ~4k Tokens, höchstens 15k. Die Limits werden um Mitternacht in der Zeitzone dieser Installation zurückgesetzt.",
+	i2_egress_pick: "Token, dessen Budget angezeigt wird",
+	i2_t_expired: "Abgelaufen am {day}",
 	i2_tools: "Die Werkzeuge",
 	i2_tools_d: "tools/list wird nach Berechtigung gefiltert",
 	i2_tools_note: "Kein Werkzeug kann Daten teilen, exportieren oder nach außen senden. Jedes Schreiben landet in der Prüfwarteschlange.",
@@ -1714,6 +1725,7 @@ export const de: Table = {
 	i2_tool_cited: "die Berechtigung der zitierten Angabe (+ read:documents_text für ihren Text)",
 	i2_tool_queue: "Prüfwarteschlange",
 	i2_tool_perday: "{n}/Tag",
+	i2_tool_page: "{n}/Tag; eine noch nicht ausgelesene Seite braucht zusätzlich read:labs, read:vitals, read:records, read:genome und read:sensitive, den Genom-Schalter für Agenten und ein erwachsenes Profil",
 	i2_revoke_failed: "„{label}“ ließ sich nicht widerrufen: {msg}",
 	i2_audit_show: "Zeigen",
 	i2_audit_agents: "Agenten (MCP)",

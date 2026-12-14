@@ -2,6 +2,15 @@
 import type { Table } from './langs.ts';
 
 export const pt: Table = {
+	// ---- Import review: Apple Health birth date one day off ----
+	i2_bd_t: "Esta exportação do Apple Health é tua?",
+	i2_bd_d: "A exportação indica {export} como data de nascimento e este perfil indica {profile}. Um dia de diferença vem muitas vezes de uma mudança de fuso horário no telemóvel. Nada é importado até haver uma decisão, e a data de nascimento do perfil não muda.",
+	i2_bd_yes: "Sim, é a minha exportação",
+	i2_bd_discard: "Descartar a exportação",
+	i2_bd_discard_d: "A exportação sai de Documentos e nada dela é importado.",
+	i2_bd_far_t: "Esta exportação do Apple Health indica outra data de nascimento",
+	i2_bd_far_d: "A exportação indica {export} como data de nascimento e este perfil indica agora {profile}. Dois ou mais dias de diferença costumam significar que a exportação é de outra pessoa, por isso não pode ser confirmada para este perfil. Ao descartá-la nada é importado, e o ficheiro pode depois ser enviado para o perfil certo.",
+	i2_act_apple_health_birth_date_confirm: "Exportação do Apple Health mantida com um dia de diferença na data de nascimento",
 	// ---- Health log ----
 	hl_nav: "Diário de saúde",
 	hl_intro: "O que registas ao longo do tempo, cada coisa com a sua data. Uma correção guarda a versão anterior no histórico.",
@@ -915,7 +924,9 @@ export const pt: Table = {
 	i2_egress_none: "Não há tokens ativos, por isso nada pode sair.",
 	i2_egress_facts: "de {max} dados · {mb} de {maxmb} MB",
 	i2_egress_lookups: "de {max} pesquisas de variantes",
-	i2_egress_note: "Limite de 60 chamadas/min, rajada de 20. As respostas rondam os 4k tokens, 15k no máximo. Os valores ajustam-se por token.",
+	i2_egress_note: "Limite de 60 chamadas/min, rajada de 20. As respostas rondam os 4k tokens, 15k no máximo. Os limites reiniciam-se à meia-noite no fuso horário desta instalação.",
+	i2_egress_pick: "Token cujo orçamento é mostrado",
+	i2_t_expired: "Expirou em {day}",
 	i2_tools: "As ferramentas",
 	i2_tools_d: "tools/list é filtrado por permissão",
 	i2_tools_note: "Nenhuma ferramenta pode partilhar, exportar ou enviar dados para fora. Toda a escrita vai parar à fila de revisão.",
@@ -1714,6 +1725,7 @@ export const pt: Table = {
 	i2_tool_cited: "a permissão do dado citado (+ read:documents_text para o seu texto)",
 	i2_tool_queue: "fila de revisão",
 	i2_tool_perday: "{n}/dia",
+	i2_tool_page: "{n}/dia; uma página ainda não extraída também precisa de read:labs, read:vitals, read:records, read:genome e read:sensitive, do interruptor de genoma para agentes e de um perfil adulto",
 	i2_revoke_failed: "Não foi possível revogar «{label}»: {msg}",
 	i2_audit_show: "Mostrar",
 	i2_audit_agents: "Agentes (MCP)",

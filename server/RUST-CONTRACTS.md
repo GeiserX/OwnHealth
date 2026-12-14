@@ -192,7 +192,7 @@ supersede_record / retract_record / get_record / record_history / list_records /
 auto_accept(row_conf, &[Check], allowance, identity, threshold) -> Decision { auto, reasons, why_not }
 Check::pass(name) / Check::fail(name, reason); REASON_CODES, SOURCE_ALLOWANCES
 // review
-route_fact(conn, RouteFact::new(&obs, &src, &checks, row_conf, allowance, identity) { threshold, provisional, ... })
+route_fact(conn, RouteFact::new(&obs, effective_precision, &src, &checks, row_conf, allowance, identity) { threshold, provisional, ... })
 create_extraction_run(conn, document_id, extractor, version, config_hash, engine, engine_version) -> Uuid
 submit_candidate(conn, run_id, &CandidateIn, allowance, identity, threshold, provisional) -> RouteResult
 create_item(conn, &ReviewItemIn) -> Uuid; get_item; list_items(conn, &ItemQuery); count_open

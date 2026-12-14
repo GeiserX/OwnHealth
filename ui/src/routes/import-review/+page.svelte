@@ -27,7 +27,7 @@
 	import type { InboxSource } from '#lib/api/inbox';
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
-	import { FHIR_ITEM_KINDS, clinvarFailing, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clinvarFailing, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -99,6 +99,8 @@
 	// The observations saved for the scan being entered; "Done" needs at least one.
 	let enteredIds = $state<string[]>([]);
 	let confirmDismiss = $state<string | null>(null);
+	// "Discard" on an Apple Health export held for its birth date waits for a second click: it retracts the export.
+	let confirmDiscard = $state<string | null>(null);
 	function enter(id: string | null) {
 		entering = id;
 		enteredIds = [];
@@ -494,6 +496,8 @@
 		// A scan's chip already says what it is; the line names the file.
 		if (i.kind === 'family_proposal') return proposalTitle(p as FamilyProposal, i18n.lang, (k, v) => (v ? tf(k, v) : t(k)));
 		if (i.kind === 'pending_document' && i.document_id && docName(i.document_id)) return docName(i.document_id);
+		const hold = birthDateHold(i, i18n.lang);
+		if (hold) return t(hold.confirmable ? 'i2_bd_t' : 'i2_bd_far_t');
 		return t('i2_kind_' + i.kind);
 	}
 	function otherText(i: ReviewItem): string {
@@ -769,6 +773,7 @@
 					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
 					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
+					{@const hold = birthDateHold(it, i18n.lang)}
 					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change || it.id === itemParam ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
@@ -781,6 +786,7 @@
 								{#if it.kind === 'imaging_study' && imagingAcceptable(it)}<div class="dim" style="font-size:11.5px">{t('i2_img_accept_d')}</div>{/if}
 								{#if it.kind === 'fhir_unmapped_summary'}<div class="dim" style="font-size:11.5px">{t(unmappedKeys(unmappedSummary(it) ?? {}).note)}</div>{/if}
 								{#if it.kind === 'family_proposal'}<div class="dim" style="font-size:11.5px">{t('i2_fp_d')}</div>{/if}
+								{#if hold}<div style="font-size:11.5px">{tf(hold.confirmable ? 'i2_bd_d' : 'i2_bd_far_d', { export: hold.export, profile: hold.profile })}</div>{/if}
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
 									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
@@ -866,6 +872,10 @@
 							{:else if it.kind === 'family_proposal'}
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
+							{:else if hold}
+								<!-- an Apple Health export one day off the profile's birth date: kept and imported, or discarded; two or more days off: only discarded -->
+								{#if hold.confirmable}<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, birthDateConfirmEdits(it)))} disabled={busy}>{t('i2_bd_yes')}</button>{/if}
+								<button class="btn sm no" onclick={() => (confirmDiscard = it.id)} aria-expanded={confirmDiscard === it.id} disabled={busy}>{t('i2_bd_discard')}</button>
 							{:else if it.kind === 'imaging_study'}
 								<!-- a patient who is not the profile's, or one of several on the disc, can still be added; a UID that another record or patient holds cannot -->
 								{#if imagingAcceptable(it)}<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>{/if}
@@ -875,6 +885,13 @@
 							{/if}
 						</td>
 					</tr>
+					{#if confirmDiscard === it.id && hold && it.document_id}
+						{@const held = it.document_id}
+						<tr class="sub" data-row-of={it.id}><td colspan="4">
+							<!-- retracting the export closes its open items, this one with it -->
+							<ConfirmRow text={t('i2_bd_discard_d')} confirmLabel={t('i2_bd_discard')} {busy} onconfirm={() => act(async () => { await retractDocument(held, 'Apple Health export discarded: its birth date differs from the profile'); confirmDiscard = null; })} oncancel={() => (confirmDiscard = null)} />
+						</td></tr>
+					{/if}
 					{#if confirmDismiss === it.id}
 						<tr class="sub" data-row-of={it.id}><td colspan="4">
 							<ConfirmRow text={t('i2_scan_dismiss_d')} confirmLabel={t('i2_dismiss')} {busy} onconfirm={() => act(async () => { await dismissReview(it.id); enter(null); })} oncancel={() => (confirmDismiss = null)} />

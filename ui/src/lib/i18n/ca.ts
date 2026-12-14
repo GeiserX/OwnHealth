@@ -2,6 +2,15 @@
 import type { Table } from './langs.ts';
 
 export const ca: Table = {
+	// ---- Import review: Apple Health birth date one day off ----
+	i2_bd_t: "És teva aquesta exportació d'Apple Health?",
+	i2_bd_d: "L'exportació indica {export} com a data de naixement i aquest perfil indica {profile}. Un dia de diferència sol venir d'un canvi de zona horària al telèfon. No s'importa res fins que es decideixi, i la data de naixement del perfil no canvia.",
+	i2_bd_yes: "Sí, és la meva exportació",
+	i2_bd_discard: "Descartar l'exportació",
+	i2_bd_discard_d: "L'exportació surt de Documents i no se n'importa res.",
+	i2_bd_far_t: "Aquesta exportació d'Apple Health indica una altra data de naixement",
+	i2_bd_far_d: "L'exportació indica {export} com a data de naixement i aquest perfil indica ara {profile}. Dos o més dies de diferència solen voler dir que l'exportació és d'una altra persona, així que no es pot confirmar per a aquest perfil. En descartar-la no s'importa res, i després el fitxer es pot pujar al perfil correcte.",
+	i2_act_apple_health_birth_date_confirm: "Exportació d'Apple Health conservada amb un dia de diferència en la data de naixement",
 	// ---- Health log ----
 	hl_nav: "Diari de salut",
 	hl_intro: "El que registres amb el temps, cada cosa amb la seva data. Una correcció desa la versió anterior a l'historial.",
@@ -915,7 +924,9 @@ export const ca: Table = {
 	i2_egress_none: "No hi ha tokens actius, així que no pot sortir res.",
 	i2_egress_facts: "de {max} dades · {mb} de {maxmb} MB",
 	i2_egress_lookups: "de {max} cerques de variants",
-	i2_egress_note: "Límit de 60 crides/min, ràfega de 20. Les respostes voregen els 4k tokens, 15k com a màxim. Els valors s'ajusten per token.",
+	i2_egress_note: "Límit de 60 crides/min, ràfega de 20. Les respostes voregen els 4k tokens, 15k com a màxim. Els límits es reinicien a mitjanit a la zona horària d'aquesta instal·lació.",
+	i2_egress_pick: "Token del qual es mostra el pressupost",
+	i2_t_expired: "Va caducar el {day}",
 	i2_tools: "Les eines",
 	i2_tools_d: "tools/list es filtra per permís",
 	i2_tools_note: "Cap eina no pot compartir, exportar ni enviar dades fora. Tota escriptura acaba a la cua de revisió.",
@@ -1714,6 +1725,7 @@ export const ca: Table = {
 	i2_tool_cited: "el permís de la dada citada (+ read:documents_text per al seu text)",
 	i2_tool_queue: "cua de revisió",
 	i2_tool_perday: "{n}/dia",
+	i2_tool_page: "{n}/dia; una pàgina encara sense extreure també necessita read:labs, read:vitals, read:records, read:genome i read:sensitive, l’interruptor de genoma per a agents i un perfil adult",
 	i2_revoke_failed: "No s'ha pogut revocar «{label}»: {msg}",
 	i2_audit_show: "Mostrar",
 	i2_audit_agents: "Agents (MCP)",

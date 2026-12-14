@@ -789,7 +789,8 @@ struct OpenAgentProposal<'p> {
     profile: Uuid,
 }
 
-type AgentProposal = (Uuid, Option<Uuid>, Option<Value>);
+/// The open proposal's id, document and stored payload.
+pub type AgentProposal = (Uuid, Option<Uuid>, Value);
 
 impl LockPlan for OpenAgentProposal<'_> {
     type Out = Option<AgentProposal>;
@@ -801,7 +802,7 @@ impl LockPlan for OpenAgentProposal<'_> {
     ) -> Gathered<'a, Option<AgentProposal>> {
         Box::pin(async move {
             let found: Option<AgentProposal> = sqlx::query_as(
-                "select id, document_id, payload->'rows' from review_item
+                "select id, document_id, payload from review_item
                  where kind = 'agent_proposal' and proposed_by_token = $1
                  and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' order by id limit 1",
             )
@@ -829,7 +830,7 @@ pub async fn lock_open_agent_proposal(
     token: Option<Uuid>,
     hash: &str,
     profile: Uuid,
-) -> Result<Option<(Uuid, Option<Uuid>, Option<Value>)>> {
+) -> Result<Option<AgentProposal>> {
     let mut plan = OpenAgentProposal { token, hash, profile };
     Ok(lock_planned(conn, &mut plan).await?.and_then(|(found, _)| found))
 }

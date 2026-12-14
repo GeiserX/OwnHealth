@@ -113,6 +113,7 @@ async fn export_zip() -> R {
             cells: json!({"value": {"text": v}}),
             row_conf: conf,
             observation: obs(pid, v, "2026-09-14")?,
+            effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
             checks: vec![],
         })
     };
@@ -1156,6 +1157,7 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
             previous_fields: Map::new(),
             next_fields: None,
             required_documents: vec![doc],
+            replaces_note: None,
         };
         let item = ReviewItemIn {
             kind: MCP_CHANGE_KIND.into(),

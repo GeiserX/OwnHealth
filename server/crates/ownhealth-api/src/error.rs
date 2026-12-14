@@ -66,6 +66,10 @@ impl From<Error> for ApiError {
             Error::Review(m) if m == ownhealth_imaging::upload::UPLOAD_LOST => {
                 ApiError::new(StatusCode::CONFLICT, "upload_lost", m)
             }
+            // a birth-date confirmation made against dates that changed while the item was open
+            Error::Review(m) if m == ownhealth_ingest_structured::apple_health::BIRTH_DATE_CHANGED => {
+                ApiError::new(StatusCode::CONFLICT, "birth_date_changed", m)
+            }
             Error::Review(m) | Error::Lifecycle(m) | Error::Provenance(m) => {
                 ApiError::new(StatusCode::CONFLICT, "conflict", m)
             }

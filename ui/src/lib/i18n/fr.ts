@@ -2,6 +2,15 @@
 import type { Table } from './langs.ts';
 
 export const fr: Table = {
+	// ---- Import review: Apple Health birth date one day off ----
+	i2_bd_t: "Cet export Apple Health est-il le vôtre ?",
+	i2_bd_d: "L'export indique le {export} comme date de naissance, et ce profil le {profile}. Un jour d'écart vient souvent d'un décalage de fuseau horaire sur le téléphone. Rien n'est importé avant la décision, et la date de naissance du profil ne change pas.",
+	i2_bd_yes: "Oui, c'est mon export",
+	i2_bd_discard: "Écarter l'export",
+	i2_bd_discard_d: "L'export quitte Documents et rien n'en est importé.",
+	i2_bd_far_t: "Cet export Apple Health indique une autre date de naissance",
+	i2_bd_far_d: "L'export indique le {export} comme date de naissance, et ce profil indique maintenant le {profile}. Deux jours d'écart ou plus signifient en général que l'export appartient à une autre personne, il ne peut donc pas être confirmé pour ce profil. En l'écartant, rien n'est importé, et le fichier peut ensuite être envoyé vers le bon profil.",
+	i2_act_apple_health_birth_date_confirm: "Export Apple Health conservé malgré un jour d'écart dans la date de naissance",
 	// ---- Health log ----
 	hl_nav: "Journal de santé",
 	hl_intro: "Ce que vous notez au fil du temps, chaque élément avec sa date. Une correction garde la version précédente dans l'historique.",
@@ -915,7 +924,9 @@ export const fr: Table = {
 	i2_egress_none: "Aucun jeton actif, donc rien ne peut sortir.",
 	i2_egress_facts: "sur {max} données · {mb} sur {maxmb} Mo",
 	i2_egress_lookups: "sur {max} recherches de variants",
-	i2_egress_note: "Limite de 60 appels/min, rafale de 20. Les réponses font ~4k jetons par défaut, 15k au maximum. Les valeurs par défaut se modifient par jeton.",
+	i2_egress_note: "Limite de 60 appels/min, rafale de 20. Les réponses font ~4k jetons par défaut, 15k au maximum. Les limites se réinitialisent à minuit dans le fuseau horaire de cette installation.",
+	i2_egress_pick: "Jeton dont le budget est affiché",
+	i2_t_expired: "Expiré le {day}",
 	i2_tools: "Les outils",
 	i2_tools_d: "tools/list est filtré par autorisation",
 	i2_tools_note: "Aucun outil ne peut partager, exporter ou envoyer des données à l'extérieur. Toute écriture arrive dans la file de vérification.",
@@ -1714,6 +1725,7 @@ export const fr: Table = {
 	i2_tool_cited: "l'autorisation de la donnée citée (+ read:documents_text pour son texte)",
 	i2_tool_queue: "file de vérification",
 	i2_tool_perday: "{n}/jour",
+	i2_tool_page: "{n}/jour ; une page pas encore extraite demande aussi read:labs, read:vitals, read:records, read:genome et read:sensitive, l’interrupteur génome des agents et un profil adulte",
 	i2_revoke_failed: "Impossible de révoquer « {label} » : {msg}",
 	i2_audit_show: "Afficher",
 	i2_audit_agents: "Agents (MCP)",

@@ -361,6 +361,7 @@ mod tests {
                 printed_range: Some(row.text("ref_range")),
                 printed_flag: None,
                 effective_at: "2026-06-18T00:00:00+00:00".parse()?,
+                effective_precision: Default::default(),
                 lang: locale,
                 specimen: None,
                 provider: ext.template.as_ref().map(|t| t.provider_name.as_str()),
@@ -378,6 +379,7 @@ mod tests {
             cells: row.cells.as_dict(),
             row_conf: row.conf(page.spec.prior),
             observation: normalized.observation,
+            effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
             checks,
         };
         let outcome = submit_candidate(

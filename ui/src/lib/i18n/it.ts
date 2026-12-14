@@ -2,6 +2,15 @@
 import type { Table } from './langs.ts';
 
 export const it: Table = {
+	// ---- Import review: Apple Health birth date one day off ----
+	i2_bd_t: "Questa esportazione di Apple Health è tua?",
+	i2_bd_d: "L'esportazione indica il {export} come data di nascita e questo profilo il {profile}. Un giorno di differenza dipende spesso da un cambio di fuso orario sul telefono. Nulla viene importato prima della decisione, e la data di nascita del profilo non cambia.",
+	i2_bd_yes: "Sì, è la mia esportazione",
+	i2_bd_discard: "Scartare l'esportazione",
+	i2_bd_discard_d: "L'esportazione esce da Documenti e non ne viene importato nulla.",
+	i2_bd_far_t: "Questa esportazione di Apple Health indica un'altra data di nascita",
+	i2_bd_far_d: "L'esportazione indica il {export} come data di nascita e questo profilo ora il {profile}. Due o più giorni di differenza indicano di solito che l'esportazione appartiene a un'altra persona, quindi non si può confermare per questo profilo. Scartandola non viene importato nulla, e il file si può poi caricare nel profilo giusto.",
+	i2_act_apple_health_birth_date_confirm: "Esportazione di Apple Health mantenuta con un giorno di differenza nella data di nascita",
 	// ---- Health log ----
 	hl_nav: "Diario della salute",
 	hl_intro: "Ciò che registri nel tempo, ognuno con la sua data. Una correzione conserva la versione precedente nella cronologia.",
@@ -915,7 +924,9 @@ export const it: Table = {
 	i2_egress_none: "Nessun token attivo, quindi non può uscire nulla.",
 	i2_egress_facts: "di {max} dati · {mb} di {maxmb} MB",
 	i2_egress_lookups: "di {max} ricerche di varianti",
-	i2_egress_note: "Limite di 60 chiamate/min, picco di 20. Le risposte sono di ~4k token per impostazione predefinita, 15k al massimo. I valori predefiniti si modificano per token.",
+	i2_egress_note: "Limite di 60 chiamate/min, picco di 20. Le risposte sono di ~4k token per impostazione predefinita, 15k al massimo. I limiti si azzerano a mezzanotte nel fuso orario di questa installazione.",
+	i2_egress_pick: "Token di cui è mostrato il budget",
+	i2_t_expired: "Scaduto il {day}",
 	i2_tools: "Gli strumenti",
 	i2_tools_d: "tools/list è filtrato per permesso",
 	i2_tools_note: "Nessuno strumento può condividere, esportare o inviare dati all'esterno. Ogni scrittura finisce nella coda di revisione.",
@@ -1714,6 +1725,7 @@ export const it: Table = {
 	i2_tool_cited: "il permesso del dato citato (+ read:documents_text per il suo testo)",
 	i2_tool_queue: "coda di revisione",
 	i2_tool_perday: "{n}/giorno",
+	i2_tool_page: "{n}/giorno; una pagina non ancora estratta richiede anche read:labs, read:vitals, read:records, read:genome e read:sensitive, l’interruttore genoma per gli agenti e un profilo adulto",
 	i2_revoke_failed: "Impossibile revocare «{label}»: {msg}",
 	i2_audit_show: "Mostra",
 	i2_audit_agents: "Agenti (MCP)",
