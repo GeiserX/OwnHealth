@@ -199,7 +199,7 @@ from get_family_history view members; for a family_edge, from get_family_history
 record_kind's schema; closed codes list their accepted values. Send a new request_id per change; a \
 repeat with the same request_id returns the first answer. Nothing is saved until a person confirms it \
 in the review queue; proposal_id is the review item's id and review_url opens it. Observations read off \
-a document page, notes and genome finding statuses go through propose.",
+a document page and notes go through propose. A genome finding status cannot be proposed.",
     input_schema,
     any_scope: &[
         "read:summary",
