@@ -672,17 +672,15 @@ pub fn observation(r: &Value) -> Mapped {
         }
         return unmapped("Observation without a value");
     }
-    use ownhealth_core::observations::EffectivePrecision;
+    use ownhealth_core::observations::{EffectivePrecision, exact_offset_minutes};
     // The precision describes the `effective*` value only when that value parsed: a time taken from
-    // `issued` (or none at all) states no timing of the measurement. Length counts chars, as
-    // `parse_datetime` does.
-    let precision = match effective
-        .filter(|v| parse_datetime(Some(v)).is_some())
-        .and_then(Value::as_str)
-        .map(|s| s.chars().count())
-    {
-        Some(10) => EffectivePrecision::Date,
-        Some(n) if n > 10 => EffectivePrecision::Exact,
+    // `issued` (or none at all) states no timing of the measurement. Nor does a time whose offset
+    // the record cannot keep (beyond ±14:00, or with seconds): it stays the instant, unstated.
+    // Length counts chars, as `parse_datetime` does.
+    let parsed = effective.and_then(|v| Some((v.as_str()?.chars().count(), parse_datetime(Some(v))?)));
+    let precision = match parsed {
+        Some((10, _)) => EffectivePrecision::Date,
+        Some((n, at)) if n > 10 && exact_offset_minutes(&at).is_ok() => EffectivePrecision::Exact,
         _ => EffectivePrecision::Unspecified,
     };
     for row in &mut rows {
@@ -1513,6 +1511,15 @@ mod tests {
             (EffectivePrecision::Exact, at("2026-06-02T08:00:00+02:00"))
         );
         assert_eq!(precision_and_time("2026-06-02").0, EffectivePrecision::Date);
+        // an offset the record cannot keep: the instant stays, its timing is unstated
+        for (odd, utc) in [
+            ("2026-06-02T08:00:00+15:00", "2026-06-01T17:00:00Z"),
+            ("2026-06-02T08:00:00+01:00:30", "2026-06-02T06:59:30Z"),
+        ] {
+            let (precision, time) = precision_and_time(odd);
+            assert_eq!(precision, EffectivePrecision::Unspecified, "{odd}");
+            assert_eq!(time.map(|t| t.to_utc()), at(utc).map(|t| t.to_utc()), "{odd}");
+        }
         // a time or a date that does not parse falls back to `issued`, with no stated timing
         for bad in [
             "2026-13-45T99:00:00Z",
