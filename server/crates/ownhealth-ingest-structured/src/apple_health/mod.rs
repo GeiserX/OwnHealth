@@ -416,6 +416,10 @@ pub(crate) async fn parse_export(blobs: &BlobStore, owner: BlobOwner, sha: &str)
 /// The reason code of a `document_identity` item filed for an export whose birth date is one day
 /// off the profile's.
 pub const BIRTH_DATE_REASON: &str = "birth_date_one_day";
+/// The reason that replaces [`BIRTH_DATE_REASON`] on a held export once the profile's birth date has
+/// moved two or more days from the export's: no confirmation can succeed, so the owner can only
+/// discard the export (see [`refresh_birth_date_hold`]).
+pub const BIRTH_DATE_FAR_REASON: &str = "birth_date_mismatch";
 /// The document flag a confirmation sets: `{"export": date, "profile": date}`.
 const BIRTH_DATE_FLAG: &str = "birth_date_confirmed";
 /// The refusal of a confirmation made against a profile birth date that changed while the item was
@@ -468,10 +472,11 @@ async fn hold_for_birth_date(
 ) -> Result<()> {
     let open: Option<Uuid> = sqlx::query_scalar(
         "select id from review_item where document_id = $1 and kind = 'document_identity' \
-         and status = 'open' and $2 = any(reasons)",
+         and status = 'open' and reasons && array[$2, $3]",
     )
     .bind(document_id)
     .bind(BIRTH_DATE_REASON)
+    .bind(BIRTH_DATE_FAR_REASON)
     .fetch_optional(&mut *conn)
     .await?;
     if open.is_some() {
@@ -503,7 +508,11 @@ async fn hold_for_birth_date(
 
 /// Whether `item` holds an export for its birth date (see [`check_birth_date`]).
 pub fn holds_birth_date(item: &ownhealth_core::review::ReviewItem) -> bool {
-    item.kind == "document_identity" && item.reasons.iter().any(|r| r == BIRTH_DATE_REASON)
+    item.kind == "document_identity"
+        && item
+            .reasons
+            .iter()
+            .any(|r| r == BIRTH_DATE_REASON || r == BIRTH_DATE_FAR_REASON)
 }
 
 /// The two birth dates a held export names: the export's (`<Me>`) and the profile's.
@@ -655,8 +664,11 @@ pub async fn recorded_by(
 }
 
 /// After a confirmation refused with [`BIRTH_DATE_CHANGED`]: write the profile's current birth date
-/// on the still-open item, so the owner is asked about the dates as they are now. Run it under the
-/// same profile lock as the refused confirmation. Returns whether the item changed.
+/// on the still-open item, so the owner is asked about the dates as they are now. When the two dates
+/// are now two or more days apart, the item's reason becomes [`BIRTH_DATE_FAR_REASON`]: no
+/// confirmation of that pair can succeed, so the review page offers only discarding the export. A
+/// later refresh back to one day apart makes it confirmable again. Run it under the same profile lock
+/// as the refused confirmation. Returns whether the item changed.
 pub async fn refresh_birth_date_hold(
     conn: &mut PgConnection,
     item: &ownhealth_core::review::ReviewItem,
@@ -671,12 +683,24 @@ pub async fn refresh_birth_date_hold(
     let Some(Some(now)) = current else {
         return Ok(false);
     };
+    let export = item.payload["export_birth_date"]
+        .as_str()
+        .and_then(|s| s.parse::<NaiveDate>().ok());
+    let reason = match check_birth_date(export, Some(now)) {
+        BirthDateCheck::Mismatch => BIRTH_DATE_FAR_REASON,
+        _ => BIRTH_DATE_REASON,
+    };
     let changed = sqlx::query(
-        "update review_item set payload = jsonb_set(payload, '{profile_birth_date}', to_jsonb($2::text)) \
-         where id = $1 and status = 'open' and payload->>'profile_birth_date' is distinct from $2",
+        "update review_item set payload = jsonb_set(payload, '{profile_birth_date}', to_jsonb($2::text)), \
+         reasons = array_append(array_remove(array_remove(reasons, $4), $5), $3) \
+         where id = $1 and status = 'open' \
+         and (payload->>'profile_birth_date' is distinct from $2 or not $3 = any(reasons))",
     )
     .bind(item.id)
     .bind(now.to_string())
+    .bind(reason)
+    .bind(BIRTH_DATE_REASON)
+    .bind(BIRTH_DATE_FAR_REASON)
     .execute(&mut *conn)
     .await?;
     Ok(changed.rows_affected() > 0)

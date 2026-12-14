@@ -3200,6 +3200,94 @@ async fn a_stale_review_page_cannot_confirm_dates_it_never_showed() -> R {
     Ok(())
 }
 
+/// A held export says 1979-05-13 against a profile date of 1979-05-14. The profile then moves to
+/// 1979-05-16, two days from the export. The refused confirmation refreshes the item to the new pair
+/// and marks it as no longer confirmable, so the page stops offering a confirmation that can only be
+/// refused. If the profile comes back to one day off, the next refusal makes it confirmable again.
+#[tokio::test]
+async fn an_apple_export_two_days_off_after_a_refresh_is_no_longer_confirmable() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    let set_born = |date: &'static str| {
+        sqlx::query("update profile set birth_date = $2::date where id = $1")
+            .bind(alex)
+            .bind(date)
+            .execute(&a.rt.pool)
+    };
+    let accept = format!("/review/{item}/accept");
+    let reasons = |listed: &serde_json::Value| listed["reasons"].clone();
+
+    set_born("1979-05-16").await?;
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-14"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["code"], "birth_date_changed", "{v}");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-16");
+    // two days apart: the item no longer says one day, so the page offers no confirmation
+    assert_eq!(reasons(&listed), json!(["birth_date_mismatch"]), "{listed}");
+    // an accept of the pair it now names is refused too, and leaves it as it is
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-16"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(reasons(&listed), json!(["birth_date_mismatch"]), "{listed}");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert!(!confirmed_flag(&a, doc).await?);
+    assert!(confirm_audits(&a).await?.is_empty());
+
+    // the profile comes back to one day off: the next refusal makes the item confirmable again
+    set_born("1979-05-14").await?;
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-16"))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, listed) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(listed["payload"]["profile_birth_date"], "1979-05-14");
+    assert_eq!(reasons(&listed), json!(["birth_date_one_day"]), "{listed}");
+    let (s, v) = a.post("alex", &accept, Some(shown("1979-05-13", "1979-05-14"))).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        confirm_audits(&a).await?,
+        vec!["export birth date 1979-05-13; profile birth date 1979-05-14".to_string()]
+    );
+    Ok(())
+}
+
+/// Discarding a held export that is no longer confirmable closes its item: no dead end.
+#[tokio::test]
+async fn discarding_an_apple_export_two_days_off_closes_its_item() -> R {
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = chrono::NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+    let (doc, item) = held_apple_export(&a, "alex", born, 2).await?;
+    sqlx::query("update profile set birth_date = '1979-05-16' where id = $1")
+        .bind(alex)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{item}/accept"),
+            Some(shown("1979-05-13", "1979-05-14")),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/documents/{doc}/retract"),
+            Some(json!({"reason": "not this person's export"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(status_of(&a, item).await?, "dismissed");
+    assert_eq!(samples_of(&a, "alex").await?, 0);
+    Ok(())
+}
+
 /// The profile's birth date meanwhile became the export's: nothing is left to confirm. The accept keeps
 /// the export and imports it, and the audit says only that the item was accepted, never that a pair of
 /// dates one day apart was confirmed.

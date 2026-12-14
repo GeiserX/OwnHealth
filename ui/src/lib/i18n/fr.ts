@@ -8,6 +8,8 @@ export const fr: Table = {
 	i2_bd_yes: "Oui, c'est mon export",
 	i2_bd_discard: "Écarter l'export",
 	i2_bd_discard_d: "L'export quitte Documents et rien n'en est importé.",
+	i2_bd_far_t: "Cet export Apple Health indique une autre date de naissance",
+	i2_bd_far_d: "L'export indique le {export} comme date de naissance, et ce profil indique maintenant le {profile}. Deux jours d'écart ou plus signifient en général que l'export appartient à une autre personne, il ne peut donc pas être confirmé pour ce profil. En l'écartant, rien n'est importé, et le fichier peut ensuite être envoyé vers le bon profil.",
 	i2_act_apple_health_birth_date_confirm: "Export Apple Health conservé malgré un jour d'écart dans la date de naissance",
 	// ---- Notes, care directives and visit preparation ----
 	notes_nav: "Notes",

@@ -8,6 +8,8 @@ export const de: Table = {
 	i2_bd_yes: "Ja, das ist mein Export",
 	i2_bd_discard: "Export verwerfen",
 	i2_bd_discard_d: "Der Export verschwindet aus Dokumente, und nichts daraus wird importiert.",
+	i2_bd_far_t: "Dieser Apple-Health-Export nennt ein anderes Geburtsdatum",
+	i2_bd_far_d: "Der Export nennt den {export} als Geburtsdatum, dieses Profil jetzt den {profile}. Zwei oder mehr Tage Unterschied bedeuten meist, dass der Export zu einer anderen Person gehört, daher lässt er sich für dieses Profil nicht bestätigen. Beim Verwerfen wird nichts importiert, und die Datei lässt sich danach in das richtige Profil hochladen.",
 	i2_act_apple_health_birth_date_confirm: "Apple-Health-Export trotz einem Tag Unterschied im Geburtsdatum behalten",
 	// ---- Notes, care directives and visit preparation ----
 	notes_nav: "Notizen",

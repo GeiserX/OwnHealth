@@ -9,6 +9,8 @@ export const dict = {
 		i2_bd_yes: "Yes, it's my export",
 		i2_bd_discard: "Discard export",
 		i2_bd_discard_d: "The export leaves Documents and nothing from it is imported.",
+		i2_bd_far_t: "This Apple Health export gives another birth date",
+		i2_bd_far_d: "The export gives {export} as the birth date, and this profile now gives {profile}. Two or more days apart usually means the export belongs to someone else, so it cannot be confirmed for this profile. Discarding it imports nothing, and the file can then be uploaded to the right profile.",
 		i2_act_apple_health_birth_date_confirm: "Apple Health export kept with a birth date one day apart",
 		// ---- Notes, care directives and visit preparation ----
 		notes_nav: "Notes",
@@ -2955,6 +2957,8 @@ export const dict = {
 		i2_bd_yes: "Sí, es mi exportación",
 		i2_bd_discard: "Descartar la exportación",
 		i2_bd_discard_d: "La exportación sale de Documentos y no se importa nada de ella.",
+		i2_bd_far_t: "Esta exportación de Apple Health indica otra fecha de nacimiento",
+		i2_bd_far_d: "La exportación indica {export} como fecha de nacimiento y este perfil indica ahora {profile}. Dos o más días de diferencia suelen significar que la exportación es de otra persona, así que no se puede confirmar para este perfil. Al descartarla no se importa nada, y el archivo se puede subir después al perfil correcto.",
 		i2_act_apple_health_birth_date_confirm: "Exportación de Apple Health conservada con un día de diferencia en la fecha de nacimiento",
 		// ---- Notes, care directives and visit preparation ----
 		notes_nav: "Notas",

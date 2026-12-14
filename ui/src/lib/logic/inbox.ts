@@ -534,19 +534,26 @@ export function nearDuplicateOf<T extends { kind: string; document_id: string | 
 }
 
 /**
- * An Apple Health export held because the birth date in it is one day off the profile's
- * (`document_identity` with reason `birth_date_one_day`): both dates, long, in the reader's language.
- * Null for any other item, or when the payload lacks either date.
+ * An Apple Health export held because the birth date in it differs from the profile's
+ * (`document_identity` with reason `birth_date_one_day`, or `birth_date_mismatch` once the profile's
+ * date moved two or more days away while it waited): both dates, long, in the reader's language, and
+ * whether the owner can still confirm it. A `birth_date_mismatch` pair can never be confirmed, so the
+ * page offers only discarding it. Null for any other item, or when the payload lacks either date.
  */
-export function birthDateHold(item: { kind: string; reasons: string[]; payload: Record<string, unknown> }, lang: string): { export: string; profile: string } | null {
-	if (item.kind !== 'document_identity' || !item.reasons.includes('birth_date_one_day')) return null;
+export function birthDateHold(
+	item: { kind: string; reasons: string[]; payload: Record<string, unknown> },
+	lang: string
+): { export: string; profile: string; confirmable: boolean } | null {
+	if (item.kind !== 'document_identity') return null;
+	const far = item.reasons.includes('birth_date_mismatch');
+	if (!far && !item.reasons.includes('birth_date_one_day')) return null;
 	const long = (v: unknown): string =>
 		typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
 			? new Intl.DateTimeFormat(isLang(lang) ? intlLocale(lang) : lang, { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(`${v}T00:00:00Z`))
 			: '';
 	const exported = long(item.payload.export_birth_date);
 	const profile = long(item.payload.profile_birth_date);
-	return exported && profile ? { export: exported, profile } : null;
+	return exported && profile ? { export: exported, profile, confirmable: !far } : null;
 }
 
 /**

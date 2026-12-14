@@ -487,7 +487,8 @@
 		// A scan's chip already says what it is; the line names the file.
 		if (i.kind === 'family_proposal') return proposalTitle(p as FamilyProposal, i18n.lang, (k, v) => (v ? tf(k, v) : t(k)));
 		if (i.kind === 'pending_document' && i.document_id && docName(i.document_id)) return docName(i.document_id);
-		if (birthDateHold(i, i18n.lang)) return t('i2_bd_t');
+		const hold = birthDateHold(i, i18n.lang);
+		if (hold) return t(hold.confirmable ? 'i2_bd_t' : 'i2_bd_far_t');
 		return t('i2_kind_' + i.kind);
 	}
 	function otherText(i: ReviewItem): string {
@@ -775,7 +776,7 @@
 								{#if it.kind === 'imaging_study' && imagingAcceptable(it)}<div class="dim" style="font-size:11.5px">{t('i2_img_accept_d')}</div>{/if}
 								{#if it.kind === 'fhir_unmapped_summary'}<div class="dim" style="font-size:11.5px">{t(unmappedKeys(unmappedSummary(it) ?? {}).note)}</div>{/if}
 								{#if it.kind === 'family_proposal'}<div class="dim" style="font-size:11.5px">{t('i2_fp_d')}</div>{/if}
-								{#if hold}<div style="font-size:11.5px">{tf('i2_bd_d', hold)}</div>{/if}
+								{#if hold}<div style="font-size:11.5px">{tf(hold.confirmable ? 'i2_bd_d' : 'i2_bd_far_d', { export: hold.export, profile: hold.profile })}</div>{/if}
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
 									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
@@ -854,8 +855,8 @@
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
 							{:else if hold}
-								<!-- an Apple Health export one day off the profile's birth date: kept and imported, or discarded -->
-								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, birthDateConfirmEdits(it)))} disabled={busy}>{t('i2_bd_yes')}</button>
+								<!-- an Apple Health export one day off the profile's birth date: kept and imported, or discarded; two or more days off: only discarded -->
+								{#if hold.confirmable}<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, birthDateConfirmEdits(it)))} disabled={busy}>{t('i2_bd_yes')}</button>{/if}
 								<button class="btn sm no" onclick={() => (confirmDiscard = it.id)} aria-expanded={confirmDiscard === it.id} disabled={busy}>{t('i2_bd_discard')}</button>
 							{:else if it.kind === 'imaging_study'}
 								<!-- a patient who is not the profile's, or one of several on the disc, can still be added; a UID that another record or patient holds cannot -->
@@ -870,7 +871,7 @@
 						{@const held = it.document_id}
 						<tr class="sub" data-row-of={it.id}><td colspan="4">
 							<!-- retracting the export closes its open items, this one with it -->
-							<ConfirmRow text={t('i2_bd_discard_d')} confirmLabel={t('i2_bd_discard')} {busy} onconfirm={() => act(async () => { await retractDocument(held, 'Apple Health export discarded: its birth date is one day off the profile'); confirmDiscard = null; })} oncancel={() => (confirmDiscard = null)} />
+							<ConfirmRow text={t('i2_bd_discard_d')} confirmLabel={t('i2_bd_discard')} {busy} onconfirm={() => act(async () => { await retractDocument(held, 'Apple Health export discarded: its birth date differs from the profile'); confirmDiscard = null; })} oncancel={() => (confirmDiscard = null)} />
 						</td></tr>
 					{/if}
 					{#if confirmDismiss === it.id}

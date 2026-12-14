@@ -8,6 +8,8 @@ export const pt: Table = {
 	i2_bd_yes: "Sim, é a minha exportação",
 	i2_bd_discard: "Descartar a exportação",
 	i2_bd_discard_d: "A exportação sai de Documentos e nada dela é importado.",
+	i2_bd_far_t: "Esta exportação do Apple Health indica outra data de nascimento",
+	i2_bd_far_d: "A exportação indica {export} como data de nascimento e este perfil indica agora {profile}. Dois ou mais dias de diferença costumam significar que a exportação é de outra pessoa, por isso não pode ser confirmada para este perfil. Ao descartá-la nada é importado, e o ficheiro pode depois ser enviado para o perfil certo.",
 	i2_act_apple_health_birth_date_confirm: "Exportação do Apple Health mantida com um dia de diferença na data de nascimento",
 	// ---- Notes, care directives and visit preparation ----
 	notes_nav: "Notas",
