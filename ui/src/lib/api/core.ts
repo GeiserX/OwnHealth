@@ -1,6 +1,7 @@
 // Typed fetch wrapper and the foundation endpoints. Same-origin; the session cookie rides along.
 import { filenameFromDisposition } from '#lib/logic/download';
 import { validationDetail } from '#lib/logic/errors';
+import { jobQueries } from '#lib/logic/poll';
 import { app } from '#lib/state/app.svelte';
 import type { FamilyPreview, ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, SourceDetail, Uuid } from './types';
 
@@ -117,12 +118,17 @@ export function browserZone(): string {
 
 // The browser's zone travels with every upload: a CGM export's wall-clock times are read in it when
 // the server has no OWNHEALTH_TIMEZONE.
-export function uploadFiles(profile: string, files: File[]): Promise<{ items: ImportItem[] }> {
+export function uploadFiles(profile: string, files: File[], archive = false): Promise<{ items: ImportItem[] }> {
 	const form = new FormData();
 	form.set('profile', profile);
+	if (archive) form.set('archive', 'true');
 	const zone = browserZone();
 	if (zone) form.set('timezone', zone);
 	for (const f of files) form.append('files', f, f.name);
 	return request('POST', '/imports', { body: form });
 }
-export const listJobs = (ids?: number[]) => get<{ jobs: JobInfo[] }>('/jobs', { ids: ids?.join(',') });
+export async function listJobs(ids?: number[]) {
+	if (!ids) return get<{ jobs: JobInfo[] }>('/jobs');
+	const pages = await Promise.all(jobQueries(ids).map((query) => get<{ jobs: JobInfo[] }>('/jobs', query)));
+	return { jobs: pages.flatMap((page) => page.jobs) };
+}

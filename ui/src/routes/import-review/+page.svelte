@@ -40,6 +40,7 @@
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
 	import ReviewRow from '#lib/components/pages2/ReviewRow.svelte';
 	import UploadPanel from '#lib/components/pages2/UploadPanel.svelte';
+	import ArchiveReview from '#lib/components/pages2/ArchiveReview.svelte';
 	import ShcPanel from '#lib/components/pages2/ShcPanel.svelte';
 	import ShcDocument from '#lib/components/pages2/ShcDocument.svelte';
 	import { shcCards, shcWaiting, shcWithheld } from '#lib/logic/shc';
@@ -60,7 +61,7 @@
 
 	const THRESHOLD = 0.95;
 	const transferFormats: Readonly<Record<string, string>> = {
-		pdf: 'PDF', image: 'PNG / JPEG', fhir_json: 'FHIR (JSON)', fhir_ndjson: 'FHIR (NDJSON)', ccda: 'C-CDA',
+		pdf: 'PDF', image: 'PNG / JPEG', fhir_json: 'FHIR (JSON)', fhir_ndjson: 'FHIR (NDJSON)', ccda: 'C-CDA', clinical_archive_jsonl: 'JSONL',
 	};
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
@@ -68,6 +69,10 @@
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
+	const documentProfile = $derived(app.me?.profiles.find((profile) => profile.id === doc.data?.profile_id));
+	const canReviewArchive = $derived(
+		documentProfile && ['owner', 'guardian', 'caregiver'].includes(documentProfile.role)
+	);
 	const transfer = new Loader<Awaited<ReturnType<typeof getImportReview>>>();
 	let inspectingTransfer = $state<string | null>(null);
 	function inspectTransfer(id: string) {
@@ -243,7 +248,8 @@
 		const id = docId;
 		if (id) doc.run(() => getDocument(id), id);
 	}
-	const rows = $derived(items.filter((i) => i.kind === 'candidate_row' && i.document_id === docId));
+	// The queue can arrive before the document flags. Archive rows always need a versioned preview.
+	const rows = $derived(items.filter((i) => i.kind === 'candidate_row' && i.document_id === docId && !i.payload.archive_pdf));
 	const docProposals = $derived(items.filter((i) => isObsProposal(i) && i.document_id === docId).map((i) => ({ item: i, rows: proposalRows(i) ?? [] })));
 	// v0.2: "probably the same as document X" (dedup level 2) is a banner over that document's rows.
 	const near = $derived(nearDuplicateOf(items, docId));
@@ -520,6 +526,16 @@
 	const imagingAcceptable = (i: ReviewItem) => ['identity_mismatch', 'second_patient', 'unsupported_charset'].includes(String((i.payload as Record<string, unknown>).reason));
 </script>
 
+{#snippet proposals()}
+	{#each docProposals as p (p.item.id)}
+		<div class="prop" data-row={p.item.id} tabindex="-1">
+			<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
+			<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
+			<AgentContext item={p.item} docName={docNameOf} />
+		</div>
+	{/each}
+{/snippet}
+
 <PageHeader title={t('nav_imp')} sub={t('i2_imp_sub')}>
 	{#snippet right()}
 		<button class="btn" onclick={() => (showShc = !showShc)} aria-expanded={showShc}>{t('shc_btn')}</button>
@@ -533,6 +549,7 @@
 		<UploadPanel
 			profile={prof.slug}
 			profileName={prof.display_name}
+			archiveAllowed={prof.archive_intake}
 			rowsOf={(id) => items.filter((i) => i.kind === 'candidate_row' && i.document_id === id).length}
 			failedOf={(id) => failedDocs.has(id)}
 			ondone={(ids) => {
@@ -662,6 +679,8 @@
 				</div>
 			{:else if doc.data && docId && doc.data.id === docId && exportDoc}
 				<GarminResult summary={exportDoc} />
+			{:else if doc.data?.flags?.clinical_archive}
+				<a class="btn sm" href={documentFileUrl(docId)}>{t('i2_open_doc')}</a>
 			{:else if doc.data && !doc.data.pages_info.length}
 				<div class="empty">{t('i2_no_pages')}</div>
 			{:else}
@@ -669,6 +688,16 @@
 			{/if}
 		</div>
 
+		{#if canReviewArchive && doc.data?.id === docId && doc.data.status === 'active' && (doc.data.flags?.clinical_archive || doc.data.flags?.archive_source)}
+			<div class="archive-panel">
+				{#key docId}
+					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
+				{/key}
+				{#if docProposals.length}
+					<div class="card" style="padding:0">{@render proposals()}</div>
+				{/if}
+			</div>
+		{:else}
 		<div class="card" style="padding:0;overflow:hidden;align-self:start">
 			<div class="rowshd">
 				<b style="white-space:nowrap">{t('i2_rows')}</b>
@@ -740,13 +769,7 @@
 			{:else}
 				{#if !docProposals.length}<div class="empty">{docFailed ? t('i2_doc_failed_rows') : cgm ? t('i2_doc_cgm_rows') : t('i2_doc_done')}</div>{/if}
 			{/each}
-			{#each docProposals as p (p.item.id)}
-				<div class="prop" data-row={p.item.id} tabindex="-1">
-					<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
-					<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
-					<AgentContext item={p.item} docName={docNameOf} />
-				</div>
-			{/each}
+			{@render proposals()}
 			<div style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
 				{#if agentCount}
 					<div class="muted" style="font-size:11.5px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> {t('i2_agent_note')}</div>
@@ -759,6 +782,7 @@
 				{/if}
 			</div>
 		</div>
+		{/if}
 	</div>
 {/if}
 
@@ -1115,6 +1139,13 @@
 	}
 	a.lnkt {
 		color: inherit;
+	}
+	.archive-panel {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 12px;
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.prop {
 		padding: 8px 12px;

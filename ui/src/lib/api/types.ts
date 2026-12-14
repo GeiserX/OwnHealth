@@ -53,6 +53,8 @@ export interface ProfileSummary {
 	scopes: Scope[];
 	/** an emergency grant: it reads, and never shares (routes/shl.rs) */
 	break_glass: boolean;
+	/** Archive uploads require the caller's own grant, independent of emergency access. */
+	archive_intake: boolean;
 	flags?: number; // added by lane E when the status snapshot exists
 }
 
@@ -187,7 +189,7 @@ export interface ReviewItem {
 
 export interface ImportItem {
 	filename: string;
-	kind: 'pdf' | 'image' | 'apple_health_zip' | 'garmin_zip' | 'strava_zip' | 'fitbit_takeout' | 'fhir_json' | 'fhir_ndjson' | 'genome_facts' | 'vcf' | 'tbi' | 'fit' | 'fit_gz' | 'libreview_csv' | 'dexcom_clarity_csv' | 'ccda';
+	kind: 'clinical_archive_jsonl' | 'archive_support' | 'pdf' | 'image' | 'apple_health_zip' | 'garmin_zip' | 'strava_zip' | 'fitbit_takeout' | 'fhir_json' | 'fhir_ndjson' | 'genome_facts' | 'vcf' | 'tbi' | 'fit' | 'fit_gz' | 'libreview_csv' | 'dexcom_clarity_csv' | 'ccda';
 	sha256: string;
 	document_id?: Uuid;
 	duplicate?: boolean;
