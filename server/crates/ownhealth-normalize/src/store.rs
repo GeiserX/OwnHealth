@@ -376,14 +376,16 @@ async fn duplicates(
 ) -> Result<Vec<Check>> {
     let (profile_id, effective_at, document_id) = (row.profile_id, row.effective_at, row.document_id);
     // Exact times match by instant, including a collection at midnight. Date-only results
-    // match by calendar day. Legacy rows have no local date, so retain their UTC day.
+    // match by calendar day. A legacy row kept no offset, so its day is read in the incoming row's
+    // offset: both sides of the comparison are then dates in one zone.
     let rows: Vec<Accepted> = sqlx::query_as(
         "select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
          method, document_id from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
          and superseded_at is null and case \
            when effective_precision = 'exact' and $4 then effective_at = $3 \
-           else coalesce(effective_date, (effective_at at time zone 'UTC')::date) = $5 end \
+           when effective_date is not null then effective_date = $5 \
+           else ((effective_at at time zone 'UTC') + $6 * interval '1 second')::date = $5 end \
          order by effective_at, id",
     )
     .bind(profile_id)
@@ -391,6 +393,7 @@ async fn duplicates(
     .bind(effective_at)
     .bind(row.effective_precision == EffectivePrecision::Exact)
     .bind(effective_at.date_naive())
+    .bind(effective_at.offset().local_minus_utc())
     .fetch_all(conn)
     .await?;
     if rows.is_empty() {

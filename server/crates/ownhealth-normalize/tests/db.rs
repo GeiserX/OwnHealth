@@ -809,6 +809,60 @@ async fn a_duplicate_is_the_same_collection_and_the_same_quantity() -> R {
     Ok(())
 }
 
+/// A legacy row kept no date and no offset. Its day is read in the incoming row's offset, so its own
+/// re-import late in the evening still matches it, and a draw the next morning does not.
+#[tokio::test]
+async fn a_legacy_row_is_compared_on_the_incoming_rows_day() -> R {
+    use ownhealth_core::observations::EffectivePrecision;
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let at = |s: &str| -> anyhow::Result<Option<DateTime<FixedOffset>>> { Ok(Some(DateTime::parse_from_rfc3339(s)?)) };
+    // 23:30 at -05:00 is already the next day in UTC
+    let late = Opt {
+        at: at("2026-09-14T23:30:00-05:00")?,
+        ..Default::default()
+    };
+    let legacy = row_with(&mut tx, &f, "Glucosa", "92", Some("mg/dL"), None, late).await?;
+    commit_observation(
+        &mut tx,
+        &legacy.observation,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let stored: (String, Option<chrono::NaiveDate>) =
+        sqlx::query_as("select effective_precision, effective_date from observation where profile_id = $1")
+            .bind(f.profile("alex"))
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(stored, ("unspecified".to_string(), None));
+    let again = Opt {
+        at: at("2026-09-14T23:30:00-05:00")?,
+        ..Default::default()
+    };
+    let again = row_with(&mut tx, &f, "Glucosa", "92", Some("mg/dL"), None, again).await?;
+    assert!(has(&again, "duplicate"), "{:?}", failed(&again));
+    for precision in [
+        EffectivePrecision::Unspecified,
+        EffectivePrecision::Date,
+        EffectivePrecision::Exact,
+    ] {
+        let next_morning = Opt {
+            at: at("2026-09-15T08:00:00-05:00")?,
+            precision,
+            ..Default::default()
+        };
+        let next = row_with(&mut tx, &f, "Glucosa", "92", Some("mg/dL"), None, next_morning).await?;
+        assert!(
+            !has(&next, "duplicate") && !has(&next, "conflict"),
+            "{precision:?}: {:?}",
+            failed(&next)
+        );
+    }
+    Ok(())
+}
+
 async fn document(c: &mut PgConnection, f: &Family, data: u8) -> anyhow::Result<Uuid> {
     let sha = format!("{data:064x}");
     let mut doc = NewDocument::upload(f.household_id, Some(f.profile("alex")), &sha, "application/pdf", 1);
