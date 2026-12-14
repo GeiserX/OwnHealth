@@ -243,6 +243,33 @@ impl Locator {
     }
 }
 
+/// How much of a PDF reading's collection time its report printed, as the importer keeps it. One
+/// rule decides it from the printed dates, so no path saves an invented date or an unkept clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintedTiming {
+    /// A clock the importer keeps as an exact UTC instant (00:00 included).
+    Exact,
+    /// A collection date without a clock.
+    #[default]
+    Date,
+    /// A clock printed in another zone: the date is kept and the clock is not, so a saved reading of
+    /// that day may be another draw. Each match needs an individual decision.
+    ClockDropped,
+    /// No collection or report date was printed: the reading's date would be the import day, so the
+    /// reading cannot be saved or matched.
+    Undated,
+}
+
+/// The review payload key of a queued archive PDF row's [`PrintedTiming`].
+pub const TIMING_KEY: &str = "archive_timing";
+
+impl PrintedTiming {
+    pub fn of_payload(payload: &Value) -> Self {
+        serde_json::from_value(payload[TIMING_KEY].clone()).unwrap_or(Self::Undated)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Lab {
     pub alias_group: String,
@@ -258,6 +285,13 @@ pub struct Lab {
     pub method: Option<String>,
     #[serde(default, with = "crate::pyjson::opt_decimal")]
     pub numeric_value: Option<Decimal>,
+    /// The printed timing of a PDF row. A sidecar states its own `at`.
+    #[serde(skip)]
+    pub timing: PrintedTiming,
+    /// `numeric_value` came from the PDF normalizer, which already read `value`; a sidecar's number is
+    /// checked against its printed value instead.
+    #[serde(skip)]
+    pub normalized: bool,
 }
 
 /// Dates PostgreSQL reads back as the same calendar day. Chrono also accepts year 0 and
@@ -266,12 +300,20 @@ fn storable(date: NaiveDate) -> bool {
     (1..=9999).contains(&date.year())
 }
 
-/// The comparator written in front of a printed value, such as `<` in `<92`.
+/// The comparator written in front of a printed value, such as `<` in `<92` or `<=` in `≤92`.
 fn printed_comparator(text: &str) -> Option<&'static str> {
     let text = text.trim_start();
-    ["<=", ">=", "<", ">"]
-        .into_iter()
-        .find(|prefix| text.starts_with(prefix))
+    [
+        ("<=", "<="),
+        (">=", ">="),
+        ("≤", "<="),
+        ("≥", ">="),
+        ("<", "<"),
+        (">", ">"),
+    ]
+    .into_iter()
+    .find(|(prefix, _)| text.starts_with(prefix))
+    .map(|(_, comparator)| comparator)
 }
 
 impl Lab {
@@ -296,11 +338,11 @@ impl Lab {
         }
     }
 
-    pub fn from_pdf(obs: &ObservationIn, time_known: bool) -> Self {
+    pub fn from_pdf(obs: &ObservationIn, timing: PrintedTiming) -> Self {
         Self {
             alias_group: obs.alias_group.clone(),
             date: obs.effective_at.date_naive(),
-            at: time_known.then_some(obs.effective_at),
+            at: (timing == PrintedTiming::Exact).then_some(obs.effective_at),
             name: obs.printed_name.clone(),
             value: obs.printed_value.clone(),
             unit: obs.printed_unit.clone(),
@@ -310,6 +352,8 @@ impl Lab {
             specimen: obs.specimen.clone(),
             method: obs.method.clone(),
             numeric_value: obs.value_num,
+            timing,
+            normalized: true,
         }
     }
 }
@@ -468,6 +512,8 @@ pub struct Match {
 pub struct Comparisons {
     pub rows: Vec<Match>,
     pub facts: BTreeMap<Uuid, Fact>,
+    /// Saved records read in full for the comparison: each at most once per record kind.
+    pub records_read: usize,
 }
 
 fn fold(s: &str) -> String {
@@ -491,7 +537,7 @@ fn number(text: &str) -> Option<Decimal> {
     // A lone comma is the decimal separator in the staged Spanish values. Grouped numbers
     // need the existing PDF normalizer or an ungrouped sidecar value.
     text.trim()
-        .trim_start_matches(['<', '>', '='])
+        .trim_start_matches(['<', '>', '=', '≤', '≥'])
         .trim()
         .replace(',', ".")
         .parse()
@@ -506,15 +552,20 @@ fn lab_value_matches(lab: &Lab, saved: &Value) -> bool {
     };
     let cmp = field("value_cmp").or_else(|| printed_comparator(value));
     let saved_unit = field("printed_unit").or_else(|| field("unit_ucum"));
-    let printed = number(&lab.value);
-    if printed
-        .zip(lab.numeric_value)
-        .is_some_and(|(printed, numeric)| printed != numeric)
-    {
-        return false;
-    }
+    // A PDF row's number is the normalizer's reading of its printed text (`1,234` is 1234 there). A
+    // sidecar's number must be what its printed value says: a qualitative or contradicting print
+    // never matches on the number alone.
+    let printed = if lab.normalized {
+        lab.numeric_value
+    } else {
+        match (number(&lab.value), lab.numeric_value) {
+            (Some(printed), Some(numeric)) if printed != numeric => return false,
+            (None, Some(_)) => return false,
+            (printed, _) => printed,
+        }
+    };
     let same_value = match (
-        printed.or(lab.numeric_value),
+        printed,
         saved["value_num"]
             .as_number()
             .and_then(|n| n.to_string().parse::<Decimal>().ok()),
@@ -568,29 +619,39 @@ fn classify(input: ComparisonInput<'_>, matches: &[IndexedFact]) -> Match {
     let mut results = Vec::new();
     for candidate in matches.iter().take(MAX_MATCH_DETAILS) {
         let mut fact = Candidate {
-            id: candidate.fact.id,
+            id: candidate.saved.fact.id,
             exact: false,
             linked: candidate.linked,
         };
         if let Some(lab) = input.lab {
-            let Some(stored) = saved_draw(&candidate.fields) else {
+            let Some(stored) = saved_draw(&candidate.saved.fields) else {
                 continue;
             };
-            let draw = compare_draw(draw_time(lab), stored, input.provider, candidate.provider.as_deref());
-            let date = candidate.fact.date.as_deref().and_then(|date| date.get(..10));
+            let draw = compare_draw(
+                draw_time(lab),
+                stored,
+                input.provider,
+                candidate.saved.provider.as_deref(),
+            );
+            let date = candidate.saved.fact.date.as_deref().and_then(|date| date.get(..10));
             if draw == DrawMatch::DifferentDayOrTime && date != Some(lab.date.to_string().as_str()) {
                 continue;
             }
-            let same_value = lab_value_matches(lab, &candidate.fields);
+            let same_value = lab_value_matches(lab, &candidate.saved.fields);
             needs_decision |= draw == DrawMatch::DifferentLab
                 || (draw == DrawMatch::Possible && (same_value || stored.utc_day() != draw_time(lab).utc_day()));
             fact.exact = same_value && matches!(draw, DrawMatch::SameDate | DrawMatch::SameTime | DrawMatch::Possible);
-            exact_count += usize::from(fact.exact && matches!(draw, DrawMatch::SameDate | DrawMatch::SameTime));
+            // A dropped clock may name another draw of that day: link it only by an individual decision.
+            exact_count += usize::from(
+                fact.exact
+                    && matches!(draw, DrawMatch::SameDate | DrawMatch::SameTime)
+                    && lab.timing != PrintedTiming::ClockDropped,
+            );
         } else {
             fact.exact = input.fields.is_some_and(|fields| {
                 fields
                     .iter()
-                    .all(|(key, value)| same_field(value, &candidate.fields[key]))
+                    .all(|(key, value)| same_field(value, &candidate.saved.fields[key]))
             });
             exact_count += usize::from(fact.exact);
         }
@@ -618,18 +679,25 @@ fn classify(input: ComparisonInput<'_>, matches: &[IndexedFact]) -> Match {
     }
 }
 
+/// A saved record as the comparison reads it, loaded once however many lookup keys match it.
 #[derive(sqlx::FromRow)]
-struct IndexedFact {
-    row_index: i32,
+struct SavedFact {
     #[sqlx(flatten)]
     fact: Fact,
     fields: Value,
     provider: Option<String>,
+}
+
+/// One candidate of one lookup key. `linked` is per key: it says whether that key's page cites it.
+struct IndexedFact<'a> {
+    saved: &'a SavedFact,
     linked: bool,
 }
 
-/// Compare all rows of a preview with one query per record kind. SQL narrows the candidates
-/// by key and date window. The same draw rule runs here and during ordinary deduplication.
+/// Compare all rows of a preview with two queries per record kind. The first narrows the candidates
+/// of each lookup key by key and date window and says whether the key's page cites each one; the
+/// second reads each candidate record once, however many keys (pages) match it. The same draw rule
+/// runs here and during ordinary deduplication.
 pub async fn compare_many(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -645,12 +713,18 @@ pub async fn compare_many(
             })
             .collect(),
         facts: BTreeMap::new(),
+        records_read: 0,
     };
     for kind in RECORD_KINDS.iter().copied().filter(|kind| perm.has(kind.scope())) {
         let mut keys = Vec::new();
         let mut key_indices = HashMap::new();
         let mut rows = Vec::new();
-        for (index, input) in inputs.iter().enumerate().filter(|(_, input)| input.kind == kind) {
+        // An undated PDF row stays skipped: its date would be the import day.
+        for (index, input) in inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, input)| input.kind == kind && input.lab.is_none_or(|lab| lab.timing != PrintedTiming::Undated))
+        {
             let (alias, day, date) = input.lab.map_or((None, None, None), |lab| {
                 (Some(&lab.alias_group), Some(draw_time(lab).utc_day()), Some(lab.date))
             });
@@ -696,17 +770,11 @@ pub async fn compare_many(
                 ),
             )
         };
-        // Select at most one extra ID to detect overflow before loading full fact details. Records the
-        // row's page already cites come first, so a long match list cannot hide an existing citation.
-        // Summary text is cut in SQL; the full record is only read for comparison.
-        let cut = SUMMARY_CHARS + 1;
+        // Select at most one extra ID per key to detect overflow before loading fact details. Records
+        // the key's page already cites come first, so a long match list cannot hide an existing
+        // citation.
         let sql = format!(
-            "select k.row_index, f.id, left(f.{label}::text, {cut}) as label,
-             left(to_jsonb(f)->>'printed_value', {cut}) as value,
-             left(to_jsonb(f)->>'printed_unit', {cut}) as unit,
-             left(coalesce(to_jsonb(f)->>'effective_date', to_jsonb(f)->>'{date}'), {cut}) as date,
-             left(to_jsonb(f)->>'{detail}', {cut}) as detail, to_jsonb(f) - 'fhir' as fields,
-             {provider} as provider, candidate.linked
+            "select k.row_index, candidate.id, candidate.linked
              from jsonb_to_recordset($3) as k(row_index int, id uuid, alias text, day date, date date, label text,
                                               doc uuid, page int)
              cross join lateral (
@@ -720,15 +788,11 @@ pub async fn compare_many(
                  and ({filter})
                order by linked desc, c.id limit $4
              ) candidate
-             join {table} f on f.id = candidate.id
-             {join}
-             order by k.row_index, candidate.linked desc, f.id",
-            date = kind.date_field(),
-            detail = kind.detail_field(),
+             order by k.row_index, candidate.linked desc, candidate.id",
             table = kind.table(),
         );
-        let mut candidates: Vec<Vec<IndexedFact>> = (0..keys.len()).map(|_| Vec::new()).collect();
-        for row in sqlx::query_as::<_, IndexedFact>(AssertSqlSafe(sql))
+        let mut candidates: Vec<Vec<(Uuid, bool)>> = (0..keys.len()).map(|_| Vec::new()).collect();
+        for (row_index, id, linked) in sqlx::query_as::<_, (i32, Uuid, bool)>(AssertSqlSafe(sql))
             .bind(perm.profile.id)
             .bind(perm.may_read_sensitive(kind.scope()))
             .bind(sqlx::types::Json(keys))
@@ -736,17 +800,60 @@ pub async fn compare_many(
             .fetch_all(&mut *conn)
             .await?
         {
-            candidates[row.row_index as usize].push(row);
+            candidates[row_index as usize].push((id, linked));
         }
+        let ids: Vec<Uuid> = candidates
+            .iter()
+            .flatten()
+            .map(|(id, _)| *id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        // Summary text is cut in SQL; the full record is only read for comparison, once per record.
+        let cut = SUMMARY_CHARS + 1;
+        let sql = format!(
+            "select f.id, left(f.{label}::text, {cut}) as label,
+             left(to_jsonb(f)->>'printed_value', {cut}) as value,
+             left(to_jsonb(f)->>'printed_unit', {cut}) as unit,
+             left(coalesce(to_jsonb(f)->>'effective_date', to_jsonb(f)->>'{date}'), {cut}) as date,
+             left(to_jsonb(f)->>'{detail}', {cut}) as detail, to_jsonb(f) - 'fhir' as fields,
+             {provider} as provider
+             from {table} f
+             {join}
+             where f.profile_id = $1 and f.id = any($2)",
+            date = kind.date_field(),
+            detail = kind.detail_field(),
+            table = kind.table(),
+        );
+        let saved: HashMap<Uuid, SavedFact> = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            sqlx::query_as::<_, SavedFact>(AssertSqlSafe(sql))
+                .bind(perm.profile.id)
+                .bind(&ids)
+                .fetch_all(&mut *conn)
+                .await?
+                .into_iter()
+                .map(|fact| (fact.fact.id, fact))
+                .collect()
+        };
+        out.records_read += saved.len();
         for (input_index, key_index) in rows {
-            let found = classify(inputs[input_index], &candidates[key_index]);
+            let indexed: Vec<IndexedFact<'_>> = candidates[key_index]
+                .iter()
+                .filter_map(|(id, linked)| {
+                    Some(IndexedFact {
+                        saved: saved.get(id)?,
+                        linked: *linked,
+                    })
+                })
+                .collect();
+            let found = classify(inputs[input_index], &indexed);
             for candidate in &found.matches {
                 if !out.facts.contains_key(&candidate.id)
-                    && let Some(indexed) = candidates[key_index]
-                        .iter()
-                        .find(|indexed| indexed.fact.id == candidate.id)
+                    && let Some(fact) = saved.get(&candidate.id)
                 {
-                    out.facts.insert(candidate.id, indexed.fact.clone().bounded());
+                    out.facts.insert(candidate.id, fact.fact.clone().bounded());
                 }
             }
             out.rows[input_index] = found;
@@ -1067,8 +1174,12 @@ pub struct AcceptedFact {
     pub id: Uuid,
     pub kind: String,
     pub label: Option<String>,
+    /// The value and unit as the source printed them.
     pub value: Option<String>,
     pub unit: Option<String>,
+    /// The value and unit the saved reading holds, which a reviewer's edit can differ from the print.
+    pub saved_value: Option<String>,
+    pub saved_unit: Option<String>,
     pub src_id: String,
     pub page: Option<i32>,
 }
@@ -1080,12 +1191,14 @@ pub async fn accepted_facts(conn: &mut PgConnection, perm: &Permission, document
         let is_observation = matches!(kind, RecordKind::Observation);
         let sql = format!(
             "select f.id, $3::text as kind, to_jsonb(f)->>'{label}' as label, to_jsonb(f)->>'printed_value' as value,
-            to_jsonb(f)->>'printed_unit' as unit, s.id as src_id, s.page_no as page
+            to_jsonb(f)->>'printed_unit' as unit, to_jsonb(f)->>'value_num' as saved_value,
+            to_jsonb(f)->>'unit_ucum' as saved_unit, s.id as src_id, s.page_no as page
             from {table} f join src s on s.id = f.src_id
             where s.document_id = $1 and s.profile_id = $2 and f.profile_id = $2 and f.status in ('current', 'provisional')
             and ($4 or cardinality(f.sensitivity) = 0) {lab}
             union all
-            select c.record_id, c.record_kind, c.fields->>'{label}', c.fields->>'printed_value', c.fields->>'printed_unit', s.id, s.page_no
+            select c.record_id, c.record_kind, c.fields->>'{label}', c.fields->>'printed_value', c.fields->>'printed_unit',
+            c.fields->>'value_num', c.fields->>'unit_ucum', s.id, s.page_no
             from src s join corroborated_fact c on c.src_id = s.id
             where s.document_id = $1 and s.profile_id = $2 and c.profile_id = $2 and c.record_kind = $3
             and c.status in ('current', 'provisional') and ($4 or cardinality(c.sensitivity) = 0) {linked_lab}
@@ -1151,4 +1264,71 @@ pub async fn visible_corroborations(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lab(value: &str, numeric: Option<i64>, normalized: bool) -> Lab {
+        Lab {
+            alias_group: "platelets".into(),
+            date: NaiveDate::from_ymd_opt(2026, 9, 14).unwrap_or_default(),
+            at: None,
+            name: "Synthetic count".into(),
+            value: value.into(),
+            unit: Some("10*3/uL".into()),
+            comparator: None,
+            range: None,
+            flag: None,
+            specimen: None,
+            method: None,
+            numeric_value: numeric.map(Decimal::from),
+            timing: PrintedTiming::Date,
+            normalized,
+        }
+    }
+
+    fn saved(printed: &str, number: Value, cmp: Option<&str>) -> Value {
+        serde_json::json!({
+            "printed_value": printed, "value_num": number, "value_cmp": cmp, "printed_unit": "10*3/uL",
+        })
+    }
+
+    #[test]
+    fn a_pdf_row_compares_by_the_normalizers_reading_of_a_grouped_number() {
+        let saved = saved("1,234", serde_json::json!(1234), None);
+        assert!(lab_value_matches(&lab("1,234", Some(1234), true), &saved));
+        // A sidecar's own number must say what its print says: `1,234` reads as 1.234 there.
+        assert!(!lab_value_matches(&lab("1,234", Some(1234), false), &saved));
+        assert!(lab_value_matches(&lab("1234", Some(1234), false), &saved));
+    }
+
+    #[test]
+    fn a_sidecar_number_never_replaces_a_qualitative_print() {
+        let saved = saved("92", serde_json::json!(92), None);
+        assert!(!lab_value_matches(&lab("not detected", Some(92), false), &saved));
+        assert!(lab_value_matches(&lab("92.0", Some(92), false), &saved));
+        assert!(lab_value_matches(&lab("92", None, false), &saved));
+    }
+
+    #[test]
+    fn a_printed_le_sign_keeps_its_comparator() {
+        let saved = saved("<=5", serde_json::json!(5), Some("<="));
+        assert!(lab_value_matches(&lab("≤5", Some(5), false), &saved));
+        assert!(lab_value_matches(&lab("≤5", None, false), &saved));
+        assert!(!lab_value_matches(&lab("5", Some(5), false), &saved));
+    }
+
+    #[test]
+    fn an_unknown_or_missing_timing_reads_as_undated() {
+        assert_eq!(
+            PrintedTiming::of_payload(&serde_json::json!({})),
+            PrintedTiming::Undated
+        );
+        assert_eq!(
+            PrintedTiming::of_payload(&serde_json::json!({TIMING_KEY: "clock_dropped"})),
+            PrintedTiming::ClockDropped
+        );
+    }
 }

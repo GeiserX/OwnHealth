@@ -443,13 +443,13 @@ pub async fn submit_archive_candidate(
     identity: &str,
     threshold: f64,
     provisional: bool,
-    time_known: bool,
+    timing: crate::archive::PrintedTiming,
 ) -> Result<RouteResult> {
     submit_candidate_with_mode(
         conn,
         run_id,
         cand,
-        CandidateMode::Archive { time_known },
+        CandidateMode::Archive { timing },
         identity,
         threshold,
         provisional,
@@ -459,7 +459,7 @@ pub async fn submit_archive_candidate(
 
 enum CandidateMode<'a> {
     Standard(&'a str),
-    Archive { time_known: bool },
+    Archive { timing: crate::archive::PrintedTiming },
 }
 
 async fn submit_candidate_with_mode(
@@ -514,9 +514,9 @@ async fn submit_candidate_with_mode(
     extra.insert("bbox".into(), json!(cand.bbox));
     let allowance = match mode {
         CandidateMode::Standard(allowance) => allowance,
-        CandidateMode::Archive { time_known } => {
+        CandidateMode::Archive { timing } => {
             extra.insert("archive_pdf".into(), json!(true));
-            extra.insert("archive_time_known".into(), json!(time_known));
+            extra.insert(crate::archive::TIMING_KEY.into(), json!(timing));
             "agent"
         }
     };

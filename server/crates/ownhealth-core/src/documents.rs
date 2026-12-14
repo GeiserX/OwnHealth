@@ -1281,10 +1281,18 @@ async fn dispatch_classified_uploads(
                             .execute(&mut *conn)
                             .await?;
                     } else if r.reactivated && *kind == "pdf" {
-                        sqlx::query("update document set flags = flags - 'archive_source' where id = $1")
-                            .bind(r.id)
-                            .execute(&mut *conn)
-                            .await?;
+                        // Archive intake also set reviewed_ingest. An ordinary reupload routes the PDF
+                        // as an ordinary upload again; a reviewed one has just set the flag itself.
+                        sqlx::query(
+                            "update document set flags = flags - 'archive_source'
+                               - (case when not $2 and flags->'archive_source' = 'true'::jsonb
+                                  then 'reviewed_ingest' else '' end)
+                             where id = $1",
+                        )
+                        .bind(r.id)
+                        .bind(reviewed)
+                        .execute(&mut *conn)
+                        .await?;
                     }
                     let mut payload = json!({
                         "document_id": r.id.to_string(),
