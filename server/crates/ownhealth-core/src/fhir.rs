@@ -976,6 +976,7 @@ pub fn sent_ucum(resource: &Value, part: ValuePart, loinc: Option<&str>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::records::RecordIn;
 
     fn lab(basis: Value) -> ObservationIn {
         ObservationIn::from_json(json!({
@@ -1234,12 +1235,6 @@ mod tests {
         assert_eq!(sent_ucum(&single, resource, Some("2345-7")).as_deref(), Some("mmol/L"));
         assert_eq!(sent_ucum(&single, ValuePart::Unknown, None).as_deref(), Some("mmol/L"));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::records::RecordIn;
 
     #[test]
     fn a_dose_number_is_one_to_ninety_nine_or_absent_everywhere() {
