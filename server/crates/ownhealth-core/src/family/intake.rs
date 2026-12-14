@@ -2668,7 +2668,7 @@ async fn adoption_drops(
     item: &ReviewItem,
     profile: Uuid,
     endpoint: Option<Uuid>,
-) -> Result<Option<Vec<Value>>> {
+) -> Result<Option<Vec<FamilyEdge>>> {
     if item.kind != ADOPT {
         return Ok(None);
     }
