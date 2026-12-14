@@ -1287,3 +1287,247 @@ async fn a_member_that_does_not_inflate_is_listed_and_the_other_members_import()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_day_of_hrv_is_the_summary_or_the_details_never_their_average() -> R {
+    let env = Env::new().await?;
+    let zone = profile("Europe/Madrid");
+    let (state, error, _) = upload(
+        &env,
+        &[
+            ("Takeout/Fitbit/Your Profile/Profile.csv", &zone),
+            (
+                "Takeout/Fitbit/Heart Rate Variability/Heart Rate Variability Details - 2024-07-04.csv",
+                // the second detail falls at local 02:00, midnight UTC: the instant the summary is keyed on
+                "timestamp,rmssd,coverage,low_frequency,high_frequency\n\
+                 2024-07-04T01:15:00,43.5,0.9,900.1,300.2\n2024-07-04T02:00:00,44.5,0.9,900.1,300.2\n",
+            ),
+            (
+                "Takeout/Fitbit/Heart Rate Variability/Daily Heart Rate Variability Summary - 2024-07-(4).csv",
+                "timestamp,rmssd,nremhr,entropy\n2024-07-04T00:00:00,41.2,55.1,3.1\n",
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(state, "done", "{error}");
+    let lucia = env.fam.profile("lucia");
+    // every reading is kept, the summary in a source apart from the details
+    let by_source: Vec<(String, f32)> = sqlx::query_as(
+        "select w.device, s.v from wearable_sample s join wearable_source w on w.id = s.source_id \
+         where s.profile_id = $1 and s.metric = 'hrv_rmssd' order by w.device, s.v",
+    )
+    .bind(lucia)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(
+        by_source,
+        vec![
+            ("Fitbit".into(), 41.2),
+            ("Fitbit · details".into(), 43.5),
+            ("Fitbit · details".into(), 44.5),
+        ]
+    );
+    // and the day the series shows is one source's value: 41.2 or the details' mean, never a blend
+    let day = "2024-07-04T00:00:00Z".parse::<DateTime<Utc>>()?;
+    let mut db = env.db.pool.acquire().await?;
+    let points = ownhealth_ingest_structured::wearables::points(
+        &mut db,
+        lucia,
+        "hrv_rmssd",
+        day,
+        day,
+        "day",
+        ownhealth_core::providers::Reader::WearablesPage,
+    )
+    .await?;
+    let values: Vec<f64> = points
+        .iter()
+        .filter_map(|p| p.value)
+        .map(|v| (v * 10.0).round() / 10.0)
+        .collect();
+    assert!(
+        values == vec![41.2_f64] || values == vec![44.0],
+        "the day blends the summary and the details: {values:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_hrv_details_stay_readable_with_post_upgrade_details() -> R {
+    let env = Env::new().await?;
+    let zone = profile("Europe/Madrid");
+    // Simulate a pre-upgrade detail import for July 4 stored under `Fitbit` with no `fitbit_takeout.latest`,
+    // one of its details at local midnight.
+    let (state, error, first) = upload(
+        &env,
+        &[
+            ("Takeout/Fitbit/Your Profile/Profile.csv", &zone),
+            (
+                "Takeout/Fitbit/Heart Rate Variability/Heart Rate Variability Details - 2024-07-04.csv",
+                "timestamp,rmssd,coverage,low_frequency,high_frequency\n2024-07-04T00:00:00,41.5,0.9,900.1,300.2\n2024-07-04T01:15:00,43.5,0.9,900.1,300.2\n",
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(state, "done", "{error}");
+    let lucia = env.fam.profile("lucia");
+    let doc: Uuid = first["document_id"].as_str().expect("document").parse()?;
+    let mut db = env.db.pool.acquire().await?;
+    let primary =
+        ownhealth_devices::store::device_source(&mut db, lucia, "fitbit_takeout", Some("Fitbit"), None, None).await?;
+    let detail =
+        ownhealth_devices::store::device_source(&mut db, lucia, "fitbit_takeout", Some("Fitbit · details"), None, None)
+            .await?;
+    sqlx::query("update wearable_sample set source_id = $1 where profile_id = $2 and document_id = $3")
+        .bind(primary)
+        .bind(lucia)
+        .bind(doc)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("update document set flags = flags #- '{fitbit_takeout,latest}' where id = $1")
+        .bind(doc)
+        .execute(&mut *db)
+        .await?;
+    ownhealth_ingest_structured::wearables::recompute_rollups_between(
+        &mut db,
+        lucia,
+        Some(&["hrv_rmssd".to_string()]),
+        Some(&[primary, detail]),
+        None,
+    )
+    .await?;
+
+    // After the upgrade, a detail import for July 5 arrives under `Fitbit · details`.
+    let (state, error, _) = upload(
+        &env,
+        &[
+            ("Takeout/Fitbit/Your Profile/Profile.csv", &zone),
+            (
+                "Takeout/Fitbit/Heart Rate Variability/Heart Rate Variability Details - 2024-07-05.csv",
+                "timestamp,rmssd,coverage,low_frequency,high_frequency\n2024-07-05T01:15:00,46.5,0.9,900.1,300.2\n",
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(state, "done", "{error}");
+
+    let since = "2024-07-04T00:00:00Z".parse::<DateTime<Utc>>()?;
+    let until = "2024-07-05T00:00:00Z".parse::<DateTime<Utc>>()?;
+    let series = ownhealth_ingest_structured::wearables::points_and_left_out(
+        &mut db,
+        lucia,
+        "hrv_rmssd",
+        since,
+        until,
+        "day",
+        ownhealth_core::providers::Reader::WearablesPage,
+    )
+    .await?;
+    let values: Vec<f64> = series
+        .points
+        .iter()
+        .filter_map(|p| p.value)
+        .map(|v| (v * 10.0).round() / 10.0)
+        .collect();
+    // the detail at local midnight moves with the others: it came from the details file
+    assert_eq!(values, vec![42.5, 46.5], "left_out={:?}", series.left_out);
+    assert!(series.left_out.is_empty(), "{:?}", series.left_out);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_daily_spo2_later_in_the_zip_wins_over_a_reading_at_its_midnight() -> R {
+    let env = Env::new().await?;
+    let data = "Takeout/Fitbit/Physical Activity_GoogleData";
+    // SpO2 is no daily metric: its details and its daily value share one source, so the key holds one,
+    // and the later ZIP member wins, as it always did
+    let (state, error, result) = upload(
+        &env,
+        &[
+            (
+                &format!("{data}/Oxygen Saturation/2024-07.csv"),
+                "timestamp,oxygen saturation percentage,data source\n2024-07-04T00:00:00Z,95.0,watch\n",
+            ),
+            (
+                &format!("{data}/Daily Oxygen Saturation/2024-07.csv"),
+                "date,average oxygen saturation percentage,data source\n2024-07-04,97.5,watch\n",
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(state, "done", "{error}");
+    assert_readings(&env, result, &[("spo2", 97.5, "2024-07-04T00:00:00Z", 0)]).await
+}
+
+#[tokio::test]
+async fn a_legacy_detail_of_a_later_generation_wins_over_an_older_exports_copy() -> R {
+    let env = Env::new().await?;
+    let zone = profile("Europe/Madrid");
+    let hrv = |day: &str, rows: &[(&str, f64)]| {
+        let body: String = rows
+            .iter()
+            .map(|(t, v)| format!("{day}T{t},{v},0.9,900.1,300.2\n"))
+            .collect();
+        (
+            format!("Takeout/Fitbit/Heart Rate Variability/Heart Rate Variability Details - {day}.csv"),
+            format!("timestamp,rmssd,coverage,low_frequency,high_frequency\n{body}"),
+        )
+    };
+    let upload_hrv = |files: Vec<(String, String)>| {
+        let env = &env;
+        let zone = zone.clone();
+        async move {
+            let mut members: Vec<(&str, &str)> = vec![("Takeout/Fitbit/Your Profile/Profile.csv", zone.as_str())];
+            members.extend(files.iter().map(|(n, c)| (n.as_str(), c.as_str())));
+            let (state, error, result) = upload(env, &members).await?;
+            anyhow::ensure!(state == "done", "{error}");
+            anyhow::Ok(result)
+        }
+    };
+    // a legacy export: HRV details of 10 and 12 July, filed under `Fitbit` before details had a
+    // source of their own, with no generation
+    let legacy = upload_hrv(vec![
+        hrv("2024-07-10", &[("01:15:00", 60.0)]),
+        hrv("2024-07-12", &[("01:15:00", 62.0)]),
+    ])
+    .await?;
+    let lucia = env.fam.profile("lucia");
+    let doc: Uuid = legacy["document_id"].as_str().expect("document").parse()?;
+    let mut db = env.db.pool.acquire().await?;
+    let primary =
+        ownhealth_devices::store::device_source(&mut db, lucia, "fitbit_takeout", Some("Fitbit"), None, None).await?;
+    sqlx::query("update wearable_sample set source_id = $1 where profile_id = $2 and document_id = $3")
+        .bind(primary)
+        .bind(lucia)
+        .bind(doc)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("update document set flags = flags #- '{fitbit_takeout,latest}' where id = $1")
+        .bind(doc)
+        .execute(&mut *db)
+        .await?;
+    // its readings file goes missing for a while
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *db)
+        .await?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut env.blobs.open_seek(BlobOwner::Profile(lucia), &sha)?, &mut bytes)?;
+    assert!(env.blobs.delete(BlobOwner::Profile(lucia), &sha)?);
+    // meanwhile an older export (its newest reading is 10 July) brings 10 July's detail with another
+    // value: it lands under `Fitbit · details`, beside the legacy copy
+    upload_hrv(vec![hrv("2024-07-10", &[("01:15:00", 40.0)])]).await?;
+    // the file reads again, and the next import resolves the legacy export
+    assert_eq!(env.blobs.put_bytes(BlobOwner::Profile(lucia), &bytes)?, sha);
+    upload_hrv(vec![hrv("2024-07-20", &[("01:15:00", 50.0)])]).await?;
+    // the legacy export is the later generation: its value stays, once, under the details source
+    let kept: Vec<(String, f32)> = sqlx::query_as(
+        "select w.device, s.v from wearable_sample s join wearable_source w on w.id = s.source_id \
+         where s.profile_id = $1 and s.metric = 'hrv_rmssd' and s.t = '2024-07-09T23:15:00Z'",
+    )
+    .bind(lucia)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(kept, vec![("Fitbit · details".to_string(), 60.0)]);
+    Ok(())
+}

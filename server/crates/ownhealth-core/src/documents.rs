@@ -1257,11 +1257,14 @@ const HELD_VALUES: [&str; 3] = ["observation", "record", "member"];
 /// like `d.id`), for queries that must leave sensitive documents out.
 pub fn sensitive_document_sql(doc: &str) -> String {
     let via_src = SENSITIVE_FACT_TABLES
-        .iter()
+        .into_iter()
+        .chain(crate::health_log::tables())
         .map(|t| {
+            let labels = crate::health_log::kind_for_table(t)
+                .map_or_else(|| "f.sensitivity".into(), |spec| spec.sensitivity_sql("f"));
             format!(
                 "exists (select 1 from {t} f join src s on s.id = f.src_id where s.document_id = {doc} \
-                 and cardinality(f.sensitivity) > 0)"
+                 and cardinality({labels}) > 0)"
             )
         })
         .collect::<Vec<_>>()
@@ -1275,6 +1278,16 @@ pub fn sensitive_document_sql(doc: &str) -> String {
                  and jsonb_array_length(r.payload->'{k}'->'sensitivity') > 0)"
             )
         })
+        .chain(crate::health_log::KINDS.iter().map(|spec| {
+            format!(
+                "(r.payload->>'projection' = 'health_log' and r.payload->>'record_kind' = '{}'
+                and exists (select 1 from {} f where f.profile_id = r.profile_id
+                    and f.id::text = r.payload->>'supersedes' and cardinality({}) > 0))",
+                spec.kind,
+                spec.table,
+                spec.sensitivity_sql("f")
+            )
+        }))
         .collect::<Vec<_>>()
         .join(" or ");
     format!(

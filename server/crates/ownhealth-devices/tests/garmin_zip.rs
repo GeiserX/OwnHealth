@@ -598,6 +598,382 @@ async fn an_arrival_an_import_holding_its_key_and_a_removal_do_not_deadlock() ->
     Ok(())
 }
 
+/// A daily summary file whose days start at local midnight `offset` hours east of UTC.
+fn uds_at(offset: i64, days: &[(&str, i64)]) -> Vec<u8> {
+    let rows: Vec<String> = days
+        .iter()
+        .map(|(d, s)| {
+            let day = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").expect("fixture date");
+            let gmt = day.and_hms_opt(0, 0, 0).expect("midnight") - chrono::Duration::hours(offset);
+            format!(
+                r#"{{"calendarDate":"{d}","totalSteps":{s},"wellnessStartTimeGmt":"{}","wellnessStartTimeLocal":"{d}T00:00:00.0"}}"#,
+                gmt.format("%Y-%m-%dT%H:%M:%S.0")
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(",")).into_bytes()
+}
+
+/// Each stored day of steps by its local date, with its value, and the day rollup's total for it.
+async fn local_steps(env: &Env) -> anyhow::Result<Vec<(String, f32, Option<f32>)>> {
+    Ok(sqlx::query_as(
+        "select to_char((s.t at time zone 'UTC') + make_interval(mins => coalesce(s.tz_offset_min, 0)), 'YYYY-MM-DD'), \
+         s.v, (select r.v_sum from wearable_rollup r where r.profile_id = s.profile_id and r.metric = 'steps' \
+         and r.bucket = 'day' and r.source_id = s.source_id \
+         and r.t = date_trunc('day', (s.t at time zone 'UTC') + make_interval(mins => coalesce(s.tz_offset_min, 0))) at time zone 'UTC') \
+         from wearable_sample s where s.profile_id = $1 and s.metric = 'steps' order by s.t",
+    )
+    .bind(env.fam.profile("lucia"))
+    .fetch_all(&env.db.pool)
+    .await?)
+}
+
+async fn import(env: &Env, archive: &[u8]) -> anyhow::Result<Uuid> {
+    let (id, _) = upload(env, archive).await?;
+    Ok(result(env, id).await?["document_id"]
+        .as_str()
+        .expect("document")
+        .parse()?)
+}
+
+#[tokio::test]
+async fn a_later_export_corrects_a_day_an_earlier_one_held_unfinished() -> R {
+    let env = Env::new().await?;
+    // a snapshot taken during 4 January, then a full export two days later: the day is 8,000 steps
+    import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 2000)]))])?).await?;
+    let full = import(
+        &env,
+        &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 8000), ("2024-01-05", 7000)]))])?,
+    )
+    .await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0))
+        ]
+    );
+    // a newer export read the day at another UTC offset (the watch was set to another zone): the day
+    // is still one day, with the newer value, not two instants summed
+    let moved = import(
+        &env,
+        &zip(&[(UDS, &uds_at(2, &[("2024-01-04", 8500), ("2024-01-06", 6000)]))])?,
+    )
+    .await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8500.0, Some(8500.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0)),
+            ("2024-01-06".to_string(), 6000.0, Some(6000.0))
+        ]
+    );
+    // an older snapshot uploaded afterwards takes nothing back, at either instant
+    import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 3000)]))])?).await?;
+    assert_eq!(
+        local_steps(&env).await?[0],
+        ("2024-01-04".to_string(), 8500.0, Some(8500.0))
+    );
+    // retracting the newest export brings back the full export's day, the newest left
+    let mut tx = env.db.pool.begin().await?;
+    ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, moved, "test").await?;
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(moved)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0))
+        ]
+    );
+    let owner: Uuid = sqlx::query_scalar(
+        "select document_id from wearable_sample where profile_id = $1 and metric = 'steps' order by t limit 1",
+    )
+    .bind(env.fam.profile("lucia"))
+    .fetch_one(&env.db.pool)
+    .await?;
+    assert_eq!(owner, full);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_legacy_export_without_latest_keeps_its_day_against_an_older_upload() -> R {
+    let env = Env::new().await?;
+    // A full export imported before exports kept their generation (no `garmin.latest` in its flags) or
+    // day totals their end.
+    let full = import(
+        &env,
+        &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 8000), ("2024-01-05", 7000)]))])?,
+    )
+    .await?;
+    sqlx::query("update document set flags = flags #- '{garmin,latest}' where id = $1")
+        .bind(full)
+        .execute(&env.db.pool)
+        .await?;
+    sqlx::query("update wearable_sample set t_end = null where document_id = $1")
+        .bind(full)
+        .execute(&env.db.pool)
+        .await?;
+    // Its Jan-5 total is no longer among its rows (another export took it since), so only its stored
+    // readings file still says how new it is.
+    sqlx::query("delete from wearable_sample where document_id = $1 and t > '2024-01-04T00:00:00Z'")
+        .bind(full)
+        .execute(&env.db.pool)
+        .await?;
+    // An older Jan-4-only snapshot uploaded after the upgrade must not overwrite the full export's Jan 4.
+    // The next import gives the legacy export its generation from its own stored readings, once.
+    import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 2000)]))])?).await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [("2024-01-04".to_string(), 8000.0, Some(8000.0))]
+    );
+    let latest: Option<String> =
+        sqlx::query_scalar("select flags -> 'garmin' ->> 'latest' from document where id = $1")
+            .bind(full)
+            .fetch_one(&env.db.pool)
+            .await?;
+    // its newest reading is the Jan-5 total, counted at its day's start (local midnight at +01:00)
+    assert_eq!(latest.as_deref(), Some("2024-01-04T23:00:00Z"));
+    Ok(())
+}
+
+const BIO: &str = "DI_CONNECT/DI-Connect-Wellness/123_userBioMetrics.json";
+
+fn weights(at: &[(&str, i64)]) -> Vec<u8> {
+    let rows: Vec<String> = at
+        .iter()
+        .map(|(t, grams)| {
+            format!(
+                r#"{{"metaData":{{"calendarDate":"{}"}},"weight":{{"weight":{grams},"timestampGMT":"{t}.0"}}}}"#,
+                &t[..10]
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(",")).into_bytes()
+}
+
+async fn weight_at(env: &Env, t: &str) -> anyhow::Result<Option<f32>> {
+    Ok(sqlx::query_scalar(
+        "select v from wearable_sample where profile_id = $1 and metric = 'weight' and t = cast($2 as timestamptz)",
+    )
+    .bind(env.fam.profile("lucia"))
+    .bind(t)
+    .fetch_optional(&env.db.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn a_finished_day_total_does_not_make_an_export_newer_than_its_readings() -> R {
+    let env = Env::new().await?;
+    // a weigh-in in the morning and another in the evening
+    import(
+        &env,
+        &zip(&[(
+            BIO,
+            &weights(&[("2024-01-04T08:00:00", 70000), ("2024-01-04T20:00:00", 71000)]),
+        )])?,
+    )
+    .await?;
+    // an earlier export: the morning weigh-in as it was then, and the day's steps. The day is over by
+    // the import, so its total spans the day; that end is not a reading the export saw.
+    import(
+        &env,
+        &zip(&[
+            (UDS, &uds_at(1, &[("2024-01-04", 8000)])),
+            (BIO, &weights(&[("2024-01-04T08:00:00", 69000)])),
+        ])?,
+    )
+    .await?;
+    assert_eq!(weight_at(&env, "2024-01-04T08:00:00Z").await?, Some(70.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_local_day_at_the_same_instant_is_a_collision_not_an_update() -> R {
+    let env = Env::new().await?;
+    // January 4 at -10:00 and January 5 at +14:00 both start at 2024-01-04 10:00 UTC
+    import(&env, &zip(&[(UDS, &uds_at(-10, &[("2024-01-04", 8000)]))])?).await?;
+    let (id, _) = upload(&env, &zip(&[(UDS, &uds_at(14, &[("2024-01-05", 5000)]))])?).await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["local_day_collision"], 1, "{out}");
+    assert_eq!(
+        local_steps(&env).await?,
+        [("2024-01-04".to_string(), 8000.0, Some(8000.0))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_archive_holding_a_day_at_two_offsets_counts_it_once() -> R {
+    let env = Env::new().await?;
+    let (id, _) = upload(
+        &env,
+        &zip(&[
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_1.json",
+                &uds_at(1, &[("2024-01-04", 6000)]),
+            ),
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_2.json",
+                &uds_at(2, &[("2024-01-04", 6500)]),
+            ),
+        ])?,
+    )
+    .await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["duplicate"], 1, "{out}");
+    // the later file's total stands, and the day counts once
+    assert_eq!(
+        local_steps(&env).await?,
+        [("2024-01-04".to_string(), 6500.0, Some(6500.0))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_daily_member_whose_name_holds_an_email_still_settles_its_day_by_local_date() -> R {
+    let env = Env::new().await?;
+    // The stored name of this member is redacted to `<email>`, which no longer says it is the daily
+    // summary; the import still files it as day totals.
+    let named = "DI_CONNECT/DI-Connect-Aggregator/UDSFile_2024 synthetic@example.org.json";
+    import(&env, &zip(&[(named, &uds_at(1, &[("2024-01-04", 2000)]))])?).await?;
+    // a later export saw that day at another offset: the same day, at another instant
+    import(
+        &env,
+        &zip(&[(named, &uds_at(2, &[("2024-01-04", 8000), ("2024-01-05", 7000)]))])?,
+    )
+    .await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0))
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_legacy_export_whose_readings_file_is_gone_does_not_block_another_import() -> R {
+    let env = Env::new().await?;
+    let profile = env.fam.profile("lucia");
+    let full = import(
+        &env,
+        &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 8000), ("2024-01-05", 7000)]))])?,
+    )
+    .await?;
+    // imported before exports kept a generation, and its stored readings file has since been lost
+    sqlx::query("update document set flags = flags #- '{garmin,latest}' where id = $1")
+        .bind(full)
+        .execute(&env.db.pool)
+        .await?;
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(full)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert!(env.blobs.delete(BlobOwner::Profile(profile), &sha)?);
+    // another export: an older Jan 4 and a new Jan 6
+    let (id, _) = upload(
+        &env,
+        &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 2000), ("2024-01-06", 6000)]))])?,
+    )
+    .await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["legacy_export_unreadable"], 1, "{out}");
+    // the job's result names the export it could not read, as the document's flags do
+    assert_eq!(out["garmin"]["legacy_unreadable"], json!([full]), "{out}");
+    let doc: Uuid = out["document_id"].as_str().expect("document").parse()?;
+    let flagged: Value =
+        sqlx::query_scalar("select flags -> 'garmin' -> 'legacy_unreadable' from document where id = $1")
+            .bind(doc)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(flagged, json!([full]));
+    // the export whose generation is unknown keeps its days; the new day arrives
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-05".to_string(), 7000.0, Some(7000.0)),
+            ("2024-01-06".to_string(), 6000.0, Some(6000.0))
+        ]
+    );
+    // it still has no generation, so a later import tries again once its file reads
+    let latest: Option<String> =
+        sqlx::query_scalar("select flags -> 'garmin' ->> 'latest' from document where id = $1")
+            .bind(full)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(latest, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_local_days_at_one_instant_inside_one_archive_are_a_collision() -> R {
+    let env = Env::new().await?;
+    // January 4 at -10:00 and January 5 at +14:00 both start at 2024-01-04 10:00 UTC
+    let (id, _) = upload(
+        &env,
+        &zip(&[
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_1.json",
+                &uds_at(-10, &[("2024-01-04", 8000)]),
+            ),
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_2.json",
+                &uds_at(14, &[("2024-01-05", 5000)]),
+            ),
+        ])?,
+    )
+    .await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["local_day_collision"], 1, "{out}");
+    assert_eq!(local_steps(&env).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_total_left_out_as_a_collision_retires_no_stored_day() -> R {
+    let env = Env::new().await?;
+    // January 3 at -10:00 (10:00Z) and January 4 at +01:00 (Jan 3, 23:00Z)
+    import(
+        &env,
+        &zip(&[
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_1.json",
+                &uds_at(-10, &[("2024-01-03", 3000)]),
+            ),
+            (
+                "DI_CONNECT/DI-Connect-Aggregator/UDSFile_2.json",
+                &uds_at(1, &[("2024-01-04", 4000)]),
+            ),
+        ])?,
+    )
+    .await?;
+    // a newer export: January 4 at +14:00 starts at January 3, 10:00Z, where January 3 is stored
+    let (id, _) = upload(
+        &env,
+        &zip(&[(UDS, &uds_at(14, &[("2024-01-04", 4500), ("2024-01-05", 5000)]))])?,
+    )
+    .await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["local_day_collision"], 1, "{out}");
+    // both stored days stay; the new day arrives
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-03".to_string(), 3000.0, Some(3000.0)),
+            ("2024-01-04".to_string(), 4000.0, Some(4000.0)),
+            ("2024-01-05".to_string(), 5000.0, Some(5000.0))
+        ]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_impossible_sample_is_reported_with_its_reason_not_as_imported() -> R {
     let env = Env::new().await?;
@@ -613,5 +989,181 @@ async fn an_impossible_sample_is_reported_with_its_reason_not_as_imported() -> R
     assert_eq!(result["accepted"], json!(2), "{result}");
     assert_eq!(result["skipped"], json!(1), "{result}");
     assert_eq!(result["reasons"], json!({"invalid_value": 1}), "{result}");
+    Ok(())
+}
+
+/// The bytes of a document's stored readings file, and its sha256.
+async fn stored_file(env: &Env, doc: Uuid) -> anyhow::Result<(String, Vec<u8>)> {
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(doc)
+        .fetch_one(&env.db.pool)
+        .await?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut env
+            .blobs
+            .open_seek(BlobOwner::Profile(env.fam.profile("lucia")), &sha)?,
+        &mut bytes,
+    )?;
+    Ok((sha, bytes))
+}
+
+/// File `bytes` as the stored readings file of document `doc`.
+async fn replace_stored_file(env: &Env, doc: Uuid, bytes: &[u8]) -> R {
+    let sha = env
+        .blobs
+        .put_bytes(BlobOwner::Profile(env.fam.profile("lucia")), bytes)?;
+    sqlx::query("update document set blob_sha256 = decode($2, 'hex') where id = $1")
+        .bind(doc)
+        .bind(sha)
+        .execute(&env.db.pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_legacy_export_whose_readings_file_is_damaged_does_not_block_another_import() -> R {
+    let env = Env::new().await?;
+    let full = import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 8000)]))])?).await?;
+    sqlx::query("update document set flags = flags #- '{garmin,latest}' where id = $1")
+        .bind(full)
+        .execute(&env.db.pool)
+        .await?;
+    // its stored readings file no longer reads as text: damaged on disk, the same on every retry
+    let (_, mut bytes) = stored_file(&env, full).await?;
+    bytes.extend_from_slice(b"\xff\xfe\n");
+    replace_stored_file(&env, full, &bytes).await?;
+    let (id, _) = upload(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-06", 6000)]))])?).await?;
+    let out = result(&env, id).await?;
+    assert_eq!(out["reasons"]["legacy_export_unreadable"], 1, "{out}");
+    assert_eq!(
+        local_steps(&env).await?,
+        [
+            ("2024-01-04".to_string(), 8000.0, Some(8000.0)),
+            ("2024-01-06".to_string(), 6000.0, Some(6000.0))
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_same_archive_sent_again_keeps_the_place_of_its_first_upload() -> R {
+    let env = Env::new().await?;
+    let snapshot = zip(&[(UDS, &uds_at(1, &[("2024-01-04", 2000)]))])?;
+    let first = import(&env, &snapshot).await?;
+    // the snapshot was taken while 4 January was still going on: its readings file holds the day open
+    let (_, bytes) = stored_file(&env, first).await?;
+    let text = String::from_utf8(bytes)?;
+    let closed = r#""end":"2024-01-04T23:00:00Z""#;
+    assert_eq!(text.matches(closed).count(), 1, "{text}");
+    replace_stored_file(&env, first, text.replace(closed, r#""end":null"#).as_bytes()).await?;
+    sqlx::query("update wearable_sample set t_end = null where document_id = $1")
+        .bind(first)
+        .execute(&env.db.pool)
+        .await?;
+    // a corrected export of the finished day, uploaded after it
+    let corrected = import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 8000)]))])?).await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [("2024-01-04".to_string(), 8000.0, Some(8000.0))]
+    );
+    // the snapshot sent again: the day has ended since, so its readings differ and it files as a new
+    // document, uploaded last. It is still the snapshot, older than the correction.
+    let again = import(&env, &snapshot).await?;
+    assert_ne!(again, first);
+    assert_eq!(
+        local_steps(&env).await?,
+        [("2024-01-04".to_string(), 8000.0, Some(8000.0))]
+    );
+    let owner: Uuid = sqlx::query_scalar("select document_id from wearable_sample where metric = 'steps'")
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(owner, corrected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_closed_total_takes_an_open_one_whose_export_saw_later_in_that_day() -> R {
+    let env = Env::new().await?;
+    // a snapshot taken during 4 January: the day's total still open, and a weigh-in at 11:00 UTC that
+    // day as the export's newest reading
+    let open = import(
+        &env,
+        &zip(&[
+            (UDS, &uds_at(1, &[("2024-01-04", 2000)])),
+            (BIO, &weights(&[("2024-01-04T11:00:00", 70000)])),
+        ])?,
+    )
+    .await?;
+    sqlx::query("update wearable_sample set t_end = null where document_id = $1 and metric = 'steps'")
+        .bind(open)
+        .execute(&env.db.pool)
+        .await?;
+    let latest: Option<String> =
+        sqlx::query_scalar("select flags -> 'garmin' ->> 'latest' from document where id = $1")
+            .bind(open)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(latest.as_deref(), Some("2024-01-04T11:00:00Z"));
+    // an export of the finished day alone: its newest reading is the day's start, before the weigh-in,
+    // so only the rule that a closed total finishes an open one lets it in
+    import(&env, &zip(&[(UDS, &uds_at(1, &[("2024-01-04", 8000)]))])?).await?;
+    assert_eq!(
+        local_steps(&env).await?,
+        [("2024-01-04".to_string(), 8000.0, Some(8000.0))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_closed_day_total_across_a_dst_change_settles_in_any_session_time_zone() -> R {
+    use ownhealth_devices::store::{self, Conflict, Sample};
+    let env = Env::new().await?;
+    let profile = env.fam.profile("lucia");
+    // 10 March 2024 at -05:00: New York's clocks went forward that night, so its calendar day after the
+    // day's start ends 23 hours later, while the stored total spans 24 hours
+    let doc = import(&env, &zip(&[(UDS, &uds_at(-5, &[("2024-03-10", 6000)]))])?).await?;
+    let at = |t: &str| t.parse::<chrono::DateTime<chrono::Utc>>();
+    let (source, t, t_end): (
+        i16,
+        chrono::DateTime<chrono::Utc>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) = sqlx::query_as("select source_id, t, t_end from wearable_sample where profile_id = $1 and metric = 'steps'")
+        .bind(profile)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(
+        (t, t_end),
+        (at("2024-03-10T05:00:00Z")?, Some(at("2024-03-11T05:00:00Z")?))
+    );
+    // the same day from a newer export that read it at -04:00, settled in a New York session
+    let mut tx = env.db.pool.begin().await?;
+    sqlx::query("set local time zone 'America/New_York'")
+        .execute(&mut *tx)
+        .await?;
+    let day = Sample {
+        metric: "steps",
+        t: at("2024-03-10T04:00:00Z")?,
+        t_end: Some(at("2024-03-11T04:00:00Z")?),
+        v: 6500.0,
+        tz: Some(-240),
+        source,
+    };
+    let newer = Conflict::Newer {
+        flag: "garmin",
+        latest: at("2024-03-12T00:00:00Z")?,
+    };
+    let mut touched = store::Touched::default();
+    let settled = store::settle_local_days(&mut tx, profile, doc, source, vec![day], newer, &mut touched).await?;
+    let left: i64 = sqlx::query_scalar(
+        "select count(*) from wearable_sample where profile_id = $1 and metric = 'steps' and t = $2",
+    )
+    .bind(profile)
+    .bind(t)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    // the stored total of that day is found and retired, never left beside a second total of the day
+    assert_eq!((settled.samples.len(), settled.same_day, left), (1, 0, 0));
     Ok(())
 }
