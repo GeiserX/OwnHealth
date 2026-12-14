@@ -16,7 +16,7 @@ use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
 
@@ -116,6 +116,7 @@ pub struct ObsRow {
     pub unit_ucum: Option<String>,
     pub interpretation: Option<String>,
     pub effective_at: Option<DateTime<FixedOffset>>,
+    pub effective_precision: ownhealth_core::observations::EffectivePrecision,
     pub checks: Vec<Check>,
 }
 
@@ -131,10 +132,48 @@ pub enum Mapped {
         member: Box<MemberIn>,
         checks: Vec<Check>,
     },
+    /// A health log record (a dose taken or skipped, ...): the kind and its fields, checked.
+    Log {
+        spec: &'static ownhealth_core::health_log::KindSpec,
+        fields: Map<String, Value>,
+        labels: Vec<String>,
+    },
     /// entered-in-error, not-done ...: counted, never projected.
     Skip(String),
     /// Project nothing; queue as stored-not-projected with this note.
     Unmapped(String),
+}
+
+/// A health log resource: its kind's fields, checked against the kind, and its labels (the
+/// standard security codes and OwnHealth's own).
+pub fn health_log(r: &Value, medication: Option<&Value>) -> Option<Mapped> {
+    use ownhealth_core::health_log as log;
+    let rtype = r["resourceType"].as_str()?;
+    let spec = log::kind_for_fhir(r)?;
+    if not_current(r) {
+        return Some(skip("lifecycle_not_current"));
+    }
+    let mut fields = match (spec.from_fhir)(r) {
+        Ok(fields) => fields,
+        Err(why) if why == "entered in error" => return Some(skip("entered-in-error")),
+        Err(why) => return Some(unmapped(format!("{rtype}: {why}"))),
+    };
+    let mut labels = sensitivity(r);
+    if spec == log::kinds::DOSE_EVENT
+        && let Some(med) = medication.filter(|m| m["resourceType"] == "Medication")
+    {
+        if let Some(name) = log::kinds::concept_text(&med["code"]) {
+            fields.insert("medicine".into(), Value::String(name));
+        }
+        labels.extend(sensitivity(med));
+        labels.sort();
+        labels.dedup();
+    }
+    let fields = match log::normalize(spec, &fields, None) {
+        Ok(fields) => fields,
+        Err(e) => return Some(unmapped(format!("{rtype}: {e}"))),
+    };
+    Some(Mapped::Log { spec, fields, labels })
 }
 
 fn skip(reason: &str) -> Mapped {
@@ -352,7 +391,13 @@ pub fn sensitivity(resource: &Value) -> Vec<String> {
             }
         }
     }
-    tags.into_iter().map(String::from).collect()
+    // Held or unprojectable health log entries still protect the original file.
+    let mut labels: BTreeSet<String> = tags.into_iter().map(String::from).collect();
+    if let Some(spec) = ownhealth_core::health_log::kind_for_fhir(resource) {
+        labels.extend(ownhealth_core::health_log::fhir_labels(resource));
+        labels.extend(spec.forced_labels.iter().map(|s| (*s).to_string()));
+    }
+    labels.into_iter().collect()
 }
 
 pub fn status_code(cc: Option<&Value>, default: &str) -> String {
@@ -629,6 +674,7 @@ fn obs_row(
         unit_ucum: val.unit_ucum,
         interpretation: interp(src),
         effective_at: when,
+        effective_precision: Default::default(),
         checks,
     })
 }
@@ -669,6 +715,20 @@ pub fn observation(r: &Value) -> Mapped {
             return skip("panel_grouping"); // its members arrive as their own resources
         }
         return unmapped("Observation without a value");
+    }
+    use ownhealth_core::observations::{EffectivePrecision, exact_offset_minutes};
+    // The precision describes the `effective*` value only when that value parsed: a time taken from
+    // `issued` (or none at all) states no timing of the measurement. Nor does a time whose offset
+    // the record cannot keep (beyond ±14:00, or with seconds): it stays the instant, unstated.
+    // Length counts chars, as `parse_datetime` does.
+    let parsed = effective.and_then(|v| Some((v.as_str()?.chars().count(), parse_datetime(Some(v))?)));
+    let precision = match parsed {
+        Some((10, _)) => EffectivePrecision::Date,
+        Some((n, at)) if n > 10 && exact_offset_minutes(&at).is_ok() => EffectivePrecision::Exact,
+        _ => EffectivePrecision::Unspecified,
+    };
+    for row in &mut rows {
+        row.effective_precision = precision;
     }
     Mapped::Observations(rows)
 }
@@ -1467,6 +1527,57 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The precision of an Observation describes its `effective*` value only when that value parsed.
+    /// A time taken from `issued` instead states nothing about the measurement's timing.
+    #[test]
+    fn observation_precision_comes_only_from_a_parsed_effective_time() {
+        use ownhealth_core::observations::EffectivePrecision;
+        let issued = "2026-06-03T09:15:00+02:00";
+        let precision_and_time = |effective: &str| {
+            let r = json!({
+                "resourceType": "Observation",
+                "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+                "effectiveDateTime": effective,
+                "issued": issued,
+                "valueQuantity": {"value": 95, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+            });
+            match observation(&r) {
+                Mapped::Observations(rows) => (rows[0].effective_precision, rows[0].effective_at),
+                other => panic!("{other:?}"),
+            }
+        };
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).ok();
+        // controls: a parsed time is exact, a parsed date is a date
+        assert_eq!(
+            precision_and_time("2026-06-02T08:00:00+02:00"),
+            (EffectivePrecision::Exact, at("2026-06-02T08:00:00+02:00"))
+        );
+        assert_eq!(precision_and_time("2026-06-02").0, EffectivePrecision::Date);
+        // an offset the record cannot keep: the instant stays, its timing is unstated
+        for (odd, utc) in [
+            ("2026-06-02T08:00:00+15:00", "2026-06-01T17:00:00Z"),
+            ("2026-06-02T08:00:00+01:00:30", "2026-06-02T06:59:30Z"),
+        ] {
+            let (precision, time) = precision_and_time(odd);
+            assert_eq!(precision, EffectivePrecision::Unspecified, "{odd}");
+            assert_eq!(time.map(|t| t.to_utc()), at(utc).map(|t| t.to_utc()), "{odd}");
+        }
+        // a time or a date that does not parse falls back to `issued`, with no stated timing
+        for bad in [
+            "2026-13-45T99:00:00Z",
+            "not a real timestamp",
+            "2026-02-30",
+            "02/06/2026",
+        ] {
+            assert_eq!(
+                precision_and_time(bad),
+                (EffectivePrecision::Unspecified, at(issued)),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn smart_name_keeps_non_ascii_letters_and_initials() {

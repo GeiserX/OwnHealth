@@ -238,8 +238,8 @@ pub async fn lock_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> R
 }
 
 /// [`lock_personal_feed`]'s recheck for a caller whose locks already hold the source row (a phone
-/// push's plan holds it shared, which keeps any change of the source out): a stronger lock taken there
-/// could wait on another push holding the same shared lock.
+/// push's plan holds it `FOR NO KEY UPDATE`, which keeps any change of the source out): taking
+/// [`lock_personal_feed`]'s locks there would upgrade the plan's profile lock and its source lock.
 pub async fn check_personal_feed(conn: &mut PgConnection, snapshot: &Source) -> Result<()> {
     let current = query_source(conn, snapshot.id, false).await?;
     if !current.is_some_and(|s| {
