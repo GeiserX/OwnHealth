@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Days, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Days, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -325,12 +325,33 @@ fn period(date: NaiveDate, zone: Tz, boundary: &str) -> Option<(DateTime<Utc>, D
         "night" => (date.checked_sub_days(Days::new(1))?, date, 12),
         _ => return None,
     };
-    let local = |d: NaiveDate| {
-        zone.from_local_datetime(&d.and_hms_opt(hour, 0, 0)?)
-            .single()
-            .map(|t| t.to_utc())
-    };
-    Some((local(start)?, local(end)?))
+    let local = |d: NaiveDate| local_instant(zone, d.and_hms_opt(hour, 0, 0)?);
+    let (start, end) = (local(start)?, local(end)?);
+    (start < end).then_some((start, end))
+}
+
+/// The instant a local wall time names in `zone`. A time that happens twice (clocks go back)
+/// takes the earlier one. A time the clocks skip (clocks go forward) takes the first instant
+/// after the skip, so a day that starts inside a skipped hour starts when the clocks resume.
+fn local_instant(zone: Tz, wall: NaiveDateTime) -> Option<DateTime<Utc>> {
+    if let Some(t) = zone.from_local_datetime(&wall).earliest() {
+        return Some(t.to_utc());
+    }
+    // Inside a gap: the first wall time after it is the transition instant. Gaps are at most
+    // a day long (Pacific/Apia skipped 2011-12-30), so search forward minute by minute and
+    // then back by seconds for transitions that are not on a whole minute.
+    let mut after = (1..=24 * 60).find_map(|m| {
+        let t = wall.checked_add_signed(TimeDelta::minutes(m))?;
+        zone.from_local_datetime(&t).earliest().map(|t| t.to_utc())
+    })?;
+    while let Some(t) = after.checked_sub_signed(TimeDelta::seconds(1)) {
+        let local = t.with_timezone(&zone).naive_local();
+        if local < wall {
+            break;
+        }
+        after = t;
+    }
+    Some(after)
 }
 
 pub fn terms_allow(reader: Reader, providers: &[String]) -> bool {
@@ -672,6 +693,78 @@ mod tests {
         assert_eq!((end - start).num_hours(), 23);
         assert_eq!(start.to_rfc3339(), "2026-03-28T11:00:00+00:00");
         assert_eq!(end.to_rfc3339(), "2026-03-29T10:00:00+00:00");
+    }
+
+    fn day(zone: Tz, y: i32, m: u32, d: u32) -> (String, String, i64) {
+        let date = NaiveDate::from_ymd_opt(y, m, d).expect("synthetic date");
+        let (start, end) = period(date, zone, "day").expect("a valid local day maps");
+        (start.to_rfc3339(), end.to_rfc3339(), (end - start).num_hours())
+    }
+
+    #[test]
+    fn a_day_whose_midnight_is_skipped_starts_when_the_clocks_resume() {
+        let havana = chrono_tz::America::Havana;
+        let midnight = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .expect("synthetic time");
+        assert!(
+            havana.from_local_datetime(&midnight).single().is_none(),
+            "midnight is skipped"
+        );
+        let resumed = "2026-03-08T05:00:00+00:00".to_string();
+        assert_eq!(
+            day(havana, 2026, 3, 7),
+            ("2026-03-07T05:00:00+00:00".into(), resumed.clone(), 24)
+        );
+        assert_eq!(
+            day(havana, 2026, 3, 8),
+            (resumed, "2026-03-09T04:00:00+00:00".into(), 23)
+        );
+    }
+
+    #[test]
+    fn a_day_whose_midnight_happens_twice_starts_at_the_first() {
+        let havana = chrono_tz::America::Havana;
+        let midnight = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .expect("synthetic time");
+        assert!(
+            havana.from_local_datetime(&midnight).single().is_none(),
+            "midnight repeats"
+        );
+        let first = "2026-11-01T04:00:00+00:00".to_string();
+        assert_eq!(
+            day(havana, 2026, 10, 31),
+            ("2026-10-31T04:00:00+00:00".into(), first.clone(), 24)
+        );
+        assert_eq!(
+            day(havana, 2026, 11, 1),
+            (first, "2026-11-02T05:00:00+00:00".into(), 25)
+        );
+    }
+
+    #[test]
+    fn csv_rows_on_and_before_a_midnight_clock_change_are_accepted() {
+        let columns = COLUMNS.join(",");
+        let sample = "steps,sum,560,count,Sample phone,apple_health,step-sum,1,null,America/Havana,day,0.25,18,false";
+        let dates = ["2026-03-07", "2026-03-08", "2026-10-31", "2026-11-01"];
+        let rows: Vec<_> = dates.iter().map(|d| format!("{d},{sample}")).collect();
+        let preview = parse(format!("{columns}\n{}\n", rows.join("\n")).as_bytes()).expect("valid local days");
+        assert_eq!(preview.days.len(), 4);
+        let days: Vec<_> = preview.days.iter().map(|d| &d.day).collect();
+        assert_eq!(days[0].ends_at, days[1].starts_at);
+        assert_eq!(days[2].ends_at, days[3].starts_at);
+    }
+
+    #[test]
+    fn a_date_the_clocks_skip_entirely_has_no_period() {
+        // Pacific/Apia skipped all of 2011-12-30: that date has no instant, so no period.
+        let apia = chrono_tz::Pacific::Apia;
+        let skipped = NaiveDate::from_ymd_opt(2011, 12, 30).expect("synthetic date");
+        assert!(period(skipped, apia, "day").is_none());
+        let before = day(apia, 2011, 12, 29);
+        let after = day(apia, 2011, 12, 31);
+        assert_eq!(before.1, after.0, "the days either side stay contiguous");
     }
 
     #[test]
