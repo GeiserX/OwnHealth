@@ -987,7 +987,7 @@ async fn document_ids(
         for handle in handles {
             // a shared link can hold its own profile documents, kept from a promotion
             if let (Some(_), Some(member)) = (detach_from, member)
-                && let Some(id) = openable_profile_document(&mut *conn, perm, &handle, full).await?
+                && let Some(id) = openable_profile_document(&mut *conn, ctx, &handle).await?
                 && !family::attached_documents(&mut *conn, member, &[id]).await?.is_empty()
             {
                 ids.push(id);
@@ -1010,7 +1010,7 @@ async fn document_ids(
         return Ok(ids);
     }
     for handle in handles {
-        ids.push(profile_document(&mut *conn, perm, &handle, full).await?);
+        ids.push(profile_document(&mut *conn, ctx, &handle).await?);
     }
     Ok(ids)
 }
@@ -1037,44 +1037,32 @@ async fn agent_documents_for(
     Ok(shown)
 }
 
-/// The profile document a handle (or, in full identity mode, a UUID) names, when the caller can open it
-/// and MCP may show it ([`records::document_visible`]).
-async fn profile_document(conn: &mut PgConnection, perm: &Permission, handle: &str, full: bool) -> ToolResult<Uuid> {
-    openable_profile_document(conn, perm, handle, full)
+/// The profile document a reference names ([`super::doc_ref`]), when the caller can open it and MCP may
+/// show it ([`records::document_visible`]).
+async fn profile_document(conn: &mut PgConnection, ctx: &ChangeContext<'_>, handle: &str) -> ToolResult<Uuid> {
+    openable_profile_document(conn, ctx, handle)
         .await?
         .ok_or_else(|| unknown_record().into())
 }
 
-/// [`profile_document`] that answers None for a handle naming no document the caller can open, and
+/// [`profile_document`] that answers None for a reference naming no document the caller can open, and
 /// fails only on an error reading the database.
 async fn openable_profile_document(
     conn: &mut PgConnection,
-    perm: &Permission,
+    ctx: &ChangeContext<'_>,
     handle: &str,
-    full: bool,
 ) -> ToolResult<Option<Uuid>> {
-    if let Ok(id) = Uuid::parse_str(handle) {
-        // a document id names a document only in full identity mode; elsewhere it is unknown
-        return Ok(if full && records::document_visible(&mut *conn, perm, id).await? {
-            Some(id)
-        } else {
-            None
-        });
-    }
-    // dated, undated or redacted: the one reading of a document handle
-    let Some(prefix) = super::observations::doc_handle_digits(handle) else {
-        return Ok(None);
-    };
-    let rows: Vec<Uuid> = sqlx::query_scalar(
-        "select id from document where profile_id = $1
-         and replace(id::text, '-', '') like $2",
+    let perm = ctx.permission;
+    let ids = super::doc_ref::candidates(
+        &mut *conn,
+        &ctx.runtime.settings.secret_key,
+        ctx.principal,
+        handle,
+        super::doc_ref::Within::Profile(perm.profile.id),
     )
-    .bind(perm.profile.id)
-    .bind(format!("{prefix}%"))
-    .fetch_all(&mut *conn)
     .await?;
     let mut found = None;
-    for id in rows {
+    for id in ids {
         if records::document_visible(&mut *conn, perm, id).await? && found.replace(id).is_some() {
             return Ok(None);
         }

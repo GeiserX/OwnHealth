@@ -304,6 +304,43 @@ async fn a_family_member_takes_the_document_handle_any_mode_shows() -> R {
 }
 
 #[tokio::test]
+async fn a_family_member_takes_the_record_document_handle() -> R {
+    let w = world().await?;
+    let t = token(
+        &w,
+        Tok {
+            identity_mode: "pseudonymous",
+            ..Tok::default()
+        },
+    )
+    .await?;
+    let alex = w.handle(&t, "alex").await?;
+    let cl = w.connect(&t).await?;
+    // list_records names a record's document by its record handle outside full identity mode
+    let listed = cl
+        .call("list_records", json!({"profile": alex, "kind": "observation"}))
+        .await?
+        .ok();
+    let handle = listed["data"]["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["fields"]["document_id"].as_str())
+        .find(|h| h.starts_with("record_document_"))
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("no record names its document"))?;
+    let r = cl
+        .call(
+            "propose_change",
+            json!({"profile": alex, "request_id": Uuid::new_v4(), "record_kind": "family_member", "op": "add",
+                   "fields": {"relationship": "MTH", "attach_document_ids": [handle]}}),
+        )
+        .await?;
+    assert!(!r.is_error, "{}", r.raw);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_family_member_takes_a_document_id_only_in_full_identity_mode() -> R {
     let w = world().await?;
     let attach = |profile: &str, id: String| {

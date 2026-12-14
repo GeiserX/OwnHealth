@@ -222,20 +222,6 @@ fn origin_of(r: &Observation) -> &'static str {
     }
 }
 
-/// The 8 hex digits a document handle names, in every form an answer shows one: dated
-/// (`doc_2026-09-14_ab12cd34`), undated, or with its date taken out in minimal mode
-/// (`doc_redacted_ab12cd34`). Every input that takes a document handle reads it here. The day part
-/// is never checked: the digits, the caller's reach and a single match name the document, so a
-/// handle opens again whatever identity mode showed it, and its day is no oracle.
-pub fn doc_handle_digits(handle: &str) -> Option<&str> {
-    DOC_HANDLE.captures(handle).and_then(|c| c.get(1)).map(|m| m.as_str())
-}
-
-#[allow(clippy::unwrap_used)] // a literal
-static DOC_HANDLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"^doc_(?:\d{4}-\d{2}-\d{2}|undated|redacted)_([0-9a-f]{8})$").unwrap()
-});
-
 pub fn doc_handle(doc_id: Uuid, collected_at: Option<DateTime<Utc>>) -> String {
     let day = collected_at.map_or_else(|| "undated".to_string(), |c| py_date(&c.date_naive()));
     let hex: String = doc_id.simple().to_string().chars().take(8).collect();
