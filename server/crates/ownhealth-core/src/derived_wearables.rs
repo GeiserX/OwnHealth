@@ -383,7 +383,7 @@ pub fn require_import(perm: &Permission, sensitive: bool) -> Result<()> {
 
 /// Serialize a source's imports before taking any original document lock.
 pub(crate) async fn lock_import(conn: &mut PgConnection, profile: Uuid, source: &str) -> Result<()> {
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 1600))")
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 1720))")
         .bind(format!("{profile}:{source}"))
         .execute(conn)
         .await?;
