@@ -112,7 +112,31 @@ pub struct CandidateIn {
     pub cells: Value,
     pub row_conf: f64,
     pub observation: ObservationIn,
+    /// How much of `observation.effective_at` the source stated. Required, so no importer can drop it.
+    pub effective_precision: EffectivePrecision,
     pub checks: Vec<Check>,
+}
+
+/// The payload key that carries a queued fact's [`EffectivePrecision`] to its acceptance.
+pub const PRECISION_KEY: &str = "effective_precision";
+
+/// Record a queued fact's precision in its review payload. Unspecified is left out: items queued
+/// before the precision was carried have no key and read back as unspecified.
+pub fn put_precision(payload: &mut Map<String, Value>, precision: EffectivePrecision) {
+    if precision != EffectivePrecision::Unspecified {
+        payload.insert(PRECISION_KEY.into(), json!(precision.as_str()));
+    }
+}
+
+/// The precision a review payload recorded with [`put_precision`].
+pub fn payload_precision(payload: &Value) -> Result<EffectivePrecision> {
+    match payload.get(PRECISION_KEY) {
+        None | Some(Value::Null) => Ok(EffectivePrecision::Unspecified),
+        Some(v) => v
+            .as_str()
+            .and_then(EffectivePrecision::parse)
+            .ok_or_else(|| Error::Invalid(format!("{PRECISION_KEY}: unknown value {v}"))),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -250,6 +274,9 @@ async fn household_of_profile(conn: &mut PgConnection, profile_id: Uuid) -> Resu
 /// What `route_fact` needs about one fact.
 pub struct RouteFact<'a> {
     pub observation: &'a ObservationIn,
+    /// How much of `observation.effective_at` the source stated: committed with the fact, or kept in
+    /// the review payload until a person accepts it.
+    pub effective_precision: EffectivePrecision,
     pub src: &'a SrcIn,
     pub checks: &'a [Check],
     pub row_conf: f64,
@@ -270,6 +297,7 @@ pub struct RouteFact<'a> {
 impl<'a> RouteFact<'a> {
     pub fn new(
         observation: &'a ObservationIn,
+        effective_precision: EffectivePrecision,
         src: &'a SrcIn,
         checks: &'a [Check],
         row_conf: f64,
@@ -278,6 +306,7 @@ impl<'a> RouteFact<'a> {
     ) -> Self {
         RouteFact {
             observation,
+            effective_precision,
             src,
             checks,
             row_conf,
@@ -291,24 +320,26 @@ impl<'a> RouteFact<'a> {
         }
     }
 
+    /// The timing the fact is committed with: `timing` when the source gave one, else the
+    /// observation's instant at `effective_precision`.
     fn timing(&self) -> EffectiveTiming {
         self.timing
-            .unwrap_or_else(|| EffectiveTiming::unspecified(self.observation.effective_at))
+            .unwrap_or_else(|| EffectiveTiming::new(self.observation.effective_at, self.effective_precision))
     }
 }
 
-/// The review payload keys that carry a fact's timing to its accept.
-const PRECISION_KEY: &str = "effective_precision";
+/// The review payload key that carries a date-only fact's calendar date to its accept, beside
+/// [`PRECISION_KEY`].
 const DATE_KEY: &str = "effective_date";
 
 /// The timing an accepted candidate is committed with: the one it was routed with, unless the
 /// reviewer edited the instant, which keeps the precision and dates the row by the new instant.
-fn payload_timing(payload: &Value, obs: &ObservationIn, instant_edited: bool) -> EffectiveTiming {
-    let precision = payload
-        .get(PRECISION_KEY)
-        .and_then(Value::as_str)
-        .and_then(EffectivePrecision::parse)
-        .unwrap_or_default();
+fn payload_timing(
+    payload: &Value,
+    obs: &ObservationIn,
+    precision: EffectivePrecision,
+    instant_edited: bool,
+) -> EffectiveTiming {
     let date = payload
         .get(DATE_KEY)
         .and_then(Value::as_str)
@@ -353,14 +384,16 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     payload.insert("why_not".into(), json!(decision.why_not));
     payload.insert("provisional".into(), json!(f.provisional));
     let timing = f.timing();
-    if timing.precision() != EffectivePrecision::Unspecified {
-        payload.insert(PRECISION_KEY.into(), json!(timing.precision().as_str()));
-        if timing.precision() == EffectivePrecision::Date {
-            payload.insert(DATE_KEY.into(), json!(timing.stored_date().map(|d| d.to_string())));
-        }
-    }
     if let Some(extra) = f.extra_payload {
         payload.extend(extra);
+    }
+    put_precision(&mut payload, timing.precision());
+    // a date-only fact whose date is not the instant's own date carries it; otherwise the accept
+    // reads the date from the instant ([`payload_timing`])
+    if timing.precision() == EffectivePrecision::Date
+        && let Some(date) = timing.stored_date().filter(|d| *d != timing.at().date_naive())
+    {
+        payload.insert(DATE_KEY.into(), json!(date.to_string()));
     }
     let household_id = household_of_profile(&mut *conn, f.observation.profile_id).await?;
     let item_id = create_item(
@@ -445,7 +478,15 @@ pub async fn submit_candidate(
             provisional,
             candidate_row_id: Some(row_id),
             extra_payload: Some(extra),
-            ..RouteFact::new(&obs, &src, &cand.checks, cand.row_conf, allowance, identity)
+            ..RouteFact::new(
+                &obs,
+                cand.effective_precision,
+                &src,
+                &cand.checks,
+                cand.row_conf,
+                allowance,
+                identity,
+            )
         },
     )
     .await?;
@@ -530,13 +571,9 @@ async fn accept_candidate(
     // a reviewer changes only the columns `ObservationEdit` lists; the resource is what arrived
     let edit = crate::observations::ObservationEdit::from_json(edits)?;
     let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
-    let precision = payload
-        .get(PRECISION_KEY)
-        .and_then(Value::as_str)
-        .and_then(EffectivePrecision::parse)
-        .unwrap_or_default();
+    let precision = payload_precision(payload)?;
     let (obs, edited, reread) = edit.apply(obs, precision)?;
-    let timing = payload_timing(payload, &obs, edited.contains("effective_at"));
+    let timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
     let mut src_json = payload
         .get("src")
         .and_then(Value::as_object)

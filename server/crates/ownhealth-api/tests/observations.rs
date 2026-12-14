@@ -1624,3 +1624,173 @@ async fn the_trend_reads_a_reviewed_unit_over_the_code_sent() -> R {
     );
     Ok(())
 }
+
+async fn typed_row(
+    c: &mut PgConnection,
+    f: &Family,
+    who: &str,
+    name: &str,
+) -> anyhow::Result<ownhealth_normalize::Normalized> {
+    let when = Utc
+        .with_ymd_and_hms(2026, 9, 14, 8, 0, 0)
+        .single()
+        .ok_or_else(|| anyhow::anyhow!("date"))?;
+    Ok(normalize_row(
+        c,
+        &RowIn {
+            profile_id: f.profile(who),
+            printed_name: name,
+            printed_value: "92",
+            printed_unit: Some("mg/dL"),
+            printed_range: None,
+            printed_flag: None,
+            timing: ownhealth_core::observations::EffectiveTiming::unspecified(when.fixed_offset()),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?)
+}
+
+/// core-data-23: an alias reaches only the profiles its author may review. By default it is saved
+/// for the profile under review; sharing it with the household needs review access to every profile.
+#[tokio::test]
+async fn an_alias_stays_inside_the_reviewers_remit() -> R {
+    let a = app().await?;
+    let group_of = |rows: &Value| rows["items"][0]["alias_group"].as_str().unwrap_or_default().to_string();
+    {
+        let mut tx = a.rt.pool.begin().await?;
+        for who in ["lucia", "sam"] {
+            let n = typed_row(&mut tx, &a.family, who, "Synth KDX").await?;
+            commit_observation(
+                &mut tx,
+                &n.observation,
+                &SrcRef::New(SrcIn::manual(None)),
+                CommitOptions::new("person"),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+    }
+    // Alex reviews Lucía, not Sam
+    let body = json!({"profile": "lucia", "alias": "Synth KDX", "alias_group": "glucose", "lang": "es"});
+    let (s, r) = post(&a, "alex", "/aliases", body.clone()).await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["rederived"], 1, "{r}");
+    let (_, lucia) = get(&a, "alex", "/profiles/lucia/observations").await?;
+    assert_eq!(group_of(&lucia), "glucose", "{lucia}");
+    let (_, sam) = get(&a, "sam", "/profiles/sam/observations").await?;
+    assert_ne!(group_of(&sam), "glucose", "{sam}");
+    // a later result for Sam does not use Lucía's mapping
+    let mut c = a.rt.pool.acquire().await?;
+    let later = typed_row(&mut c, &a.family, "sam", "Synth KDX").await?;
+    assert_ne!(later.observation.alias_group, "glucose");
+    drop(c);
+
+    // sharing with the household needs review access to every profile in it
+    let mut shared = body.clone();
+    shared["scope"] = json!("household");
+    let (s, r) = post(&a, "alex", "/aliases", shared.clone()).await?;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
+    let (s, r) = post(
+        &a,
+        "alex",
+        "/aliases",
+        json!({"profile": "lucia", "alias": "Synth KDX", "alias_group": "glucose", "scope": "family"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    {
+        let mut c = a.rt.pool.acquire().await?;
+        sqlx::query("update profile_grant set role = 'caregiver' where user_id = $1 and profile_id = $2")
+            .bind(a.family.user("alex"))
+            .bind(a.family.profile("sam"))
+            .execute(&mut *c)
+            .await?;
+    }
+    let (s, r) = post(&a, "alex", "/aliases", shared).await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (_, sam) = get(&a, "sam", "/profiles/sam/observations").await?;
+    assert_eq!(group_of(&sam), "glucose", "{sam}");
+    Ok(())
+}
+
+/// A trend code names no unit or specimen, so an alias saved with one still finds its group there;
+/// two such aliases naming different groups still find none.
+#[tokio::test]
+async fn a_trend_code_finds_an_alias_saved_with_a_unit() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/trend?code=Synth%20TRX&window=all";
+    let body = json!({"profile": "alex", "alias": "Synth TRX", "alias_group": "ldl_c", "lang": "es", "unit": "mg/dL"});
+    let (s, r) = post(&a, "alex", "/aliases", body).await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (s, trend) = get(&a, "alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["alias_group"], json!("ldl_c"), "{trend}");
+    let body = json!({"profile": "alex", "alias": "Synth TRX", "alias_group": "hdl_c", "lang": "es", "unit": "mmol/L"});
+    let (s, r) = post(&a, "alex", "/aliases", body).await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (s, trend) = get(&a, "alex", uri).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{trend}");
+    Ok(())
+}
+
+/// Two household aliases spell the same name in two languages for two groups: a name lookup on
+/// the trend and the search reads the alias of the language the request asks for.
+#[tokio::test]
+async fn a_name_lookup_reads_the_alias_of_the_requested_language() -> R {
+    let a = app().await?;
+    {
+        let mut tx = a.rt.pool.begin().await?;
+        row(&mut tx, &a.family, "2026-05-04", "Glucosa", "92", "mg/dL", "70 - 110").await?;
+        row(
+            &mut tx,
+            &a.family,
+            "2026-05-04",
+            "Proteínas totales",
+            "7,1",
+            "g/dL",
+            "6,4 - 8,3",
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    for (lang, group) in [("en", "glucose"), ("es", "total_protein")] {
+        let body = json!({"profile": "alex", "alias": "Synth X", "alias_group": group, "lang": lang});
+        let (s, r) = post(&a, "alex", "/aliases", body).await?;
+        assert_eq!(s, StatusCode::OK, "{r}");
+    }
+    let groups = |rows: &Value| -> Vec<String> {
+        rows["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i["alias_group"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for (tail, group) in [
+        ("&lang=en", "glucose"),
+        ("&lang=es", "total_protein"),
+        ("", "total_protein"),
+    ] {
+        let (s, t) = get(
+            &a,
+            "alex",
+            &format!("/profiles/alex/trend?code=Synth%20X&window=all{tail}"),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{tail}: {t}");
+        assert_eq!(t["alias_group"], json!(group), "{tail}: {t}");
+        let (s, o) = get(&a, "alex", &format!("/profiles/alex/observations?q=Synth%20X{tail}")).await?;
+        assert_eq!(s, StatusCode::OK, "{tail}: {o}");
+        assert_eq!(groups(&o), vec![group.to_string()], "{tail}: {o}");
+    }
+    Ok(())
+}

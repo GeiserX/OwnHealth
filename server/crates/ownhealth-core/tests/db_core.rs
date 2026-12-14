@@ -775,6 +775,7 @@ fn cand(f: &Family, bbox: [f64; 4], conf: f64, checks: Vec<Check>, value: &str) 
         row_conf: conf,
         checks,
         observation: obs(f.profile("alex"), value),
+        effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
     }
 }
 
@@ -996,7 +997,15 @@ async fn an_edit_keeps_the_received_resource_in_step_with_the_columns() -> R {
     let checks = [Check::fail("units", "unit_dimension_mismatch")];
     let res = review::route_fact(
         &mut c,
-        RouteFact::new(&o, &src, &checks, 0.99, "structured_valid", "matched"),
+        RouteFact::new(
+            &o,
+            ownhealth_core::observations::EffectivePrecision::Unspecified,
+            &src,
+            &checks,
+            0.99,
+            "structured_valid",
+            "matched",
+        ),
     )
     .await?;
     // the resource is never a reviewer's edit: refused, and the item stays open
@@ -1029,7 +1038,19 @@ async fn edits_cannot_move_a_fact() -> R {
     let o = obs(f.profile("alex"), "97");
     let src = manual_src();
     let checks = [Check::fail("g", "not_grounded")];
-    let res = review::route_fact(&mut c, RouteFact::new(&o, &src, &checks, 0.99, "rules_text", "matched")).await?;
+    let res = review::route_fact(
+        &mut c,
+        RouteFact::new(
+            &o,
+            ownhealth_core::observations::EffectivePrecision::Unspecified,
+            &src,
+            &checks,
+            0.99,
+            "rules_text",
+            "matched",
+        ),
+    )
+    .await?;
     let edits = json!({"profile_id": f.profile("sam")});
     let e = review::accept(
         &mut c,
@@ -1078,7 +1099,15 @@ async fn correction_item(c: &mut PgConnection, f: &Family, old: Uuid, value: &st
         c,
         RouteFact {
             extra_payload: Some(extra),
-            ..RouteFact::new(&o, &src, &checks, 0.99, "rules_text", "matched")
+            ..RouteFact::new(
+                &o,
+                ownhealth_core::observations::EffectivePrecision::Unspecified,
+                &src,
+                &checks,
+                0.99,
+                "rules_text",
+                "matched",
+            )
         },
     )
     .await?;

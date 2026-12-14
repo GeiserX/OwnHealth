@@ -24,7 +24,8 @@ fn get_truthy<'a>(x: Option<&'a Value>, key: &str) -> Option<&'a Value> {
 }
 
 /// The timing an Observation states: `effectiveDateTime`, `effectiveInstant`, the start of
-/// `effectivePeriod`, else `issued`.
+/// `effectivePeriod`, else the `issued` instant. Only an `effective*` value that parsed states the
+/// measurement's precision: a time taken from `issued` keeps the unspecified precision.
 pub fn observation_timing(r: &Value) -> Option<EffectiveTiming> {
     r.as_object().and_then(resource_timing)
 }
@@ -36,7 +37,7 @@ pub fn resource_timing(r: &Map<String, Value>) -> Option<EffectiveTiming> {
         .filter(|v| truthy(v))
         .or_else(|| r.get("effectiveInstant").filter(|v| truthy(v)))
         .or_else(|| get_truthy(r.get("effectivePeriod"), "start"));
-    parse_timing(effective).or_else(|| parse_timing(r.get("issued")))
+    parse_timing(effective).or_else(|| parse_datetime(r.get("issued")).map(EffectiveTiming::unspecified))
 }
 
 /// FHIR date or dateTime. A date alone becomes 00:00 UTC; a time without zone is invalid FHIR.

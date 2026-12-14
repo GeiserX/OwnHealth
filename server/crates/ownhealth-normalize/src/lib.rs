@@ -154,8 +154,13 @@ pub struct ResolveQuery<'a> {
     pub provider: Option<&'a str>,
     /// Adds that household's own aliases.
     pub household_id: Option<Uuid>,
+    /// Adds the aliases saved for this profile only.
+    pub profile_id: Option<Uuid>,
     /// Negativo, trazas: picks the group's ordinal code.
     pub text_result: bool,
+    /// A name lookup (search, trend code), not a measured row: an alias saved for a unit or a
+    /// specimen still applies when the lookup states none.
+    pub lookup: bool,
 }
 
 /// One printed row to normalize (`normalize_row` keyword arguments).
@@ -477,17 +482,20 @@ pub async fn resolve_analyte(
         specimen: q.specimen,
         method: q.method,
         household_id: q.household_id,
+        profile_id: q.profile_id,
         text_result: q.text_result,
+        lookup: q.lookup,
     };
     let (cands, refused, folded) = resolve::resolve(conn, printed_name, &query).await?;
     if refused {
         return Ok(Resolution::unmapped(resolve::unmapped_group(&folded, q.provider), true));
     }
     let Some(best) = cands.first() else {
-        return Ok(Resolution::unmapped(
-            resolve::unmapped_group(&folded, q.provider),
-            false,
-        ));
+        let mut group = resolve::unmapped_group(&folded, q.provider);
+        if tables::groups().contains_key(&group) {
+            group.push_str(":unmapped");
+        }
+        return Ok(Resolution::unmapped(group, false));
     };
     let mut reasons = Vec::new();
     if best.partial {
@@ -648,6 +656,8 @@ pub struct DeriveIn<'a> {
     pub provider: Option<&'a str>,
     pub loinc: Option<&'a str>,
     pub household_id: Option<Uuid>,
+    /// The profile the row belongs to: its own aliases apply too.
+    pub profile_id: Option<Uuid>,
 }
 
 fn py_opt_decimal(d: Option<Decimal>) -> String {
@@ -677,7 +687,9 @@ async fn derive_measurement(
             method: x.method,
             provider: x.provider,
             household_id: x.household_id,
+            profile_id: x.profile_id,
             text_result,
+            lookup: false,
         },
     )
     .await?;
@@ -686,11 +698,29 @@ async fn derive_measurement(
     let code = given.and_then(|l| codes.get(l));
     let printed_ucum = non_empty(x.printed_unit).and_then(to_ucum);
     if let (Some(l), None) = (given, code) {
+        // A structured source can supply a valid code with no local mapping. A candidate
+        // group suggested by the name needs a separate identity check even in that case.
+        let check = if res.candidates.is_empty() {
+            "loinc"
+        } else {
+            "loinc_identity"
+        };
         checks.push(fail(
-            "loinc",
+            check,
             "loinc_unknown",
             format!("LOINC {l} is not in the shipped cut"),
         ));
+        // A code we cannot verify never pairs with the group the name suggests: the source said
+        // one thing and the name another, and nothing here tells which is right. The row stays
+        // unmapped, with the name's groups kept as candidates, until a person confirms one.
+        let candidates = std::mem::take(&mut res.candidates);
+        // A plain slug like "glucose" can itself be a trusted group. Keep unverified
+        // codes in separate series, even when their printed names are identical.
+        let name = resolve::unmapped_group(&tables::fold(x.printed_name), x.provider);
+        res = Resolution {
+            candidates,
+            ..Resolution::unmapped(format!("{name}:loinc:{l}"), false)
+        };
     } else if let Some(code) = code {
         // a structured import brought its own code: keep it, check it like any other
         let eff = resolve::effective_unit(&code.alias_group, printed_ucum.as_deref(), Some(code));

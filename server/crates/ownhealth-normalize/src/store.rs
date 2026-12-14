@@ -1,7 +1,7 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
@@ -319,6 +319,7 @@ async fn normalize_with_previous(
             provider: row.provider,
             loinc: row.loinc,
             household_id: prof.household_id,
+            profile_id: Some(row.profile_id),
         },
         pdf,
     )
@@ -354,17 +355,7 @@ async fn normalize_with_previous(
             .then(|| row.printed_value.trim().to_string())
             .filter(|s| crate::text::is_meaningful_text(s))
     };
-    checks.extend(
-        duplicates(
-            &mut *conn,
-            row.profile_id,
-            &derived,
-            &pv,
-            row.timing.at(),
-            row.document_id,
-        )
-        .await?,
-    );
+    checks.extend(duplicates(&mut *conn, row, &derived, &pv).await?);
     let basis = resolved.basis().clone();
     let interpretation = stored_flag(derived.interpretation, &basis, row.printed_flag);
     let observation = ObservationIn {
@@ -408,59 +399,113 @@ async fn normalize_with_previous(
 struct Accepted {
     id: Uuid,
     value_canonical: Option<Decimal>,
+    unit_canonical: Option<String>,
     value_num: Option<Decimal>,
+    unit_ucum: Option<String>,
+    printed_unit: Option<String>,
     value_code: Option<String>,
     value_cmp: Option<String>,
     method: Option<String>,
     document_id: Option<Uuid>,
 }
 
+/// True when two units read on one scale: the same UCUM code, or codes of one dimension that convert
+/// by a factor of exactly 1. Two units we cannot read are never the same scale.
+fn one_scale(a_ucum: Option<&str>, a_printed: Option<&str>, b_ucum: Option<&str>, b_printed: Option<&str>) -> bool {
+    let code = |ucum: Option<&str>, printed: Option<&str>| {
+        ucum.filter(|u| !u.is_empty())
+            .map(String::from)
+            .or_else(|| crate::units::to_ucum(printed))
+    };
+    match (code(a_ucum, a_printed), code(b_ucum, b_printed)) {
+        (Some(a), Some(b)) => crate::units::same_ucum_scale(&a, &b),
+        _ => a_ucum.is_none() && b_ucum.is_none() && a_printed.is_none() && b_printed.is_none(),
+    }
+}
+
 fn blank(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
 
-/// One fact from two sources (architecture.md, dedup): same alias group and day, equal value, the
+/// One fact from two sources (architecture.md, dedup): same alias group and collection, equal value, the
 /// same comparator and the same method (both empty counts as equal), from another source. A direct
 /// and a calculated LDL are two analytes, not a conflict; `<5` beside `5` is a conflict; rows of one
 /// source are never merged.
 async fn duplicates(
     conn: &mut PgConnection,
-    profile_id: Uuid,
+    row: &RowIn<'_>,
     derived: &Derived,
     pv: &ParsedValue,
-    effective_at: DateTime<FixedOffset>,
-    document_id: Option<Uuid>,
 ) -> Result<Vec<Check>> {
+    let (profile_id, effective_at, document_id) = (row.profile_id, row.timing.at(), row.document_id);
+    // When both sides state their timing, exact times match by instant, or by the same wall-clock
+    // time when at least one side is stored at +00:00 (a PDF prints its time without a zone and is
+    // stored there); two times with real, different zones never match by wall clock. Any other
+    // pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
+    // day rule is right for it: it keeps the old rule, 24 hours either side of the incoming
+    // instant, bound as fixed instants so the session's time zone never changes the window.
     let rows: Vec<Accepted> = sqlx::query_as(
-        "select id, value_canonical, value_num, value_code, value_cmp, method, document_id from observation \
+        "select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
+         method, document_id from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
-         and superseded_at is null and effective_at between $3 and $4 order by effective_at, id",
+         and superseded_at is null and case \
+           when effective_precision = 'unspecified' or $4 = 'unspecified' then effective_at between $5 and $6 \
+           when effective_precision = 'exact' and $4 = 'exact' then effective_at = $3 \
+             or ((effective_offset_minutes = 0 or $9 = 0) \
+               and (effective_at at time zone 'UTC') + effective_offset_minutes * interval '1 minute' = $7) \
+           else effective_date = $8 end \
+         order by effective_at, id",
     )
     .bind(profile_id)
     .bind(&derived.alias_group)
-    .bind(effective_at - Duration::days(1))
-    .bind(effective_at + Duration::days(1))
+    .bind(effective_at)
+    .bind(row.timing.precision().as_str())
+    .bind(effective_at - Duration::hours(24))
+    .bind(effective_at + Duration::hours(24))
+    .bind(effective_at.naive_local())
+    // the calendar date the row is stored with (a date-only row keeps its own)
+    .bind(row.timing.calendar_date())
+    .bind(effective_at.offset().local_minus_utc() / 60)
     .fetch_all(conn)
     .await?;
-    let rows: Vec<Accepted> = rows
-        .into_iter()
-        .filter(|r| blank(&r.method) == blank(&derived.method))
-        .collect();
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let mine = derived.value_canonical.or(pv.value);
     let tolerance = Decimal::new(1, 6);
     let mut conflict: Option<Uuid> = None;
+    let mut uncertain: Option<Uuid> = None;
     for r in &rows {
-        let theirs = r.value_canonical.or(r.value_num);
-        let same_number = match (mine, theirs) {
-            (Some(a), Some(b)) => match (a.checked_sub(b), b.abs().checked_mul(tolerance)) {
-                (Some(diff), Some(limit)) => diff.abs() <= limit,
-                _ => false,
+        if blank(&r.method) != blank(&derived.method) {
+            continue;
+        }
+        // two quantities compare only on one scale: canonical values in the same canonical unit, else
+        // the values as printed when their units read on one scale
+        let pair = match (derived.value_canonical, r.value_canonical) {
+            (Some(a), Some(b)) if derived.unit_canonical.is_some() && derived.unit_canonical == r.unit_canonical => {
+                Some((a, b))
+            }
+            _ => match (pv.value, r.value_num) {
+                (Some(a), Some(b))
+                    if one_scale(
+                        derived.unit_ucum.as_deref(),
+                        row.printed_unit.filter(|u| !u.trim().is_empty()),
+                        blank(&r.unit_ucum),
+                        blank(&r.printed_unit),
+                    ) =>
+                {
+                    Some((a, b))
+                }
+                _ => None,
             },
-            _ => false,
         };
+        let same_number = pair.is_some_and(|(a, b)| match (a.checked_sub(b), b.abs().checked_mul(tolerance)) {
+            (Some(diff), Some(limit)) => diff.abs() <= limit,
+            _ => false,
+        });
+        if pair.is_none() && pv.value.is_some() && (r.value_num.is_some() || r.value_canonical.is_some()) {
+            uncertain = uncertain.or(Some(r.id));
+            continue;
+        }
         let same_code = pv
             .text_code
             .as_deref()
@@ -477,13 +522,20 @@ async fn duplicates(
         }
         conflict = conflict.or(Some(r.id));
     }
-    Ok(match conflict {
-        None => Vec::new(),
-        Some(id) => vec![fail(
+    Ok(match (conflict, uncertain) {
+        (Some(id), _) => vec![fail(
             "conflict",
             "conflict",
             format!("another value for this analyte and day is accepted ({id})"),
         )],
+        (None, Some(id)) => vec![fail(
+            "conflict",
+            "conflict",
+            format!(
+                "another value for this analyte and day is accepted in a unit this one cannot be compared with ({id})"
+            ),
+        )],
+        (None, None) => Vec::new(),
     })
 }
 
@@ -492,6 +544,8 @@ async fn duplicates(
 #[derive(Debug, Clone, Default)]
 pub struct AliasIn<'a> {
     pub household_id: Uuid,
+    /// The one profile the alias is for; None shares it with the whole household.
+    pub profile_id: Option<Uuid>,
     pub alias: &'a str,
     pub alias_group: &'a str,
     pub lang: Option<&'a str>,
@@ -523,10 +577,11 @@ pub async fn add_alias(conn: &mut PgConnection, a: &AliasIn<'_>) -> Result<Uuid>
     }
     Ok(sqlx::query_scalar(
         "insert into analyte_alias (household_id, alias, alias_norm, lang, alias_group, loinc, unit, specimen, \
-         added_by) values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-         on conflict (coalesce(household_id::text, ''), alias_norm, coalesce(lang, ''), coalesce(unit, ''), \
-         coalesce(specimen, '')) do update set alias_group = excluded.alias_group, loinc = excluded.loinc, \
-         alias = excluded.alias, added_by = excluded.added_by returning id",
+         added_by, profile_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         on conflict (coalesce(household_id::text, ''), coalesce(profile_id::text, ''), alias_norm, \
+         coalesce(lang, ''), coalesce(unit, ''), coalesce(specimen, '')) do update set \
+         alias_group = excluded.alias_group, loinc = excluded.loinc, alias = excluded.alias, \
+         added_by = excluded.added_by returning id",
     )
     .bind(a.household_id)
     .bind(a.alias)
@@ -537,6 +592,7 @@ pub async fn add_alias(conn: &mut PgConnection, a: &AliasIn<'_>) -> Result<Uuid>
     .bind(a.unit)
     .bind(a.specimen)
     .bind(a.added_by)
+    .bind(a.profile_id)
     .fetch_one(conn)
     .await?)
 }
@@ -1395,6 +1451,8 @@ struct LayerIn<'a> {
     lang: &'a str,
     provider: Option<&'a str>,
     household_id: Uuid,
+    /// the row's profile: the aliases saved for it apply too
+    profile_id: Uuid,
 }
 
 /// The derived layer (LOINC, alias group, UCUM unit, canonical value, method and the stored flag)
@@ -1402,7 +1460,11 @@ struct LayerIn<'a> {
 /// an accepted edit of the value, unit or name stores what rederive would. None when the row would
 /// lose the LOINC it has: rederive then leaves the row alone.
 async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &ResolvedRange) -> Result<Option<Derived>> {
-    let keep_code = x.loinc.filter(|l| x.received && tables::loinc_codes().contains_key(*l));
+    // A supplied code outside the cut is still evidence. Never replace it by guessing from the name
+    // when an unrelated alias triggers re-derivation.
+    let keep_code = x
+        .loinc
+        .filter(|l| x.received || !tables::loinc_codes().contains_key(*l));
     let printed_unit = x.source_ucum.filter(|u| !u.is_empty()).or(x.printed_unit);
     let method = x.method.filter(|m| matches!(*m, "direct" | "calculated"));
     let (mut derived, _res, _) = derive(
@@ -1422,6 +1484,7 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
             provider: x.provider,
             loinc: keep_code,
             household_id: Some(x.household_id),
+            profile_id: Some(x.profile_id),
         },
     )
     .await?;
@@ -1662,6 +1725,7 @@ pub fn judge<'c>(
                 lang: doc_lang,
                 provider: provider.as_deref(),
                 household_id,
+                profile_id: obs.profile_id,
             },
             &resolved,
         )
@@ -1769,6 +1833,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 lang,
                 provider: row.provider_name.as_deref(),
                 household_id: row.household_id,
+                profile_id: r.profile_id,
             },
             &resolved,
         )

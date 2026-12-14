@@ -292,34 +292,84 @@ pub fn name_keys(folded: &str) -> Vec<(String, f64, Option<&'static str>)> {
         .collect()
 }
 
-pub async fn user_aliases(
+/// The household aliases for `key` that apply to this row. An alias saved with a unit or a specimen
+/// applies only to rows on that scale and specimen; a row that does not say its unit or specimen
+/// meets no such constraint. A name lookup (`Query::lookup`) states no measurement, so there a
+/// constraint the lookup leaves unstated neither excludes the alias nor ranks it. The most specific
+/// aliases win (one saved for the profile over a shared one, then more constraints met over fewer,
+/// then the query's language or none over another language); when the winners name different
+/// groups, nothing here can tell which is meant, so none applies and the row goes to review as any
+/// unknown name does.
+async fn user_aliases(
     conn: Option<&mut PgConnection>,
-    household_id: Option<Uuid>,
+    q: &Query<'_>,
     key: &str,
-) -> Result<Vec<Alias>> {
-    let (Some(conn), Some(h)) = (conn, household_id) else {
-        return Ok(Vec::new());
+    spec: Option<&str>,
+) -> Result<Option<Vec<Alias>>> {
+    let (Some(conn), Some(h)) = (conn, q.household_id) else {
+        return Ok(Some(Vec::new()));
     };
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "select alias, alias_group, coalesce(lang, '') as lang, coalesce(loinc, '') as loinc from analyte_alias \
-         where alias_norm = $1 and (household_id = $2 or household_id is null) order by created_at",
+    type Row = (String, String, String, String, Option<String>, Option<String>, bool);
+    let rows: Vec<Row> = sqlx::query_as(
+        "select alias, alias_group, coalesce(lang, '') as lang, coalesce(loinc, '') as loinc, unit, specimen, \
+         profile_id is not null as own from analyte_alias \
+         where alias_norm = $1 and (household_id = $2 or household_id is null) \
+         and (profile_id is null or profile_id = $3) order by created_at",
     )
     .bind(key)
     .bind(h)
+    .bind(q.profile_id)
     .fetch_all(conn)
     .await?;
-    let codes = t::loinc_codes();
-    Ok(rows
+    let fits_unit = |unit: &str| {
+        let Some(want) = u::to_ucum(Some(unit)) else {
+            return false;
+        };
+        q.unit_ucum.is_some_and(|have| u::same_ucum_scale(have, &want))
+    };
+    let fits_specimen =
+        |specimen: &str| spec.is_some_and(|have| specimen_code(Some(specimen)).as_deref() == Some(have));
+    // Some(1) a constraint the row meets, Some(0) none saved or one a lookup leaves unstated, None unmet
+    let met =
+        |saved: Option<&str>, stated: bool, fits: &dyn Fn(&str) -> bool| match saved.filter(|c| !c.trim().is_empty()) {
+            None => Some(0),
+            Some(_) if q.lookup && !stated => Some(0),
+            Some(c) => fits(c).then_some(1),
+        };
+    let applicable: Vec<((bool, usize, bool), Row)> = rows
         .into_iter()
-        .map(|(alias, alias_group, lang, loinc)| Alias {
-            method: codes.get(&loinc).map(|c| c.method.clone()).unwrap_or_default(),
-            alias,
-            alias_group,
-            lang,
-            source: "user".into(),
-            loinc,
+        .filter_map(|r| {
+            let constraints = met(r.4.as_deref(), q.unit_ucum.is_some(), &fits_unit)?
+                + met(r.5.as_deref(), spec.is_some(), &fits_specimen)?;
+            let lang = r.2.is_empty() || r.2 == q.lang;
+            Some(((r.6, constraints, lang), r))
         })
-        .collect())
+        .collect();
+    let Some(best) = applicable.iter().map(|(rank, _)| *rank).max() else {
+        return Ok(Some(Vec::new()));
+    };
+    let winners: Vec<Row> = applicable
+        .into_iter()
+        .filter(|(rank, _)| *rank == best)
+        .map(|(_, r)| r)
+        .collect();
+    if winners.iter().any(|r| r.1 != winners[0].1) {
+        return Ok(None); // a tie must not fall back to a curated alias or a partial name
+    }
+    let codes = t::loinc_codes();
+    Ok(Some(
+        winners
+            .into_iter()
+            .map(|(alias, alias_group, lang, loinc, ..)| Alias {
+                method: codes.get(&loinc).map(|c| c.method.clone()).unwrap_or_default(),
+                alias,
+                alias_group,
+                lang,
+                source: "user".into(),
+                loinc,
+            })
+            .collect(),
+    ))
 }
 
 pub fn twin(group: &str, specimen: Option<&str>, dims: Option<Dims>, text_result: bool) -> String {
@@ -418,7 +468,11 @@ pub struct Query<'a> {
     pub specimen: Option<&'a str>,
     pub method: Option<&'a str>,
     pub household_id: Option<Uuid>,
+    /// Adds the aliases saved for this profile only.
+    pub profile_id: Option<Uuid>,
     pub text_result: bool,
+    /// A name lookup (search, trend code), not a measured row: see `user_aliases`.
+    pub lookup: bool,
 }
 
 /// Every candidate, best first; (candidates, refused, folded_name).
@@ -437,7 +491,9 @@ pub async fn resolve(
     let named_method = method_from_name(&folded);
     let mut found: IndexMap<String, Candidate> = IndexMap::new();
     for (key, name_conf, stripped) in name_keys(&folded) {
-        let mut rows = user_aliases(conn.as_deref_mut(), q.household_id, &key).await?;
+        let Some(mut rows) = user_aliases(conn.as_deref_mut(), q, &key, spec).await? else {
+            return Ok((Vec::new(), false, folded));
+        };
         rows.extend(t::aliases().get(&key).cloned().unwrap_or_default());
         for a in &rows {
             let group = twin(&a.alias_group, spec, dims, q.text_result);
@@ -487,17 +543,7 @@ pub async fn resolve(
         let Some(cand) = found.get(&group).filter(|c| c.partial).cloned() else {
             continue;
         };
-        if glossed(
-            conn.as_deref_mut(),
-            q.household_id,
-            &folded,
-            &group,
-            spec,
-            dims,
-            q.text_result,
-        )
-        .await?
-        {
+        if glossed(conn.as_deref_mut(), q, &folded, &group, spec, dims).await? {
             found.insert(
                 group,
                 Candidate {
@@ -522,13 +568,13 @@ pub async fn resolve(
 /// is that group, not a partial match.
 async fn glossed(
     mut conn: Option<&mut PgConnection>,
-    household_id: Option<Uuid>,
+    q: &Query<'_>,
     folded: &str,
     group: &str,
     spec: Option<&str>,
     dims: Option<Dims>,
-    text_result: bool,
 ) -> Result<bool> {
+    let text_result = q.text_result;
     let outside = squash_exact(&PAREN_GROUP.replace_all(folded, " "));
     let mut parts: Vec<String> = vec![outside];
     parts.extend(PAREN_INNER.captures_iter(folded).map(|c| c[1].to_string()));
@@ -541,7 +587,9 @@ async fn glossed(
         return Ok(false);
     }
     for part in &parts {
-        let mut rows = user_aliases(conn.as_deref_mut(), household_id, part).await?;
+        let Some(mut rows) = user_aliases(conn.as_deref_mut(), q, part, spec).await? else {
+            return Ok(false);
+        };
         rows.extend(t::aliases().get(part).cloned().unwrap_or_default());
         if !rows
             .iter()

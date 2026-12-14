@@ -380,6 +380,7 @@ mod tests {
             cells: row.cells.as_dict(),
             row_conf: row.conf(page.spec.prior),
             observation: normalized.observation,
+            effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
             checks,
         };
         let outcome = submit_candidate(

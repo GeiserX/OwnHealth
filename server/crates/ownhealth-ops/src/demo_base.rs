@@ -1204,6 +1204,7 @@ async fn seed_review_queue(conn: &mut PgConnection, ctx: &mut DemoContext, vitam
             cells,
             row_conf: conf,
             observation,
+            effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
             checks,
         };
         submit_candidate(conn, run, &cand, "rules_text", "matched", DEFAULT_THRESHOLD, false).await?;

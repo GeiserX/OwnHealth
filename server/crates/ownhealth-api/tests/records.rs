@@ -7000,7 +7000,15 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
                         &mut conn,
                         RouteFact {
                             threshold: 2.0,
-                            ..RouteFact::new(&obs, &src, &normalized.checks, 1.0, "template_text", "matched")
+                            ..RouteFact::new(
+                                &obs,
+                                ownhealth_core::observations::EffectivePrecision::Unspecified,
+                                &src,
+                                &normalized.checks,
+                                1.0,
+                                "template_text",
+                                "matched",
+                            )
                         },
                     )
                     .await?;
@@ -7804,6 +7812,28 @@ async fn the_stored_basis_must_name_its_source_and_language() -> R {
         .execute(&mut *conn)
         .await?;
     insert(None).execute(&mut *conn).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_unknown_loinc_keeps_the_supplied_code_unmapped() -> R {
+    let a = app().await?;
+    let (status, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Glucose", "value": "97", "unit": "mg/dL", "loinc": "99999-9", "effective_at": "2026-06-01"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{out}");
+    assert_ne!(out["alias_group"], "glucose");
+    assert_eq!(out["checks"][0]["reason"], "loinc_unknown");
+    let (code, fhir): (String, Value) = sqlx::query_as("select loinc, fhir from observation where profile_id = $1")
+        .bind(a.family.profile("alex"))
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(code, "99999-9");
+    assert_eq!(fhir["code"]["coding"][0]["code"], code);
     Ok(())
 }
 

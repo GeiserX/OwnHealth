@@ -182,7 +182,12 @@ macro_rules! re {
     };
 }
 
-re!(TEN_POWER, r"^(?:x|\*)?10(?:\^|e|\*|exp)?(\d{1,2})/(.+)$");
+// A power of ten needs an explicit exponent marker; a superscript exponent becomes `^` first.
+re!(TEN_POWER, r"^(?:x|\*)?10(?:\^|e|\*|exp)(\d{1,2})/(.+)$");
+// `10` then plain digits that are not zeros: a literal count (`103`) or an exponent whose superscript
+// was lost (`10³` read as `103`). The two differ by orders of magnitude, so the unit is unreadable.
+re!(LOST_EXPONENT, r"^(?:x|\*)?10[1-9]\d?/");
+re!(SUPERSCRIPT_POWER, r"10\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+)");
 re!(PER_AREA, r"/1[.,]73(?:m2|m\^2|sqm|msq)?$");
 re!(CREAT_SUFFIX, r"(?i)\s*(?:de\s+)?(?:creat\w*|crea)\.?\s*$");
 re!(
@@ -444,6 +449,18 @@ pub fn dims_name(dims: Option<Dims>) -> String {
 // -------------------------------------------------------------- printed -> UCUM ----
 
 pub fn fold_unit(printed: &str) -> String {
+    // `10³` is a power: keep it as `10^3` before superscripts fold into plain digits (`103`). Fold
+    // every other character first, so a full-width `１０³` or a spaced `10 ³` keeps its power too.
+    let printed: String = printed
+        .chars()
+        .map(|c| match superscript(c) {
+            d if d != c => c.to_string(),
+            _ => std::iter::once(c).nfkc().collect(),
+        })
+        .collect();
+    let printed = SUPERSCRIPT_POWER.replace_all(&printed, |m: &regex::Captures<'_>| {
+        format!("10^{}", m[1].chars().map(superscript).collect::<String>())
+    });
     let s: String = printed.chars().map(superscript).collect::<String>().nfkc().collect();
     let s = s.replace(['µ', 'μ'], "u").replace('×', "x").replace(['−', '–'], "-");
     let s = if s.contains('/') {
@@ -483,6 +500,12 @@ pub fn same_scale(range_unit: Option<&str>, value_unit: Option<&str>) -> bool {
     }
 }
 
+/// Two UCUM codes on the same scale (for example, mg/dL and cg/L): equal, or the same dimensions and
+/// factor. Both sides are already UCUM; [`same_scale`] is the rule for printed or absent units.
+pub(crate) fn same_ucum_scale(a: &str, b: &str) -> bool {
+    a == b || matches!((parse_ucum(a), parse_ucum(b)), (Ok(x), Ok(y)) if x.dims == y.dims && x.factor == y.factor)
+}
+
 /// The unit of a value, or of one reference bound, as every scale decision reads it: the UCUM code
 /// its source gave when we can read it, else its display unit read as UCUM, else the display unit as
 /// printed, so two units we cannot read stay two units. None when neither names a unit. Each endpoint
@@ -515,6 +538,9 @@ pub fn to_ucum(printed: Option<&str>) -> Option<String> {
     let low = s.to_lowercase();
     if let Some(c) = synonym(&low) {
         return Some(c.into());
+    }
+    if LOST_EXPONENT.is_match(&low) {
+        return None;
     }
     if let Some(m) = TEN_POWER.captures(&low) {
         let n: u32 = m[1].parse().ok()?;

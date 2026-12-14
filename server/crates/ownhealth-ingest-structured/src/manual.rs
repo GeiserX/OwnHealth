@@ -367,6 +367,7 @@ pub async fn prepare_manual_observation(
             provider: provider.as_deref(),
             loinc: input.loinc.filter(|l| !l.is_empty()),
             household_id,
+            profile_id: Some(input.profile_id),
         },
     )
     .await?;

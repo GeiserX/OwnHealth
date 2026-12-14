@@ -474,6 +474,25 @@ impl Observation {
     }
 }
 
+/// The UTC offset a timed (`exact`) row keeps, in minutes: a whole number of minutes from -14:00 to
+/// +14:00, as FHIR and the `observation` table allow. An importer marks a time `exact` only when this
+/// accepts its offset.
+pub fn exact_offset_minutes(at: &DateTime<FixedOffset>) -> Result<i16> {
+    let offset_secs = at.offset().local_minus_utc();
+    if offset_secs % 60 != 0 {
+        return Err(Error::Invalid(
+            "effective_at offset must be a whole number of minutes".into(),
+        ));
+    }
+    let mins = offset_secs / 60;
+    if !(-840..=840).contains(&mins) {
+        return Err(Error::Invalid(
+            "effective_at offset must be between -14:00 and +14:00".into(),
+        ));
+    }
+    Ok(mins as i16)
+}
+
 /// How a fact was accepted: `auto` (the auto-accept rule), `person` (a click or manual entry), `import`.
 /// `status`: `current` or `provisional`.
 pub struct CommitOptions<'a> {
@@ -851,21 +870,7 @@ pub async fn commit_observation(
     let effective_date = timing.stored_date();
     let effective_offset_minutes = match opts.effective_precision {
         EffectivePrecision::Date | EffectivePrecision::Unspecified => None,
-        EffectivePrecision::Exact => {
-            let offset_secs = obs.effective_at.offset().local_minus_utc();
-            if offset_secs % 60 != 0 {
-                return Err(Error::Invalid(
-                    "effective_at offset must be a whole number of minutes".into(),
-                ));
-            }
-            let mins = offset_secs / 60;
-            if !(-840..=840).contains(&mins) {
-                return Err(Error::Invalid(
-                    "effective_at offset must be between -14:00 and +14:00".into(),
-                ));
-            }
-            Some(mins as i16)
-        }
+        EffectivePrecision::Exact => Some(exact_offset_minutes(&obs.effective_at)?),
     };
     let src = match src {
         SrcRef::New(s) if s.profile_id.is_none() => SrcRef::New(crate::provenance::SrcIn {

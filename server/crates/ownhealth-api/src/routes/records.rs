@@ -1565,6 +1565,11 @@ async fn manual_observation(
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
+    if let Some(code) = body.loinc.as_deref().filter(|s| !s.is_empty())
+        && !normalize::tables::loinc_codes().contains_key(code)
+    {
+        out["checks"] = json!([{"name": "loinc", "ok": false, "reason": "loinc_unknown"}]);
+    }
     if linked {
         // the stored observation, now with this entry as one more source: nothing new was created, so
         // the id is not this request's to undo
