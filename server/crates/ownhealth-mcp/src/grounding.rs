@@ -73,7 +73,14 @@ pub fn locate_row(
                 // every place the value is printed in the cell: a first one that reads otherwise
                 // (`<0,5` before `0,5`) must not hide a later one that reads as proposed
                 for hit in occurrences(&value_words, value, unit, near) {
-                    let mismatch = reads_as_proposed(value_slice, &hit, value, unit);
+                    // a tall word can join two printed rows into one line: the value must share a
+                    // row with every word of the name itself, not only with the grouped line
+                    let same_row = line[name_start..name_end].iter().all(|n| same_line(&n.bbox, &hit));
+                    let mismatch = if same_row {
+                        reads_as_proposed(value_slice, &hit, value, unit)
+                    } else {
+                        Some("name")
+                    };
                     let bbox = union_words(&line[name_start..name_end], hit);
                     record(Located { bbox, mismatch }, want_seq.len());
                 }
@@ -433,6 +440,27 @@ mod tests {
         );
         assert_eq!(ground_row(&p, "Glucosa", "5,8", None, None), None);
         assert_eq!(ground_row(&p, "Hemoglobina", "92", None, None), None);
+    }
+
+    #[test]
+    fn a_tall_word_joining_two_rows_never_certifies_the_lower_value() {
+        let tall = |text: &str, b: [f64; 4]| Word {
+            text: text.into(),
+            bbox: b,
+            font: String::new(),
+            size: 9.0,
+            bold: false,
+            hidden: None,
+        };
+        let p = vec![
+            tall("Glucosa", [0.0, 0.0, 50.0, 10.0]),
+            tall("comment", [100.0, 0.0, 120.0, 30.0]),
+            tall("92", [200.0, 15.0, 215.0, 25.0]),
+            tall("mg/dL", [220.0, 15.0, 250.0, 25.0]),
+        ];
+        assert_eq!(ground_row(&p, "Glucosa", "92", Some("mg/dL"), None), None);
+        let found = locate_row(&p, "Glucosa", "92", Some("mg/dL"), None).expect("the location stays");
+        assert_eq!(found.mismatch, Some("name"));
     }
 
     #[test]
