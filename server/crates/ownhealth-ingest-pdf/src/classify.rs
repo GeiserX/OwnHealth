@@ -526,6 +526,8 @@ static DATE_WORD: LazyLock<Regex> =
     LazyLock::new(|| rx(r"\b(\d{1,2})\.?\s+([a-z]{3,10})\.?\s+(\d{4})\b|\b([a-z]{3,10})\.?\s+(\d{1,2}),\s*(\d{4})\b"));
 /// A clock with optional seconds: `08:15`, `08h15`, `08:15:30`.
 static TIME: LazyLock<Regex> = LazyLock::new(|| rx(r"\b([01]?\d|2[0-3])[:h]([0-5]\d)(?::([0-5]\d))?\b"));
+/// A 12-hour clock's `am` or `pm` right after it: `PM`, `p.m.`, `p. m.`.
+static MERIDIEM: LazyLock<Regex> = LazyLock::new(|| rx(r"^\s*([ap])\.?\s?m\b\.?"));
 /// A zone printed right after a clock: `UTC+2`, `GMT -05:00`, `+0200`, `-03:00`, or a common abbreviation.
 static ZONE: LazyLock<Regex> = LazyLock::new(|| {
     rx(
@@ -670,7 +672,8 @@ pub enum PrintedClock {
     None,
     /// A clock that reads as UTC (00:00 included): kept as an exact instant.
     Utc,
-    /// A clock printed in another zone: the date is kept, the clock is not.
+    /// A clock that does not read as UTC (printed in another zone, or an hour no 12-hour clock
+    /// prints): the date is kept, the clock is not.
     OtherZone,
 }
 
@@ -685,14 +688,25 @@ fn datetime_with_clock(s: &str) -> Option<(NaiveDateTime, PrintedClock)> {
 }
 
 /// The clock time printed beside a date, 00:00 and seconds included, and whether it reads as UTC; None
-/// when only a date is printed. The zone is read after the whole clock, seconds included.
+/// when only a date is printed. The zone is read after the whole clock, seconds and `am`/`pm`
+/// included. A 12-hour clock reads as its 24-hour time; an hour no 12-hour clock prints (`00:15 pm`,
+/// `20:15 pm`) is not kept.
 fn parse_clock(s: &str) -> Option<(NaiveTime, bool)> {
     let rest = DATE_NUM.replace_all(&fold(s), " ").into_owned();
     let m = TIME.captures(&rest)?;
     let seconds = m.get(3).map_or(Some(0), |_| num(&m, 3))?;
-    let t = NaiveTime::from_hms_opt(num(&m, 1)? as u32, num(&m, 2)? as u32, seconds as u32)?;
-    let utc = m.get(0).is_some_and(|all| !zone_not_utc(&rest[all.end()..]));
-    Some((t, utc))
+    let mut hour = u32::try_from(num(&m, 1)?).ok()?;
+    let mut after = &rest[m.get(0)?.end()..];
+    let mut kept = true;
+    if let Some(meridiem) = MERIDIEM.captures(after) {
+        kept = (1..=12).contains(&hour);
+        if kept {
+            hour = hour % 12 + if &meridiem[1] == "p" { 12 } else { 0 };
+        }
+        after = &after[meridiem.get(0)?.end()..];
+    }
+    let t = NaiveTime::from_hms_opt(hour, num(&m, 2)? as u32, seconds as u32)?;
+    Some((t, kept && !zone_not_utc(after)))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1283,6 +1297,42 @@ mod tests {
             (day.and_hms_opt(0, 0, 0), PrintedClock::OtherZone)
         );
         assert_eq!(collected("14/09/2026"), (day.and_hms_opt(0, 0, 0), PrintedClock::None));
+    }
+
+    #[test]
+    fn test_collection_clock_reads_am_and_pm_before_the_zone() {
+        let collected = |when: &str| {
+            let c = classify(&[
+                "LabNorte".into(),
+                "Informe de resultados de laboratorio".into(),
+                format!("Fecha de toma: {when}"),
+            ]);
+            (c.collected_at, c.collected_clock)
+        };
+        let day = d(2026, 9, 14);
+        for (when, clock) in [
+            ("14/09/2026 08:15 PM", (20, 15)),
+            ("14/09/2026 8:15 p. m.", (20, 15)),
+            ("14/09/2026 08:15 am", (8, 15)),
+            ("14/09/2026 12:05 AM", (0, 5)),
+            ("14/09/2026 12:05 p.m.", (12, 5)),
+            ("14/09/2026 08:15", (8, 15)),
+            ("14/09/2026 00:00", (0, 0)),
+        ] {
+            assert_eq!(
+                collected(when),
+                (day.and_hms_opt(clock.0, clock.1, 0), PrintedClock::Utc),
+                "{when}"
+            );
+        }
+        assert_eq!(
+            collected("14/09/2026 08:15 PM +02:00"),
+            (day.and_hms_opt(20, 15, 0), PrintedClock::OtherZone)
+        );
+        // No 12-hour clock prints these: the date stays and the clock is not kept.
+        for when in ["14/09/2026 20:15 PM", "14/09/2026 00:15 am"] {
+            assert_eq!(collected(when).1, PrintedClock::OtherZone, "{when}");
+        }
     }
 
     #[test]
