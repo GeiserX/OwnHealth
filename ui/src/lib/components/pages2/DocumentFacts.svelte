@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { documentFacts } from '#lib/api/archive';
+	import { documentFacts, type AcceptedDocumentFact } from '#lib/api/archive';
 	import { documentFileUrl } from '#lib/api';
 	import { Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
@@ -7,6 +7,14 @@
 	let { id, name }: { id: string; name: string } = $props();
 	const data = new Loader<Awaited<ReturnType<typeof documentFacts>>>();
 	function load() { return data.run(() => documentFacts(id), id); }
+	const reading = (value: string | null, unit: string | null) => [value, unit].filter(Boolean).join(' ');
+	/** The saved reading first. The print is labelled apart when a reviewer saved another value or unit. */
+	function shown(fact: AcceptedDocumentFact) {
+		const saved = fact.saved_value == null ? reading(fact.value, fact.unit) : reading(fact.saved_value, fact.saved_unit);
+		const printed = reading(fact.value, fact.unit);
+		return [t('arc_kind_' + fact.kind), fact.label, saved, printed && printed !== saved ? tf('arc_printed', { v: printed }) : '']
+			.filter(Boolean).join(' · ');
+	}
 	$effect(() => { void id; void load(); });
 </script>
 
@@ -21,7 +29,7 @@
 		<ul>
 			{#each data.data.facts as fact (fact.src_id + ':' + fact.kind + ':' + fact.id)}
 				<li>
-					{[t('arc_kind_' + fact.kind), fact.label, fact.value, fact.unit].filter(Boolean).join(' · ')}
+					{shown(fact)}
 					{#if fact.page}
 						<a href="{documentFileUrl(id)}#page={fact.page}" target="_blank" rel="noopener">{tf('arc_page', { n: fact.page })}</a>
 					{/if}

@@ -64,6 +64,18 @@ test('DocumentFacts retries a failed load and shows the accepted page link', asy
 	await expect(section.getByRole('link', { name: 'Open page 2' })).toHaveAttribute('href', `/api/documents/${docId}/file#page=2`);
 });
 
+test('DocumentFacts shows the saved reading and labels a different print', async ({ page }) => {
+	await page.route('**/api/profiles/alex/documents?**', route => route.fulfill({ json: { items: [document] } }));
+	await page.route(`**/api/documents/${docId}/facts`, route => route.fulfill({ json: { facts: [{
+		id: 'fact', kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL', saved_value: '94', saved_unit: 'mg/dL',
+		src_id: 'source', page: 1
+	}] } }));
+	await page.goto('/documents?lang=en&q=synthetic');
+	await page.getByRole('row').filter({ hasText: documentName }).getByRole('button', { name: 'Accepted facts' }).click();
+	const section = page.getByRole('region', { name: 'Accepted facts' });
+	await expect(section.getByText(/Glucose · 94 mg\/dL · Printed: 92 mg\/dL/)).toBeVisible();
+});
+
 for (const mime of ['application/pdf', 'image/png']) {
 	test(`the row editor still saves a reviewed ${mime} outside the clinical archive`, async ({ page }) => {
 		const itemId = '19c7430c-bb62-429e-b311-92286a9ca5e2';

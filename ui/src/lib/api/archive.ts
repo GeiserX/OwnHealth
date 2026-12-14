@@ -44,8 +44,12 @@ export interface AcceptedDocumentFact {
 	id: string;
 	kind: string;
 	label: string | null;
+	/** As printed. */
 	value: string | null;
 	unit: string | null;
+	/** As saved; a reviewer's edit can differ from the print. */
+	saved_value: string | null;
+	saved_unit: string | null;
 	src_id: string;
 	page: number | null;
 }

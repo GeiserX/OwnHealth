@@ -80,7 +80,7 @@
 	}
 
 	function reasonText(reason: string) {
-		return ['invalid_line', 'unknown_field', 'needs_scope', 'bad_source', 'check_row', 'too_many_matches'].includes(reason)
+		return ['invalid_line', 'unknown_field', 'needs_scope', 'bad_source', 'check_row', 'too_many_matches', 'clock_not_kept'].includes(reason)
 			? t('arc_reason_' + reason)
 			: t('i2_reason_' + reason);
 	}
