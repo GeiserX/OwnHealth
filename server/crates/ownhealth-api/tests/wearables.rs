@@ -486,9 +486,10 @@ async fn derived_csv_import_is_idempotent_and_stays_out_of_native_rollups() -> R
 async fn derived_series_window_defaults_to_today_in_the_series_zone() -> R {
     let a = app().await?;
     let now = Utc::now();
-    // Pick the zone whose date differs from UTC's right now, with an hour of margin either side.
+    // Pick the zone whose date differs from UTC's right now. Kiritimati (+14) differs from 10:00
+    // UTC and Pago Pago (-11) until 11:00 UTC, so splitting at 10:30 leaves 30 minutes either side.
     // Both zones keep one fixed offset all year.
-    let (zone, hours) = if chrono::Timelike::hour(&now) >= 11 {
+    let (zone, hours) = if chrono::Timelike::num_seconds_from_midnight(&now) >= 10 * 3600 + 1800 {
         ("Pacific/Kiritimati", 14)
     } else {
         ("Pacific/Pago_Pago", -11)
