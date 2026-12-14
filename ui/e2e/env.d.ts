@@ -19,9 +19,13 @@ declare module 'node:os' {
 declare module 'node:url' {
 	export function fileURLToPath(url: URL): string;
 }
-// The GEDCOM and cycle checks create files in memory, including a legacy single-byte CSV.
+// The GEDCOM, cycle and Apple Health checks create files in memory, including a legacy single-byte CSV.
 declare module 'node:buffer' {
-	export const Buffer: { alloc(size: number, fill: number): Uint8Array; from(text: string, encoding: 'utf8' | 'latin1'): Uint8Array };
+	export const Buffer: {
+		alloc(size: number, fill: number): Uint8Array;
+		from(text: string, encoding: 'utf8' | 'latin1'): Uint8Array;
+		concat(parts: readonly Uint8Array[]): Uint8Array;
+	};
 }
 // The imaging checks pick the fake Orthanc's password and the synthetic rows' ids and hashes.
 declare module 'node:crypto' {

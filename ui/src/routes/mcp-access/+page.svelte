@@ -12,24 +12,21 @@
 	import { ago, day, int, plain, stamp } from '#lib/components/pages2/fmt';
 	import { fmtNum, t } from '#lib/i18n/index.svelte';
 	import { copyText } from '#lib/logic/inbox';
-	import { auditActionKey, auditActor, auditDetail, auditOut, auditResult, auditRows, auditWhat, chainLines, liveConsents } from '#lib/logic/people';
+	import { auditActionKey, auditActor, auditDetail, auditOut, auditResult, auditRows, auditWhat, budgetToken as pickBudget, chainLines, expiredTokens, liveConsents, liveTokens } from '#lib/logic/people';
 	import { app } from '#lib/state/app.svelte';
 	import SessionReport from './SessionReport.svelte';
+	import CATALOGUE from './mcp-tools.json';
 
-	// Each tool and the scopes it needs (docs/design/mcp.md 2.3). `any` lists alternatives, `note` adds
-	// a dict key or a daily cap after them.
-	const TOOLS: { name: string; scopes: string[]; any?: boolean; note?: [string, Record<string, string | number>?] }[] = [
-		{ name: 'get_health_status', scopes: ['read:summary'] },
-		{ name: 'search_observations', scopes: ['read:labs', 'read:vitals', 'read:wearables'], any: true },
-		{ name: 'get_trend', scopes: ['read:labs', 'read:vitals', 'read:wearables'], any: true },
-		{ name: 'get_genome_findings', scopes: ['read:genome'] },
-		{ name: 'lookup_variant', scopes: ['read:genome', 'read:genome_raw'], note: ['i2_tool_perday', { n: 200 }] },
-		{ name: 'check_drug', scopes: ['read:genome', 'read:records', 'read:labs'], any: true },
-		{ name: 'get_source', scopes: [], note: ['i2_tool_cited'] },
-		{ name: 'propose', scopes: ['write:propose'], note: ['i2_tool_queue'] },
-		{ name: 'list_pending_documents', scopes: ['write:propose'] },
-		{ name: 'get_document_page', scopes: ['read:documents_text', 'write:propose'], note: ['i2_tool_perday', { n: 300 }] }
-	];
+	// Every tool and the scopes it needs, as the server's registry exports them (mcp-tools.json; a
+	// server test fails when the two differ). A note adds a dict key or a daily cap after the scopes.
+	const NOTES: Record<string, [string, Record<string, string | number>?]> = {
+		lookup_variant: ['i2_tool_perday', { n: 200 }],
+		get_source: ['i2_tool_cited'],
+		propose: ['i2_tool_queue'],
+		propose_change: ['i2_tool_queue'],
+		get_document_page: ['i2_tool_page', { n: 300 }]
+	};
+	const TOOLS = CATALOGUE.map((x) => ({ ...x, note: NOTES[x.name] }));
 	const origin = typeof location !== 'undefined' ? location.origin : '';
 	const endpoint = `${origin}/mcp`;
 
@@ -56,12 +53,20 @@
 
 	const loadTokens = () => tokens.run(async () => (await listTokens()).items);
 	// 'Agents (MCP)' asks the server for MCP rows only, so 60 page views never hide what an agent did.
-	const loadAudit = () =>
-		audit.run(async () => (await listAudit({ limit: 60, profile: auditProfile || undefined, via: auditMode === 'agents' ? 'mcp' : undefined })).items);
+	// Each answer is keyed by what it was asked for: a new selection clears the old rows at once.
+	const loadAudit = () => {
+		const profile = auditProfile;
+		const mode = auditMode;
+		return audit.run(
+			async () => (await listAudit({ limit: 60, profile: profile || undefined, via: mode === 'agents' ? 'mcp' : undefined })).items,
+			`${profile}|${mode}`
+		);
+	};
 	const loadConsents = () => consents.run(async () => (await listConsents()).items);
 	const loadChain = () => chain.run(getAuditChain);
 	const loadWho = () => {
-		if (whoProfile) who.run(() => listAuditWho(whoProfile));
+		const slug = whoProfile;
+		if (slug) who.run(() => listAuditWho(slug), slug);
 	};
 	$effect(() => {
 		loadTokens();
@@ -78,13 +83,21 @@
 		void [auditProfile, auditMode];
 		loadAudit();
 	});
-	const active = $derived((tokens.data ?? []).filter((x) => !x.revoked_at));
+	// The clock the expiry checks read, so a token that expires while the screen is open leaves the list.
+	let now = $state(new Date());
+	$effect(() => {
+		const timer = setInterval(() => (now = new Date()), 60_000);
+		return () => clearInterval(timer);
+	});
+	const active = $derived(liveTokens(tokens.data, now));
+	const expired = $derived(expiredTokens(tokens.data, now));
+	let budgetPicked = $state<string | null>(null);
 	const apps = $derived(liveConsents(consents.data));
 	const appNames = $derived((consents.data ?? []).map((c) => ({ client_id: c.client_id, name: plain(c.client_name) })));
-	const budgetToken = $derived(active.find((x) => x.last_used_at) ?? active[0] ?? null);
+	const budgetToken = $derived(pickBudget(active, budgetPicked));
 	$effect(() => {
 		const id = budgetToken?.id;
-		if (id) usage.run(() => getTokenUsage(id));
+		if (id) usage.run(() => getTokenUsage(id), id);
 	});
 	const shownAudit = $derived(auditRows(audit.data, auditMode));
 
@@ -204,6 +217,16 @@
 									</td>
 								</tr>
 							{/each}
+							{#each expired as x (x.id)}
+								<tr class="expired">
+									<td><b>{x.label}</b><div class="dim mono" style="font-size:10.5px">{x.prefix}…</div></td>
+									<td>{x.profiles.map(name).join(', ')}</td>
+									<td>{#each x.scopes as s (s)}<span class="chip mono {tone(s)}" title={scopeText(s)}>{s}</span> {/each}</td>
+									<td data-label={t('i2_t_last')}><span class="num">{ago(x.last_used_at)}</span></td>
+									<td data-label={t('i2_t_exp')}><span class="pill p-out" style="white-space:nowrap"><i aria-hidden="true"></i>{tf('i2_t_expired', { day: day(x.expires_at) })}</span></td>
+									<td></td>
+								</tr>
+							{/each}
 						</tbody>
 					</table>
 				</div>
@@ -319,7 +342,16 @@
 
 	<div class="grid" style="align-content:start">
 		<section class="card">
-			<h3>{t('i2_egress')}<span class="r">{budgetToken?.label ?? ''}</span></h3>
+			<h3>
+				{t('i2_egress')}
+				<span class="r">
+					{#if active.length > 1 && budgetToken}
+						<select class="p2in" value={budgetToken.id} onchange={(e) => (budgetPicked = e.currentTarget.value)} aria-label={t('i2_egress_pick')}>
+							{#each active as x (x.id)}<option value={x.id}>{x.label}</option>{/each}
+						</select>
+					{:else}{budgetToken?.label ?? ''}{/if}
+				</span>
+			</h3>
 			{#if tokens.error}
 				<NotReady error={tokens.error} onretry={loadTokens} />
 			{:else if !tokens.data}
@@ -332,7 +364,7 @@
 				{#if consents.error}<NotReady error={consents.error} onretry={loadConsents} />{:else}<div class="empty">{t('loading')}</div>{/if}
 			{:else if usage.error}
 				<NotReady error={usage.error} />
-			{:else if usage.data}
+			{:else if usage.data && !usage.loading}
 				{@const u = usage.data.today}
 				{@const lim = usage.data.limits}
 				<div style="display:flex;align-items:baseline;gap:6px;flex-wrap:wrap">
@@ -353,10 +385,11 @@
 		<section class="card">
 			<h3>{t('i2_tools')}<span class="r">{t('i2_tools_d')}</span></h3>
 			{#each TOOLS as x, i (x.name)}
+				{@const either = x.any.filter((s) => !x.all.includes(s))}
 				<div class="tool">
 					<span class="dim num" style="flex:none;width:18px">{i + 1}</span><code class="mono" style="flex:none">{x.name}</code>
 					<span class="dim need">
-						{#if x.any}{t('i2_tool_anyof') + ' '}{/if}{#each x.scopes as s, k (s)}{k ? ' · ' : ''}<span title={scopeText(s)}>{s}</span>{/each}{#if x.note}{(x.scopes.length ? ' · ' : '') + tf(x.note[0], x.note[1] ?? {})}{/if}
+						{#each x.all as s, k (s)}{k ? ' · ' : ''}<span title={scopeText(s)}>{s}</span>{/each}{#if either.length > 1}{(x.all.length ? ' · ' : '') + t('i2_tool_anyof') + ' '}{#each either as s, k (s)}{k ? ' / ' : ''}<span title={scopeText(s)}>{s}</span>{/each}{:else if either.length}{x.all.length ? ' · ' : ''}<span title={scopeText(either[0])}>{either[0]}</span>{/if}{#if x.note}{(x.all.length || either.length ? ' · ' : '') + tf(x.note[0], x.note[1] ?? {})}{/if}
 					</span>
 				</div>
 			{/each}

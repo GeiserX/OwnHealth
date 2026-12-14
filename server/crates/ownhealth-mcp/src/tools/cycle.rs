@@ -930,6 +930,7 @@ fn prepared(
             previous_fields: before,
             next_fields: Some(next),
             required_documents: Vec::new(),
+            replaces_note: None,
         },
         sources,
     }

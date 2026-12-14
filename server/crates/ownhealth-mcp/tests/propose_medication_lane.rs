@@ -168,3 +168,176 @@ async fn change_sets_the_schedule_and_keeps_the_rest() -> R {
     assert_eq!(prev["status_reason"], "agent proposal stop: symptoms resolved");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_stop_by_name_changes_only_the_named_medication() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    for (name, kind, strength) in [
+        ("ExampleMed", "medication", "10 mg"),
+        ("ExampleMed XR", "medication", "50 mg"),
+        ("Synthetiprazole", "medication", "10 mg"),
+        ("Synthetiprazole", "medication", "20 mg"),
+        ("Samplezinc", "medication", "5 mg"),
+        ("Samplezinc", "supplement", "5 mg"),
+    ] {
+        add_record_json(
+            &mut conn,
+            "medication",
+            json!({"profile_id": alex, "kind": kind, "name": name, "strength": strength, "started": "2026-04-01"}),
+            alex,
+        )
+        .await?;
+    }
+    drop(conn);
+    let c = w.connect(&w.tok().await?).await?;
+    let stop = |name: &str, kind: Option<&str>| {
+        let mut payload = json!({"action": "stop", "name": name, "date": "2026-11-01"});
+        if let Some(kind) = kind {
+            payload["kind"] = json!(kind);
+        }
+        json!({"profile": "alex", "kind": "medication", "payload": payload})
+    };
+    let pool = &w.db.pool;
+    let current = |name: &'static str| async move {
+        sqlx::query_scalar::<_, String>(
+            "select med_status || ':' || kind from medication_statement \
+             where profile_id = $1 and name = $2 and status = 'current' order by kind, strength",
+        )
+        .bind(alex)
+        .bind(name)
+        .fetch_all(pool)
+        .await
+    };
+
+    // A single substring hit in either direction is still a different name.
+    for name in ["ExampleMed XR Plus", "ExampleMed X", "XR"] {
+        let a = c.call_tool("propose", stop(name, None)).await?.ok();
+        assert_eq!(a["data"]["checks"][0]["ok"], false, "{a}");
+        assert!(a["data"]["matched"].is_null(), "{a}");
+        assert!(accept(&w, &a).await.is_err());
+    }
+
+    // the exact name wins over the shorter name that sorts first
+    let xr = c.call_tool("propose", stop("ExampleMed XR", None)).await?.ok();
+    assert_eq!(xr["data"]["checks"][0]["ok"], true, "{xr}");
+    assert_eq!(xr["data"]["matched"]["name"]["text"], "ExampleMed XR", "{xr}");
+    assert!(xr["data"]["matched"]["version"].is_string(), "{xr}");
+    accept(&w, &xr).await?;
+    assert_eq!(current("ExampleMed XR").await?, ["stopped:medication"]);
+    assert_eq!(current("ExampleMed").await?, ["active:medication"]);
+
+    // two rows with the same name, or a same-name supplement, are ambiguous: nothing is picked
+    for (name, kind) in [("Synthetiprazole", None), ("Samplezinc", None)] {
+        let a = c.call_tool("propose", stop(name, kind)).await?.ok();
+        assert_eq!(a["data"]["checks"][0]["ok"], false, "{a}");
+        assert_eq!(a["data"]["checks"][0]["reason"], "conflict", "{a}");
+        assert!(a["data"]["matched"].is_null(), "{a}");
+        assert!(accept(&w, &a).await.is_err());
+    }
+    assert_eq!(
+        current("Synthetiprazole").await?,
+        ["active:medication", "active:medication"]
+    );
+
+    // the kind tells the medication from the supplement
+    let zinc = c
+        .call_tool("propose", stop("Samplezinc", Some("supplement")))
+        .await?
+        .ok();
+    assert_eq!(zinc["data"]["checks"][0]["ok"], true, "{zinc}");
+    accept(&w, &zinc).await?;
+    assert_eq!(
+        current("Samplezinc").await?,
+        ["active:medication", "stopped:supplement"]
+    );
+    Ok(())
+}
+
+/// A retry that finds the open proposal reports the match that proposal holds: when a second
+/// same-name record went away meanwhile, the open item takes the new match, so approval stops the
+/// record the answer named.
+#[tokio::test]
+async fn a_retry_reports_only_the_match_the_open_proposal_holds() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let mut ids = Vec::new(); // their sources
+    for strength in ["10 mg", "20 mg"] {
+        let id = add_record_json(
+            &mut conn,
+            "medication",
+            json!({"profile_id": alex, "kind": "medication", "name": "Synthemed Retry", "strength": strength,
+                   "started": "2026-04-01"}),
+            alex,
+        )
+        .await?;
+        ids.push(id);
+    }
+    let c = w.connect(&w.tok().await?).await?;
+    let args = json!({"profile": "alex", "kind": "medication",
+                      "payload": {"action": "stop", "name": "Synthemed Retry", "date": "2026-11-01"}});
+    let first = c.call_tool("propose", args.clone()).await?.ok();
+    assert_eq!(first["data"]["checks"][0]["reason"], "conflict", "{first}");
+    assert!(first["data"]["matched"].is_null(), "{first}");
+
+    sqlx::query("update medication_statement set status = 'retracted' where src_id = $1")
+        .bind(&ids[1])
+        .execute(&mut *conn)
+        .await?;
+    let retry = c.call_tool("propose", args).await?.ok();
+    assert_eq!(retry["data"]["proposal_id"], first["data"]["proposal_id"], "{retry}");
+    assert_eq!(retry["data"]["checks"][0]["ok"], true, "{retry}");
+    assert_eq!(retry["data"]["matched"]["name"]["text"], "Synthemed Retry", "{retry}");
+    // approval stops the medication the retry named
+    accept(&w, &retry).await?;
+    let stopped: Vec<String> = sqlx::query_scalar(
+        "select med_status from medication_statement where profile_id = $1 and name = 'Synthemed Retry' \
+         and status = 'current'",
+    )
+    .bind(alex)
+    .fetch_all(&w.db.pool)
+    .await?;
+    assert_eq!(stopped, ["stopped"]);
+    Ok(())
+}
+
+/// A replay keeps its receipt and review status, but what it said about the profile's records
+/// follows the current grant: without read:records it names no medication.
+#[tokio::test]
+async fn a_replay_names_the_matched_medication_only_while_the_token_reads_records() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    add_record_json(
+        &mut *w.conn().await?,
+        "medication",
+        json!({"profile_id": alex, "kind": "medication", "name": "Synthemed Replay", "started": "2026-04-01"}),
+        alex,
+    )
+    .await?;
+    let token = w.tok().await?;
+    let c = w.connect(&token).await?;
+    let args = json!({"profile": "alex", "kind": "medication", "request_id": Uuid::new_v4(),
+                      "payload": {"action": "stop", "name": "Synthemed Replay", "date": "2026-11-01"}});
+    let first = c.call_tool("propose", args.clone()).await?.ok();
+    assert_eq!(first["data"]["checks"][0]["ok"], true, "{first}");
+    assert!(first["data"]["matched"]["id"].is_string(), "{first}");
+
+    sqlx::query("update api_token set scopes = array_remove(scopes, 'read:records') where id = $1")
+        .bind(w.token_id(&token).await?)
+        .execute(&w.db.pool)
+        .await?;
+    let replay = c.call_tool("propose", args).await?.ok();
+    assert_eq!(replay["data"]["replayed"], true, "{replay}");
+    assert_eq!(replay["data"]["proposal_id"], first["data"]["proposal_id"]);
+    assert_eq!(replay["data"]["review_status"], "open", "{replay}");
+    assert!(replay["data"].get("matched").is_none(), "{replay}");
+    assert_eq!(
+        replay["data"]["checks"][0],
+        json!({"name": "medication_found", "ok": false, "reason": "unmapped",
+               "detail": "not checked: needs read:records"}),
+        "{replay}"
+    );
+    Ok(())
+}

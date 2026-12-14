@@ -221,6 +221,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
         [
             "append_import_chunk",
             "begin_import",
+            "cancel_import",
             "check_drug",
             "get_cycle_history",
             "get_document_page",
@@ -257,6 +258,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
                 Some(
                     "append_import_chunk"
                         | "begin_import"
+                        | "cancel_import"
                         | "propose"
                         | "propose_change"
                         | "submit_import"
@@ -319,7 +321,10 @@ async fn shipped_tool_descriptors_are_identical_on_both_protocols() -> anyhow::R
                     .is_some_and(|name| expected.iter().any(|v| v == name))
             })
             .collect();
-        assert_eq!(tools, shipped);
+        // Record the shipped subset once. Both protocols must still return identical bytes.
+        if encoded.is_empty() {
+            assert_exact("mcp_tools_list_all_scopes", &json!(tools))?;
+        }
         encoded.push(serde_json::to_vec(&tools)?);
     }
     assert_eq!(encoded[0], encoded[1]);
@@ -373,6 +378,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
             &[
                 "append_import_chunk",
                 "begin_import",
+                "cancel_import",
                 "check_drug",
                 "get_family_history",
                 "get_import_status",
@@ -398,7 +404,6 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
             &["read:wearables"],
             &[
                 "get_source",
-                "get_timeline",
                 "get_trend",
                 "get_wearables",
                 "list_documents",

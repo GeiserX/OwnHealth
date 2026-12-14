@@ -697,6 +697,7 @@ pub static MEMBER_DOMAIN: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                     next_fields: Some(candidate.next),
                     required_documents: candidate.attach.iter().chain(&candidate.detach).copied().collect(),
+                    replaces_note: None,
                 },
                 document: None,
                 sources: Vec::new(),
@@ -725,6 +726,7 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                     next_fields: None,
                     required_documents: Vec::new(),
+                    replaces_note: None,
                 },
                 document: None,
                 sources: Vec::new(),
@@ -951,6 +953,7 @@ async fn document_ids(
     }
     let mut ids = Vec::new();
     let perm = ctx.permission;
+    let full = ctx.principal.identity_mode == "full";
     if shared {
         let actor = ctx.principal.user_id.ok_or_else(unknown_record)?;
         let detach_from = if key == "detach_document_ids" {
@@ -959,7 +962,7 @@ async fn document_ids(
             None
         };
         let secret = &ctx.runtime.settings.secret_key;
-        let restricted = ctx.principal.identity_mode != "full";
+        let restricted = !full;
         let visible = if !restricted {
             Vec::new()
         } else if let Some(ancestor) = detach_from {
@@ -984,7 +987,7 @@ async fn document_ids(
         for handle in handles {
             // a shared link can hold its own profile documents, kept from a promotion
             if let (Some(_), Some(member)) = (detach_from, member)
-                && let Some(id) = openable_profile_document(&mut *conn, perm, &handle).await?
+                && let Some(id) = openable_profile_document(&mut *conn, ctx, &handle).await?
                 && !family::attached_documents(&mut *conn, member, &[id]).await?.is_empty()
             {
                 ids.push(id);
@@ -1007,7 +1010,7 @@ async fn document_ids(
         return Ok(ids);
     }
     for handle in handles {
-        ids.push(profile_document(&mut *conn, perm, &handle).await?);
+        ids.push(profile_document(&mut *conn, ctx, &handle).await?);
     }
     Ok(ids)
 }
@@ -1034,43 +1037,29 @@ async fn agent_documents_for(
     Ok(shown)
 }
 
-/// The profile document a handle (or, in full identity mode, a UUID) names, when the caller can open it
-/// and MCP may show it ([`records::document_visible`]).
-async fn profile_document(conn: &mut PgConnection, perm: &Permission, handle: &str) -> ToolResult<Uuid> {
-    openable_profile_document(conn, perm, handle)
+/// The profile document a reference names ([`super::doc_ref`]), when the caller can open it and MCP may
+/// show it ([`records::document_visible`]).
+async fn profile_document(conn: &mut PgConnection, ctx: &ChangeContext<'_>, handle: &str) -> ToolResult<Uuid> {
+    openable_profile_document(conn, ctx, handle)
         .await?
         .ok_or_else(|| unknown_record().into())
 }
 
-/// [`profile_document`] that answers None for a handle naming no document the caller can open, and
+/// [`profile_document`] that answers None for a reference naming no document the caller can open, and
 /// fails only on an error reading the database.
 async fn openable_profile_document(
     conn: &mut PgConnection,
-    perm: &Permission,
+    ctx: &ChangeContext<'_>,
     handle: &str,
 ) -> ToolResult<Option<Uuid>> {
-    if let Ok(id) = Uuid::parse_str(handle) {
-        return Ok(records::document_visible(&mut *conn, perm, id).await?.then_some(id));
-    }
-    // dated, undated or redacted: the one reading of a document handle
-    let Some(prefix) = super::observations::doc_handle_digits(handle) else {
-        return Ok(None);
-    };
-    let rows: Vec<Uuid> = sqlx::query_scalar(
-        "select id from document where profile_id = $1
-         and replace(id::text, '-', '') like $2",
+    Ok(super::doc_ref::one_visible(
+        &mut *conn,
+        &ctx.runtime.settings.secret_key,
+        ctx.principal,
+        ctx.permission,
+        handle,
     )
-    .bind(perm.profile.id)
-    .bind(format!("{prefix}%"))
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut found = None;
-    for id in rows {
-        if records::document_visible(&mut *conn, perm, id).await? && found.replace(id).is_some() {
-            return Ok(None);
-        }
-    }
-    Ok(found)
+    .await?)
 }
 
 fn optional_field<T: DeserializeOwned>(patch: &Map<String, Value>, key: &str, old: Option<T>) -> ToolResult<Option<T>> {

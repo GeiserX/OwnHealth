@@ -24,7 +24,9 @@ use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
 use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, observation_tail, reviewed_version};
-use crate::observations::{CommitOptions, ObservationIn, commit_observation, supersede_observation_with_options};
+use crate::observations::{
+    CommitOptions, EffectivePrecision, ObservationIn, commit_observation, supersede_observation_with_options,
+};
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
 
@@ -113,7 +115,31 @@ pub struct CandidateIn {
     pub cells: Value,
     pub row_conf: f64,
     pub observation: ObservationIn,
+    /// How much of `observation.effective_at` the source stated. Required, so no importer can drop it.
+    pub effective_precision: EffectivePrecision,
     pub checks: Vec<Check>,
+}
+
+/// The payload key that carries a queued fact's [`EffectivePrecision`] to its acceptance.
+pub const PRECISION_KEY: &str = "effective_precision";
+
+/// Record a queued fact's precision in its review payload. Unspecified is left out: items queued
+/// before the precision was carried have no key and read back as unspecified.
+pub fn put_precision(payload: &mut Map<String, Value>, precision: EffectivePrecision) {
+    if precision != EffectivePrecision::Unspecified {
+        payload.insert(PRECISION_KEY.into(), json!(precision.as_str()));
+    }
+}
+
+/// The precision a review payload recorded with [`put_precision`].
+pub fn payload_precision(payload: &Value) -> Result<EffectivePrecision> {
+    match payload.get(PRECISION_KEY) {
+        None | Some(Value::Null) => Ok(EffectivePrecision::Unspecified),
+        Some(v) => v
+            .as_str()
+            .and_then(EffectivePrecision::parse)
+            .ok_or_else(|| Error::Invalid(format!("{PRECISION_KEY}: unknown value {v}"))),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -251,6 +277,9 @@ async fn household_of_profile(conn: &mut PgConnection, profile_id: Uuid) -> Resu
 /// What `route_fact` needs about one fact.
 pub struct RouteFact<'a> {
     pub observation: &'a ObservationIn,
+    /// How much of `observation.effective_at` the source stated: committed with the fact, or kept in
+    /// the review payload until a person accepts it.
+    pub effective_precision: EffectivePrecision,
     pub src: &'a SrcIn,
     pub checks: &'a [Check],
     pub row_conf: f64,
@@ -268,6 +297,7 @@ pub struct RouteFact<'a> {
 impl<'a> RouteFact<'a> {
     pub fn new(
         observation: &'a ObservationIn,
+        effective_precision: EffectivePrecision,
         src: &'a SrcIn,
         checks: &'a [Check],
         row_conf: f64,
@@ -276,6 +306,7 @@ impl<'a> RouteFact<'a> {
     ) -> Self {
         RouteFact {
             observation,
+            effective_precision,
             src,
             checks,
             row_conf,
@@ -300,6 +331,7 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
             &SrcRef::New(f.src.clone()),
             CommitOptions {
                 status,
+                effective_precision: f.effective_precision,
                 ..CommitOptions::new("auto")
             },
         )
@@ -324,6 +356,7 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     if let Some(extra) = f.extra_payload {
         payload.extend(extra);
     }
+    put_precision(&mut payload, f.effective_precision);
     let household_id = household_of_profile(&mut *conn, f.observation.profile_id).await?;
     let item_id = create_item(
         conn,
@@ -407,7 +440,15 @@ pub async fn submit_candidate(
             provisional,
             candidate_row_id: Some(row_id),
             extra_payload: Some(extra),
-            ..RouteFact::new(&obs, &src, &cand.checks, cand.row_conf, allowance, identity)
+            ..RouteFact::new(
+                &obs,
+                cand.effective_precision,
+                &src,
+                &cand.checks,
+                cand.row_conf,
+                allowance,
+                identity,
+            )
         },
     )
     .await?;
@@ -471,7 +512,7 @@ fn fhir_parts(column: &str) -> &'static [&'static str] {
 
 /// Keep a received resource, but rebuild the parts an edited column feeds, so the export never
 /// disagrees with the stored columns.
-fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> ObservationIn {
+fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>, precision: EffectivePrecision) -> ObservationIn {
     let Some(Value::Object(received)) = obs.fhir.clone() else {
         return obs;
     };
@@ -485,7 +526,7 @@ fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> Observat
             ..obs.clone()
         },
         "",
-        crate::observations::EffectivePrecision::Unspecified,
+        precision,
     );
     let mut resource: Map<String, Value> = received
         .into_iter()
@@ -539,7 +580,8 @@ async fn accept_candidate(
         .filter(|(k, v)| received.get(k.as_str()) != Some(*v))
         .map(|(k, _)| k.clone())
         .collect();
-    let obs = reconcile_fhir(obs, &edited);
+    let precision = payload_precision(payload)?;
+    let obs = reconcile_fhir(obs, &edited, precision);
     let mut src_json = payload
         .get("src")
         .and_then(Value::as_object)
@@ -584,6 +626,7 @@ async fn accept_candidate(
     let options = CommitOptions {
         status: if provisional { "provisional" } else { "current" },
         reviewed_by: Some(user_id),
+        effective_precision: precision,
         ..CommitOptions::new("person")
     };
     let mut committed = None;
@@ -1003,6 +1046,19 @@ pub struct McpChange {
     /// References that the reviewer must still be allowed to open before seeing this change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_documents: Vec<Uuid>,
+    /// Set on every observation correction that changes `fields.note`: the one journal note it
+    /// replaces, the note `list_records` showed the proposer. Every other note on the reading
+    /// follows the new version. A note change without it predates this record and cannot say
+    /// which note it replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_note: Option<ReplacedNote>,
+}
+
+/// The note a note correction replaces, resolved when the proposal was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacedNote {
+    /// The journal note `list_records` showed, or none when it showed no note.
+    pub note: Option<Uuid>,
 }
 
 pub fn shows_mcp_change(item: &ReviewItem, perm: &crate::access::Permission) -> bool {

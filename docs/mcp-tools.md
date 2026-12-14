@@ -38,16 +38,16 @@ Each token carries its own language (`es`, `en`), unit preference (`as_reported`
 
 | Scope | What it opens | Tools |
 |---|---|---|
-| `read:summary` | Status snapshot, profile list, freshness | `get_health_status` |
-| `read:labs` | Lab results | `search_observations`, `get_trend`, `check_drug` (labs part) |
-| `read:vitals` | Blood pressure, weight, temperature | `search_observations`, `get_trend` |
-| `read:wearables` | Wearable rollups | `search_observations`, `get_trend` |
-| `read:records` | Conditions, medications, allergies, document metadata | `check_drug` (medications part), `get_source` |
-| `read:genome` | Curated genome findings | `get_genome_findings`, `check_drug` (PGx part) |
+| `read:summary` | Status snapshot, profile list, freshness | `get_health_status`, `list_profiles`, `get_source` |
+| `read:labs` | Lab results | `search_observations`, `get_trend`, `list_records`, `get_timeline`, `list_documents`, `check_drug` (labs part), `get_source` |
+| `read:vitals` | Blood pressure, weight, temperature | `search_observations`, `get_trend`, `list_records`, `get_source` |
+| `read:wearables` | Wearable rollups | `get_wearables`, `search_observations`, `get_trend`, `list_records`, `list_documents`, `get_source` |
+| `read:records` | Conditions, medications, allergies, family history, document metadata | `list_records`, `get_timeline`, `get_family_history`, `list_documents`, `check_drug` (medications part), `get_source` |
+| `read:genome` | Curated genome findings | `get_genome_findings`, `list_genome_comparisons`, `check_drug` (PGx part), `get_source` |
 | `read:genome_raw` | One position at a time from the VCF | `lookup_variant`, together with `read:genome` |
 | `read:sensitive` | Mental, reproductive and sexual health facts | widens every read tool; with `read:records`, `list_cycle_entries` and `get_cycle_history` |
 | `read:documents_text` | Raw text from documents | `get_source` with `include_text`; `get_document_page` together with `write:propose` |
-| `write:propose` | Proposals to the review queue | `propose`, `list_pending_documents` |
+| `write:propose` | Proposals to the review queue | `propose`, `list_pending_documents`; `propose_change` with any read scope; the reviewed import tools with `read:records` |
 
 `tools/list` shows only the tools the token's scopes allow. A token without `read:genome` sees no genome tool and no genome fact anywhere. On a family member's profile, the token gets what both the token and your grant on that profile allow, minus any category that person locked.
 
@@ -84,7 +84,9 @@ Every tool returns `structuredContent` plus a text block with the same facts, on
 
 ## Tools
 
-All tools take `profile` (a slug such as `alex`, or `me`), except `get_source` and `get_document_page`, which take an id. Writes use `propose`, `propose_change` or the reviewed import tools below.
+Start with `list_profiles`: it takes no `profile`, needs `read:summary`, and names every profile where the token holds `read:summary`. A token without `read:summary` names a profile by its slug or `me` in full and pseudonymous mode. In minimal mode it learns the handles from a refusal: a `profile` that is not a handle answers `profile_not_granted`, with the handles the token may use in `allowed`. Every other tool takes `profile`, except `get_source` and `get_document_page`, which take an id. In full and pseudonymous mode `profile` is a slug such as `alex`, or `me`; in minimal mode it is the `profile_…` handle `list_profiles` returns, and slugs are refused. With no `profile`, a tool that allows it uses the token's default profile. Writes use `propose`, `propose_change` or the reviewed import tools below.
+
+A typical correction runs read, correct, review, retry: `list_records` with `kind` and `id` gives the record's `id` and `version`; `propose_change` with `op: "correct"`, `target: {id, version}`, the changed `fields`, a `reason` and a fresh UUID `request_id` queues it (to change an observation's note, also send the reading's `fields.note_id`, so a note a person edited since is not overwritten); a person accepts or rejects it in Import & review; if the response is lost, the same call with the same `request_id` returns the first answer, and a changed call with that id is refused.
 
 ### get_health_status
 
@@ -293,7 +295,7 @@ Input: `src_id`, `include_text`. Scope: that of the underlying fact.
   "location": {"page": 2, "bbox": [56.0, 183.0, 519.7, 192.0], "units": "pt"},
   "derived": {"loinc": "62292-8", "ucum": "ng/mL", "canonical": 24, "canonical_unit": "ng/mL", "alias_group": "vitamin_d_25oh"},
   "extraction": {"accepted": "auto", "accepted_at": "2026-11-07T23:56:40Z"},
-  "crop_url": "https://health.example.lan/import-review?document=5fa10a4b-…&page=2&src=src_a12",
+  "crop_url": "https://health.example.lan/import-review?doc=5fa10a4b-…&page=2&src=src_a12",
   "text": null
 }
 ```
@@ -314,6 +316,9 @@ These tools need an import role, `read:records` and `write:propose` on the same 
 2. Call `append_import_chunk` with `profile`, `transfer_id`, `request_id`, `offset` and `bytes_base64` (standard padded base64). Use `next_offset` from `begin_import` to start or resume. Each chunk response gives the next offset. Each chunk can contain up to 512 KiB before encoding, and the whole file can contain up to 256 MiB (64 MiB for FHIR).
 3. Call `submit_import` with `profile`, `transfer_id` and `request_id`. The server verifies the length, hash and format. The response includes a proposal ID and a link to Import & review.
 4. Call `get_import_status` with `profile` and `transfer_id` to resume at `next_offset` or check the review decision. An expired, unsubmitted transfer returns `unknown`. A person reviews the proposed file before the importer runs.
+5. To give up on a transfer that is not submitted (a checksum or format error, or a file you no longer want to send), call `cancel_import` with `profile` and `transfer_id`. Its staged bytes are erased and its slot is free at once; cancelling twice gives the same answer. A submitted transfer cannot be cancelled: it stays in Import & review until a person decides it.
+
+When all four slots are taken, `begin_import` answers `staging_quota`. Cancel an unsubmitted transfer, or wait: an unsubmitted transfer frees its slot 24 hours after `begin_import`. Submitting a transfer does not free its slot: a submitted transfer counts until a person decides it in Import & review.
 
 Use a fresh request ID for each operation. To retry after losing a response, send the same request ID and arguments. A `begin_import` retry reports the current status and offset. Submitting the same transfer with a fresh request ID returns its original proposal and current review state. Reusing the submit request ID replays that request’s original response.
 
@@ -338,7 +343,7 @@ Input: `profile`, `state` (`unparsed`, `needs_review` or `any`), `cursor`. Scope
 
 One page of a document, so the agent can read the values no parser extracted. `words` holds the page's words as lines, each line led by its box (`x0 top x1 bottom`, PDF points from the top-left corner), all in one `untrusted_text` block whose origin is `pdf_text_layer` or `ocr`. Words hidden on the printed page (white on white, off the page) are left out and counted in `limitations`. With `include: ["image"]` the answer also carries the page as a PNG image block (150 dpi, at most 1600 px a side), only for a token in `full` identity mode, because pixels cannot be redacted.
 
-A page belongs to its document, whose header names the issuer, so it first needs the scope of the document itself: `read:labs` for a lab report, `read:records` for a document with no type. The same rule applies to the page text of `get_source` and to grounding a `propose` on a page. A page that is still waiting for extraction may hold anything, so it also needs every read category, the agents genome switch and an adult profile; otherwise it is refused with `page_withheld`, as is a page of a sensitive document without `read:sensitive`. A document on a profile the token cannot read answers `unknown`. 300 pages a day per token (`page_cap`, changeable per token). The image does not count against the daily byte budget; the page cap does that job.
+A page belongs to its document, whose header names the issuer, so it first needs the scope of the document itself: `read:labs` for a lab report, `read:records` for a document with no type. The same rule applies to the page text of `get_source` and to grounding a `propose` on a page. A page that is still waiting for extraction may hold anything, so it also needs every read category, the agents genome switch and an adult profile; otherwise it is refused with `page_withheld`, as is a page of a sensitive document without `read:sensitive`. A document on a profile the token cannot read answers `unknown`. 300 pages a day per token (`page_cap`). The image does not count against the daily byte budget; the page cap does that job.
 
 Input: `doc_id`, `page`, `include` (`words`, `image`; default `words`). Scopes: `read:documents_text` and `write:propose`.
 
@@ -355,13 +360,19 @@ Input: `doc_id`, `page`, `include` (`words`, `image`; default `words`). Scopes: 
 
 ### propose
 
-Propose observations read from a document, a note, a change to a genome finding's status, or a medication. Nothing is saved until a person accepts it in the review queue; `propose` never auto-accepts, and rows that fail a check are queued and marked, never dropped. 50 proposals per day, 200 rows per call.
+Propose observations read from a document, a note, or a medication. Nothing is saved until a person accepts it in the review queue; `propose` never auto-accepts, and rows that fail a check are queued and marked, never dropped. 50 proposals per day, 200 rows per call. A genome finding's status cannot be proposed: no writer applies one, so the call is refused before anything is queued. Propose a note attached to the finding's src id instead.
 
-Input: `kind` (`observations`, `note`, `finding_status`, `medication`), `payload`, `based_on` (src ids). Scope: `write:propose` plus read on the profile.
+Input: `kind` (`observations`, `note`, `medication`), `payload`, `based_on` (src or doc ids), `request_id` (optional UUID). Scope: `write:propose` plus read on the profile.
+
+`doc_id` takes any document reference another answer gives: the `doc_id` of `list_documents` or `list_pending_documents`, a record's `label_document_ids` entry, or (full identity mode) the document id. A reference that matches more than one document is refused; OwnHealth never picks one of them.
+
+Retries: with a `request_id`, sending the same `request_id` and arguments again returns the first answer with `replayed: true` and the proposal's current `review_status` (`open`, `accepted`, `rejected` or `dismissed`), and it is not charged again, even after a person decided it. The same `request_id` with other arguments is `idempotency_conflict`. Without a `request_id`, a retry matches only a proposal that is still open: after a decision, the same call queues a new proposal.
+
+For a batch of observations, `summary` counts the rows, grounded values and failed checks. To read the rest of the checks, repeat the same arguments with `cursor` set to `next_cursor`. A cursor never creates a proposal. Supply `request_id` on the first call to keep reading the original checks after a decision.
 
 For `observations` read from a page, give each row's `page` and `bbox` (the box from `get_document_page`). OwnHealth checks every value against the page's own word layer and marks each stored row `grounded`, `ungrounded` or `ungrounded_no_word_layer` (a scan read from its image), so the reviewer sees which values it could not find on the page. The review item also lists the documents and sources the agent read in the hour before the proposal, from the audit log.
 
-A `medication` payload is `{action: "start"|"stop"|"change", name, kind?: "medication"|"supplement", dose?, schedule?, prescriber?, date, reason?}`. When a person accepts it, `dose`, `schedule` and `prescriber` become the record's dose, schedule and prescriber. A `start` with `kind: "supplement"` creates a supplement record. A `change` keeps everything the current version had, its sensitivity flags included, and replaces only the fields it names. A `stop` sets the stop date. On a `stop` or `change`, `reason` says why: it is kept on the replaced version as `agent proposal <action>: <reason>`, which the Medications history shows.
+A `medication` payload is `{action: "start"|"stop"|"change", name, kind?: "medication"|"supplement", dose?, schedule?, prescriber?, date, reason?}`. When a person accepts it, `dose`, `schedule` and `prescriber` become the record's dose, schedule and prescriber. A `start` with `kind: "supplement"` creates a supplement record. A `change` keeps everything the current version had, its sensitivity flags included, and replaces only the fields it names. A `stop` sets the stop date. On a `stop` or `change`, `reason` says why: it is kept on the replaced version as `agent proposal <action>: <reason>`, which the Medications history shows. A `stop` or `change` names the medication by `name`: the name must match exactly, ignoring case and spacing. A partial name selects nothing. When more than one current record matches (two strengths of one name, or a medication and a supplement with one name), the `medication_found` check fails with `conflict` and nothing is selected; set `kind`, give the exact name, or use `propose_change` with the record's `id` and `version` from `list_records`. The answer's `matched` names the record (`id`, `version`, `name`, `kind`) a person's approval will change.
 
 ```json
 "data": {
@@ -372,6 +383,46 @@ A `medication` payload is `{action: "start"|"stop"|"change", name, kind?: "medic
 ```
 
 The same call again while its proposal is open answers with that proposal and `duplicate_of_open_proposal: true`, and queues nothing new. If the repeated call finds the proposal open and a person reviews it before the call locks it, the answer is that proposal with `status: "already_reviewed"` and `review_status` (`accepted`, `rejected` or `dismissed`), without rows or checks, and nothing is queued. If the earlier proposal is already reviewed when the repeated call first looks for it, the call is a new proposal and queues one.
+
+### list_profiles
+
+The profiles the token may read with `read:summary`, each with its age band, relationship, freshness by data type and a source citation. It takes no `profile`. In minimal mode each profile is named by an opaque `profile_…` handle, the only name the other tools accept for it there.
+
+### list_records
+
+Clinical records, observations, appointments and supplement plans of one profile, with their revisions and source citations. Pass `kind` (for example `condition`, `medication`, `observation`), and `id` to read one record with its history; `from` and `to` narrow by date. Each record carries the `id` and `version` that `propose_change` needs. Needs the read scope of the kind: `read:records` for clinical records, `read:labs`, `read:vitals` or `read:wearables` for observations of that category. `limit` and `cursor` page the list.
+
+### propose_change
+
+Queue a new record (`op: "add"`), a correction (`op: "correct"`, with `target: {id, version}` and only the fields that change) or a retraction (`op: "retract"`) for a person to review. Every call needs `record_kind`, a UUID `request_id` and, on a correction or retraction, a `reason`. A new record needs the fields that kind cannot do without. Nothing changes until a person accepts it in Import & review. Needs `write:propose` and the read scope of the record kind on the profile.
+
+### get_timeline
+
+Dated events of one profile: lab draws, conditions, medications, immunizations, procedures, visits, imaging studies and documents, each with its source citation and the handle of the record behind it. Filter with `from`, `to` and `kinds`; `limit` and `cursor` page it. Events are derived views: read or correct the record by its handle. Lab events need `read:labs` and the other events `read:records`; vitals and wearable data are read with `search_observations` and `get_wearables`.
+
+### get_family_history
+
+A profile's family history: relatives (`view: "members"`, the default), the parent-link pedigree, or derived clinical family patterns. `staged_evidence` finds files uploaded for an ancestor. Sensitive branches and evidence need `read:sensitive`. Needs `read:records`; changes go through `propose_change` with a family record kind.
+
+### get_wearables
+
+Daily rollups of a profile's wearable metrics between `from` and `to`: with `view: "summary"` the latest value and coverage of every metric, with `view: "series"` and a `metric` one metric's daily series. Days from vendors whose terms keep their data from AI agents are counted in `withheld.vendor_terms` and never shown. Needs `read:wearables`.
+
+### list_genome_comparisons
+
+ClinVar comparison coverage by genome dataset, or the visible ClinVar change events of a profile (`view`). Each entry names the releases compared and the facts release in use. Needs `read:genome`.
+
+### list_notes
+
+A profile's notes without their text: the current state, the profile narrative, visit preparation, doctor briefs, records requests, visit notes and journal entries, with every version and its citations. Filter with `kind`, `from` and `to`. Read a body with `get_note`. Needs `read:records` or `read:summary`.
+
+### get_note
+
+One version of a note: a section of its text (`offset` and `max_chars`, up to 12000 characters a call), its document excerpts and citations, and its earlier versions. Pass an earlier version's id to read that version. Needs `read:records` or `read:summary`.
+
+### list_care_directives
+
+A profile's standing care preferences and decisions, active or retired, with every version and its source. Needs `read:records`. Notes and directives change through `propose_change` with `record_kind` `note` or `care_directive`.
 
 ## Errors
 
@@ -395,7 +446,7 @@ A refused call is a tool error (`isError: true`) with a `code`, a one-line `mess
 | `page_withheld` | The page is withheld from this token: the token lacks the document's own scope, the document is sensitive, or the page is still waiting for extraction and the token cannot fully read it |
 | `unknown` | No document or source with that id is available to this token |
 
-Limits reset at midnight in the install's timezone and can be changed per token in the app.
+Limits reset at midnight in the install's timezone; the error's `resets_on` names that day. No setting raises them. Until then, ask for less (a lower `limit`, narrower filters), or ask the person to read the page in Import & review in the app.
 
 ## Resources and prompts
 

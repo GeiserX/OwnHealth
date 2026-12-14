@@ -233,6 +233,11 @@ async fn derive_without_a_database() {
     let cases = REF["derive"].as_array().cloned().unwrap_or_default();
     let mut bad = Vec::new();
     for c in &cases {
+        // A deliberate departure from Python: a code outside the cut no longer takes the group the
+        // name suggests (core-data-18). `db.rs` pins the new behaviour.
+        if s(&c[7]).is_some_and(|l| !n::tables::loinc_codes().contains_key(l)) {
+            continue;
+        }
         let (name, value, unit, range_text, flag, lang) = (
             s(&c[0]).unwrap_or_default(),
             s(&c[1]).unwrap_or_default(),
@@ -264,6 +269,7 @@ async fn derive_without_a_database() {
                 provider: Some("LabNorte"),
                 loinc: s(&c[7]),
                 household_id: None,
+                profile_id: None,
             },
         )
         .await
