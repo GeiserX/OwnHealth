@@ -526,9 +526,14 @@ async fn cursors_are_bound_to_the_query_and_the_token() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(r.code(), Some("bad_input"), "another query's cursor");
-    let (body, mac) = cursor.split_once('.').context("cursor has a mac")?;
-    let tail = if body.ends_with("AA") { "BB" } else { "AA" };
-    let forged = format!("{}{tail}.{mac}", &body[..body.len() - 2]);
+    // the cursor is sealed: one changed character must not open
+    let mid = cursor.len() / 2;
+    let flip = if &cursor[mid..mid + 1] == "A" {
+        "B"
+    } else {
+        "A"
+    };
+    let forged = format!("{}{flip}{}", &cursor[..mid], &cursor[mid + 1..]);
     let r = m1
         .call(
             "get_health_status",

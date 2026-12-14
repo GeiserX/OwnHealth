@@ -169,11 +169,6 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-core/src/quarantine.rs",
         "select {cols} from quarantine_item where id = $1 for update",
     ),
-    // Not a `format!` string: `'{}'` is SQL's empty array. A journal note row, none of the review order.
-    (
-        "ownhealth-mcp/src/tools/records/changes.rs",
-        "select id, src_id, sensitivity <> '{}' from note where profile_id = $1 and attach_to = $2 and status = 'current' and kind = 'journal' for share",
-    ),
 ];
 
 /// The tables of the review lock order whose rows a path locks only through `lock_set.rs`. `profile`

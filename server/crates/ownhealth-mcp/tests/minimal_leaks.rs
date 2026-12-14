@@ -522,6 +522,15 @@ async fn tool_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<(Vec<(String,
         called.insert(tool.to_string());
         payloads.push((format!("{tool} {args}"), r.raw.clone()));
     }
+    // an unsubmitted transfer, discarded
+    let other = cl.call("begin_import", declare(&f.alex, PDF, PDF)).await?;
+    let other_id = other.ok()["data"]["transfer_id"].clone();
+    payloads.push(("staged transfer to cancel".into(), other.raw));
+    let args = json!({"profile": p, "transfer_id": other_id});
+    let r = cl.call("cancel_import", args.clone()).await?;
+    assert!(!r.is_error, "cancel_import {args}: {}", r.raw);
+    called.insert("cancel_import".to_string());
+    payloads.push((format!("cancel_import {args}"), r.raw.clone()));
     Ok((payloads, called))
 }
 

@@ -186,10 +186,9 @@ impl ServerHandler for OwnHealthMcp {
         let profiles = ownhealth_core::access::accessible_profiles(&mut conn, &principal)
             .await
             .map_err(internal)?;
-        let scopes = profiles.iter().flat_map(|p| p.scopes.iter().cloned()).collect();
         let items: Vec<Value> = tools::REGISTRY
             .iter()
-            .filter(|s| v2_contract::can_discover(s, &profiles, &scopes))
+            .filter(|s| v2_contract::can_discover(s, &profiles))
             .map(|s| s.as_mcp())
             .collect();
         listed("tools", Sealed::reference(Value::Array(items)), &context)

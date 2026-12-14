@@ -127,7 +127,7 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
         .collect();
     reg.sort();
     assert_eq!(names, reg);
-    assert_eq!(names.len(), 25);
+    assert_eq!(names.len(), 26);
     assert!(!names.contains(&"ping".to_string()));
     for t in &tools {
         assert_eq!(t["annotations"]["openWorldHint"], json!(false));
@@ -135,7 +135,14 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
             t["annotations"]["readOnlyHint"],
             json!(!matches!(
                 t["name"].as_str(),
-                Some("append_import_chunk" | "begin_import" | "propose" | "propose_change" | "submit_import")
+                Some(
+                    "append_import_chunk"
+                        | "begin_import"
+                        | "cancel_import"
+                        | "propose"
+                        | "propose_change"
+                        | "submit_import"
+                )
             ))
         );
         let blob = format!("{}{}", t["name"].as_str().unwrap_or_default(), dumps(&t["inputSchema"])).to_lowercase();
@@ -192,6 +199,7 @@ async fn tools_list_follows_scopes() -> R {
             &[
                 "append_import_chunk",
                 "begin_import",
+                "cancel_import",
                 "check_drug",
                 "get_family_history",
                 "get_import_status",

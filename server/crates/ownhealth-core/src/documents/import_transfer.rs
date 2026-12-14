@@ -577,6 +577,26 @@ pub async fn append(
     })
 }
 
+/// Discard an unsubmitted transfer: erase its staged bytes and free its staging slot at once.
+/// Cancelling again, or after expiry, is the same success. A submitted transfer stays in review.
+pub async fn cancel(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<()> {
+    let transfer = authorized_transfer(conn, access, id).await?;
+    transfer.check_staging()?;
+    sqlx::query("delete from import_transfer_chunk where transfer_id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "update import_transfer set metadata = ''::bytea, expires_at = least(expires_at, clock_timestamp()) \
+         where id = $1",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    audit(conn, access, id, "import_cancel", &transfer.kind, None).await?;
+    Ok(())
+}
+
 /// Read the state after checking ownership, scope and staging expiry. The caller writes the audit.
 pub async fn inspect(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<TransferStatus> {
     owned(conn, access, id).await?.status()
@@ -701,6 +721,7 @@ pub async fn queue_verified(
         previous_fields: Map::new(),
         next_fields: None,
         required_documents: Vec::new(),
+        replaces_note: None,
     };
     let proposal_id = create_item(
         &mut *conn,
