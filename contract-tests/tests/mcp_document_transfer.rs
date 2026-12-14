@@ -3,7 +3,7 @@
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ownhealth_contract_tests::{Client, Mcp, assert_envelope, psql};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
@@ -538,7 +538,12 @@ async fn daily_wearables_need_review_and_correct_one_cited_row() -> anyhow::Resu
         "metric": "hrv_rmssd", "statistic": "median", "derived_series": id, "limit": 1
     });
     let first = mcp.ok("get_wearables", query.clone()).await?;
-    assert!(first["data"]["items"][0]["value"].is_null());
+    // The missing day says so: an explicit null, never an absent field.
+    assert_eq!(
+        first["data"]["items"][0].get("value"),
+        Some(&Value::Null),
+        "{first}"
+    );
     assert_eq!(first["data"]["method"]["boundary"], "night");
     let mut page_two = query.clone();
     page_two["cursor"] = first["next_cursor"].clone();
@@ -570,6 +575,11 @@ async fn daily_wearables_need_review_and_correct_one_cited_row() -> anyhow::Resu
     let mut both = query;
     both["limit"] = json!(2);
     let revised = mcp.ok("get_wearables", both).await?;
+    assert_eq!(
+        revised["data"]["items"][0].get("value"),
+        Some(&Value::Null),
+        "{revised}"
+    );
     assert_eq!(revised["data"]["items"][1]["value"].as_f64(), Some(41.0));
     assert_eq!(revised["data"]["items"][1]["src"], item["src"]);
     assert_ne!(revised["data"]["items"][1]["version"], item["version"]);
