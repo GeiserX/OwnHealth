@@ -165,6 +165,13 @@ test('a condition shows every attribute two files may differ in', () => {
 	assert.equal(fieldValue('condition:mi', { ...mi, contributed_to_death: true }, word), `Heart attack · age 60 · ${en.i2_fs_contributed}`);
 	assert.equal(fieldValue('condition:mi', { ...mi, contributed_to_death: false }, word), `Heart attack · age 60 · ${en.i2_fs_not_contributed}`);
 	assert.equal(fieldValue('condition:mi', { kind: 'mi', text: 'Heart attack', source_note: 'per aunt' }, word), 'Heart attack · “per aunt”');
+	// #328 review round 15: the same text with different codes reads as two values
+	const a = fieldValue('condition:other', { kind: 'other', text: 'Condition', code: 'A' }, word);
+	const b = fieldValue('condition:other', { kind: 'other', text: 'Condition', code: 'B' }, word);
+	assert.notEqual(a, b, 'two codes, two choices');
+	assert.equal(a, 'Condition · A');
+	assert.equal(fieldValue('condition:other', { kind: 'other', text: 'Condition', code_system: 'snomed', code: '22298006' }, word), 'Condition · snomed 22298006');
+	assert.equal(fieldValue('condition:other', { kind: 'other', text: 'Condition' }, word), 'Condition', 'no code, the text alone');
 	assert.notEqual(
 		fieldValue('condition:mi', { ...mi, contributed_to_death: true }, word),
 		fieldValue('condition:mi', mi, word),

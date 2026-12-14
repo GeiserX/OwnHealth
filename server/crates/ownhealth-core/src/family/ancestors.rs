@@ -429,6 +429,9 @@ pub async fn correct_from(
         &ops,
     )
     .await?;
+    // a correction can settle a conflict the review queue asks about, or raise one (#328 review
+    // round 15)
+    super::intake::flag_conflicts(&mut tx, household, &[ancestor]).await?;
     tx.commit().await?;
     Ok((change_set, source))
 }

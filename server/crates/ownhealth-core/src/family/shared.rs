@@ -245,6 +245,9 @@ pub struct Attribution {
     pub src_profile: Option<Uuid>,
     pub change_set: Uuid,
     pub recorded_in: i64,
+    /// Whether the change created the relative (`created`, or the upgrade's `baseline`): only that
+    /// change cites the link's source when it names none of its own ([`hydrate`]).
+    pub creation: bool,
 }
 
 /// The inputs of one ancestor, with what citations need.
@@ -289,6 +292,7 @@ struct AuthoredRow {
     change_set: Uuid,
     recorded_in: i64,
     sensitive: bool,
+    creation: bool,
 }
 
 const PUBLICATION_COLUMNS: &str = "e.ancestor_id, e.id, e.seq, e.profile_id, e.document_id, e.src_id, \
@@ -422,7 +426,8 @@ async fn load_once(conn: &mut PgConnection, ancestors: &[Uuid], at: At) -> Resul
     }
     let authored: Vec<AuthoredRow> = sqlx::query_as(
         "select c.ancestor_id, c.seq, c.unit, c.op, c.value, c.chosen, c.src_id, s.profile_id as src_profile,
-                c.change_set, c.recorded_in, c.sensitive
+                c.change_set, c.recorded_in, c.sensitive,
+                coalesce(c.reason in ('created', 'baseline'), false) as creation
          from family_authored_change c left join src s on s.id = c.src_id
          where c.ancestor_id = any($1)
            and ($2::bigint is null or (not $4 and c.recorded_in <= $2) or ($4 and c.recorded_at <= $3))
@@ -454,6 +459,7 @@ async fn load_once(conn: &mut PgConnection, ancestors: &[Uuid], at: At) -> Resul
                 src_profile: a.src_profile,
                 change_set: a.change_set,
                 recorded_in: a.recorded_in,
+                creation: a.creation,
             },
         );
     }
@@ -509,13 +515,20 @@ pub async fn resolved_at(
         .collect())
 }
 
-/// Fill shared relative `member` from its resolved ancestor. Its citation is the source of the
-/// newest input: an authored change's source (none for the person who created the relative, which
-/// cites the link), or a publication's file source. A source on another profile is restricted.
+/// Fill shared relative `member` from its resolved ancestor, and its citation ([`citation_of`]).
 pub fn hydrate(member: &mut Member, resolved: &Resolved, loaded: &Loaded) {
     resolve::apply_facts(member, &resolved.facts, &resolved.condition_order);
     member.ancestor_revision = Some(resolved.token());
     member.shared_sensitive = resolved.sensitive;
+    member.revision_citation = citation_of(member.profile_id, loaded);
+}
+
+/// The citation of a shared relative of `profile` from its loaded inputs: the source of the newest
+/// input, an authored change's source or a publication's file source. A source on another profile
+/// is restricted. A change that names no source cites the link's source only when it created the
+/// relative; a later one (a conflict decision) cites nothing, never a file it did not come from
+/// (#328 review round 15). The one rule for which source a shared relative's facts name.
+fn citation_of(profile: Uuid, loaded: &Loaded) -> RevisionCitation {
     let newest_authored = loaded
         .attribution
         .iter()
@@ -528,17 +541,18 @@ pub fn hydrate(member: &mut Member, resolved: &Resolved, loaded: &Loaded) {
         .map(|(id, c)| (loaded.accepted_in.get(id).copied().unwrap_or(0), c));
     let source = match (newest_authored, newest_publication) {
         (Some(a), Some((accepted, c))) if accepted > a.recorded_in => {
-            Some((Some(c.src_id.clone()), Some(c.profile_id)))
+            Some((Some(c.src_id.clone()), Some(c.profile_id), false))
         }
-        (Some(a), _) => Some((a.src_id.clone(), a.src_profile)),
-        (None, Some((_, c))) => Some((Some(c.src_id.clone()), Some(c.profile_id))),
+        (Some(a), _) => Some((a.src_id.clone(), a.src_profile, a.creation)),
+        (None, Some((_, c))) => Some((Some(c.src_id.clone()), Some(c.profile_id), false)),
         (None, None) => None,
     };
-    member.revision_citation = match source {
-        None | Some((None, _)) => RevisionCitation::LinkSource,
-        Some((Some(src), Some(profile))) if profile == member.profile_id => RevisionCitation::Available(src),
-        Some((Some(_), _)) => RevisionCitation::Restricted,
-    };
+    match source {
+        None | Some((None, _, true)) => RevisionCitation::LinkSource,
+        Some((None, _, false)) => RevisionCitation::Restricted,
+        Some((Some(src), Some(p), _)) if p == profile => RevisionCitation::Available(src),
+        Some((Some(_), _, _)) => RevisionCitation::Restricted,
+    }
 }
 
 /// Whether the link `member` is visible now: a manual link until it is unlinked, a file link while
@@ -732,4 +746,85 @@ pub fn sources(resolved: &Resolved) -> BTreeSet<Uuid> {
         })
         .flatten()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which source a shared relative's facts name, for every kind of newest input (#328 review round
+    /// 15): only the change that created the relative falls back to the link's source; a later
+    /// change with no source of its own (a conflict decision) names none.
+    #[test]
+    fn only_the_creation_cites_the_link_and_a_sourceless_decision_cites_nothing() {
+        let (profile, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let authored = |src: Option<&str>, src_profile: Option<Uuid>, creation: bool, recorded_in: i64| Attribution {
+            src_id: src.map(str::to_string),
+            src_profile,
+            change_set: Uuid::new_v4(),
+            recorded_in,
+            creation,
+        };
+        let publication = Uuid::new_v4();
+        let file = |loaded: &mut Loaded, accepted_in: i64, on: Uuid| {
+            loaded.cited.insert(
+                publication,
+                Cited {
+                    src_id: "src:file".into(),
+                    profile_id: on,
+                    document_id: Uuid::new_v4(),
+                    seq: 1,
+                    version_key: Vec::new(),
+                },
+            );
+            loaded.accepted_in.insert(publication, accepted_in);
+        };
+        let mut wrong = Vec::new();
+        let mut case = |name: &str, loaded: Loaded, want: RevisionCitation| {
+            let got = citation_of(profile, &loaded);
+            if got != want {
+                wrong.push(format!("{name}: {got:?}, want {want:?}"));
+            }
+        };
+        case("nothing", Loaded::default(), RevisionCitation::LinkSource);
+        let mut l = Loaded::default();
+        l.attribution.insert(1, authored(None, None, true, 1));
+        case("the creation", l, RevisionCitation::LinkSource);
+        let mut l = Loaded::default();
+        file(&mut l, 1, profile);
+        l.attribution.insert(2, authored(None, None, false, 2));
+        case("a conflict decision after the file", l, RevisionCitation::Restricted);
+        let mut l = Loaded::default();
+        l.attribution.insert(1, authored(None, None, true, 1));
+        l.attribution.insert(2, authored(None, None, false, 2));
+        case(
+            "a conflict decision after the creation",
+            l,
+            RevisionCitation::Restricted,
+        );
+        let mut l = Loaded::default();
+        l.attribution
+            .insert(1, authored(Some("src:review"), Some(profile), false, 1));
+        case(
+            "a sourced change here",
+            l,
+            RevisionCitation::Available("src:review".into()),
+        );
+        let mut l = Loaded::default();
+        l.attribution
+            .insert(1, authored(Some("src:elsewhere"), Some(other), false, 1));
+        case("a sourced change elsewhere", l, RevisionCitation::Restricted);
+        let mut l = Loaded::default();
+        l.attribution.insert(1, authored(None, None, false, 1));
+        file(&mut l, 2, profile);
+        case(
+            "a file after the decision",
+            l,
+            RevisionCitation::Available("src:file".into()),
+        );
+        let mut l = Loaded::default();
+        file(&mut l, 1, other);
+        case("a file elsewhere", l, RevisionCitation::Restricted);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }

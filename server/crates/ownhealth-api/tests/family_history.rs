@@ -4398,6 +4398,11 @@ async fn an_adoption_answers_with_the_parent_links_it_dropped() -> R {
         json!([closing]),
         "the accept answer names the link it dropped: {body}"
     );
+    // the item itself never lists them: only the approval's answer does, filtered for its reader
+    // (#328 review round 15)
+    let (status, shown) = send(&a, "alex", "GET", &format!("/review/{item}"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert!(shown["payload"].get("dropped_edges").is_none(), "{shown}");
     Ok(())
 }
 
@@ -4490,6 +4495,78 @@ async fn an_adoption_whose_dropped_links_changed_after_the_preview_is_sent_back(
     let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/accept"), Some(accept)).await?;
     assert_eq!(status, StatusCode::OK, "the unchanged plan approves: {body}");
     assert_eq!(body["dropped_edges"], json!([moving]), "{body}");
+    Ok(())
+}
+
+/// A direct parent link between the local relative and the shared one, drawn after the preview, is a
+/// link the adoption drops (#328 review round 15): it would join the relative to itself, so the
+/// stale approval answers 409, and the new preview and the accept answer name it.
+#[tokio::test]
+async fn an_adoption_reports_a_direct_link_drawn_after_its_preview() -> R {
+    ownhealth_ingest_structured::register();
+    for endpoint_is_parent in [true, false] {
+        let a = app().await?;
+        let alex = a.family.profile("alex");
+        upload_tomas(&a, alex, "1", "1951").await?;
+        let plain = json!({"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas-plain", "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas-plain", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": "1951",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]}}});
+        let doc = upload_relatives(&a, alex, vec![plain]).await?;
+        let (item, local): (Uuid, String) = sqlx::query_as(
+            "select id, payload->>'member_id' from review_item where document_id = $1 and kind = 'family_adopt' \
+             and status = 'open'",
+        )
+        .bind(doc)
+        .fetch_one(&a.db.pool)
+        .await?;
+        let local: Uuid = local.parse()?;
+        let uri = format!("/review/{item}/family-preview");
+        let (status, seen) = send(&a, "alex", "GET", &uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{seen}");
+        assert_eq!(seen["dropped_edges"], json!([]), "nothing drops yet: {seen}");
+        let mut c = a.db.pool.acquire().await?;
+        let endpoint = family::list(&mut c, alex, true)
+            .await?
+            .into_iter()
+            .find(|m| m.ancestor_id.is_some())
+            .expect("the shared relative")
+            .id;
+        let (from, to) = if endpoint_is_parent {
+            (endpoint, local)
+        } else {
+            (local, endpoint)
+        };
+        let direct = family::add_edge(
+            &mut c,
+            &family::EdgeIn {
+                profile_id: alex,
+                from_member_id: from,
+                to_member_id: Some(to),
+                relationship: "parent_of".into(),
+            },
+            &manual(alex),
+            "person",
+            None,
+        )
+        .await?
+        .id;
+        drop(c);
+        let stale = json!({"edits": {"digest_seen": seen["digest"]}});
+        let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/accept"), Some(stale)).await?;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "the drops differ from the preview: {body}"
+        );
+        let (status, now) = send(&a, "alex", "GET", &uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{now}");
+        assert_eq!(now["dropped_edges"][0]["id"], json!(direct), "{now}");
+        let accept = json!({"edits": {"digest_seen": now["digest"]}});
+        let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/accept"), Some(accept)).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["dropped_edges"], json!([direct]), "{body}");
+    }
     Ok(())
 }
 

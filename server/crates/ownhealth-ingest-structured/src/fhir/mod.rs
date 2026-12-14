@@ -1816,13 +1816,14 @@ impl std::ops::Index<usize> for Patients<'_> {
     }
 }
 
-/// A reference without its version: `<head>/_history/<version>` with a version that is one
-/// non-empty path segment gives `<head>`; a reference with no `/_history/` is itself. None for a
-/// malformed version (empty, or with more segments after it), which names nothing.
-fn unversioned(reference: &str) -> Option<&str> {
+/// A reference and the version it names: `<head>/_history/<version>` with a version that is one
+/// non-empty path segment gives `<head>` and that version; a reference with no `/_history/` is
+/// itself, with no version. None for a malformed version (empty, or with more segments after it),
+/// which names nothing.
+fn versioned(reference: &str) -> Option<(&str, Option<&str>)> {
     match reference.split_once("/_history/") {
-        None => Some(reference),
-        Some((head, version)) if !version.is_empty() && !version.contains('/') => Some(head),
+        None => Some((reference, None)),
+        Some((head, version)) if !version.is_empty() && !version.contains('/') => Some((head, Some(version))),
         Some(_) => None,
     }
 }
@@ -1890,15 +1891,36 @@ fn names_someone(subject: Option<&Value>) -> bool {
 ///   it names the one Patient with that id that sits at no server either (no `fullUrl`, or a `urn:`).
 ///   From a RESTful `fullUrl` that does not end with the referrer's type and id, whose server we
 ///   cannot read, it names only a Patient with no `fullUrl` (#328 review round 5).
-/// - A version suffix is ignored only as `/_history/<one non-empty segment>`; any other `/_history/`
-///   names nothing. Nothing ever matches by suffix, so `https://two.example/fhir/Patient/p` never
+/// - A version is read only as `/_history/<one non-empty segment>`; any other `/_history/` names
+///   nothing. A version names only the Patients whose `meta.versionId` is that version, as FHIR
+///   resolves a version-specific reference, so two versions of one Patient are one Patient to such
+///   a reference and a version the file does not hold names no one (#328 review round 15); a
+///   reference with no version keeps every version, which is ambiguous when there are several. Nothing ever matches by suffix, so `https://two.example/fhir/Patient/p` never
 ///   names `https://one.example/fhir/Patient/p`, and a Patient the file left out is never named.
 /// - An `identifier` with no reference names the one Patient that carries it.
 /// - A `display` alone names someone the file cannot tell apart: [`Subject::Unresolved`].
 /// - Only a value that names no one is about the file's only Patient ([`unnamed`]).
 fn resolve_patient(referrer: &Entry, field: &str, patients: &Patients<'_>) -> Subject {
     let subject = referrer.resource.get(field).filter(|s| !s.is_null());
-    let one = |hits: &[usize]| match hits {
+    let reference = subject
+        .and_then(|p| p.get("reference"))
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty());
+    let Some((r, version)) = reference.map_or(Some(("", None)), versioned) else {
+        return Subject::Unresolved;
+    };
+    // the Patients a version-specific reference may name: that version only; every candidate list
+    // below goes through it
+    let of_version = |hits: &[usize]| -> Vec<usize> {
+        hits.iter()
+            .copied()
+            .filter(|i| {
+                version
+                    .is_none_or(|v| patients[*i].resource.pointer("/meta/versionId").and_then(Value::as_str) == Some(v))
+            })
+            .collect()
+    };
+    let one = |hits: &[usize]| match of_version(hits).as_slice() {
         [] => Subject::Unresolved,
         [i] => Subject::Resolved(*i),
         _ => Subject::Ambiguous,
@@ -1906,21 +1928,14 @@ fn resolve_patient(referrer: &Entry, field: &str, patients: &Patients<'_>) -> Su
     if !names_someone(subject) {
         return unnamed(patients);
     }
-    let reference = subject
-        .and_then(|p| p.get("reference"))
-        .and_then(Value::as_str)
-        .filter(|r| !r.is_empty());
-    let Some(r) = reference else {
+    if reference.is_none() {
         // an identifier is an identity: it names the Patient that carries it, never "the only one"
         if let Some(identifier) = subject.and_then(|p| p.get("identifier")).filter(|i| !i.is_null()) {
             return identifier_key(identifier).map_or(Subject::Unresolved, |key| one(patients.identified(&key)));
         }
         // a display alone (#328 review round 5, Gemini 7)
         return Subject::Unresolved;
-    };
-    let Some(r) = unversioned(r) else {
-        return Subject::Unresolved;
-    };
+    }
     let by_url = patients.url(r);
     // an absolute, `urn:` or SMART Health Card `resource:n` reference names a `fullUrl` and nothing else
     if !by_url.is_empty() || r.contains(':') {
@@ -1932,7 +1947,8 @@ fn resolve_patient(referrer: &Entry, field: &str, patients: &Patients<'_>) -> Su
     else {
         return Subject::Unresolved;
     };
-    let same_id = patients.id(id);
+    let same_id = of_version(patients.id(id));
+    let same_id = same_id.as_slice();
     let base_of = |i: &usize| entry_base(&patients[*i]);
     // the one Patient with the id among those `fits` admits; several when any of them could be it
     let only = |fits: &dyn Fn(&EntryBase) -> bool| match same_id {
@@ -2262,6 +2278,9 @@ impl Run<'_> {
         tail: &str,
         reference: &str,
     ) -> Result<bool> {
+        // the mapper's own checks, before the version check adds its own: a failed one holds the
+        // relative on the shared route too (#328 review round 15)
+        let mapped = checks.clone();
         let (skip, previous) = self
             .dedupe(
                 conn,
@@ -2303,6 +2322,7 @@ impl Run<'_> {
                 &src,
                 skip || previous.is_some(),
                 subject.identity == "matched" || obs.placement_vouches(self.placed),
+                &mapped,
             )
             .await?
         };
@@ -2876,6 +2896,16 @@ mod inherit_tests {
         let misfiled = patient(Some(&format!("{one}/Patient/p")), "q");
         let rel_one = format!("{one}/FamilyMemberHistory/r");
         let rel_two = format!("{two}/FamilyMemberHistory/r");
+        // a Patient at version `v` (#328 review round 15: a version names only that version)
+        let at_version = |e: &Entry, v: &str| {
+            let mut e = e.clone();
+            e.resource["meta"] = json!({"versionId": v});
+            e
+        };
+        let bare3 = at_version(&bare, "3");
+        let p1v1 = at_version(&p1, "1");
+        let p1v2 = at_version(&p1, "2");
+        let p2v2 = at_version(&p2, "2");
         // what the case shows, the relative's fullUrl, its reference, the file's Patients, the answer
         type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Vec<&'a Entry>, Subject);
         let cases: Vec<Case<'_>> = vec![
@@ -2884,8 +2914,22 @@ mod inherit_tests {
                 "relative, versioned",
                 None,
                 Some("Patient/b/_history/3"),
-                vec![&bare],
+                vec![&bare3],
                 Subject::Resolved(0),
+            ),
+            (
+                "relative, a version the file does not hold",
+                None,
+                Some("Patient/b/_history/2"),
+                vec![&bare3],
+                Subject::Unresolved,
+            ),
+            (
+                "relative, versioned, a Patient with no version",
+                None,
+                Some("Patient/b/_history/3"),
+                vec![&bare],
+                Subject::Unresolved,
             ),
             (
                 "relative, other id",
@@ -2912,8 +2956,43 @@ mod inherit_tests {
                 "absolute, versioned",
                 None,
                 Some("https://one.example/fhir/Patient/p/_history/1"),
-                vec![&p1],
+                vec![&p1v1],
                 Subject::Resolved(0),
+            ),
+            (
+                "absolute, two versions, the second named",
+                None,
+                Some("https://one.example/fhir/Patient/p/_history/2"),
+                vec![&p1v1, &p1v2],
+                Subject::Resolved(1),
+            ),
+            (
+                "absolute, only the first version held, the second named",
+                None,
+                Some("https://one.example/fhir/Patient/p/_history/2"),
+                vec![&p1v1],
+                Subject::Unresolved,
+            ),
+            (
+                "absolute, two versions, no version named",
+                None,
+                Some("https://one.example/fhir/Patient/p"),
+                vec![&p1v1, &p1v2],
+                Subject::Ambiguous,
+            ),
+            (
+                "relative at the relative's base, two versions, the first named",
+                Some(rel_one.as_str()),
+                Some("Patient/p/_history/1"),
+                vec![&p1v2, &p1v1],
+                Subject::Resolved(1),
+            ),
+            (
+                "relative at the relative's base, two versions, no version named",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&p1v1, &p1v2],
+                Subject::Ambiguous,
             ),
             (
                 "urn:uuid",
@@ -3070,7 +3149,7 @@ mod inherit_tests {
                 "versioned, at the relative's base",
                 Some(rel_one.as_str()),
                 Some("Patient/p/_history/2"),
-                vec![&p2, &p1],
+                vec![&p2v2, &p1v2],
                 Subject::Resolved(1),
             ),
             // round 5: only `/_history/<one non-empty segment>` is a version

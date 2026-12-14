@@ -32,6 +32,10 @@ export function fieldValue(field: string, value: unknown, word: Word): string {
 	if (field.startsWith('condition:')) {
 		// every attribute two files may differ in shows, so two choices never read the same
 		const parts = [String(v.text ?? v.kind ?? '')];
+		// two files can give the same text with different codes: the code tells them apart
+		const code = typeof v.code === 'string' && v.code ? v.code : null;
+		const system = typeof v.code_system === 'string' && v.code_system ? v.code_system : null;
+		if (code || system) parts.push([system, code].filter(Boolean).join(' '));
 		if (v.onset_age !== undefined && v.onset_age !== null) {
 			const age = word('i2_fs_age', { n: Number(v.onset_age) });
 			parts.push(v.onset_approx ? `~${age}` : age);

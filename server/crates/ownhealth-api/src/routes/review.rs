@@ -766,13 +766,10 @@ async fn accept(
     }
     let mut out = json!({"id": item_id, "status": "accepted", "result_ids": created});
     if item.kind == intake::ADOPT {
-        // the parent links the adoption dropped because they would close a cycle (#328 review round 5)
-        let dropped: Option<Value> = sqlx::query_scalar("select payload->$2 from review_item where id = $1")
-            .bind(item_id)
-            .bind(intake::DROPPED_EDGES)
-            .fetch_one(&mut *tx)
-            .await?;
-        out[intake::DROPPED_EDGES] = dropped.unwrap_or_else(|| json!([]));
+        // the parent links the adoption dropped because they would close a cycle (#328 review round
+        // 5), the ones the approver sees as the pedigree shows them (round 15)
+        out[intake::DROPPED_EDGES] =
+            intake::dropped_shown(&mut tx, &item, principal.user_id.unwrap_or_default()).await?;
     }
     tx.commit().await?;
     Ok(Json(out))

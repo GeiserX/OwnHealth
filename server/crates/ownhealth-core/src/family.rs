@@ -544,6 +544,50 @@ impl MemberIn {
         }
     }
 
+    /// The importer's rules this relative was read under ([`MemberIn::queued_before_dates`],
+    /// [`MemberIn::queued_before_onset_limit`], [`MemberIn::drop_late_onsets`],
+    /// [`MemberIn::from_file`]), which its JSON leaves out. A held relative keeps them beside it, so
+    /// its approval checks it as the import did ([`MemberIn::with_file_rules`]).
+    pub fn file_rules(&self) -> Value {
+        serde_json::json!({
+            "queued_before_dates": self.queued_before_dates,
+            "queued_before_onset_limit": self.queued_before_onset_limit,
+            "drop_late_onsets": self.drop_late_onsets,
+            "from_file": self.from_file,
+        })
+    }
+
+    /// This relative under the importer's rules `rules` kept ([`MemberIn::file_rules`]). Without them
+    /// (an item written before they were kept) it is read as a relative from a file
+    /// ([`MemberIn::read_from_file`]). The one way a held relative from a file gets its rules back
+    /// (#328 review round 15); a relative a person typed never goes through here.
+    pub fn with_file_rules(mut self, rules: Option<&Value>) -> MemberIn {
+        let Some(rules) = rules.filter(|r| r.is_object()) else {
+            return self.read_from_file();
+        };
+        let flag = |k: &str| rules.get(k).and_then(Value::as_bool).unwrap_or(false);
+        self.queued_before_dates = flag("queued_before_dates");
+        self.queued_before_onset_limit = flag("queued_before_onset_limit");
+        self.drop_late_onsets = flag("drop_late_onsets");
+        self.from_file = flag("from_file");
+        self
+    }
+
+    /// This relative as the importer reads one from a file: its deceased flag as stated, a late
+    /// age at onset dropped instead of ruling it out, and an age at death the years since its birth
+    /// rule out kept under 1.0.4's checks, as the mapper keeps it. For a relative read back from a
+    /// stored observation, which keeps the facts but not the rules.
+    pub fn read_from_file(mut self) -> MemberIn {
+        self.from_file = true;
+        self.drop_late_onsets = true;
+        if self.clone().normalized().is_err() {
+            let mut kept = self.clone();
+            kept.queued_before_dates = true;
+            self.queued_before_dates = kept.normalized().is_ok();
+        }
+        self
+    }
+
     /// Check every field and fill what a person leaves out: a trimmed name (empty is none), the sex
     /// the relationship implies, the catalog code of a picked condition kind.
     pub fn normalized(self) -> Result<MemberIn> {
@@ -1951,10 +1995,12 @@ pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) 
 enum EdgeMove {
     /// The edge moves to the new member, as `from -> to`.
     Moved { from: Uuid, to: Option<Uuid> },
-    /// The new member holds the same edge already, or the edge would join the member to itself: it
-    /// ends with no successor.
+    /// The new member holds the same edge already: it ends with no successor, and nothing of the
+    /// pedigree is lost.
     Merged,
-    /// The edge would close a cycle: it ends with no successor, and its reason says why.
+    /// The edge would close a cycle, a direct link between the old and the new member included (it
+    /// would join the member to itself): it ends with no successor, its reason says why, and an
+    /// adoption reports it (#328 review round 15).
     Dropped,
 }
 
@@ -1977,10 +2023,16 @@ fn edge_moves(mut graph: Vec<EdgeKey>, rows: &[FamilyEdge], old: Uuid, new: Uuid
             Some(id) if id == old => Some(new),
             other => other,
         };
+        // a link between the two versions would join the member to itself: the link is lost, so
+        // it is a drop the reviewer sees, never a merge (#328 review round 15)
+        if to == Some(from) {
+            out.push(EdgeMove::Dropped);
+            continue;
+        }
         let merged = graph
             .iter()
             .any(|(_, f, t, rel)| *f == from && *t == to && *rel == row.relationship);
-        if merged || to == Some(from) {
+        if merged {
             out.push(EdgeMove::Merged);
             continue;
         }
@@ -2061,8 +2113,8 @@ async fn edges_a_move_drops(
 
 /// Re-point current edges when a relative is superseded by a new version so current edges stay
 /// attached to current member IDs. When the new member already holds the same edge (an adoption into
-/// an endpoint that has its own), or the edge would join the member to itself, the old edge ends with
-/// no successor instead of a duplicate. An edge that would close a cycle ends with no successor too,
+/// an endpoint that has its own), the old edge ends with no successor instead of a duplicate. An edge
+/// that would close a cycle, or join the member to itself, ends with no successor too,
 /// and its `status_reason` says so (`"{reason}: would close a cycle"`): the new member's own edges
 /// win, so an endpoint that is X's parent never becomes X's child through an adoption (#328 review
 /// round 4). The edges are moved in a fixed order ([`plan_edge_moves`]), each checked against the
@@ -2665,6 +2717,38 @@ mod tests {
             }
         });
         assert!(differ.is_empty(), "the order decided which edges drop: {differ:?}");
+    }
+
+    /// Every way moving an edge can end, each named (#328 review round 15): only an edge the new
+    /// member already holds merges silently; a direct link between the two versions, either way,
+    /// and an edge that closes a cycle are drops, so an adoption reports them and a link drawn after
+    /// its preview changes its digest.
+    #[test]
+    fn only_a_duplicate_edge_merges_and_every_other_lost_edge_is_a_drop() {
+        let [old, new, a, b, c] = std::array::from_fn(|_| Uuid::new_v4());
+        let key = |f: Uuid, t: Uuid| (Uuid::new_v4(), f, Some(t), EDGE_PARENT_OF.to_string());
+        // the new member is a's parent, a is b's parent
+        let graph = vec![key(new, a), key(a, b)];
+        let cases = [
+            ("moves", fake_edge(Uuid::new_v4(), old, Some(c)), "moved"),
+            ("moves with no other end", fake_edge(Uuid::new_v4(), old, None), "moved"),
+            (
+                "the new member holds it",
+                fake_edge(Uuid::new_v4(), old, Some(a)),
+                "merged",
+            ),
+            ("old -> new", fake_edge(Uuid::new_v4(), old, Some(new)), "dropped"),
+            ("new -> old", fake_edge(Uuid::new_v4(), new, Some(old)), "dropped"),
+            ("closes a cycle", fake_edge(Uuid::new_v4(), b, Some(old)), "dropped"),
+        ];
+        for (name, row, want) in cases {
+            let got = match edge_moves(graph.clone(), std::slice::from_ref(&row), old, new)[0] {
+                EdgeMove::Moved { .. } => "moved",
+                EdgeMove::Merged => "merged",
+                EdgeMove::Dropped => "dropped",
+            };
+            assert_eq!(got, want, "{name}");
+        }
     }
 
     fn permute(items: &mut [usize], k: usize, visit: &mut dyn FnMut(&[usize])) {

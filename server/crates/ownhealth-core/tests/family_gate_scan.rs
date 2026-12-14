@@ -28,7 +28,7 @@
 //! every query of its file, and with the queries of any file that names the function or constant that
 //! holds it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -695,6 +695,46 @@ fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
         })
 }
 
+/// The relations a query block names, by the alias it reads them under: `from observation o`,
+/// `join family_member as m`, or the relation's own name when it gives none (each is also known by
+/// its own name).
+fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
+    let named =
+        Regex::new(r"(?i)\b(?:from|join)\s+([a-z_][\w.]*)(?:\s+(?:as\s+)?([a-z_]\w*))?").expect("relation pattern");
+    let mut out = BTreeMap::new();
+    for c in named.captures_iter(sql) {
+        let table = c[1].to_lowercase();
+        out.insert(table.clone(), table.clone());
+        if let Some(alias) = c.get(2).map(|m| m.as_str().to_lowercase())
+            && !relative_aliases(&format!("family_member {alias}")).contains("family_member")
+        {
+            out.insert(alias, table);
+        }
+    }
+    out
+}
+
+/// Whether a complete query block `sql` (a query literal, or a view's or function's body) filters a
+/// relative on its labels: some label filter in it is unqualified, is qualified at run time (`{a}`),
+/// or is qualified by the relative's alias or by one the block does not name. A filter on another
+/// relation the block names, an observation joined beside a gated relative, is that relation's
+/// (#328 review round 15). Each filter is resolved on its own, never by what else the block reads.
+fn filters_relatives(sql: &str) -> bool {
+    let relatives = relative_aliases(sql);
+    let relations = relation_aliases(sql);
+    let label = Regex::new(r"(?i)\bsensitivity\b").expect("label pattern");
+    let qualifier = Regex::new(r"(?i)(\{[^{}]*\}|\b[a-z_]\w*)\s*\.\s*$").expect("qualifier pattern");
+    sensitivity_filter().find_iter(sql).any(|m| {
+        let Some(at) = label.find(m.as_str()).map(|l| m.start() + l.start()) else {
+            return true;
+        };
+        let Some(q) = qualifier.captures(&sql[..at]).map(|c| c[1].to_lowercase()) else {
+            return true;
+        };
+        q.starts_with('{') || relatives.contains(&q) || relations.get(&q).is_none_or(|table| table == "family_member")
+    })
+}
+
 fn sql_scan(literals: &[Literal]) -> SqlScan {
     let (table, held, relation, filter) = (
         names_family_member(),
@@ -714,7 +754,9 @@ fn sql_scan(literals: &[Literal]) -> SqlScan {
     for l in literals {
         let fragment = filter.is_match(&l.sql) && !relation.is_match(&l.sql);
         // a held relative's labels are read through `oh_held_is_sensitive` only (#328 review round 5)
-        let direct = (filter.is_match(&l.sql) && table.is_match(&l.sql)) || held.is_match(&l.sql);
+        // a complete query counts when one of its label filters is the relative's ([`filters_relatives`])
+        let direct =
+            (filter.is_match(&l.sql) && table.is_match(&l.sql) && filters_relatives(&l.sql)) || held.is_match(&l.sql);
         // a fragment counts with this file's relative queries when it filters the table they read
         // (#328 review round 14: an observation filter beside a gated relative query is not one)
         if direct || (fragment && reads_relatives && filters_alias(&l.sql, &aliases)) {
@@ -844,8 +886,9 @@ fn signature(args: &str) -> String {
 /// one's last `create`, unless a later `drop` removed it, as (file, key, definition). A function's key
 /// is its name and its input types ([`signature`], #328 review round 5), so an overload is a function
 /// of its own: replacing or dropping one leaves the others. A `drop function` with no argument list
-/// drops every overload of the name.
-fn live_definitions(migrations: &[(String, String)]) -> Vec<(String, String, String)> {
+/// drops the one function of that name; with several overloads live, PostgreSQL refuses it as
+/// ambiguous, so it removes nothing and is reported (#328 review round 15).
+fn live_definitions(migrations: &[(String, String)]) -> (Vec<(String, String, String)>, Vec<String>) {
     let create = Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?(?:materialized\s+)?(view|function)\s+([\w.]+)")
         .expect("create pattern");
     let drop = Regex::new(r"(?is)^\s*drop\s+(?:materialized\s+)?(view|function)\s+(?:if\s+exists\s+)?([\w.]+)")
@@ -858,6 +901,7 @@ fn live_definitions(migrations: &[(String, String)]) -> Vec<(String, String, Str
         }
     };
     let mut live: Vec<(String, String, String)> = Vec::new();
+    let mut ambiguous = Vec::new();
     for (file, sql) in migrations {
         for statement in statements(sql) {
             if let Some(c) = create.captures(&statement) {
@@ -869,13 +913,23 @@ fn live_definitions(migrations: &[(String, String)]) -> Vec<(String, String, Str
                 let rest = &statement[d.get(0).map_or(0, |m| m.end())..];
                 let args = parenthesised(rest);
                 let k = key(&d[1], &d[2], args);
-                let every = d[1].eq_ignore_ascii_case("function") && args.is_none();
-                let prefix = format!("{k}(");
-                live.retain(|(_, l, _)| *l != k && !(every && l.starts_with(&prefix)));
+                if d[1].eq_ignore_ascii_case("function") && args.is_none() {
+                    let prefix = format!("{k}(");
+                    let overloads = live.iter().filter(|(_, l, _)| l.starts_with(&prefix)).count();
+                    if overloads > 1 {
+                        ambiguous.push(format!(
+                            "{file}: drop {k} names {overloads} overloads; give its argument types"
+                        ));
+                        continue;
+                    }
+                    live.retain(|(_, l, _)| !l.starts_with(&prefix));
+                } else {
+                    live.retain(|(_, l, _)| *l != k);
+                }
             }
         }
     }
-    live
+    (live, ambiguous)
 }
 
 /// The live definitions that filter relatives on their labels, as `file: view|function key`: one that
@@ -885,10 +939,14 @@ fn live_definitions(migrations: &[(String, String)]) -> Vec<(String, String, Str
 /// `oh_held_is_sensitive`, which once excused a bare label filter beside it).
 fn migration_label_filters(migrations: &[(String, String)]) -> Vec<String> {
     let (table, held, filter) = (names_family_member(), reads_held_member_labels(), sensitivity_filter());
-    live_definitions(migrations)
-        .into_iter()
-        .filter(|(_, key, def)| (key != SQL_RULE && filter.is_match(def) && table.is_match(def)) || held.is_match(def))
+    let (live, ambiguous) = live_definitions(migrations);
+    live.into_iter()
+        .filter(|(_, key, def)| {
+            (key != SQL_RULE && filter.is_match(def) && table.is_match(def) && filters_relatives(def))
+                || held.is_match(def)
+        })
         .map(|(file, key, _)| format!("{file}: {key} filters relatives on their labels without the restriction"))
+        .chain(ambiguous)
         .collect()
 }
 
@@ -1312,10 +1370,35 @@ fn the_scan_keys_a_live_function_by_its_signature() {
         ("3.sql", "drop function held(text);\n"),
     ]));
     assert_eq!(found.len(), 1, "{found:#?}");
-    for drop in ["drop function held(uuid);\n", "drop function if exists held;\n"] {
-        let found = migration_label_filters(&migrations(&[("1.sql", ungated), ("2.sql", gated), ("3.sql", drop)]));
-        assert!(found.is_empty(), "{drop}: {found:#?}");
-    }
+    let found = migration_label_filters(&migrations(&[
+        ("1.sql", ungated),
+        ("2.sql", gated),
+        ("3.sql", "drop function held(uuid);\n"),
+    ]));
+    assert!(found.is_empty(), "{found:#?}");
+    // with no argument list, a drop removes the one function of the name; beside an overload,
+    // PostgreSQL refuses it as ambiguous, so it removes nothing and is reported (#328 review round
+    // 15)
+    let found = migration_label_filters(&migrations(&[
+        ("1.sql", ungated),
+        ("2.sql", "drop function if exists held;\n"),
+    ]));
+    assert!(found.is_empty(), "the one function of the name: {found:#?}");
+    let found = migration_label_filters(&migrations(&[
+        ("1.sql", ungated),
+        ("2.sql", gated),
+        ("3.sql", "drop function if exists held;\n"),
+    ]));
+    assert_eq!(
+        found.len(),
+        2,
+        "the ambiguous drop and the ungated overload it left: {found:#?}"
+    );
+    assert!(found.iter().any(|f| f.contains("names 2 overloads")), "{found:#?}");
+    assert!(
+        found.iter().any(|f| f.contains("function held(uuid) filters")),
+        "{found:#?}"
+    );
     // multiword types are whole types: a gated `timestamp without time zone` overload never stands
     // for an ungated `time without time zone` one (#328 review round 14)
     let at_time = ungated.replace("held(doc uuid)", "held(at time without time zone)");
@@ -1430,4 +1513,38 @@ fn the_scan_ties_a_filter_fragment_to_the_table_it_filters() {
         1,
         "an unqualified filter may be the relative's"
     );
+}
+
+/// #328 review round 15: in a complete query, and in a live view's or function's body, each label
+/// filter belongs to the relation its qualifier names. A query that gates relatives and filters the
+/// observations it joins passes; the same filter on the relative's alias, an unqualified one, and
+/// one on an alias the block does not name fail.
+#[test]
+fn the_scan_ties_a_filter_in_a_complete_query_to_the_relation_it_filters() {
+    let gated = "select m.id, o.id from family_member m join family_member_access a on a.id = m.id \
+                 join observation o on o.profile_id = m.profile_id where not a.sensitive and FILTER";
+    let cases = [
+        ("cardinality(o.sensitivity) = 0", false),
+        ("o.sensitivity = '{}'", false),
+        ("cardinality(m.sensitivity) = 0", true),
+        ("m.sensitivity = '{}'", true),
+        ("cardinality(sensitivity) = 0", true),
+        ("cardinality(x.sensitivity) = 0", true),
+        ("cardinality(family_member.sensitivity) = 0", true),
+        ("cardinality(observation.sensitivity) = 0", false),
+    ];
+    let mut wrong = Vec::new();
+    for (filter, fails) in cases {
+        let query = gated.replace("FILTER", filter);
+        let literal = format!("let _ = \"{query}\";\n");
+        if sql_label_filters(&literal).is_empty() == fails {
+            wrong.push(format!("query, {filter}: want fails {fails}"));
+        }
+        let view = format!("create view v as {query};\n");
+        let found = migration_label_filters(&[("1.sql".to_string(), view)]);
+        if found.is_empty() == fails {
+            wrong.push(format!("view, {filter}: want fails {fails}: {found:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

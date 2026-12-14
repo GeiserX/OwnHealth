@@ -18,7 +18,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::resolve::{self, EligiblePublication, Facts, NsKind, Op, Provenance, Resolved, Support, Unit};
-use super::{MemberIn, ancestors, shared};
+use super::{FamilyEdge, MemberIn, ancestors, shared};
+use crate::acceptance::Check;
 use crate::error::{Error, Result};
 use crate::provenance::{SrcIn, SrcRef, ensure_src};
 use crate::review::{self, ReviewItem, ReviewItemIn};
@@ -204,7 +205,9 @@ impl Observation {
         member.deceased = self.deceased;
         // a file's generic restriction stays on the local relative it becomes (#305 review round 5)
         member.restricted = super::restricted(&self.received);
-        member
+        // the importer's rules come back with the facts, so a moved file's relative is checked as
+        // its import was (#328 review round 15)
+        member.read_from_file()
     }
 }
 
@@ -829,6 +832,7 @@ async fn adopt_candidate(conn: &mut PgConnection, obs: &Observation, profile: Uu
 }
 
 /// The payload of a review item about an observation on a placement.
+#[allow(clippy::too_many_arguments)]
 fn payload(
     obs: &Observation,
     generation: i32,
@@ -837,16 +841,39 @@ fn payload(
     candidates: &[Uuid],
     member: &MemberIn,
     src: &SrcIn,
+    checks: &[Check],
 ) -> Result<Value> {
-    Ok(json!({
+    let mut out = json!({
         "observation_id": obs.id,
         "generation": generation,
         "suggested_ancestor_id": suggested,
         "digest_seen": digest,
         "candidates": candidates,
         "member": serde_json::to_value(member)?,
+        // the importer's rules for this relative, which the member's JSON leaves out: keeping it on
+        // this profile checks it as the import did ([`held_member`], #328 review round 15)
+        FILE_RULES: member.file_rules(),
         "src": serde_json::to_value(src)?,
-    }))
+    });
+    // an import check that failed holds the relative, and the item says which (#328 review round 15)
+    if checks.iter().any(|c| !c.ok) {
+        out["checks"] = serde_json::to_value(checks)?;
+    }
+    Ok(out)
+}
+
+/// The key of a held relative's payload that keeps the importer's rules for it
+/// ([`MemberIn::file_rules`]).
+pub const FILE_RULES: &str = "file_rules";
+
+/// The relative a shared-relative item holds, with the importer's rules it was read under
+/// ([`FILE_RULES`]): the one way an approval reads the held relative back, so keeping it on this
+/// profile validates it as the import did, never as a relative a person typed (#328 review round
+/// 15). An item written before the rules were kept reads as a relative read from a file.
+fn held_member(payload: &Value) -> Result<MemberIn> {
+    let member: MemberIn = serde_json::from_value(payload.get("member").cloned().unwrap_or(Value::Null))
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(member.with_file_rules(payload.get(FILE_RULES)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -861,6 +888,7 @@ async fn queue(
     member: &MemberIn,
     src: &SrcIn,
     reason: &str,
+    checks: &[Check],
 ) -> Result<Uuid> {
     let digest = match suggested {
         Some(a) => shared::current(&mut *conn, &[a]).await?.get(&a).map(|(r, _)| r.token()),
@@ -873,8 +901,10 @@ async fn queue(
             household_id: Some(obs.household),
             profile_id: Some(profile),
             document_id: Some(obs.document),
-            reasons: vec![reason.into()],
-            payload: payload(obs, generation, suggested, digest, candidates, member, src)?,
+            reasons: std::iter::once(reason.to_string())
+                .chain(crate::acceptance::failed_reasons(checks))
+                .collect(),
+            payload: payload(obs, generation, suggested, digest, candidates, member, src, checks)?,
             ..ReviewItemIn::default()
         },
     )
@@ -890,6 +920,12 @@ async fn queue(
 /// identity check said "matched", or a person placed the file on the profile. Any other file never
 /// feeds a shared ancestor: its relatives take the v1.0.4 local path, where they wait for review
 /// (#305 review, finding 2: another person's export uploaded to the wrong profile).
+///
+/// `checks` are the importer's checks of the relative. A relative with a failed check is never
+/// published without a person (#328 review round 15): an item about a shared relative waits with the
+/// checks, and a tagged relative nobody has yet takes the local path, where it waits for review
+/// with them, as before.
+#[allow(clippy::too_many_arguments)]
 pub async fn route(
     conn: &mut PgConnection,
     obs: &Observation,
@@ -898,6 +934,7 @@ pub async fn route(
     src: &SrcIn,
     local_previous: bool,
     patient_matched: bool,
+    checks: &[Check],
 ) -> Result<Routed> {
     if !patient_matched {
         return Ok(Routed::Local { adopt: None });
@@ -907,14 +944,14 @@ pub async fn route(
     if binding.is_none() && !tagged {
         // a restoration on this profile resumes its prior target (section 5.7)
         if let Some(prior) = prior_target(&mut *conn, obs, profile).await? {
-            return to_ancestor(conn, obs, profile, prior, member, src, CHANGE).await;
+            return to_ancestor(conn, obs, profile, prior, member, src, CHANGE, checks).await;
         }
         let adopt = adopt_candidate(&mut *conn, obs, profile).await?;
         return Ok(Routed::Local { adopt });
     }
     match binding {
         Some(None) => return Ok(Routed::Local { adopt: None }),
-        Some(Some(ancestor)) => return to_ancestor(conn, obs, profile, ancestor, member, src, CHANGE).await,
+        Some(Some(ancestor)) => return to_ancestor(conn, obs, profile, ancestor, member, src, CHANGE, checks).await,
         None => {}
     }
     let code = obs.tagged.clone().unwrap_or_default();
@@ -925,7 +962,9 @@ pub async fn route(
         .await?;
     let targets = tagged_targets(&mut *conn, obs.household, &code).await?;
     match targets.as_slice() {
-        [one] => to_ancestor(conn, obs, profile, *one, member, src, LINK).await,
+        [one] => to_ancestor(conn, obs, profile, *one, member, src, LINK, checks).await,
+        // a new shared relative is made only from a relative every check passed
+        [] if checks.iter().any(|c| !c.ok) => Ok(Routed::Local { adopt: None }),
         [] => create(conn, obs, profile, src).await,
         many => {
             let generation = placement(&mut *conn, obs.document, profile, None).await?;
@@ -943,6 +982,7 @@ pub async fn route(
                 member,
                 src,
                 "several shared relatives carry this tag",
+                checks,
             )
             .await?;
             Ok(Routed::Queued(item))
@@ -966,6 +1006,7 @@ async fn prior_target(conn: &mut PgConnection, obs: &Observation, profile: Uuid)
     .await?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn to_ancestor(
     conn: &mut PgConnection,
     obs: &Observation,
@@ -974,6 +1015,7 @@ async fn to_ancestor(
     member: &MemberIn,
     src: &SrcIn,
     kind: &str,
+    checks: &[Check],
 ) -> Result<Routed> {
     let generation = placement(&mut *conn, obs.document, profile, None).await?;
     if decided(&mut *conn, obs.id, generation).await? {
@@ -997,7 +1039,8 @@ async fn to_ancestor(
             .get(&ancestor)
             .is_some_and(|(r, _)| agrees(r, obs)),
     };
-    if !unlinked && fits && passes(&mut *conn, ancestor, obs, profile).await? {
+    let checked = checks.iter().all(|c| c.ok);
+    if !unlinked && checked && fits && passes(&mut *conn, ancestor, obs, profile).await? {
         let src_id = file_src(&mut *conn, src, profile).await?;
         publish(
             &mut *conn, obs, profile, generation, ancestor, &src_id, None, None, "import",
@@ -1010,6 +1053,8 @@ async fn to_ancestor(
     }
     let reason = if unlinked {
         "the profile unlinked this shared relative"
+    } else if !checked {
+        "an import check failed"
     } else if kind == CHANGE {
         "a new version of a shared relative"
     } else {
@@ -1026,6 +1071,7 @@ async fn to_ancestor(
         member,
         src,
         reason,
+        checks,
     )
     .await?;
     Ok(Routed::Queued(item))
@@ -1096,7 +1142,7 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
         // a person placed this file on the profile, which stands in for the identity check of the
         // relatives of the Patient the file is about, and of no other Patient's (#328 review round 14)
         let vouched = obs.placement_vouches(true);
-        let routed = route(&mut *conn, &obs, profile, &member, &src, false, vouched).await?;
+        let routed = route(&mut *conn, &obs, profile, &member, &src, false, vouched, &[]).await?;
         let binding = open_binding(&mut *conn, profile, &obs.support).await?;
         // No job reads the file again: every outcome is settled here (#305 review round 2,
         // finding 7). A stream the new profile keeps local adds the relative there, as a file of
@@ -1146,6 +1192,7 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
                         &member,
                         &src,
                         "the file moved here from another profile",
+                        &[],
                     )
                     .await?;
                     out.push(Routed::Queued(item));
@@ -1252,7 +1299,7 @@ pub async fn copy_document(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Res
         // a person placed this file on the profile, which stands in for the identity check of the
         // relatives of the Patient the file is about only ([`Observation::placement_vouches`])
         let vouched = obs.placement_vouches(true);
-        out.push(route(&mut *conn, &obs, profile, &member, &src, false, vouched).await?);
+        out.push(route(&mut *conn, &obs, profile, &member, &src, false, vouched, &[]).await?);
     }
     Ok(out)
 }
@@ -1462,6 +1509,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
         if let Some((before, after)) = restoration(&mut *conn, &ctx, ancestor).await? {
             let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
             let drops = adoption_drops(&mut *conn, item, ctx.profile, end.0).await?;
+            let shown = drops_shown(&mut *conn, &ctx.viewer, drops.as_deref()).await?;
             return Ok(with_drops(
                 json!({
                     "ancestor_id": ancestor,
@@ -1473,13 +1521,14 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
                     "fields": [],
                     "candidates": candidates,
                 }),
-                drops,
+                shown,
             ));
         }
         return Ok(unavailable);
     };
     let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
     let drops = adoption_drops(&mut *conn, item, ctx.profile, end.0).await?;
+    let shown = drops_shown(&mut *conn, &ctx.viewer, drops.as_deref()).await?;
     let fields: Vec<Value> = offered(&before, &after, &inputs_before, &inputs_after, &ctx.obs)
         .into_iter()
         .map(|unit| {
@@ -1503,12 +1552,12 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
             "fields": fields,
             "candidates": candidates,
         }),
-        drops,
+        shown,
     ))
 }
 
-/// An adoption's preview with the parent links its approval would drop ([`adoption_drops`]); any
-/// other item's as it is.
+/// An adoption's preview with the parent links its approval would drop that the reviewer sees
+/// ([`drops_shown`]); any other item's as it is.
 fn with_drops(mut preview: Value, drops: Option<Vec<Value>>) -> Value {
     if let Some(drops) = drops {
         preview[DROPPED_EDGES] = Value::Array(drops);
@@ -1947,6 +1996,8 @@ pub fn public_payload(kind: &str, payload: &mut Value) {
             "digest_seen",
             "ancestor_id",
             "fields",
+            // the approval's own answer lists the drops its approver sees ([`dropped_shown`])
+            DROPPED_EDGES,
         ] {
             p.shift_remove(key);
         }
@@ -2212,8 +2263,7 @@ pub async fn accept(
             allowed: Vec::new(),
         });
     }
-    let member_in: MemberIn = serde_json::from_value(item.payload.get("member").cloned().unwrap_or(Value::Null))
-        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let member_in = held_member(&item.payload)?;
     let src_in: SrcIn = serde_json::from_value(item.payload.get("src").cloned().unwrap_or(Value::Null))
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let seen = digest_sent(edits);
@@ -2425,6 +2475,8 @@ pub async fn accept(
             &ops,
         )
         .await?;
+        // a value the reviewer set can settle a conflict another item asks about, or raise one
+        flag_conflicts(&mut *conn, ctx.obs.household, &[target]).await?;
     }
     Ok(vec![member])
 }
@@ -2628,10 +2680,43 @@ async fn adoption_drops(
     let (Some(local), Some(endpoint)) = (local, endpoint) else {
         return Ok(Some(Vec::new()));
     };
-    let drops = super::edges_a_move_drops(&mut *conn, profile, local, endpoint).await?;
+    Ok(Some(
+        super::edges_a_move_drops(&mut *conn, profile, local, endpoint).await?,
+    ))
+}
+
+/// The ids of the parent links in an adoption's planned drops ([`adoption_drops`]), in plan order:
+/// every one, shown or not, so the digest covers the whole plan.
+fn drop_ids(drops: Option<&[FamilyEdge]>) -> Vec<Uuid> {
+    drops.unwrap_or_default().iter().map(|e| e.id).collect()
+}
+
+/// Of an adoption's dropped parent links, the ones the reviewer sees, as the pedigree shows a link:
+/// both of its members show to them ([`super::gate::hidden_among`] under their own grant), so a
+/// link to a relative they may not see names neither the link nor that relative (#328 review round
+/// 15). The one filter for every answer that lists drops: the preview and the approval's answer
+/// ([`dropped_shown`]). The cycle check and the digest keep the whole plan. None for an item that
+/// is not an adoption.
+async fn drops_shown(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    drops: Option<&[FamilyEdge]>,
+) -> Result<Option<Vec<Value>>> {
+    let Some(drops) = drops else {
+        return Ok(None);
+    };
+    let Some(own) = &viewer.own else {
+        return Ok(Some(Vec::new()));
+    };
+    let ends: Vec<Uuid> = drops
+        .iter()
+        .flat_map(|e| std::iter::once(e.from_member_id).chain(e.to_member_id))
+        .collect();
+    let hidden = super::gate::hidden_among(&mut *conn, own, &ends, false).await?;
     Ok(Some(
         drops
-            .into_iter()
+            .iter()
+            .filter(|e| !hidden.contains(&e.from_member_id) && e.to_member_id.is_none_or(|t| !hidden.contains(&t)))
             .map(|e| {
                 json!({
                     "id": e.id,
@@ -2644,14 +2729,35 @@ async fn adoption_drops(
     ))
 }
 
-/// The ids of the parent links in an adoption's planned drops ([`adoption_drops`]), in plan order.
-fn drop_ids(drops: Option<&[Value]>) -> Vec<Uuid> {
-    drops
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|e| e.get("id").and_then(Value::as_str))
-        .filter_map(|s| Uuid::parse_str(s).ok())
-        .collect()
+/// The ids of the parent links accepted adoption `item` dropped that `user` sees ([`drops_shown`]),
+/// for the approval's answer. Empty for any other item.
+pub async fn dropped_shown(conn: &mut PgConnection, item: &ReviewItem, user: Uuid) -> Result<Value> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select (jsonb_array_elements_text(payload->$2))::uuid from review_item where id = $1 and kind = $3",
+    )
+    .bind(item.id)
+    .bind(DROPPED_EDGES)
+    .bind(ADOPT)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut edges = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(edge) = super::get_edge(&mut *conn, id).await? {
+            edges.push(edge);
+        }
+    }
+    let Some(profile) = item.profile_id else {
+        return Ok(json!([]));
+    };
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(profile)
+        .fetch_one(&mut *conn)
+        .await?;
+    let viewer = Viewer::load(&mut *conn, user, household, Some(profile)).await?;
+    let shown = drops_shown(&mut *conn, &viewer, Some(&edges))
+        .await?
+        .unwrap_or_default();
+    Ok(Value::Array(shown.into_iter().map(|e| e["id"].clone()).collect()))
 }
 
 /// The observation a local relative from a file was read from, if the importer stored one.
@@ -2667,9 +2773,13 @@ pub async fn observation_of_member(conn: &mut PgConnection, member: Uuid) -> Res
     .await?)
 }
 
-/// After a file event, open a `family_conflict` item for each ancestor whose resolver reports a
-/// conflict nobody resolved, on each profile that shows the ancestor and has none open (section 6).
-/// Deciding one of them closes the others ([`DECIDED_ELSEWHERE`]).
+/// After a file event or an authored change, bring each ancestor's `family_conflict` items in line
+/// with its resolver: open one for an ancestor whose resolver reports a conflict nobody resolved, on
+/// each profile that shows the ancestor and has none open (section 6), and close the open ones of an
+/// ancestor whose resolver reports none ([`SETTLED`]: a correction in the family editor settled it).
+/// An item stays open while any field still needs a decision. Deciding one of them closes the
+/// others ([`DECIDED_ELSEWHERE`]). The one place an item's open state follows the resolver: every
+/// writer of a file event or an authored change calls it (#328 review round 15).
 pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_: &[Uuid]) -> Result<Vec<Uuid>> {
     let mut out = Vec::new();
     // an item whose profile stopped showing the relative closes first, so that profile is asked
@@ -2680,6 +2790,14 @@ pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_
     let resolved = shared::current(&mut *conn, ancestors_).await?;
     for (ancestor, (r, _)) in resolved {
         if r.conflicts.is_empty() {
+            sqlx::query(
+                "update review_item set status = 'rejected', decided_at = now(), decision_reason = $2
+                  where kind = 'family_conflict' and status = 'open' and payload->>'ancestor_id' = $1::text",
+            )
+            .bind(ancestor)
+            .bind(SETTLED)
+            .execute(&mut *conn)
+            .await?;
             continue;
         }
         // one item on every profile that shows the relative, so an editor who reads the files
@@ -2717,6 +2835,10 @@ pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_
     }
     Ok(out)
 }
+
+/// The reason a conflict item closes when its relative's files no longer disagree: a person settled
+/// the field outside the review queue, or the file behind one value left.
+pub const SETTLED: &str = "the files no longer disagree";
 
 /// The reason the other profiles' items about a conflict close when one of them is decided.
 pub const DECIDED_ELSEWHERE: &str = "decided through another profile";

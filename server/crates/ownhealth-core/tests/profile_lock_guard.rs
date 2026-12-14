@@ -196,9 +196,10 @@ fn normalize(literal: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The string a Rust (non-raw) literal holds. A line break stays one, since it ends a `--` comment; a
-/// line continuation or a tab becomes a space: it separates words, so it cannot join or split a lock
-/// clause out of sight.
+/// The string a Rust (non-raw) literal holds. A line break stays one, since it ends a `--` comment;
+/// a tab or a NUL becomes a space, as each separates words. A line continuation is removed with the
+/// next line's indent and leaves nothing, as Rust removes it: one that splits a word joins the word
+/// back (#328 review round 15).
 fn unescape(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
@@ -209,10 +210,8 @@ fn unescape(body: &str) -> String {
         }
         match chars.next() {
             Some('n' | 'r') => out.push('\n'),
-            Some('t' | '0' | '\n') => {
-                while chars.next_if(|c| c.is_whitespace()).is_some() {}
-                out.push(' ');
-            }
+            Some('t' | '0') => out.push(' '),
+            Some('\n') => while chars.next_if(|c| c.is_whitespace()).is_some() {},
             Some('x') => {
                 let hex: String = chars.by_ref().take(2).collect();
                 out.push(u8::from_str_radix(&hex, 16).map_or(' ', char::from));
@@ -640,6 +639,28 @@ fn a_lock_clause_beside_profile_anywhere_in_the_literal_fails() -> anyhow::Resul
     ];
     let found = scan.source_locks(&literals(&probes));
     assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
+    Ok(())
+}
+
+/// #328 review round 15: a line continuation leaves nothing, as Rust removes it with the next line's
+/// indent. One that splits the table name or the lock words is still the lock; one between words
+/// still separates them, through its indent.
+#[test]
+fn a_line_continuation_inside_a_word_still_reads_as_the_lock() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = "let _ = \"select id from pro\\\n            file where id = $1 for update\";\n\
+                  let _ = \"select id from profile where id = $1 for no key up\\\n   date\";\n\
+                  let _ = \"select id from profile where id = $1 for \\\n   share\";\n\
+                  let _ = \"select id from pro\\\n   file_key where id = $1 for update\";\n";
+    let found = scan.source_locks(source);
+    let lines: Vec<_> = found.iter().map(|(line, ..)| *line).collect();
+    assert_eq!(lines, [1, 3, 5], "{found:#?}");
+    // the control: the same literal with the table name on one line
+    assert_eq!(
+        scan.source_locks(&literals(&["select id from profile where id = $1 for update"]))
+            .len(),
+        1
+    );
     Ok(())
 }
 

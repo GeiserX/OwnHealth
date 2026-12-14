@@ -1087,6 +1087,319 @@ async fn a_conflict_asks_on_every_profile_that_shows_the_relative() -> R {
     Ok(())
 }
 
+/// A person who settles a conflict in the family editor closes the item that asked about it; the
+/// item stays open while another field still needs a decision (#328 review round 15).
+#[tokio::test]
+async fn a_correction_that_settles_a_conflict_closes_its_item() -> R {
+    let mut wrong = Vec::new();
+    for settles_all in [true, false] {
+        let env = Env::new().await?;
+        let mut tx = env.tx().await?;
+        let fam = own_family(&mut tx).await?;
+        let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+        let first = Rel {
+            notes: Some("Synthetic note A"),
+            ..TOMAS
+        };
+        upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[first]).await?;
+        let mut docs = Vec::new();
+        for (slug, patient, died, notes) in [
+            ("lucia", "synthetic-lucia", "1950", "Synthetic note B"),
+            ("alex", "synthetic-alex-b", "1949", "Synthetic note C"),
+        ] {
+            let rel = Rel {
+                died,
+                notes: Some(notes),
+                ..TOMAS
+            };
+            let (doc, _) = upload(&mut tx, &env, &fam, slug, Some(patient), &[rel]).await?;
+            let item = one_item(&mut tx, doc, intake::LINK).await?;
+            approve(
+                &mut tx,
+                &item,
+                user,
+                json!({"choices": {"death": "take", "notes": "take"}}),
+            )
+            .await?;
+            docs.push(doc);
+        }
+        // the file that decided leaves: death and notes disagree and nobody chose
+        retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
+        let id: Uuid = sqlx::query_scalar(
+            "select id from review_item where kind = 'family_conflict' and status = 'open' and profile_id = $1",
+        )
+        .bind(alex)
+        .fetch_one(&mut *tx)
+        .await?;
+        let item = review::get_item(&mut tx, id).await?.expect("conflict");
+        let preview = intake::preview_conflict(&mut tx, &item, user).await?;
+        let mut fields: Vec<&str> = preview["conflicts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["field"].as_str())
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            ["death", "notes"],
+            "positive control: two fields disagree: {preview}"
+        );
+
+        // the editor settles the death date (and, in one case, the notes) in the family editor
+        let current = the_shared(&mut tx, alex).await?;
+        let mut edit = family::MemberIn::new(alex, "GGRFTH");
+        edit.display_name = current.display_name.clone();
+        edit.deceased = true;
+        edit.death_date = Some("1951".into());
+        if settles_all {
+            edit.notes = Some("Synthetic note A".into());
+        }
+        ancestors::correct(&mut tx, &current, &edit, user).await?;
+        let (status, reason): (String, Option<String>) =
+            sqlx::query_as("select status, decision_reason from review_item where id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let want = if settles_all {
+            ("rejected", Some(intake::SETTLED))
+        } else {
+            ("open", None)
+        };
+        if (status.as_str(), reason.as_deref()) != want {
+            wrong.push(format!(
+                "settles all {settles_all}: the item is {status} ({reason:?}), want {want:?}"
+            ));
+        }
+        let open: Vec<Uuid> = sqlx::query_scalar(
+            "select id from review_item where kind = 'family_conflict' and status = 'open' and profile_id = $1",
+        )
+        .bind(alex)
+        .fetch_all(&mut *tx)
+        .await?;
+        let want_open = if settles_all { Vec::new() } else { vec![id] };
+        if open != want_open {
+            wrong.push(format!(
+                "settles all {settles_all}: open conflict items {open:?}, want {want_open:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// An adoption's dropped parent links follow the pedigree's visibility (#328 review round 15): a
+/// reviewer who may not see a relative at either end of a dropped link is not told of that link, in
+/// the preview or the approval's answer, while the digest still covers the whole plan, so both
+/// reviewers' previews approve the same plan. The owner sees the link in both.
+#[tokio::test]
+async fn an_adoption_lists_only_the_dropped_links_the_reviewer_sees() -> R {
+    use ownhealth_core::access::set_grant;
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, owner, sam) = (fam.profile("alex"), fam.user("alex"), fam.user("sam"));
+    // Sam reads Alex's records as a caregiver: no read:sensitive
+    set_grant(&mut tx, sam, alex, "caregiver", None, Some(owner), None).await?;
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let endpoint = the_shared(&mut tx, alex).await?.id;
+    let plain = Rel { tag: None, ..TOMAS };
+    let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex-b"), &[plain]).await?;
+    let adopt = one_item(&mut tx, doc, intake::ADOPT).await?;
+    let local: Uuid = adopt.payload["member_id"]
+        .as_str()
+        .expect("the local relative")
+        .parse()?;
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(owner))
+    });
+    // a sensitive grandfather between the endpoint and the local relative
+    let mut hidden = family::MemberIn::new(alex, "PGRFTH");
+    hidden.sensitivity = vec!["mental_health".into()];
+    let middle = family::add(&mut tx, &hidden, &src, "person", None, None).await?.id;
+    let edge = |from: Uuid, to: Uuid| family::EdgeIn {
+        profile_id: alex,
+        from_member_id: from,
+        to_member_id: Some(to),
+        relationship: "parent_of".into(),
+    };
+    family::add_edge(&mut tx, &edge(endpoint, middle), &src, "person", None).await?;
+    let closing = family::add_edge(&mut tx, &edge(middle, local), &src, "person", None)
+        .await?
+        .id;
+    let ids = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.get("id").and_then(Value::as_str).or_else(|| e.as_str()))
+            .map(str::to_string)
+            .collect()
+    };
+    let by_owner = intake::preview(&mut tx, &adopt, owner, None).await?;
+    let by_sam = intake::preview(&mut tx, &adopt, sam, None).await?;
+    assert!(
+        by_sam["digest"].is_string(),
+        "positive control: Sam previews the adoption: {by_sam}"
+    );
+    let mut wrong = Vec::new();
+    if ids(&by_owner[intake::DROPPED_EDGES]) != [closing.to_string()] {
+        wrong.push(format!("the owner's preview: {by_owner}"));
+    }
+    if !ids(&by_sam[intake::DROPPED_EDGES]).is_empty() {
+        wrong.push(format!(
+            "Sam's preview names a link to a relative Sam may not see: {by_sam}"
+        ));
+    }
+    if by_owner["digest"] != by_sam["digest"] {
+        wrong.push("the digest does not cover the whole plan".into());
+    }
+    approve(&mut tx, &adopt, owner, json!({})).await?;
+    let kept = review::get_item(&mut tx, adopt.id).await?.expect("the item");
+    if ids(&intake::dropped_shown(&mut tx, &kept, owner).await?) != [closing.to_string()] {
+        wrong.push("the owner's approval answer lost the link".into());
+    }
+    if !ids(&intake::dropped_shown(&mut tx, &kept, sam).await?).is_empty() {
+        wrong.push("an approval answer names a link to a relative its reader may not see".into());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Keeping a relative from a file on the profile checks it under the importer's rules, as an ordinary
+/// held FHIR relative is (#328 review round 15): a new version of a bound stream whose age at death
+/// the years since its birth rule out, which the import keeps under 1.0.4's checks, is kept on the
+/// profile with that age.
+#[tokio::test]
+async fn keeping_a_relative_on_the_profile_checks_it_as_the_import_did() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    let v1 = Rel {
+        version: Some("1"),
+        ..TOMAS
+    };
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v1]).await?;
+    let v2 = Rel {
+        version: Some("2"),
+        ..TOMAS
+    };
+    let mut file = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[v2]).await?;
+    let relative = &mut file["entry"][1]["resource"];
+    relative
+        .as_object_mut()
+        .expect("an object")
+        .shift_remove("deceasedDate");
+    relative["bornDate"] = json!("2000");
+    relative["deceasedAge"] = json!({"value": 80, "unit": "a", "system": "http://unitsofmeasure.org", "code": "a"});
+    let (doc, _) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
+    let item = one_item(&mut tx, doc, intake::CHANGE).await?;
+    assert_eq!(
+        item.payload[intake::FILE_RULES]["queued_before_dates"],
+        json!(true),
+        "the item keeps the importer's rule: {}",
+        item.payload
+    );
+    let keep = intake::preview(&mut tx, &item, user, None).await?["keep_digest"].clone();
+    review::accept(
+        &mut tx,
+        item.id,
+        user,
+        Some(&json!({"keep_local": true, "digest_seen": keep})),
+    )
+    .await?;
+    let kept: Vec<Member> = family::list(&mut tx, alex, true)
+        .await?
+        .into_iter()
+        .filter(|m| m.ancestor_id.is_none())
+        .collect();
+    let [kept] = kept.as_slice() else {
+        anyhow::bail!("expected one relative kept on the profile, got {kept:?}");
+    };
+    assert_eq!((kept.born_year, kept.death_age), (Some(2000), Some(80)));
+    // the rule is the importer's only: a relative a person types with the same ages is refused
+    let mut typed = family::MemberIn::new(alex, "GGRFTH");
+    typed.deceased = true;
+    typed.born_year = Some(2000);
+    typed.death_age = Some(80);
+    assert!(
+        typed.normalized().is_err(),
+        "a typed relative keeps the full date check"
+    );
+    Ok(())
+}
+
+/// A tagged relative with a failed import check never reaches shared history without a person (#328
+/// review round 15): a relative who died at 70 with a condition that began at 80 loses that age at
+/// onset and the check fails. With no shared relative of its tag, it waits in review on the local
+/// path with the check; with one whose facts it matches, it waits as a link item that names the
+/// check, instead of publishing. A relative whose checks pass publishes (the control).
+#[tokio::test]
+async fn a_tagged_relative_with_a_failed_check_waits_for_review() -> R {
+    let onset = |file: &mut Value, age: i64| {
+        let relative = &mut file["entry"][1]["resource"];
+        relative["bornDate"] = json!("1881");
+        relative["condition"] = json!([{"code": {"text": "Synthetic condition"},
+            "onsetAge": {"value": age, "unit": "a", "system": "http://unitsofmeasure.org", "code": "a"}}]);
+    };
+    let failed = |payload: &Value| {
+        payload["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["name"] == json!("conditions.onset_age") && c["ok"] == json!(false))
+    };
+    let mut wrong = Vec::new();
+    for (known, age) in [(false, 80), (true, 80), (false, 60)] {
+        let env = Env::new().await?;
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        if known {
+            // a valid file makes the shared relative: the same condition, with no age at onset
+            let mut first = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+            onset(&mut first, 0);
+            first["entry"][1]["resource"]["condition"][0]
+                .as_object_mut()
+                .expect("an object")
+                .shift_remove("onsetAge");
+            let (_, summary) = upload_file(&mut tx, &env, &fam, "alex", first).await?;
+            assert_eq!(summary.accepted, 1, "positive control: {summary:?}");
+        }
+        let ancestors_before = count(&mut tx, "select count(*) from family_ancestor").await?;
+        let mut file = bundle(&mut tx, &fam, "alex", Some("synthetic-alex-b"), &[TOMAS]).await?;
+        onset(&mut file, age);
+        let (doc, summary) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
+        let ancestors_after = count(&mut tx, "select count(*) from family_ancestor").await?;
+        let items = open_items(&mut tx, doc).await?;
+        let case = format!("known tag {known}, onset {age}");
+        if age == 60 {
+            if (summary.accepted, summary.queued) != (1, 0) {
+                wrong.push(format!(
+                    "{case}: the valid relative did not publish: {summary:?} {items:?}"
+                ));
+            }
+            continue;
+        }
+        if (summary.accepted, summary.queued) != (0, 1) {
+            wrong.push(format!("{case}: published without review: {summary:?}"));
+        }
+        if ancestors_after != ancestors_before {
+            wrong.push(format!("{case}: a shared relative was made"));
+        }
+        let want = if known { intake::LINK } else { "fhir_unmapped" };
+        match items.as_slice() {
+            [item] if item.kind == want && failed(&item.payload) => {}
+            other => wrong.push(format!(
+                "{case}: want one {want} item with the failed check, got {other:?}"
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
 /// Round 5 of the #305 review, finding 1: a conflict item opens only while its own profile shows the
 /// relative. After Alex unlinks Tomás, the item asked on Alex's profile neither opens, previews nor
 /// accepts for a reader who still sees him through Lucía's, and it closes; Lucía's item stays.
