@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::text::{is_literal_result, looks_like_range, py_repr};
 use crate::{
     DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, derive_measurement,
-    parse_range, parse_value, pick_range, tables,
+    parse_range, parse_value, pick_range, printed_language, tables,
 };
 
 const LANE: &str = "lane A (ownhealth-normalize)";
@@ -89,15 +89,7 @@ pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) 
             .flatten(),
         None => None,
     };
-    Ok(
-        match doc_lang
-            .as_deref()
-            .and_then(|l| tables::LANGS.iter().copied().find(|known| *known == l))
-        {
-            Some(known) => known,
-            _ => "en",
-        },
-    )
+    Ok(printed_language(doc_lang.as_deref(), "en").locale)
 }
 
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
@@ -164,10 +156,11 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    // a correction reads the stored range in the language it was printed in, as rederive does; the
-    // corrector's language applies to the value they typed, not to the report's range
-    let range_lang = match previous {
-        Some(old) => range_language(&mut *conn, old.document_id).await?,
+    // Even a replacement range is copied from the report. Only an unchanged range reuses
+    // stored bounds. Without a report, use the entry language.
+    let kept_range = previous.filter(|old| old.printed_ref_range.as_deref().filter(|r| !r.is_empty()) == printed_range);
+    let range_lang = match previous.and_then(|old| old.document_id) {
+        Some(id) => range_language(&mut *conn, Some(id)).await?,
         None => row.lang,
     };
     let ranges = match printed_range {
@@ -210,7 +203,7 @@ async fn normalize_with_previous(
     }
 
     let literal_result = pdf && is_literal_result(row.printed_value);
-    if let Some(old) = previous {
+    if let Some(old) = kept_range {
         range = judging_range(old, range, range_lang, row.printed_unit)?;
     } else if pdf
         && pv.value.is_none()
@@ -293,17 +286,17 @@ async fn normalize_with_previous(
         value_text,
         value_code: pv.text_code.clone(),
         method: derived.method,
-        // a correction keeps the bounds the row stored, as rederive does: the range picked again only
-        // judges the value, it never adds numeric bounds the row did not have
-        ref_low: match previous {
+        // a correction that keeps the range keeps the bounds the row stored, as rederive does: the range
+        // picked again only judges the value, it never adds numeric bounds the row did not have
+        ref_low: match kept_range {
             Some(old) => old.ref_low,
             None => range.as_ref().and_then(|r| r.low),
         },
-        ref_high: match previous {
+        ref_high: match kept_range {
             Some(old) => old.ref_high,
             None => range.as_ref().and_then(|r| r.high),
         },
-        ref_applies: match previous {
+        ref_applies: match kept_range {
             Some(old) if old.ref_low.is_some() || old.ref_high.is_some() => old.ref_applies.clone(),
             // a range without stored bounds was picked again for this date: keep what it applies to
             Some(_) => range
@@ -692,10 +685,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
     for row in rows {
         let r = &row.o;
-        let lang = match row.doc_lang.as_deref() {
-            Some(l) if tables::LANGS.contains(&l) => l,
-            _ => "en",
-        };
+        let lang = printed_language(row.doc_lang.as_deref(), "en").locale;
         let sex = row.sex_at_birth.as_deref();
         let age_then = age_at(row.birth_date, r.local_date());
         let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
