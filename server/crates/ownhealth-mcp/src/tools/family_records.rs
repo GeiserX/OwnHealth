@@ -204,12 +204,18 @@ async fn load_member_candidates_once(
     Ok(visible)
 }
 
+/// The edges of `perm`'s profile at `cutoff` between relatives the read shows (`visible`, each with
+/// its shared ancestor). An edge that a later relink moved off an older version of a shared link
+/// keeps its place: its endpoint reads as the link the read shows for the same ancestor, the stable
+/// identity of a shared relative on a profile, so a resumed cursor never loses it (#328 review round
+/// 14). An endpoint the read does not show, and no link stands for, drops the edge.
 async fn load_edge_candidates(
     conn: &mut PgConnection,
-    profile_id: Uuid,
+    perm: &Permission,
     cutoff: DateTime<Utc>,
-    visible_member_ids: &BTreeSet<Uuid>,
+    visible: &BTreeMap<Uuid, Option<Uuid>>,
 ) -> ownhealth_core::Result<Vec<FamilyEdge>> {
+    let profile_id = perm.profile.id;
     let rows: Vec<FamilyEdge> = sqlx::query_as(
         "select id, profile_id, from_member_id, to_member_id, relationship, src_id, status, \
          status_reason, supersedes, accepted_by, recorded_at \
@@ -220,15 +226,47 @@ async fn load_edge_candidates(
     )
     .bind(profile_id)
     .bind(cutoff)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .filter(|e| {
-            visible_member_ids.contains(&e.from_member_id)
-                && e.to_member_id.is_none_or(|t| visible_member_ids.contains(&t))
-        })
-        .collect())
+    let links: HashMap<Uuid, Uuid> = visible
+        .iter()
+        .filter_map(|(member, ancestor)| ancestor.map(|a| (a, *member)))
+        .collect();
+    let mut standing_for: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for mut edge in rows {
+        let mut ends = vec![edge.from_member_id];
+        ends.extend(edge.to_member_id);
+        let mut shown = Vec::with_capacity(ends.len());
+        for id in ends {
+            if visible.contains_key(&id) {
+                shown.push(Some(id));
+                continue;
+            }
+            let link = match standing_for.get(&id) {
+                Some(link) => *link,
+                None => {
+                    let link = match relatives::ancestor_of(&mut *conn, perm, id).await? {
+                        Some(ancestor) => links.get(&ancestor).copied(),
+                        None => None,
+                    };
+                    standing_for.insert(id, link);
+                    link
+                }
+            };
+            shown.push(link);
+        }
+        let Some(from) = shown[0] else { continue };
+        let to = match (edge.to_member_id, shown.get(1)) {
+            (None, _) => None,
+            (Some(_), Some(Some(to))) => Some(*to),
+            (Some(_), _) => continue,
+        };
+        edge.from_member_id = from;
+        edge.to_member_id = to;
+        out.push(edge);
+    }
+    Ok(out)
 }
 
 async fn readable_linked_handles(
@@ -560,20 +598,19 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         None => 4,
     };
     let perm = call.perm()?.clone();
-    let profile_id = perm.profile.id;
     let secret = call.rt.settings.secret_key.clone();
 
     let shared_at = shared_cutoff(call);
     let candidates = load_member_candidates(&mut *call.conn, &perm, cutoff, shared_at).await?;
     let (rows, member_withheld) = gate_member_rows(call, candidates).await?;
-    let visible_ids: BTreeSet<Uuid> = rows.iter().map(|r| r.member.id).collect();
+    let visible_ids: BTreeMap<Uuid, Option<Uuid>> = rows.iter().map(|r| (r.member.id, r.member.ancestor_id)).collect();
     let linked_handles =
         readable_linked_handles(&mut *call.conn, call.principal, &secret, perm.profile.household_id).await?;
 
     let (edges, edge_withheld, placements) = if view == "patterns" {
         (Vec::new(), Withheld::default(), BTreeMap::new())
     } else {
-        let candidates = load_edge_candidates(&mut *call.conn, profile_id, cutoff, &visible_ids).await?;
+        let candidates = load_edge_candidates(&mut *call.conn, &perm, cutoff, &visible_ids).await?;
         let (edges, withheld) = gate_family_rows(call, candidates, |edge| (&edge.src_id, None)).await?;
         let members: Vec<Member> = rows.iter().map(|r| r.member.clone()).collect();
         let placements = family::derive_placements(&members, &edges, family::catalog()?);
@@ -750,7 +787,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 .iter()
                 .filter_map(|row| Some((row.member.id, row.member.citation()?)))
                 .collect();
-            let visible_members: Vec<Uuid> = visible_ids.into_iter().collect();
+            let visible_members: Vec<Uuid> = visible_ids.into_keys().collect();
             for (member_id, hint) in
                 ownhealth_rules::family::hints_at(&mut *call.conn, call.principal, &perm, cutoff, &visible_members)
                     .await?

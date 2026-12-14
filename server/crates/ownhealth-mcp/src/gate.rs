@@ -267,6 +267,7 @@ pub(crate) async fn hidden_reasons_for(
     .fetch_all(&mut *conn)
     .await?;
     for (sid, profile_id, sensitivity) in rows {
+        // gate: labels of a care directive or cycle entry, never a relative's
         if profile_id != pid {
             hide(&mut out, &sid, Why::Foreign);
         } else if !perm.has("read:records") {
@@ -287,6 +288,7 @@ pub(crate) async fn hidden_reasons_for(
         }
         let scope = obs_category_scope(Some(&category));
         need(&mut out, &sid, scope);
+        // gate: labels of an observation, never a relative's
         if !sensitivity.is_empty() && !perm.may_read_sensitive(scope) {
             hide(&mut out, &sid, Why::Sensitive);
         }
@@ -310,6 +312,7 @@ pub(crate) async fn hidden_reasons_for(
                 hide(&mut out, &sid, Why::Foreign);
             }
             need(&mut out, &sid, "read:records");
+            // gate: labels of a clinical record, never a relative's
             if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
                 hide(&mut out, &sid, Why::Sensitive);
             }
@@ -331,6 +334,7 @@ pub(crate) async fn hidden_reasons_for(
         if profile_id != pid {
             hide(&mut out, &sid, Why::Foreign);
         } else if ownhealth_core::notes::read_scope(&kind) == "read:records" {
+            // gate: labels of a note, never a relative's
             if !perm.has("read:records") {
                 hide(&mut out, &sid, Why::PrivateRecordScope);
             } else if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
@@ -338,6 +342,7 @@ pub(crate) async fn hidden_reasons_for(
             }
         } else {
             need(&mut out, &sid, "read:summary");
+            // gate: labels of a note, never a relative's
             if !sensitivity.is_empty() && !perm.may_read_sensitive("read:summary") {
                 hide(&mut out, &sid, Why::Sensitive);
             }
@@ -383,14 +388,19 @@ pub(crate) async fn hidden_reasons_for(
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
-    let edges: Vec<(String, Uuid, bool, bool)> = sqlx::query_as(
+    // an edge's endpoint reads as the family read shows it: an older version of a shared link stays
+    // available while its profile has a visible link to the same ancestor, so an edge a relink moved
+    // keeps its source on a resumed page (#328 review round 14)
+    let edges: Vec<(String, Uuid, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
         "select e.src_id, e.profile_id, f.sensitive or coalesce(t.sensitive, false),
-             f.unavailable or coalesce(t.unavailable, false)
+             (f.unavailable and not {from_visible}) or coalesce(t.unavailable and not {to_visible}, false)
          from family_edge e
          join family_member_access f on f.id = e.from_member_id
          left join family_member_access t on t.id = e.to_member_id
          where e.src_id = any($1)",
-    )
+        from_visible = ownhealth_core::family::shared::endpoint_visible_of("f.id"),
+        to_visible = ownhealth_core::family::shared::endpoint_visible_of("t.id"),
+    )))
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
@@ -642,6 +652,7 @@ pub async fn page_refusal(
         if !perm.scopes.contains(scope) {
             reasons.push(Why::Scope(scope_label(scope)));
         }
+        // gate: labels of a queued observation, never a relative's
         if obs.get("sensitivity").is_some_and(crate::envelope::truthy) && !perm.may_read_sensitive(scope) {
             reasons.push(Why::Sensitive);
         }

@@ -552,6 +552,21 @@ pub async fn link_visible(conn: &mut PgConnection, member: Uuid) -> Result<bool>
     )
 }
 
+/// Whether shared relative `m` (a `family_member` row aliased `m`) reads as available: its profile
+/// has a visible link to its ancestor, and a current row is that link itself. An older version reads
+/// through its visible successor. The one rule for the direct family read ([`endpoint_access`]) and a
+/// note's links ([`super::gate::linked`]), and a pedigree edge's source ([`endpoint_visible_of`]).
+pub(crate) const ENDPOINT_VISIBLE: &str = "exists (select 1 from family_link_visible v \
+     where v.profile_id = m.profile_id and v.ancestor_id = m.ancestor_id \
+       and (m.status <> 'current' or v.member_id = m.id))";
+
+/// [`ENDPOINT_VISIBLE`] for the relative whose id is the SQL expression `member` (`f.id`), for a
+/// query outside the family module: an older version of a shared link reads as available while its
+/// profile has a visible link to the same ancestor (#328 review round 14).
+pub fn endpoint_visible_of(member: &str) -> String {
+    format!("exists (select 1 from family_member m where m.id = {member} and {ENDPOINT_VISIBLE})")
+}
+
 /// Whether shared row `member` shows on its profile now, and whether its ancestor is sensitive now,
 /// read in one statement so both come from one snapshot (#305 review round 2, finding 10). A current
 /// row needs its own visible link; an older version of a link (superseded, say) needs a visible
@@ -573,21 +588,18 @@ pub async fn endpoint_access_many(
     if members.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
-        "select m.id,
-                exists (select 1 from family_link_visible v
-                        where v.profile_id = m.profile_id and v.ancestor_id = m.ancestor_id
-                          and (m.status <> 'current' or v.member_id = m.id)),
-                coalesce(s.sensitive, true)
+    let sql = format!(
+        "select m.id, {ENDPOINT_VISIBLE}, coalesce(s.sensitive, true)
          from family_member m
          join profile p on p.id = m.profile_id
          left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
          left join family_ancestor_sensitive s on s.ancestor_id = a.id
-         where m.id = any($1) and m.ancestor_id is not null",
-    )
-    .bind(members)
-    .fetch_all(conn)
-    .await?;
+         where m.id = any($1) and m.ancestor_id is not null"
+    );
+    let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(members)
+        .fetch_all(conn)
+        .await?;
     Ok(rows.into_iter().map(|(id, v, s)| (id, (v, s))).collect())
 }
 

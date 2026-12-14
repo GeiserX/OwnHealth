@@ -2785,6 +2785,7 @@ export const de: Table = {
 	i2_fs_unnamed: "ein Angehöriger, den du nicht öffnen kannst",
 	i2_fs_unavailable: "Einige Dateien zu diesem Angehörigen darfst du nicht öffnen, daher werden die Werte nicht angezeigt.",
 	i2_fs_relinks: "Dieses Profil hat die Verknüpfung mit diesem Angehörigen aufgehoben. Mit der Freigabe wird sie wiederhergestellt.",
+	i2_fs_drops_links: "Mit der Freigabe werden einige Elternverknüpfungen aus dem Stammbaum dieses Profils entfernt, weil sie jemanden zu seinem eigenen Vorfahren machen würden.",
 	i2_fs_restores: "Diese Datei bringt einen Angehörigen zurück, den gerade niemand hat. Seine gespeicherten Angaben erscheinen, sobald die Verknüpfung zurück ist.",
 	i2_fs_no_fields: "Am geteilten Angehörigen ändert sich nichts.",
 	i2_fs_age: "{n} Jahre",

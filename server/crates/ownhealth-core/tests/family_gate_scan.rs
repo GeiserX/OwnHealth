@@ -319,10 +319,22 @@ fn after_group(seq: &[(Flat, usize)], i: usize) -> usize {
     seq.len()
 }
 
-/// The label checks in `seq`, as (index of the check's first token, whether it is a `member`'s):
-/// `sensitivity` or `sensitivity(...)` then `.is_empty()` or `.len()`; `get("sensitivity")`;
-/// `["sensitivity"]`.
-fn label_checks_in(seq: &[(Flat, usize)]) -> Vec<(usize, bool)> {
+/// The label checks in `seq`, as (index of the check's first token, whether it is a `member`'s, the
+/// value whose labels it reads): `sensitivity` or `sensitivity(...)` then `.is_empty()` or `.len()`;
+/// `get("sensitivity")`; `["sensitivity"]`. The value is the name before the `.` or the `[`, or the
+/// first name inside `sensitivity(...)`; None when no name stands there.
+fn label_checks_in(seq: &[(Flat, usize)]) -> Vec<(usize, bool, Option<String>)> {
+    let name_at = |k: usize| match seq.get(k) {
+        Some((Flat::Ident(n), _)) => Some(n.clone()),
+        _ => None,
+    };
+    let before_dot = |i: usize| {
+        if i >= 2 && punct(seq.get(i - 1), '.') {
+            name_at(i - 2)
+        } else {
+            None
+        }
+    };
     let mut found = Vec::new();
     for i in 0..seq.len() {
         if ident(seq.get(i), &["sensitivity"]) {
@@ -336,7 +348,12 @@ fn label_checks_in(seq: &[(Flat, usize)]) -> Vec<(usize, bool)> {
                 && matches!(seq.get(k + 3), Some((Flat::Close(Delimiter::Parenthesis), _)))
             {
                 let member = i >= 2 && punct(seq.get(i - 1), '.') && ident(seq.get(i - 2), &["member"]);
-                found.push((if member { i - 2 } else { i }, member));
+                let value = if k > i + 1 {
+                    (i + 2..k).find_map(name_at)
+                } else {
+                    before_dot(i)
+                };
+                found.push((if member { i - 2 } else { i }, member, value));
             }
         }
         if ident(seq.get(i), &["get"])
@@ -344,16 +361,42 @@ fn label_checks_in(seq: &[(Flat, usize)]) -> Vec<(usize, bool)> {
             && lit_is(seq.get(i + 2), "sensitivity")
             && matches!(seq.get(i + 3), Some((Flat::Close(Delimiter::Parenthesis), _)))
         {
-            found.push((i, false));
+            found.push((i, false, before_dot(i)));
         }
         if matches!(seq.get(i), Some((Flat::Open(Delimiter::Bracket), _)))
             && lit_is(seq.get(i + 1), "sensitivity")
             && matches!(seq.get(i + 2), Some((Flat::Close(Delimiter::Bracket), _)))
         {
-            found.push((i, false));
+            found.push((i, false, i.checked_sub(1).and_then(name_at)));
         }
     }
     found
+}
+
+/// Whether `seq` checks the restriction of `value`, the value a label check reads (#328 review round
+/// 14: another value's restriction says nothing about this one): `value.restricted`,
+/// `value.is_sensitive()`, `value.get("restricted")`, `value["restricted"]`, or a rule given `value`
+/// (`is_sensitive(value)`, `held_sensitive(value)`, `restricted(value)`). A check whose value has no
+/// name falls back to [`names_restriction`].
+fn restricts(seq: &[(Flat, usize)], value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return names_restriction(seq);
+    };
+    let is_value = |k: usize| ident(seq.get(k), &[value]);
+    (0..seq.len()).any(|k| {
+        let own = is_value(k)
+            && ((punct(seq.get(k + 1), '.') && ident(seq.get(k + 2), RESTRICTION))
+                || (punct(seq.get(k + 1), '.')
+                    && ident(seq.get(k + 2), &["get"])
+                    && matches!(seq.get(k + 3), Some((Flat::Open(Delimiter::Parenthesis), _)))
+                    && lit_is(seq.get(k + 4), "restricted"))
+                || (matches!(seq.get(k + 1), Some((Flat::Open(Delimiter::Bracket), _)))
+                    && lit_is(seq.get(k + 2), "restricted")));
+        let given = ident(seq.get(k), RESTRICTION)
+            && matches!(seq.get(k + 1), Some((Flat::Open(Delimiter::Parenthesis), _)))
+            && (k + 2..after_group(seq, k + 1)).any(is_value);
+        own || given
+    })
 }
 
 /// Whether `seq` names the restriction: an identifier, or a string such as a `"restricted"` key.
@@ -390,9 +433,9 @@ fn label_checks(scope: &[Node], out: &mut Vec<(usize, bool, usize)>) {
         start = end;
         let mut seq = Vec::new();
         flatten(statement, false, &mut seq);
-        if !names_restriction(&seq) {
-            let first = statement.first().map_or(0, Node::line);
-            for (at, member) in label_checks_in(&seq) {
+        let first = statement.first().map_or(0, Node::line);
+        for (at, member, value) in label_checks_in(&seq) {
+            if !restricts(&seq, value.as_deref()) {
                 out.push((seq[at].1, member, first));
             }
         }
@@ -434,6 +477,70 @@ fn ungated_calls(nodes: &[Node]) -> Vec<usize> {
         }
     }
     found
+}
+
+/// The `use` items in `nodes`, at any depth, that bring one of [`UNGATED`]'s reads into scope by its
+/// own name (#328 review round 14): `use ownhealth_core::family::get as get_relative;` makes
+/// `get_relative(...)` the read [`ungated_calls`] looks for as `family::get(...)`, and a glob
+/// (`family::*`) brings in every read of the module. As (line, the imported path).
+fn ungated_imports(nodes: &[Node]) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if n.is_ident("use") {
+            let end = nodes[i..]
+                .iter()
+                .position(|n| n.is_punct(';'))
+                .map_or(nodes.len(), |p| i + p);
+            let mut leaves = Vec::new();
+            use_leaves(&nodes[i + 1..end], &[], &mut leaves);
+            for (path, line) in leaves {
+                let glob = path.last().is_some_and(|l| l == "*");
+                let hit = UNGATED.iter().any(|read| {
+                    let read: Vec<String> = read.iter().map(|s| (*s).to_string()).collect();
+                    path.ends_with(&read)
+                        || (glob && read.len() > 1 && path[..path.len() - 1].ends_with(&read[..read.len() - 1]))
+                });
+                if hit {
+                    found.push((line, path.join("::")));
+                }
+            }
+        }
+        if let Node::Group(_, inner, _) = n {
+            found.extend(ungated_imports(inner));
+        }
+    }
+    found
+}
+
+/// The paths a `use` tree names, each with its line: `a::{b, c::d as e, f::*}` gives `a::b`,
+/// `a::c::d` and `a::f::*`. A rename keeps the path it renames.
+fn use_leaves(nodes: &[Node], prefix: &[String], out: &mut Vec<(Vec<String>, usize)>) {
+    for part in nodes.split(|n| n.is_punct(',')) {
+        let mut path = prefix.to_vec();
+        let mut line = 0;
+        let mut nested = false;
+        for n in part {
+            match n {
+                Node::Ident(name, _) if name == "as" => break,
+                Node::Ident(name, l) => {
+                    path.push(name.clone());
+                    line = *l;
+                }
+                Node::Punct('*', l) => {
+                    path.push("*".into());
+                    line = *l;
+                }
+                Node::Group(Delimiter::Brace, inner, _) => {
+                    use_leaves(inner, &path, out);
+                    nested = true;
+                }
+                _ => {}
+            }
+        }
+        if !nested && path.len() > prefix.len() {
+            out.push((path, line));
+        }
+    }
 }
 
 /// One string literal of a file: its line, its text as the program sees it, and the function or
@@ -526,11 +633,66 @@ fn string_literals(nodes: &[Node], owner: Option<&str>, out: &mut Vec<Literal>) 
 struct SqlScan {
     /// A literal reads `family_member` or a held relative's labels.
     reads_relatives: bool,
+    /// The names this file's queries give the relative table (`family_member m` gives `m`, a bare
+    /// `family_member` gives itself): a fragment counts with a query only when it filters one of
+    /// them ([`filters_alias`]).
+    aliases: BTreeSet<String>,
     /// The filters on relatives' labels, as (line, the filter).
     filters: Vec<(usize, String)>,
     /// The label filters that name no relation, with the function or constant that holds them: a
     /// fragment of a query some other file may build ([`violations`]).
     fragments: Vec<(usize, String, Option<String>)>,
+}
+
+/// The names a query gives the relative table: `family_member m`, `family_member as m`, or the
+/// table's own name when it gives none.
+fn relative_aliases(sql: &str) -> BTreeSet<String> {
+    const NOT_ALIAS: &[&str] = &[
+        "where",
+        "join",
+        "left",
+        "right",
+        "inner",
+        "full",
+        "cross",
+        "on",
+        "using",
+        "group",
+        "order",
+        "limit",
+        "union",
+        "for",
+        "set",
+        "values",
+        "returning",
+        "natural",
+        "and",
+        "or",
+        "having",
+        "window",
+        "offset",
+    ];
+    let named = Regex::new(r"(?i)\bfamily_member\b(?:\s+(?:as\s+)?([a-z_]\w*))?").expect("alias pattern");
+    named
+        .captures_iter(sql)
+        .filter(|c| !c.get(0).is_some_and(|m| sql[m.end()..].starts_with('_')))
+        .map(|c| match c.get(1).map(|m| m.as_str().to_lowercase()) {
+            Some(a) if !NOT_ALIAS.contains(&a.as_str()) => a,
+            _ => "family_member".to_string(),
+        })
+        .collect()
+}
+
+/// Whether label filter `fragment` can filter one of `aliases`: its qualifier (`m` in
+/// `m.sensitivity`) names one, it has none, or the qualifier is filled in at run time (`{a}`).
+fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
+    let qualified = Regex::new(r"(?i)(\{[^{}]*\}|\b[a-z_]\w*)\s*\.\s*sensitivity\b").expect("qualifier pattern");
+    let bare = Regex::new(r"(?i)(?:^|[^.\w}])\s*sensitivity\b").expect("bare pattern");
+    bare.is_match(fragment)
+        || qualified.captures_iter(fragment).any(|c| {
+            let q = c[1].to_lowercase();
+            q.starts_with('{') || aliases.contains(&q)
+        })
 }
 
 fn sql_scan(literals: &[Literal]) -> SqlScan {
@@ -542,13 +704,20 @@ fn sql_scan(literals: &[Literal]) -> SqlScan {
     );
     let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let reads_relatives = literals.iter().any(|l| table.is_match(&l.sql) || held.is_match(&l.sql));
+    let aliases: BTreeSet<String> = literals
+        .iter()
+        .filter(|l| table.is_match(&l.sql))
+        .flat_map(|l| relative_aliases(&l.sql))
+        .collect();
     let mut filters = Vec::new();
     let mut fragments = Vec::new();
     for l in literals {
         let fragment = filter.is_match(&l.sql) && !relation.is_match(&l.sql);
         // a held relative's labels are read through `oh_held_is_sensitive` only (#328 review round 5)
         let direct = (filter.is_match(&l.sql) && table.is_match(&l.sql)) || held.is_match(&l.sql);
-        if direct || (fragment && reads_relatives) {
+        // a fragment counts with this file's relative queries when it filters the table they read
+        // (#328 review round 14: an observation filter beside a gated relative query is not one)
+        if direct || (fragment && reads_relatives && filters_alias(&l.sql, &aliases)) {
             filters.push((l.line, normal(&l.sql)));
         } else if fragment {
             fragments.push((l.line, normal(&l.sql), l.owner.clone()));
@@ -556,6 +725,7 @@ fn sql_scan(literals: &[Literal]) -> SqlScan {
     }
     SqlScan {
         reads_relatives,
+        aliases,
         filters,
         fragments,
     }
@@ -624,8 +794,11 @@ fn parenthesised(rest: &str) -> Option<&str> {
 }
 
 /// A function's identity as PostgreSQL keys it: its input argument types, the name, mode and default
-/// of each dropped (`(doc uuid, out n int)` and `(uuid)` are both `(uuid)`). Each type is its last
-/// word, so `x double precision` and `double precision` agree.
+/// of each dropped (`(doc uuid, out n int)` and `(uuid)` are both `(uuid)`). Each type is its whole
+/// text (#328 review round 14: `time without time zone` and `timestamp without time zone` are two
+/// types), its parameter name dropped: a first word is a name when a second word follows that does
+/// not go on a type (`precision`, `with`, `without`, `varying`), so `x double precision` and
+/// `double precision` agree.
 fn signature(args: &str) -> String {
     let mut parts = Vec::new();
     let mut depth = 0usize;
@@ -657,7 +830,11 @@ fn signature(args: &str) -> String {
                 }
                 _ => {}
             }
-            words.last().map(|t| (*t).to_string())
+            const GOES_ON: &[&str] = &["precision", "with", "without", "varying"];
+            if words.len() > 1 && !GOES_ON.contains(&words[1]) {
+                words.remove(0);
+            }
+            (!words.is_empty()).then(|| words.join(" "))
         })
         .collect();
     format!("({})", types.join(", "))
@@ -796,6 +973,9 @@ fn violations(files: &[PathBuf]) -> Vec<String> {
             for line in ungated_calls(&tokens) {
                 found.push(format!("{rel}:{line}: {}", at(line)));
             }
+            for (line, path) in ungated_imports(&tokens) {
+                found.push(format!("{rel}:{line}: imports the ungated read {path}: {}", at(line)));
+            }
         }
         let mut checks = Vec::new();
         label_checks(&tokens, &mut checks);
@@ -824,10 +1004,9 @@ fn violations(files: &[PathBuf]) -> Vec<String> {
     for (rel, scan, _) in &scans {
         for (line, sql, owner) in &scan.fragments {
             let Some(owner) = owner else { continue };
-            if let Some((user, _, _)) = scans
-                .iter()
-                .find(|(other, s, names)| other != rel && s.reads_relatives && names.contains(owner))
-            {
+            if let Some((user, _, _)) = scans.iter().find(|(other, s, names)| {
+                other != rel && s.reads_relatives && names.contains(owner) && filters_alias(sql, &s.aliases)
+            }) {
                 found.push(format!(
                     "{rel}:{line}: filters relatives on their labels through {owner} in {user}: {sql}"
                 ));
@@ -1137,6 +1316,25 @@ fn the_scan_keys_a_live_function_by_its_signature() {
         let found = migration_label_filters(&migrations(&[("1.sql", ungated), ("2.sql", gated), ("3.sql", drop)]));
         assert!(found.is_empty(), "{drop}: {found:#?}");
     }
+    // multiword types are whole types: a gated `timestamp without time zone` overload never stands
+    // for an ungated `time without time zone` one (#328 review round 14)
+    let at_time = ungated.replace("held(doc uuid)", "held(at time without time zone)");
+    let at_timestamp = gated.replace("held(key text)", "held(at timestamp without time zone)");
+    let found = migration_label_filters(&migrations(&[("1.sql", &at_time), ("2.sql", &at_timestamp)]));
+    assert_eq!(
+        found.len(),
+        1,
+        "a multiword overload replaced the ungated one: {found:#?}"
+    );
+    assert!(found[0].contains("function held(time without time zone)"), "{found:#?}");
+    let named = at_timestamp
+        .replace("held(at timestamp without time zone)", "held(time without time zone)")
+        .replace("create function", "create or replace function");
+    let found = migration_label_filters(&migrations(&[("1.sql", &at_time), ("2.sql", &named)]));
+    assert!(
+        found.is_empty(),
+        "the same multiword type, named or not, replaces it: {found:#?}"
+    );
     // the same signature, written with a parameter name, replaces it
     let replaced = gated
         .replace("held(key text)", "held(uuid)")
@@ -1168,4 +1366,68 @@ fn the_scan_judges_each_read_of_a_live_definition() {
     let found = migration_label_filters(&migrations(&[("1.sql", beside), ("2.sql", named), ("3.sql", rule)]));
     assert_eq!(found.len(), 2, "{found:#?}");
     assert!(found.iter().all(|f| !f.contains("family_member_access")), "{found:#?}");
+}
+
+/// #328 review round 14: a restriction excuses a label check only when it is the same value's. A
+/// check on one value beside another value's restriction fails; the value's own restriction, or a
+/// rule given that value, passes.
+#[test]
+fn the_scan_ties_a_restriction_to_the_value_it_checks() {
+    let found = scan_probe(
+        "own-restriction",
+        &[(
+            "family_restriction.rs",
+            "fn a(member: &Member, other: &Obs) -> bool { member.sensitivity.is_empty() || other.restricted }\n\
+             fn b(member: &Member) -> bool { member.sensitivity.is_empty() || member.restricted }\n\
+             fn c(held: &Map, r: &Value) -> bool { truthy(held.get(\"sensitivity\")) || mapping::is_sensitive(r) }\n\
+             fn d(held: &Map) -> bool { truthy(held.get(\"sensitivity\")) || held_sensitive(held) }\n\
+             fn e(r: &Value, o: &Value) -> bool { mapping::sensitivity(r).is_empty() && !family::restricted(o) }\n\
+             fn f(r: &Value) -> bool { mapping::sensitivity(r).is_empty() && !family::restricted(r) }\n",
+        )],
+    );
+    assert_eq!(lines_of(&found), ["1", "3", "5"], "{found:#?}");
+}
+
+/// #328 review round 14: an ungated read imported under its own name, or under another, is a read
+/// the call rule cannot see by its path; the import itself fails outside the family module. A glob
+/// of a module that holds one fails too; importing the gate, or the module itself, passes.
+#[test]
+fn the_scan_catches_an_ungated_read_imported_by_name() {
+    let found = scan_probe(
+        "imports",
+        &[(
+            "relatives_import.rs",
+            "use ownhealth_core::family::get as get_relative;\n\
+             use ownhealth_core::family::{self, gate, shared::{current}};\n\
+             use ownhealth_core::family::shared::*;\n\
+             use ownhealth_core::family::gate as relatives;\n\
+             fn a() { get_relative(&mut c, id); }\n",
+        )],
+    );
+    assert_eq!(lines_of(&found), ["1", "2", "3"], "{found:#?}");
+}
+
+/// #328 review round 14: a label filter counts with a file's relative queries only when it filters
+/// the table they read. An observation filter beside a gated relative query passes; the same filter
+/// on the relative's alias fails.
+#[test]
+fn the_scan_ties_a_filter_fragment_to_the_table_it_filters() {
+    let beside = r#"
+        fn relatives() -> &'static str {
+            "select m.id from family_member m join family_member_access a on a.id = m.id where not a.sensitive"
+        }
+        fn labs() -> String {
+            let filter = "o.sensitivity = '{}'";
+            format!("select o.id from observation o where {filter}")
+        }
+    "#;
+    assert!(sql_label_filters(beside).is_empty(), "{:#?}", sql_label_filters(beside));
+    let on_relatives = beside.replace("o.sensitivity", "m.sensitivity");
+    assert_eq!(sql_label_filters(&on_relatives).len(), 1, "the relative's alias");
+    let bare = beside.replace("o.sensitivity", "sensitivity");
+    assert_eq!(
+        sql_label_filters(&bare).len(),
+        1,
+        "an unqualified filter may be the relative's"
+    );
 }

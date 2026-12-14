@@ -1346,8 +1346,7 @@ pub async fn supersede(
     };
     lifecycle::mark_superseded(&mut tx, TABLE, old_id, Some(reason)).await?;
     let committed = add(&mut tx, new, src, accepted_by, Some(old_id), linked).await?;
-    carry_documents(&mut tx, old_id, committed.id).await?;
-    repoint_edges_for_member(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
+    carry_relative(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
     tx.commit().await?;
     Ok(committed)
 }
@@ -1356,6 +1355,22 @@ pub async fn supersede(
 /// whether it stays local (a correction) or becomes this profile's link to a shared ancestor (a
 /// promotion). The links stay on this profile's rows, so no other profile sees them. A document
 /// since moved to another profile stays behind: its old link no longer shows anywhere.
+/// Everything of the profile's that hangs on relative `old` follows it to `new`, the row that
+/// replaces it on the same profile: its private documents ([`carry_documents`]) and its pedigree
+/// edges ([`repoint_edges_for_member`]). The one step for every replacement (a correction, a
+/// promotion, an adoption, a manual link over a dormant file endpoint), so none carries one and
+/// forgets the other. Returns the edges dropped because they would close a cycle.
+async fn carry_relative(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    old: Uuid,
+    new: Uuid,
+    reason: &str,
+) -> Result<Vec<Uuid>> {
+    carry_documents(&mut *conn, old, new).await?;
+    repoint_edges_for_member(conn, profile_id, old, new, reason).await
+}
+
 async fn carry_documents(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
     sqlx::query(
         "insert into family_member_document (family_member_id, document_id)
@@ -2010,6 +2025,10 @@ async fn plan_edge_moves(
         .bind(old_member_id)
         .fetch_all(&mut *conn)
         .await?;
+    if rows.is_empty() {
+        // nothing to move: the rest of the profile's pedigree has nothing to check against
+        return Ok(Vec::new());
+    }
     let moving: std::collections::BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
     let mut graph: Vec<EdgeKey> = sqlx::query_as(
         "select id, from_member_id, to_member_id, relationship from family_edge \

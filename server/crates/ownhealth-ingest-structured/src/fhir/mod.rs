@@ -2286,6 +2286,7 @@ impl Run<'_> {
                 stream: self.family_stream(e, subject.patient.as_deref()),
                 resource: &e.resource,
                 member,
+                file_patient: subject.bundle,
             },
         )
         .await?;
@@ -2301,7 +2302,7 @@ impl Run<'_> {
                 member,
                 &src,
                 skip || previous.is_some(),
-                subject.identity == "matched" || (self.placed && subject.bundle),
+                subject.identity == "matched" || obs.placement_vouches(self.placed),
             )
             .await?
         };

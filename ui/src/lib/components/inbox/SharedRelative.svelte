@@ -92,7 +92,7 @@
 		const c = choices[field];
 		return typeof c === 'object' && sameValue(c.value, v);
 	};
-	const warns = (n: string) => n === 'i2_fs_relinks' || n === 'i2_fs_restricts';
+	const warns = (n: string) => n === 'i2_fs_relinks' || n === 'i2_fs_restricts' || n === 'i2_fs_drops_links';
 </script>
 
 {#snippet retry()}

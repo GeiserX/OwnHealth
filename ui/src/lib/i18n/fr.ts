@@ -2785,6 +2785,7 @@ export const fr: Table = {
 	i2_fs_unnamed: "un proche que tu ne peux pas ouvrir",
 	i2_fs_unavailable: "Certains fichiers de ce proche ne te sont pas ouverts, donc les valeurs ne sont pas affichées.",
 	i2_fs_relinks: "Ce profil a délié ce proche. L'approuver le relie à nouveau.",
+	i2_fs_drops_links: "L'approuver retire certains liens de parenté de l'arbre de ce profil, car ils feraient de quelqu'un son propre ancêtre.",
 	i2_fs_restores: "Ce fichier rétablit un proche que plus personne n'a. Ses données conservées s'affichent dès que le lien revient.",
 	i2_fs_no_fields: "Rien ne change sur le proche partagé.",
 	i2_fs_age: "{n} ans",

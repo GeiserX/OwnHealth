@@ -4401,6 +4401,98 @@ async fn an_adoption_answers_with_the_parent_links_it_dropped() -> R {
     Ok(())
 }
 
+/// An adoption approval checks the parent links it drops against the preview (#328 review round
+/// 14): a link drawn after a preview that dropped none makes the approval drop one, so the approval
+/// answers 409 and changes nothing; the new preview names the drop and its digest approves.
+#[tokio::test]
+async fn an_adoption_whose_dropped_links_changed_after_the_preview_is_sent_back() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    upload_tomas(&a, alex, "1", "1951").await?;
+    let plain = json!({"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas-plain", "resource": {
+        "resourceType": "FamilyMemberHistory", "id": "tomas-plain", "status": "completed",
+        "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": "1951",
+        "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]}}});
+    let doc = upload_relatives(&a, alex, vec![plain]).await?;
+    let (item, local): (Uuid, String) = sqlx::query_as(
+        "select id, payload->>'member_id' from review_item where document_id = $1 and kind = 'family_adopt' \
+         and status = 'open'",
+    )
+    .bind(doc)
+    .fetch_one(&a.db.pool)
+    .await?;
+    let local: Uuid = local.parse()?;
+    let mut c = a.db.pool.acquire().await?;
+    let endpoint = family::list(&mut c, alex, true)
+        .await?
+        .into_iter()
+        .find(|m| m.ancestor_id.is_some())
+        .expect("the shared relative")
+        .id;
+    let middle = family::add(
+        &mut c,
+        &MemberIn::new(alex, "PGRFTH"),
+        &manual(alex),
+        "person",
+        None,
+        None,
+    )
+    .await?
+    .id;
+    let edge = |from: Uuid, to: Uuid| family::EdgeIn {
+        profile_id: alex,
+        from_member_id: from,
+        to_member_id: Some(to),
+        relationship: "parent_of".into(),
+    };
+    let moving = family::add_edge(&mut c, &edge(middle, local), &manual(alex), "person", None)
+        .await?
+        .id;
+    drop(c);
+    let uri = format!("/review/{item}/family-preview");
+    let (status, seen) = send(&a, "alex", "GET", &uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["dropped_edges"], json!([]), "nothing drops yet: {seen}");
+
+    // after the preview, the endpoint becomes the grandfather's parent: moving the grandfather's link
+    // to the endpoint would now close a cycle
+    let mut c = a.db.pool.acquire().await?;
+    family::add_edge(&mut c, &edge(endpoint, middle), &manual(alex), "person", None).await?;
+    drop(c);
+    let stale = json!({"edits": {"digest_seen": seen["digest"]}});
+    let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/accept"), Some(stale)).await?;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "the drops differ from the preview: {body}"
+    );
+    let mut c = a.db.pool.acquire().await?;
+    let kept: (String, String) = sqlx::query_as(
+        "select (select status from family_edge where id = $1), (select status from family_member where id = $2)",
+    )
+    .bind(moving)
+    .bind(local)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(
+        kept,
+        ("current".to_string(), "current".to_string()),
+        "the sent-back approval changed nothing"
+    );
+    drop(c);
+
+    let (status, now) = send(&a, "alex", "GET", &uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{now}");
+    assert_eq!(now["dropped_edges"][0]["id"], json!(moving), "{now}");
+    assert!(now["digest"] != seen["digest"], "the digest covers the drops");
+    let accept = json!({"edits": {"digest_seen": now["digest"]}});
+    let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/accept"), Some(accept)).await?;
+    assert_eq!(status, StatusCode::OK, "the unchanged plan approves: {body}");
+    assert_eq!(body["dropped_edges"], json!([moving]), "{body}");
+    Ok(())
+}
+
 /// The open family item of `doc`.
 async fn family_item_of(a: &App, doc: Uuid) -> anyhow::Result<Uuid> {
     Ok(sqlx::query_scalar(

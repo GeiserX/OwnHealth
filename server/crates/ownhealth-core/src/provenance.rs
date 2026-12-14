@@ -409,11 +409,13 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
                 m.status_reason, fp.src_id
          from family_publication fp
          -- the endpoint the publication went through: the link that existed when it was accepted,
-         -- in its latest version, never a later relink (#305 review round 4)
+         -- in its latest version, never a later relink (#305 review round 4), nor a manual link a
+         -- person made over it after the file left (#328 review round 14)
          join lateral (
            select m.id, m.profile_id, m.status, m.status_reason from family_member m
            where m.profile_id = fp.profile_id and m.ancestor_id = fp.ancestor_id
              and m.linked_in <= fp.accepted_in
+             and (m.manual_in is null or m.manual_in <= fp.accepted_in)
            order by m.linked_in desc, m.recorded_at desc, m.id desc
            limit 1
          ) m on true
@@ -428,7 +430,13 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
             let mut fact = row_to_json(&row)?;
             fact.shift_remove("src_id");
             fact.insert("table".into(), Value::String(crate::family::TABLE.into()));
-            source.facts.push(fact);
+            // one fact per relative: a first import's endpoint shares its source with its
+            // publication, and the publication says whether it still counts (#328 review round 14)
+            let same = |f: &Map<String, Value>| f.get("table") == fact.get("table") && f.get("id") == fact.get("id");
+            match source.facts.iter_mut().find(|f| same(f)) {
+                Some(existing) => *existing = fact,
+                None => source.facts.push(fact),
+            }
         }
     }
     let document_ids: HashSet<_> = sources

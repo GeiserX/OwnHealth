@@ -160,17 +160,23 @@ pub struct LinkedRelative {
 }
 
 /// Relatives `ids` as linked records, whatever their profile or status: the caller decides with
-/// [`visible`], the profile and `unavailable`. Missing ids are left out.
+/// [`visible`], the profile and `unavailable`. Missing ids are left out. A shared row's availability
+/// is the direct family read's ([`super::shared::ENDPOINT_VISIBLE`]): an older version reads while
+/// its profile has a visible link to the same ancestor, so a note keeps a link a person restored by
+/// hand and a correction can advance it to the successor.
 pub async fn linked(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<LinkedRelative>> {
-    Ok(sqlx::query_as(
+    let sql = format!(
         "select m.id, m.supersedes, m.profile_id, m.status, access.sensitive, \
-         m.ancestor_id is not null as shared, access.unavailable, m.src_id \
+         m.ancestor_id is not null as shared, \
+         (access.unavailable and not {}) as unavailable, m.src_id \
          from family_member m join family_member_access access on access.id = m.id \
          where m.id = any($1)",
-    )
-    .bind(ids)
-    .fetch_all(conn)
-    .await?)
+        super::shared::ENDPOINT_VISIBLE
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(conn)
+        .await?)
 }
 
 /// Relative `id` and the versions that supersede it, nearest first (at most 1000 steps). Ids only:

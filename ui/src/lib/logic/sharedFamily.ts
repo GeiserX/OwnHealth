@@ -97,6 +97,7 @@ export function previewNotices(p: FamilyPreview | null): string[] {
 	const out: string[] = [];
 	if (p.relinks) out.push('i2_fs_relinks');
 	if (p.restricts_access) out.push('i2_fs_restricts');
+	if ((p.dropped_edges ?? []).length) out.push('i2_fs_drops_links');
 	if (p.restores) out.push('i2_fs_restores');
 	else if (!(p.fields ?? []).length) out.push('i2_fs_no_fields');
 	return out;

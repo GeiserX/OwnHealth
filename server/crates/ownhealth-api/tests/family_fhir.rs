@@ -1209,7 +1209,12 @@ async fn a_relative_sensitive_through_its_file_restores_sensitive() -> anyhow::R
     let mut c = db.pool.acquire().await?;
     let (restored, summary) =
         import_fresh(&mut c, &blobs, alex, "Saltmere restore", &[patient, relatives].concat()).await?;
-    assert_eq!(family::list(&mut c, restored, true).await?.len(), 1, "{summary:?}");
+    let back = family::list(&mut c, restored, true).await?;
+    assert_eq!(back.len(), 1, "{summary:?}");
+    assert!(
+        back[0].ancestor_id.is_some(),
+        "the restricted relative restores shared, not local: {back:?}"
+    );
     assert!(
         family::list(&mut c, restored, false).await?.is_empty(),
         "the restored relative is readable without sensitive access"

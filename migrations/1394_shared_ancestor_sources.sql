@@ -121,6 +121,9 @@ create table family_source_observation (
   relationship    text not null,
   deceased        boolean not null,
   tagged_ancestor text,
+  -- the relative belongs to the Patient the file is about (or the file names no one): a person's
+  -- placement of the file vouches for it on a move or copy, and for no other Patient's relative
+  file_patient    boolean not null default false,
   unique (document_id, entry_locator),
   unique (id, document_id),
   foreign key (document_id, household_id) references document (id, household_id) on delete cascade,

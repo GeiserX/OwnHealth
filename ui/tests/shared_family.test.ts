@@ -136,6 +136,15 @@ test('a relink warning shows before approval, with or without fields', () => {
 	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', restores: true, fields: [] }), ['i2_fs_restores']);
 });
 
+// #328 review round 14: an adoption that drops parent links says so before Accept, and only then
+test('an adoption warns before approval only when it drops parent links', () => {
+	const field = { field: 'notes', current: null, incoming: 'x', after: 'x' };
+	const edge = { id: 'e', from_member_id: 'm', to_member_id: 'n', relationship: 'parent_of' };
+	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', fields: [field], dropped_edges: [edge] }), ['i2_fs_drops_links']);
+	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', fields: [field], dropped_edges: [] }), []);
+	for (const l of LANGS) assert.ok((l.table as unknown as Record<string, string>).i2_fs_drops_links, l.code);
+});
+
 test('a stale approval asks for the preview again and still reports the error', async () => {
 	let reloads = 0;
 	const stale = Object.assign(new Error('changed'), { status: 409 });

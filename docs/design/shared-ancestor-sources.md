@@ -164,6 +164,8 @@ create table family_source_observation (
   relationship    text not null,      -- the role code relative to the file's patient
   deceased        boolean not null,   -- only a deceased tagged relative takes the shared route
   tagged_ancestor text,               -- code of the urn:ownhealth:shared-ancestor tag, a proposal only
+  file_patient    boolean not null default false, -- its Patient is the one the file is about: a
+                                      -- person's placement of the file vouches for it, on a move too
   unique (document_id, entry_locator),
   unique (id, document_id),
   foreign key (document_id, household_id) references document (id, household_id) on delete cascade,

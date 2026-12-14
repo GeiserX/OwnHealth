@@ -3333,3 +3333,89 @@ async fn a_link_committed_after_the_cursor_does_not_show_on_it() -> R {
     assert!(mentions(&now, "Synthetic late link"), "{now:?}");
     Ok(())
 }
+
+/// A pedigree cursor keeps an edge that a relink moved after the cursor was captured (#328 review
+/// round 14): Alex's file endpoint of Tomás has two edges, the first page shows one, Alex's file
+/// leaves while Lucía's keeps Tomás available, and a person links Tomás to Alex again by hand, which
+/// supersedes the endpoint and moves its edges. The rest of the old cursor still shows the other
+/// edge, at the link Alex's read shows for Tomás.
+#[tokio::test]
+async fn a_pedigree_cursor_keeps_an_edge_a_relink_moved() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let on_alex = tomas_file(&w, "alex", "synthetic-alex", "1951", None, false).await?;
+    let on_lucia = tomas_file(&w, "lucia", "synthetic-lucia", "1951", None, false).await?;
+    approve_file(&w, on_lucia, "alex").await?;
+    let mut c = w.conn().await?;
+    let endpoint = family::list(&mut c, alex, true)
+        .await?
+        .into_iter()
+        .find(|m| m.ancestor_id.is_some())
+        .context("Alex's link to Tomás")?;
+    for relationship in ["PGRFTH", "PGRMTH"] {
+        let mut member = MemberIn::new(alex, relationship);
+        member.display_name = Some(format!("Synthetic {relationship}"));
+        let child = family::add(&mut c, &member, &manual_src(alex), "person", None, None).await?;
+        let edge = family::EdgeIn {
+            profile_id: alex,
+            from_member_id: endpoint.id,
+            to_member_id: Some(child.id),
+            relationship: "parent_of".into(),
+        };
+        family::add_edge(&mut c, &edge, &manual_src(alex), "person", None).await?;
+    }
+    drop(c);
+    let token = w
+        .token(Tok {
+            profiles: vec!["alex"],
+            scopes: scopes(&["read:records"]),
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&token).await?;
+    let args = json!({"profile": "alex", "view": "pedigree", "limit": 1});
+    let first = family_view(&client, args.clone()).await?;
+    assert_eq!(first["data"]["items"].as_array().map(Vec::len), Some(1), "{first}");
+    assert!(first["next_cursor"].is_string(), "{first}");
+
+    let mut c = w.conn().await?;
+    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, on_alex, "synthetic withdrawal").await?;
+    let source = family::list(&mut c, w.pid("lucia"), true)
+        .await?
+        .into_iter()
+        .find(|m| m.ancestor_id.is_some())
+        .context("Lucía's link to Tomás")?;
+    family::ancestors::link_descendant(
+        &mut c,
+        &source,
+        alex,
+        "GGRFTH",
+        false,
+        w.user("alex"),
+        &manual_src(alex),
+    )
+    .await?;
+    let relinked = family::list(&mut c, alex, true)
+        .await?
+        .into_iter()
+        .find(|m| m.ancestor_id.is_some())
+        .context("Alex's manual link")?;
+    assert!(
+        relinked.id != endpoint.id,
+        "positive control: the relink supersedes the endpoint"
+    );
+    drop(c);
+
+    let mut rest = args.clone();
+    rest["cursor"] = first["next_cursor"].clone();
+    let old = all_pages(&client, rest).await?;
+    assert_eq!(
+        old.len(),
+        1,
+        "the captured second edge stays on the old cursor: {old:?}"
+    );
+    assert!(old[0]["id"] != first["data"]["items"][0]["id"], "{old:?}");
+    let now = all_pages(&client, args).await?;
+    assert_eq!(now.len(), 2, "a fresh read shows both moved edges: {now:?}");
+    Ok(())
+}

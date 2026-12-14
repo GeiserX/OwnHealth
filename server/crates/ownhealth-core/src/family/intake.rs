@@ -153,6 +153,10 @@ pub struct Receipt<'a> {
     pub stream: Option<Stream>,
     pub resource: &'a Value,
     pub member: &'a MemberIn,
+    /// The relative belongs to the Patient the file is about, or the file names no one: a person's
+    /// placement of the file stands in for the identity check of this relative alone, on import and
+    /// on every later move or copy ([`Observation::file_patient`]).
+    pub file_patient: bool,
 }
 
 /// A stored observation.
@@ -170,6 +174,18 @@ pub struct Observation {
     pub received: Value,
     /// Stored by an earlier import of this document.
     pub replay: bool,
+    /// What the import found ([`Receipt::file_patient`]), kept so a move or a copy vouches for the
+    /// same relatives the import did (#328 review round 14).
+    pub file_patient: bool,
+}
+
+impl Observation {
+    /// Whether a person's placement of the file on `placed` stands in for this relative's identity
+    /// check: only for a relative of the Patient the file is about. The one rule for an import, a
+    /// move and a copy (design section 5.6, step 0).
+    pub fn placement_vouches(&self, placed: bool) -> bool {
+        placed && self.file_patient
+    }
 }
 
 impl Observation {
@@ -234,10 +250,11 @@ struct ObservationRow {
     deceased: bool,
     tagged_ancestor: Option<String>,
     received: Value,
+    file_patient: bool,
 }
 
 const OBSERVATION_COLUMNS: &str = "id, household_id, document_id, ns_kind, ns, patient, resource, standalone_id, \
-    version_key, facts, relationship, deceased, tagged_ancestor, received";
+    version_key, facts, relationship, deceased, tagged_ancestor, received, file_patient";
 
 impl ObservationRow {
     fn into_observation(self, replay: bool) -> Result<Observation> {
@@ -261,6 +278,7 @@ impl ObservationRow {
             tagged: self.tagged_ancestor,
             received: self.received,
             replay,
+            file_patient: self.file_patient,
         })
     }
 }
@@ -298,8 +316,8 @@ pub async fn store(conn: &mut PgConnection, r: &Receipt<'_>) -> Result<Observati
     let inserted: Option<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into family_source_observation
             (household_id, document_id, entry_locator, ns_kind, ns, patient, resource, source_version, standalone_id,
-             content_sha256, version_key, received, facts, relationship, deceased, tagged_ancestor)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             content_sha256, version_key, received, facts, relationship, deceased, tagged_ancestor, file_patient)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
          on conflict (document_id, entry_locator) do nothing
          returning {OBSERVATION_COLUMNS}"
     )))
@@ -322,6 +340,7 @@ pub async fn store(conn: &mut PgConnection, r: &Receipt<'_>) -> Result<Observati
     .bind(&r.member.relationship)
     .bind(r.member.deceased)
     .bind(tag_code(r.resource))
+    .bind(r.file_patient)
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(row) = inserted {
@@ -1074,13 +1093,15 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
             label: Some("Moved file".into()),
             ..SrcIn::new("fhir_import")
         };
-        // a person placed this file on the profile, which stands in for the identity check
-        let routed = route(&mut *conn, &obs, profile, &member, &src, false, true).await?;
+        // a person placed this file on the profile, which stands in for the identity check of the
+        // relatives of the Patient the file is about, and of no other Patient's (#328 review round 14)
+        let vouched = obs.placement_vouches(true);
+        let routed = route(&mut *conn, &obs, profile, &member, &src, false, vouched).await?;
         let binding = open_binding(&mut *conn, profile, &obs.support).await?;
         // No job reads the file again: every outcome is settled here (#305 review round 2,
         // finding 7). A stream the new profile keeps local adds the relative there, as a file of
         // that stream would.
-        if matches!(routed, Routed::Local { .. }) && binding == Some(None) {
+        if matches!(routed, Routed::Local { .. }) && binding == Some(None) && vouched {
             let generation = placement(&mut *conn, obs.document, profile, None).await?;
             if !decided(&mut *conn, obs.id, generation).await? {
                 super::add(&mut *conn, &member, &SrcRef::New(src), "import", None, None).await?;
@@ -1089,8 +1110,10 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
             }
         }
         // A relative the new profile has no binding for would be dropped: it asks where it goes
-        // instead, among the relatives it fed or was offered (#305 review, finding 11).
-        if matches!(routed, Routed::Local { .. }) && binding.is_none() {
+        // instead, among the relatives it fed or was offered (#305 review, finding 11). So does a
+        // relative of another Patient of the file, whatever the binding: the placement never
+        // vouched for it, so a person decides (#328 review round 14).
+        if matches!(routed, Routed::Local { .. }) && (binding.is_none() || !vouched) {
             let before: Vec<Uuid> = sqlx::query_scalar(
                 "select distinct t.a from (
                      select p.ancestor_id as a from family_publication p where p.observation_id = $1
@@ -1201,9 +1224,9 @@ pub async fn copy_document(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Res
         let copied: Option<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "insert into family_source_observation
                 (household_id, document_id, entry_locator, ns_kind, ns, patient, resource, source_version, standalone_id,
-                 content_sha256, version_key, received, facts, relationship, deceased, tagged_ancestor)
+                 content_sha256, version_key, received, facts, relationship, deceased, tagged_ancestor, file_patient)
              select household_id, $2, entry_locator, ns_kind, ns, patient, resource, source_version, $3,
-                    content_sha256, $4, received, facts, relationship, deceased, tagged_ancestor
+                    content_sha256, $4, received, facts, relationship, deceased, tagged_ancestor, file_patient
              from family_source_observation where id = $1
              on conflict (document_id, entry_locator) do nothing
              returning {OBSERVATION_COLUMNS}"
@@ -1226,8 +1249,10 @@ pub async fn copy_document(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Res
             label: Some("Copied file".into()),
             ..SrcIn::new("fhir_import")
         };
-        // a person placed this file on the profile, which stands in for the identity check
-        out.push(route(&mut *conn, &obs, profile, &member, &src, false, true).await?);
+        // a person placed this file on the profile, which stands in for the identity check of the
+        // relatives of the Patient the file is about only ([`Observation::placement_vouches`])
+        let vouched = obs.placement_vouches(true);
+        out.push(route(&mut *conn, &obs, profile, &member, &src, false, vouched).await?);
     }
     Ok(out)
 }
@@ -1419,7 +1444,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
         }
     }
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
-    let keep_digest = decision_digest(item.id, None, binding, (None, false), None, false);
+    let keep_digest = decision_digest(item.id, None, binding, (None, false), None, false, &[]);
     let edits = chosen.map(|a| json!({"ancestor_id": a}));
     let unavailable = json!({"unavailable": true, "candidates": candidates, "keep_digest": keep_digest});
     let target = match ctx.target(edits.as_ref()) {
@@ -1440,7 +1465,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
             return Ok(with_drops(
                 json!({
                     "ancestor_id": ancestor,
-                    "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive),
+                    "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive, &drop_ids(drops.as_deref())),
                     "restricts_access": after.sensitive && !before.sensitive,
                     "keep_digest": keep_digest,
                     "relinks": end.1,
@@ -1469,7 +1494,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
     Ok(with_drops(
         json!({
             "ancestor_id": ancestor,
-            "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive),
+            "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive, &drop_ids(drops.as_deref())),
             "keep_digest": keep_digest,
             "relinks": end.1,
             // approving makes the relative sensitive: readers without sensitive access lose it, even
@@ -1516,7 +1541,7 @@ pub async fn preview_conflict(conn: &mut PgConnection, item: &ReviewItem, user: 
     Ok(json!({
         "ancestor_id": ancestor,
         "display_name": now.facts.get(&Unit::DisplayName),
-        "digest": decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token()), false),
+        "digest": decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token()), false, &[]),
         "conflicts": conflicts,
     }))
 }
@@ -1535,8 +1560,9 @@ fn conflict_target(item: &ReviewItem) -> Result<(Uuid, Uuid)> {
 }
 
 /// The state a reviewer decided on, as one value: the item, the target, the stream's binding, the
-/// profile's endpoint for the target and whether the profile unlinked it, the target's facts, and
-/// whether the relative is sensitive once the approval publishes. The preview returns it and the
+/// profile's endpoint for the target and whether the profile unlinked it, the target's facts,
+/// whether the relative is sensitive once the approval publishes, and the parent links an adoption
+/// drops ([`adoption_drops`]; empty for any other item). The preview returns it and the
 /// approval recomputes it under the write locks, so a change to any of these after the preview
 /// sends the item back (#305 review, findings 6, 7, 8; round 4: a file that turned sensitive after
 /// the preview).
@@ -1547,9 +1573,10 @@ fn decision_digest(
     endpoint: (Option<Uuid>, bool),
     facts: Option<Uuid>,
     sensitive_after: bool,
+    drops: &[Uuid],
 ) -> Uuid {
     let mut h = Sha256::new();
-    h.update(b"ownhealth family decision v1");
+    h.update(b"ownhealth family decision v2");
     h.update(item.as_bytes());
     let mut part = |tag: u8, id: Option<Uuid>| {
         h.update([tag, u8::from(id.is_some())]);
@@ -1564,6 +1591,11 @@ fn decision_digest(
         u8::from(endpoint.1),
         u8::from(sensitive_after),
     ]);
+    // the parent links an adoption drops, in the order it plans them (#328 review round 14)
+    h.update((drops.len() as u64).to_be_bytes());
+    for id in drops {
+        h.update(id.as_bytes());
+    }
     let mut b = [0u8; 16];
     b.copy_from_slice(&h.finalize()[..16]);
     Uuid::from_bytes(b)
@@ -2188,7 +2220,7 @@ pub async fn accept(
     // 4. the binding still means the suggested ancestor, which still exists
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
     if edits.and_then(|e| e.get("keep_local")) == Some(&Value::Bool(true)) {
-        if seen? != decision_digest(item.id, None, binding, (None, false), None, false) {
+        if seen? != decision_digest(item.id, None, binding, (None, false), None, false, &[]) {
             return Err(Error::Lifecycle(ancestors::SHARED_RELATIVE_CHANGED.into()));
         }
         return keep_local(conn, &ctx, binding, &member_in, &src_in, user).await;
@@ -2260,6 +2292,7 @@ pub async fn accept(
             end,
             Some(before.token()),
             after.sensitive,
+            &[],
         );
         let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
         precondition(
@@ -2300,6 +2333,7 @@ pub async fn accept(
         end,
         Some(before.token()),
         after.sensitive,
+        &[],
     );
     // 7. a choice for each field on offer
     let offered = offered(&before, &after, &inputs_before, &inputs_after, &ctx.obs);
@@ -2513,6 +2547,9 @@ pub async fn accept_adopt(
         _ => {}
     }
     let end = endpoint(&mut *conn, ctx.profile, target).await?;
+    // the parent links the approval drops, planned under the profile lock the decision holds: a link
+    // drawn after the preview that changes them sends the item back (#328 review round 14)
+    let drops = adoption_drops(&mut *conn, item, ctx.profile, end.0).await?;
     let now = decision_digest(
         item.id,
         Some(target),
@@ -2520,6 +2557,7 @@ pub async fn accept_adopt(
         end,
         Some(before.token()),
         after.sensitive,
+        &drop_ids(drops.as_deref()),
     );
     let seen = digest_sent(edits)?;
     let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
@@ -2553,8 +2591,7 @@ pub async fn accept_adopt(
     .await?;
     // the local row's profile documents and pedigree edges follow the relative, as a promotion's do
     // (#305 review round 6)
-    super::carry_documents(&mut *conn, local, member).await?;
-    let dropped = super::repoint_edges_for_member(&mut *conn, ctx.profile, local, member, "shared").await?;
+    let dropped = super::carry_relative(&mut *conn, ctx.profile, local, member, "shared").await?;
     // the parent links the adoption dropped because they would close a cycle stay on the item, so
     // the accept answer and the item itself say what the reviewer's approval removed (#328 review
     // round 5, Gemini 4)
@@ -2605,6 +2642,16 @@ async fn adoption_drops(
             })
             .collect(),
     ))
+}
+
+/// The ids of the parent links in an adoption's planned drops ([`adoption_drops`]), in plan order.
+fn drop_ids(drops: Option<&[Value]>) -> Vec<Uuid> {
+    drops
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str))
+        .filter_map(|s| Uuid::parse_str(s).ok())
+        .collect()
 }
 
 /// The observation a local relative from a file was read from, if the importer stored one.
@@ -2694,7 +2741,15 @@ pub async fn accept_conflict(
         ));
     };
     let seen = digest_sent(edits)?;
-    let current = decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token()), false);
+    let current = decision_digest(
+        item.id,
+        Some(ancestor),
+        None,
+        (None, false),
+        Some(now.token()),
+        false,
+        &[],
+    );
     // a stale decision goes back before its choices are read against values it never saw
     unchanged(seen, current)?;
     let choices = parse_choices(edits)?;

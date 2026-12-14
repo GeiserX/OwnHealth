@@ -3362,3 +3362,227 @@ async fn an_adoption_shows_the_parent_links_it_drops() -> R {
     assert!(wrong.is_empty(), "an adoption hid the links it drops: {wrong:#?}");
     Ok(())
 }
+
+/// A note that links a file-backed relative keeps that link readable after a person restores the
+/// relative by hand: the manual link supersedes the dormant file endpoint, takes its private
+/// attachments, and the note's old id reads through the visible successor, as the direct family read
+/// does. While no link shows the relative, the note hides it (#328 review round 14).
+#[tokio::test]
+async fn a_notes_relative_link_shows_again_after_a_manual_relink() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteIn, add_note, get_note};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = own_family(&mut tx).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let link = one_item(&mut tx, linked, intake::LINK).await?;
+    approve(&mut tx, &link, user, json!({})).await?;
+    let endpoint = the_shared(&mut tx, lucia).await?.id;
+    let perm = effective_permission(&mut tx, &Principal::session(user, fam.household_id), lucia).await?;
+    let input = NoteIn {
+        profile_id: lucia,
+        kind: "note".into(),
+        title: None,
+        body: "A synthetic note about a relative".into(),
+        author_kind: "person".into(),
+        author_id: None,
+        lang: None,
+        attach_to: None,
+        visit_id: None,
+        appointment_id: None,
+        relative_ids: vec![endpoint],
+        effective_at: None,
+        sensitivity: Vec::new(),
+        quotes: Vec::new(),
+        sources: Vec::new(),
+    };
+    let src = SrcRef::New(SrcIn::manual(Some(user)));
+    let written = add_note(&mut tx, &env.blobs, &perm, &OpensEverySource, &input, &src, None, false).await?;
+    assert_eq!(written.note.relative_ids, [endpoint]);
+    // a private profile document on the endpoint follows the relative too (#328 review round 14)
+    let (private, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[]).await?;
+    family::change_documents(&mut tx, endpoint, &[private], &[], true).await?;
+
+    retract_document_facts(&mut tx, linked, "synthetic withdrawal").await?;
+    let read = get_note(&mut tx, &perm, &OpensEverySource, written.note.id, false)
+        .await?
+        .expect("the note");
+    assert!(
+        read.note.relative_ids.is_empty(),
+        "positive control: a dormant endpoint stays hidden: {:?}",
+        read.note.relative_ids
+    );
+
+    let source = the_shared(&mut tx, alex).await?;
+    let manual = SrcRef::New(SrcIn {
+        profile_id: Some(lucia),
+        ..SrcIn::new("manual")
+    });
+    ancestors::link_descendant(&mut tx, &source, lucia, "GGRFTH", false, user, &manual).await?;
+    let successor = the_shared(&mut tx, lucia).await?.id;
+    assert!(successor != endpoint, "the manual link supersedes the file endpoint");
+    assert_eq!(
+        family::attached_documents(&mut tx, successor, &[private]).await?,
+        [private],
+        "the private attachment moves to the manual link"
+    );
+    let read = get_note(&mut tx, &perm, &OpensEverySource, written.note.id, false)
+        .await?
+        .expect("the note");
+    assert_eq!(
+        read.note.relative_ids,
+        [endpoint],
+        "the note's link reads through the visible successor"
+    );
+    let rows = family::gate::linked(&mut tx, &[endpoint, successor]).await?;
+    assert!(
+        rows.iter().all(|r| !r.unavailable),
+        "both versions are available: {rows:?}"
+    );
+    Ok(())
+}
+
+/// A moved card vouches only for the relatives of the Patient it is about (design section 5.6,
+/// step 0; #328 review round 14). A card that holds two Patients and no summary is about neither:
+/// the tagged relative of its second Patient, who matched the first profile on import, waits for a
+/// person on the profile it moves to, even where that profile's binding would publish the same
+/// version at once. The same card with only that Patient is about them, and publishes, as a control.
+#[tokio::test]
+async fn a_moved_card_vouches_only_for_its_own_patients_relatives() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = own_family(&mut tx).await?;
+    let (lucia, user) = (fam.profile("lucia"), fam.user("alex"));
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    // Lucía binds the card's stream to Tomás: a later version of it there needs no review
+    let (bound, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-card"), &[TOMAS]).await?;
+    let link = one_item(&mut tx, bound, intake::LINK).await?;
+    approve(&mut tx, &link, user, json!({})).await?;
+
+    let other = json!({"resource": {
+        "resourceType": "Patient", "id": "other", "name": [{"text": "Bruno Synthetic"}],
+        "birthDate": "1960-02-02", "identifier": [{"system": REGISTER, "value": "synthetic-other"}]}});
+    let published_on = async |tx: &mut PgConnection, doc: Uuid, profile: Uuid| -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("select count(*) from family_publication where document_id = $1 and profile_id = $2")
+                .bind(doc)
+                .bind(profile)
+                .fetch_one(&mut *tx)
+                .await?,
+        )
+    };
+    for two_patients in [true, false] {
+        // the card is about Alex's person, named as Alex, under the stream Lucía bound
+        let mut card = bundle(&mut tx, &fam, "alex", Some("synthetic-card"), &[TOMAS]).await?;
+        if two_patients {
+            card["entry"].as_array_mut().expect("entries").insert(0, other.clone());
+        }
+        let (doc, _) = upload_file(&mut tx, &env, &fam, "alex", card).await?;
+        let file_patient: bool =
+            sqlx::query_scalar("select file_patient from family_source_observation where document_id = $1")
+                .bind(doc)
+                .fetch_one(&mut *tx)
+                .await?;
+        assert_eq!(file_patient, !two_patients, "what the import found");
+        move_file(&mut tx, doc, lucia).await?;
+        let published = published_on(&mut tx, doc, lucia).await?;
+        let asked = asked_on(&mut tx, doc, lucia).await?;
+        if two_patients {
+            // the move asks where the relative goes, as for a stream the profile never bound
+            assert!(
+                published == 0 && asked == [intake::LINK],
+                "the placement never vouched for the second Patient's relative: {published} {asked:?}"
+            );
+        } else {
+            // the binding decides: the bound version publishes, or a change of it waits
+            assert!(
+                (published == 1 && asked.is_empty()) || (published == 0 && asked == [intake::CHANGE]),
+                "positive control: the card's own Patient's relative follows Lucía's binding: {published} {asked:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A shared relative's source names each relative once, and a publication names the link it was
+/// accepted through (#328 review round 14): the first import's endpoint shares its source with its
+/// publication, and a manual link a person made after the file left never takes the file's
+/// publication over.
+#[tokio::test]
+async fn a_publications_source_names_its_own_endpoint_once() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef, resolve_src};
+    // each step commits on its own, as people do: the history gives one version per transaction, so
+    // a relink in the import's transaction could not come after it
+    let env = Env::new().await?;
+    let pool = env.db.pool.clone();
+    let mut tx = pool.acquire().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+    let (first, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let endpoint = the_shared(&mut tx, alex).await?;
+    let published = "select src_id from family_publication where document_id = $1";
+    let src: String = sqlx::query_scalar(published).bind(first).fetch_one(&mut *tx).await?;
+    assert_eq!(
+        src, endpoint.src_id,
+        "positive control: the endpoint and its publication share a source"
+    );
+    let facts = |r: &ownhealth_core::provenance::ResolvedSrc| -> Vec<(String, String)> {
+        r.facts
+            .iter()
+            .filter(|f| f["table"] == "family_member")
+            .map(|f| {
+                (
+                    f["id"].as_str().unwrap_or_default().to_string(),
+                    f["status"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    };
+    let resolved = resolve_src(&mut tx, &src).await?.expect("the source");
+    assert_eq!(
+        facts(&resolved),
+        [(endpoint.id.to_string(), "current".to_string())],
+        "{:?}",
+        resolved.facts
+    );
+
+    // Lucía's file publishes through her file endpoint; it leaves, and a person links Tomás by hand
+    let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let link = one_item(&mut tx, linked, intake::LINK).await?;
+    let mut step = sqlx::Connection::begin(&mut *tx).await?;
+    approve(&mut step, &link, user, json!({})).await?;
+    step.commit().await?;
+    let file_endpoint = the_shared(&mut tx, lucia).await?.id;
+    let src: String = sqlx::query_scalar(published).bind(linked).fetch_one(&mut *tx).await?;
+    let mut step = sqlx::Connection::begin(&mut *tx).await?;
+    retract_document_facts(&mut step, linked, "synthetic withdrawal").await?;
+    step.commit().await?;
+    let manual = SrcRef::New(SrcIn {
+        profile_id: Some(lucia),
+        ..SrcIn::new("manual")
+    });
+    let mut step = sqlx::Connection::begin(&mut *tx).await?;
+    ancestors::link_descendant(&mut step, &endpoint, lucia, "GGRFTH", false, user, &manual).await?;
+    step.commit().await?;
+    let successor = the_shared(&mut tx, lucia).await?.id;
+    assert!(
+        successor != file_endpoint,
+        "positive control: the manual link is a new row"
+    );
+    let resolved = resolve_src(&mut tx, &src).await?.expect("the source");
+    let named: Vec<String> = facts(&resolved).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(
+        (
+            named.iter().filter(|id| **id == file_endpoint.to_string()).count(),
+            named.contains(&successor.to_string())
+        ),
+        (1, false),
+        "the publication names the link that accepted it, not {successor}: {:?}",
+        resolved.facts
+    );
+    Ok(())
+}

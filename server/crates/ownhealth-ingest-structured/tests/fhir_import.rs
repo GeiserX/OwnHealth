@@ -3322,3 +3322,48 @@ async fn timed_fhir_results_on_one_day_stay_two_collections() -> R {
     );
     Ok(())
 }
+
+/// Our generic restriction names no category, so only a relative may carry it as a known mark. A lab
+/// Observation whose only privacy tag is `restricted` is a tag this version cannot place: it waits for
+/// a person and never lands as an unlabelled lab that a `read:labs` reader without `read:sensitive`
+/// could list (#328 review round 14). The same Observation without the tag lands, as a control.
+#[tokio::test]
+async fn a_lab_carrying_only_the_relative_restriction_is_held_not_stored_unlabelled() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let mut docs = Vec::new();
+    for (restricted, name) in [(true, "restricted.json"), (false, "plain.json")] {
+        let mut bundle = ferritin_bundle("Ferritin", "ng/mL")?;
+        bundle["id"] = json!(format!("vendor-{name}"));
+        bundle["entry"][1]["resource"]["id"] = json!(format!("ferritin-{name}"));
+        if restricted {
+            bundle["entry"][1]["resource"]["meta"] = json!({"tag": [{"system": ownhealth_core::family::SENSITIVITY_TAG, "code": ownhealth_core::family::RESTRICTED}]});
+        }
+        let doc = store_doc(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            bundle.to_string().as_bytes(),
+            name,
+            JSON,
+        )
+        .await?;
+        import_fhir(&mut tx, &env.blobs, doc).await?;
+        docs.push(doc);
+    }
+    let landed: Vec<Option<Uuid>> = obs(&mut tx, p)
+        .await?
+        .into_iter()
+        .filter(|o| o.loinc.as_deref() == Some("2276-4"))
+        .map(|o| o.document_id)
+        .collect();
+    assert_eq!(landed, vec![Some(docs[1])], "only the untagged lab lands");
+    let held = items(&mut tx, docs[0], Some("fhir_unmapped")).await?;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].payload["resource_type"], "Observation", "{held:?}");
+    assert!(items(&mut tx, docs[1], Some("fhir_unmapped")).await?.is_empty());
+    Ok(())
+}
