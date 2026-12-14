@@ -284,12 +284,18 @@ pub async fn resource_versions(
     let table = identity.table;
     let category = if table == "observation" {
         "f.category"
-    } else if table == crate::family::TABLE || crate::records::KINDS.iter().any(|(_, t)| *t == table) {
+    } else if table == crate::family::TABLE
+        || crate::records::KINDS.iter().any(|(_, t)| *t == table)
+        || crate::health_log::kind_for_table(table).is_some()
+    {
         "null::text"
     } else {
         return Err(Error::Invalid(format!("unknown FHIR projection table {table}")));
     };
-    let same_medicine = if identity.medicine.is_some() {
+    let log = crate::health_log::kind_for_table(table);
+    let same_medicine = if identity.medicine.is_some() && table == "dose_event" {
+        " and coalesce(received.data->>'medicine', upstream.medicine) = $4 and $5::text is null"
+    } else if identity.medicine.is_some() {
         " and coalesce(received.data->>'name', f.name) = $4
           and (case when received.data->>'name' is not null then received.data->>'code' else f.code end)
               is not distinct from $5"
@@ -303,30 +309,40 @@ pub async fn resource_versions(
     } else {
         ""
     };
-    // A manual visit edit keeps its own source. The nearest imported ancestor supplies the
+    // A manual visit or health log edit keeps its own source. The nearest imported ancestor supplies the
     // upstream identity and received content, while the current row remains the correction target.
-    let upstream = if table == "encounter" {
-        "join lateral (
+    let upstream = if table == "encounter" || log.is_some() {
+        let medicine = if table == "dose_event" { ", origin.medicine" } else { "" };
+        format!(
+            "join lateral (
             with recursive lineage(id, src_id, fhir, supersedes) as (
                 select f.id, f.src_id, f.fhir, f.supersedes
                 union all
                 select p.id, p.src_id, p.fhir, p.supersedes
                 from lineage l join src previous on previous.id = l.src_id
-                join encounter p on p.id = l.supersedes
+                join {table} p on p.id = l.supersedes
                 where previous.kind <> 'fhir_import' and p.profile_id = $1 and p.status = 'superseded'
             )
-            select l.id, l.src_id, l.fhir from lineage l join src proof on proof.id = l.src_id
+            select l.id, l.src_id, l.fhir{medicine} from lineage l join src proof on proof.id = l.src_id
+            join {table} origin on origin.id = l.id
             where proof.kind = 'fhir_import'
          ) upstream on true"
+        )
     } else {
-        "cross join lateral (select f.id, f.src_id, f.fhir) upstream"
+        "cross join lateral (select f.id, f.src_id, f.fhir) upstream".to_string()
+    };
+    let labels = log.map_or_else(|| "f.sensitivity".into(), |spec| spec.sensitivity_sql("f"));
+    let statuses = if log.is_some() {
+        "'current', 'provisional', 'retracted'"
+    } else {
+        "'current', 'provisional'"
     };
     // An accepted review item keeps the received version even if approval rewrote the FHIR.
     let sql = format!(
         "select f.id, coalesce(coalesce(nullif(received.data->'fhir', 'null'::jsonb), upstream.fhir) = $3
                   {same_medicine}, false) as same_json,
          {SOURCE_COLUMNS},
-         cardinality(f.sensitivity) > 0 as sensitive, {category} as category
+         cardinality({labels}) > 0 as sensitive, {category} as category
          from {table} f {upstream} join src s on s.id = upstream.src_id left join document d on d.id = s.document_id
          {SOURCE_ISSUER_JOINS}
          left join lateral (
@@ -337,7 +353,7 @@ pub async fn resource_versions(
               and r.payload->'src'->>'import_ref' = s.import_ref and upstream.id = any(r.result_ids)
             limit 1
          ) received on true
-         where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ('current', 'provisional')
+         where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ({statuses})
             and s.import_ref like $2{shared_fence}
          order by f.recorded_at desc, f.id{row_lock}"
     );
