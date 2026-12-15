@@ -614,8 +614,9 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
             sqlx::query("set local lock_timeout = '500ms'")
                 .execute(&mut *tx)
                 .await?;
+            // the bound stays on through the failure item below: its profile-bound insert can wait on a
+            // profile row lock as well; `set local` ends with this transaction
             release_dead_job_files(&mut tx, &job).await?;
-            sqlx::query("reset lock_timeout").execute(&mut *tx).await?;
             sqlx::query("update job set state = 'dead', finished_at = coalesce(finished_at, now()) where id = $1")
                 .bind(job.id)
                 .execute(&mut *tx)

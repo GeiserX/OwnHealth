@@ -448,6 +448,18 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
         drop(go_tx);
         landing.abort();
         let _ = writer.join();
+        // abort cannot interrupt a landing already blocked in its synchronous File::open of the
+        // FIFO (it may have got there just before the deadline): open and close the write end until
+        // the landing task ends, so that read sees EOF and the runtime can shut down
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !landing.is_finished() && std::time::Instant::now() < release_deadline {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&pipe);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         return Err(e);
     }
     anyhow::ensure!(
