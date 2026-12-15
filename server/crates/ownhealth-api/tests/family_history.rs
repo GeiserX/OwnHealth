@@ -236,6 +236,22 @@ async fn add_list_correct_and_retract_a_relative() -> R {
     )
     .await?;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    // a heart attack at 99 for a living uncle born 68 years ago, or at 70 for one who died at 64
+    use chrono::Datelike;
+    let born = chrono::Utc::now().year() - 68;
+    for body in [
+        json!({"relationship": "PUNCLE", "born_year": born, "conditions": [{"kind": "mi", "onset_age": 99}]}),
+        json!({"relationship": "PUNCLE", "death_age": 64, "conditions": [{"kind": "mi", "onset_age": 70}]}),
+    ] {
+        let (s, e) = send(&a, "alex", "POST", "/profiles/alex/family", Some(body)).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+        assert!(
+            e["detail"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("is above the relative's age")),
+            "{e}"
+        );
+    }
 
     // a new version keeps the link when the body does not name it
     let mid = mom["id"].as_str().unwrap_or_default().to_string();

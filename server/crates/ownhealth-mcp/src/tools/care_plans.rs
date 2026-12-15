@@ -341,6 +341,7 @@ pub async fn list_appointments(call: &mut Call<'_>) -> ToolResult<Answer> {
     let limit = v2::collection_limit(&call.args);
     let more = records.len() > limit;
     records.truncate(limit);
+    super::records::add_corroborating(call, &perm, &mut records, &backing).await?;
     let audit = records
         .iter()
         .filter_map(|row| {
@@ -515,6 +516,7 @@ pub async fn list_supplement_plans(call: &mut Call<'_>) -> ToolResult<Answer> {
     let limit = v2::collection_limit(&call.args);
     let more = records.len() > limit;
     records.truncate(limit);
+    super::records::add_corroborating(call, &perm, &mut records, &backing).await?;
     let audit = records
         .iter()
         .filter_map(|row| {
@@ -559,6 +561,7 @@ pub static APPOINTMENT: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                     next_fields: None,
                     required_documents: Vec::new(),
+                    replaces_note: None,
                 },
                 sources: candidate.sources,
             })
@@ -653,11 +656,11 @@ async fn appointment_permission(
     draft: &ChangeDraft,
 ) -> ToolResult<()> {
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", v2::WRITE_GRANT]).into());
     }
     let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
     if sensitive(new_labels) && !ctx.permission.may_read_sensitive("read:records") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", "read:sensitive"]).into());
     }
     appointment_target(&mut *conn, ctx, draft).await?;
     if let Some(visit_val) = draft.fields.as_ref().and_then(|fields| fields.get("visit_id")) {
@@ -837,7 +840,7 @@ async fn prepare_appointment(
     } else {
         model.insert("profile_id".into(), json!(profile_id));
         let input: AppointmentIn = serde_json::from_value(Value::Object(model)).map_err(|_| v2::bad_input())?;
-        input.validate().map_err(|_| v2::bad_input())?;
+        input.validate().map_err(v2::invalid_model)?;
         Some(input)
     };
     Ok(AppointmentChange {
@@ -952,6 +955,7 @@ pub static SUPPLEMENT_PLAN: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                     next_fields: None,
                     required_documents: Vec::new(),
+                    replaces_note: None,
                 },
                 sources: candidate.sources,
             })
@@ -1033,11 +1037,11 @@ async fn supplement_plan_permission(
     draft: &ChangeDraft,
 ) -> ToolResult<()> {
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", v2::WRITE_GRANT]).into());
     }
     let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
     if sensitive(new_labels) && !ctx.permission.may_read_sensitive("read:records") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", "read:sensitive"]).into());
     }
     supplement_plan_target(&mut *conn, ctx, draft).await?;
     if let Some(course_val) = draft.fields.as_ref().and_then(|fields| fields.get("course_id")) {
@@ -1193,7 +1197,7 @@ async fn prepare_supplement_plan(
     } else {
         model.insert("profile_id".into(), json!(profile_id));
         let input: SupplementPlanIn = serde_json::from_value(Value::Object(model)).map_err(|_| v2::bad_input())?;
-        input.validate().map_err(|_| v2::bad_input())?;
+        input.validate().map_err(v2::invalid_model)?;
         Some(input)
     };
     Ok(SupplementPlanChange {

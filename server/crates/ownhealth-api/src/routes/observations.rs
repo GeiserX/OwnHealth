@@ -14,11 +14,11 @@ use axum::{Json, Router};
 use chrono::{Days, NaiveDate, NaiveTime, TimeZone, Utc};
 use ownhealth_core::Error;
 use ownhealth_core::Runtime;
-use ownhealth_core::access::{Permission, Principal, PrincipalKind, accessible_profiles};
+use ownhealth_core::access::{Permission, Principal, PrincipalKind, lock_own_permission};
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
 use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_named, groups_shown, shown_groups, src_labels};
 use ownhealth_core::lifecycle;
-use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
+use ownhealth_core::observations::{CATEGORIES, Observation, ObservationQuery, category_scope, list_observations};
 use ownhealth_core::pyjson::decimal_to_f64;
 use ownhealth_core::records::list_records;
 use ownhealth_normalize::{self as normalize, AliasIn, ResolveQuery, tables};
@@ -38,13 +38,6 @@ pub fn router() -> Router<Runtime> {
         .route("/aliases", post(add_alias))
 }
 
-const CATEGORY_SCOPE: [(&str, &str); 5] = [
-    ("laboratory", "read:labs"),
-    ("vital-signs", "read:vitals"),
-    ("activity", "read:wearables"),
-    ("survey", "read:records"),
-    ("exam", "read:records"),
-];
 const UNITS: [&str; 3] = ["si", "conventional", "as_reported"];
 
 fn bad_input(message: impl Into<String>) -> ApiError {
@@ -267,19 +260,17 @@ fn docs_of<'a>(rows: impl IntoIterator<Item = &'a Observation>) -> Vec<Uuid> {
 
 fn allowed(perm: &Permission, category: Option<&str>) -> Result<Vec<&'static str>, Failure> {
     if let Some(category) = non_empty(category) {
-        let Some((cat, scope)) = CATEGORY_SCOPE.iter().find(|(c, _)| *c == category) else {
+        // one category-to-scope table for every reader and writer: ownhealth_core::observations
+        let Some(cat) = CATEGORIES.into_iter().find(|c| *c == category) else {
             return Err(bad_input(format!("Unknown category {}.", py_repr(category))).into());
         };
+        let scope = category_scope(cat);
         if !perm.has(scope) {
             return Err(Error::access_denied("insufficient_scope", format!("This needs {scope}.")).into());
         }
         return Ok(vec![cat]);
     }
-    let cats: Vec<&str> = CATEGORY_SCOPE
-        .iter()
-        .filter(|(_, s)| perm.has(s))
-        .map(|(c, _)| *c)
-        .collect();
+    let cats: Vec<&str> = CATEGORIES.into_iter().filter(|c| perm.has(category_scope(c))).collect();
     if cats.is_empty() {
         return Err(Error::access_denied(
             "insufficient_scope",
@@ -288,13 +279,6 @@ fn allowed(perm: &Permission, category: Option<&str>) -> Result<Vec<&'static str
         .into());
     }
     Ok(cats)
-}
-
-fn category_scope(category: &str) -> &'static str {
-    CATEGORY_SCOPE
-        .iter()
-        .find(|(c, _)| *c == category)
-        .map_or("read:labs", |(_, scope)| *scope)
 }
 
 /// Whether `perm` reads a row of `category` among categories `cats`, sensitive or not.
@@ -336,13 +320,21 @@ async fn audit(
     Ok(())
 }
 
-async fn query_groups(conn: &mut PgConnection, q: &str, household_id: Uuid) -> ApiResult<BTreeSet<String>> {
+async fn query_groups(
+    conn: &mut PgConnection,
+    q: &str,
+    household_id: Uuid,
+    profile_id: Uuid,
+    lang: &str,
+) -> ApiResult<BTreeSet<String>> {
     let res = normalize::resolve_analyte(
         Some(conn),
         q,
         &ResolveQuery {
-            lang: "es",
+            lang,
             household_id: Some(household_id),
+            profile_id: Some(profile_id),
+            lookup: true,
             ..Default::default()
         },
     )
@@ -411,7 +403,7 @@ async fn observations(
         .filter(|r| behind.as_ref().is_none_or(|b| b.contains(&r.alias_group)))
         .collect();
     if let Some(text_q) = text_q {
-        let groups = query_groups(&mut tx, text_q, perm.profile.household_id).await?;
+        let groups = query_groups(&mut tx, text_q, perm.profile.household_id, perm.profile.id, lang).await?;
         let fq = tables::fold(text_q);
         rows.retain(|r| groups.contains(&r.alias_group) || tables::fold(&r.printed_name).contains(&fq));
     }
@@ -472,6 +464,7 @@ async fn group_for_code(
     profile_id: Uuid,
     code: &str,
     household_id: Uuid,
+    lang: &str,
     visible: impl Fn(&str, bool) -> bool,
 ) -> ApiResult<Option<String>> {
     let c = code.strip_prefix("LOINC:").unwrap_or(code);
@@ -501,8 +494,10 @@ async fn group_for_code(
         Some(conn),
         code,
         &ResolveQuery {
-            lang: "es",
+            lang,
             household_id: Some(household_id),
+            profile_id: Some(profile_id),
+            lookup: true,
             ..Default::default()
         },
     )
@@ -827,7 +822,7 @@ async fn trend(
     let behind = groups_named(&mut tx, &perm, profile_id, code, None, visible).await?;
     let found = match &behind {
         Some(b) => b.first().cloned(),
-        None => group_for_code(&mut tx, profile_id, code, perm.profile.household_id, visible).await?,
+        None => group_for_code(&mut tx, profile_id, code, perm.profile.household_id, lang, visible).await?,
     };
     let Some(group) = found else {
         return Err(ApiError::new(
@@ -937,6 +932,7 @@ async fn trend(
                     "loinc": r.loinc,
                     "lab": Value::Null,
                     "method_change": false,
+                    "id": r.id,
                     "src": r.src_id,
                     "src_label": Value::Null,
                     "status": Value::Null,
@@ -1013,6 +1009,7 @@ async fn trend(
             "loinc": r.loinc,
             "lab": Value::Null,
             "method_change": method_change,
+            "id": r.id,
             "src": r.src_id,
             "src_label": Value::Null,
             "status": if unassessed { Value::Null } else { statuses.get(&status_key).cloned().unwrap_or(Value::Null) },
@@ -1127,6 +1124,8 @@ async fn trend(
     }
     let mut annotations: Vec<Value> = Vec::new();
     if perm.has("read:records") {
+        // the medicine marks read the records: a break-glass read:records is used here
+        perm.record_read(&["read:records"]);
         let meds = list_records(
             &mut tx,
             "medication",
@@ -1296,7 +1295,7 @@ async fn add_alias(State(rt): State<Runtime>, caller: Caller, body: axum::body::
             }
         }
     }
-    for k in ["lang", "loinc", "unit", "specimen"] {
+    for k in ["lang", "loinc", "unit", "specimen", "scope"] {
         if let Some(v) = body.get(k).filter(|v| !v.is_null() && !v.is_string()) {
             return Err(invalid(
                 "string_type",
@@ -1314,6 +1313,20 @@ async fn add_alias(State(rt): State<Runtime>, caller: Caller, body: axum::body::
             json!(l),
         ));
     }
+    // An alias is for the profile under review unless the reviewer shares it with the household,
+    // which needs review access to every profile in it.
+    let shared = match field("scope") {
+        None | Some("profile") => false,
+        Some("household") => true,
+        Some(other) => {
+            return Err(invalid(
+                "literal_error",
+                &["body", "scope"],
+                "Input should be 'profile' or 'household'",
+                json!(other),
+            ));
+        }
+    };
     let (profile, alias, alias_group) = (
         field("profile").unwrap_or_default(),
         field("alias").unwrap_or_default(),
@@ -1323,10 +1336,30 @@ async fn add_alias(State(rt): State<Runtime>, caller: Caller, body: axum::body::
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, profile, None, Some("review")).await?;
     let household_id = perm.profile.household_id;
+    let targets: Vec<Uuid> = if shared {
+        sqlx::query_scalar("select id from profile where household_id = $1 order by id")
+            .bind(household_id)
+            .fetch_all(&mut *tx)
+            .await?
+    } else {
+        vec![perm.profile.id]
+    };
+    // Keep each ordinary grant stable through the alias write and re-derivation.
+    for &id in &targets {
+        let grant = lock_own_permission(&mut tx, principal, id).await?;
+        if grant.profile.household_id != household_id || !grant.can("review") {
+            return Err(Error::access_denied(
+                "insufficient_scope",
+                "Sharing an alias with the household needs review access to every profile in it.",
+            )
+            .into());
+        }
+    }
     let alias_id = normalize::add_alias(
         &mut tx,
         &AliasIn {
             household_id,
+            profile_id: (!shared).then_some(perm.profile.id),
             alias,
             alias_group,
             lang: field("lang"),
@@ -1341,11 +1374,10 @@ async fn add_alias(State(rt): State<Runtime>, caller: Caller, body: axum::body::
         Error::Invalid(m) => Failure::Api(bad_input(m)),
         other => Failure::Api(other.into()),
     })?;
+    // re-derive exactly the profiles the alias now applies to
     let mut changed = 0i64;
-    for other in accessible_profiles(&mut tx, principal).await? {
-        if other.profile.household_id == household_id && other.can("review") {
-            changed += normalize::rederive(&mut tx, Some(other.profile.id), None).await?;
-        }
+    for id in targets {
+        changed += normalize::rederive(&mut tx, Some(id), None).await?;
     }
     let mut ev = AuditEvent::new(principal.actor_kind(), via(principal), "alias_add");
     ev.actor_id = principal.user_id;

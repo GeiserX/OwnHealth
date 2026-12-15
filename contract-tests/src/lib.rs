@@ -691,6 +691,24 @@ impl Mcp {
     }
 
     /// A successful tools/call: its envelope (fails on isError).
+    /// The handle a minimal token names its one profile by. Minimal mode takes no slug: it refuses
+    /// any other name with the same answer, which lists the token's handles (`allowed`).
+    pub async fn only_handle(&self) -> anyhow::Result<String> {
+        let r = self
+            .call(
+                "list_records",
+                json!({"profile": "unknown", "kind": "condition"}),
+            )
+            .await?;
+        if r.code() != Some("profile_not_granted") {
+            bail!("expected a refusal listing the handles: {}", r.sc);
+        }
+        match r.sc["allowed"].as_array().map(Vec::as_slice) {
+            Some([one]) => Ok(one.as_str().context("a handle")?.to_string()),
+            _ => bail!("expected one handle: {}", r.sc),
+        }
+    }
+
     pub async fn ok(&self, name: &str, args: Value) -> anyhow::Result<Value> {
         let r = self.call(name, args).await?;
         if r.is_error {
