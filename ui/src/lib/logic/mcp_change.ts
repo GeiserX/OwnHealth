@@ -50,3 +50,13 @@ export function changeRows(change: Change): ChangeRow[] {
 export function storedValuesUnknown(change: Change): boolean {
 	return change.draft.record_kind === 'family_member' && !!change.draft.fields && change.next_fields == null;
 }
+
+/** The series a daily value's correction targets, as the wearables page names it: `Sample phone ·
+ * step-sum (1)`. Null for a proposal made before the server sent the source and method. */
+export function dailySeriesLabel(change: Change): string | null {
+	const { source, method_key, method_version } = change.previous_fields ?? {};
+	if (change.draft.record_kind !== 'wearable_derived_day' || typeof source !== 'string' || typeof method_key !== 'string') {
+		return null;
+	}
+	return `${source} · ${method_key} (${String(method_version ?? '')})`;
+}

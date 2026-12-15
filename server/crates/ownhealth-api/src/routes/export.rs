@@ -94,7 +94,7 @@ async fn export(
         OpenOptions::new().create_new(true).read(true).write(true).open(&path)
     })
     .map_err(internal)?;
-    // The cycle history goes into the archive only for a caller whose own grant reads it.
+    // The cycle history and derived wearables go into the archive only for a caller whose grant reads them.
     let reach = ExportReach::of(&perm);
     // Totals that count cycle content follow the cycle gate in the audit log.
     let cycle_content =

@@ -1264,6 +1264,7 @@ async fn a_document_left_out_for_a_hidden_id_leaves_its_file_and_count_out_too()
         ExportReach {
             cycle: false,
             cycle_cgm: false,
+            ..ExportReach::FULL
         },
     )
     .await?;
@@ -1468,5 +1469,61 @@ async fn exported_dose_references_the_issuer_course_id_and_inherits_live_labels(
     let raw = ndjson(&read(&mut zip, "ownhealth/dose_event.ndjson")?)?;
     assert_eq!(raw[0]["course_id"], json!(course));
     assert_eq!(raw[0]["sensitivity"], json!(["mental_health"]));
+    Ok(())
+}
+
+/// A daily CSV the export may not carry (sensitive, for a caller without `read:sensitive`) leaves out
+/// its citations everywhere: the raw `src` rows and the FHIR Provenance too.
+#[tokio::test]
+async fn a_withheld_daily_csv_leaves_no_provenance() -> R {
+    use ownhealth_core::access::{Principal, lock_own_permission};
+    use ownhealth_core::derived_wearables as dw;
+    use ownhealth_ops::export::export_profile_with_wearables;
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let f = create_rivera_family(&mut c, "Rivera (daily export)").await?;
+    let pid = f.profile("alex");
+    let csv = concat!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+        "2026-03-29,steps,sum,560,count,Sample phone,apple_health,step-sum,1,null,Europe/Madrid,day,0.25,18,true\n",
+    );
+    let mut tx = db.pool.begin().await?;
+    let perm = lock_own_permission(&mut tx, &Principal::session(f.user("alex"), f.household_id), pid).await?;
+    let preview = dw::parse(csv.as_bytes())?;
+    let id = dw::save(&mut tx, &perm, "synthetic-steps.csv", csv.as_bytes(), &preview).await?;
+    let src: String = sqlx::query_scalar("select src_id from wearable_derived_day where derivation_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let cites = |access| {
+        let (blobs, pool, src) = (&blobs, &db.pool, src.clone());
+        async move {
+            let mut conn = pool.acquire().await?;
+            let mut out = Cursor::new(Vec::new());
+            export_profile_with_wearables(&mut conn, blobs, pid, &mut out, "zip", access).await?;
+            let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+            let provenance = ndjson(&read(&mut z, "fhir/Provenance.ndjson")?)?;
+            let raw = match read(&mut z, "ownhealth/src.ndjson") {
+                Ok(bytes) => ndjson(&bytes)?,
+                Err(_) => Vec::new(),
+            };
+            let named = |rows: &[Value]| rows.iter().any(|row| row.to_string().contains(&src));
+            Ok::<_, anyhow::Error>((named(&provenance), named(&raw)))
+        }
+    };
+    assert_eq!(
+        cites((true, true)).await?,
+        (true, true),
+        "the export carries a readable CSV's citations"
+    );
+    assert_eq!(
+        cites((true, false)).await?,
+        (false, false),
+        "a withheld CSV's citations were exported"
+    );
     Ok(())
 }
