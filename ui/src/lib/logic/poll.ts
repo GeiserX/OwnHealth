@@ -48,3 +48,14 @@ export function poller(opts: {
 		stop
 	};
 }
+
+/** GET /jobs defaults to 50 results even for explicit IDs, and accepts at most 200. */
+export function jobQueries(ids: number[]) {
+	const queries = [];
+	const limit = 200;
+	for (let start = 0; start < ids.length; start += limit) {
+		const batch = ids.slice(start, start + limit);
+		queries.push({ ids: batch.join(','), limit: batch.length });
+	}
+	return queries;
+}

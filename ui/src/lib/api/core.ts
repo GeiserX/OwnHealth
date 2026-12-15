@@ -1,6 +1,7 @@
 // Typed fetch wrapper and the foundation endpoints. Same-origin; the session cookie rides along.
 import { filenameFromDisposition } from '#lib/logic/download';
 import { validationDetail } from '#lib/logic/errors';
+import { jobQueries } from '#lib/logic/poll';
 import { app } from '#lib/state/app.svelte';
 import type { ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, SourceDetail, Uuid } from './types';
 
@@ -11,7 +12,9 @@ export class ApiError extends Error {
 		message: string,
 		public allowed: string[] = [],
 		// What the server says to do instead ('Ask by position instead: …'), when it says one.
-		public fix: string | null = null
+		public fix: string | null = null,
+		// The rest of the answer's detail: the field a date_range names, the names drug_unknown offers.
+		public detail: Record<string, unknown> = {}
 	) {
 		super(message);
 	}
@@ -40,6 +43,7 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 		let message = res.statusText;
 		let allowed: string[] = [];
 		let fix: string | null = null;
+		let detail: Record<string, unknown> = {};
 		try {
 			const body = await res.json();
 			const d = body?.detail;
@@ -49,13 +53,14 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 				message = d.message ?? message;
 				allowed = d.allowed ?? [];
 				fix = typeof d.fix === 'string' ? d.fix : null;
+				detail = d;
 			} else if (typeof d === 'string') message = d;
 		} catch {
 			/* not JSON */
 		}
 		// A session that ended mid-use: the layout shows the sign-in screen instead of a broken page.
 		if (res.status === 401 && !path.startsWith('/auth/')) app.unauthenticated = true;
-		throw new ApiError(res.status, code, message, allowed, fix);
+		throw new ApiError(res.status, code, message, allowed, fix, detail);
 	}
 	return res;
 }
@@ -109,12 +114,17 @@ export function browserZone(): string {
 
 // The browser's zone travels with every upload: a CGM export's wall-clock times are read in it when
 // the server has no OWNHEALTH_TIMEZONE.
-export function uploadFiles(profile: string, files: File[]): Promise<{ items: ImportItem[] }> {
+export function uploadFiles(profile: string, files: File[], archive = false): Promise<{ items: ImportItem[] }> {
 	const form = new FormData();
 	form.set('profile', profile);
+	if (archive) form.set('archive', 'true');
 	const zone = browserZone();
 	if (zone) form.set('timezone', zone);
 	for (const f of files) form.append('files', f, f.name);
 	return request('POST', '/imports', { body: form });
 }
-export const listJobs = (ids?: number[]) => get<{ jobs: JobInfo[] }>('/jobs', { ids: ids?.join(',') });
+export async function listJobs(ids?: number[]) {
+	if (!ids) return get<{ jobs: JobInfo[] }>('/jobs');
+	const pages = await Promise.all(jobQueries(ids).map((query) => get<{ jobs: JobInfo[] }>('/jobs', query)));
+	return { jobs: pages.flatMap((page) => page.jobs) };
+}

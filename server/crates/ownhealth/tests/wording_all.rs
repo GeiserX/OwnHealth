@@ -30,6 +30,7 @@ const SLUGS: [&str; 4] = ["alex", "sam", "lucia", "carmen"];
 /// Every user-facing output we compute. One line per source.
 const SOURCES: &[(&str, Source)] = &[
     ("status", |s| Box::pin(status(s))),
+    ("clinical_archive", |_| Box::pin(async { archive_words() })),
     ("fitbit_takeout", |_| Box::pin(async { fitbit_takeout_words() })),
     ("dashboard", |s| Box::pin(dashboards(s))),
     ("check_drug", |s| Box::pin(drug_checks(s))),
@@ -97,6 +98,7 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async { dict_words("i2_transfer_") })
     }),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
+    ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
     ("project_support", |_| {
         Box::pin(async { dict_words("st_project_support") })
@@ -108,11 +110,39 @@ const SOURCES: &[(&str, Source)] = &[
             Ok(words)
         })
     }),
+    ("health_log", |_| {
+        Box::pin(async {
+            let mut words = dict_words("hl_")?;
+            words.push(json!({"link_read_only": ownhealth_api::routes::health_log::LINK_READ_ONLY}));
+            Ok(words)
+        })
+    }),
+    ("review_source_conflicts", |_| {
+        Box::pin(async {
+            Ok(vec![json!([
+                ownhealth_core::review_locks::SOURCE_CHANGED,
+                ownhealth_mcp::tools::propose::PROPOSAL_SOURCE_MISMATCH
+            ])])
+        })
+    }),
     ("mcp_v2_review", |_| {
         Box::pin(async {
             let mut words = dict_words("i2_mc_")?;
             let tool = &ownhealth_mcp::tools::change::SPEC;
             words.push(json!({"title": tool.title, "description": tool.description}));
+            Ok(words)
+        })
+    }),
+    ("notes_and_directives", |_| {
+        Box::pin(async {
+            let mut words = dict_words("notes_")?;
+            words.extend(dict_words("dr_")?);
+            use ownhealth_mcp::tools::notes::{DIRECTIVES_SPEC, GET_SPEC, LIST_SPEC};
+            for tool in [&LIST_SPEC, &GET_SPEC, &DIRECTIVES_SPEC] {
+                words.push(json!({"title": tool.title, "description": tool.description}));
+            }
+            // What the REST API answers when a note change is refused.
+            words.push(ownhealth_core::notes::phrases());
             Ok(words)
         })
     }),
@@ -246,6 +276,40 @@ fn rust_message_sentences(code: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+fn archive_words() -> anyhow::Result<Vec<Value>> {
+    use ownhealth_api::routes::review::ARCHIVE_REVIEW_REQUIRED;
+    use ownhealth_core::documents::{
+        ARCHIVE_EXISTING_PDF, ARCHIVE_EXISTING_SIDECAR, ARCHIVE_FILE_UNAVAILABLE, ARCHIVE_INVALID_SIDECAR,
+        ARCHIVE_REMOVED_FHIR, ARCHIVE_SIDECAR_TOO_LARGE, ARCHIVE_UNSUPPORTED_FILE,
+    };
+    let mut words = dict_words("arc_")?;
+    // The archive route and the core archive module, whose sidecar refusals the upload route forwards.
+    for code in [
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ownhealth-api/src/routes/archive.rs"
+        )),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../ownhealth-core/src/archive.rs")),
+    ] {
+        words.extend(rust_message_sentences(code).into_iter().map(Value::String));
+    }
+    words.extend(
+        [
+            ARCHIVE_REVIEW_REQUIRED,
+            ARCHIVE_EXISTING_PDF,
+            ARCHIVE_EXISTING_SIDECAR,
+            ARCHIVE_SIDECAR_TOO_LARGE,
+            ARCHIVE_INVALID_SIDECAR,
+            ARCHIVE_UNSUPPORTED_FILE,
+            ARCHIVE_FILE_UNAVAILABLE,
+            ARCHIVE_REMOVED_FHIR,
+        ]
+        .into_iter()
+        .map(|message| json!(message)),
+    );
+    Ok(words)
 }
 
 fn session_report_words() -> anyhow::Result<Vec<Value>> {

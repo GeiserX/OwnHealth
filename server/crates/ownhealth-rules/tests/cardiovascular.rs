@@ -479,6 +479,7 @@ fn lipids(tc: &str, hdl: &str, unit: &str) -> Draw {
         ]
         .into_iter()
         .collect(),
+        ..Default::default()
     }
 }
 
@@ -706,6 +707,7 @@ fn every_published_validity_limit_is_a_refusal_with_its_reason() {
         )]
         .into_iter()
         .collect(),
+        ..Default::default()
     };
     let (code, why) = reason(&run(
         "score2",
@@ -727,6 +729,7 @@ fn every_published_validity_limit_is_a_refusal_with_its_reason() {
         )]
         .into_iter()
         .collect(),
+        ..Default::default()
     };
     let items = run(
         "score2",
@@ -832,6 +835,7 @@ fn every_published_validity_limit_is_a_refusal_with_its_reason() {
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
     ];
     let items = run("score2", &two, &p, &facts(), &[]);
@@ -1382,6 +1386,7 @@ fn the_newest_lipids_count_by_their_own_date_not_by_their_report() {
         ]
         .into_iter()
         .collect(),
+        ..Default::default()
     };
     let it = &run(
         "score2",

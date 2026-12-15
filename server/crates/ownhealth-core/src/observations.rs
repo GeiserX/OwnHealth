@@ -165,6 +165,18 @@ impl ObservationIn {
         Ok(())
     }
 
+    /// Drop the reference range and everything derived from it: the numeric bounds and the
+    /// interpretation of a numeric value, which only a range can give. A non-numeric value keeps
+    /// its interpretation, since a printed qualitative result can carry one without a range.
+    /// Returns whether the interpretation changed.
+    pub fn clear_reference_range(&mut self) -> bool {
+        self.printed_ref_range = None;
+        self.ref_low = None;
+        self.ref_high = None;
+        self.ref_applies = None;
+        self.value_num.is_some() && self.interpretation.take().is_some()
+    }
+
     /// `ObservationIn.model_validate(dict)`.
     pub fn from_json(v: Value) -> Result<ObservationIn> {
         let obs: ObservationIn = serde_json::from_value(v).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -302,6 +314,25 @@ impl Observation {
     }
 }
 
+/// The UTC offset a timed (`exact`) row keeps, in minutes: a whole number of minutes from -14:00 to
+/// +14:00, as FHIR and the `observation` table allow. An importer marks a time `exact` only when this
+/// accepts its offset.
+pub fn exact_offset_minutes(at: &DateTime<FixedOffset>) -> Result<i16> {
+    let offset_secs = at.offset().local_minus_utc();
+    if offset_secs % 60 != 0 {
+        return Err(Error::Invalid(
+            "effective_at offset must be a whole number of minutes".into(),
+        ));
+    }
+    let mins = offset_secs / 60;
+    if !(-840..=840).contains(&mins) {
+        return Err(Error::Invalid(
+            "effective_at offset must be between -14:00 and +14:00".into(),
+        ));
+    }
+    Ok(mins as i16)
+}
+
 /// How a fact was accepted: `auto` (the auto-accept rule), `person` (a click or manual entry), `import`.
 /// `status`: `current` or `provisional`.
 pub struct CommitOptions<'a> {
@@ -343,21 +374,10 @@ pub async fn commit_observation(
     }
     let (effective_date, effective_offset_minutes) = match opts.effective_precision {
         EffectivePrecision::Date => (Some(obs.effective_at.date_naive()), None),
-        EffectivePrecision::Exact => {
-            let offset_secs = obs.effective_at.offset().local_minus_utc();
-            if offset_secs % 60 != 0 {
-                return Err(Error::Invalid(
-                    "effective_at offset must be a whole number of minutes".into(),
-                ));
-            }
-            let mins = offset_secs / 60;
-            if !(-840..=840).contains(&mins) {
-                return Err(Error::Invalid(
-                    "effective_at offset must be between -14:00 and +14:00".into(),
-                ));
-            }
-            (Some(obs.effective_at.date_naive()), Some(mins as i16))
-        }
+        EffectivePrecision::Exact => (
+            Some(obs.effective_at.date_naive()),
+            Some(exact_offset_minutes(&obs.effective_at)?),
+        ),
         EffectivePrecision::Unspecified => (None, None),
     };
     let src = match src {

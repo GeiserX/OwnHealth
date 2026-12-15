@@ -148,6 +148,19 @@ impl World {
             .await?)
     }
 
+    /// The opaque handle a token's answers name `slug`'s profile by outside full mode
+    /// (`v2_contract::minimal_profile_handle`): the only name minimal mode accepts for it.
+    pub async fn handle(&self, token: &str, slug: &str) -> anyhow::Result<String> {
+        use hmac::{Hmac, KeyInit, Mac};
+        let key = Sha256::digest(self.rt.settings.secret_key.as_bytes());
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key)?;
+        mac.update(b"OwnHealth MCP v2 handle");
+        mac.update(b"profile");
+        mac.update(self.token_id(token).await?.as_bytes());
+        mac.update(self.pid(slug).as_bytes());
+        Ok(format!("profile_{}", hex::encode(&mac.finalize().into_bytes()[..16])))
+    }
+
     pub async fn exec(&self, sql: &str) -> R {
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
             .execute(&self.db.pool)
@@ -962,6 +975,8 @@ pub enum StateMode {
     ManyFlags,
     /// Three 4000-character notes.
     Noted,
+    /// No flags and forty notes: more than the status budget outside its pageable list.
+    Crowded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1186,6 +1201,17 @@ impl Services for Fakes {
                         json!({"rules": "ownhealth-rules 0.1.0", "flags": flags, "notes": notes, "state_hash": "sha256:abc"}),
                     )
                 }
+                StateMode::Crowded => {
+                    let notes: Vec<Value> = (10..50)
+                        .map(|i| {
+                            json!({"author_kind": "person", "date": "2026-10-01", "text": format!("note {i} ").repeat(30),
+                                        "src": format!("src_c{i}")})
+                        })
+                        .collect();
+                    Ok(
+                        json!({"rules": "ownhealth-rules 0.1.0", "flags": [], "notes": notes, "state_hash": "sha256:abc"}),
+                    )
+                }
             }
         })
     }
@@ -1200,7 +1226,7 @@ impl Services for Fakes {
     ) -> Result<Value> {
         let body = view.body();
         match self.state_mode() {
-            StateMode::ManyFlags | StateMode::Noted => {
+            StateMode::ManyFlags | StateMode::Noted | StateMode::Crowded => {
                 let mut b = body.clone();
                 b["rules_version"] = body["rules"].clone();
                 Ok(b)
@@ -1226,8 +1252,9 @@ impl Services for Fakes {
                     .collect();
                 return Ok(json!({"drug": {"name": drug, "query": drug}, "pgx": [], "relevant_labs": labs}));
             }
-            // the real lane answers a name outside the drug table this way (ownhealth-rules drugs.rs)
-            if drug.starts_with("zzz") {
+            // the real lane answers a name outside the drug table this way (ownhealth-rules drugs.rs),
+            // a misspelling ("omeprasol") included
+            if drug.starts_with("zzz") || drug == "omeprasol" {
                 return Err(Error::NotFound(format!("Unknown drug '{drug}'.")));
             }
             let g: Option<String> =
@@ -1399,14 +1426,15 @@ impl Services for Fakes {
         value: &'a str,
         _unit: Option<&'a str>,
         _near: Option<[f64; 4]>,
-    ) -> BoxFuture<'a, Result<Option<[f64; 4]>>> {
+    ) -> BoxFuture<'a, Result<Option<ownhealth_mcp::grounding::Located>>> {
         let v = value.replace(',', ".");
         Box::pin(async move {
             Ok(match v.as_str() {
                 "97" => Some([300.0, 120.0, 320.0, 129.0]),
                 "24" => Some([300.0, 136.0, 320.0, 145.0]),
                 _ => None,
-            })
+            }
+            .map(|bbox| ownhealth_mcp::grounding::Located { bbox, mismatch: None }))
         })
     }
 
@@ -1514,7 +1542,7 @@ impl Services for RealWords {
         value: &'a str,
         unit: Option<&'a str>,
         near: Option<[f64; 4]>,
-    ) -> BoxFuture<'a, Result<Option<[f64; 4]>>> {
+    ) -> BoxFuture<'a, Result<Option<ownhealth_mcp::grounding::Located>>> {
         Box::pin(Lanes.ground_value(conn, blobs, document_id, page_no, name, value, unit, near))
     }
     fn page_words<'a>(

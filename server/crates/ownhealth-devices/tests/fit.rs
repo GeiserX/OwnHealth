@@ -85,14 +85,15 @@ async fn a_generated_fit_file_gives_per_minute_heart_rate_and_one_distance_and_e
     assert_eq!(rows(&env, "distance").await?, [(at(fw::RUN_START), end, 5.23)]);
     assert_eq!(rows(&env, "active_energy").await?, [(at(fw::RUN_START), end, 312.0)]);
     assert_eq!(samples(&env).await?, 32);
-    // FIT times are UTC: no offset is stored, even though the activity message carries a local time
+    // FIT times are UTC; the activity message's local time says the watch was at +01:00, and every
+    // sample keeps that offset, so the run falls on its local day
     assert_eq!(
         env.count(
-            "select count(*) from wearable_sample where profile_id = $1 and tz_offset_min is not null",
+            "select count(*) from wearable_sample where profile_id = $1 and tz_offset_min = 60",
             env.fam.profile("lucia"),
         )
         .await?,
-        0
+        32
     );
     // one device, named by the file, its serial number as the external id
     let sources: Vec<(String, Option<String>, Option<String>)> =
@@ -701,6 +702,87 @@ async fn a_refused_upload_is_deleted_and_bytes_another_import_waits_for_stay() -
     Ok(())
 }
 
+/// A one-minute run at `start` (unix seconds) whose activity message says the watch was `offset`
+/// minutes from UTC.
+fn zoned_run(start: i64, offset: i64) -> Vec<u8> {
+    let mut w = fw::Writer::default();
+    fw::file_id(&mut w, 4, fw::SERIAL, fw::WATCH, start);
+    w.define(1, fw::RECORD, &[(253, 4, fw::UINT32), (3, 1, fw::UINT8)]);
+    for s in [0, 30] {
+        w.data(1, &[fw::V::U32(fw::fit_time(start + s)), fw::V::U8(130)]);
+    }
+    w.define(
+        2,
+        fw::SESSION,
+        &[
+            (253, 4, fw::UINT32),
+            (2, 4, fw::UINT32),
+            (5, 1, fw::ENUM),
+            (7, 4, fw::UINT32),
+            (9, 4, fw::UINT32),
+            (11, 2, fw::UINT16),
+        ],
+    );
+    let end = fw::fit_time(start + 60);
+    w.data(
+        2,
+        &[
+            fw::V::U32(end),
+            fw::V::U32(fw::fit_time(start)),
+            fw::V::U8(fw::RUNNING),
+            fw::V::U32(60_000),
+            fw::V::U32(100_000),
+            fw::V::U16(80),
+        ],
+    );
+    w.define(3, fw::ACTIVITY, &[(253, 4, fw::UINT32), (5, 4, fw::UINT32)]);
+    let local = u32::try_from(i64::from(end) + offset * 60).unwrap_or_default();
+    w.data(3, &[fw::V::U32(end), fw::V::U32(local)]);
+    w.finish()
+}
+
+#[test]
+fn chained_activities_keep_the_offset_each_one_states() -> R {
+    // the night the clocks go back: a run at 23:00 +02:00 on 26 October, and a second file chained
+    // after it, a run at 23:30 +01:00 on 27 October (22:30 UTC); each keeps its own offset, so the
+    // second stays on the 27th
+    let first = 1_729_976_400; // 2024-10-26T21:00:00Z
+    let second = 1_730_068_200; // 2024-10-27T22:30:00Z
+    let mut chained = zoned_run(first, 120);
+    chained.extend(zoned_run(second, 60));
+    let read = fit::read_fit(&chained)?;
+    let (samples, _) = fit::samples(&read, Utc::now() + chrono::Duration::days(1));
+    let mut got: Vec<(&str, i64, Option<i16>)> = samples.iter().map(|s| (s.metric, s.t.timestamp(), s.tz)).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("active_energy", first, Some(120)),
+            ("active_energy", second, Some(60)),
+            ("distance", first, Some(120)),
+            ("distance", second, Some(60)),
+            ("hr", first, Some(120)),
+            ("hr", second, Some(60)),
+        ]
+    );
+    // a file whose activity states no offset keeps none, even after one that does
+    let mut plain = zoned_run(first, 120);
+    let mut w = fw::Writer::default();
+    fw::file_id(&mut w, 4, fw::SERIAL, fw::WATCH, second);
+    w.define(1, fw::RECORD, &[(253, 4, fw::UINT32), (3, 1, fw::UINT8)]);
+    w.data(1, &[fw::V::U32(fw::fit_time(second)), fw::V::U8(130)]);
+    plain.extend(w.finish());
+    let read = fit::read_fit(&plain)?;
+    let (samples, _) = fit::samples(&read, Utc::now() + chrono::Duration::days(1));
+    let hr: Vec<(i64, Option<i16>)> = samples
+        .iter()
+        .filter(|s| s.metric == "hr")
+        .map(|s| (s.t.timestamp(), s.tz))
+        .collect();
+    assert_eq!(hr, [(first, Some(120)), (second, None)]);
+    Ok(())
+}
+
 /// A file of one heart rate reading a minute.
 fn minutes(n: i64) -> Vec<u8> {
     let mut w = fw::Writer::default();
@@ -1300,52 +1382,49 @@ async fn a_developer_field_its_own_file_never_describes_is_blanked() -> R {
 }
 
 /// A backup copying the files holds the copy lock from before its snapshot until its copy ends: the
-/// snapshot may still show a row that held the uploaded bytes, so the import deletes its upload only
-/// after the copy.
+/// snapshot may still show a row that held the uploaded bytes, so the upload's removal job deletes it
+/// only after the copy, and holds no worker meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_stays_while_a_backup_copies_the_files_and_goes_after() -> R {
+    use ownhealth_core::blobs::{REMOVE_UPLOAD_JOB, end_copy, hold_for_copy};
+    use std::time::Duration;
+
     let env = Env::new().await?;
+    // the removal job's handler
+    ownhealth_auth::household::register();
     let run = fw::run_with_gps();
     let upload_sha = put(&env, "lucia", &run)?;
     let id = upload(&env, &run, "run.fit").await?;
     let mut backup = env.db.pool.acquire().await?;
-    sqlx::query("select pg_catalog.pg_advisory_lock(pg_catalog.hashtext('ownhealth.blob_copy'))")
-        .execute(&mut *backup)
-        .await?;
-    let backup_pid: i32 = sqlx::query_scalar("select pg_catalog.pg_backend_pid()")
-        .fetch_one(&mut *backup)
-        .await?;
-    let ctx = env.ctx.clone();
-    let worker = tokio::spawn(async move { jobs::drain(&ctx, "core", 5, None).await });
-    // only a session that this backup's copy lock blocks counts: the cluster is shared with other
-    // test databases, whose waiters must not end the loop
-    let waiting = "select count(*) from pg_catalog.pg_stat_activity where $1 = any(pg_catalog.pg_blocking_pids(pid))";
-    let started = std::time::Instant::now();
-    loop {
-        let n: i64 = sqlx::query_scalar(waiting)
-            .bind(backup_pid)
-            .fetch_one(&env.db.pool)
-            .await?;
-        if n > 0 {
-            break;
-        }
-        anyhow::ensure!(
-            started.elapsed() < std::time::Duration::from_secs(60),
-            "the import never waited for the copy"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    hold_for_copy(&mut backup).await?;
+    // the import commits and queues the upload's removal; the removal answers at once that it runs
+    // after the copy, so no worker waits for the backup
+    let Ok(ran) = tokio::time::timeout(Duration::from_secs(30), job(&env, id)).await else {
+        end_copy(&mut backup).await?;
+        anyhow::bail!("a job waited for the backup and held the worker");
+    };
+    let (state, _, err) = ran?;
+    assert_eq!(state, "done", "{err:?}");
+    let waiting: Vec<(String, i32, bool)> = sqlx::query_as(
+        "select state, attempts, run_after > now() + interval '30 minutes' from job \
+         where kind = $1 and payload->>'blob' = $2",
+    )
+    .bind(REMOVE_UPLOAD_JOB)
+    .bind(&upload_sha)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(waiting, vec![("queued".to_string(), 0, true)], "{waiting:?}");
     assert!(
         exists(&env, &upload_sha),
         "the upload went while a backup was copying the files"
     );
-    sqlx::query("select pg_catalog.pg_advisory_unlock(pg_catalog.hashtext('ownhealth.blob_copy'))")
-        .execute(&mut *backup)
-        .await?;
+    end_copy(&mut backup).await?;
     drop(backup);
-    worker.await??;
-    let (state, _, err) = job(&env, id).await?;
-    assert_eq!(state, "done", "{err:?}");
+    sqlx::query("update job set run_after = now() where kind = $1")
+        .bind(REMOVE_UPLOAD_JOB)
+        .execute(&env.db.pool)
+        .await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?;
     assert!(!exists(&env, &upload_sha), "the upload stayed after the copy");
     Ok(())
 }

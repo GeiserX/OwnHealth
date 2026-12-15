@@ -234,14 +234,24 @@ async fn the_same_file_on_another_profile_is_refused() -> R {
     let e = env().await?;
     let mut c = e.conn().await?;
     let (doc, _, _) = e.alex_genome(&mut c).await?;
+    // the same file uploaded to Sam: his own sealed copy, stored as a move stores it
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, Some(e.profile("sam"))).await?;
     sqlx::query("update document set profile_id = $1 where id = $2")
         .bind(e.profile("sam"))
         .bind(doc)
-        .execute(&mut *c)
+        .execute(&mut *tx)
         .await?;
-    // the same file uploaded to Sam: his own sealed copy
-    ownhealth_core::documents::rekey_document(&mut c, &e.blobs, doc, Some(e.profile("alex")), Some(e.profile("sam")))
-        .await?;
+    ownhealth_core::documents::rekey_document(
+        &mut tx,
+        &e.blobs,
+        &locked,
+        doc,
+        Some(e.profile("alex")),
+        Some(e.profile("sam")),
+    )
+    .await?;
+    tx.commit().await?;
     let err = import_err(import_genome_facts(&mut c, &e.blobs, doc, &[], None).await);
     assert!(err.contains("already imported for another profile"), "{err}");
     Ok(())

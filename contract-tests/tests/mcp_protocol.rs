@@ -221,18 +221,22 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
         [
             "append_import_chunk",
             "begin_import",
+            "cancel_import",
             "check_drug",
             "get_document_page",
             "get_family_history",
             "get_genome_findings",
             "get_health_status",
             "get_import_status",
+            "get_note",
             "get_source",
             "get_timeline",
             "get_trend",
             "get_wearables",
+            "list_care_directives",
             "list_documents",
             "list_genome_comparisons",
+            "list_notes",
             "list_pending_documents",
             "list_profiles",
             "list_records",
@@ -252,6 +256,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
                 Some(
                     "append_import_chunk"
                         | "begin_import"
+                        | "cancel_import"
                         | "propose"
                         | "propose_change"
                         | "submit_import"
@@ -312,7 +317,10 @@ async fn shipped_tool_descriptors_are_identical_on_both_protocols() -> anyhow::R
                     .is_some_and(|name| expected.iter().any(|v| v == name))
             })
             .collect();
-        assert_eq!(tools, shipped);
+        // Record the shipped subset once. Both protocols must still return identical bytes.
+        if encoded.is_empty() {
+            assert_exact("mcp_tools_list_all_scopes", &json!(tools))?;
+        }
         encoded.push(serde_json::to_vec(&tools)?);
     }
     assert_eq!(encoded[0], encoded[1]);
@@ -326,17 +334,25 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
     let cases: [(&[&str], &[&str]); 7] = [
         (
             &["read:summary"],
-            &["get_health_status", "get_source", "list_profiles"],
+            &[
+                "get_health_status",
+                "get_note",
+                "get_source",
+                "list_notes",
+                "list_profiles",
+            ],
         ),
         (
             &["read:summary", "read:labs", "read:vitals"],
             &[
                 "check_drug",
                 "get_health_status",
+                "get_note",
                 "get_source",
                 "get_timeline",
                 "get_trend",
                 "list_documents",
+                "list_notes",
                 "list_profiles",
                 "list_records",
                 "search_observations",
@@ -358,12 +374,16 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
             &[
                 "append_import_chunk",
                 "begin_import",
+                "cancel_import",
                 "check_drug",
                 "get_family_history",
                 "get_import_status",
+                "get_note",
                 "get_source",
                 "get_timeline",
+                "list_care_directives",
                 "list_documents",
+                "list_notes",
                 "list_pending_documents",
                 "list_records",
                 "propose",
@@ -380,7 +400,6 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
             &["read:wearables"],
             &[
                 "get_source",
-                "get_timeline",
                 "get_trend",
                 "get_wearables",
                 "list_documents",
@@ -433,7 +452,13 @@ async fn tools_list_follows_the_grant_not_only_the_token() -> anyhow::Result<()>
     got.sort();
     assert_eq!(
         got,
-        ["get_health_status", "get_source", "list_profiles"],
+        [
+            "get_health_status",
+            "get_note",
+            "get_source",
+            "list_notes",
+            "list_profiles",
+        ],
         "a viewer's grant is read:summary"
     );
     let r = mcp

@@ -96,7 +96,8 @@ async fn test_me_profiles_and_roles() -> R {
             "unit_pref",
             "genome_sensitive_ui",
             "scopes",
-            "break_glass"
+            "break_glass",
+            "archive_intake"
         ]
     );
     let scopes = me["profiles"][0]["scopes"].as_array().cloned().unwrap_or_default();
@@ -128,6 +129,7 @@ async fn test_review_api_and_source_lookup() -> R {
             cells: json!({}),
             row_conf: 0.99,
             observation: obs(a.family.profile("alex"), "97", json!({})),
+            effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
             checks: vec![Check::fail("loinc", "loinc_unknown")],
         },
         "rules_text",

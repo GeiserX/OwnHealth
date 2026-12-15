@@ -5,19 +5,18 @@
 //! (rows plus the structural checks that decide auto-accept). A resource type with no projection is
 //! stored and listed in review as "stored, not projected" by the importer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::family::{self, FamilyCondition, MemberIn};
 use ownhealth_core::fhir::loinc_of;
-use ownhealth_core::observations::SENSITIVITY;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
 
@@ -117,6 +116,7 @@ pub struct ObsRow {
     pub unit_ucum: Option<String>,
     pub interpretation: Option<String>,
     pub effective_at: Option<DateTime<FixedOffset>>,
+    pub effective_precision: ownhealth_core::observations::EffectivePrecision,
     pub checks: Vec<Check>,
 }
 
@@ -132,10 +132,48 @@ pub enum Mapped {
         member: Box<MemberIn>,
         checks: Vec<Check>,
     },
+    /// A health log record (a dose taken or skipped, ...): the kind and its fields, checked.
+    Log {
+        spec: &'static ownhealth_core::health_log::KindSpec,
+        fields: Map<String, Value>,
+        labels: Vec<String>,
+    },
     /// entered-in-error, not-done ...: counted, never projected.
     Skip(String),
     /// Project nothing; queue as stored-not-projected with this note.
     Unmapped(String),
+}
+
+/// A health log resource: its kind's fields, checked against the kind, and its labels (the
+/// standard security codes and OwnHealth's own).
+pub fn health_log(r: &Value, medication: Option<&Value>) -> Option<Mapped> {
+    use ownhealth_core::health_log as log;
+    let rtype = r["resourceType"].as_str()?;
+    let spec = log::kind_for_fhir(r)?;
+    if not_current(r) {
+        return Some(skip("lifecycle_not_current"));
+    }
+    let mut fields = match (spec.from_fhir)(r) {
+        Ok(fields) => fields,
+        Err(why) if why == "entered in error" => return Some(skip("entered-in-error")),
+        Err(why) => return Some(unmapped(format!("{rtype}: {why}"))),
+    };
+    let mut labels = sensitivity(r);
+    if spec == log::kinds::DOSE_EVENT
+        && let Some(med) = medication.filter(|m| m["resourceType"] == "Medication")
+    {
+        if let Some(name) = log::kinds::concept_text(&med["code"]) {
+            fields.insert("medicine".into(), Value::String(name));
+        }
+        labels.extend(sensitivity(med));
+        labels.sort();
+        labels.dedup();
+    }
+    let fields = match log::normalize(spec, &fields, None) {
+        Ok(fields) => fields,
+        Err(e) => return Some(unmapped(format!("{rtype}: {e}"))),
+    };
+    Some(Mapped::Log { spec, fields, labels })
 }
 
 fn skip(reason: &str) -> Mapped {
@@ -297,11 +335,19 @@ fn social_history_words_sensitivity(text: &str) -> Vec<&'static str> {
     tags
 }
 
+/// A resource's sensitivity tags. Our own export carries the exact tags beside the HL7 labels: keep
+/// the exact tags, and add any HL7 label they do not cover (we export reproductive as SEX, so SEX is
+/// covered by it). Any other source gives the HL7 labels and, for Social History, what it asks.
 pub fn sensitivity(resource: &Value) -> Vec<String> {
+    let (exact, _) = ownhealth_core::fhir::local::exported_sensitivity(resource);
+    let has_reproductive = exact.iter().any(|t| t == "reproductive");
     let mut tags: BTreeSet<&str> = list(resource.get("meta"), "security")
         .iter()
-        .filter_map(|s| s.get("code").and_then(Value::as_str).and_then(security_tag))
+        .filter_map(|s| s.get("code").and_then(Value::as_str))
+        .filter(|code| !(has_reproductive && *code == "SEX"))
+        .filter_map(security_tag)
         .collect();
+    tags.extend(exact.iter().map(String::as_str));
     if resource["resourceType"] == "Observation"
         && list(Some(resource), "category").iter().any(|category| {
             list(Some(category), "coding")
@@ -345,7 +391,13 @@ pub fn sensitivity(resource: &Value) -> Vec<String> {
             }
         }
     }
-    tags.into_iter().map(String::from).collect()
+    // Held or unprojectable health log entries still protect the original file.
+    let mut labels: BTreeSet<String> = tags.into_iter().map(String::from).collect();
+    if let Some(spec) = ownhealth_core::health_log::kind_for_fhir(resource) {
+        labels.extend(ownhealth_core::health_log::fhir_labels(resource));
+        labels.extend(spec.forced_labels.iter().map(|s| (*s).to_string()));
+    }
+    labels.into_iter().collect()
 }
 
 pub fn status_code(cc: Option<&Value>, default: &str) -> String {
@@ -622,6 +674,7 @@ fn obs_row(
         unit_ucum: val.unit_ucum,
         interpretation: interp(src),
         effective_at: when,
+        effective_precision: Default::default(),
         checks,
     })
 }
@@ -663,6 +716,20 @@ pub fn observation(r: &Value) -> Mapped {
         }
         return unmapped("Observation without a value");
     }
+    use ownhealth_core::observations::{EffectivePrecision, exact_offset_minutes};
+    // The precision describes the `effective*` value only when that value parsed: a time taken from
+    // `issued` (or none at all) states no timing of the measurement. Nor does a time whose offset
+    // the record cannot keep (beyond ±14:00, or with seconds): it stays the instant, unstated.
+    // Length counts chars, as `parse_datetime` does.
+    let parsed = effective.and_then(|v| Some((v.as_str()?.chars().count(), parse_datetime(Some(v))?)));
+    let precision = match parsed {
+        Some((10, _)) => EffectivePrecision::Date,
+        Some((n, at)) if n > 10 && exact_offset_minutes(&at).is_ok() => EffectivePrecision::Exact,
+        _ => EffectivePrecision::Unspecified,
+    };
+    for row in &mut rows {
+        row.effective_precision = precision;
+    }
     Mapped::Observations(rows)
 }
 
@@ -694,11 +761,29 @@ fn common(profile_id: Uuid, effective_at: Option<DateTime<FixedOffset>>, r: &Val
     }
 }
 
-fn record(record: RecordIn, checks: Vec<Check>) -> Mapped {
+/// Every mapped record passes here: an end before its start is dropped and flagged
+/// ([`reversed_end_check`]), so the record waits in review instead of being refused.
+fn record(mut record: RecordIn, mut checks: Vec<Check>) -> Mapped {
+    checks.extend(reversed_end_check(&mut record));
     Mapped::Record {
         record: Box::new(record),
         checks,
     }
+}
+
+/// A diagnosis, medicine or visit whose end is before its start loses the end (from the columns and
+/// the stored resource, [`RecordIn::drop_reversed_end`]) and gets the failed check that holds it in
+/// review. An import and the approval of an item held before imports did this share it.
+pub(crate) fn reversed_end_check(record: &mut RecordIn) -> Option<Check> {
+    let (field, detail) = match record.drop_reversed_end()? {
+        "abatement" => ("abatement", "the condition ends before it starts"),
+        "stopped" => ("stopped", "the medicine stops before it starts"),
+        _ => ("period", "the visit ends before it starts"),
+    };
+    Some(Check {
+        detail: Some(detail.into()),
+        ..Check::fail(field, "date_invalid")
+    })
 }
 
 /// `x.get(a) or (x.get(b) or {}).get(c)`.
@@ -722,6 +807,7 @@ pub fn condition(r: &Value, profile_id: Uuid) -> Mapped {
         return unmapped("Condition without a code or text");
     };
     let checks = code_check(&code);
+    // an end before the start is dropped and the condition waits in review (record)
     record(
         RecordIn::Condition(ConditionIn {
             common: common(profile_id, effective(r, &["recordedDate", "onsetDateTime"]), r),
@@ -748,20 +834,7 @@ pub fn allergy(r: &Value, profile_id: Uuid) -> Mapped {
         return unmapped("AllergyIntolerance without a substance");
     };
     let (code_system, code) = first_coding(r.get("code"), None);
-    let mut reaction = None;
-    for rx in list(Some(r), "reaction") {
-        let parts: Vec<String> = list(Some(rx), "manifestation")
-            .iter()
-            .filter_map(|m| concept_text(Some(m)))
-            .filter(|p| !p.is_empty())
-            .collect();
-        reaction = get_truthy(Some(rx), "description")
-            .map(text_of)
-            .or_else(|| Some(parts.join(", ")).filter(|j| !j.is_empty()));
-        if reaction.is_some() {
-            break;
-        }
-    }
+    let reaction = reactions(r);
     let criticality = r
         .get("criticality")
         .and_then(Value::as_str)
@@ -783,6 +856,45 @@ pub fn allergy(r: &Value, profile_id: Uuid) -> Mapped {
     )
 }
 
+/// Every reaction episode of an allergy, in source order, one per `; `: its manifestations, then a
+/// description that says something they do not, then its severity. The same episode said twice is
+/// kept once. None when no reaction says anything.
+fn reactions(r: &Value) -> Option<String> {
+    // FHIR sets no upper bound on reactions or manifestations, so each list keeps a set beside it
+    // for the duplicate check (case-blind ASCII for the words, exact for an episode).
+    let mut episodes: Vec<String> = Vec::new();
+    let mut seen_episodes: HashSet<String> = HashSet::new();
+    for rx in list(Some(r), "reaction") {
+        let mut parts: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let words = list(Some(rx), "manifestation")
+            .iter()
+            .filter_map(|m| concept_text(Some(m)))
+            .chain(get_truthy(Some(rx), "description").map(text_of));
+        for p in words {
+            let p = p.trim().to_string();
+            if !p.is_empty() && seen.insert(p.to_ascii_lowercase()) {
+                parts.push(p);
+            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let mut episode = parts.join(", ");
+        if let Some(sev) = rx
+            .get("severity")
+            .and_then(Value::as_str)
+            .filter(|v| ["mild", "moderate", "severe"].contains(v))
+        {
+            episode = format!("{episode} ({sev})");
+        }
+        if seen_episodes.insert(episode.clone()) {
+            episodes.push(episode);
+        }
+    }
+    (!episodes.is_empty()).then(|| episodes.join("; "))
+}
+
 pub fn immunization(r: &Value, profile_id: Uuid) -> Mapped {
     if absent(r.get("vaccineCode")) {
         return skip("absent_unknown");
@@ -798,8 +910,15 @@ pub fn immunization(r: &Value, profile_id: Uuid) -> Mapped {
     let (code_system, code) = first_coding(r.get("vaccineCode"), None);
     let mut dose = None;
     for pa in list(Some(r), "protocolApplied") {
-        if let Some(n) = pa.get("doseNumberPositiveInt").and_then(Value::as_i64) {
-            dose = i32::try_from(n).ok();
+        // a number outside 1..99 is not a dose we can show: the stored resource keeps it, and it
+        // never clears a valid dose another entry gives
+        if let Some(n) = pa
+            .get("doseNumberPositiveInt")
+            .and_then(Value::as_i64)
+            .filter(|n| ownhealth_core::records::valid_dose_number(*n))
+            .and_then(|n| i32::try_from(n).ok())
+        {
+            dose = Some(n);
         }
     }
     let occurred = parse_date(r.get("occurrenceDateTime"));
@@ -846,14 +965,42 @@ pub fn procedure(r: &Value, profile_id: Uuid) -> Mapped {
     )
 }
 
-/// Our own export holds every version, tagged; only the current one is a fact. The export appends
-/// its tag after any it stored from an earlier import, so the last one is the authoritative one.
-fn not_current(r: &Value) -> bool {
-    let lifecycle = list(r.get("meta"), "tag")
+/// The lifecycle our own export tagged a version with. The export appends its tag after any it stored
+/// from an earlier import, so the last one is the authoritative one. None for any other source.
+pub fn exported_lifecycle(r: &Value) -> Option<&str> {
+    list(r.get("meta"), "tag")
         .iter()
         .rfind(|t| t.get("system").and_then(Value::as_str) == Some("urn:ownhealth:lifecycle"))
-        .and_then(|t| t.get("code").and_then(Value::as_str));
-    matches!(lifecycle, Some("superseded" | "retracted"))
+        .and_then(|t| t.get("code").and_then(Value::as_str))
+}
+
+/// Our own export holds every version, tagged; only the current one is a fact.
+fn not_current(r: &Value) -> bool {
+    matches!(exported_lifecycle(r), Some("superseded" | "retracted"))
+}
+
+/// What our export's own tags say a resource is before any type reads it: a replaced or withdrawn
+/// version is skipped, whatever its type; a version not yet confirmed, a lifecycle or a privacy
+/// label this version does not know is held for a person. None lets the type's own reading decide.
+pub fn archive_screen(r: &Value) -> Option<Mapped> {
+    if not_current(r) {
+        return Some(skip("lifecycle_not_current"));
+    }
+    let (_, unknown) = ownhealth_core::fhir::local::exported_sensitivity(r);
+    if let Some(label) = unknown.first() {
+        return Some(unmapped(format!(
+            "OwnHealth privacy label {label:?} is not one this version knows"
+        )));
+    }
+    match exported_lifecycle(r) {
+        None | Some("current") => None,
+        Some("provisional") => Some(unmapped(
+            "OwnHealth version still waiting for review where it was exported",
+        )),
+        Some(other) => Some(unmapped(format!(
+            "OwnHealth lifecycle {other:?} is not one this version knows"
+        ))),
+    }
 }
 
 /// A visit. One that was cancelled or entered in error never happened; one still planned waits in
@@ -1043,8 +1190,28 @@ pub fn medication<'a>(r: &'a Value, profile_id: Uuid, resolve: impl Fn(Option<&s
     let reason_text = list(Some(r), "reasonCode")
         .iter()
         .find_map(|c| concept_text(Some(c)).filter(|t| !t.is_empty()));
+    // an end before the start is dropped and the medicine waits in review (record)
     let checks = code_check(&code);
     let (decision, decision_reason, decision_on) = recorded_decision(r);
+    // our own export carries the typed fields the display name joins; any other source has only the
+    // name, and a supplement category if it says so
+    let local = ownhealth_core::fhir::local::exported_medication(r);
+    let supplement = list(Some(r), "category")
+        .iter()
+        .chain(r.get("category").filter(|c| c.is_object()))
+        .any(|c| {
+            c.get("text").and_then(Value::as_str) == Some("supplement")
+                || list(Some(c), "coding").iter().any(|k| k["code"] == "supplement")
+        });
+    let (kind, name, strength, ingredient) = match local {
+        Some(l) => (l.kind, l.name, l.strength, l.ingredient),
+        None => (
+            if supplement { "supplement" } else { "medication" }.to_string(),
+            name,
+            None,
+            None,
+        ),
+    };
     let mut common = common(profile_id, effective_at, r);
     if let Some(medication) = named_by {
         let tags: BTreeSet<String> = common.sensitivity.drain(..).chain(sensitivity(medication)).collect();
@@ -1053,10 +1220,10 @@ pub fn medication<'a>(r: &'a Value, profile_id: Uuid, resolve: impl Fn(Option<&s
     record(
         RecordIn::Medication(MedicationIn {
             common,
-            kind: "medication".into(),
+            kind,
             name,
-            ingredient: None,
-            strength: None,
+            ingredient,
+            strength,
             dose_text,
             code_system,
             code,
@@ -1325,34 +1492,32 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             contributed_to_death,
         });
     }
-    // our own export carries the exact tags beside the HL7 labels; keep the exact tags, and add any
-    // HL7 label they do not cover (we export reproductive as SEX, so SEX is covered by it)
-    let mut tags: BTreeSet<String> = list(r.get("meta"), "tag")
-        .iter()
-        .filter(|t| t.get("system").and_then(Value::as_str) == Some(family::SENSITIVITY_TAG))
-        .filter_map(|t| t.get("code").and_then(Value::as_str))
-        .filter(|c| SENSITIVITY.contains(c))
-        .map(String::from)
-        .collect();
-    let has_reproductive = tags.contains("reproductive");
-    for t in sensitivity(r) {
-        if !(t == "sexual_health" && has_reproductive) {
-            tags.insert(t);
-        }
-    }
-    m.sensitivity = tags.into_iter().collect();
+    m.sensitivity = sensitivity(r);
     m.fhir = Some(r.clone());
     m.from_file = true;
+    // An age at onset above the relative's age is the condition's fault, not the dates': it is
+    // dropped and flagged, so the relative waits in review with every date the file holds.
+    m.drop_late_onsets = true;
     match normalized_from_file(
         m,
         completed_years(r.get("deceasedAge")),
         legacy_born_year,
         legacy_death_age,
     ) {
-        Ok(m) => Mapped::Family {
-            member: Box::new(m),
-            checks: Vec::new(),
-        },
+        Ok(m) => {
+            let checks = m
+                .late_onsets
+                .iter()
+                .map(|(onset, age)| Check {
+                    detail: Some(format!("age at onset {onset} is above the relative's age ({age})")),
+                    ..Check::fail("conditions.onset_age", "implausible")
+                })
+                .collect();
+            Mapped::Family {
+                member: Box::new(m),
+                checks,
+            }
+        }
         Err(e) => unmapped(format!("FamilyMemberHistory not readable: {e}")),
     }
 }
@@ -1362,6 +1527,57 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The precision of an Observation describes its `effective*` value only when that value parsed.
+    /// A time taken from `issued` instead states nothing about the measurement's timing.
+    #[test]
+    fn observation_precision_comes_only_from_a_parsed_effective_time() {
+        use ownhealth_core::observations::EffectivePrecision;
+        let issued = "2026-06-03T09:15:00+02:00";
+        let precision_and_time = |effective: &str| {
+            let r = json!({
+                "resourceType": "Observation",
+                "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+                "effectiveDateTime": effective,
+                "issued": issued,
+                "valueQuantity": {"value": 95, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+            });
+            match observation(&r) {
+                Mapped::Observations(rows) => (rows[0].effective_precision, rows[0].effective_at),
+                other => panic!("{other:?}"),
+            }
+        };
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).ok();
+        // controls: a parsed time is exact, a parsed date is a date
+        assert_eq!(
+            precision_and_time("2026-06-02T08:00:00+02:00"),
+            (EffectivePrecision::Exact, at("2026-06-02T08:00:00+02:00"))
+        );
+        assert_eq!(precision_and_time("2026-06-02").0, EffectivePrecision::Date);
+        // an offset the record cannot keep: the instant stays, its timing is unstated
+        for (odd, utc) in [
+            ("2026-06-02T08:00:00+15:00", "2026-06-01T17:00:00Z"),
+            ("2026-06-02T08:00:00+01:00:30", "2026-06-02T06:59:30Z"),
+        ] {
+            let (precision, time) = precision_and_time(odd);
+            assert_eq!(precision, EffectivePrecision::Unspecified, "{odd}");
+            assert_eq!(time.map(|t| t.to_utc()), at(utc).map(|t| t.to_utc()), "{odd}");
+        }
+        // a time or a date that does not parse falls back to `issued`, with no stated timing
+        for bad in [
+            "2026-13-45T99:00:00Z",
+            "not a real timestamp",
+            "2026-02-30",
+            "02/06/2026",
+        ] {
+            assert_eq!(
+                precision_and_time(bad),
+                (EffectivePrecision::Unspecified, at(issued)),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn smart_name_keeps_non_ascii_letters_and_initials() {
@@ -1542,6 +1758,44 @@ mod tests {
         assert_eq!(map_age(json!({"value": -1, "unit": "a", "code": "a"})), (true, None));
         assert_eq!(map_age(json!({"value": -6, "unit": "mo", "code": "mo"})), (true, None));
         assert_eq!(map_age(json!({"value": -10, "unit": "d", "code": "d"})), (true, None));
+    }
+
+    /// An age at onset above the age the relative reached is the condition's fault: the onset goes
+    /// and a failed check holds the relative in review, with the birth and death dates the file
+    /// holds. Dropping the death date instead would let the onset pass against today's age.
+    #[test]
+    fn an_onset_above_the_relative_s_age_is_flagged_and_keeps_the_dates() {
+        let r = json!({
+            "resourceType": "FamilyMemberHistory",
+            "status": "completed",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "FTH"}]},
+            "bornDate": "1930-06-15",
+            "deceasedDate": "2000-06-15",
+            "condition": [{"code": {"coding": [{"system": SNOMED, "code": "22298006"}]},
+                           "onsetAge": {"value": 80, "unit": "a", "code": "a"}}],
+        });
+        let Mapped::Family { member, checks } = family_member_history(&r, Uuid::nil()) else {
+            panic!("not mapped");
+        };
+        assert_eq!(member.born_date.as_deref(), Some("1930-06-15"));
+        assert_eq!(member.death_date.as_deref(), Some("2000-06-15"));
+        assert_eq!(member.death_age, Some(70));
+        assert_eq!(member.conditions.first().map(|c| c.onset_age), Some(None));
+        assert_eq!(
+            checks
+                .iter()
+                .map(|c| (c.name.as_str(), c.ok, c.reason.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![("conditions.onset_age", false, Some("implausible"))]
+        );
+        // an onset within the relative's age passes as it came, with no check
+        let mut ok = r.clone();
+        ok["condition"][0]["onsetAge"]["value"] = json!(60);
+        let Mapped::Family { member, checks } = family_member_history(&ok, Uuid::nil()) else {
+            panic!("not mapped");
+        };
+        assert_eq!(member.conditions.first().and_then(|c| c.onset_age), Some(60));
+        assert!(checks.is_empty());
     }
 
     /// FHIR R4's common age units include weeks, hours and minutes: the same age in any of them
@@ -1928,6 +2182,59 @@ mod tests {
         assert_eq!(match_patient(None, "Lucía Rivera", None), "missing");
     }
 
+    /// An imported diagnosis or medicine whose end is before its start keeps its start, drops the end
+    /// (from the columns and from the stored resource) and waits in review, as a visit does: the
+    /// record models refuse the pair, so the import never stores it.
+    #[test]
+    fn a_reversed_condition_or_medicine_end_is_dropped_for_review() {
+        let pid = Uuid::nil();
+        let cond = json!({"resourceType": "Condition", "code": {"text": "Asthma", "coding": [{"system": SNOMED, "code": "195967001"}]},
+                          "onsetDateTime": "2020-02-01", "abatementDateTime": "2019-01-01"});
+        let Mapped::Record { record, checks } = condition(&cond, pid) else {
+            panic!("a condition")
+        };
+        let RecordIn::Condition(c) = *record else {
+            panic!("a condition")
+        };
+        assert_eq!(c.onset, NaiveDate::from_ymd_opt(2020, 2, 1));
+        assert_eq!(c.abatement, None);
+        assert!(
+            c.common
+                .fhir
+                .as_ref()
+                .is_some_and(|f| f.get("abatementDateTime").is_none())
+        );
+        assert_eq!(checks.len(), 1);
+        assert!(RecordIn::Condition(c).validate().is_ok());
+        // the same day is a range, not an error
+        let same = json!({"resourceType": "Condition", "code": {"text": "Asthma", "coding": [{"system": SNOMED, "code": "195967001"}]},
+                          "onsetDateTime": "2020-02-01", "abatementDateTime": "2020-02-01"});
+        let Mapped::Record { checks, .. } = condition(&same, pid) else {
+            panic!("a condition")
+        };
+        assert!(checks.is_empty());
+
+        let med = json!({"resourceType": "MedicationStatement", "status": "completed",
+                         "medicationCodeableConcept": {"text": "Levothyroxine", "coding": [{"system": RXNORM, "code": "10582"}]},
+                         "effectivePeriod": {"start": "2020-03-01", "end": "2020-01-01"}});
+        let Mapped::Record { record, checks } = medication(&med, pid, |_| None) else {
+            panic!("a medicine")
+        };
+        let RecordIn::Medication(m) = *record else {
+            panic!("a medicine")
+        };
+        assert_eq!(m.started, NaiveDate::from_ymd_opt(2020, 3, 1));
+        assert_eq!(m.stopped, None);
+        assert!(
+            m.common
+                .fhir
+                .as_ref()
+                .is_some_and(|f| f["effectivePeriod"].get("end").is_none())
+        );
+        assert_eq!(checks.len(), 1);
+        assert!(RecordIn::Medication(m).validate().is_ok());
+    }
+
     #[test]
     fn encounters_become_visits() {
         let pid = Uuid::nil();
@@ -2020,5 +2327,185 @@ mod tests {
             name_tokens("Ñandú  O'Brien-x 7"),
             ["brien", "nandu"].iter().map(|s| s.to_string()).collect()
         );
+    }
+
+    fn allergy_with(reactions: Value) -> Option<String> {
+        let r = json!({
+            "resourceType": "AllergyIntolerance",
+            "code": {"text": "Synthetic shellfish"},
+            "reaction": reactions,
+        });
+        let Mapped::Record { record, .. } = allergy(&r, Uuid::nil()) else {
+            panic!("an allergy")
+        };
+        let RecordIn::Allergy(a) = *record else {
+            panic!("an allergy")
+        };
+        a.reaction_text
+    }
+
+    #[test]
+    fn every_reaction_episode_reaches_the_allergy_in_either_order() {
+        let itching = json!({"manifestation": [{"text": "Itching"}], "severity": "mild"});
+        let breathing = json!({"description": "Throat tightness", "severity": "severe",
+            "manifestation": [{"coding": [{"system": "http://snomed.info/sct", "code": "267036007",
+                "display": "Difficulty breathing"}]}]});
+        assert_eq!(
+            allergy_with(json!([itching, breathing])).as_deref(),
+            Some("Itching (mild); Difficulty breathing, Throat tightness (severe)")
+        );
+        assert_eq!(
+            allergy_with(json!([breathing, itching])).as_deref(),
+            Some("Difficulty breathing, Throat tightness (severe); Itching (mild)")
+        );
+        // what our builder writes (one description, the same words as its manifestation) stays one
+        assert_eq!(
+            allergy_with(json!([{"description": "Hives", "manifestation": [{"text": "Hives"}]}])).as_deref(),
+            Some("Hives")
+        );
+        assert_eq!(allergy_with(json!([{}, {"manifestation": []}])), None);
+        // repeats are dropped in source order: words case-blind, a whole episode exactly
+        let rash = json!({"manifestation": [{"text": "Rash"}, {"text": "Swelling"}, {"text": "rash"},
+            {"text": " SWELLING "}], "description": "Swelling", "severity": "moderate"});
+        let rash_again = json!({"manifestation": [{"text": "rash"}, {"text": "Swelling"}], "severity": "moderate"});
+        assert_eq!(
+            allergy_with(json!([rash, itching, rash_again, rash, itching])).as_deref(),
+            Some("Rash, Swelling (moderate); Itching (mild); rash, Swelling (moderate)")
+        );
+        // a source allergy with very many distinct manifestations keeps every one, in order
+        let many: Vec<Value> = (0..20_000).map(|i| json!({"text": format!("Sign {i}")})).collect();
+        let text = allergy_with(json!([{"manifestation": many}])).expect("reactions");
+        assert!(text.starts_with("Sign 0, Sign 1, Sign 2"), "{}", &text[..40]);
+        assert!(text.ends_with("Sign 19998, Sign 19999"));
+        assert_eq!(text.matches(", ").count(), 19_999);
+    }
+
+    #[test]
+    fn a_dose_number_outside_one_to_ninety_nine_is_not_a_dose() {
+        let dose = |n: Value| {
+            let r = json!({"resourceType": "Immunization", "vaccineCode": {"text": "Synthetic flu"},
+                "occurrenceDateTime": "2025-10-01", "protocolApplied": [{"doseNumberPositiveInt": n}]});
+            let Mapped::Record { record, .. } = immunization(&r, Uuid::nil()) else {
+                panic!("a vaccine")
+            };
+            let RecordIn::Immunization(i) = *record else {
+                panic!("a vaccine")
+            };
+            i.dose_number
+        };
+        assert_eq!(dose(json!(2)), Some(2));
+        assert_eq!(dose(json!(0)), None);
+        assert_eq!(dose(json!(-1)), None);
+        assert_eq!(dose(json!(100)), None);
+        // an invalid entry beside a valid one, in either order, keeps the valid dose
+        let doses = |list: Value| {
+            let r = json!({"resourceType": "Immunization", "vaccineCode": {"text": "Synthetic flu"},
+                "occurrenceDateTime": "2025-10-01", "protocolApplied": list});
+            let Mapped::Record { record, .. } = immunization(&r, Uuid::nil()) else {
+                panic!("a vaccine")
+            };
+            let RecordIn::Immunization(i) = *record else {
+                panic!("a vaccine")
+            };
+            i.dose_number
+        };
+        let entry = |n: i64| json!({"doseNumberPositiveInt": n});
+        assert_eq!(doses(json!([entry(2), entry(100)])), Some(2));
+        assert_eq!(doses(json!([entry(100), entry(2)])), Some(2));
+        assert_eq!(doses(json!([entry(0), entry(100)])), None);
+    }
+
+    #[test]
+    fn a_medicine_reads_its_typed_fields_and_supplement_category_back() {
+        let med = |extra: Value| {
+            let mut r = json!({"resourceType": "MedicationStatement", "status": "active",
+                "medicationCodeableConcept": {"text": "Blend 7 Plus 10 mg"}});
+            if let (Some(o), Value::Object(e)) = (r.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            let Mapped::Record { record, .. } = medication(&r, Uuid::nil(), |_| None) else {
+                panic!("a medicine")
+            };
+            let RecordIn::Medication(m) = *record else {
+                panic!("a medicine")
+            };
+            (m.kind, m.name, m.strength, m.ingredient)
+        };
+        let ours = json!({"extension": [{"url": ownhealth_core::fhir::local::MEDICATION_EXTENSION, "extension": [
+            {"url": "kind", "valueCode": "supplement"}, {"url": "name", "valueString": "Blend 7 Plus"},
+            {"url": "strength", "valueString": "10 mg"}, {"url": "ingredient", "valueString": "magnesium"}]}]});
+        assert_eq!(
+            med(ours),
+            (
+                "supplement".into(),
+                "Blend 7 Plus".into(),
+                Some("10 mg".into()),
+                Some("magnesium".into())
+            )
+        );
+        // another source's name is never split; its supplement category is read
+        assert_eq!(
+            med(json!({"category": {"text": "supplement"}})),
+            ("supplement".into(), "Blend 7 Plus 10 mg".into(), None, None)
+        );
+        assert_eq!(
+            med(json!({})),
+            ("medication".into(), "Blend 7 Plus 10 mg".into(), None, None)
+        );
+    }
+
+    #[test]
+    fn our_exact_privacy_tags_are_read_on_every_type() {
+        let r = json!({"resourceType": "Condition", "code": {"text": "Synthetic visit"},
+            "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "SEX"}],
+                     "tag": [{"system": family::SENSITIVITY_TAG, "code": "reproductive"}]}});
+        assert_eq!(sensitivity(&r), ["reproductive"]);
+        let mut mixed = r;
+        mixed["meta"]["security"] = json!([{"code":"SEX"}, {"code":"HIV"}]);
+        assert_eq!(sensitivity(&mixed), ["reproductive", "sexual_health"]);
+        let r = json!({"meta": {"tag": [{"system": family::SENSITIVITY_TAG, "code": "mental_health"}]}});
+        assert_eq!(sensitivity(&r), ["mental_health"]);
+    }
+
+    #[test]
+    fn the_archive_screen_holds_every_type_to_the_last_lifecycle_tag() {
+        let tag = |code: &str| json!({"system": "urn:ownhealth:lifecycle", "code": code});
+        for kind in [
+            "Observation",
+            "Condition",
+            "AllergyIntolerance",
+            "Immunization",
+            "Procedure",
+        ] {
+            let with = |tags: Value| json!({"resourceType": kind, "meta": {"tag": tags}});
+            assert_eq!(
+                archive_screen(&with(json!([tag("current"), tag("retracted")]))),
+                Some(skip("lifecycle_not_current")),
+                "{kind}"
+            );
+            assert_eq!(
+                archive_screen(&with(json!([tag("current"), tag("superseded")]))),
+                Some(skip("lifecycle_not_current")),
+                "{kind}"
+            );
+            assert_eq!(
+                archive_screen(&with(json!([tag("retracted"), tag("current")]))),
+                None,
+                "{kind}"
+            );
+            assert_eq!(archive_screen(&with(json!([]))), None, "{kind}");
+            assert!(matches!(
+                archive_screen(&with(json!([tag("provisional")]))),
+                Some(Mapped::Unmapped(_))
+            ));
+            assert!(matches!(
+                archive_screen(&with(json!([tag("archived")]))),
+                Some(Mapped::Unmapped(_))
+            ));
+            assert!(matches!(
+                archive_screen(&with(json!([{"system": family::SENSITIVITY_TAG, "code": "genetic"}]))),
+                Some(Mapped::Unmapped(_))
+            ));
+        }
     }
 }

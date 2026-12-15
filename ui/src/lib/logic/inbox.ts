@@ -1,6 +1,8 @@
 // Pure helpers for the v0.2 screens (Inbox, review queue additions, OAuth consent). No Svelte, no
 // fetch: tests/inbox.test.ts runs them under node.
 
+import { intlLocale, isLang } from '../i18n/langs.ts';
+
 type Kind = 'email' | 'folder' | 'paperless' | 'share' | 'shortcut' | 'health_auto_export' | 'gadgetbridge' | 'nightscout' | 'clinvar';
 
 /** Kinds a person can add from the Inbox screen, in the order the form offers them. */
@@ -402,10 +404,13 @@ export function proposalRows(item: { kind: string; payload: Record<string, unkno
 
 /**
  * The rows ticked at first: only usable rows the server found on the page and that are not already in the
- * record (a duplicate) or against a value already there (a conflict). The rest wait for a person.
+ * record (a duplicate) or against a value already there (a conflict), and whose number reads one way only
+ * (an ambiguous separator: "6.800" is 6.8 or 6800). The rest wait for a person.
  */
+const HELD_REASONS = new Set(['duplicate', 'conflict', 'ambiguous_separator']);
+
 export function proposalDefaultKeep(rows: ProposalRow[]): number[] {
-	const held = (r: ProposalRow) => r.problems.some((p) => p.reason === 'duplicate' || p.reason === 'conflict');
+	const held = (r: ProposalRow) => r.problems.some((p) => p.reason !== null && HELD_REASONS.has(p.reason));
 	return rows.filter((r) => r.usable && r.grounding === 'grounded' && !held(r)).map((r) => r.index);
 }
 
@@ -529,6 +534,38 @@ export function agentContext(item: { payload: Record<string, unknown>; context_s
 export function nearDuplicateOf<T extends { kind: string; document_id: string | null; status?: string }>(items: T[], documentId: string | null): T | null {
 	if (!documentId) return null;
 	return items.find((i) => i.kind === 'near_duplicate' && i.document_id === documentId && (i.status ?? 'open') === 'open') ?? null;
+}
+
+/**
+ * An Apple Health export held because the birth date in it differs from the profile's
+ * (`document_identity` with reason `birth_date_one_day`, or `birth_date_mismatch` once the profile's
+ * date moved two or more days away while it waited): both dates, long, in the reader's language, and
+ * whether the owner can still confirm it. A `birth_date_mismatch` pair can never be confirmed, so the
+ * page offers only discarding it. Null for any other item, or when the payload lacks either date.
+ */
+export function birthDateHold(
+	item: { kind: string; reasons: string[]; payload: Record<string, unknown> },
+	lang: string
+): { export: string; profile: string; confirmable: boolean } | null {
+	if (item.kind !== 'document_identity') return null;
+	const far = item.reasons.includes('birth_date_mismatch');
+	if (!far && !item.reasons.includes('birth_date_one_day')) return null;
+	const long = (v: unknown): string =>
+		typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
+			? new Intl.DateTimeFormat(isLang(lang) ? intlLocale(lang) : lang, { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(`${v}T00:00:00Z`))
+			: '';
+	const exported = long(item.payload.export_birth_date);
+	const profile = long(item.payload.profile_birth_date);
+	return exported && profile ? { export: exported, profile, confirmable: !far } : null;
+}
+
+/**
+ * The accept edits for a held Apple Health export: the two dates exactly as this page shows them. The
+ * server confirms only this pair, so a page left open while the profile's birth date changed is
+ * refused (409 `birth_date_changed`) instead of confirming dates it never showed.
+ */
+export function birthDateConfirmEdits(item: { payload: Record<string, unknown> }): { birth_dates: { export: string; profile: string } } {
+	return { birth_dates: { export: String(item.payload.export_birth_date ?? ''), profile: String(item.payload.profile_birth_date ?? '') } };
 }
 
 /**

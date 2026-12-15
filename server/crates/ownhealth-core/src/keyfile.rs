@@ -259,10 +259,40 @@ pub struct KeyringLock {
 }
 
 pub async fn lock(settings: &Settings) -> Result<KeyringLock, KeyError> {
+    let file = open_lock_file(settings)?;
+    let dir = settings.keyring_path();
+    let io_error = |e| KeyError(format!("cannot lock the keyring in {}: {e}", dir.display()));
+    #[cfg(any(test, feature = "testing"))]
+    let mut waiting = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(KeyringLock { _file: file }),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(any(test, feature = "testing"))]
+                if !std::mem::replace(&mut waiting, true) {
+                    crate::testing::note_keyring_wait(&dir.join(LOCK_FILE));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            Err(TryLockError::Error(e)) => return Err(io_error(e)),
+        }
+    }
+}
+
+/// The keyring folder (made when missing) and its lock file, opened for writing: the first steps of
+/// every keyring write, so [`check_ready`] runs them too.
+fn open_lock_file(settings: &Settings) -> Result<fs::File, KeyError> {
     check_folder(settings)?;
     let dir = settings.keyring_path();
     let lock_path = dir.join(LOCK_FILE);
-    let io_error = |e| KeyError(format!("cannot lock the keyring in {}: {e}", dir.display()));
+    let io_error = |e: io::Error| {
+        let fix = if e.kind() == io::ErrorKind::PermissionDenied {
+            format!(" {}", owner_fix())
+        } else {
+            String::new()
+        };
+        KeyError(format!("cannot lock the keyring in {}: {e}.{fix}", dir.display()))
+    };
     if !owner_writes_only(&dir, true, "keyring").map_err(|why| refused(&path(settings), &why))? {
         ensure_dir(&dir).map_err(io_error)?;
     }
@@ -274,22 +304,58 @@ pub async fn lock(settings: &Settings) -> Result<KeyringLock, KeyError> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(&lock_path).map_err(io_error)?;
-    #[cfg(any(test, feature = "testing"))]
-    let mut waiting = false;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(KeyringLock { _file: file }),
-            Err(TryLockError::WouldBlock) => {
-                #[cfg(any(test, feature = "testing"))]
-                if !std::mem::replace(&mut waiting, true) {
-                    crate::testing::note_keyring_wait(&lock_path);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await
-            }
-            Err(TryLockError::Error(e)) => return Err(io_error(e)),
-        }
+    opts.open(&lock_path).map_err(io_error)
+}
+
+/// What to do when this process may not write the keyring folder. It names the user, never the
+/// folder's owner: Docker Desktop and colima report the owner of a bind mount differently from what
+/// decides access there, so only a real write tells.
+fn owner_fix() -> String {
+    #[cfg(unix)]
+    let who = format!("user {}, the user the app runs as", rustix::process::geteuid().as_raw());
+    #[cfg(not(unix))]
+    let who = "the user the app runs as".to_string();
+    format!(
+        "The folder must be writable by {who}, with mode 700: docs/quickstart.md step 1 shows the \
+         command for Linux, Docker Desktop and colima"
+    )
+}
+
+/// The prefix of the probe file [`check_ready`] writes and removes. Not the name of a write's
+/// temporary copy, so a probe never races the leftover sweep of a write in progress.
+const PROBE_PREFIX: &str = ".keyring.probe";
+
+/// Whether this process can keep profile keys: the keyring folder is a plain folder only its owner
+/// writes, this process can write in it, and `keyring.json` reads and belongs to this install. The
+/// start logs the answer, and `/readyz` fails on it, so a folder with the wrong owner or mode shows
+/// before the first upload needs a key. The error names what to change, with the folder and the
+/// user: it goes to the server log, never to an unauthenticated caller. It blocks on the disk.
+pub fn check_ready(settings: &Settings) -> Result<(), KeyError> {
+    drop(open_lock_file(settings)?);
+    let dir = settings.keyring_path();
+    // A restarted container can reuse both the PID and the sequence of a killed probe.
+    let probe = dir.join(format!("{PROBE_PREFIX}.{}", crate::ids::token_hex(16)));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let write_error = |e: io::Error| {
+        KeyError(format!(
+            "cannot write the keyring in {}: {e}. {}",
+            dir.display(),
+            owner_fix()
+        ))
+    };
+    let mut file = opts.open(&probe).map_err(write_error)?;
+    // A full disk or a quota can allow creation but reject data or fail at sync time.
+    let written = file.write_all(&[0]).and_then(|()| file.sync_all());
+    drop(file);
+    let removed = fs::remove_file(&probe);
+    written.and(removed).map_err(write_error)?;
+    read_for_install(settings).map(|_| ())
 }
 
 fn parse(v: &Value) -> Option<KeyringFile> {
@@ -627,5 +693,75 @@ mod tests {
         for bytes in bad {
             assert!(decode(bytes.as_bytes()).is_err(), "{bytes}");
         }
+    }
+
+    /// A keyring folder others may write, or one this process cannot write in, is not ready, and the
+    /// answer names the fix. The probe leaves nothing behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_app_cannot_keep_keys_in_is_not_ready() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir()?;
+        let dir = data.path().join("keyring");
+        let settings = Settings {
+            data_dir: data.path().to_path_buf(),
+            keyring_dir: Some(dir.clone()),
+            ..Settings::default()
+        };
+        check_ready(&settings).map_err(|e| anyhow::anyhow!(e.0))?;
+        let left: Vec<_> = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from(LOCK_FILE)]);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777))?;
+        let why = check_ready(&settings).expect_err("world-writable").0;
+        assert!(
+            why.contains("world-writable") && why.contains("deploy/README.md"),
+            "{why}"
+        );
+
+        // a folder this process may not write (root writes anyway, so the check cannot fail there)
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))?;
+            let why = check_ready(&settings).expect_err("read-only").0;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            assert!(why.contains("docs/quickstart.md") && why.contains("mode 700"), "{why}");
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        check_ready(&settings).map_err(|e| anyhow::anyhow!(e.0))?;
+        Ok(())
+    }
+
+    /// Each probe writes its own file: a probe file left by a probe that was killed, or written by
+    /// another process on the same folder, is never opened, truncated or removed by the next one.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_never_touches_another_probes_file() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir()?;
+        let dir = data.path().join("keyring");
+        let settings = Settings {
+            data_dir: data.path().to_path_buf(),
+            keyring_dir: Some(dir.clone()),
+            ..Settings::default()
+        };
+        check_ready(&settings).map_err(|e| anyhow::anyhow!(e.0))?;
+        // the name the probe used before it had one per probe, left read-only
+        let other = dir.join(PROBE_PREFIX);
+        fs::write(&other, "another probe")?;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o400))?;
+        for _ in 0..3 {
+            check_ready(&settings).map_err(|e| anyhow::anyhow!(e.0))?;
+        }
+        assert_eq!(fs::read_to_string(&other)?, "another probe");
+        let mut left: Vec<_> = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec![LOCK_FILE.to_string(), PROBE_PREFIX.to_string()]);
+        Ok(())
     }
 }

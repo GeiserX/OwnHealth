@@ -1,5 +1,5 @@
 //! `visibility::Audience::document_sql` decides exactly what `Audience::sees` decides for a document,
-//! on real document rows: every type, a CGM flag and the sensitive-document rule.
+//! on real document rows: every type (and none), a CGM flag and the sensitive-document rule.
 
 mod common;
 
@@ -20,12 +20,13 @@ async fn document_sql_and_rust_decide_the_same() -> R {
     let fam = family(&mut c).await?;
     let mut docs = Vec::new();
     for (i, doc_type) in [
-        "lab_report",
-        "discharge",
-        "other",
-        "genomics",
-        "wearables",
-        "prescription",
+        Some("lab_report"),
+        Some("discharge"),
+        Some("other"),
+        Some("genomics"),
+        Some("wearables"),
+        Some("prescription"),
+        None,
     ]
     .into_iter()
     .enumerate()
@@ -80,8 +81,8 @@ async fn document_sql_and_rust_decide_the_same() -> R {
             .bind(id)
             .fetch_one(&mut *c)
             .await?;
-            let want = r.sees(Fact::document(Some(doc_type), *cgm, *sensitive));
-            assert_eq!(got, want, "{scopes:?} {doc_type} cgm={cgm} sensitive={sensitive}");
+            let want = r.sees(Fact::document(*doc_type, *cgm, *sensitive));
+            assert_eq!(got, want, "{scopes:?} {doc_type:?} cgm={cgm} sensitive={sensitive}");
         }
     }
     Ok(())

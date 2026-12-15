@@ -186,7 +186,7 @@ supersede_record / retract_record / get_record / record_history / list_records /
 auto_accept(row_conf, &[Check], allowance, identity, threshold) -> Decision { auto, reasons, why_not }
 Check::pass(name) / Check::fail(name, reason); REASON_CODES, SOURCE_ALLOWANCES
 // review
-route_fact(conn, RouteFact::new(&obs, &src, &checks, row_conf, allowance, identity) { threshold, provisional, ... })
+route_fact(conn, RouteFact::new(&obs, effective_precision, &src, &checks, row_conf, allowance, identity) { threshold, provisional, ... })
 create_extraction_run(conn, document_id, extractor, version, config_hash, engine, engine_version) -> Uuid
 submit_candidate(conn, run_id, &CandidateIn, allowance, identity, threshold, provisional) -> RouteResult
 create_item(conn, &ReviewItemIn) -> Uuid; get_item; list_items(conn, &ItemQuery); count_open
@@ -361,6 +361,9 @@ backup. Receipt rows follow profile deletion, and state follows token deletion.
   `ownhealth_core::testing::TestDb` (dev-dependency `ownhealth-core` with feature `testing`). Each test
   gets its own database in the shared test Postgres (`bash scripts/test-db.sh`, container
   `ownhealth-testpg` on 127.0.0.1:55432, `OWNHEALTH_TEST_ADMIN_URL` to override) and drops it on exit.
+  The tests connect to their database as that role. The lock-order race tests run
+  `set local deadlock_timeout`, so the role must be a superuser (the container's `postgres` is one)
+  or hold `GRANT SET ON PARAMETER deadlock_timeout` (PostgreSQL 15 or newer).
 - Port the Python tests of your area into your crate. The core's are in `ownhealth-core/tests/`.
 - Run one crate at a time on the shared mini: `cargo test -p <crate>`. Use the shared `server/target`.
 - Contract tests: `contract-tests/run.sh rust` starts the server on a fresh database with

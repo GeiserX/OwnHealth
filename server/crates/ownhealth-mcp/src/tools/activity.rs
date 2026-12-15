@@ -25,10 +25,11 @@ pub static SPEC: ToolSpec = ToolSpec {
     name: "get_timeline",
     title: "Dated history",
     description: "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, \
-visits, imaging studies and documents, each with its source citation and the handle of the record behind \
-it. Events are derived views: read or correct the record by its handle.",
+visits, imaging studies and documents (lab report files included), each with its source citation and the handle of the record behind \
+it. Events are derived views: read or correct the record by its handle. Vitals and wearable data are \
+not events here: read them with search_observations or get_wearables.",
     input_schema,
-    any_scope: &["read:labs", "read:vitals", "read:records", "read:wearables"],
+    any_scope: &["read:labs", "read:records"],
     all_scopes: &[],
     profile_bound: true,
     read_only: true,
@@ -121,6 +122,7 @@ const EN: Words = Words {
         ("imaging_report", "Imaging report"),
         ("prescription", "Prescription"),
         ("ecg", "ECG"),
+        ("lab_report", "Lab report file"),
     ],
     document: "Document",
 };
@@ -135,6 +137,7 @@ const ES: Words = Words {
         ("imaging_report", "Informe de imagen"),
         ("prescription", "Receta"),
         ("ecg", "Electrocardiograma"),
+        ("lab_report", "Archivo de analítica"),
     ],
     document: "Documento",
 };
@@ -168,6 +171,14 @@ impl Ctx<'_> {
     fn handle(&self, kind: &str, id: Uuid) -> String {
         v2::record_handle(self.secret, self.principal, kind, id)
     }
+}
+
+/// How far a reader may see one kind of file: not at all, its plain files, or every file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    None,
+    Plain,
+    Sensitive,
 }
 
 /// What an event keeps beside its JSON: what the pipeline needs after the gate prunes rows.
@@ -492,15 +503,25 @@ async fn imaging(conn: &mut PgConnection, ctx: &Ctx<'_>, sens: bool) -> ToolResu
     Ok(out)
 }
 
-/// Documents that are not lab reports, genome files or raw wearables exports, on the day they were
-/// collected, else reported; one with neither date has no place on the timeline.
-async fn documents(conn: &mut PgConnection, ctx: &Ctx<'_>, sens: bool) -> ToolResult<Vec<Event>> {
+/// Documents that are not genome files or raw wearables exports, on the day they were collected,
+/// else reported; one with neither date has no place on the timeline. A lab report's file shows only
+/// to a reader of lab reports (read:labs, and read:sensitive for a sensitive one), as the file itself
+/// opens; every other document under read:records (and read:sensitive for a sensitive one).
+async fn documents(conn: &mut PgConnection, ctx: &Ctx<'_>, others: Access, labs: Access) -> ToolResult<Vec<Event>> {
+    let hidden_sensitive = format!("not {}", sensitive_document_sql("d.id"));
+    let shown = |access: Access| match access {
+        Access::None => "false",
+        Access::Plain => hidden_sensitive.as_str(),
+        Access::Sensitive => "true",
+    };
+    let (labs_shown, others_shown) = (shown(labs), shown(others));
     let sql = format!(
         "select d.id, d.doc_type, d.collected_at, coalesce(d.collected_at, d.reported_at)::date as day \
-         from document d where d.profile_id = $1 and {shown} \
-         and d.doc_type is distinct from 'lab_report' and d.doc_type is distinct from 'genomics' \
+         from document d where d.profile_id = $1 and d.status = 'active' and {records} \
+         and d.doc_type is distinct from 'genomics' \
+         and (case when d.doc_type = 'lab_report' then {labs_shown} else {others_shown} end) \
          and d.created_at <= $2 order by d.id",
-        shown = shown_document_sql(sens),
+        records = record_document_sql("d"),
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(ctx.pid)
@@ -549,22 +570,26 @@ fn key(row: &Value) -> Value {
 }
 
 pub async fn get_timeline(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let date_arg = |name| {
-        call.arg_str(name)
-            .map(|value| v2::date(value).ok_or_else(|| super::Fail::from(v2::bad_input())))
+    let date_arg = |name: &str| {
+        call.args
+            .contains_key(name)
+            .then(|| v2::date_arg(&call.args, name))
             .transpose()
     };
     let (from, to) = (date_arg("from")?, date_arg("to")?);
-    if from.zip(to).is_some_and(|(from, to)| from > to) {
-        return Err(v2::bad_input().into());
+    if let Some((from, to)) = from.zip(to)
+        && from > to
+    {
+        return Err(v2::bad_input_at("to", &format!("{to} is before from ({from}); send from <= to"), None).into());
     }
+    let kinds: Vec<Value> = KINDS.iter().map(|k| json!(k)).collect();
     let raw: Vec<&str> = match call.args.get("kinds") {
         None => KINDS.to_vec(),
         Some(Value::Array(kinds)) => kinds.iter().filter_map(Value::as_str).collect(),
-        Some(_) => return Err(v2::bad_input().into()),
+        Some(_) => return Err(v2::bad_input_at("kinds", "is a list of kinds", Some(&kinds)).into()),
     };
-    if raw.iter().any(|k| !KINDS.contains(k)) {
-        return Err(v2::bad_input().into());
+    if let Some(unknown) = raw.iter().find(|k| !KINDS.contains(k)) {
+        return Err(v2::bad_input_at("kinds", &format!("{unknown} is not an accepted value"), Some(&kinds)).into());
     }
     // the 'static names, so the set outlives the mutable borrows of the call below
     let asked: BTreeSet<&'static str> = raw
@@ -587,6 +612,13 @@ pub async fn get_timeline(call: &mut Call<'_>) -> ToolResult<Answer> {
         )
     };
     let want: BTreeSet<&str> = asked.iter().copied().filter(|k| call.has(scope(k))).collect();
+    let access = |scope: &str, sensitive: bool| match (call.has(scope), sensitive) {
+        (false, _) => Access::None,
+        (true, false) => Access::Plain,
+        (true, true) => Access::Sensitive,
+    };
+    let lab_files = access("read:labs", sens_labs);
+    let other_files = access("read:records", sens_records);
     let ctx = Ctx {
         principal: call.principal,
         secret: &secret,
@@ -619,8 +651,10 @@ pub async fn get_timeline(call: &mut Call<'_>) -> ToolResult<Answer> {
         if want.contains("imaging") {
             events.extend(imaging(conn, &ctx, sens_records).await?);
         }
-        if want.contains("document") {
-            events.extend(documents(conn, &ctx, sens_records).await?);
+        // a reader of lab reports sees their files without read:records; the other documents
+        // stay withheld by scope
+        if asked.contains("document") && (other_files != Access::None || lab_files != Access::None) {
+            events.extend(documents(conn, &ctx, other_files, lab_files).await?);
         }
     }
     let mut metas: HashMap<String, Meta> = HashMap::with_capacity(events.len());

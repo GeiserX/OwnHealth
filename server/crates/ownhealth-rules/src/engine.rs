@@ -371,7 +371,7 @@ type RollupRow = (String, i16, DateTime<Utc>, Option<f32>, Option<f32>);
 type BySource = Vec<(i16, Vec<Day>)>;
 
 /// Daily rollups of the last `days` days per metric (the state reads 90), one source per metric
-/// (source_priority, else the source with the most days in that window). metric -> [(day, avg, sum)]
+/// (source_priority, else the source with the most days in the last 30, the markers' value window). metric -> [(day, avg, sum)]
 /// chronological. Only providers the provider policy serves (`ownhealth_core::providers`): the pack
 /// markers and the calculators never read a withheld vendor, so the UI and MCP share one state_hash.
 pub(crate) async fn wearables(
@@ -427,10 +427,23 @@ pub(crate) async fn wearables(
         let preferred = prio
             .get(&metric)
             .and_then(|ids| ids.iter().find(|id| sources.iter().any(|(s, _)| s == *id)).copied());
+        // with no order of the person's, the source with the most days in the markers' own 30-day value
+        // window, then the newest day, then the most days in the whole read: a watch replaced two months
+        // ago never outranks the one that measured the last 30 days
+        let recent = as_of - Duration::days(29);
         let chosen = preferred.or_else(|| {
             sources
                 .iter()
-                .min_by_key(|(s, days)| (std::cmp::Reverse(days.len()), *s))
+                .min_by_key(|(s, days)| {
+                    let in_window = days.iter().filter(|d| d.0 >= recent).count();
+                    let newest = days.last().map(|d| d.0);
+                    (
+                        std::cmp::Reverse(in_window),
+                        std::cmp::Reverse(newest),
+                        std::cmp::Reverse(days.len()),
+                        *s,
+                    )
+                })
                 .map(|(s, _)| *s)
         });
         if let Some(picked) = sources.into_iter().find(|(s, _)| Some(*s) == chosen) {
@@ -769,7 +782,7 @@ fn strip_accents(s: &str) -> String {
     s.nfkd().filter(|c| canonical_combining_class(*c) == 0).collect()
 }
 
-fn norm_drug(s: &str) -> String {
+pub(crate) fn norm_drug(s: &str) -> String {
     strip_accents(&casefold(s)).trim().to_string()
 }
 
