@@ -672,8 +672,10 @@ async fn query_observations(
                 } else {
                     // Fallback priority runs strictly on `candidates.visible`: exact analyte/slug
                     // selection wins only when the reader can see a matching row, so an invisible
-                    // sensitive, out-of-category, or absent mapped group never hides a visible
-                    // printed-name match.
+                    // sensitive or out-of-category group never hides a visible match. When the
+                    // vocabulary mapped a group, keep only the exact/folded-slug fallback (rows
+                    // stored before the mapping existed) and never run printed-name substring
+                    // search, which would substitute another analyte (e.g. TIBC for iron).
                     let slug = folded_slug(query);
                     let mut fallback_matched = false;
                     for r in &candidates.visible {
@@ -683,7 +685,7 @@ async fn query_observations(
                             fallback_matched = true;
                         }
                     }
-                    let needle = if !fallback_matched {
+                    let needle = if !fallback_matched && vocabulary.is_none() {
                         let n = query.to_lowercase();
                         for r in &candidates.visible {
                             if r.printed_name.to_lowercase().contains(&n) {

@@ -1001,16 +1001,17 @@ async fn latest_result_uses_clinical_day_order_not_utc_instant_order() -> R {
 }
 
 #[tokio::test]
-async fn mapped_lab_group_without_visible_rows_falls_back_to_printed_name() -> R {
+async fn mapped_lab_group_without_visible_rows_does_not_fall_back_to_substring() -> R {
     let w = world().await?;
     // A mapped vocabulary group ("iron") exists only as a withheld sensitive row, while a visible
-    // unmapped row has "iron" in its printed name.
+    // unmapped row has "iron" in its printed name. The substring-only row is a different analyte
+    // and must NOT be returned as the answer; the withheld "iron" row is still counted.
     add(
         &w,
         obs("Iron", "80", Some("ug/dL"), "iron", Some("2498-4"), "2026-03-01").sensitive("sexual_health"),
     )
     .await?;
-    let shown = add(
+    add(
         &w,
         obs(
             "Iron synthetic panel",
@@ -1032,12 +1033,159 @@ async fn mapped_lab_group_without_visible_rows_falls_back_to_printed_name() -> R
         )
         .await?
         .ok();
-    assert_eq!(col(&env["data"]["results"], "src"), vec![json!(shown)], "{env}");
+    assert_eq!(env["data"]["results"], json!([]), "{env}");
+    assert!(env["data"].get("not_measured").is_none(), "{env}");
     assert_eq!(env["withheld"]["sensitive"], 1, "{env}");
-    assert_eq!(env["data"]["resolved"]["codes"], json!(["LOINC:90055-5"]), "{env}");
-    let groups = arr(&env["data"]["resolved"]["alias_groups"]);
-    assert!(groups.contains(&json!("iron")), "{env}");
-    assert!(groups.contains(&json!("tw_iron_panel")), "{env}");
+    assert_eq!(env["data"]["resolved"]["method"], json!("normalizer"), "{env}");
+    assert_eq!(env["data"]["resolved"]["codes"], json!([]), "{env}");
+    assert_eq!(env["data"]["resolved"]["alias_groups"], json!(["iron"]), "{env}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mapped_query_does_not_return_substring_only_analyte_as_answer() -> R {
+    let w = world().await?;
+    // Only TIBC rows exist ("Iron binding capacity"); serum Iron was never measured.
+    add(
+        &w,
+        obs(
+            "Iron binding capacity",
+            "310",
+            Some("ug/dL"),
+            "tw_tibc",
+            Some("2500-7"),
+            "2026-03-01",
+        ),
+    )
+    .await?;
+    add(
+        &w,
+        obs(
+            "Iron binding capacity",
+            "329",
+            Some("ug/dL"),
+            "tw_tibc",
+            Some("2500-7"),
+            "2026-03-15",
+        ),
+    )
+    .await?;
+    let c = w.connect_real(&as_reported(&w).await?).await?;
+
+    let search = c
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "iron", "category": "lab"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(search["data"]["results"], json!([]), "{search}");
+    assert_eq!(search["data"]["not_measured"], json!(true), "{search}");
+    assert_eq!(search["data"]["resolved"]["method"], json!("normalizer"), "{search}");
+    assert_eq!(search["data"]["resolved"]["alias_groups"], json!(["iron"]), "{search}");
+    assert_eq!(search["data"]["resolved"]["codes"], json!([]), "{search}");
+
+    let trend = c
+        .call("get_trend", json!({"profile": "alex", "code": "iron", "window": "all"}))
+        .await?
+        .ok();
+    assert_eq!(trend["data"]["points"], json!([]), "{trend}");
+    assert_eq!(trend["data"]["not_measured"], json!(true), "{trend}");
+    assert_eq!(trend["data"]["name"], json!("iron"), "{trend}");
+    assert_eq!(trend["data"]["codes"], json!([]), "{trend}");
+    assert_eq!(trend["data"]["stats"]["n"], json!(0), "{trend}");
+    assert!(trend["data"]["stats"].get("last_vs_previous_pct").is_none(), "{trend}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mapped_lab_group_without_visible_rows_falls_back_to_exact_or_folded_slug() -> R {
+    let w = world().await?;
+    // Pre-mapping rows stored under the analyte slug with a lab suffix (never mapped to the
+    // canonical group) are still found by exact/folded-slug fallback, while substring-only
+    // analytes are excluded.
+    let pre_iron = add(&w, obs("Iron", "85", Some("ug/dL"), "iron@lab_a", None, "2026-03-01")).await?;
+    add(
+        &w,
+        obs(
+            "Iron binding capacity",
+            "310",
+            Some("ug/dL"),
+            "tw_tibc",
+            Some("2500-7"),
+            "2026-03-02",
+        ),
+    )
+    .await?;
+    let pre_uric = add(
+        &w,
+        obs(
+            "Acido urico",
+            "5.4",
+            Some("mg/dL"),
+            "acido_urico@lab_a",
+            None,
+            "2026-03-03",
+        ),
+    )
+    .await?;
+    add(
+        &w,
+        obs(
+            "Acido urico sintético panel",
+            "400",
+            Some("mg/dL"),
+            "tw_uric_panel",
+            None,
+            "2026-03-04",
+        ),
+    )
+    .await?;
+
+    let c = w.connect_real(&as_reported(&w).await?).await?;
+
+    let iron_search = c
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "iron", "category": "lab"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(
+        col(&iron_search["data"]["results"], "src"),
+        vec![json!(pre_iron)],
+        "{iron_search}"
+    );
+    assert_eq!(
+        iron_search["data"]["resolved"]["method"],
+        json!("name_match"),
+        "{iron_search}"
+    );
+
+    let iron_trend = c
+        .call("get_trend", json!({"profile": "alex", "code": "iron", "window": "all"}))
+        .await?
+        .ok();
+    assert_eq!(arr(&iron_trend["data"]["points"]).len(), 1, "{iron_trend}");
+    assert_eq!(iron_trend["data"]["points"][0]["src"], json!(pre_iron), "{iron_trend}");
+
+    let uric_search = c
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Ácido úrico", "category": "lab"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(
+        col(&uric_search["data"]["results"], "src"),
+        vec![json!(pre_uric)],
+        "{uric_search}"
+    );
+    assert_eq!(
+        uric_search["data"]["resolved"]["method"],
+        json!("name_match"),
+        "{uric_search}"
+    );
     Ok(())
 }
 
