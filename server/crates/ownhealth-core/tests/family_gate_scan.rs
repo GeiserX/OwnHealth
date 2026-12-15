@@ -841,14 +841,213 @@ fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Mask SQL comments, string literals, and nested parenthesised groups inside `sql` with spaces,
+/// returning a same-length string containing only the top-level SQL tokens of `sql`.
+fn top_level_sql(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = vec![b' '; bytes.len()];
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut cdepth = 1usize;
+            i += 2;
+            while i < bytes.len() && cdepth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    cdepth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    cdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if depth == 0 {
+                out[start..i].copy_from_slice(&bytes[start..i]);
+            }
+            continue;
+        }
+        if bytes[i] == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if depth == 0 {
+            out[i] = bytes[i];
+        }
+        i += 1;
+    }
+    String::from_utf8(out).expect("valid utf-8")
+}
+
+/// Parenthesised `(inner_start, inner_end)` byte spans in `sql`, skipping comments and quotes.
+fn sql_paren_spans(sql: &str) -> Vec<(usize, usize)> {
+    let bytes = sql.as_bytes();
+    let mut stack = Vec::new();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut cdepth = 1usize;
+            i += 2;
+            while i < bytes.len() && cdepth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    cdepth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    cdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'(' {
+            stack.push(i + 1);
+        } else if bytes[i] == b')'
+            && let Some(open) = stack.pop()
+        {
+            spans.push((open, i));
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Narrow a query block's top-level text to the single `;` / `UNION` / `INTERSECT` / `EXCEPT`
+/// branch containing `rel_at` (byte offset relative to the block start).
+fn branch_slice(top: &str, rel_at: usize) -> &str {
+    let sep = Regex::new(r"(?i);|\b(?:union|intersect|except)\b").expect("branch separator");
+    let mut start = 0usize;
+    for m in sep.find_iter(top) {
+        if rel_at < m.start() {
+            return &top[start..m.start()];
+        }
+        start = m.end();
+    }
+    &top[start..]
+}
+
+/// The relation aliases in scope at byte offset `at` inside `sql`: an alias binds within its own
+/// query block (`SELECT ...`) and blocks nested inside it, and an inner binding shadows an outer
+/// one. Sibling `UNION`/`INTERSECT`/`EXCEPT` branches and sibling subqueries do not leak aliases.
+fn aliases_at(sql: &str, at: usize) -> BTreeMap<String, String> {
+    let is_select = Regex::new(r"(?i)\bselect\b").expect("select pattern");
+    let mut blocks = vec![(0usize, sql.len())];
+    for (s, e) in sql_paren_spans(sql) {
+        if s <= at && at <= e && is_select.is_match(&top_level_sql(&sql[s..e])) {
+            blocks.push((s, e));
+        }
+    }
+    // Outermost to innermost so inner bindings shadow outer bindings.
+    blocks.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+    let mut env = BTreeMap::new();
+    for (s, e) in blocks {
+        let top = top_level_sql(&sql[s..e]);
+        let branch = branch_slice(&top, at.saturating_sub(s));
+        for (alias, table) in relation_aliases(branch) {
+            env.insert(alias, table);
+        }
+    }
+    env
+}
+
+fn is_family_member_table(table: &str) -> bool {
+    table == "family_member" || table.ends_with(".family_member")
+}
+
 /// Whether a complete query block `sql` (a query literal, or a view's or function's body) filters a
 /// relative on its labels: some label filter in it is unqualified, is qualified at run time (`{a}`),
-/// or is qualified by the relative's alias or by one the block does not name. A filter on another
-/// relation the block names, an observation joined beside a gated relative, is that relation's
-/// (#328 review round 15). Each filter is resolved on its own, never by what else the block reads.
+/// or is qualified by an alias that resolves in its enclosing query-block scope to `family_member`
+/// (or to no named relation). A filter on another relation in scope—including an inner subquery
+/// whose alias shadows an outer `family_member` alias—is that relation's (#328 review round 15).
 fn filters_relatives(sql: &str) -> bool {
-    let relatives = relative_aliases(sql);
-    let relations = relation_aliases(sql);
     let label = Regex::new(r"(?i)\bsensitivity\b").expect("label pattern");
     let qualifier = Regex::new(r#"(?i)(\{[^{}]*\}|"(?:""|[^"])+"|\b[a-z_]\w*)\s*\.\s*"?$"#).expect("qualifier pattern");
     sensitivity_filter_spans(sql).into_iter().any(|(start, end)| {
@@ -859,10 +1058,11 @@ fn filters_relatives(sql: &str) -> bool {
             let Some(q) = qualifier.captures(&sql[..at]).map(|c| sql_ident(&c[1])) else {
                 return true;
             };
-            if q.starts_with('{')
-                || relatives.contains(&q)
-                || relations.get(&q).is_none_or(|table| table == "family_member")
-            {
+            if q.starts_with('{') {
+                return true;
+            }
+            let relations = aliases_at(sql, at);
+            if relations.get(&q).is_none_or(|table| is_family_member_table(table)) {
                 return true;
             }
         }
@@ -2149,6 +2349,67 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
             fails,
             "migration scan for quoted alias {filter}: {found:#?}"
         );
+    }
+
+    // 1c. Query-block alias scoping: an inner subquery's alias shadows an outer one without leaking
+    //     outward, while an unshadowed outer `family_member` alias still applies inside nested blocks.
+    let scoped_cases = [
+        (
+            "inner observation shadows outer family_member alias m",
+            "SELECT m.id \
+             FROM family_member m \
+             JOIN family_member_access a ON a.id = m.id \
+             WHERE NOT a.sensitive \
+               AND EXISTS ( \
+                 SELECT 1 FROM observation m \
+                 WHERE cardinality(m.sensitivity) = 0 \
+               )",
+            false,
+        ),
+        (
+            "inner family_member alias m filtering sensitivity is still rejected",
+            "SELECT m.id \
+             FROM family_member m \
+             JOIN family_member_access a ON a.id = m.id \
+             WHERE NOT a.sensitive \
+               AND EXISTS ( \
+                 SELECT 1 FROM family_member m \
+                 WHERE cardinality(m.sensitivity) = 0 \
+               )",
+            true,
+        ),
+        (
+            "correlated inner subquery referencing outer family_member alias m is rejected",
+            "SELECT m.id \
+             FROM family_member m \
+             JOIN family_member_access a ON a.id = m.id \
+             WHERE NOT a.sensitive \
+               AND EXISTS ( \
+                 SELECT 1 FROM observation o \
+                 WHERE cardinality(m.sensitivity) = 0 \
+               )",
+            true,
+        ),
+        (
+            "inner observation alias m does not leak to outer family_member filter",
+            "SELECT m.id \
+             FROM family_member m \
+             JOIN family_member_access a ON a.id = m.id \
+             WHERE NOT a.sensitive \
+               AND EXISTS ( \
+                 SELECT 1 FROM observation m \
+                 WHERE m.profile_id = a.profile_id \
+               ) \
+               AND cardinality(m.sensitivity) = 0",
+            true,
+        ),
+    ];
+    for (desc, query, fails) in scoped_cases {
+        let literal = format!("let _ = {:?};\n", query);
+        assert_eq!(!sql_label_filters(&literal).is_empty(), fails, "rust SQL scan: {desc}");
+        let view = format!("create view v as {query};\n");
+        let found = migration_label_filters(&[("1.sql".to_string(), view)]);
+        assert_eq!(!found.is_empty(), fails, "migration scan: {desc}: {found:#?}");
     }
 
     // 3b. Array dimensions collapse to one `[]` suffix (PostgreSQL treats `integer[][]` and
