@@ -3336,17 +3336,13 @@ async fn cr7_m4_documents_hides_existence_uses_actual_scope_for_cycle_cgm() -> R
         &a,
         "sam",
         Method::POST,
-        &format!("/documents/{doc_id}/reassign"),
+        &format!("/documents/{doc_id}/assign"),
         Some(json!({"profile": "sam"})),
     )
     .await?;
-    assert_eq!(
-        s,
-        StatusCode::NOT_FOUND,
-        "reassign must hide CYCLE_CGM_DATA doc: {body}"
-    );
+    assert_eq!(s, StatusCode::NOT_FOUND, "assign must hide CYCLE_CGM_DATA doc: {body}");
 
-    // Control: with read:wearables, GET succeeds.
+    // Control: with read:wearables, GET succeeds and /assign reaches the handler (not 404).
     set_grant(
         &a,
         "sam",
@@ -3357,6 +3353,19 @@ async fn cr7_m4_documents_hides_existence_uses_actual_scope_for_cycle_cgm() -> R
     .await?;
     let (s, body) = req(&a, "sam", Method::GET, &format!("/documents/{doc_id}"), None).await?;
     assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, body) = req(
+        &a,
+        "sam",
+        Method::POST,
+        &format!("/documents/{doc_id}/assign"),
+        Some(json!({"profile": "sam"})),
+    )
+    .await?;
+    assert_ne!(
+        s,
+        StatusCode::NOT_FOUND,
+        "assign with read:wearables must reach the handler (not 404): {body}"
+    );
     Ok(())
 }
 
@@ -4204,5 +4213,390 @@ async fn cycle_writer_on_other_profile_does_not_hide_fresh_write() -> R {
         "open cycle writer on another profile hid fresh cycle write {id}: {records}"
     );
     drop(writer);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_export_csv_uses_own_grant_not_emergency_wearables() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let sam = a.family.user("sam");
+    // Ordinary cycle day + CGM-backed cycle period.
+    let (s, _) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-10", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, done) = import(&a, "record,start,end\nperiod,2026-08-01,2026-08-05\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+
+    // Sam has read:records + read:sensitive on own grant (NO read:wearables),
+    // plus an active emergency break-glass grant adding read:wearables.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+    sqlx::query(
+        "insert into break_glass_request \
+         (profile_id, contact_user_id, categories, reason, requested_at, activates_at, expires_at, status) \
+         values ($1, $2, array['read:wearables'], 'Emergency review', now() - interval '1 minute', \
+                 now() - interval '1 minute', now() + interval '1 day', 'active')",
+    )
+    .bind(alex)
+    .bind(sam)
+    .execute(&a.rt.pool)
+    .await?;
+
+    let (s, bytes, _) = raw(&a, "sam", Method::GET, "/profiles/alex/cycle/export", None).await?;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8(bytes)?;
+    assert!(
+        text.contains("2026-08-10"),
+        "ordinary cycle day missing from export: {text}"
+    );
+    assert!(
+        !text.contains("2026-08-01"),
+        "emergency read:wearables leaked CGM-backed cycle period into CSV export: {text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_import_does_not_mark_new_item_id_unchanged_from_file_hash() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow,item_id\n2026-08-12,medium,tracker-42\n";
+    let parsed = ownhealth_core::cycle_csv::parse_csv(csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let doc_id: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, filename, mime, size_bytes, blob_sha256, doc_type, status) \
+         values ($1, $2, 'cycle.csv', 'text/csv', $3, decode($4, 'hex'), 'cycle_import', 'active') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(alex)
+    .bind(csv.len() as i64)
+    .bind(&parsed.sha256)
+    .fetch_one(&mut *tx)
+    .await?;
+    let perm = effective_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    // Record was originally created from the same file hash under line:99 (NOT item:tracker-42).
+    let src = ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+        profile_id: Some(alex),
+        document_id: Some(doc_id),
+        import_ref: Some("line:99".into()),
+        ..ownhealth_core::provenance::SrcIn::manual(Some(a.family.user("alex")))
+    });
+    ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 12).context("date")?,
+            flow: Some("medium".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &src,
+        "person",
+    )
+    .await?;
+    let plan = ownhealth_core::cycle_csv::plan_import(&mut tx, &perm, &parsed).await?;
+    tx.commit().await?;
+    assert_eq!(plan.rows.len(), 1);
+    assert_eq!(
+        plan.rows[0].action,
+        ownhealth_core::cycle_csv::Action::Corroborate,
+        "row with unrecorded item_id must corroborate, not be marked unchanged by file hash alone: {plan:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_rest_correct_and_retract_hide_cgm_backed_cycle_targets() -> R {
+    let a = app().await?;
+    let csv = "record,date,flow,start,end\nday,2026-08-15,medium,,\nperiod,,,2026-08-01,2026-08-05\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+
+    let (s, entries) = req(&a, "alex", Method::GET, "/profiles/alex/cycle", None).await?;
+    assert_eq!(s, StatusCode::OK, "{entries}");
+    let entry_id = entries["items"][0]["id"].as_str().context("entry id")?.to_string();
+    let (s, intervals) = req(&a, "alex", Method::GET, "/profiles/alex/cycle/intervals", None).await?;
+    assert_eq!(s, StatusCode::OK, "{intervals}");
+    let interval_id = intervals["items"][0]["id"].as_str().context("interval id")?.to_string();
+
+    // Caregiver sam has write + read:records + read:sensitive, WITHOUT read:wearables.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:records", "read:sensitive", "write"],
+    )
+    .await?;
+
+    for (uri, payload) in [
+        (
+            format!("/profiles/alex/cycle/{entry_id}/correct"),
+            json!({"date": "2026-08-15", "flow": "heavy", "reason": "probe"}),
+        ),
+        (
+            format!("/profiles/alex/cycle/{entry_id}/retract"),
+            json!({"reason": "probe"}),
+        ),
+        (
+            format!("/profiles/alex/cycle/intervals/{interval_id}/correct"),
+            json!({"start_on": "2026-08-01", "end_on": "2026-08-06", "reason": "probe"}),
+        ),
+        (
+            format!("/profiles/alex/cycle/intervals/{interval_id}/retract"),
+            json!({"reason": "probe"}),
+        ),
+    ] {
+        let (s, body) = post_as(&a, "sam", &uri, payload).await?;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "REST write {uri} must hide CGM-backed cycle target without read:wearables: {body}"
+        );
+    }
+
+    // Control: with read:wearables, sam can correct the visible entry and period.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:records", "read:sensitive", "read:wearables", "write"],
+    )
+    .await?;
+    let (s, body) = post_as(
+        &a,
+        "sam",
+        &format!("/profiles/alex/cycle/{entry_id}/correct"),
+        json!({"date": "2026-08-15", "flow": "heavy", "reason": "updated"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, body) = post_as(
+        &a,
+        "sam",
+        &format!("/profiles/alex/cycle/intervals/{interval_id}/correct"),
+        json!({"start_on": "2026-08-01", "end_on": "2026-08-06", "reason": "updated"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_rest_history_excludes_entries_after_as_of() -> R {
+    let a = app().await?;
+    for (date, flow) in [("2026-09-05", "light"), ("2026-09-15", "heavy")] {
+        let (s, row) = post(&a, "/profiles/alex/cycle", json!({"date": date, "flow": flow})).await?;
+        assert_eq!(s, StatusCode::CREATED, "{row}");
+    }
+    let (s, hist) = req(
+        &a,
+        "alex",
+        Method::GET,
+        "/profiles/alex/cycle/history?from=2026-09-01&to=2026-09-30&as_of=2026-09-10",
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{hist}");
+    let dates: Vec<&str> = hist["entries"]
+        .as_array()
+        .context("entries")?
+        .iter()
+        .filter_map(|e| e["date"].as_str())
+        .collect();
+    assert_eq!(dates, vec!["2026-09-05"], "entries after as_of leaked: {hist}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_gate_propagates_live_cycle_corroboration_to_primary_and_corrected_src() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    // Manual day entry, then corroborated by a CGM-backed cycle CSV.
+    let (s, day) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-18", "flow": "medium"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{day}");
+    let entry_id: Uuid = day["id"].as_str().context("id")?.parse()?;
+    let primary_src = day["src"].as_str().context("src")?.to_string();
+
+    let (s, done) = import(&a, "date,flow\n2026-08-18,medium\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+
+    // Caregiver sam lacks read:wearables.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let sam_perm = effective_permission(
+        &mut c,
+        &Principal::session(a.family.user("sam"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let hidden =
+        ownhealth_mcp::gate::hidden_record_sources(&mut c, &sam_perm, std::slice::from_ref(&primary_src)).await?;
+    assert!(
+        hidden.contains_key(&primary_src),
+        "primary src {primary_src} of CGM-corroborated cycle entry must be hidden by gate: {hidden:?}"
+    );
+
+    // An agent_proposal correction inheriting from entry_id must also inherit the hidden corroboration.
+    let prop_src = ownhealth_core::provenance::ensure_src(
+        &mut c,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
+            kind: "agent_proposal".into(),
+            actor_kind: "agent".into(),
+            profile_id: Some(alex),
+            ..ownhealth_core::provenance::SrcIn::manual(None)
+        }),
+        Some(alex),
+    )
+    .await?;
+    let alex_perm = effective_permission(
+        &mut c,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    let corrected = ownhealth_core::private_records::correct_cycle_entry(
+        &mut c,
+        &alex_perm,
+        entry_id,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 18).context("date")?,
+            flow: Some("heavy".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        None,
+        &ownhealth_core::provenance::SrcRef::Existing(prop_src.clone()),
+        "agent",
+        "reviewed correction",
+    )
+    .await?;
+    let hidden2 =
+        ownhealth_mcp::gate::hidden_record_sources(&mut c, &sam_perm, std::slice::from_ref(&corrected.src_id)).await?;
+    assert!(
+        hidden2.contains_key(&corrected.src_id),
+        "corrected src {} must inherit hidden live corroboration from predecessor: {hidden2:?}",
+        corrected.src_id
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_mcp_cycle_tools_decode_legacy_bc_date() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let (s, row) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-20", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{row}");
+    let src_id = row["src"].as_str().context("src")?;
+    // Simulate a legacy row written before year-0 validation (PostgreSQL stores 0000-12-31 as 0001-12-31 BC).
+    sqlx::query(
+        "insert into cycle_entry (profile_id, entry_date, flow, src_id, accepted_by, status) \
+         values ($1, '0001-12-31 BC'::date, 'light', $2, 'person', 'retracted')",
+    )
+    .bind(alex)
+    .bind(src_id)
+    .execute(&a.rt.pool)
+    .await?;
+
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let list = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    assert_eq!(tool_error(&list), None, "list_cycle_entries failed on BC row: {list}");
+    assert!(
+        list["structuredContent"]["data"]["records"]
+            .to_string()
+            .contains("2026-08-20")
+    );
+
+    let hist = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2026-08-01", "to": "2026-08-31"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&hist), None, "get_cycle_history failed on BC row: {hist}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_mcp_cycle_history_bounds_derived_cycle_citations() -> R {
+    let a = app().await?;
+    // Seed 12 consecutive days (each gets its own manual src_id), exceeding CYCLE_CITATIONS_SHOWN (8).
+    for day in 1..=12u32 {
+        let (s, row) = post(
+            &a,
+            "/profiles/alex/cycle",
+            json!({"date": format!("2026-08-{day:02}"), "flow": "medium"}),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{row}");
+    }
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let hist = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2026-08-01", "to": "2026-08-31"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&hist), None, "{hist}");
+    let logged = hist["structuredContent"]["data"]["logged_cycles"]
+        .as_array()
+        .context("logged_cycles")?;
+    assert_eq!(logged.len(), 1, "{hist}");
+    let based_on = logged[0]["based_on"].as_array().context("based_on")?;
+    assert_eq!(
+        based_on.len(),
+        ownhealth_mcp::tools::cycle::CYCLE_CITATIONS_SHOWN,
+        "based_on must be bounded: {logged:?}"
+    );
+    assert_eq!(logged[0]["based_on_more"], json!(4), "{logged:?}");
     Ok(())
 }

@@ -717,7 +717,15 @@ async fn walk_mcp(a: &App, s: &Seeded, token: &str, found: &mut Findings) -> R {
         // The word scan is off for the catalogue (other tools' descriptions name cycle words on
         // purpose), so the cycle tools' own names are checked here.
         if method == "tools/list" {
-            for tool in r["result"]["tools"].as_array().into_iter().flatten() {
+            let Some(tools) = r["result"]["tools"].as_array() else {
+                found.add(format!("MCP tools/list failed or omitted result.tools: {r}"));
+                continue;
+            };
+            if tools.is_empty() {
+                found.add(format!("MCP tools/list returned an empty catalogue: {r}"));
+                continue;
+            }
+            for tool in tools {
                 let name = tool["name"].as_str().unwrap_or_default();
                 if [
                     ownhealth_mcp::tools::cycle::LIST_SPEC.name,

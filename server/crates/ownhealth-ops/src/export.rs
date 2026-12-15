@@ -480,9 +480,64 @@ pub async fn export_profile_for<W: Write + Seek>(
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
+    let mut hidden_docs: HashSet<Uuid> = HashSet::new();
     for (id, doc_type, cgm) in classified {
         if !reach.opens(ownhealth_core::documents::scope_for(doc_type.as_deref(), cgm)) {
             hidden.hide(id.to_string());
+            hidden_docs.insert(id);
+        }
+    }
+    // Cycle records backed by a hidden document (e.g. a CGM-gated cycle CSV when the caller lacks
+    // `read:wearables`) stay out of the archive along with their provenance and corrections.
+    if reach.cycle && !hidden_docs.is_empty() {
+        let doc_ids: Vec<Uuid> = hidden_docs.iter().copied().collect();
+        let live = ownhealth_core::cycle_history::live_link_sql("l");
+        let hidden_cycle_ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "with recursive hidden_src(id) as (
+                 select id from src where profile_id = $1 and document_id = any($2)
+             ),
+             hidden_entries(id, src_id) as (
+                 select e.id, e.src_id from cycle_entry e
+                 where e.profile_id = $1 and (
+                     e.src_id in (select id from hidden_src)
+                     or exists (
+                         select 1 from cycle_source_link l
+                         where l.profile_id = $1 and l.entry_id = e.id
+                           and l.src_id in (select id from hidden_src) and {live}
+                     )
+                 )
+                 union
+                 select e.id, e.src_id from cycle_entry e
+                 join hidden_entries h on e.supersedes = h.id
+                 where e.profile_id = $1
+             ),
+             hidden_intervals(id, src_id) as (
+                 select i.id, i.src_id from cycle_interval i
+                 where i.profile_id = $1 and (
+                     i.src_id in (select id from hidden_src)
+                     or exists (
+                         select 1 from cycle_source_link l
+                         where l.profile_id = $1 and l.interval_id = i.id
+                           and l.src_id in (select id from hidden_src) and {live}
+                     )
+                 )
+                 union
+                 select i.id, i.src_id from cycle_interval i
+                 join hidden_intervals h on i.supersedes = h.id
+                 where i.profile_id = $1
+             )
+             select id::text from hidden_entries
+             union select id::text from hidden_intervals
+             union select id from hidden_src
+             union select src_id from hidden_entries
+             union select src_id from hidden_intervals"
+        )))
+        .bind(profile_id)
+        .bind(&doc_ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        for id in hidden_cycle_ids {
+            hidden.hide(id);
         }
     }
     let mut w = Writer::new(out, hidden.clone());
@@ -785,9 +840,13 @@ pub async fn export_profile_for<W: Write + Seek>(
     let mut exported_evidence = exported_docs.clone();
     exported_evidence.extend(written_shared.iter().copied());
 
-    // A daily CSV's citations go only with its document: active, and readable with the caller's
-    // wearable scopes. The same rule filters the raw `src` rows below.
-    let allowed_daily_docs: Vec<Uuid> = docs.iter().filter(|doc| doc.6 == "active").map(|doc| doc.0).collect();
+    // A daily CSV's citations go only with its document: active, written to the ZIP, and readable
+    // with the caller's wearable scopes. The same rule filters the raw `src` rows below.
+    let allowed_daily_docs: Vec<Uuid> = docs
+        .iter()
+        .filter(|doc| doc.6 == "active" && exported_docs.contains(&doc.0))
+        .map(|doc| doc.0)
+        .collect();
     let hidden_daily_src = |import_ref: Option<&str>, document: Option<Uuid>| {
         import_ref.is_some_and(|reference| reference.starts_with("csv:line:"))
             && !document.is_some_and(|id| allowed_daily_docs.contains(&id))

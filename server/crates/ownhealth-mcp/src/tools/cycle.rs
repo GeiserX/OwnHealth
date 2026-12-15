@@ -177,11 +177,13 @@ async fn rows_at(call: &mut Call<'_>) -> ToolResult<(Rows<CycleEntryRow>, Rows<C
               where s.id in (select src_id from e union select src_id from i))",
         live = ch::live_link_sql("l")
     );
-    let (entries, intervals, links, kinds): (Value, Value, Value, Value) = sqlx::query_as(AssertSqlSafe(sql))
+    let (mut entries, mut intervals, links, kinds): (Value, Value, Value, Value) = sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile)
         .bind(call.as_of.at_utc())
         .fetch_one(&mut *call.conn)
         .await?;
+    normalize_pg_dates(&mut entries, &["entry_date"]);
+    normalize_pg_dates(&mut intervals, &["start_on", "end_on"]);
     let decode = ownhealth_core::Error::from;
     let entries: Vec<CycleEntryRow> = serde_json::from_value(entries).map_err(decode)?;
     let intervals: Vec<CycleIntervalRow> = serde_json::from_value(intervals).map_err(decode)?;
@@ -207,6 +209,33 @@ async fn rows_at(call: &mut Call<'_>) -> ToolResult<(Rows<CycleEntryRow>, Rows<C
             links: out.intervals,
         },
     ))
+}
+
+/// Convert PostgreSQL JSON date strings carrying a ` BC` suffix (e.g. `"0001-12-31 BC"`) into
+/// ISO-8601 astronomical year strings (`"0000-12-31"`, `"-0001-01-01"`) that `chrono::NaiveDate`
+/// accepts, so legacy dates never break `rows_at`.
+fn normalize_pg_dates(rows: &mut Value, fields: &[&str]) {
+    let Some(items) = rows.as_array_mut() else { return };
+    for row in items {
+        let Some(obj) = row.as_object_mut() else { continue };
+        for &field in fields {
+            let Some(s) = obj.get(field).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(body) = s.strip_suffix(" BC") else { continue };
+            let Some((y, rest)) = body.split_once('-') else {
+                continue;
+            };
+            let Ok(year) = y.parse::<i32>() else { continue };
+            let astro = 1 - year;
+            let formatted = if astro < 0 {
+                format!("-{:04}-{rest}", astro.unsigned_abs())
+            } else {
+                format!("{astro:04}-{rest}")
+            };
+            obj.insert(field.into(), Value::String(formatted));
+        }
+    }
 }
 
 fn entry_view(call: &Call<'_>, rows: &Rows<CycleEntryRow>, row: &CycleEntryRow) -> ToolResult<Value> {
@@ -562,6 +591,8 @@ pub const CYCLES_SHOWN: usize = 6;
 /// How many daily entries one logged cycle names by handle. Its counts cover every day;
 /// `list_cycle_entries` over the cycle's dates lists them all.
 pub const CYCLE_ENTRIES_SHOWN: usize = 3;
+/// Maximum distinct source citations emitted per derived cycle in `get_cycle_history`.
+pub const CYCLE_CITATIONS_SHOWN: usize = 8;
 
 /// The newest `n` of `items` (given oldest first), newest first, and how many older ones were left out.
 fn newest<T>(mut items: Vec<T>, n: usize) -> (Vec<T>, usize) {
@@ -728,7 +759,12 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         if let Some(first) = sources.first() {
             v["src"] = json!(first);
             if sources.len() > 1 {
-                v["based_on"] = json!(sources);
+                let shown = &sources[..sources.len().min(CYCLE_CITATIONS_SHOWN)];
+                v["based_on"] = json!(shown);
+                let more = sources.len().saturating_sub(CYCLE_CITATIONS_SHOWN);
+                if more > 0 {
+                    v["based_on_more"] = json!(more);
+                }
             }
         }
     };
@@ -791,6 +827,15 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     if logged_cycles.iter().any(|c| c.get("entry_ids_more").is_some()) {
         answer.limitations.push(json!(format!(
             "A logged cycle names its first {CYCLE_ENTRIES_SHOWN} days; list_cycle_entries over its dates lists every day."
+        )));
+    }
+    if period_cycles
+        .iter()
+        .chain(logged_cycles.iter())
+        .any(|c| c.get("based_on_more").is_some())
+    {
+        answer.limitations.push(json!(format!(
+            "A derived cycle cites its first {CYCLE_CITATIONS_SHOWN} sources; list_cycle_entries and the paged periods list the rest."
         )));
     }
     answer.pageable = Some("periods");

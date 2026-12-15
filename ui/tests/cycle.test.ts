@@ -354,3 +354,23 @@ test('the page keys its stale notice, its month loads and its imports with the g
 	assert.match(confirm, /const started = begin\(\);\s*try \{\s*const done = await commitImport/, 'the key is taken when the import is sent');
 	assert.match(confirm, /onimported\(started\)/);
 });
+
+test('periodCycles excludes future starts after asOf and carries start_precision', () => {
+	const list = [
+		period('2026-11-01', '2026-11-05', 'year'),
+		period('2026-12-01', '2026-12-05', 'day'),
+		period('2026-12-29', '2027-01-02', 'day')
+	];
+	const cycles = periodCycles(list, '2026-12-15');
+	assert.equal(cycles.length, 1);
+	assert.equal(cycles[0].start_on, '2026-11-01');
+	assert.equal(cycles[0].start_precision, 'year');
+	assert.equal(cycles[0].next_start_on, '2026-12-01');
+	assert.equal(cycles[0].uncertain, true);
+
+	const page = cycleSource('+page.svelte');
+	assert.match(page, /periodCycles\(periods\.data \?\? \[\], today\)/);
+	assert.match(page, /bound\(c\.start_on, c\.start_precision \?\? 'day', locale\)/);
+	assert.match(page, /\{#if c\.uncertain\}<span class="chip">\{t\('cy_cycle_uncertain'\)\}<\/span>\{\/if\}/);
+	assert.match(page, /disabled=\{recovering !== null && days\.holds\(recovering\)\}/);
+});

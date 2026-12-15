@@ -853,7 +853,7 @@ pub fn build_cycle_history(
         .collect();
     let entries: Vec<CycleEntryRow> = all_entries
         .into_iter()
-        .filter(|e| e.entry_date >= from && e.entry_date <= to)
+        .filter(|e| e.entry_date >= from && e.entry_date <= visible_until)
         .collect();
     let intervals: Vec<CycleIntervalRow> = intervals_as_of
         .into_iter()

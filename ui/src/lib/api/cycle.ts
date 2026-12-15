@@ -38,6 +38,7 @@ export interface CyclePeriod extends Version {
 
 export interface PeriodCycle {
 	start_on: IsoDate;
+	start_precision?: Precision;
 	next_start_on: IsoDate;
 	length_days: number;
 	uncertain: boolean;

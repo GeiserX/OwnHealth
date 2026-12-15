@@ -222,15 +222,18 @@ export function replaceClashes(plan: ImportPlan, choices: Record<number, 'keep' 
 	return [...writers.values()].filter((lines) => lines.length > 1 && lines.some((l) => replaced.has(l)));
 }
 
-/** Days between consecutive period starts, newest first; over 90 days is a gap, not a cycle. */
-export function periodCycles(periods: CyclePeriod[]): PeriodCycle[] {
-	const current = periods.filter((p) => p.lifecycle === 'current').sort((a, b) => a.start_on.localeCompare(b.start_on));
+/** Days between consecutive period starts up to `asOf`, newest first; over 90 days is a gap, not a cycle. */
+export function periodCycles(periods: CyclePeriod[], asOf?: string): PeriodCycle[] {
+	const current = periods
+		.filter((p) => p.lifecycle === 'current' && (!asOf || p.start_on <= asOf))
+		.sort((a, b) => a.start_on.localeCompare(b.start_on));
 	const out: PeriodCycle[] = [];
 	for (let i = 1; i < current.length; i++) {
 		const [a, b] = [current[i - 1], current[i]];
 		const length_days = Math.round((parseIso(b.start_on).getTime() - parseIso(a.start_on).getTime()) / 86_400_000);
 		out.push({
 			start_on: a.start_on,
+			start_precision: a.start_precision,
 			next_start_on: b.start_on,
 			length_days,
 			uncertain: a.start_precision !== 'day' || b.start_precision !== 'day',

@@ -861,7 +861,6 @@ enum ItemRecord {
 struct Origins {
     /// Native export IDs identify any version, even after its file was withdrawn.
     versions: HashMap<(&'static str, Uuid), ItemRecord>,
-    files: HashMap<Uuid, HashSet<String>>,
     items: HashMap<Uuid, HashSet<String>>,
     /// `(record kind, item)` to the current records that item brought.
     by_item: HashMap<(&'static str, String), Vec<Uuid>>,
@@ -871,14 +870,28 @@ struct Origins {
 }
 
 impl Origins {
-    fn already_from(&self, id: Uuid, sha256: &str, item: Option<&str>, record: ItemRecord) -> bool {
-        record == ItemRecord::Current(id)
-            || self.files.get(&id).is_some_and(|f| f.contains(sha256))
-            || item.is_some_and(|item| {
-                self.items
-                    .get(&id)
-                    .is_some_and(|i| i.contains(&item_ref(&canonical_item_key(item))))
-            })
+    fn already_from(
+        &self,
+        id: Uuid,
+        kind: &'static str,
+        sha256: &str,
+        line: usize,
+        item: Option<&str>,
+        record: ItemRecord,
+    ) -> bool {
+        if record == ItemRecord::Current(id) {
+            return true;
+        }
+        match item {
+            Some(item) => self
+                .items
+                .get(&id)
+                .is_some_and(|i| i.contains(&item_ref(&canonical_item_key(item)))),
+            None => self
+                .by_line
+                .get(&(kind, sha256.to_string(), line))
+                .is_some_and(|ids| ids.contains(&id)),
+        }
     }
 
     /// A native version takes precedence over a tracker item with the same text.
@@ -965,9 +978,6 @@ async fn origins(conn: &mut PgConnection, profile_id: Uuid) -> Result<Origins> {
                 if !ids.contains(&root) {
                     ids.push(root);
                 }
-            }
-            if let Some(sha) = sha {
-                out.files.entry(root).or_default().insert(sha);
             }
             if let Some(r) = import_ref {
                 if let Some(item) = r.strip_prefix("item:") {
@@ -1114,7 +1124,14 @@ pub async fn plan_import_gated(
         let compare = |stored_id: Uuid, same: bool, json: Value| {
             let action = if !same {
                 Action::Conflict
-            } else if origins.already_from(stored_id, &parsed.sha256, row.item_id.as_deref(), item) {
+            } else if origins.already_from(
+                stored_id,
+                row.record,
+                &parsed.sha256,
+                row.line,
+                row.item_id.as_deref(),
+                item,
+            ) {
                 Action::Unchanged
             } else {
                 Action::Corroborate

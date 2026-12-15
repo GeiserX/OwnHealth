@@ -51,6 +51,21 @@ pub(crate) async fn inherited_sources(conn: &mut PgConnection, ids: &[String]) -
             "select p.src_id from {table} t join {table} p on p.id = t.supersedes
              where t.src_id = i.src_id and s.kind in ({kinds})"
         ));
+        if table == "cycle_entry" {
+            edges.push(format!(
+                "select l.src_id from cycle_entry t join cycle_source_link l
+                 on l.entry_id = t.id and l.profile_id = t.profile_id
+                 where t.src_id = i.src_id and {}",
+                ownhealth_core::cycle_history::live_link_sql("l")
+            ));
+        } else if table == "cycle_interval" {
+            edges.push(format!(
+                "select l.src_id from cycle_interval t join cycle_source_link l
+                 on l.interval_id = t.id and l.profile_id = t.profile_id
+                 where t.src_id = i.src_id and {}",
+                ownhealth_core::cycle_history::live_link_sql("l")
+            ));
+        }
         if let Some(spec) = log {
             for link in spec.link_fields() {
                 edges.push(format!(

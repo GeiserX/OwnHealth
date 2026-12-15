@@ -53,7 +53,7 @@
 	const monthPeriods = $derived(history.data?.intervals ?? []);
 	const weeks = $derived(monthGrid(month));
 	const selectedEntry = $derived(byDay.get(selected) ?? null);
-	const cycles = $derived(periodCycles(periods.data ?? []));
+	const cycles = $derived(periodCycles(periods.data ?? [], today));
 	const catalogue = $derived(history.data?.symptoms_catalog ?? []);
 
 	const monthTitle = $derived(new Intl.DateTimeFormat(locale, { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(parseIso(range.first)));
@@ -302,8 +302,8 @@
 					{#if selectedEntry.note}<p class="note">{selectedEntry.note}</p>{/if}
 					{#if canWrite}
 						<div class="p2row">
-							<button type="button" class="btn sm" disabled={!!recovering} onclick={() => openEntry({ row: selectedEntry })}>{t('me_correct')}</button>
-							<button type="button" class="btn sm no" disabled={!!recovering} onclick={() => openEntry({ row: selectedEntry, retracting: true })}>{t('me_retract')}</button>
+							<button type="button" class="btn sm" disabled={recovering !== null && days.holds(recovering)} onclick={() => openEntry({ row: selectedEntry })}>{t('me_correct')}</button>
+							<button type="button" class="btn sm no" disabled={recovering !== null && days.holds(recovering)} onclick={() => openEntry({ row: selectedEntry, retracting: true })}>{t('me_retract')}</button>
 						</div>
 					{/if}
 					{#key selectedEntry.id}<Versions profile={profile.slug} id={selectedEntry.id} kind="entry" {describe} />{/key}
@@ -358,8 +358,8 @@
 						<ul class="cycles">
 							{#each cycles as c (c.start_on)}
 								<li>
-									{bound(c.start_on, 'day', locale)}: {c.gap ? t('cy_cycle_gap') : tf('cy_cycle_days', { n: c.length_days })}
-									{#if c.uncertain && !c.gap}<span class="chip">{t('cy_cycle_uncertain')}</span>{/if}
+									{bound(c.start_on, c.start_precision ?? 'day', locale)}: {c.gap ? t('cy_cycle_gap') : tf('cy_cycle_days', { n: c.length_days })}
+									{#if c.uncertain}<span class="chip">{t('cy_cycle_uncertain')}</span>{/if}
 								</li>
 							{/each}
 						</ul>

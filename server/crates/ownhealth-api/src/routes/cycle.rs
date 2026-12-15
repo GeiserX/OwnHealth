@@ -191,6 +191,55 @@ pub(crate) async fn filter_visible_entries(
     Ok(entries)
 }
 
+/// Check that a cycle record target is visible on the caller's own grant before a REST write
+/// (correction or retraction) modifies it; returns `NotFound` when hidden so a caller without
+/// `read:wearables` cannot alter or probe CGM-backed cycle records.
+pub(crate) async fn ensure_visible_cycle_target(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    table: &str,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    let own = perm.own_only();
+    let src_id: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select src_id from {table} where id = $1 and profile_id = $2"
+    )))
+    .bind(id)
+    .bind(own.profile.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(src_id) = src_id else {
+        return Ok(());
+    };
+    let (entry_ids, interval_ids) = if table == "cycle_entry" {
+        (vec![id], Vec::new())
+    } else {
+        (Vec::new(), vec![id])
+    };
+    let links = ch::corroborating_sources(&mut *conn, own.profile.id, &entry_ids, &interval_ids).await?;
+    let row_links = if table == "cycle_entry" {
+        links.entries.get(&id)
+    } else {
+        links.intervals.get(&id)
+    };
+    let mut srcs = vec![src_id.clone()];
+    if let Some(extra) = row_links {
+        srcs.extend(extra.iter().cloned());
+    }
+    srcs.sort();
+    srcs.dedup();
+    let hidden = ownhealth_mcp::gate::hidden_record_sources(&mut *conn, &own, &srcs).await?;
+    if hidden.contains_key(&src_id) || row_links.is_some_and(|l| l.iter().any(|s| hidden.contains_key(s))) {
+        let label = if table == "cycle_entry" {
+            "No such cycle entry."
+        } else {
+            "No such cycle period."
+        };
+        return Err(ownhealth_core::Error::NotFound(label.into()).into());
+    }
+    Ok(())
+}
+
 async fn filter_visible_intervals(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -500,6 +549,8 @@ async fn correct_interval(
     let reason = body.reason.clone().unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let perm = require_writer(&mut tx, &caller, &p).await?;
+    ch::lock_profile_periods(&mut tx, perm.profile.id).await?;
+    ensure_visible_cycle_target(&mut tx, &perm, "cycle_interval", interval_id).await?;
     let input = body.input(perm.profile.id);
     let src = manual_src(&caller.0, perm.profile.id);
     let row = match ch::correct_interval(&mut tx, &perm, interval_id, &input, None, &src, "person", &reason).await {
@@ -528,6 +579,8 @@ async fn retract_interval(
     let interval_id = parse_uuid(&interval_id, "interval_id")?;
     let mut tx = rt.pool.begin().await?;
     let perm = require_writer(&mut tx, &caller, &p).await?;
+    ch::lock_profile_periods(&mut tx, perm.profile.id).await?;
+    ensure_visible_cycle_target(&mut tx, &perm, "cycle_interval", interval_id).await?;
     ch::retract_interval(&mut tx, &perm, interval_id, &body.reason).await?;
     audit(
         &mut tx,
@@ -751,7 +804,7 @@ async fn export_csv(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Str
     let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
     // A download of the whole history, as the profile archive: only on the caller's own grant, never
-    // through emergency access alone.
+    // through emergency access alone (including wearables scope for CGM-backed cycle sources).
     if !perm.own_has(CYCLE_DATA) {
         return Err(ownhealth_core::Error::access_denied(
             "insufficient_scope",
@@ -759,9 +812,10 @@ async fn export_csv(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Str
         )
         .into());
     }
-    let entries = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
-    let intervals = ch::list_intervals(&mut tx, &perm, &CycleListFilter::default()).await?;
-    let (entries, intervals, _) = filter_visible_cycle(&mut tx, &perm, entries, intervals).await?;
+    let own_perm = perm.own_only();
+    let entries = pr::list_cycle_entries(&mut tx, &own_perm, &CycleListFilter::default()).await?;
+    let intervals = ch::list_intervals(&mut tx, &own_perm, &CycleListFilter::default()).await?;
+    let (entries, intervals, _) = filter_visible_cycle(&mut tx, &own_perm, entries, intervals).await?;
     tx.commit().await?;
     let mut parts = csvi::write_csv_parts(&entries, &intervals)?;
     let mut read = ids(&entries, |e| e.id);

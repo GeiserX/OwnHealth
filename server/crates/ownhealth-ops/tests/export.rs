@@ -1593,16 +1593,14 @@ async fn cr7_observation_link_skips_unexported_documents_and_counts_written_only
         Some(pid),
     )
     .await?;
-    let obs_id: Uuid = sqlx::query_scalar(
-        "insert into observation (profile_id, category, printed_name, printed_value, alias_group, \
-         derivation_version, effective_at, src_id, source_kind, accepted_by, fhir) \
-         values ($1, 'laboratory', 'LDL', '100', 'ldl', 'test', now(), $2, 'clinical', 'person', '{}'::jsonb) \
-         returning id",
+    let committed = commit_observation(
+        &mut tx,
+        &obs(pid, "100", "2026-10-01")?,
+        &SrcRef::Existing(vis_src.clone()),
+        CommitOptions::new("person"),
     )
-    .bind(pid)
-    .bind(&vis_src)
-    .fetch_one(&mut *tx)
     .await?;
+    let obs_id = committed.id;
     sqlx::query(
         "insert into observation_link (observation_id, src_id, document_id) \
          values ($1, $2, $3), ($1, $4, $5)",
@@ -1632,5 +1630,197 @@ async fn cr7_observation_link_skips_unexported_documents_and_counts_written_only
     assert_eq!(links.len(), 1, "{links:?}");
     assert_eq!(links[0]["document_id"], json!(visible_doc.id));
     assert!(!links[0].to_string().contains(&cycle_doc.id.to_string()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document};
+    use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path().join("blobs"))?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera").await?;
+    let pid = family.profile("alex");
+    let perm = effective_permission(
+        &mut tx,
+        &Principal::session(family.user("alex"), family.household_id),
+        pid,
+    )
+    .await?;
+
+    // Ordinary manual cycle day (must stay in export when cycle=true, cycle_cgm=false).
+    let ordinary = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: pid,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 10).unwrap(),
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::New(SrcIn::manual(Some(family.user("alex")))),
+        "person",
+    )
+    .await?;
+
+    // CGM-backed cycle document and cycle period (must be omitted when cycle_cgm=false).
+    let cgm_bytes = b"record,start,end\nperiod,2026-08-01,2026-08-05\n";
+    let cgm_sha = blobs.put_bytes(BlobOwner::Profile(pid), cgm_bytes)?;
+    let cgm_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-cycle.csv"),
+            doc_type: Some(CYCLE_DOC_TYPE),
+            ..NewDocument::upload(
+                family.household_id,
+                Some(pid),
+                &cgm_sha,
+                "text/csv",
+                cgm_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    let cgm_src = ensure_src(
+        &mut tx,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            document_id: Some(cgm_doc.id),
+            ..SrcIn::manual(Some(family.user("alex")))
+        }),
+        Some(pid),
+    )
+    .await?;
+    let cgm_period = ownhealth_core::cycle_history::add_interval(
+        &mut tx,
+        &perm,
+        &ownhealth_core::cycle_history::CycleIntervalIn {
+            profile_id: pid,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
+            end_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 5),
+            start_precision: "day".into(),
+            end_precision: Some("day".into()),
+            classification: "reported".into(),
+            sensitivity: vec![],
+        },
+        &SrcRef::Existing(cgm_src.clone()),
+        "person",
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut conn = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    let reach = ExportReach {
+        cycle: true,
+        cycle_cgm: false,
+        wearables: (false, false),
+    };
+    let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
+    let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let entries_txt = String::from_utf8(read(&mut z, "ownhealth/cycle_entry.ndjson")?)?;
+    let intervals_txt = String::from_utf8(read(&mut z, "ownhealth/cycle_interval.ndjson")?)?;
+    let prov_txt = String::from_utf8(read(&mut z, "fhir/Provenance.ndjson")?)?;
+    assert!(
+        entries_txt.contains(&ordinary.id.to_string()),
+        "ordinary cycle entry missing"
+    );
+    assert!(
+        !intervals_txt.contains(&cgm_period.id.to_string()),
+        "CGM-backed cycle period leaked into ZIP export: {intervals_txt}"
+    );
+    assert!(
+        !prov_txt.contains(&cgm_src.replace('_', "-")),
+        "CGM-backed cycle provenance leaked into ZIP export: {prov_txt}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_zip_export_omits_daily_observations_for_redacted_daily_doc() -> R {
+    use ownhealth_core::access::{Principal, lock_own_permission};
+    use ownhealth_core::derived_wearables as dw;
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path().join("blobs"))?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera").await?;
+    let pid = family.profile("alex");
+    let perm = lock_own_permission(
+        &mut tx,
+        &Principal::session(family.user("alex"), family.household_id),
+        pid,
+    )
+    .await?;
+
+    // Hidden cycle entry whose UUID appears in a daily CSV's filename.
+    let cycle_entry = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: pid,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 10).unwrap(),
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &SrcRef::New(SrcIn::manual(Some(family.user("alex")))),
+        "person",
+    )
+    .await?;
+
+    let csv = concat!(
+        "date,metric,statistic,value,unit,source_id,providers,method_key,method_version,config_digest,timezone,boundary,coverage,sample_count,sensitive\n",
+        "2026-08-10,steps,sum,5000,count,Sample phone,apple_health,step-sum,1,null,Europe/Madrid,day,0.5,18,false\n",
+    );
+    let filename = format!("daily {} export.csv", cycle_entry.id);
+    let preview = dw::parse(csv.as_bytes())?;
+    let derivation_id = dw::save(&mut tx, &perm, &filename, csv.as_bytes(), &preview).await?;
+    let daily_doc_id: Uuid = sqlx::query_scalar("select document_id from wearable_derivation where id = $1")
+        .bind(derivation_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Without cycle reach, daily_doc's DocumentReference is redacted by its filename containing
+    // cycle_entry.id; daily observations must not emit dangling derivedFrom references to it.
+    let mut conn = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    let reach = ExportReach {
+        cycle: false,
+        cycle_cgm: false,
+        wearables: (true, true),
+    };
+    let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
+    let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let doc_refs = read(&mut z, "fhir/DocumentReference.ndjson")
+        .map(|b| String::from_utf8(b).unwrap_or_default())
+        .unwrap_or_default();
+    assert!(!doc_refs.contains(&daily_doc_id.to_string()));
+    let obs_txt = read(&mut z, "fhir/Observation.ndjson")
+        .map(|b| String::from_utf8(b).unwrap_or_default())
+        .unwrap_or_default();
+    assert!(
+        !obs_txt.contains(&format!("DocumentReference/{daily_doc_id}")),
+        "daily observation referenced omitted DocumentReference: {obs_txt}"
+    );
     Ok(())
 }
