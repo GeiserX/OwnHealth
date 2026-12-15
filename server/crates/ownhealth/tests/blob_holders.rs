@@ -620,3 +620,79 @@ async fn periodic_maintenance_revives_old_dead_holds_across_profiles() -> Result
     assert!(f.blobs.exists(owner, &fresh_sha), "fresh dead hold must wait its day");
     Ok(())
 }
+
+/// Reaping expired jobs that each hold different files never retains removal locks across jobs: a
+/// concurrent transaction queuing removals in canonical (X, Y) order never deadlocks against a reaper
+/// that sees an expired job holding Y before one holding X.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reaping_expired_jobs_does_not_hold_removal_locks_across_jobs() -> Result<()> {
+    use ownhealth_core::blobs::{REMOVE_UPLOAD_JOB, queue_removal};
+    use ownhealth_core::jobs::reap_expired;
+    let f = Fixture::new().await?;
+    let (hh, alex) = (f.family.household_id, f.family.profile("alex"));
+    let (sha_x, sha_y) = ("aa".repeat(32), "bb".repeat(32));
+    let mut conn = f.db.pool.acquire().await?;
+    // Existing queued removals for X and Y so ON CONFLICT DO UPDATE takes row locks on them.
+    queue_removal(&mut conn, hh, alex, &sha_x).await?;
+    queue_removal(&mut conn, hh, alex, &sha_y).await?;
+    // Push their run_after into the future so we can see whether the reaper's enqueue touched them.
+    sqlx::query("update job set run_after = now() + interval '1 hour' where kind = $1")
+        .bind(REMOVE_UPLOAD_JOB)
+        .execute(&mut *conn)
+        .await?;
+    // Two expired running jobs at max_attempts: job 1 (lower id) holds Y, job 2 (higher id) holds X.
+    for sha in [&sha_y, &sha_x] {
+        sqlx::query(
+            "insert into job (queue, kind, payload, state, attempts, max_attempts, locked_by, locked_until) \
+             values ('core', 'import.fhir', $1, 'running', 5, 5, 'dead-worker', now() - interval '1 minute')",
+        )
+        .bind(json!({"household_id": hh, "profile_id": alex, "blob_sha256": sha}))
+        .execute(&mut *conn)
+        .await?;
+    }
+    // Another transaction locks X first (canonical order: X then Y), without modifying run_after.
+    let mut other = f.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '10s'").execute(&mut *other).await?;
+    sqlx::query("select id from job where kind = $1 and payload->>'blob' = $2 for update")
+        .bind(REMOVE_UPLOAD_JOB)
+        .bind(&sha_x)
+        .fetch_one(&mut *other)
+        .await?;
+
+    let pool = f.db.pool.clone();
+    let reaper = tokio::spawn(async move { reap_expired(&pool).await });
+
+    // Wait until the reaper is blocked waiting on X.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database()",
+        )
+        .fetch_one(&f.db.pool)
+        .await?;
+        if waiting > 0 {
+            break;
+        }
+        anyhow::ensure!(std::time::Instant::now() < deadline, "reaper never waited on X");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    // Now `other` locks Y. If the reaper kept Y locked from job 1, PostgreSQL raises a deadlock:
+    // either `other` fails here, or the reaper's savepoint rolls back and X's removal stays untouched.
+    sqlx::query("select id from job where kind = $1 and payload->>'blob' = $2 for update")
+        .bind(REMOVE_UPLOAD_JOB)
+        .bind(&sha_y)
+        .fetch_one(&mut *other)
+        .await?;
+    other.commit().await?;
+    let reaped = reaper.await??;
+    assert_eq!(reaped, 2);
+    // Both removal jobs must have been folded to run_after <= now().
+    let due: i64 = sqlx::query_scalar(
+        "select count(*) from job where kind = $1 and state = 'queued' and run_after <= now() + interval '5 seconds'",
+    )
+    .bind(REMOVE_UPLOAD_JOB)
+    .fetch_one(&f.db.pool)
+    .await?;
+    assert_eq!(due, 2, "both expired jobs must queue their removal without deadlock");
+    Ok(())
+}

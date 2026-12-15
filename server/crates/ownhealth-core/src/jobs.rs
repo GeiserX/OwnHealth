@@ -432,7 +432,7 @@ async fn record_failure(
         return Ok("lost");
     }
     job_failed_item(conn, job, &text).await;
-    release_dead_job_files(conn, job).await;
+    release_dead_job_files(conn, job).await?;
     Ok("dead")
 }
 
@@ -505,63 +505,73 @@ async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) {
 
 /// A dead job that named files ([`crate::blobs::JOB_BLOB_SHAPES`]) let them go: queue their removal in
 /// the transaction that ends it ([`crate::blobs::queue_dead_job_removals`]). While it waited it kept them
-/// from every removal, and one that skipped them then (a profile deletion) does not come back. In a
-/// savepoint, as the review item is: the job is dead either way.
-async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) {
+/// from every removal, and one that skipped them then (a profile deletion) does not come back. Errors
+/// propagate so a job cannot transition to `dead` without its cleanup being queued.
+async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) -> sqlx::Result<()> {
     let p = &job.payload;
     // a dead removal or hold already is the removal of its file: it comes back once a day
     // (`blobs::requeue_dead_upload_removals`), never at once, which would loop on a failing disk
     let removal = [crate::blobs::HOLD_JOB, crate::blobs::REMOVE_UPLOAD_JOB].contains(&job.kind.as_str());
     if removal || crate::blobs::job_files(p).is_empty() {
-        return;
+        return Ok(());
     }
     let Some(profile) = p
         .get("profile_id")
         .and_then(Value::as_str)
         .and_then(|id| Uuid::parse_str(id).ok())
     else {
-        return;
+        return Ok(());
     };
-    let queued: crate::Result<()> = async {
-        let mut sp = conn.begin().await?;
-        let named = p
-            .get("household_id")
-            .and_then(Value::as_str)
-            .and_then(|id| Uuid::parse_str(id).ok());
-        let household = match named {
-            Some(h) => h,
-            None => sqlx::query_scalar("select household_id from profile where id = $1")
-                .bind(profile)
-                .fetch_optional(&mut *sp)
-                .await?
-                .unwrap_or_default(),
-        };
-        crate::blobs::queue_dead_job_removals(&mut sp, household, profile, p).await?;
-        sp.commit().await?;
-        Ok(())
-    }
-    .await;
-    if let Err(e) = queued {
-        tracing::error!(job = job.id, error = %e, "could not queue the removal of a dead job's files");
-    }
+    let named = p
+        .get("household_id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok());
+    let household = match named {
+        Some(h) => h,
+        None => sqlx::query_scalar("select household_id from profile where id = $1")
+            .bind(profile)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or_default(),
+    };
+    crate::blobs::queue_dead_job_removals(conn, household, profile, p)
+        .await
+        .map_err(|e| match e {
+            crate::Error::Db(db) => db,
+            other => sqlx::Error::Protocol(other.to_string()),
+        })
 }
 
 /// Running jobs whose lease ran out (the worker died, e.g. OOM) count as a failed attempt, so a
 /// job that keeps killing its worker ends dead with a job_failed item instead of looping forever.
+/// Each expired job is reaped in its own transaction so removal-key locks are never retained across
+/// different expired jobs.
 pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
-    let mut tx = pool.begin().await?;
-    let rows: Vec<Job> = sqlx::query_as(
-        "select id, queue, kind, payload, attempts, max_attempts, dedupe_key from job \
-         where state = 'running' and locked_until < now() for update skip locked",
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "select id from job where state = 'running' and locked_until < now() order by id",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(pool)
     .await?;
     let err = JobError::retry("lease expired: the worker died mid-job");
-    for job in &rows {
-        record_failure(&mut tx, job, &err, Guard::Expired).await?;
+    let mut reaped = 0;
+    for id in ids {
+        let mut tx = pool.begin().await?;
+        let Some(job) = sqlx::query_as::<_, Job>(
+            "select id, queue, kind, payload, attempts, max_attempts, dedupe_key from job \
+             where id = $1 and state = 'running' and locked_until < now() for update skip locked",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            tx.rollback().await?;
+            continue;
+        };
+        record_failure(&mut tx, &job, &err, Guard::Expired).await?;
+        tx.commit().await?;
+        reaped += 1;
     }
-    tx.commit().await?;
-    Ok(rows.len())
+    Ok(reaped)
 }
 
 /// Claim and run one job. Returns the job it ran, or None when the queue was empty.
