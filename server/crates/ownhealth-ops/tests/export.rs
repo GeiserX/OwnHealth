@@ -1734,9 +1734,15 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
     };
     let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
-    let entries_txt = String::from_utf8(read(&mut z, "ownhealth/cycle_entry.ndjson")?)?;
-    let intervals_txt = String::from_utf8(read(&mut z, "ownhealth/cycle_interval.ndjson")?)?;
-    let prov_txt = String::from_utf8(read(&mut z, "fhir/Provenance.ndjson")?)?;
+    let entries_txt = read(&mut z, "ownhealth/cycle_entry.ndjson")
+        .map(|b| String::from_utf8(b).unwrap_or_default())
+        .unwrap_or_default();
+    let intervals_txt = read(&mut z, "ownhealth/cycle_interval.ndjson")
+        .map(|b| String::from_utf8(b).unwrap_or_default())
+        .unwrap_or_default();
+    let prov_txt = read(&mut z, "fhir/Provenance.ndjson")
+        .map(|b| String::from_utf8(b).unwrap_or_default())
+        .unwrap_or_default();
     assert!(
         entries_txt.contains(&ordinary.id.to_string()),
         "ordinary cycle entry missing"

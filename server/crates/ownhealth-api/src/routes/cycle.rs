@@ -201,6 +201,13 @@ pub(crate) async fn ensure_visible_cycle_target(
     id: Uuid,
 ) -> Result<(), ApiError> {
     let own = perm.own_only();
+    if !own.may_read_sensitive("read:records") {
+        return Err(ownhealth_core::Error::access_denied(
+            "insufficient_scope",
+            "read:sensitive scope is required for cycle records.",
+        )
+        .into());
+    }
     let src_id: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select src_id from {table} where id = $1 and profile_id = $2"
     )))
