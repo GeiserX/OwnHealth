@@ -1635,6 +1635,7 @@ async fn cr7_observation_link_skips_unexported_documents_and_counts_written_only
 
 #[tokio::test]
 async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
+    use anyhow::Context;
     use ownhealth_core::access::{Principal, effective_permission};
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document};
@@ -1660,7 +1661,7 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         &perm,
         &ownhealth_core::private_records::CycleEntryIn {
             profile_id: pid,
-            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 10).unwrap(),
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 10).context("date")?,
             flow: Some("light".into()),
             pain: None,
             symptoms: vec![],
@@ -1711,7 +1712,7 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         &perm,
         &ownhealth_core::cycle_history::CycleIntervalIn {
             profile_id: pid,
-            start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 1).context("date")?,
             end_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 5),
             start_precision: Some("day".into()),
             end_precision: Some("day".into()),
@@ -1753,6 +1754,7 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
 
 #[tokio::test]
 async fn cr_zip_export_omits_daily_observations_for_redacted_daily_doc() -> R {
+    use anyhow::Context;
     use ownhealth_core::access::{Principal, lock_own_permission};
     use ownhealth_core::derived_wearables as dw;
     use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -1777,7 +1779,7 @@ async fn cr_zip_export_omits_daily_observations_for_redacted_daily_doc() -> R {
         &perm,
         &ownhealth_core::private_records::CycleEntryIn {
             profile_id: pid,
-            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 10).unwrap(),
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 10).context("date")?,
             flow: Some("light".into()),
             pain: None,
             symptoms: vec![],
