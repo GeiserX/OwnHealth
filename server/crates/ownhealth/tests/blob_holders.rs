@@ -583,3 +583,40 @@ async fn a_removal_request_folds_or_queues_a_job_of_its_own() -> Result<()> {
     assert_eq!(jobs, 2, "a request after the key was freed was lost");
     Ok(())
 }
+
+/// Periodic maintenance revives dead holds older than a day across all profiles (even without any
+/// Health Auto Export push), while keeping freshly dead holds untouched during an outage.
+#[tokio::test]
+async fn periodic_maintenance_revives_old_dead_holds_across_profiles() -> Result<()> {
+    use ownhealth_core::blobs::{HOLD_JOB, hold_request_files, requeue_dead_upload_removals};
+    let f = Fixture::new().await?;
+    let (hh, alex) = (f.family.household_id, f.family.profile("alex"));
+    let owner = BlobOwner::Profile(alex);
+    let old_sha = f.blobs.put_bytes(owner, b"synthetic old dead hold file")?;
+    let fresh_sha = f.blobs.put_bytes(owner, b"synthetic fresh dead hold file")?;
+    let mut conn = f.db.pool.acquire().await?;
+    let _h1 = hold_request_files(&mut conn, hh, alex, &[old_sha.as_str()]).await?;
+    let _h2 = hold_request_files(&mut conn, hh, alex, &[fresh_sha.as_str()]).await?;
+    sqlx::query(
+        "update job set state = 'dead', finished_at = now() - interval '2 days' \
+         where kind = $1 and payload->>'blob_sha256' = $2",
+    )
+    .bind(HOLD_JOB)
+    .bind(&old_sha)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "update job set state = 'dead', finished_at = now() - interval '1 hour' \
+         where kind = $1 and payload->>'blob_sha256' = $2",
+    )
+    .bind(HOLD_JOB)
+    .bind(&fresh_sha)
+    .execute(&mut *conn)
+    .await?;
+    let revived = requeue_dead_upload_removals(&mut conn, None).await?;
+    assert_eq!(revived, 1, "only the day-old dead hold should be revived");
+    assert_eq!(run_removals(&f).await?, 1);
+    assert!(!f.blobs.exists(owner, &old_sha), "revived dead hold should unlink its file");
+    assert!(f.blobs.exists(owner, &fresh_sha), "fresh dead hold must wait its day");
+    Ok(())
+}

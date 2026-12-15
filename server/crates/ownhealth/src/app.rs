@@ -107,7 +107,21 @@ pub async fn sweep_unkeyed(rt: &Runtime) {
     }
 }
 
-/// Clean abandoned spools, unkeyed files and expired assistant staging every 10 minutes.
+/// Revive dead upload removal and hold jobs older than a day so files whose unlink failed during a
+/// disk outage are cleaned up once the disk recovers, even without Health Auto Export pushes.
+pub async fn requeue_dead_removals(rt: &Runtime) {
+    let revived = async {
+        let mut conn = rt.pool.acquire().await?;
+        ownhealth_core::blobs::requeue_dead_upload_removals(&mut conn, None).await
+    };
+    match revived.await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(revived = n, "requeued dead upload removal jobs"),
+        Err(e) => tracing::warn!(error = %e, "could not requeue dead upload removal jobs"),
+    }
+}
+
+/// Clean abandoned spools, unkeyed files, expired assistant staging and dead upload removals every 10 minutes.
 pub fn spool_sweeper(rt: &Runtime, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
     let rt = rt.clone();
     tokio::spawn(async move {
@@ -118,6 +132,7 @@ pub fn spool_sweeper(rt: &Runtime, mut stop: watch::Receiver<bool>) -> JoinHandl
                 _ = every.tick() => {
                     sweep_spools(&rt);
                     sweep_unkeyed(&rt).await;
+                    requeue_dead_removals(&rt).await;
                     let cleared = async {
                         let mut conn = rt.pool.acquire().await?;
                         ownhealth_core::documents::import_transfer::clear_expired(&mut conn, None).await
@@ -405,6 +420,7 @@ pub async fn start(rt: &Runtime) -> Result<Background, Error> {
     }
     sweep_spools(rt);
     sweep_unkeyed(rt).await;
+    requeue_dead_removals(rt).await;
     if rt.settings.demo {
         demo::seed_demo(&rt.pool, &rt.settings, &rt.blobs, false).await?;
     }

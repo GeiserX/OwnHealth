@@ -919,7 +919,7 @@ async fn prune_pushes(
     }
     ownhealth_core::blobs::queue_removals(&mut *conn, source.household_id, removals).await?;
     forget_late(&mut *conn, source.id, &pruned).await?;
-    ownhealth_core::blobs::requeue_dead_upload_removals(&mut *conn, profile).await?;
+    ownhealth_core::blobs::requeue_dead_upload_removals(&mut *conn, Some(profile)).await?;
     Ok(())
 }
 
