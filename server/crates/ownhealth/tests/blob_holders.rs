@@ -363,13 +363,23 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
         tx.commit().await?;
         anyhow::Ok(landed)
     });
-    // the landing takes the hold's job, then waits for the spool's bytes
+    // the landing takes the hold's job, then waits for the spool's bytes on the FIFO
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !hold_taken(&f, &sha).await? {
+        if landing.is_finished() {
+            landing.await??;
+            anyhow::bail!("landing finished before taking its hold");
+        }
         anyhow::ensure!(std::time::Instant::now() < deadline, "the landing never took its hold");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // If landing already exited with an error before blocking on the FIFO, report it immediately
+    // instead of spawning a FIFO writer that would hang waiting for a reader.
+    if landing.is_finished() {
+        landing.await??;
+        anyhow::bail!("landing finished before blocking on the FIFO");
+    }
     // the caller goes away; a landing that outlives it would let its transaction end, and the hold go,
     // while it still waits for the bytes
     landing.abort();
@@ -379,9 +389,19 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
     }
     // the worker comes for the due hold while the landing still waits
     let ran_while_landing = run_removals(&f).await?;
-    // the spool's bytes arrive: whatever still lands, lands now
-    let writer = std::thread::spawn(move || std::fs::write(&pipe, &bytes));
-    let _ = landing.await;
+    // Open the FIFO read+write so the open never blocks if landing already exited without opening
+    // the read end, while still delivering the bytes immediately to any reader that did open it.
+    let writer = std::thread::spawn(move || -> Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
+        f.write_all(&bytes)?;
+        f.flush()?;
+        Ok(())
+    });
+    match landing.await {
+        Ok(Err(e)) => anyhow::bail!("landing failed unexpectedly before abort: {e:#}"),
+        Ok(Ok(_)) | Err(_) => {}
+    }
     writer
         .join()
         .map_err(|_| anyhow::anyhow!("the pipe writer panicked"))??;

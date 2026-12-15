@@ -112,7 +112,7 @@ async fn test_upload_pdf_enqueues_import_and_job_list() -> R {
 /// disk, so it leaves no removal to queue.
 #[tokio::test]
 async fn an_upload_refused_for_a_file_no_importer_takes_lands_nothing() -> R {
-    use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB, sha256_of};
+    use ownhealth_core::blobs::{BlobOwner, HOLD_JOB, REMOVE_UPLOAD_JOB, sha256_of};
     let a = app().await?;
     let alex = a.family.profile("alex");
     let pdf = glucose_pdf("LN-REFUSED");
@@ -125,12 +125,14 @@ async fn an_upload_refused_for_a_file_no_importer_takes_lands_nothing() -> R {
         )
         .await?;
     assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{v}");
-    let queued: i64 = sqlx::query_scalar("select count(*) from job where kind = $1 and payload->>'profile_id' = $2")
-        .bind(REMOVE_UPLOAD_JOB)
-        .bind(alex.to_string())
-        .fetch_one(&a.rt.pool)
-        .await?;
-    assert_eq!(queued, 0, "a refused upload queued removals");
+    let queued: i64 =
+        sqlx::query_scalar("select count(*) from job where kind in ($1, $2) and payload->>'profile_id' = $3")
+            .bind(REMOVE_UPLOAD_JOB)
+            .bind(HOLD_JOB)
+            .bind(alex.to_string())
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(queued, 0, "a refused upload queued removals or holds");
     for sha in [sha256_of(&pdf), sha256_of(text)] {
         assert!(
             !a.rt.blobs.exists(BlobOwner::Profile(alex), &sha),

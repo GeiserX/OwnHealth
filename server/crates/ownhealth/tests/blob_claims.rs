@@ -73,16 +73,24 @@ const BLOBS: &str = "ownhealth-core/src/blobs.rs";
 const SOURCE_DIRS: &[&str] = &["src", "examples"];
 
 /// The non-test Rust sources of every crate (`src`, `examples`), by path under `crates/`, with each
-/// `#[cfg(test)]` item cut out ([`without_test_items`]).
+/// `#[cfg(test)]` item cut out ([`without_test_items`]) and external modules excluded only when their
+/// parent declares them exclusively under `#[cfg(test)]` (or they carry `#![cfg(test)]`), never by
+/// filename alone.
 fn sources() -> Result<BTreeMap<String, String>> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the crate lives under server/crates");
-    let mut out = BTreeMap::new();
+    sources_under(crates)
+}
+
+fn sources_under(crates: &Path) -> Result<BTreeMap<String, String>> {
+    let mut raw: BTreeMap<std::path::PathBuf, String> = BTreeMap::new();
     let mut dirs = Vec::new();
     for entry in fs::read_dir(crates)? {
         let dir = entry?.path();
-        dirs.extend(SOURCE_DIRS.iter().map(|sub| dir.join(sub)));
+        if dir.is_dir() {
+            dirs.extend(SOURCE_DIRS.iter().map(|sub| dir.join(sub)));
+        }
     }
     while let Some(dir) = dirs.pop() {
         if !dir.is_dir() {
@@ -91,19 +99,146 @@ fn sources() -> Result<BTreeMap<String, String>> {
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             if path.is_dir() {
-                if path.file_name().is_some_and(|name| name != "tests") {
-                    dirs.push(path);
-                }
+                dirs.push(path);
                 continue;
             }
-            let name = path.strip_prefix(crates)?.to_string_lossy().into_owned();
-            if !name.ends_with(".rs") || name.ends_with("/tests.rs") {
-                continue;
+            if path.extension().is_some_and(|ext| ext == "rs") {
+                raw.insert(path.clone(), fs::read_to_string(&path)?);
             }
-            out.insert(name, without_test_items(&fs::read_to_string(&path)?));
         }
     }
+    // Find external modules declared under `#[cfg(test)] mod <name>;` vs unconditionally.
+    let mut cfg_test_mods: BTreeSet<std::path::PathBuf> = BTreeSet::new();
+    let mut prod_mods: BTreeSet<std::path::PathBuf> = BTreeSet::new();
+    for (path, src) in &raw {
+        let mod_dir = module_child_dir(path);
+        let (test_names, prod_names) = external_mod_decls(src);
+        for name in test_names {
+            cfg_test_mods.insert(mod_dir.join(format!("{name}.rs")));
+            cfg_test_mods.insert(mod_dir.join(&name));
+        }
+        for name in prod_names {
+            prod_mods.insert(mod_dir.join(format!("{name}.rs")));
+            prod_mods.insert(mod_dir.join(&name));
+        }
+    }
+    let test_only_paths: BTreeSet<std::path::PathBuf> = cfg_test_mods.difference(&prod_mods).cloned().collect();
+    let mut out = BTreeMap::new();
+    for (path, src) in raw {
+        if has_inner_cfg_test(&src)
+            || test_only_paths
+                .iter()
+                .any(|excluded| path == *excluded || path.starts_with(excluded))
+        {
+            continue;
+        }
+        let name = path.strip_prefix(crates)?.to_string_lossy().into_owned();
+        out.insert(name, without_test_items(&src));
+    }
     Ok(out)
+}
+
+/// Directory where external child modules of `file` live (`foo/mod.rs`, `src/lib.rs`, `src/main.rs`
+/// look in their own directory; `foo.rs` looks in `foo/`).
+fn module_child_dir(file: &Path) -> std::path::PathBuf {
+    let parent = file.parent().unwrap_or_else(|| Path::new(""));
+    match file.file_name().and_then(|n| n.to_str()) {
+        Some("mod.rs" | "lib.rs" | "main.rs") => parent.to_path_buf(),
+        _ => parent.join(file.file_stem().unwrap_or_default()),
+    }
+}
+
+/// Returns `(cfg_test_external_mods, unconditional_external_mods)` declared as `mod <ident>;` in `source`.
+fn external_mod_decls(source: &str) -> (Vec<String>, Vec<String>) {
+    let Ok(tokens) = source.parse::<TokenStream>() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut test_mods = Vec::new();
+    let mut prod_mods = Vec::new();
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        let under_cfg_test = is_cfg_test(&trees, i);
+        if under_cfg_test {
+            let mut j = i + 2;
+            // Skip any additional outer attributes before `mod <ident>;`
+            while matches!(
+                (trees.get(j), trees.get(j + 1)),
+                (Some(TokenTree::Punct(h)), Some(TokenTree::Group(g)))
+                    if h.as_char() == '#' && g.delimiter() == Delimiter::Bracket
+            ) {
+                j += 2;
+            }
+            if let Some(name) = ext_mod_name(&trees, j) {
+                test_mods.push(name);
+            }
+            // Advance past the attributed item
+            i = skip_attributed_item(&trees, i);
+            continue;
+        }
+        if let Some(name) = ext_mod_name(&trees, i) {
+            prod_mods.push(name);
+        }
+        i += 1;
+    }
+    (test_mods, prod_mods)
+}
+
+fn ext_mod_name(trees: &[TokenTree], mut i: usize) -> Option<String> {
+    if let Some(TokenTree::Ident(id)) = trees.get(i)
+        && id == "pub"
+    {
+        i += 1;
+        if let Some(TokenTree::Group(g)) = trees.get(i)
+            && g.delimiter() == Delimiter::Parenthesis
+        {
+            i += 1;
+        }
+    }
+    let Some(TokenTree::Ident(kw)) = trees.get(i) else {
+        return None;
+    };
+    if kw != "mod" {
+        return None;
+    }
+    let Some(TokenTree::Ident(name)) = trees.get(i + 1) else {
+        return None;
+    };
+    let Some(TokenTree::Punct(semi)) = trees.get(i + 2) else {
+        return None;
+    };
+    (semi.as_char() == ';').then(|| name.to_string())
+}
+
+fn skip_attributed_item(trees: &[TokenTree], start: usize) -> usize {
+    let mut j = start + 2;
+    while let Some(tree) = trees.get(j) {
+        match tree {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return j + 1,
+            TokenTree::Punct(p) if p.as_char() == ';' => return j + 1,
+            _ => j += 1,
+        }
+    }
+    trees.len()
+}
+
+fn has_inner_cfg_test(source: &str) -> bool {
+    let Ok(tokens) = source.parse::<TokenStream>() else {
+        return false;
+    };
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for i in 0..trees.len().saturating_sub(2) {
+        if let (Some(TokenTree::Punct(hash)), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(attr))) =
+            (trees.get(i), trees.get(i + 1), trees.get(i + 2))
+            && hash.as_char() == '#'
+            && bang.as_char() == '!'
+            && attr.delimiter() == Delimiter::Bracket
+            && attr.stream().to_string().split_whitespace().collect::<String>() == "cfg(test)"
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// `source` with each item under a `#[cfg(test)]` attribute cut out, and only that item: a test module,
@@ -318,6 +453,37 @@ fn arms(k: u8) {
         (("a.rs".to_string(), "after a test arm".to_string()), 1),
         (("a.rs".to_string(), "after a test arm with a block".to_string()), 1),
     ]
+    .into_iter()
+    .collect();
+    assert_eq!(found, expected);
+    Ok(())
+}
+
+/// A production module named `tests.rs` (included via unconditional `mod tests;`) is still scanned,
+/// while an external module declared exclusively under `#[cfg(test)]` is excluded.
+#[test]
+fn the_escape_scan_includes_unconditional_tests_rs_and_excludes_cfg_test_modules() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("demo").join("src");
+    fs::create_dir_all(&src)?;
+    fs::write(
+        src.join("lib.rs"),
+        "mod tests;\n#[cfg(test)]\nmod only_tests;\n",
+    )?;
+    fs::write(
+        src.join("tests.rs"),
+        "pub fn prod() { let _ = Claim::unclaimed(\"in prod tests.rs\"); }\n",
+    )?;
+    fs::write(
+        src.join("only_tests.rs"),
+        "pub fn test_only() { let _ = Claim::unclaimed(\"in cfg test mod\"); }\n",
+    )?;
+    let scanned = sources_under(dir.path())?;
+    let found = escapes(&scanned)?;
+    let expected: BTreeMap<(String, String), usize> = [((
+        "demo/src/tests.rs".to_string(),
+        "in prod tests.rs".to_string(),
+    ), 1)]
     .into_iter()
     .collect();
     assert_eq!(found, expected);
