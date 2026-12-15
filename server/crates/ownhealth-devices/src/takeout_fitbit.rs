@@ -64,6 +64,15 @@ pub fn register() {
     jobs::register_handler(JOB, |ctx, job| Box::pin(garmin_zip::run(ctx, job, EXPORT)));
 }
 
+/// Whether a stored Fitbit Takeout member is a detail file: readings through the day or night, apart
+/// from the vendor's own value for the day. The same rule `scan` files them by, so an export stored
+/// before its record said so is read the way it is filed now.
+pub(crate) fn is_detail_member(name: &str) -> bool {
+    fitbit_takeout_path(name)
+        .and_then(|(_, rest)| member_kind(rest))
+        .is_some_and(|kind| matches!(kind, MemberKind::Readings(m) if !m.daily))
+}
+
 fn refuse(code: &str) -> Error {
     Error::Upload(code.into())
 }
@@ -74,17 +83,42 @@ enum Metric {
     Resting,
     Rmssd,
     Spo2,
+    /// Global Export Data `steps-*.json`: a count per minute, kept as interval readings.
+    Steps,
+}
+
+/// Why a row with a readable time is not a reading.
+enum NotReading {
+    /// Before 2000 or more than a day ahead.
+    Time,
+    /// A value no body or device could produce: counted as an invalid value.
+    Value,
 }
 
 impl Metric {
-    fn sample(self, t: DateTime<Utc>, tz: i16, v: f64, latest: DateTime<Utc>) -> Option<Sample> {
+    fn sample(
+        self,
+        t: DateTime<Utc>,
+        tz: i16,
+        v: f64,
+        latest: DateTime<Utc>,
+    ) -> std::result::Result<Sample, NotReading> {
         let (metric, bounds) = match self {
             Self::HeartRate => ("hr", 25.0..=250.0),
             Self::Resting => ("hr_resting", 25.0..=250.0),
             Self::Rmssd => ("hrv_rmssd", 1.0..=500.0),
             Self::Spo2 => ("spo2", 1.0..=100.0),
+            Self::Steps => ("steps", 0.0..=100_000.0),
         };
-        (t <= latest && t.date_naive().year() >= 2000 && bounds.contains(&v)).then_some(Sample {
+        if t > latest || t.date_naive().year() < 2000 {
+            return Err(NotReading::Time);
+        }
+        // a step count is whole: 12.5 steps is not a reading
+        let whole = !matches!(self, Self::Steps) || v.fract() == 0.0;
+        if !bounds.contains(&v) || !whole {
+            return Err(NotReading::Value);
+        }
+        Ok(Sample {
             metric,
             t,
             t_end: None,
@@ -101,6 +135,7 @@ impl Metric {
             Self::Resting => &["value", "restingHeartRate", "bpm"],
             Self::Rmssd => &["rmssd", "dailyRmssd"],
             Self::Spo2 => &["avg", "average_value", "spo2"],
+            Self::Steps => &["steps"],
         };
         fields
             .iter()
@@ -133,6 +168,7 @@ impl Metric {
                 "spo2",
                 "spo2 percent",
             ],
+            Self::Steps => &["steps"],
         }
     }
 }
@@ -194,6 +230,7 @@ fn member_kind(path: &str) -> Option<MemberKind> {
             ("hrv", Metric::Rmssd),
             ("spo2", Metric::Spo2),
             ("oxygen saturation", Metric::Spo2),
+            ("steps", Metric::Steps),
         ] {
             if named(&stem, label) {
                 // A legacy JSON HRV row is a day's value (dailyRmssd), even when it carries a time.
@@ -286,8 +323,8 @@ fn when(raw: &str, member: Member, zone: Option<Tz>) -> Option<(DateTime<Utc>, i
             .find_map(|format| NaiveDateTime::parse_from_str(raw, format).ok())
     };
     let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok();
-    // A minute heart-rate row needs its time of day; a date alone names only a day's value.
-    if member.daily || (date.is_some() && !matches!(member.metric, Metric::HeartRate)) {
+    // A minute heart-rate or step row needs its time of day; a date alone names only a day's value.
+    if member.daily || (date.is_some() && !matches!(member.metric, Metric::HeartRate | Metric::Steps)) {
         // A day's value keeps its calendar day: midnight UTC, the day rollup's own convention.
         let day = date
             .or_else(|| written.map(|t| t.naive_local().date()))
@@ -565,6 +602,7 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
         let mut member_minutes = BTreeMap::<i64, HeartRateMinute>::new();
         let mut member_points = BTreeMap::new();
         let mut left_out = 0;
+        let mut rejected = 0;
         let mut over_limit = false;
         let member = imported.len();
         let push = |raw: Option<&str>, value: Option<f64>| {
@@ -579,14 +617,18 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
                 left_out += 1;
                 return Ok(());
             };
-            if let Some(sample) = kind.metric.sample(t, offset, v, latest) {
-                if heart_rate {
-                    let minute = t.timestamp().div_euclid(60);
-                    member_minutes.entry(minute).or_default().add_sample(sample, member);
-                } else {
-                    member_points.insert(t, sample);
+            match kind.metric.sample(t, offset, v, latest) {
+                Ok(sample) => {
+                    if heart_rate {
+                        let minute = t.timestamp().div_euclid(60);
+                        member_minutes.entry(minute).or_default().add_sample(sample, member);
+                    } else {
+                        member_points.insert(t, sample);
+                    }
+                    over_limit = member_minutes.len() + member_points.len() > MAX_READINGS;
                 }
-                over_limit = member_minutes.len() + member_points.len() > MAX_READINGS;
+                Err(NotReading::Value) => rejected += 1,
+                Err(NotReading::Time) => {}
             }
             Ok(())
         };
@@ -614,11 +656,12 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
             return Err(refuse(LIMIT));
         }
         report.rows_left_out += left_out;
+        report.values_rejected += rejected;
         if member_minutes.is_empty() && member_points.is_empty() {
             report.omit(name, "no_readings");
             continue;
         }
-        imported.push((name, Vec::new()));
+        imported.push((name, Vec::new(), !kind.daily));
         for (minute, incoming) in member_minutes {
             match minutes.entry(minute) {
                 Entry::Vacant(slot) => {
@@ -628,8 +671,11 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
             }
         }
         for (t, sample) in member_points {
-            // Keep the existing last-ZIP-member precedence for non-heart-rate metrics.
-            match non_heart_rate.entry((sample.metric, t)) {
+            // Keep the existing last-ZIP-member precedence for non-heart-rate metrics. A day's summary
+            // and a detail reading at the same instant are different readings only when they go to
+            // different sources (`detail_source`); sharing one, the later member wins, as before.
+            let own_source = garmin_zip::detail_source(!kind.daily, sample.metric);
+            match non_heart_rate.entry((sample.metric, own_source, t)) {
                 Entry::Vacant(slot) => {
                     slot.insert((index, member, sample));
                 }
@@ -650,8 +696,8 @@ pub(crate) fn scan<R: Read + Seek>(zip: &mut ZipArchive<R>, report: &mut Report)
     for (_, member, sample) in non_heart_rate.into_values() {
         imported[member].1.push(sample);
     }
-    for (name, samples) in imported {
-        report.add_member(name, samples);
+    for (name, samples, detail) in imported {
+        report.add_member(name, samples, detail);
     }
     Ok(())
 }

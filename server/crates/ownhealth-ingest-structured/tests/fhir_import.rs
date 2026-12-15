@@ -2595,6 +2595,178 @@ async fn a_family_item_held_before_this_version_is_approved_under_its_old_checks
     Ok(())
 }
 
+/// A diagnosis or medicine a release before this one held for review with its end before its start
+/// is approved as a new import of it would be: the end is dropped from the columns and the stored
+/// resource, and the item is flagged with the same check. An end the reviewer types is checked.
+#[tokio::test]
+async fn a_held_record_ending_before_it_starts_is_approved_without_the_end() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let reviewer = fam.user("alex");
+    let held = async |tx: &mut PgConnection, id: &str, kind: &str, record: Value| -> anyhow::Result<Uuid> {
+        let mut record = record;
+        record["profile_id"] = json!(profile);
+        Ok(review::create_item(
+            tx,
+            &review::ReviewItemIn {
+                kind: "fhir_unmapped".into(),
+                household_id: Some(fam.household_id),
+                profile_id: Some(profile),
+                payload: json!({
+                    "projection": "record",
+                    "record_kind": kind,
+                    "record": record,
+                    "checks": [],
+                    "src": {
+                        "profile_id": profile, "kind": "fhir_import", "actor_kind": "user", "actor_id": reviewer,
+                        "label": "Synthetic FHIR import", "import_ref": format!("urn:labnorte/{kind}/{id}"),
+                    },
+                }),
+                ..review::ReviewItemIn::default()
+            },
+        )
+        .await?)
+    };
+    let condition = json!({
+        "text": "Synthetic asthma", "clinical_status": "resolved", "verification_status": "confirmed",
+        "onset": "2020-02-01", "abatement": "2019-01-01",
+        "fhir": {"resourceType": "Condition", "id": "synthetic-reversed", "code": {"text": "Synthetic asthma"},
+                 "onsetDateTime": "2020-02-01", "abatementDateTime": "2019-01-01"},
+    });
+    let item = held(&mut tx, "synthetic-reversed", "condition", condition.clone()).await?;
+    let accepted = review::accept(&mut tx, item, reviewer, None).await?;
+    let [id] = accepted.as_slice() else {
+        anyhow::bail!("expected one condition, got {accepted:?}");
+    };
+    let row = ownhealth_core::records::get_record(&mut tx, "condition", *id)
+        .await?
+        .expect("the condition");
+    assert_eq!(
+        (row["onset"].as_str(), row["abatement"].as_str()),
+        (Some("2020-02-01"), None)
+    );
+    assert!(row["fhir"].get("abatementDateTime").is_none(), "{}", row["fhir"]);
+    let flagged = review::get_item(&mut tx, item).await?.expect("the item");
+    assert_eq!(flagged.payload["checks"][0]["name"], "abatement", "{}", flagged.payload);
+    assert_eq!(flagged.payload["checks"][0]["ok"], false);
+
+    let medicine = json!({
+        "name": "Synthetic levothyroxine", "med_status": "stopped",
+        "started": "2020-03-01", "stopped": "2020-01-01",
+        "fhir": {"resourceType": "MedicationStatement", "id": "synthetic-reversed-med", "status": "completed",
+                 "medicationCodeableConcept": {"text": "Synthetic levothyroxine"},
+                 "effectivePeriod": {"start": "2020-03-01", "end": "2020-01-01"}},
+    });
+    let item = held(&mut tx, "synthetic-reversed-med", "medication", medicine).await?;
+    let accepted = review::accept(&mut tx, item, reviewer, None).await?;
+    let [id] = accepted.as_slice() else {
+        anyhow::bail!("expected one medicine, got {accepted:?}");
+    };
+    let row = ownhealth_core::records::get_record(&mut tx, "medication", *id)
+        .await?
+        .expect("the medicine");
+    assert_eq!(
+        (row["started"].as_str(), row["stopped"].as_str()),
+        (Some("2020-03-01"), None)
+    );
+    assert!(row["fhir"]["effectivePeriod"].get("end").is_none(), "{}", row["fhir"]);
+
+    // Review and the forms use the same edit cases. A null expected pair means refusal.
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../../../../fixtures/date-range-edits.json"))?;
+    for case in cases {
+        let mut held_record = condition.clone();
+        held_record["onset"] = case["saved"][0].clone();
+        held_record["abatement"] = case["saved"][1].clone();
+        held_record["fhir"]["id"] = json!("synthetic-range-edit");
+        held_record["fhir"]["onsetDateTime"] = case["saved"][0].clone();
+        held_record["fhir"]["abatementDateTime"] = case["saved"][1].clone();
+        let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
+        let item = held(&mut attempt, "synthetic-range-edit", "condition", held_record).await?;
+        let result = review::accept(&mut attempt, item, reviewer, Some(&case["edit"])).await;
+        if case["expected"].is_null() {
+            assert!(matches!(result, Err(Error::DateRange { .. })), "{case}: {result:?}");
+        } else {
+            let accepted = result?;
+            let [id] = accepted.as_slice() else {
+                anyhow::bail!("{case}: expected one condition, got {accepted:?}");
+            };
+            let row = ownhealth_core::records::get_record(&mut attempt, "condition", *id)
+                .await?
+                .expect("the condition");
+            assert_eq!(json!([row["onset"], row["abatement"]]), case["expected"], "{case}");
+        }
+        attempt.rollback().await?;
+    }
+    Ok(())
+}
+
+/// A relative a release before this one held with a condition older than the relative is approved
+/// as it came, both from before 1.0.5 (no marker) and from 1.0.5 (`vital_dates` only, which checked
+/// the dates but never the onset); the same item queued by this release (`onset_limit` too) is
+/// refused, naming both ages.
+#[tokio::test]
+async fn a_family_item_held_before_the_onset_limit_is_approved_as_it_came() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let reviewer = fam.user("alex");
+    use chrono::Datelike;
+    let born = chrono::Utc::now().date_naive().year() - 68;
+    let item = async |tx: &mut PgConnection, id: &str, markers: &[&str]| -> anyhow::Result<Uuid> {
+        let mut payload = json!({
+            "projection": "family_member",
+            "member": {
+                "profile_id": profile, "relationship": "FTH", "born_year": born,
+                "conditions": [{"kind": "mi", "onset_age": 99}],
+            },
+            "src": {
+                "profile_id": profile, "kind": "fhir_import", "actor_kind": "user", "actor_id": reviewer,
+                "label": "Synthetic FHIR import", "import_ref": format!("urn:labnorte/FamilyMemberHistory/{id}"),
+            },
+            "resource_type": "FamilyMemberHistory",
+        });
+        for m in markers {
+            payload[*m] = json!(true);
+        }
+        Ok(review::create_item(
+            tx,
+            &review::ReviewItemIn {
+                kind: "fhir_unmapped".into(),
+                household_id: Some(fam.household_id),
+                profile_id: Some(profile),
+                payload,
+                ..review::ReviewItemIn::default()
+            },
+        )
+        .await?)
+    };
+    for (id, markers) in [
+        ("synthetic-legacy-onset", &[][..]),
+        ("synthetic-1-0-5-onset", &["vital_dates"][..]),
+    ] {
+        let held = item(&mut tx, id, markers).await?;
+        let accepted = review::accept(&mut tx, held, reviewer, None).await?;
+        let [row] = accepted.as_slice() else {
+            anyhow::bail!("{id}: expected one relative, got {accepted:?}");
+        };
+        let row = ownhealth_core::family::get(&mut tx, *row).await?.expect("the relative");
+        assert_eq!(row.conditions.first().and_then(|c| c.onset_age), Some(99), "{id}");
+    }
+
+    let current = item(&mut tx, "synthetic-current-onset", &["vital_dates", "onset_limit"]).await?;
+    let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
+    let refused = review::accept(&mut attempt, current, reviewer, None).await;
+    attempt.rollback().await?;
+    assert!(
+        matches!(&refused, Err(Error::Invalid(m)) if m.contains("onset_age 99 is above the relative's age (68)")),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
 /// A file that 1.0.4 could read stores the relative 1.0.4 stored: an onset age of 42.8 years is 43,
 /// and a condition that contributed to death leaves a relative the file does not mark deceased living.
 #[tokio::test]
@@ -2963,5 +3135,157 @@ async fn a_pending_observation_matches_a_numeric_id_reexported_as_text() -> R {
     let earlier = review::get_item(&mut tx, held.id).await?.expect("the first correction");
     assert_eq!(earlier.status, "open");
     assert_eq!(earlier.payload, held.payload);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_valid_loinc_outside_the_cut_needs_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut bundle = ferritin_bundle("Ferritin", "ng/mL")?;
+    bundle["entry"][1]["resource"]["code"]["coding"][0]["code"] = json!("99999-5");
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "vendor.json",
+        JSON,
+    )
+    .await?;
+    let result = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((result.accepted, result.queued), (0, 1));
+    let held = items(&mut tx, doc, Some("candidate_row")).await?;
+    assert_eq!(held[0].reasons, vec!["loinc_unknown".to_string()]);
+    let row = &held[0].payload["observation"];
+    assert_ne!(row["alias_group"], "ferritin");
+    assert_eq!(row["loinc"], "99999-5");
+    assert_eq!(row["fhir"]["code"]["coding"][0]["code"], "99999-5");
+    Ok(())
+}
+
+/// A lab bundle for alex: one Observation per `(id, loinc, value, unit, effectiveDateTime)`.
+fn lab_bundle(bundle_id: &str, results: &[(&str, &str, u32, &str, &str)]) -> anyhow::Result<Value> {
+    let ips: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
+    let patient = ips["entry"]
+        .as_array()
+        .and_then(|e| e.iter().find(|x| x["resource"]["resourceType"] == "Patient"))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("patient"))?;
+    let mut entries = vec![patient];
+    for (id, loinc, value, unit, at) in results {
+        entries.push(json!({"resource": {
+            "resourceType": "Observation",
+            "id": id,
+            "status": "final",
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
+            "code": {"coding": [{"system": "http://loinc.org", "code": loinc}]},
+            "subject": {"reference": "Patient/alex-rivera"},
+            "effectiveDateTime": at,
+            "valueQuantity": {"value": value, "unit": unit, "system": "http://unitsofmeasure.org", "code": unit},
+        }}));
+    }
+    Ok(json!({"resourceType": "Bundle", "id": bundle_id, "type": "collection", "entry": entries}))
+}
+
+/// core-data-06 through the real import: a timed FHIR result keeps its exact time, whether it is
+/// accepted at once or after review. Two draws on one day are then two collections: the evening
+/// glucose is no duplicate of the morning one and never completes the morning insulin.
+#[tokio::test]
+async fn timed_fhir_results_on_one_day_stay_two_collections() -> R {
+    const GLUCOSE: &str = "2345-7";
+    const INSULIN: &str = "20448-7";
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let import = async |tx: &mut PgConnection, name: &str, bundle: Value| -> anyhow::Result<_> {
+        let doc = store_doc(
+            &mut *tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            bundle.to_string().as_bytes(),
+            name,
+            JSON,
+        )
+        .await?;
+        Ok((doc, import_fhir(&mut *tx, &env.blobs, doc).await?))
+    };
+    // one bundle: insulin drawn in the morning, glucose in the evening
+    let morning_and_evening = lab_bundle(
+        "draws-1",
+        &[
+            ("insulin-am", INSULIN, 9, "u[IU]/mL", "2026-06-02T08:00:00+02:00"),
+            ("glucose-pm", GLUCOSE, 180, "mg/dL", "2026-06-02T18:00:00+02:00"),
+        ],
+    )?;
+    let (_, s) = import(&mut *tx, "draws-1.json", morning_and_evening).await?;
+    assert_eq!((s.accepted, s.queued), (2, 0), "{:?}", s.reasons);
+    // another bundle: the same glucose value drawn that morning
+    let morning = lab_bundle(
+        "draws-2",
+        &[("glucose-am", GLUCOSE, 180, "mg/dL", "2026-06-02T08:00:00+02:00")],
+    )?;
+    let (_, s) = import(&mut *tx, "draws-2.json", morning).await?;
+    assert_eq!((s.accepted, s.queued), (1, 0), "{:?}", s.reasons);
+    // the evening glucose again from a third source: a duplicate a person accepts
+    let again = lab_bundle(
+        "draws-3",
+        &[("glucose-pm-copy", GLUCOSE, 180, "mg/dL", "2026-06-02T18:00:00+02:00")],
+    )?;
+    let (doc, s) = import(&mut *tx, "draws-3.json", again).await?;
+    assert_eq!((s.accepted, s.queued), (0, 1), "{:?}", s.reasons);
+    let held = items(&mut tx, doc, Some("candidate_row")).await?;
+    assert_eq!(held[0].payload["effective_precision"], "exact");
+    review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+
+    let stored: Vec<(String, String, Option<i16>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "select alias_group, effective_precision, effective_offset_minutes, effective_at from observation \
+         where profile_id = $1 order by alias_group, effective_at, recorded_at",
+    )
+    .bind(p)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(stored.len(), 4, "{stored:?}");
+    assert!(
+        stored
+            .iter()
+            .all(|(_, precision, offset, _)| precision == "exact" && *offset == Some(120)),
+        "{stored:?}"
+    );
+    // each collection keeps its instant, the reviewed evening copy included
+    let instants: Vec<(&str, String)> = stored
+        .iter()
+        .map(|(group, _, _, at)| (group.as_str(), at.to_rfc3339()))
+        .collect();
+    let utc = |t: &str| format!("2026-06-02T{t}:00+00:00");
+    assert_eq!(
+        instants,
+        vec![
+            ("glucose", utc("06:00")),
+            ("glucose", utc("16:00")),
+            ("glucose", utc("16:00")),
+            ("insulin", utc("06:00")),
+        ],
+        "{stored:?}"
+    );
+    let as_of = chrono::NaiveDate::from_ymd_opt(2026, 7, 1).ok_or_else(|| anyhow::anyhow!("date"))?;
+    let calc = ownhealth_rules::calc::document(&mut tx, p, as_of).await?;
+    let homa: Vec<&Value> = calc["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["id"] == "homa_ir")
+        .collect();
+    // the morning insulin and the evening glucose are two draws: never one HOMA-IR value
+    assert!(!homa.is_empty(), "HOMA-IR is not in the calculator output: {calc}");
+    assert!(
+        homa.iter()
+            .all(|h| h["status"] == "refused" && h["reason_code"] == "inputs_not_same_draw"),
+        "{homa:?}"
+    );
     Ok(())
 }

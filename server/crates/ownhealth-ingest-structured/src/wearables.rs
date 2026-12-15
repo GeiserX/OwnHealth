@@ -309,6 +309,43 @@ const LABELS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// The values one stored sample of a metric can hold, in the registry unit: `(lowest, lowest allowed,
+/// highest)`, both ends inclusive unless `lowest allowed` is false (then the value must be above it).
+/// The limits are what a body or a device can physically produce, wide enough to keep real extremes (a
+/// pulse of 250 in a sprint, an SpO2 of 60 in a crisis): they catch a negative count, a saturation
+/// above 100 % or a number past what the store's 4-byte real holds, not an unusual reading.
+const VALID: [(&str, f64, bool, f64); 16] = [
+    ("steps", 0.0, true, 500_000.0),
+    ("hr", 0.0, false, 350.0),
+    ("hr_resting", 0.0, false, 250.0),
+    ("hrv_sdnn", 0.0, false, 3_000.0),
+    ("hrv_rmssd", 0.0, false, 3_000.0),
+    ("vo2max", 0.0, false, 120.0),
+    ("spo2", 0.0, false, 100.0),
+    ("resp_rate", 0.0, false, 150.0),
+    ("weight", 0.0, false, 700.0),
+    ("bp_systolic", 0.0, false, 400.0),
+    ("bp_diastolic", 0.0, false, 300.0),
+    ("active_energy", 0.0, true, 50_000.0),
+    ("distance", 0.0, true, 2_000.0),
+    ("sleep_asleep", 0.0, false, 1_440.0),
+    ("sleep_in_bed", 0.0, false, 1_440.0),
+    ("glucose_cgm", 0.0, false, 2_000.0),
+];
+
+/// Whether `v` can be one sample of `key` in the registry unit ([`VALID`]). Every device writer checks
+/// it after converting units and before storing, so an impossible number is reported, never averaged.
+/// A metric without limits takes any finite number a 4-byte real holds.
+pub fn plausible(key: &str, v: f64) -> bool {
+    if !v.is_finite() || v.abs() > f64::from(f32::MAX) {
+        return false;
+    }
+    VALID
+        .iter()
+        .find(|m| m.0 == key)
+        .is_none_or(|&(_, lo, lo_in, hi)| (v > lo || (lo_in && v == lo)) && v <= hi)
+}
+
 pub const SLEEP_METRICS: [&str; 2] = ["sleep_asleep", "sleep_in_bed"];
 
 pub fn daily_metrics() -> Vec<String> {
@@ -615,7 +652,16 @@ pub async fn recompute_rollups_between(
         HOUR,
         "least(1.0, count(distinct floor(extract(minute from s.t at time zone 'UTC') / 5)) / 12.0)".into(),
     );
-    let day_sql = insert("day", LOCAL_DAY, format!("least(1.0, count(distinct {HOUR}) / 24.0)"));
+    // a day total (a sample that spans the day, as a vendor's daily steps) covers its whole day; other
+    // samples cover the hours they fall in
+    let day_sql = insert(
+        "day",
+        LOCAL_DAY,
+        format!(
+            "case when bool_or(s.t_end is not null and s.t_end - s.t >= interval '23 hours') then 1.0 \
+             else least(1.0, count(distinct {HOUR}) / 24.0) end"
+        ),
+    );
     let mut written = 0i64;
     for sql in [hour_sql, day_sql] {
         let done = sqlx::query(AssertSqlSafe(sql.as_str()))
@@ -1033,7 +1079,10 @@ pub async fn metrics_present(conn: &mut PgConnection, profile_id: Uuid) -> Resul
     .await?)
 }
 
-/// Every source of the profile with its newest sample and its mean daily coverage in the window.
+/// Every source of the profile with its newest sample up to the window's last day and its mean daily
+/// coverage in the window. The last day ends where the chart's local day ends (the sample's own UTC
+/// offset, as `LOCAL_DAY`), not at midnight UTC. A source whose first sample comes after the window is
+/// not listed: a summary as of an earlier day shows the devices of that day, never a later one.
 pub async fn devices(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1044,7 +1093,8 @@ pub async fn devices(
     type DeviceRow = (i16, String, Option<String>, Option<String>, Option<DateTime<Utc>>, f32);
     let rows: Vec<DeviceRow> = sqlx::query_as(
         "select ws.id, ws.provider, ws.device, ws.external_id, \
-         (select max(coalesce(t_end, t)) from wearable_sample where source_id = ws.id) as last_sample, \
+         (select max(coalesce(t_end, t)) from wearable_sample where source_id = ws.id \
+           and t + make_interval(mins => coalesce(tz_offset_min, 0)) < $3 + interval '1 day') as last_sample, \
          (select coalesce(sum(c), 0) from (select max(coverage) as c from wearable_rollup where source_id = ws.id \
            and bucket = 'day' and t >= $2 and t <= $3 group by t) d) as cov \
          from wearable_source ws where ws.profile_id = $1 order by ws.id",
@@ -1092,6 +1142,27 @@ pub fn day_start(d: NaiveDate) -> DateTime<Utc> {
 #[cfg(test)]
 mod note_tests {
     use super::*;
+
+    #[test]
+    fn impossible_values_are_not_samples_and_real_extremes_are() {
+        // every charted metric has limits, so no device writer stores a number nothing could measure
+        for m in METRICS {
+            assert!(VALID.iter().any(|v| v.0 == m.0), "{} has no limits", m.0);
+        }
+        assert!(!plausible("spo2", 150.0));
+        assert!(plausible("spo2", 100.0));
+        assert!(!plausible("spo2", 0.0));
+        assert!(plausible("spo2", 62.0));
+        assert!(!plausible("hr", -60.0));
+        assert!(plausible("hr", 230.0));
+        assert!(!plausible("steps", -5.0));
+        assert!(plausible("steps", 0.0));
+        assert!(!plausible("sleep_asleep", 0.0));
+        assert!(!plausible("weight", 1e39));
+        assert!(!plausible("unknown_metric", 1e39));
+        assert!(plausible("unknown_metric", -3.0));
+        assert!(!plausible("hr", f64::NAN));
+    }
 
     #[test]
     fn a_device_id_is_shown_by_its_end() {

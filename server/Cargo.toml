@@ -41,8 +41,9 @@ rust-embed = { version = "8.13", features = ["include-exclude"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 url = "2"
 
-# database
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "rust_decimal", "json", "ipnet", "derive"] }
+# database. 0.9.1 at least: in 0.9.0 a request cancelled during its BEGIN left the pooled connection
+# inside that transaction, and the next borrower's statements ran in it
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "rust_decimal", "json", "ipnet", "derive"] }
 
 # data
 serde = { version = "1", features = ["derive"] }
@@ -57,6 +58,11 @@ rust_decimal = { version = "1.43", features = ["serde-with-str", "maths"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 jsonschema = { version = "0.60", default-features = false }
 regex = "1"
+# The review lock guard test only (crates/ownhealth): PostgreSQL's own parser (libpg_query), and the
+# Rust lexer and literal decoder proc macros use
+pg_query = "6.2"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = "2"
 indexmap = { version = "2", features = ["serde"] }
 ipnet = "2"
 num-bigint = "0.4"

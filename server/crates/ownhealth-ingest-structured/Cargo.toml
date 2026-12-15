@@ -39,6 +39,8 @@ rustix.workspace = true
 
 [dev-dependencies]
 ownhealth-core = { workspace = true, features = ["testing"] }
+# the calculators read what an import stored (collection time pairing)
+ownhealth-rules.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 flate2.workspace = true

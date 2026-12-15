@@ -378,7 +378,8 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
         .await?;
     assert_eq!(r.sc["code"], "bad_input");
 
-    // pseudonymous: words yes, pixels no
+    // pseudonymous: words yes, pixels no. This mode never sees a document id, only its handle.
+    let handle = format!("doc_undated_{}", &doc.simple().to_string()[..8]);
     let pseudo = w
         .token(Tok {
             identity_mode: "pseudonymous",
@@ -389,12 +390,19 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
     let r = cp
         .call_tool(
             "get_document_page",
-            json!({"doc_id": doc.to_string(), "page": 1, "include": ["image"]}),
+            json!({"doc_id": handle, "page": 1, "include": ["image"]}),
         )
         .await?;
     assert!(!r.is_error, "{}", r.raw);
     assert_eq!(r.sc["data"]["image"], Value::Null);
     assert_eq!(r.raw["content"].as_array().map(Vec::len), Some(1));
+    // a wordless page sends only a reader who gets pixels to the image; the others get a step they can take
+    let words = json!({"doc_id": handle, "page": 1});
+    let pseudo_advice = cp.call_tool("get_document_page", words.clone()).await?.sc["limitations"].to_string();
+    assert!(!pseudo_advice.contains("read it from the image"), "{pseudo_advice}");
+    assert!(pseudo_advice.contains("Import & review"), "{pseudo_advice}");
+    let full_advice = c.call_tool("get_document_page", words).await?.sc["limitations"].to_string();
+    assert!(full_advice.contains("read it from the image"), "{full_advice}");
 
     // another household's token, or a profile the token does not hold: unknown, as if it never existed
     let lucia = w
@@ -417,6 +425,8 @@ async fn pages_follow_scopes_identity_mode_the_page_rule_and_the_cap() -> R {
         .call_tool("get_document_page", json!({"doc_id": doc.to_string(), "page": 1}))
         .await?;
     assert_eq!(r.sc["code"], "page_cap", "{}", r.raw);
+    let fix = r.sc["fix"].as_str().unwrap_or_default();
+    assert!(!fix.contains("Settings") && fix.contains("Import & review"), "{fix}");
     Ok(())
 }
 
@@ -534,17 +544,24 @@ async fn a_value_grounds_only_under_its_own_name_and_inside_its_own_box() -> R {
         {"name": "Leucocitos", "value": "5,8", "date": "2026-11-03", "page": 1, "bbox": leuco_row},
         {"name": "Glucosa", "value": 92, "unit": "mg/dL", "date": "2026-11-03", "page": 1, "bbox": glucosa_row},
     ]);
-    let r = c
-        .call(
-            "propose",
-            json!({"profile": "alex", "kind": "observations", "payload": {"doc_id": doc.to_string(), "rows": rows}}),
-        )
-        .await?;
-    assert!(!r.is_error, "{}", r.raw);
-    let got: Vec<Value> = r.sc["data"]["rows"]
-        .as_array()
-        .map(|a| a.iter().map(|x| x["grounded"].clone()).collect())
-        .unwrap_or_default();
+    let mut args = json!({"profile": "alex", "kind": "observations", "request_id": Uuid::new_v4(),
+                          "payload": {"doc_id": doc.to_string(), "rows": rows}});
+    let r = c.call("propose", args.clone()).await?;
+    let mut page = r.ok();
+    let mut got = Vec::new();
+    loop {
+        assert_eq!(page["data"]["proposal_id"], r.sc["data"]["proposal_id"]);
+        let checks = page["data"]["rows"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing proposal checks"))?;
+        assert!(!checks.is_empty() && got.len() + checks.len() <= 5);
+        got.extend(checks.iter().map(|x| x["grounded"].clone()));
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        args["cursor"] = json!(cursor);
+        page = c.call("propose", args.clone()).await?.ok();
+    }
     assert_eq!(
         got,
         [json!(false), json!(false), json!(true), json!(true), json!(true)],
@@ -708,5 +725,311 @@ async fn cr287_proposal_refresh_preserves_the_original_context() -> R {
     let item = review_item(&w, handle).await?;
     assert_eq!(item["context_documents"], json!([old_doc, doc, new_doc]), "{item}");
     assert_eq!(item["context_src_ids"], json!([old_src, new_src]), "{item}");
+    Ok(())
+}
+
+fn column(rows: &Value, key: &str) -> Vec<Value> {
+    rows.as_array()
+        .map(|a| a.iter().map(|r| r[key].clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Locating a number is not verifying a result: a line that shares one name word (HDL for LDL), a
+/// bound printed where a measured value is proposed, or another unit beside the value grounds
+/// nothing. The place is kept so a person can compare it, and the row starts unticked.
+#[tokio::test]
+async fn a_row_the_page_prints_differently_is_located_but_not_grounded() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(
+        &w,
+        doc,
+        &[
+            ("Colesterol", [56.0, 150.0, 110.0, 160.0]),
+            ("HDL", [114.0, 150.0, 135.0, 160.0]),
+            ("50", [300.0, 150.0, 312.0, 160.0]),
+            ("mg/dL", [330.0, 150.0, 360.0, 160.0]),
+            ("Ferritina", [56.0, 166.0, 100.0, 176.0]),
+            ("<0,5", [300.0, 166.0, 318.0, 176.0]),
+            ("ng/mL", [330.0, 166.0, 360.0, 176.0]),
+            ("Potasio", [56.0, 182.0, 96.0, 192.0]),
+            ("4,1", [300.0, 182.0, 315.0, 192.0]),
+            ("mmol/L", [330.0, 182.0, 365.0, 192.0]),
+        ],
+    )
+    .await?;
+    let c = w.connect_real(&w.token(extraction_token()).await?).await?;
+    let rows = json!([
+        {"name": "Colesterol LDL", "value": 50, "unit": "mg/dL", "date": "2026-11-03", "page": 1},
+        {"name": "Ferritina", "value": "0,5", "unit": "ng/mL", "date": "2026-11-03", "page": 1},
+        {"name": "Potasio", "value": "4,1", "unit": "mg/dL", "date": "2026-11-03", "page": 1},
+        // positive controls: the rows as printed
+        {"name": "Colesterol HDL", "value": 50, "unit": "mg/dL", "date": "2026-11-03", "page": 1},
+        {"name": "Ferritina", "value": "<0,5", "unit": "ng/mL", "date": "2026-11-03", "page": 1},
+        {"name": "Potasio", "value": "4.1", "unit": "mmol/l", "date": "2026-11-03", "page": 1},
+    ]);
+    let mut args = json!({"profile": "alex", "kind": "observations", "request_id": Uuid::new_v4(),
+                          "payload": {"doc_id": doc.to_string(), "rows": rows}});
+    let r = c.call("propose", args.clone()).await?;
+    assert!(!r.is_error, "{}", r.raw);
+    // the rows page by the answer's budget: read every page of the one proposal
+    let mut page = r.sc.clone();
+    let mut all = Vec::new();
+    loop {
+        assert_eq!(page["data"]["proposal_id"], r.sc["data"]["proposal_id"]);
+        all.extend(page["data"]["rows"].as_array().cloned().unwrap_or_default());
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        args["cursor"] = json!(cursor);
+        page = c.call("propose", args.clone()).await?.ok();
+    }
+    let shown = &Value::Array(all);
+    assert_eq!(
+        column(shown, "grounded"),
+        [
+            json!(false),
+            json!(false),
+            json!(false),
+            json!(true),
+            json!(true),
+            json!(true)
+        ],
+        "{}",
+        r.sc
+    );
+    assert!(
+        column(shown, "bbox").iter().all(Value::is_array),
+        "every row keeps its place: {}",
+        r.sc
+    );
+    let it = review_item(&w, r.sc["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    let stored = &it["payload"]["rows"];
+    assert_eq!(
+        column(stored, "grounding"),
+        [
+            "ungrounded",
+            "ungrounded",
+            "ungrounded",
+            "grounded",
+            "grounded",
+            "grounded"
+        ]
+        .map(|s| json!(s))
+    );
+    for (i, what) in ["name", "comparator", "unit"].iter().enumerate() {
+        let detail = stored[i]["checks"]
+            .as_array()
+            .and_then(|cs| cs.iter().find(|c| c["name"] == "grounding"))
+            .map(|c| c["detail"].clone())
+            .unwrap_or_default();
+        assert!(
+            detail.as_str().is_some_and(|d| d.contains(&format!("another {what}"))),
+            "row {i}: {detail}"
+        );
+        assert!(stored[i]["bbox"].is_array(), "row {i} keeps its place");
+    }
+    Ok(())
+}
+
+/// A printed number is read with the report's separators, whatever language the reading token
+/// speaks: "6.800 /µL" in a Spanish report is 6800 for an English and a Spanish token alike. When
+/// the report's language is unknown, the row is held for a person and both readings are named.
+#[tokio::test]
+async fn a_count_is_read_with_the_report_separators_not_the_token_language() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(
+        &w,
+        doc,
+        &[
+            ("Leucocitos", [56.0, 166.0, 110.0, 176.0]),
+            ("6.800", [300.0, 166.0, 325.0, 176.0]),
+            ("/µL", [330.0, 166.0, 350.0, 176.0]),
+        ],
+    )
+    .await?;
+    let payload = json!({"doc_id": doc.to_string(), "rows": [
+        {"name": "Leucocitos", "value": "6.800", "unit": "/µL", "date": "2026-11-03", "page": 1}]});
+    let propose = |lang: &'static str| {
+        let w = &w;
+        let payload = payload.clone();
+        async move {
+            let c = w
+                .connect_real(
+                    &w.token(Tok {
+                        lang,
+                        ..extraction_token()
+                    })
+                    .await?,
+                )
+                .await?;
+            let r = c
+                .call(
+                    "propose",
+                    json!({"profile": "alex", "kind": "observations", "payload": payload}),
+                )
+                .await?;
+            assert!(!r.is_error, "{}", r.raw);
+            let it = review_item(w, r.sc["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+            anyhow::Ok((r.sc, it))
+        }
+    };
+
+    sqlx::query("update document set language = null where id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    let (shown, unknown) = propose("en").await?;
+    assert!(
+        strs(&unknown["reasons"]).contains(&"ambiguous_separator".to_string()),
+        "{unknown}"
+    );
+    assert!(
+        strs(&shown["data"]["rows"][0]["failed"]).contains(&"value".to_string()),
+        "{shown}"
+    );
+
+    sqlx::query("update document set language = 'es' where id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    let mut read = Vec::new();
+    for lang in ["en", "es"] {
+        let (shown, it) = propose(lang).await?;
+        assert!(
+            !strs(&it["reasons"]).contains(&"ambiguous_separator".to_string()),
+            "{lang}: {it}"
+        );
+        assert!(
+            shown["data"]["rows"][0]["read_as"]["text"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("6800 ")),
+            "{lang}: {shown}"
+        );
+        let id = uuid::Uuid::parse_str(it["id"].as_str().unwrap_or_default())?;
+        let mut conn = w.conn().await?;
+        let created = ownhealth_core::review::accept(&mut conn, id, w.user("alex"), None).await?;
+        let value: Option<rust_decimal::Decimal> =
+            sqlx::query_scalar("select value_num from observation where id = $1")
+                .bind(created[0])
+                .fetch_one(&mut *conn)
+                .await?;
+        read.push(value);
+    }
+    assert_eq!(read, [Some(6800.into()), Some(6800.into())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn printed_value_is_held_when_one_locale_reports_ambiguity_despite_equal_numbers() -> R {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(
+        &w,
+        doc,
+        &[
+            ("Glucose", [56.0, 166.0, 110.0, 176.0]),
+            ("6.800", [300.0, 166.0, 325.0, 176.0]),
+            ("mg/dL", [330.0, 166.0, 360.0, 176.0]),
+        ],
+    )
+    .await?;
+    let c = w.connect_real(&w.token(extraction_token()).await?).await?;
+    for language in [None, Some("en")] {
+        sqlx::query("update document set language = $1 where id = $2")
+            .bind(language)
+            .bind(doc)
+            .execute(&w.db.pool)
+            .await?;
+        let payload = json!({"doc_id": doc, "rows": [
+            {"name": "Glucose", "value": "6.800", "unit": "mg/dL", "date": "2026-11-03", "page": 1}]});
+        let r = c
+            .call(
+                "propose",
+                json!({"profile": "alex", "kind": "observations", "payload": payload}),
+            )
+            .await?;
+        assert!(!r.is_error, "{}", r.raw);
+        let item = review_item(&w, r.sc["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+        let row = &item["payload"]["rows"][0];
+        assert_eq!(row["grounded"], true);
+        let holds = row["checks"]
+            .as_array()
+            .expect("row checks")
+            .iter()
+            .filter(|c| c["ok"] == false && c["reason"] == "ambiguous_separator")
+            .count();
+        assert_eq!(holds, usize::from(language.is_none()), "{language:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sidecar_link_does_not_open_unextracted_page_text() -> R {
+    use ownhealth_core::archive::{RecordKind, link};
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let w = world().await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(&w, doc, &[("Synthetic private page text", [40., 40., 100., 50.])]).await?;
+    sqlx::query("update review_item set status = 'dismissed' where document_id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    let profile = w.pid("alex");
+    let obs = ObservationIn::from_json(json!({
+        "profile_id": profile, "source_kind": "self_reported", "printed_name": "Glucose",
+        "printed_value": "92", "alias_group": "glucose", "derivation_version": "test",
+        "effective_at": "2026-09-14T00:00:00Z",
+    }))?;
+    let mut tx = w.db.pool.begin().await?;
+    let saved = commit_observation(
+        &mut tx,
+        &obs,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    link(
+        &mut tx,
+        RecordKind::Observation,
+        saved.id,
+        SrcIn {
+            profile_id: Some(profile),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([40., 40., 100., 50.]),
+            import_ref: Some("archive:synthetic#L2".into()),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let reader = w
+        .connect_real(
+            &w.tok_scopes(scopes(&[
+                "read:labs",
+                "read:records",
+                "read:documents_text",
+                "write:propose",
+            ]))
+            .await?,
+        )
+        .await?;
+    let result = reader
+        .call_tool(
+            "get_document_page",
+            json!({
+                "doc_id":doc, "page":1, "include":["words"],
+            }),
+        )
+        .await?;
+    assert_eq!(result.sc["code"], "page_withheld", "{}", result.raw);
+    assert!(!dumps(&result.raw).contains("Synthetic private page text"));
     Ok(())
 }

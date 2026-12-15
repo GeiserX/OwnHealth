@@ -21,7 +21,8 @@ pub static SPEC: ToolSpec = ToolSpec {
     name: "get_wearables",
     title: "Wearable rollups",
     description: "Daily rollups of a profile's wearable metrics over a date window: the latest value and \
-coverage of every metric, or one metric's daily series. One source per day and one source per heart-rate \
+coverage of every metric (coverage_pct, 0 to 100, over every day of the window), or one metric's daily series \
+(coverage per day, a fraction 0 to 1). One source per day and one source per heart-rate \
 variability series; days from vendors whose terms keep their data from AI agents are counted in \
 withheld.vendor_terms, never shown.",
     input_schema,
@@ -42,7 +43,8 @@ fn input_schema() -> Value {
         ),
         (
             "metric".into(),
-            json!({"type": "string", "minLength": 1, "maxLength": 64}),
+            json!({"enum": w::METRICS.iter().map(|m| m.0).collect::<Vec<_>>(),
+                   "description": "Required when view is series; omitted in summary: every metric."}),
         ),
         ("from".into(), json!({"type": "string", "format": "date"})),
         ("to".into(), json!({"type": "string", "format": "date"})),
@@ -51,6 +53,8 @@ fn input_schema() -> Value {
     json!({
         "type": "object",
         "required": ["profile", "from", "to"],
+        "if": {"properties": {"view": {"const": "series"}}, "required": ["view"]},
+        "then": {"required": ["metric"]},
         "properties": properties,
         "additionalProperties": false,
     })
@@ -73,7 +77,15 @@ pub fn data_schema() -> Value {
                         "date": {"type": "string"},
                         "value": {"type": ["number", "null"]},
                         "unit": {"type": "string"},
-                        "coverage": {"type": "number"},
+                        "coverage": {
+                            "type": "number", "minimum": 0, "maximum": 1,
+                            "description": "Series view: the share of the day's expected samples the rollup holds, 0 to 1.",
+                        },
+                        "coverage_pct": {
+                            "type": "number", "minimum": 0, "maximum": 100,
+                            "description": "Summary view: the mean of the daily coverage over every day of the window, \
+    missing days counted as 0, in percent (0 to 100).",
+                        },
                         "src": v2::src_schema(),
                         "based_on": {"type": "array", "items": v2::src_schema()},
                     },
@@ -210,22 +222,15 @@ fn key(row: &Value) -> Value {
 }
 
 pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
-    let date_arg = |name| {
-        call.arg_str(name)
-            .and_then(v2::date)
-            .ok_or_else(|| super::Fail::from(v2::bad_input()))
-    };
-    let (from, to) = (date_arg("from")?, date_arg("to")?);
-    if from > to {
-        return Err(v2::bad_input().into());
-    }
+    let (from, to) = v2::date_window(&call.args)?;
     let view = call.arg_str("view").unwrap_or("summary").to_string();
     let metric = call.arg_str("metric").map(str::to_owned);
+    let metrics: Vec<Value> = w::METRICS.iter().map(|m| json!(m.0)).collect();
     if metric.as_deref().is_some_and(|m| w::metric_info(m).is_none()) {
-        return Err(v2::bad_input().into());
+        return Err(v2::bad_input_at("metric", "is not a metric OwnHealth keeps", Some(&metrics)).into());
     }
     if view == "series" && metric.is_none() {
-        return Err(v2::bad_input().into());
+        return Err(v2::bad_input_at("metric", "is required when view is series", Some(&metrics)).into());
     }
     let after: Option<(String, String)> = call
         .inner_cursor
@@ -282,7 +287,11 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                     ("metric".into(), json!(m)),
                     ("date".into(), json!(py_date(&newest.t.date_naive()))),
                     ("value".into(), rounded(newest.value, m)),
-                    ("coverage".into(), json!(py_round(100.0 * coverage / days as f64, 1))),
+                    // a percent, named so, as the app's summary names it: the series' `coverage` is a fraction
+                    (
+                        "coverage_pct".into(),
+                        json!(py_round(100.0 * coverage / days as f64, 1)),
+                    ),
                 ]);
                 if let Some(u) = unit(m) {
                     item.insert("unit".into(), json!(u));

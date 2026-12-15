@@ -411,7 +411,7 @@ async fn staged_evidence(call: &mut Call<'_>, cutoff: DateTime<Utc>) -> ToolResu
     let perm = call.perm()?.own_only();
     let user = call.principal.user_id.ok_or_else(v2::scope_missing)?;
     if !perm.has("read:records") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(&perm, &["read:records"]).into());
     }
     let docs = ancestors::staged_documents(
         &mut *call.conn,
@@ -697,6 +697,7 @@ pub static MEMBER_DOMAIN: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                     next_fields: Some(candidate.next),
                     required_documents: candidate.attach.iter().chain(&candidate.detach).copied().collect(),
+                    replaces_note: None,
                 },
                 document: None,
                 sources: Vec::new(),
@@ -725,6 +726,7 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                     next_fields: None,
                     required_documents: Vec::new(),
+                    replaces_note: None,
                 },
                 document: None,
                 sources: Vec::new(),
@@ -756,6 +758,32 @@ const MEMBER_FIELDS: &[&str] = &[
     "sensitivity",
 ];
 
+/// A closed code of the family catalog as the schema lists it: `enum` with every code and a
+/// description that names each one in English, so an agent picks `cancer_breast` for "breast
+/// cancer" without guessing. Without a loadable catalog the field stays a plain string.
+fn catalog_code_schema(kind: &str) -> Value {
+    let Ok(cat) = family::catalog() else {
+        return json!({"type": "string", "minLength": 1, "maxLength": 64});
+    };
+    let (codes, named): (Vec<&str>, Vec<String>) = match kind {
+        "relationship" => cat
+            .relationships
+            .iter()
+            .map(|r| (r.code.as_str(), format!("{} = {}", r.code, r.en)))
+            .unzip(),
+        _ => cat
+            .conditions
+            .iter()
+            .map(|c| (c.kind.as_str(), format!("{} = {}", c.kind, c.en)))
+            .unzip(),
+    };
+    let lead = match kind {
+        "relationship" => "The relative's relationship to this profile, an HL7 v3 RoleCode",
+        _ => "The condition, a code of OwnHealth's family catalog ('other' needs detail)",
+    };
+    json!({"enum": codes, "description": format!("{lead}: {}.", named.join("; "))})
+}
+
 fn member_fields_schema() -> Value {
     let date = json!({"type": ["string", "null"], "pattern": "^[0-9]{4}(-[0-9]{2}(-[0-9]{2})?)?$"});
     let precision = json!({"enum": ["year", "month", "day", null]});
@@ -770,7 +798,7 @@ fn member_fields_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "relationship": {"type": "string", "minLength": 1, "maxLength": 64},
+            "relationship": catalog_code_schema("relationship"),
             "display_name": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
             "sex_at_birth": {"enum": ["female", "male", "unknown", null]},
             "born_year": {"type": ["integer", "null"], "minimum": 1, "maximum": 2200},
@@ -795,7 +823,7 @@ fn member_fields_schema() -> Value {
                     "required": ["condition_kind"],
                     "additionalProperties": false,
                     "properties": {
-                        "condition_kind": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "condition_kind": catalog_code_schema("condition_kind"),
                         "detail": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
                         "onset_age": {"type": ["integer", "null"], "minimum": 0, "maximum": 130},
                         "onset_approx": {"type": "boolean"},
@@ -925,6 +953,7 @@ async fn document_ids(
     }
     let mut ids = Vec::new();
     let perm = ctx.permission;
+    let full = ctx.principal.identity_mode == "full";
     if shared {
         let actor = ctx.principal.user_id.ok_or_else(unknown_record)?;
         let detach_from = if key == "detach_document_ids" {
@@ -933,7 +962,7 @@ async fn document_ids(
             None
         };
         let secret = &ctx.runtime.settings.secret_key;
-        let restricted = ctx.principal.identity_mode != "full";
+        let restricted = !full;
         let visible = if !restricted {
             Vec::new()
         } else if let Some(ancestor) = detach_from {
@@ -958,7 +987,7 @@ async fn document_ids(
         for handle in handles {
             // a shared link can hold its own profile documents, kept from a promotion
             if let (Some(_), Some(member)) = (detach_from, member)
-                && let Some(id) = openable_profile_document(&mut *conn, perm, &handle).await?
+                && let Some(id) = openable_profile_document(&mut *conn, ctx, &handle).await?
                 && !family::attached_documents(&mut *conn, member, &[id]).await?.is_empty()
             {
                 ids.push(id);
@@ -981,7 +1010,7 @@ async fn document_ids(
         return Ok(ids);
     }
     for handle in handles {
-        ids.push(profile_document(&mut *conn, perm, &handle).await?);
+        ids.push(profile_document(&mut *conn, ctx, &handle).await?);
     }
     Ok(ids)
 }
@@ -1008,49 +1037,29 @@ async fn agent_documents_for(
     Ok(shown)
 }
 
-/// The profile document a handle (or, in full identity mode, a UUID) names, when the caller can open it
-/// and MCP may show it ([`records::document_visible`]).
-async fn profile_document(conn: &mut PgConnection, perm: &Permission, handle: &str) -> ToolResult<Uuid> {
-    openable_profile_document(conn, perm, handle)
+/// The profile document a reference names ([`super::doc_ref`]), when the caller can open it and MCP may
+/// show it ([`records::document_visible`]).
+async fn profile_document(conn: &mut PgConnection, ctx: &ChangeContext<'_>, handle: &str) -> ToolResult<Uuid> {
+    openable_profile_document(conn, ctx, handle)
         .await?
         .ok_or_else(|| unknown_record().into())
 }
 
-/// [`profile_document`] that answers None for a handle naming no document the caller can open, and
+/// [`profile_document`] that answers None for a reference naming no document the caller can open, and
 /// fails only on an error reading the database.
 async fn openable_profile_document(
     conn: &mut PgConnection,
-    perm: &Permission,
+    ctx: &ChangeContext<'_>,
     handle: &str,
 ) -> ToolResult<Option<Uuid>> {
-    if let Ok(id) = Uuid::parse_str(handle) {
-        return Ok(records::document_visible(&mut *conn, perm, id).await?.then_some(id));
-    }
-    let prefix = handle
-        .rsplit('_')
-        .next()
-        .filter(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_hexdigit()));
-    let Some(prefix) = prefix.filter(|_| handle.starts_with("doc_")) else {
-        return Ok(None);
-    };
-    let rows: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "select id, collected_at from document where profile_id = $1
-         and replace(id::text, '-', '') like $2",
+    Ok(super::doc_ref::one_visible(
+        &mut *conn,
+        &ctx.runtime.settings.secret_key,
+        ctx.principal,
+        ctx.permission,
+        handle,
     )
-    .bind(perm.profile.id)
-    .bind(format!("{prefix}%"))
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut found = None;
-    for (id, collected_at) in rows {
-        if (doc_handle(id, collected_at) == handle || doc_handle(id, None) == handle)
-            && records::document_visible(&mut *conn, perm, id).await?
-            && found.replace(id).is_some()
-        {
-            return Ok(None);
-        }
-    }
-    Ok(found)
+    .await?)
 }
 
 fn optional_field<T: DeserializeOwned>(patch: &Map<String, Value>, key: &str, old: Option<T>) -> ToolResult<Option<T>> {
@@ -1062,13 +1071,13 @@ fn optional_field<T: DeserializeOwned>(patch: &Map<String, Value>, key: &str, ol
 
 async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<()> {
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", v2::WRITE_GRANT]).into());
     }
     let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
     if (member_change_needs_sensitive(draft) || has_sensitivity_labels(new_labels))
         && !ctx.permission.may_read_sensitive("read:records")
     {
-        return Err(v2::scope_missing().into());
+        return Err(v2::scope_missing_on(ctx.permission, &["read:records", "read:sensitive"]).into());
     }
     let row = resolve_member_target(&mut *conn, ctx, draft).await?;
     if let Some(ancestor) = row.as_ref().and_then(|row| row.ancestor_id)
@@ -1360,11 +1369,14 @@ async fn prepare_member(
         sensitivity: sensitivity.clone(),
         fhir: None,
         queued_before_dates: false,
+        queued_before_onset_limit: false,
+        drop_late_onsets: false,
+        late_onsets: Vec::new(),
         from_file: false,
     }
     // Nothing of a version the caller may not read decides the new one.
     .normalized_correction(visible_old, recorded_death_age)
-    .map_err(|_| v2::bad_input())?;
+    .map_err(|e| v2::invalid_field("fields", e))?;
 
     if patch.get("deceased") == Some(&Value::Bool(false)) && member.deceased {
         return Err(v2::bad_input().into());
@@ -1732,7 +1744,7 @@ fn require_edge_graph_permission(perm: &Permission) -> ToolResult<()> {
     if perm.has("read:records") && perm.may_read_sensitive("read:records") && perm.can("write") {
         return Ok(());
     }
-    Err(v2::scope_missing().into())
+    Err(v2::scope_missing_on(perm, &["read:records", "read:sensitive", v2::WRITE_GRANT]).into())
 }
 
 async fn authorize_edge(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<()> {

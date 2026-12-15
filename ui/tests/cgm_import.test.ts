@@ -3,7 +3,7 @@
 // registry language.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CGM_REASONS, cgmDoc, cgmLines, tileIds } from '../src/lib/logic/cgm_import.ts';
+import { CGM_REASONS, cgmDoc, cgmLines, tileIds, wearShown } from '../src/lib/logic/cgm_import.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
@@ -67,6 +67,7 @@ test('every CGM line has its text, singular and plural, in every registry langua
 	keys.push('i2_cgm_tz', 'i2_cgm_tz_utc', 'i2_ik_libreview_csv', 'i2_ik_dexcom_clarity_csv', 'fu_k_libreview', 'fu_k_dexcom_clarity');
 	keys.push('i2_cgm_replaced', 'i2_cgm_replaced_one', 'i2_cgm_held', 'i2_cgm_held_one', 'i2_cgm_devices', 'i2_cgm_devices_one');
 	keys.push('i2_doc_cgm', 'i2_doc_cgm_rows', 'i2_dt_cgm', ...CGM_ERRORS);
+	keys.push('i2_cgm_date_day_first', 'i2_cgm_date_month_first', 'h1_cgm_wear', 'h1_cgm_bad_insufficient_wear');
 	for (const l of LANGS) {
 		const table = l.table as Record<string, string>;
 		for (const k of keys) assert.ok(table[k]?.trim(), `${l.code}: ${k}`);
@@ -136,4 +137,22 @@ test('a refused CGM export reads in the person\'s language, not in the server\'s
 		['this file was read in the time zone Asia/Calcutta, which this database does not know', 'err_cgm_zone_unknown']
 	];
 	for (const [m, k] of cases) assert.equal(errKey(null, m, has), k, m);
+});
+
+test('dates that read two ways say the order they were read in', () => {
+	const base = { accepted: 2, reasons: {}, cgm_csv: { timezone: 'Europe/Madrid' } };
+	const keys = (d: Record<string, unknown>) =>
+		(cgmLines({ ...base, cgm_csv: { ...base.cgm_csv, ...d } }) ?? []).map((l) => l.key);
+	assert.ok(keys({ date_order_assumed: 'day_first' }).includes('i2_cgm_date_day_first'));
+	assert.ok(keys({ date_order_assumed: 'month_first' }).includes('i2_cgm_date_month_first'));
+	assert.ok(!keys({}).some((k) => k.startsWith('i2_cgm_date_')));
+});
+
+test('time with readings under 70 % never rounds up to 70 %', () => {
+	// 2,822 of 4,032 expected readings: 69.99 %, not valid
+	assert.deepEqual(wearShown({ wear_fraction: 0.69990, valid: false, invalid_reason: 'insufficient_wear' }), { pct: 70, below: true });
+	// 2,823: 70.01 %, valid
+	assert.deepEqual(wearShown({ wear_fraction: 0.70015, valid: true, invalid_reason: null }), { pct: 70, below: false });
+	assert.deepEqual(wearShown({ wear_fraction: 0.64, valid: false, invalid_reason: 'insufficient_wear' }), { pct: 64, below: false });
+	assert.deepEqual(wearShown({ wear_fraction: 0.995, valid: false, invalid_reason: 'short_window' }), { pct: 100, below: false });
 });

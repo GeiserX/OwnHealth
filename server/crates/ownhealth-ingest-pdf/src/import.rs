@@ -7,6 +7,7 @@ use std::sync::RwLock;
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
+use ownhealth_core::archive::PrintedTiming;
 use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
@@ -15,13 +16,14 @@ use ownhealth_core::dedup::{
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
-    CommitOptions, ObservationIn, confirm_observation, supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, supersede_observation_with_options,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
-    submit_candidate,
+    payload_precision, put_precision, submit_archive_candidate, submit_candidate,
 };
+use ownhealth_core::review_locks::DocumentState;
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
 use rust_decimal::Decimal;
@@ -30,7 +32,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use crate::classify::{HouseholdMember, fold, identity_match_in_household, name_tokens};
+use crate::classify::{HouseholdMember, PrintedClock, fold, identity_match_in_household, name_tokens};
 use crate::extract::{Extraction, extract, extract_model};
 use crate::pages::page_phashes;
 use crate::tables::Row;
@@ -74,7 +76,7 @@ fn normalizer() -> Normalizer {
 // ---------------------------------------------------------------- retract ----
 
 /// `ingest/retract.py retract_document_facts(conn, document_id, reason)`, lane C's.
-pub use ownhealth_ingest_structured::retract::retract_document_facts;
+pub use ownhealth_ingest_structured::retract::retract_locked_document_facts;
 
 // ------------------------------------------------------------------ import ----
 
@@ -90,13 +92,15 @@ struct Doc {
     /// The locked original of an email PDF (`flags.encrypted`); its unlocked copy is the one read.
     encrypted: bool,
     reviewed_ingest: bool,
+    archive_source: bool,
 }
 
-async fn lock_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
+async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
     let row = sqlx::query(
         "select id, household_id, profile_id, status, mime, blob_sha256, doc_type, created_at, \
          coalesce(flags->>'encrypted' = 'true', false) as encrypted, \
-         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest from document where id = $1 for update",
+         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest, \
+         coalesce(flags->'archive_source' = 'true'::jsonb, false) as archive_source from document where id = $1",
     )
     .bind(document_id)
     .fetch_optional(conn)
@@ -113,6 +117,7 @@ async fn lock_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Opt
             created_at: r.try_get("created_at")?,
             encrypted: r.try_get("encrypted")?,
             reviewed_ingest: r.try_get("reviewed_ingest")?,
+            archive_source: r.try_get("archive_source")?,
         })
     })
     .transpose()
@@ -205,6 +210,8 @@ pub async fn import_ocr(
     .await
 }
 
+/// The import in a transaction of its own: a savepoint under the job's transaction, a transaction under
+/// a bare connection (tests, tools). Its locks hold until its writes are done either way.
 async fn import_inner(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -213,8 +220,31 @@ async fn import_inner(
     opts: ImportOptions,
     ocr_in: Option<&OcrPages>,
 ) -> Result<ImportSummary> {
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_locked(&mut tx, blobs, document_id, force, opts, ocr_in).await {
+        Ok(summary) => {
+            tx.commit().await?;
+            Ok(summary)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_locked(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    force: bool,
+    opts: ImportOptions,
+    ocr_in: Option<&OcrPages>,
+) -> Result<ImportSummary> {
     let threshold = opts.threshold.max(MIN_THRESHOLD);
-    let doc = lock_document(&mut *conn, document_id)
+    ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await?;
+    let doc = get_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
     let mut summary = ImportSummary::new(document_id.to_string());
@@ -410,8 +440,8 @@ async fn import_inner(
     let (effective_at, date_check) = effective_at(&ext, &profile);
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
-    // a collection date printed without a time reads as midnight: level 3 cannot tell two draws apart
-    let time_known = ext.cls.collected_at.is_some_and(|t| t.time() != chrono::NaiveTime::MIN);
+    let (effective_precision, timing) = printed_timing(&ext.cls);
+    let time_known = timing == PrintedTiming::Exact;
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 
@@ -435,6 +465,7 @@ async fn import_inner(
             printed_range: Some(row.text("ref_range")).filter(|s| !s.is_empty()),
             printed_flag: Some(row.text("flag")).filter(|s| !s.is_empty()),
             effective_at,
+            effective_precision,
             lang: locale,
             specimen: row.specimen.as_deref(),
             provider: provider.as_deref(),
@@ -562,10 +593,15 @@ async fn import_inner(
             cells: row.cells.as_dict(),
             row_conf,
             observation,
+            effective_precision,
             checks,
         };
-        if doc.reviewed_ingest {
-            let result = submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?;
+        if doc.reviewed_ingest || doc.archive_source {
+            let result = if doc.archive_source {
+                submit_archive_candidate(&mut *conn, run_id, &cand, identity, threshold, provisional, timing).await?
+            } else {
+                submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
+            };
             summary.queued += 1;
             for reason in &result.reasons {
                 bump(&mut summary, reason);
@@ -1156,24 +1192,28 @@ async fn amended_item(
     .validate()?;
     let mut reasons: BTreeSet<String> = failed_reasons(&cand.checks).into_iter().collect();
     reasons.insert("amended_value".into());
+    let mut payload = json!({
+        "observation": serde_json::to_value(&obs)?,
+        "src": serde_json::to_value(&src)?,
+        "checks": serde_json::to_value(&cand.checks)?,
+        "cells": cand.cells,
+        "page_no": cand.page_no,
+        "bbox": cand.bbox,
+        "old_observation_id": old.id.to_string(),
+        "old_printed_value": old.printed_value,
+        "old_document_id": old.document_id.map(|d| d.to_string()),
+        "provisional": provisional,
+    });
+    if let Value::Object(m) = &mut payload {
+        put_precision(m, cand.effective_precision);
+    }
     create_item(
         conn,
         &ReviewItemIn {
             kind: "amended_report".into(),
             household_id: Some(doc.household_id),
             profile_id: doc.profile_id,
-            payload: json!({
-                "observation": serde_json::to_value(&obs)?,
-                "src": serde_json::to_value(&src)?,
-                "checks": serde_json::to_value(&cand.checks)?,
-                "cells": cand.cells,
-                "page_no": cand.page_no,
-                "bbox": cand.bbox,
-                "old_observation_id": old.id.to_string(),
-                "old_printed_value": old.printed_value,
-                "old_document_id": old.document_id.map(|d| d.to_string()),
-                "provisional": provisional,
-            }),
+            payload,
             reasons: reasons.into_iter().collect(),
             document_id: Some(doc.id),
             candidate_row_id: Some(row_id),
@@ -1229,6 +1269,7 @@ pub(crate) async fn accept_amended(
         &CommitOptions {
             status,
             reviewed_by: Some(user_id),
+            effective_precision: payload_precision(p)?,
             ..CommitOptions::new("person")
         },
     )
@@ -1243,28 +1284,14 @@ pub(crate) async fn accept_amended(
     Ok(vec![committed.id])
 }
 
-/// The destination of a document identity approval, shared with its authorization check.
-pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Result<Option<Uuid>> {
-    let edited = edits
-        .and_then(|e| e.get("profile_id"))
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| Error::Invalid("edits.profile_id must be a string".into()))
-        })
-        .transpose()?;
-    Ok(edited
-        .filter(|s| !s.is_empty())
-        .or_else(|| item.payload["suggested_profile_id"].as_str())
-        .and_then(|s| Uuid::parse_str(s).ok()))
-}
+pub use ownhealth_core::review::identity_destination;
 
 /// Accepting the suggestion moves the document to the profile named on its pages and re-imports it.
 pub(crate) async fn accept_identity(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     item: &ReviewItem,
+    locked: Option<&DocumentState>,
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
@@ -1273,7 +1300,15 @@ pub(crate) async fn accept_identity(
     let document_id = item
         .document_id
         .ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
-    assign_document(conn, blobs, document_id, target, user_id, Some(item.id)).await?;
+    let locked = locked.ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
+    // an Apple Health export held for a birth date one day off: kept on its profile, the owner
+    // confirms the two dates they were shown, and its import runs again
+    if ownhealth_ingest_structured::apple_health::holds_birth_date(item) && Some(target) == item.profile_id {
+        use ownhealth_ingest_structured::apple_health::{BirthDates, confirm_birth_date};
+        confirm_birth_date(conn, item, user_id, BirthDates::seen(edits)?).await?;
+        return Ok(Vec::new());
+    }
+    assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id)).await?;
     Ok(Vec::new())
 }
 
@@ -1311,10 +1346,42 @@ pub async fn assign_document(
     user_id: Uuid,
     skip_item: Option<Uuid>,
 ) -> Result<Option<i64>> {
-    // Take the CGM or Garmin export lock before the document row. A caller that locked the row
-    // already holds the export lock, as the assign route does.
-    ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
-    let doc = lock_document(&mut *conn, document_id)
+    // In a transaction of its own: a savepoint under the caller's, a transaction under a bare
+    // connection, so the locks hold until the move's writes are done.
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, document_id, Some(profile_id)).await?;
+    match assign_locked_document(&mut tx, blobs, &locked, document_id, profile_id, user_id, skip_item).await {
+        Ok(moved) => {
+            tx.commit().await?;
+            Ok(moved)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+/// [`assign_document`] for a caller that already locked the move
+/// (`review_locks::lock_document_for_change` or `try_lock_document_change` with `profile_id` as the
+/// destination, or a review decision's move): `locked` is what it holds. The move takes no lock of a
+/// lower step after them; a child that became active since is not in them and stays as it is.
+pub async fn assign_locked_document(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    locked: &DocumentState,
+    document_id: Uuid,
+    profile_id: Uuid,
+    user_id: Uuid,
+    skip_item: Option<Uuid>,
+) -> Result<Option<i64>> {
+    if !locked.is_move_of(document_id, Some(profile_id)) {
+        return Err(Error::Other(anyhow::anyhow!(
+            "the locks passed for moving document {document_id} are not that move's"
+        )));
+    }
+    let doc = get_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
     let target: Option<Uuid> = sqlx::query_scalar("select household_id from profile where id = $1")
@@ -1333,6 +1400,9 @@ pub async fn assign_document(
     if doc.profile_id == Some(profile_id) {
         return Ok(None);
     }
+    // The destination's blob lock, taken with the document's locks before the document row: an
+    // approval of the same bytes holds it while it files them, so it either committed first and this
+    // move sees its document, or waits for this move and finds the moved one.
     let clash: Option<i32> =
         sqlx::query_scalar("select 1 from document where profile_id = $1 and blob_sha256 = $2 and id <> $3")
             .bind(profile_id)
@@ -1369,7 +1439,7 @@ pub async fn assign_document(
         }
     }
     let open: Vec<Uuid> = sqlx::query_scalar(
-        "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2",
+        "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2 order by id",
     )
     .bind(document_id)
     .bind(skip_item)
@@ -1383,14 +1453,15 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
-    retract_document_facts(&mut *conn, document_id, "document moved to another profile").await?;
+    retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", locked).await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
     // the new profile's key must open the files before the re-import reads them
-    ownhealth_core::documents::rekey_document(&mut *conn, blobs, document_id, doc.profile_id, Some(profile_id)).await?;
+    ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))
+        .await?;
     let key = format!("{kind}:{document_id}:{profile_id}");
     // a run of an earlier move to this profile that is still marked running may have read the document
     // before this move (its work commits before it is marked done): one more run is queued after it
@@ -1473,6 +1544,20 @@ fn row_checks(row: &Row, page: &PageModel, uncertain_visibility: bool) -> Vec<Ch
         });
     }
     checks
+}
+
+/// The one rule for how much of a reading's collection time the report states. A collection date
+/// printed without a clock reads as midnight: level 3 cannot tell two draws apart. A printed 00:00 is
+/// a time. A clock in another zone keeps its date only. With no collection date the fallback date
+/// states no timing, and with no date at all the reading is undated: its date would be invented.
+fn printed_timing(cls: &crate::classify::Classification) -> (EffectivePrecision, PrintedTiming) {
+    match (cls.collected_at, cls.collected_clock) {
+        (None, _) if cls.reported_at.is_none() => (EffectivePrecision::Unspecified, PrintedTiming::Undated),
+        (None, _) => (EffectivePrecision::Unspecified, PrintedTiming::Date),
+        (Some(_), PrintedClock::Utc) => (EffectivePrecision::Exact, PrintedTiming::Exact),
+        (Some(_), PrintedClock::OtherZone) => (EffectivePrecision::Date, PrintedTiming::ClockDropped),
+        (Some(_), PrintedClock::None) => (EffectivePrecision::Date, PrintedTiming::Date),
+    }
 }
 
 fn effective_at(ext: &Extraction, profile: &Profile) -> (DateTime<FixedOffset>, Check) {
