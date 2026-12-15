@@ -81,15 +81,15 @@ async fn paperless_webhook(
 
 // ------------------------------------------------------- phone uploads ----
 
-/// A spooled file part, removed from disk when dropped.
-/// A pushed file: a locked file of the store's tmp folder, so the spool sweep leaves it alone while the
-/// push waits, removed from disk when dropped.
+/// A pushed file inside the request's locked [`ownhealth_core::blobs::SpoolDir`]: its own file
+/// descriptor is closed right after writing, while the directory lock keeps the spool sweep away.
 struct Spool {
     filename: String,
-    tmp: ownhealth_core::blobs::TmpFile,
+    path: std::path::PathBuf,
 }
 
 struct Form {
+    dir: ownhealth_core::blobs::SpoolDir,
     profile: Option<String>,
     files: Vec<Spool>,
 }
@@ -98,7 +98,9 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
     let mut form = Multipart::from_request(req, rt)
         .await
         .map_err(|_| bad_body("Send the files as multipart/form-data."))?;
+    let dir = rt.blobs.spool_dir().map_err(Error::from)?;
     let mut out = Form {
+        dir,
         profile: None,
         files: Vec::new(),
     };
@@ -113,15 +115,11 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
                 .filter(|f| !f.is_empty())
                 .unwrap_or("shared")
                 .to_string();
-            let path = rt
-                .blobs
-                .staging_path(&format!("push-{}", ids::token_hex(16)))
+            let (path, mut f) = out
+                .dir
+                .create_async_file(&format!("push-{}-{}", out.files.len(), ids::token_hex(8)))
                 .map_err(Error::from)?;
-            // plaintext until the store takes it: readable by this user only (TmpFile), and owned by the
-            // Spool from its creation, so a failed read still removes it
-            let tmp = ownhealth_core::blobs::TmpFile::create(path).map_err(Error::from)?;
-            let mut f = tokio::fs::File::from_std(tmp.file().try_clone().map_err(Error::from)?);
-            out.files.push(Spool { filename, tmp });
+            out.files.push(Spool { filename, path });
             while let Some(chunk) = field.chunk().await.map_err(|_| bad_body("The form is broken."))? {
                 f.write_all(&chunk).await.map_err(Error::from)?;
             }
@@ -149,28 +147,33 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
     Ok(out)
 }
 
-/// What the spooled files land as, read off the async threads before any connection is held: each
-/// file's sha256, and the export keys of the account exports among them (`arrive::export_of`).
+/// What the spooled files land as, staged off the async threads before any connection or lock is
+/// held: each file's staged copy, its sha256, and the export keys of the account exports among them
+/// (`arrive::export_of`).
 struct Spooled {
+    staged: Vec<ownhealth_core::blobs::Staged>,
     shas: Vec<String>,
     exports: std::collections::BTreeSet<&'static str>,
 }
 
-async fn read_spools(files: &[Spool]) -> R<Spooled> {
+async fn read_spools(rt: &Runtime, profile: Uuid, form: &Form) -> R<Spooled> {
+    let owner = BlobOwner::Profile(profile);
     let mut read = Spooled {
-        shas: Vec::with_capacity(files.len()),
+        staged: Vec::with_capacity(form.files.len()),
+        shas: Vec::with_capacity(form.files.len()),
         exports: std::collections::BTreeSet::new(),
     };
-    for f in files {
-        let (path, name) = (f.tmp.path().to_path_buf(), f.filename.clone());
-        let (sha, export) = tokio::task::spawn_blocking(move || -> ownhealth_core::error::Result<_> {
-            let sha = ownhealth_core::blobs::sha256_file(&path)?;
+    for f in &form.files {
+        let (blobs, dir, path, name) = (rt.blobs.clone(), form.dir.clone(), f.path.clone(), f.filename.clone());
+        let (staged, export) = tokio::task::spawn_blocking(move || -> ownhealth_core::error::Result<_> {
             let export = ownhealth_core::arrive::export_of(&name, std::fs::File::open(&path)?)?;
-            Ok((sha, export))
+            let staged = blobs.stage_in(&dir, owner, std::fs::File::open(&path)?)?;
+            Ok((staged, export))
         })
         .await
         .map_err(|e| Error::Other(e.into()))??;
-        read.shas.push(sha);
+        read.shas.push(staged.sha256().to_string());
+        read.staged.push(staged);
         read.exports.extend(export);
     }
     Ok(read)
@@ -187,28 +190,26 @@ async fn hold(rt: &Runtime, household: Uuid, profile: Uuid, read: &Spooled) -> R
     Ok(ownhealth_core::blobs::hold_request_files(&mut c, household, profile, &shas).await?)
 }
 
-/// Put the spooled files in the blob store under the write claims of `conn`'s transaction, which the
-/// arrivals of the same transaction hold until they commit, each staged from its spool as it lands. The
-/// export keys of the account exports among them come first (`arrive::lock_arrival`): the lock order
-/// puts them before file claims. `hold`, committed before the transaction opened ([`hold`]), keeps the
-/// files until the transaction commits and ends it (`blobs::land_held`); when it does not commit, the
-/// hold removes them at its time. None, with nothing landed, when the hold's time came first: roll back
-/// and hold them again.
+/// Publish the already-staged files in the blob store under the write claims of `conn`'s
+/// transaction, which the arrivals of the same transaction hold until they commit. The export keys
+/// of the account exports among them come first (`arrive::lock_arrival`): the lock order puts them
+/// before file claims. `hold`, committed before the transaction opened ([`hold`]), keeps the files
+/// until the transaction commits and ends it (`blobs::land_staged_held`); when it does not commit,
+/// the hold removes them at its time. None, with nothing landed and `read.staged` intact, when the
+/// hold's time came first: roll back and hold them again.
 async fn store(
-    rt: &Runtime,
     conn: &mut sqlx::PgConnection,
     hold: &ownhealth_core::blobs::Hold,
     profile: Uuid,
     files: &[Spool],
-    read: &Spooled,
+    read: &mut Spooled,
 ) -> R<Option<Vec<StoredFile>>> {
     let owner = BlobOwner::Profile(profile);
     ownhealth_core::arrive::lock_arrival(&mut *conn, profile, read.exports.iter().copied()).await?;
     let pairs: Vec<(BlobOwner, &str)> = read.shas.iter().map(|sha| (owner, sha.as_str())).collect();
     let claim =
         ownhealth_core::blobs::claim_writes(&mut *conn, &pairs, ownhealth_core::blobs::ClaimMode::Write).await?;
-    let sources: Vec<&std::path::Path> = files.iter().map(|f| f.tmp.path()).collect();
-    let Some(landed) = ownhealth_core::blobs::land_held(conn, &rt.blobs, claim, hold, &sources).await? else {
+    let Some(landed) = ownhealth_core::blobs::land_staged_held(conn, claim, hold, &mut read.staged).await? else {
         return Ok(None);
     };
     Ok(Some(
@@ -258,7 +259,7 @@ async fn share_target(State(rt): State<Runtime>, caller: Caller, headers: Header
     // the files land before the transaction that names them commits: when it does not, their hold
     // removes them (`store`)
     let filed = async {
-        let read = read_spools(&form.files).await?;
+        let mut read = read_spools(&rt, profile_id, &form).await?;
         for _ in 0..HOLD_TRIES {
             let held = hold(&rt, household, profile_id, &read).await?;
             let mut tx = rt.pool.begin().await?;
@@ -270,7 +271,7 @@ async fn share_target(State(rt): State<Runtime>, caller: Caller, headers: Header
                     "The profile changed during the upload. Share the files again.",
                 )));
             }
-            let Some(stored) = store(&rt, &mut tx, &held, profile_id, &form.files, &read).await? else {
+            let Some(stored) = store(&mut tx, &held, profile_id, &form.files, &mut read).await? else {
                 continue;
             };
             let arrived = share::ingest_files(
@@ -316,11 +317,11 @@ async fn shortcut_push(rt: &Runtime, source: &Source, req: Request) -> R<(RunOut
     // the files land before the transaction that names them commits: when it does not, their hold
     // removes them (`store`); the hold commits before that transaction opens ([`hold`])
     let filed = async {
-        let read = read_spools(&form.files).await?;
+        let mut read = read_spools(rt, profile_id, &form).await?;
         for _ in 0..HOLD_TRIES {
             let held = hold(rt, source.household_id, profile_id, &read).await?;
             let mut tx = rt.pool.begin().await?;
-            let Some(stored) = store(rt, &mut tx, &held, profile_id, &form.files, &read).await? else {
+            let Some(stored) = store(&mut tx, &held, profile_id, &form.files, &mut read).await? else {
                 continue;
             };
             let arrived = share::ingest_files(

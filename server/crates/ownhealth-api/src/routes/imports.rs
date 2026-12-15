@@ -80,11 +80,12 @@ async fn transfer_review(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(response)))
 }
 
-/// A spooled upload part: a locked file of the store's tmp folder, so the spool sweep leaves it alone
-/// while the upload waits, removed from disk when dropped.
+/// A spooled upload part inside the request's locked [`ownhealth_core::blobs::SpoolDir`]: its own
+/// file descriptor is closed right after writing, so even a 1,000-part batch uses O(1) descriptors
+/// while staying protected from the spool sweep until the request finishes.
 struct Spool {
     filename: String,
-    tmp: ownhealth_core::blobs::TmpFile,
+    path: std::path::PathBuf,
 }
 
 /// The profile the caller named resolved to another one between the files' hold and their filing.
@@ -130,9 +131,11 @@ async fn read_capped(field: &mut axum::extract::multipart::Field<'_>) -> R<Vec<u
     Ok(buf)
 }
 
-async fn spool(field: &mut axum::extract::multipart::Field<'_>, tmp: &ownhealth_core::blobs::TmpFile) -> R<()> {
-    // the upload is plaintext until the store takes it: readable by this user only (TmpFile)
-    let mut out = tokio::fs::File::from_std(tmp.file().try_clone().map_err(Error::from)?);
+async fn spool(
+    field: &mut axum::extract::multipart::Field<'_>,
+    mut out: tokio::fs::File,
+) -> R<()> {
+    // the upload is plaintext until the store takes it: readable by this user only (SpoolDir)
     while let Some(chunk) = field.chunk().await.map_err(|_| bad_body())? {
         out.write_all(&chunk).await.map_err(Error::from)?;
     }
@@ -146,6 +149,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let mut timezone: Option<String> = None;
     let mut archive = false;
     let mut reread = false;
+    let spool_dir = rt.blobs.spool_dir().map_err(Error::from)?;
     let mut files: Vec<Spool> = Vec::new();
     // a body that is not multipart has neither field, which FastAPI reports as two missing fields
     if let Ok(mut form) = Multipart::from_request(req, &rt).await {
@@ -182,14 +186,11 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                         .filter(|f| !f.is_empty())
                         .unwrap_or("upload")
                         .to_string();
-                    let path = rt
-                        .blobs
-                        .staging_path(&format!("upload-{}", ids::token_hex(16)))
+                    let (path, out) = spool_dir
+                        .create_async_file(&format!("part-{file_parts}-{}", ids::token_hex(8)))
                         .map_err(Error::from)?;
-                    // the Spool owns the file from its creation, so a failed read still removes it
-                    let tmp = ownhealth_core::blobs::TmpFile::create(path).map_err(Error::from)?;
-                    spool(&mut field, &tmp).await?;
-                    files.push(Spool { filename, tmp });
+                    spool(&mut field, out).await?;
+                    files.push(Spool { filename, path });
                 }
                 _ if !is_file => {
                     read_capped(&mut field).await?;
@@ -228,7 +229,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     };
     // The format checks dispatch applies run on the spool first, so a refused file never publishes a blob.
     for file in &files {
-        let (filename, path) = (file.filename.clone(), file.tmp.path().to_path_buf());
+        let (filename, path) = (file.filename.clone(), file.path.clone());
         let result = tokio::task::spawn_blocking(move || {
             ownhealth_core::documents::check_upload_spool(&filename, &path, archive)
         })
@@ -245,7 +246,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     // land.
     let mut kinds = Vec::with_capacity(files.len());
     for f in &files {
-        match ownhealth_core::documents::classify_spooled(&f.filename, f.tmp.path(), archive).await {
+        match ownhealth_core::documents::classify_spooled(&f.filename, &f.path, archive).await {
             Ok(kind) => kinds.push(kind),
             Err(Error::Upload(m)) => {
                 return Err(Fail::Api(ApiError::new(
@@ -267,42 +268,44 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             m,
         )));
     }
-    // Each attempt is a transaction of its own. It stages the files, then takes the upload's plan
-    // (`lock_upload_profiles`): the owner and the profiles of the studies it may restore, then the owner's
-    // copies of the files exclusively, which are the write claim the files land under, then its
-    // documents. A file claim comes after every profile in the lock order, so the claim is never taken
-    // before the plan. A removal queued for the same bytes before (a duplicate arrival's) waits for this
-    // upload, then sees its rows. An attempt whose studies moved to a profile it did not lock rolls back
-    // whole, claim and files' rows with it, and the next one lands the files again.
-    //
-    // The files land before the transaction that names them commits, under a hold committed before that
-    // transaction opens (`blobs::hold_request_files`), on a connection of its own, so the request holds one
-    // connection at a time. The transaction ends the hold (`blobs::land_held`). When it does not commit (a
-    // file of the upload refused, the linked studies changing on every attempt, a failed commit, a caller
-    // gone while the files land), the hold stays and removes them at its time, keeping a copy another row
-    // holds by then. Each file is staged from its spool as it lands, so the batch keeps no second open
-    // file per part.
-    let mut hashes = Vec::with_capacity(files.len());
-    for f in &files {
-        let path = f.tmp.path().to_path_buf();
-        hashes.push(
-            tokio::task::spawn_blocking(move || ownhealth_core::blobs::sha256_file(&path))
-                .await
-                .map_err(|e| Error::Other(e.into()))?
-                .map_err(Error::from)?,
-        );
-    }
-    let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    // Stage every file into the request's locked SpoolDir BEFORE acquiring any filing locks (and off
+    // the async worker): copy, encryption, hashing and fsync all happen here with O(1) open file
+    // descriptors. Inside the filing transaction, `land_staged_held` only checks the hold and
+    // publishes each already-staged file under its write claim.
+    let stage_all = |blobs: &ownhealth_core::blobs::BlobStore,
+                     dir: &ownhealth_core::blobs::SpoolDir,
+                     files: &[Spool]| {
+        let (blobs, dir) = (blobs.clone(), dir.clone());
+        let paths: Vec<std::path::PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+        let owner = ownhealth_core::blobs::BlobOwner::Profile(owner_profile);
+        async move {
+            tokio::task::spawn_blocking(move || -> Result<Vec<ownhealth_core::blobs::Staged>, Error> {
+                let mut out = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let f = std::fs::File::open(&path).map_err(ownhealth_core::blobs::BlobError::from)?;
+                    out.push(blobs.stage_in(&dir, owner, f)?);
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| Error::Other(e.into()))?
+        }
+    };
+    let mut staged = stage_all(&rt.blobs, &spool_dir, &files).await?;
+    let hashes: Vec<String> = staged.iter().map(|s| s.sha256().to_string()).collect();
+    let hash_refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
     async {
-        let sources: Vec<&std::path::Path> = files.iter().map(|f| f.tmp.path()).collect();
         let mut hold: Option<ownhealth_core::blobs::Hold> = None;
         let mut done = None;
         for _ in 0..MAX_REASSIGN_RETRIES {
+            if staged.is_empty() {
+                staged = stage_all(&rt.blobs, &spool_dir, &files).await?;
+            }
             let held = match hold.take() {
                 Some(h) => h,
                 None => {
                     let mut c = rt.pool.acquire().await?;
-                    ownhealth_core::blobs::hold_request_files(&mut c, household, owner_profile, &hashes).await?
+                    ownhealth_core::blobs::hold_request_files(&mut c, household, owner_profile, &hash_refs).await?
                 }
             };
             let mut tx = rt.pool.begin().await?;
@@ -327,9 +330,9 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                 // before any later lock of the order, as archive review takes it.
                 ownhealth_core::archive::lock_profile(&mut tx, permission.profile.id).await?;
             }
-            let (locked, claim) = lock_upload_profiles(&mut tx, perm.profile.id, &hashes).await?;
-            // None: the hold's time came first; this attempt rolls back and the next holds the files again
-            let Some(landed) = ownhealth_core::blobs::land_held(&mut tx, &rt.blobs, claim, &held, &sources).await?
+            let (locked, claim) = lock_upload_profiles(&mut tx, perm.profile.id, &hash_refs).await?;
+            // None: the hold's time came first; `staged` stays intact for the next try with a fresh hold
+            let Some(landed) = ownhealth_core::blobs::land_staged_held(&mut tx, claim, &held, &mut staged).await?
             else {
                 continue;
             };

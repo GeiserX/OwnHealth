@@ -349,6 +349,38 @@ pub fn plain_hashed_on(sha256: &str) -> Vec<String> {
 /// Remove a temporary file only while holding its exclusive lock, verifying after locking that the path
 /// still refers to the same inode and remains older than `older_than`. A file another handle holds locked
 /// stays.
+fn remove_dir_if_unlocked(dir: &Path, older_than: std::time::Duration) -> io::Result<bool> {
+    let lock_path = dir.join(".lock");
+    let _lock = match File::open(&lock_path) {
+        Ok(f) => match f.try_lock() {
+            Ok(()) => Some(f),
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let now = std::time::SystemTime::now();
+    let still_old = meta
+        .modified()
+        .ok()
+        .and_then(|m| now.duration_since(m).ok())
+        .is_some_and(|a| a > older_than);
+    if !still_old {
+        return Ok(false);
+    }
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn remove_if_unlocked(path: &Path, older_than: std::time::Duration) -> io::Result<bool> {
     let file = match File::open(path) {
         Ok(f) => f,
@@ -1657,6 +1689,128 @@ impl TmpFile {
     }
 }
 
+/// A request-owned directory under the store's `tmp/` folder, protected from [`BlobStore::sweep_tmp`]
+/// by one locked `.lock` file. Files written inside it close their descriptors right away, so a large
+/// batch (up to 1,000 parts) holds O(1) open descriptors while staying protected from the sweep.
+/// Dropping the last clone removes the directory while the lock is still held.
+#[derive(Clone, Debug)]
+pub struct SpoolDir(Arc<SpoolDirInner>);
+
+#[derive(Debug)]
+struct SpoolDirInner {
+    path: PathBuf,
+    // kept open and exclusively locked until Drop finishes removing `path`
+    _lock: File,
+}
+
+impl Drop for SpoolDirInner {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl SpoolDir {
+    /// A new private, sweep-protected directory under `tmp_root`.
+    fn create(tmp_root: &Path) -> io::Result<SpoolDir> {
+        fs::create_dir_all(tmp_root)?;
+        let token = tmp_name();
+        let init = tmp_root.join(format!(".init-dir-{token}"));
+        let final_path = tmp_root.join(format!("batch-{token}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&init)?;
+        let lock = match create_private(&init.join(".lock")).and_then(|f| {
+            f.lock()?;
+            Ok(f)
+        }) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&init);
+                return Err(e);
+            }
+        };
+        if let Err(e) = fs::rename(&init, &final_path) {
+            drop(lock);
+            let _ = fs::remove_dir_all(&init);
+            return Err(e);
+        }
+        Ok(SpoolDir(Arc::new(SpoolDirInner {
+            path: final_path,
+            _lock: lock,
+        })))
+    }
+
+    /// The directory path on disk.
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// A validated child path inside this directory (single normal component, never `.lock`).
+    pub fn file_path(&self, name: &str) -> io::Result<PathBuf> {
+        let p = Path::new(name);
+        let mut comps = p.components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) if name != ".lock" => Ok(self.0.path.join(name)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid spool file name")),
+        }
+    }
+
+    /// Create a new private file inside this directory. Drop the returned handle once written to
+    /// release its descriptor while keeping the file protected by this directory's lock.
+    pub fn create_file(&self, name: &str) -> io::Result<(PathBuf, File)> {
+        let path = self.file_path(name)?;
+        let file = create_private(&path)?;
+        Ok((path, file))
+    }
+
+    /// Async version of [`SpoolDir::create_file`].
+    pub fn create_async_file(&self, name: &str) -> io::Result<(PathBuf, tokio::fs::File)> {
+        let (path, file) = self.create_file(name)?;
+        Ok((path, tokio::fs::File::from_std(file)))
+    }
+}
+
+#[derive(Debug)]
+enum StagedTmp {
+    File(TmpFile),
+    InDir { path: tempfile::TempPath, _dir: SpoolDir },
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+enum StagedGuard {
+    File(File),
+    Dir(SpoolDir),
+}
+
+impl StagedTmp {
+    fn path(&self) -> &Path {
+        match self {
+            StagedTmp::File(t) => t.path(),
+            StagedTmp::InDir { path, .. } => path,
+        }
+    }
+
+    #[cfg(test)]
+    fn file(&self) -> &File {
+        match self {
+            StagedTmp::File(t) => t.file(),
+            StagedTmp::InDir { .. } => panic!("InDir has no open file handle"),
+        }
+    }
+
+    fn into_parts(self) -> (tempfile::TempPath, StagedGuard) {
+        match self {
+            StagedTmp::File(TmpFile { path, file }) => (path, StagedGuard::File(file)),
+            StagedTmp::InDir { path, _dir } => (path, StagedGuard::Dir(_dir)),
+        }
+    }
+}
+
 /// Bytes in the store's tmp folder, hashed and not yet in place ([`BlobStore::stage`]). Dropped without
 /// [`Staged::land`], the tmp file goes; while it lives, its lock keeps the spool sweep away from it.
 #[must_use = "staged bytes land only through Staged::land"]
@@ -1664,7 +1818,7 @@ impl TmpFile {
 pub struct Staged {
     store: BlobStore,
     owner: BlobOwner,
-    tmp: TmpFile,
+    tmp: StagedTmp,
     target: PathBuf,
     sha: String,
     size: u64,
@@ -1910,13 +2064,10 @@ impl BlobStore {
     /// file already holds the name and is kept. A provisional file is announced by its marker
     /// before it can appear, and only a reviewed approval holding the profile's blob lock publishes
     /// one.
-    fn land_at(&self, tmp: TmpFile, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+    fn land_at(&self, tmp: StagedTmp, target: &Path, provisional: bool) -> Result<bool, BlobError> {
         // The tmp file is this call's from here on: any failure below removes it, and its lock holds
         // until the function returns, past the publication.
-        let TmpFile {
-            path: mut tmp,
-            file: _held,
-        } = tmp;
+        let (mut tmp, _held) = tmp.into_parts();
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -2054,7 +2205,7 @@ impl BlobStore {
             file: File::open(tmp)?,
             path: tempfile::TempPath::try_from_path(tmp)?,
         };
-        if !self.land_at(tmp, &target, true)? {
+        if !self.land_at(StagedTmp::File(tmp), &target, true)? {
             // A duplicate already owns this address. Check its binding before using it.
             SealedReader::open(File::open(target)?, dek, slot.id(), sha)?;
         }
@@ -2140,10 +2291,15 @@ impl BlobStore {
         reader: impl Read,
         expect: Option<&str>,
     ) -> Result<(String, u64), BlobError> {
-        let staged = self.stage_expecting(owner, reader, expect)?;
+        let staged = self.stage_expecting(owner, reader, expect, None)?;
         let out = (staged.sha.clone(), staged.size);
         staged.land(claim)?;
         Ok(out)
+    }
+
+    /// A request-owned, sweep-protected directory under `root/tmp` ([`SpoolDir`]).
+    pub fn spool_dir(&self) -> io::Result<SpoolDir> {
+        SpoolDir::create(&self.root.join("tmp"))
     }
 
     /// Write `owner`'s bytes into the tmp folder and hash them, without putting them in place:
@@ -2151,7 +2307,13 @@ impl BlobStore {
     /// ([`store_claimed`]), so no removal can run between the file landing (or being found) and the
     /// rows committing.
     pub fn stage(&self, owner: BlobOwner, reader: impl Read) -> Result<Staged, BlobError> {
-        self.stage_expecting(owner, reader, None)
+        self.stage_expecting(owner, reader, None, None)
+    }
+
+    /// Like [`BlobStore::stage`], but writes into `dir` and closes the file descriptor after
+    /// `sync_all()` so large batches hold O(1) open descriptors while staying sweep-protected.
+    pub fn stage_in(&self, dir: &SpoolDir, owner: BlobOwner, reader: impl Read) -> Result<Staged, BlobError> {
+        self.stage_expecting(owner, reader, None, Some(dir))
     }
 
     fn stage_expecting(
@@ -2159,6 +2321,7 @@ impl BlobStore {
         owner: BlobOwner,
         mut reader: impl Read,
         expect: Option<&str>,
+        dir: Option<&SpoolDir>,
     ) -> Result<Staged, BlobError> {
         let mismatch = |h: &str| {
             expect.is_some_and(|e| e != h).then(|| {
@@ -2169,29 +2332,52 @@ impl BlobStore {
             })
         };
         let sealing = self.sealing(owner)?;
-        let tmp = TmpFile::create(self.root.join("tmp").join(tmp_name()))?;
+        let (staged_tmp, mut out) = if let Some(dir) = dir {
+            let (path, file) = dir.create_file(&format!("staged-{}", tmp_name()))?;
+            let temp_path = match tempfile::TempPath::try_from_path(&path) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = fs::remove_file(&path);
+                    return Err(e.into());
+                }
+            };
+            (
+                StagedTmp::InDir {
+                    path: temp_path,
+                    _dir: dir.clone(),
+                },
+                Some(file),
+            )
+        } else {
+            let tmp = TmpFile::create(self.root.join("tmp").join(tmp_name()))?;
+            (StagedTmp::File(tmp), None)
+        };
         let result = (|| -> Result<(String, u64, PathBuf), BlobError> {
-            let mut out = tmp.file();
+            let mut out_ref: &File = match (&staged_tmp, &out) {
+                (StagedTmp::File(t), None) => t.file(),
+                (_, Some(f)) => f,
+                _ => unreachable!(),
+            };
             let mut buf = vec![0u8; CHUNK];
             let (h, size, target) = if let Some((slot, dek)) = &sealing {
                 let mut s = Sealing::new(dek, slot.id());
-                out.write_all(&[0u8; HEADER])?;
+                out_ref.write_all(&[0u8; HEADER])?;
                 loop {
                     let n = reader.read(&mut buf)?;
                     if n == 0 {
                         break;
                     }
-                    out.write_all(&s.feed(&buf[..n])?)?;
+                    out_ref.write_all(&s.feed(&buf[..n])?)?;
                 }
                 let (last, header, sha, size) = s.finish()?;
                 if let Some(e) = mismatch(&hex::encode(sha)) {
                     return Err(e);
                 }
-                out.write_all(&last)?;
-                out.seek(SeekFrom::Start(0))?;
-                out.write_all(&header)?;
-                out.flush()?;
-                out.sync_all()?;
+                out_ref.write_all(&last)?;
+                out_ref.seek(SeekFrom::Start(0))?;
+                out_ref.write_all(&header)?;
+                out_ref.flush()?;
+                out_ref.sync_all()?;
                 (hex::encode(sha), size, self.sealed_path(*slot, &dek.address(&sha)))
             } else {
                 let mut digest = Sha256::new();
@@ -2202,11 +2388,11 @@ impl BlobStore {
                         break;
                     }
                     digest.update(&buf[..n]);
-                    out.write_all(&buf[..n])?;
+                    out_ref.write_all(&buf[..n])?;
                     size += n as u64;
                 }
-                out.flush()?;
-                out.sync_all()?;
+                out_ref.flush()?;
+                out_ref.sync_all()?;
                 let h = hex::encode(digest.finalize());
                 if let Some(e) = mismatch(&h) {
                     return Err(e);
@@ -2216,12 +2402,14 @@ impl BlobStore {
             };
             Ok((h, size, target))
         })();
+        // Close the InDir file handle immediately after sync_all so it holds 0 extra descriptors.
+        drop(out.take());
         // on an error the tmp file drops here, and goes
         let (sha, size, target) = result?;
         Ok(Staged {
             store: self.clone(),
             owner,
-            tmp,
+            tmp: staged_tmp,
             target,
             sha,
             size,
@@ -2296,7 +2484,7 @@ impl BlobStore {
         Ok(Staged {
             store: self.clone(),
             owner,
-            tmp,
+            tmp: StagedTmp::File(tmp),
             target,
             sha,
             size,
@@ -2790,19 +2978,25 @@ impl BlobStore {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let spool = ["upload-", "push-", "copy-", "brands-", ".init-"]
-                .iter()
-                .any(|p| name.starts_with(p));
-            let ours = spool || (name.len() == 32 && name.bytes().all(|c| c.is_ascii_hexdigit()));
-            if !ours {
-                continue;
-            }
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            if !meta.is_file() {
+            if meta.is_dir() {
+                if name.starts_with("batch-") || name.starts_with(".init-dir-") {
+                    let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok());
+                    if age.is_some_and(|a| a > older_than) && remove_dir_if_unlocked(&entry.path(), older_than)? {
+                        removed += 1;
+                    }
+                }
+                continue;
+            }
+            let spool = ["upload-", "push-", "copy-", "brands-", ".init-"]
+                .iter()
+                .any(|p| name.starts_with(p));
+            let ours = spool || (name.len() == 32 && name.bytes().all(|c| c.is_ascii_hexdigit()));
+            if !ours || !meta.is_file() {
                 continue;
             }
             let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok());
@@ -3646,6 +3840,40 @@ mod tests {
         drop(file);
         assert_eq!(store.sweep_tmp(hour)?, 1);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn spool_dir_is_sweep_protected_while_live_and_swept_when_abandoned() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = BlobStore::new(dir.path())?;
+        let spool = store.spool_dir()?;
+        let (part, mut f) = spool.create_file("part-1.pdf")?;
+        f.write_all(b"%PDF-1.4 synthetic spool dir part")?;
+        drop(f);
+        let staged = store.stage_in(&spool, BlobOwner::Reference, File::open(&part)?)?;
+        let staged_path = staged.tmp.path().to_path_buf();
+        assert!(part.exists() && staged_path.exists());
+        let hour = std::time::Duration::from_secs(3600);
+        // Age the spool directory past one hour: while SpoolDir lives, sweep_tmp leaves it alone.
+        let old = std::time::SystemTime::now() - 2 * hour;
+        File::open(spool.path())?.set_modified(old)?;
+        assert_eq!(store.sweep_tmp(hour)?, 0, "live SpoolDir must not be swept");
+        assert!(part.exists() && staged_path.exists());
+        staged.land(&Claim::unclaimed("test"))?;
+        assert!(store.exists(BlobOwner::Reference, &sha256_of(b"%PDF-1.4 synthetic spool dir part")));
+        // Dropping SpoolDir cleans up the directory immediately.
+        let live_path = spool.path().to_path_buf();
+        drop(spool);
+        assert!(!live_path.exists());
+        // An abandoned (unlocked) batch-* directory older than an hour IS swept.
+        let abandoned = dir.path().join("tmp").join("batch-abandoned");
+        fs::create_dir_all(&abandoned)?;
+        create_private(&abandoned.join(".lock"))?;
+        create_private(&abandoned.join("leftover"))?;
+        File::open(&abandoned)?.set_modified(old)?;
+        assert_eq!(store.sweep_tmp(hour)?, 1, "abandoned SpoolDir must be swept");
+        assert!(!abandoned.exists());
         Ok(())
     }
 
