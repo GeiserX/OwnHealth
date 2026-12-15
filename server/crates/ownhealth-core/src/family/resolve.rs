@@ -123,6 +123,9 @@ pub enum Unit {
     DeathPlace,
     Notes,
     Sensitivity,
+    /// Generic restriction without a clinical sensitivity category; carries `sensitive = true`
+    /// without altering any displayed fact unit.
+    Restricted,
     /// `system|code` for a coded condition, `text:<normalised text>` otherwise.
     Condition(String),
 }
@@ -149,6 +152,7 @@ impl fmt::Display for Unit {
             Unit::DeathPlace => "death_place",
             Unit::Notes => "notes",
             Unit::Sensitivity => "sensitivity",
+            Unit::Restricted => "restricted",
             Unit::Condition(slot) => return write!(f, "condition:{slot}"),
         };
         f.write_str(s)
@@ -159,6 +163,9 @@ impl FromStr for Unit {
     type Err = String;
 
     fn from_str(s: &str) -> std::result::Result<Unit, String> {
+        if s == "restricted" {
+            return Ok(Unit::Restricted);
+        }
         if let Some(slot) = s.strip_prefix("condition:")
             && !slot.is_empty()
         {
@@ -661,6 +668,7 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
         units.extend(c.facts.keys().cloned());
     }
     units.remove(&Unit::Sensitivity);
+    units.remove(&Unit::Restricted);
 
     let mut decided: BTreeMap<Unit, Decided> = BTreeMap::new();
     let mut conflicts = Vec::new();

@@ -2916,6 +2916,7 @@ export const ca: Table = {
 	i2_fs_f_death_place: "Lloc de defunció",
 	i2_fs_f_notes: "Notes",
 	i2_fs_f_sensitivity: "Sensibilitat",
+	i2_fs_f_restricted: "Restringit",
 	i2_fs_f_condition: "Malaltia",
 	gd_title: "Importar un arbre genealògic",
 	gd_r: "GEDCOM 5.5.1 o 7",

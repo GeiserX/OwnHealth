@@ -1906,11 +1906,14 @@ impl BlobStore {
         Ok(match settings.secrets_key {
             Some(_) => {
                 let kek = Kek::from_settings(settings)?;
-                crate::family::intake::install_version_secret(&kek);
-                BlobStore::with_keys(
+                let store = BlobStore::with_keys(
                     settings.blobs_path(),
                     Arc::new(Keyring::new(kek, settings.sqlx_url()).with_keyring_file(crate::keyfile::path(settings))),
-                )?
+                )?;
+                if let Some(kek) = store.kek() {
+                    crate::family::intake::install_version_secret(kek);
+                }
+                store
             }
             None => BlobStore::new(settings.blobs_path())?,
         })

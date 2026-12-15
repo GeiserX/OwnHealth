@@ -332,13 +332,14 @@ async fn create_record(
         .map(|(unit, value)| (unit, Op::Set(value)))
         .collect();
     if restricted && ops.is_empty() {
-        ops.push((Unit::Notes, Op::Clear));
+        ops.push((Unit::Restricted, Op::Set(serde_json::Value::Bool(true))));
     }
     shared::author(
         &mut tx,
         id,
         &shared::ChangeSet {
             actor,
+            src_id: Some(&src_id),
             reason: Some("created"),
             sensitive: restricted,
             ..shared::ChangeSet::default()
@@ -429,7 +430,7 @@ pub async fn correct_from(
     let restricted = input.restricted || input.fhir.as_ref().is_some_and(super::restricted);
     let mut ops = shared::diff(&now.facts, &resolve::units_of(&input))?;
     if restricted && !now.sensitive && ops.is_empty() {
-        ops.push((Unit::Notes, Op::Clear));
+        ops.push((Unit::Restricted, Op::Set(serde_json::Value::Bool(true))));
     }
     let authored = if ops.is_empty() {
         None

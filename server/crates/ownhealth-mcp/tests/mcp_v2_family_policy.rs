@@ -2042,17 +2042,34 @@ async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() ->
     let w = world().await?;
     let sam = w.pid("sam");
     let alex = w.pid("alex");
-    let actor = w.user("sam");
-    let mut input = MemberIn::new(sam, "MGRMTH");
+    let alex_user = w.user("alex");
+    let sam_user = w.user("sam");
+    let mut input = MemberIn::new(alex, "MGRMTH");
     input.deceased = true;
     input.conditions.push(FamilyCondition {
         kind: "cancer_ovary".into(),
         ..FamilyCondition::default()
     });
     let mut conn = w.db.pool.acquire().await?;
-    let created = family::ancestors::create(&mut conn, &input, &manual_src(sam), "person", Some(actor)).await?;
-    let relative = family::get(&mut conn, created.id).await?.context("Sam's relative")?;
-    family::ancestors::link_descendant(&mut conn, &relative, alex, "MGRMTH", false, actor, &manual_src(alex)).await?;
+    let created = family::ancestors::create(&mut conn, &input, &manual_src(alex), "person", Some(alex_user)).await?;
+    let alex_relative = family::get(&mut conn, created.id).await?.context("Alex's relative")?;
+    let ancestor = alex_relative.ancestor_id.context("shared ancestor")?;
+    family::ancestors::link_descendant(
+        &mut conn,
+        &alex_relative,
+        sam,
+        "MGRMTH",
+        false,
+        alex_user,
+        &manual_src(sam),
+    )
+    .await?;
+    family::ancestors::set_editor(&mut conn, ancestor, alex_user, sam, true).await?;
+    let sam_relative = family::list(&mut conn, sam, true)
+        .await?
+        .into_iter()
+        .find(|m| m.ancestor_id == Some(ancestor))
+        .context("Sam's relative")?;
     let token = w
         .token(Tok {
             scopes: scopes(&["read:records"]),
@@ -2072,8 +2089,11 @@ async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() ->
         "{before}"
     );
 
-    input.notes = Some("Synthetic note correction.".into());
-    let change_set = family::ancestors::correct(&mut conn, &relative, &input, actor).await?;
+    let mut sam_edit = MemberIn::new(sam, "MGRMTH");
+    sam_edit.deceased = true;
+    sam_edit.conditions = input.conditions.clone();
+    sam_edit.notes = Some("Synthetic note correction.".into());
+    let change_set = family::ancestors::correct(&mut conn, &sam_relative, &sam_edit, sam_user).await?;
     let restricted_src: String =
         sqlx::query_scalar("select distinct src_id from family_authored_change where change_set = $1")
             .bind(change_set)

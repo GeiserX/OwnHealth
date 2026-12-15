@@ -532,12 +532,16 @@ fn citation_of(profile: Uuid, resolved: &Resolved, loaded: &Loaded) -> RevisionC
         return RevisionCitation::LinkSource;
     }
     let mut available: BTreeSet<String> = BTreeSet::new();
+    let mut creation_sources: BTreeSet<String> = BTreeSet::new();
     let mut link_source = false;
     for prov in resolved.provenance.values() {
         match prov {
             resolve::Provenance::Authored { seq } => match loaded.attribution.get(seq) {
                 Some(a) => match (&a.src_id, a.src_profile, a.creation) {
-                    (Some(src), Some(p), _) if p == profile => {
+                    (Some(src), Some(p), true) if p == profile => {
+                        creation_sources.insert(src.clone());
+                    }
+                    (Some(src), Some(p), false) if p == profile => {
                         available.insert(src.clone());
                     }
                     (None, _, true) => link_source = true,
@@ -561,10 +565,17 @@ fn citation_of(profile: Uuid, resolved: &Resolved, loaded: &Loaded) -> RevisionC
         }
     }
     let mut iter = available.into_iter();
-    match (iter.next(), iter.next(), link_source) {
-        (Some(src), None, _) => RevisionCitation::Available(src),
-        (None, None, true) => RevisionCitation::LinkSource,
-        _ => RevisionCitation::Restricted,
+    match (iter.next(), iter.next()) {
+        (Some(src), None) => RevisionCitation::Available(src),
+        (Some(_), Some(_)) => RevisionCitation::Restricted,
+        (None, _) => {
+            let mut c_iter = creation_sources.into_iter();
+            match (c_iter.next(), c_iter.next(), link_source) {
+                (Some(src), None, _) => RevisionCitation::Available(src),
+                (None, None, true) => RevisionCitation::LinkSource,
+                _ => RevisionCitation::Restricted,
+            }
+        }
     }
 }
 
@@ -640,6 +651,7 @@ pub async fn link_visible_at(conn: &mut PgConnection, member: Uuid, h: History) 
         "select exists (
              select 1 from family_member m join profile p on p.id = m.profile_id
              where m.id = $1 and m.ancestor_id is not null and m.linked_in <= $2
+               and (m.unlinked_in is null or $2 < m.unlinked_in)
                and ((m.link_kind = 'manual' and m.manual_in <= $2)
                     or exists (select 1 from family_eligible_publication_at(p.household_id, $2) e
                                where e.profile_id = m.profile_id and e.ancestor_id = m.ancestor_id)))",

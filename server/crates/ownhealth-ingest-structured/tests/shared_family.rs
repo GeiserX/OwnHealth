@@ -846,20 +846,30 @@ async fn try_accept(conn: &mut PgConnection, item: Uuid, user: Uuid, edits: Valu
     Ok(out.err())
 }
 
-/// Move `doc` to `to` the way a SMART Health Card moves: no re-import, its observations route again.
+/// Move `doc` to `to` the way a SMART Health Card moves: capture pending family items, dismiss
+/// open items on the source profile, close the old placement, and reroute with the captured state.
 async fn move_file(conn: &mut PgConnection, doc: Uuid, to: Uuid) -> R {
     let household: Uuid = sqlx::query_scalar("select household_id from document where id = $1")
         .bind(doc)
         .fetch_one(&mut *conn)
         .await?;
     shared::lock_history(&mut *conn, household).await?;
+    let pending = intake::pending_before_move(&mut *conn, doc, None).await?;
+    sqlx::query(
+        "update review_item set status = 'dismissed', decided_at = now(),
+         decision_reason = 'document moved to another profile'
+         where document_id = $1 and status = 'open'",
+    )
+    .bind(doc)
+    .execute(&mut *conn)
+    .await?;
     intake::close(&mut *conn, doc, "moved").await?;
     sqlx::query("update document set profile_id = $1 where id = $2")
         .bind(to)
         .bind(doc)
         .execute(&mut *conn)
         .await?;
-    intake::reroute_document(&mut *conn, doc, to).await?;
+    intake::reroute_document_with(&mut *conn, doc, to, &pending).await?;
     Ok(())
 }
 
@@ -4016,6 +4026,11 @@ async fn a_moved_card_preserves_failed_import_checks() -> R {
         shared_rows(&mut c, lucia).await?.is_empty(),
         "moved card with failed check must not auto-publish on destination"
     );
+    let old_status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(item_on_sam.id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(old_status, "dismissed", "old pending item must be closed on move");
     let items_on_lucia: Vec<_> = open_items(&mut c, doc)
         .await?
         .into_iter()
@@ -4077,5 +4092,328 @@ async fn an_adoption_reconciles_conflict_items() -> R {
         "adoption introducing a conflicting death year must open a family_conflict review item"
     );
     let _ = lucia;
+    Ok(())
+}
+
+/// Adding a generic restriction (`restricted: true`) to a shared relative without changing its
+/// note must preserve the note while hiding the relative from readers without sensitive access;
+/// explicitly clearing the note still clears it.
+#[tokio::test]
+async fn adding_restriction_without_changing_note_preserves_note_and_hides_relative() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = own_family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    let mut initial = family::MemberIn::new(alex, "GGRFTH");
+    initial.display_name = Some("Tomás Rivera".into());
+    initial.deceased = true;
+    initial.notes = Some("Keep this family note".into());
+    let created = ancestors::create(
+        &mut tx,
+        &initial,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(user))),
+        "person",
+        Some(user),
+    )
+    .await?;
+    assert_eq!(family::list(&mut tx, alex, false).await?.len(), 1);
+    let current = family::get(&mut tx, created.id).await?.expect("created");
+    assert_eq!(current.notes.as_deref(), Some("Keep this family note"));
+
+    let mut restrict_only = initial.clone();
+    restrict_only.restricted = true;
+    let changed = ancestors::correct(&mut tx, &current, &restrict_only, user).await?;
+    assert!(
+        changed.is_some(),
+        "restriction-only correction must write an authored change"
+    );
+
+    assert!(
+        family::list(&mut tx, alex, false).await?.is_empty(),
+        "restricted shared relative must be hidden without sensitive access"
+    );
+    let after = family::get(&mut tx, created.id).await?.expect("visible with sensitive");
+    assert_eq!(
+        after.notes.as_deref(),
+        Some("Keep this family note"),
+        "adding restriction without changing note must not clear the note"
+    );
+
+    // Explicitly clearing the note still clears it.
+    let mut clear_note = restrict_only.clone();
+    clear_note.notes = None;
+    ancestors::correct(&mut tx, &after, &clear_note, user).await?;
+    let cleared = family::get(&mut tx, created.id).await?.expect("visible with sensitive");
+    assert_eq!(cleared.notes, None, "explicitly clearing the note must clear it");
+    assert!(
+        family::list(&mut tx, alex, false).await?.is_empty(),
+        "relative remains hidden without sensitive access after clearing note"
+    );
+    Ok(())
+}
+
+/// Switching from a normal comparison preview to blind restoration (because the last visible
+/// endpoint on another profile was unlinked between preview and accept) must invalidate the
+/// approval digest (409) while keeping `keep_digest` independent of preview mode.
+#[tokio::test]
+async fn normal_preview_digest_is_rejected_when_accept_switches_to_blind_restoration() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = own_family(&mut tx).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+    let (first, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let ancestor = the_shared(&mut tx, alex).await?.ancestor_id.expect("shared");
+    // Lucía also links to Tomás so Alex can still see the authored ancestor after retracting his file.
+    let (lucia_doc, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let link = one_item(&mut tx, lucia_doc, intake::LINK).await?;
+    approve(&mut tx, &link, user, json!({})).await?;
+    let lucia_row = the_shared(&mut tx, lucia).await?;
+
+    // Write an authored note on Tomás, then retract Alex's document so Alex's endpoint is dormant.
+    shared::lock_history(&mut tx, fam.household_id).await?;
+    ancestors::lock(&mut tx, &[ancestor]).await?;
+    shared::author(
+        &mut tx,
+        ancestor,
+        &shared::ChangeSet {
+            actor: Some(user),
+            reason: Some("synthetic correction"),
+            ..shared::ChangeSet::default()
+        },
+        &[(resolve::Unit::Notes, resolve::Op::Set(json!("authored note")))],
+    )
+    .await?;
+    retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
+    assert!(shared_rows(&mut tx, alex).await?.is_empty());
+
+    // Alex re-uploads the same version -> normal comparison preview while Lucía still holds Tomás.
+    let (reupload, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let item = one_item(&mut tx, reupload, intake::CHANGE).await?;
+    let normal_preview = intake::preview(&mut tx, &item, user, None).await?;
+    assert!(
+        normal_preview.get("restores").is_none(),
+        "expected normal comparison preview: {normal_preview}"
+    );
+
+    // Lucía unlinks the last visible endpoint.
+    family::retract(&mut tx, lucia_row.id, "synthetic unlink").await?;
+    assert!(shared_rows(&mut tx, lucia).await?.is_empty());
+
+    // Submitting the normal preview's digest must now fail with 409 (Lifecycle).
+    let refused = try_accept(&mut tx, item.id, user, json!({"digest_seen": normal_preview["digest"]})).await?;
+    assert!(
+        matches!(refused, Some(Error::Lifecycle(_))),
+        "normal preview digest must be rejected when accept switches to blind restoration: {refused:?}"
+    );
+
+    // A fresh preview now offers blind restoration with a new digest, while keep_digest stays unchanged.
+    let restore_preview = intake::preview(&mut tx, &item, user, None).await?;
+    assert_eq!(restore_preview["restores"], json!(true), "{restore_preview}");
+    assert_ne!(
+        restore_preview["digest"], normal_preview["digest"],
+        "blind restoration digest must differ from normal preview digest"
+    );
+    assert_eq!(
+        restore_preview["keep_digest"], normal_preview["keep_digest"],
+        "keep_digest must stay independent of preview mode"
+    );
+
+    // Approving with the fresh blind-restoration digest succeeds and preserves the authored note.
+    let edits = json!({"digest_seen": restore_preview["digest"]});
+    review::accept(&mut tx, item.id, user, Some(&edits)).await?;
+    let restored = the_shared(&mut tx, alex).await?;
+    assert_eq!(restored.notes.as_deref(), Some("authored note"));
+    Ok(())
+}
+
+/// Moving a card with a pending relative to a profile already bound to the same accepted version
+/// must ask again on the new profile rather than silently auto-publishing.
+#[tokio::test]
+async fn moving_pending_card_to_bound_profile_asks_again() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = own_family(&mut tx).await?;
+    let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
+
+    // Alex uploads v1 of a stream -> creates ancestor and binds Alex's profile to it.
+    let v1 = Rel {
+        version: Some("1"),
+        ..TOMAS
+    };
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v1]).await?;
+    assert_eq!(shared_rows(&mut tx, alex).await?.len(), 1);
+
+    // Lucía uploads a card with the same stream & version (matching patient "synthetic-alex" so
+    // it queues a link decision on Lucía, or matching Lucía with a differing fact so it stays pending).
+    let (lucia_doc, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[v1]).await?;
+    let pending_item = one_item(&mut tx, lucia_doc, intake::LINK).await?;
+    assert_eq!(pending_item.profile_id, Some(lucia));
+
+    // Move Lucía's pending card to Alex (who is already bound to this exact accepted version).
+    move_file(&mut tx, lucia_doc, alex).await?;
+
+    let old_status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(pending_item.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(old_status, "dismissed");
+
+    let on_alex = asked_on(&mut tx, lucia_doc, alex).await?;
+    assert_eq!(
+        on_alex.len(),
+        1,
+        "pending relative moved to already-bound profile must ask again: {on_alex:?}"
+    );
+    Ok(())
+}
+
+/// Creation source on authored facts is preserved on the originating profile and omitted
+/// (`Restricted`) on another profile that later links to the ancestor.
+#[tokio::test]
+async fn creation_source_is_cited_on_originating_profile_and_omitted_on_other_profiles() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = own_family(&mut tx).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+
+    let mut initial = family::MemberIn::new(alex, "GGRFTH");
+    initial.display_name = Some("Tomás Rivera".into());
+    initial.deceased = true;
+    initial.notes = Some("Typed on Alex".into());
+    let created = ancestors::create(
+        &mut tx,
+        &initial,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(user))),
+        "person",
+        Some(user),
+    )
+    .await?;
+    let on_alex = family::get(&mut tx, created.id).await?.expect("alex row");
+    assert_eq!(
+        on_alex.citation(),
+        Some(created.src_id.as_str()),
+        "originating profile must cite its creation source"
+    );
+
+    // Link the same ancestor on Lucía's profile with Lucía's own manual source.
+    ancestors::link_descendant(
+        &mut tx,
+        &on_alex,
+        lucia,
+        "GGRFTH",
+        false,
+        user,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(user))),
+    )
+    .await?;
+    let on_lucia = the_shared(&mut tx, lucia).await?;
+    assert_eq!(
+        on_lucia.citation(),
+        None,
+        "other profile must not cite its own link source for facts authored on Alex"
+    );
+    Ok(())
+}
+
+/// An explicitly unlinked file endpoint stays excluded at a history version captured during the
+/// unlinked gap even after a later relink, while a version captured before the unlink stays visible.
+#[tokio::test]
+async fn unlinked_endpoint_is_excluded_at_gap_cutoff_even_after_relink() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    tx.commit().await?;
+    let first_link = the_shared(&mut c, alex).await?;
+
+    // Lucía also holds Tomás so Alex can be relinked from a visible link.
+    ancestors::link_descendant(
+        &mut c,
+        &first_link,
+        lucia,
+        "GGRFTH",
+        false,
+        user,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(user))),
+    )
+    .await?;
+    let lucia_link = the_shared(&mut c, lucia).await?;
+    let before_unlink = shared::capture(&mut c, fam.household_id).await?;
+
+    // Unlink Alex's file endpoint without retracting the document, then capture the gap version.
+    family::retract(&mut c, first_link.id, "synthetic unlink").await?;
+    let during_gap = shared::capture(&mut c, fam.household_id).await?;
+
+    // Relink Alex to the same ancestor.
+    ancestors::link_descendant(
+        &mut c,
+        &lucia_link,
+        alex,
+        "GGRFTH",
+        false,
+        user,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(user))),
+    )
+    .await?;
+
+    assert!(
+        shared::link_visible_at(&mut c, first_link.id, before_unlink).await?,
+        "endpoint must remain visible at a version captured before the unlink"
+    );
+    assert!(
+        !shared::link_visible_at(&mut c, first_link.id, during_gap).await?,
+        "unlinked endpoint must stay excluded at a version captured during the gap after relink"
+    );
+    Ok(())
+}
+
+/// Choosing "Keep current" on a review item must not cite the incoming file as the sole source of
+/// a value it did not state, while "Take it" continues to cite the selected file support.
+#[tokio::test]
+async fn keep_current_does_not_cite_incoming_file_while_take_does() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = own_family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+
+    let v1 = Rel {
+        version: Some("1"),
+        died: "1951",
+        ..TOMAS
+    };
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v1]).await?;
+
+    // Upload v2 with a different death year; reviewer chooses "keep" so 1951 stays.
+    let v2 = Rel {
+        version: Some("2"),
+        died: "1952",
+        ..TOMAS
+    };
+    let (d2, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v2]).await?;
+    let item2 = one_item(&mut tx, d2, intake::CHANGE).await?;
+    approve(&mut tx, &item2, user, json!({"choices": {"death": "keep"}})).await?;
+    let after_keep = the_shared(&mut tx, alex).await?;
+    assert_eq!(after_keep.death_date.as_deref(), Some("1951"));
+    assert_eq!(
+        after_keep.citation(),
+        None,
+        "kept value must not be cited to the incoming v2 file"
+    );
+
+    // Upload v3 and choose "take" -> must cite v3's file source.
+    let v3 = Rel {
+        version: Some("3"),
+        died: "1953",
+        ..TOMAS
+    };
+    let (d3, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v3]).await?;
+    let item3 = one_item(&mut tx, d3, intake::CHANGE).await?;
+    approve(&mut tx, &item3, user, json!({"choices": {"death": "take"}})).await?;
+    let after_take = the_shared(&mut tx, alex).await?;
+    assert_eq!(after_take.death_date.as_deref(), Some("1953"));
+    assert!(after_take.citation().is_some(), "taking v3 must cite v3's file support");
     Ok(())
 }

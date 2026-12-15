@@ -210,7 +210,7 @@ create table family_authored_change (
   src_id           text references src on delete set null,
   source_member_id uuid references family_member on delete set null,
   review_item_id   uuid references review_item on delete set null,
-  unit             text not null check (unit ~ '^(display_name|sex_at_birth|born|born_place|death|death_place|notes|sensitivity|condition:.+)$'),
+  unit             text not null check (unit ~ '^(display_name|sex_at_birth|born|born_place|death|death_place|notes|sensitivity|restricted|condition:.+)$'),
   op               text not null check (op in ('set', 'clear', 'release', 'choose')),
   value            jsonb,
   chosen           jsonb,
@@ -219,7 +219,8 @@ create table family_authored_change (
   sensitive        boolean not null default false,
   check ((op = 'set') = (value is not null)),
   check ((op = 'choose') = (chosen is not null)),
-  check (unit <> 'sensitivity' or (op = 'set' and jsonb_array_length(value) > 0))
+  check (unit <> 'sensitivity' or (op = 'set' and jsonb_array_length(value) > 0)),
+  check (unit <> 'restricted' or (op = 'set' and value = 'true'::jsonb and sensitive))
 );
 create index on family_authored_change (ancestor_id, seq);
 create index on family_authored_change (actor_id);
@@ -237,9 +238,11 @@ create index on family_authored_change (change_set);
 alter table family_member
   add column link_kind text check (link_kind in ('manual', 'file')),
   add column unlinked_at timestamptz,
+  add column unlinked_in bigint check (unlinked_in >= 0),
   add column linked_in bigint check (linked_in >= 0),
   add column manual_in bigint check (manual_in >= 0),
-  add column restricted boolean not null default false;
+  add column restricted boolean not null default false,
+  add constraint family_member_unlinked_in check ((unlinked_at is null) = (unlinked_in is null));
 
 -- ---------------------------------------------------------------- write guards ----
 
@@ -412,19 +415,26 @@ create constraint trigger family_document_placement_matches after insert or upda
   deferrable initially deferred for each row execute function oh_family_document_placement_check();
 
 -- The lifecycle of a family member row, plus the one change the old guard forbids: an explicit
--- unlink stamps unlinked_at when it retracts a shared endpoint.
+-- unlink stamps unlinked_at and unlinked_in when it retracts a shared endpoint.
 create function oh_family_member_lifecycle_guard() returns trigger language plpgsql as $$
 declare
-  frozen text[] := array['status', 'status_reason', 'superseded_at', 'unlinked_at'];
+  frozen text[] := array['status', 'status_reason', 'superseded_at', 'unlinked_at', 'unlinked_in'];
 begin
   if (to_jsonb(new) - frozen) is distinct from (to_jsonb(old) - frozen) then
     raise exception 'clinical rows are immutable: insert a new version instead (table %)', tg_table_name
       using errcode = 'check_violation';
   end if;
-  if new.unlinked_at is distinct from old.unlinked_at
-     and not (old.unlinked_at is null and new.ancestor_id is not null
-              and old.status = 'current' and new.status = 'retracted') then
-    raise exception 'unlinked_at is set once, by the unlink that retracts a shared link'
+  if new.unlinked_at is distinct from old.unlinked_at then
+    if not (old.unlinked_at is null and new.ancestor_id is not null
+            and old.status = 'current' and new.status = 'retracted') then
+      raise exception 'unlinked_at is set once, by the unlink that retracts a shared link'
+        using errcode = 'check_violation';
+    end if;
+    if new.unlinked_in is null then
+      new.unlinked_in := oh_history_advance((select household_id from profile where id = new.profile_id));
+    end if;
+  elsif new.unlinked_in is distinct from old.unlinked_in then
+    raise exception 'unlinked_in changes only with unlinked_at'
       using errcode = 'check_violation';
   end if;
   if new.status is distinct from old.status then
@@ -470,7 +480,8 @@ begin
     return new;
   end if;
   select m.linked_in, m.link_kind, m.manual_in into prev_linked, prev_kind, prev_manual from family_member m
-   where m.id = new.supersedes and m.profile_id = new.profile_id and m.ancestor_id = new.ancestor_id;
+   where m.id = new.supersedes and m.profile_id = new.profile_id and m.ancestor_id = new.ancestor_id
+     and m.unlinked_at is null;
   if new.linked_in is null then
     new.linked_in := coalesce(prev_linked,
                               oh_history_advance((select household_id from profile where id = new.profile_id)));

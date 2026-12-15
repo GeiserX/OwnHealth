@@ -936,6 +936,32 @@ pub async fn route(
     patient_matched: bool,
     checks: &[Check],
 ) -> Result<Routed> {
+    route_inner(
+        conn,
+        obs,
+        profile,
+        member,
+        src,
+        local_previous,
+        patient_matched,
+        checks,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_inner(
+    conn: &mut PgConnection,
+    obs: &Observation,
+    profile: Uuid,
+    member: &MemberIn,
+    src: &SrcIn,
+    local_previous: bool,
+    patient_matched: bool,
+    checks: &[Check],
+    require_review: bool,
+) -> Result<Routed> {
     if !patient_matched {
         return Ok(Routed::Local { adopt: None });
     }
@@ -944,14 +970,27 @@ pub async fn route(
     if binding.is_none() && !tagged {
         // a restoration on this profile resumes its prior target (section 5.7)
         if let Some(prior) = prior_target(&mut *conn, obs, profile).await? {
-            return to_ancestor(conn, obs, profile, prior, member, src, CHANGE, checks).await;
+            return to_ancestor(conn, obs, profile, prior, member, src, CHANGE, checks, require_review).await;
         }
         let adopt = adopt_candidate(&mut *conn, obs, profile).await?;
         return Ok(Routed::Local { adopt });
     }
     match binding {
         Some(None) => return Ok(Routed::Local { adopt: None }),
-        Some(Some(ancestor)) => return to_ancestor(conn, obs, profile, ancestor, member, src, CHANGE, checks).await,
+        Some(Some(ancestor)) => {
+            return to_ancestor(
+                conn,
+                obs,
+                profile,
+                ancestor,
+                member,
+                src,
+                CHANGE,
+                checks,
+                require_review,
+            )
+            .await;
+        }
         None => {}
     }
     let code = obs.tagged.clone().unwrap_or_default();
@@ -962,9 +1001,9 @@ pub async fn route(
         .await?;
     let targets = tagged_targets(&mut *conn, obs.household, &code).await?;
     match targets.as_slice() {
-        [one] => to_ancestor(conn, obs, profile, *one, member, src, LINK, checks).await,
-        // a new shared relative is made only from a relative every check passed
-        [] if checks.iter().any(|c| !c.ok) => Ok(Routed::Local { adopt: None }),
+        [one] => to_ancestor(conn, obs, profile, *one, member, src, LINK, checks, require_review).await,
+        // a new shared relative is made only from a relative every check passed and not pending review
+        [] if require_review || checks.iter().any(|c| !c.ok) => Ok(Routed::Local { adopt: None }),
         [] => create(conn, obs, profile, src).await,
         many => {
             let generation = placement(&mut *conn, obs.document, profile, None).await?;
@@ -1016,6 +1055,7 @@ async fn to_ancestor(
     src: &SrcIn,
     kind: &str,
     checks: &[Check],
+    require_review: bool,
 ) -> Result<Routed> {
     let generation = placement(&mut *conn, obs.document, profile, None).await?;
     if decided(&mut *conn, obs.id, generation).await? {
@@ -1040,7 +1080,7 @@ async fn to_ancestor(
             .is_some_and(|(r, _)| agrees(r, obs)),
     };
     let checked = checks.iter().all(|c| c.ok);
-    if !unlinked && checked && fits && passes(&mut *conn, ancestor, obs, profile).await? {
+    if !require_review && !unlinked && checked && fits && passes(&mut *conn, ancestor, obs, profile).await? {
         let src_id = file_src(&mut *conn, src, profile).await?;
         publish(
             &mut *conn, obs, profile, generation, ancestor, &src_id, None, None, "import",
@@ -1057,6 +1097,8 @@ async fn to_ancestor(
         "the profile unlinked this shared relative"
     } else if !checked {
         "an import check failed"
+    } else if require_review {
+        "the file moved here from another profile"
     } else if kind == CHANGE {
         "a new version of a shared relative"
     } else {
@@ -1189,6 +1231,7 @@ pub async fn reroute_document_with(
             .fetch_one(&mut *conn)
             .await?;
         let obs = row.into_observation(true)?;
+        let was_pending = pending.checks.contains_key(&obs.id);
         let checks = pending.checks.get(&obs.id).map(Vec::as_slice).unwrap_or(&[]);
         let checked = checks.iter().all(|c| c.ok);
         let member = obs.local_member(profile);
@@ -1202,12 +1245,23 @@ pub async fn reroute_document_with(
         // a person placed this file on the profile, which stands in for the identity check of the
         // relatives of the Patient the file is about, and of no other Patient's (#328 review round 14)
         let vouched = obs.placement_vouches(true);
-        let routed = route(&mut *conn, &obs, profile, &member, &src, false, vouched, checks).await?;
+        let routed = route_inner(
+            &mut *conn,
+            &obs,
+            profile,
+            &member,
+            &src,
+            false,
+            vouched,
+            checks,
+            was_pending,
+        )
+        .await?;
         let binding = open_binding(&mut *conn, profile, &obs.support).await?;
         // No job reads the file again: every outcome is settled here (#305 review round 2,
         // finding 7). A stream the new profile keeps local adds the relative there, as a file of
-        // that stream would, unless an import check failed (a keep-local binding cannot bypass review).
-        if matches!(routed, Routed::Local { .. }) && binding == Some(None) && vouched && checked {
+        // that stream would, unless an import check failed or it was pending review on the old profile.
+        if matches!(routed, Routed::Local { .. }) && binding == Some(None) && vouched && checked && !was_pending {
             let generation = placement(&mut *conn, obs.document, profile, None).await?;
             if !decided(&mut *conn, obs.id, generation).await? {
                 super::add(&mut *conn, &member, &SrcRef::New(src), "import", None, None).await?;
@@ -1217,9 +1271,9 @@ pub async fn reroute_document_with(
         }
         // A relative the new profile has no binding for would be dropped: it asks where it goes
         // instead, among the relatives it fed or was offered (#305 review, finding 11). So does a
-        // relative of another Patient of the file, or one with a failed import check, whatever the
-        // binding: a person decides.
-        if matches!(routed, Routed::Local { .. }) && (binding.is_none() || !vouched || !checked) {
+        // relative of another Patient of the file, one with a failed import check, or one that was
+        // pending review before the move: a person decides.
+        if matches!(routed, Routed::Local { .. }) && (binding.is_none() || !vouched || !checked || was_pending) {
             let before: Vec<Uuid> = sqlx::query_scalar(
                 "select distinct t.a from (
                      select p.ancestor_id as a from family_publication p where p.observation_id = $1
@@ -1237,7 +1291,7 @@ pub async fn reroute_document_with(
             .bind(obs.household)
             .fetch_all(&mut *conn)
             .await?;
-            if !before.is_empty() || !checked {
+            if !before.is_empty() || !checked || was_pending {
                 let generation = placement(&mut *conn, obs.document, profile, None).await?;
                 if !decided(&mut *conn, obs.id, generation).await? {
                     let suggested = before.first().copied().filter(|_| before.len() == 1);
@@ -1546,7 +1600,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
         }
     }
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
-    let keep_digest = decision_digest(item.id, None, binding, (None, false), None, false, &[]);
+    let keep_digest = decision_digest(item.id, None, binding, (None, false), None, false, false, &[]);
     let edits = chosen.map(|a| json!({"ancestor_id": a}));
     let unavailable = json!({"unavailable": true, "candidates": candidates, "keep_digest": keep_digest});
     let target = match ctx.target(edits.as_ref()) {
@@ -1568,7 +1622,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
             return Ok(with_drops(
                 json!({
                     "ancestor_id": ancestor,
-                    "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive, &drop_ids(drops.as_deref())),
+                    "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive, true, &drop_ids(drops.as_deref())),
                     "restricts_access": after.sensitive && !before.sensitive,
                     "keep_digest": keep_digest,
                     "relinks": end.1,
@@ -1598,7 +1652,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
     Ok(with_drops(
         json!({
             "ancestor_id": ancestor,
-            "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive, &drop_ids(drops.as_deref())),
+            "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive, false, &drop_ids(drops.as_deref())),
             "keep_digest": keep_digest,
             "relinks": end.1,
             // approving makes the relative sensitive: readers without sensitive access lose it, even
@@ -1685,7 +1739,7 @@ pub async fn preview_conflict(conn: &mut PgConnection, item: &ReviewItem, user: 
     Ok(json!({
         "ancestor_id": ancestor,
         "display_name": now.facts.get(&Unit::DisplayName),
-        "digest": decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token()), false, &[]),
+        "digest": decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token()), false, false, &[]),
         "conflicts": conflicts,
     }))
 }
@@ -1710,6 +1764,7 @@ fn conflict_target(item: &ReviewItem) -> Result<(Uuid, Uuid)> {
 /// approval recomputes it under the write locks, so a change to any of these after the preview
 /// sends the item back (#305 review, findings 6, 7, 8; round 4: a file that turned sensitive after
 /// the preview).
+#[allow(clippy::too_many_arguments)]
 fn decision_digest(
     item: Uuid,
     target: Option<Uuid>,
@@ -1717,6 +1772,7 @@ fn decision_digest(
     endpoint: (Option<Uuid>, bool),
     facts: Option<Uuid>,
     sensitive_after: bool,
+    blind_restore: bool,
     drops: &[Uuid],
 ) -> Uuid {
     let mut h = Sha256::new();
@@ -1734,6 +1790,7 @@ fn decision_digest(
         u8::from(binding.is_some()),
         u8::from(endpoint.1),
         u8::from(sensitive_after),
+        u8::from(blind_restore),
     ]);
     // the parent links an adoption drops, in the order it plans them (#328 review round 14)
     h.update((drops.len() as u64).to_be_bytes());
@@ -2168,6 +2225,9 @@ fn typed_value(unit: &Unit, v: &Value) -> Result<Value> {
         Unit::Born => strict::<BornValue>(unit, v)?,
         Unit::Death => strict::<DeathValue>(unit, v)?,
         Unit::Sensitivity => strict::<Vec<String>>(unit, v)?,
+        Unit::Restricted => {
+            return Err(Error::Invalid("choices: restricted cannot be typed".into()));
+        }
         _ => strict::<String>(unit, v)?,
     };
     Ok(shared::normalized_value(unit, value))
@@ -2365,7 +2425,7 @@ pub async fn accept(
     // 4. the binding still means the suggested ancestor, which still exists
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
     if edits.and_then(|e| e.get("keep_local")) == Some(&Value::Bool(true)) {
-        if seen? != decision_digest(item.id, None, binding, (None, false), None, false, &[]) {
+        if seen? != decision_digest(item.id, None, binding, (None, false), None, false, false, &[]) {
             return Err(Error::Lifecycle(ancestors::SHARED_RELATIVE_CHANGED.into()));
         }
         return keep_local(conn, &ctx, binding, &member_in, &src_in, user).await;
@@ -2437,6 +2497,7 @@ pub async fn accept(
             end,
             Some(before.token()),
             after.sensitive,
+            true,
             &[],
         );
         let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
@@ -2479,6 +2540,7 @@ pub async fn accept(
         end,
         Some(before.token()),
         after.sensitive,
+        false,
         &[],
     );
     // 7. a choice for each field on offer
@@ -2563,7 +2625,6 @@ pub async fn accept(
             target,
             &shared::ChangeSet {
                 actor: Some(user),
-                src_id: Some(&src_id),
                 review_item: Some(item.id),
                 reason: Some("review"),
                 ..shared::ChangeSet::default()
@@ -2706,6 +2767,7 @@ pub async fn accept_adopt(
         end,
         Some(before.token()),
         after.sensitive,
+        blind,
         &drop_ids(drops.as_deref()),
     );
     let seen = digest_sent(edits)?;
@@ -2968,6 +3030,7 @@ pub async fn accept_conflict(
         None,
         (None, false),
         Some(now.token()),
+        false,
         false,
         &[],
     );

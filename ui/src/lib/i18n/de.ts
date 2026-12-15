@@ -2916,6 +2916,7 @@ export const de: Table = {
 	i2_fs_f_death_place: "Sterbeort",
 	i2_fs_f_notes: "Notizen",
 	i2_fs_f_sensitivity: "Sensibilität",
+	i2_fs_f_restricted: "Eingeschränkt",
 	i2_fs_f_condition: "Erkrankung",
 	gd_title: "Einen Stammbaum importieren",
 	gd_r: "GEDCOM 5.5.1 oder 7",

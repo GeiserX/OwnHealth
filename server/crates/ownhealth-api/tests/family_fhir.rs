@@ -1200,6 +1200,7 @@ async fn a_relative_sensitive_through_its_file_restores_sensitive() -> anyhow::R
     tx.commit().await?;
     let rows = family::list(&mut c, alex, true).await?;
     assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].ancestor_id.is_some(), "source row must be shared: {rows:?}");
     assert!(rows[0].sensitivity.is_empty(), "positive control: no label of its own");
     assert!(
         family::list(&mut c, alex, false).await?.is_empty(),
@@ -1208,6 +1209,27 @@ async fn a_relative_sensitive_through_its_file_restores_sensitive() -> anyhow::R
     drop(c);
 
     let (patient, relatives) = export_family(&db, &blobs, alex).await?;
+    let exported_rows: Vec<Value> = std::str::from_utf8(&relatives)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(exported_rows.len(), 1, "{exported_rows:?}");
+    let exported = &exported_rows[0];
+    let has_hl7_r = exported["meta"]["security"].as_array().is_some_and(|arr| {
+        arr.iter().any(|c| {
+            c.get("system").and_then(Value::as_str) == Some("http://terminology.hl7.org/CodeSystem/v3-Confidentiality")
+                && c.get("code").and_then(Value::as_str) == Some("R")
+        })
+    });
+    assert!(
+        has_hl7_r,
+        "exported restricted relative must carry HL7 confidentiality code R: {exported}"
+    );
+    assert!(
+        family::restricted(exported),
+        "exported restricted relative must carry the OwnHealth restricted tag: {exported}"
+    );
     let mut c = db.pool.acquire().await?;
     let (restored, summary) =
         import_fresh(&mut c, &blobs, alex, "Saltmere restore", &[patient, relatives].concat()).await?;

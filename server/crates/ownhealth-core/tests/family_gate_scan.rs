@@ -84,7 +84,8 @@ fn sensitivity_filter_spans(sql: &str) -> Vec<(usize, usize)> {
     static EQ: OnceLock<Regex> = OnceLock::new();
     static COUNT_CALL: OnceLock<Regex> = OnceLock::new();
     static LABEL: OnceLock<Regex> = OnceLock::new();
-    let eq = EQ.get_or_init(|| Regex::new(r"(?i)\bsensitivity'?\s*(?:=|<>|!=)\s*'\{\{?\}\}?'").expect("eq pattern"));
+    let eq =
+        EQ.get_or_init(|| Regex::new(r#"(?i)\bsensitivity['"]?\s*(?:=|<>|!=)\s*'\{\{?\}\}?'"#).expect("eq pattern"));
     let count_call = COUNT_CALL.get_or_init(|| {
         Regex::new(r"(?i)\b(?:cardinality|array_length|jsonb_array_length)\s*\(").expect("count pattern")
     });
@@ -543,9 +544,14 @@ fn ungated_calls(nodes: &[Node]) -> Vec<usize> {
         .collect();
     for (alias, target) in module_aliases(nodes) {
         for base in UNGATED {
-            if base.len() > target.len() && base[..target.len()].iter().zip(&target).all(|(a, b)| a == b) {
+            let full: Vec<&str> = if base.first() == Some(&"shared") {
+                std::iter::once("family").chain(base.iter().copied()).collect()
+            } else {
+                base.to_vec()
+            };
+            if full.len() > target.len() && full[..target.len()].iter().zip(&target).all(|(a, b)| a == b) {
                 let mut aliased = vec![alias.clone()];
-                aliased.extend(base[target.len()..].iter().map(|s| (*s).to_string()));
+                aliased.extend(full[target.len()..].iter().map(|s| (*s).to_string()));
                 paths.push(aliased);
             }
         }
@@ -780,8 +786,8 @@ fn relative_aliases(sql: &str) -> BTreeSet<String> {
 /// Whether label filter `fragment` can filter one of `aliases`: its qualifier (`m` in
 /// `m.sensitivity`) names one, it has none, or the qualifier is filled in at run time (`{a}`).
 fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
-    let qualified = Regex::new(r"(?i)(\{[^{}]*\}|\b[a-z_]\w*)\s*\.\s*sensitivity\b").expect("qualifier pattern");
-    let bare = Regex::new(r"(?i)(?:^|[^.\w}])\s*sensitivity\b").expect("bare pattern");
+    let qualified = Regex::new(r#"(?i)(\{[^{}]*\}|\b[a-z_]\w*)\s*\.\s*"?sensitivity\b"#).expect("qualifier pattern");
+    let bare = Regex::new(r#"(?i)(?:^|[^.\w}"])\s*"?sensitivity\b"#).expect("bare pattern");
     bare.is_match(fragment)
         || qualified.captures_iter(fragment).any(|c| {
             let q = c[1].to_lowercase();
@@ -818,7 +824,7 @@ fn filters_relatives(sql: &str) -> bool {
     let relatives = relative_aliases(sql);
     let relations = relation_aliases(sql);
     let label = Regex::new(r"(?i)\bsensitivity\b").expect("label pattern");
-    let qualifier = Regex::new(r"(?i)(\{[^{}]*\}|\b[a-z_]\w*)\s*\.\s*$").expect("qualifier pattern");
+    let qualifier = Regex::new(r#"(?i)(\{[^{}]*\}|\b[a-z_]\w*)\s*\.\s*"?$"#).expect("qualifier pattern");
     sensitivity_filter_spans(sql).into_iter().any(|(start, end)| {
         let mut saw_label = false;
         for l in label.find_iter(&sql[start..end]) {
@@ -1073,10 +1079,70 @@ fn signature(args: &str) -> String {
             if words.len() > 1 && !GOES_ON.contains(&words[1]) {
                 words.remove(0);
             }
-            (!words.is_empty()).then(|| words.join(" "))
+            (!words.is_empty()).then(|| canonical_pg_type(&words.join(" ")))
         })
         .collect();
     format!("({})", types.join(", "))
+}
+
+/// Canonicalize equivalent PostgreSQL built-in type aliases so `int` and `int4` (etc.) produce the
+/// same function signature key across CREATE, CREATE OR REPLACE, and DROP statements.
+fn canonical_pg_type(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    let mut arrays = 0usize;
+    loop {
+        if let Some(rest) = s.strip_suffix("[]") {
+            arrays += 1;
+            s = rest.trim_end().to_string();
+        } else if let Some(rest) = s.strip_suffix(" array") {
+            arrays += 1;
+            s = rest.trim_end().to_string();
+        } else {
+            break;
+        }
+    }
+    let base = s.strip_prefix("pg_catalog.").unwrap_or(&s);
+    let canon = match base {
+        "int" | "int4" | "integer" => "integer",
+        "int2" | "smallint" => "smallint",
+        "int8" | "bigint" => "bigint",
+        "bool" | "boolean" => "boolean",
+        "float4" | "real" => "real",
+        "float8" | "double precision" => "double precision",
+        "decimal" | "numeric" => "numeric",
+        "varchar" | "character varying" => "character varying",
+        "char" | "character" => "character",
+        "timestamptz" | "timestamp with time zone" => "timestamp with time zone",
+        "timestamp" | "timestamp without time zone" => "timestamp without time zone",
+        "timetz" | "time with time zone" => "time with time zone",
+        "time" | "time without time zone" => "time without time zone",
+        other => other,
+    };
+    let mut out = canon.to_string();
+    for _ in 0..arrays {
+        out.push_str("[]");
+    }
+    out
+}
+
+/// Split a comma-separated list of DROP targets on top-level commas (outside parentheses).
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].trim());
+    out
 }
 
 /// The views and functions the database holds after `migrations` (file name, SQL) run in order: each
@@ -1088,8 +1154,9 @@ fn signature(args: &str) -> String {
 fn live_definitions(migrations: &[(String, String)]) -> (Vec<(String, String, String)>, Vec<String>) {
     let create = Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?(?:materialized\s+)?(view|function)\s+([\w.]+)")
         .expect("create pattern");
-    let drop = Regex::new(r"(?is)^\s*drop\s+(?:materialized\s+)?(view|function)\s+(?:if\s+exists\s+)?([\w.]+)")
+    let drop = Regex::new(r"(?is)^\s*drop\s+(?:materialized\s+)?(view|function)\s+(?:if\s+exists\s+)?(.+)")
         .expect("drop pattern");
+    let drop_target = Regex::new(r"(?is)^([\w.]+)").expect("drop target pattern");
     let key = |kind: &str, name: &str, args: Option<&str>| {
         let (kind, name) = (kind.to_lowercase(), name.to_lowercase());
         match (kind.as_str(), args) {
@@ -1107,21 +1174,29 @@ fn live_definitions(migrations: &[(String, String)]) -> (Vec<(String, String, St
                 live.retain(|(_, l, _)| *l != k);
                 live.push((file.clone(), k, statement.clone()));
             } else if let Some(d) = drop.captures(&statement) {
-                let rest = &statement[d.get(0).map_or(0, |m| m.end())..];
-                let args = parenthesised(rest);
-                let k = key(&d[1], &d[2], args);
-                if d[1].eq_ignore_ascii_case("function") && args.is_none() {
-                    let prefix = format!("{k}(");
-                    let overloads = live.iter().filter(|(_, l, _)| l.starts_with(&prefix)).count();
-                    if overloads > 1 {
-                        ambiguous.push(format!(
-                            "{file}: drop {k} names {overloads} overloads; give its argument types"
-                        ));
+                let kind = &d[1];
+                let targets = d[2].trim();
+                for target in split_top_level_commas(targets) {
+                    let Some(m) = drop_target.captures(target) else {
                         continue;
+                    };
+                    let name = &m[1];
+                    let rest = &target[m.get(0).map_or(0, |x| x.end())..];
+                    let args = parenthesised(rest);
+                    let k = key(kind, name, args);
+                    if kind.eq_ignore_ascii_case("function") && args.is_none() {
+                        let prefix = format!("{k}(");
+                        let overloads = live.iter().filter(|(_, l, _)| l.starts_with(&prefix)).count();
+                        if overloads > 1 {
+                            ambiguous.push(format!(
+                                "{file}: drop {k} names {overloads} overloads; give its argument types"
+                            ));
+                            continue;
+                        }
+                        live.retain(|(_, l, _)| !l.starts_with(&prefix));
+                    } else {
+                        live.retain(|(_, l, _)| *l != k);
                     }
-                    live.retain(|(_, l, _)| !l.starts_with(&prefix));
-                } else {
-                    live.retain(|(_, l, _)| *l != k);
                 }
             }
         }
@@ -1204,6 +1279,78 @@ fn identifiers(nodes: &[Node], out: &mut BTreeSet<String>) {
     }
 }
 
+/// Whether `marker` appears inside an actual Rust comment (`// ...` or `/* ... */`) on `line`,
+/// ignoring occurrences inside string or character literals.
+fn has_comment_marker(line: &str, marker: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                return line[i + 2..].contains(marker);
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                let start = i + 2;
+                let mut depth = 1usize;
+                i += 2;
+                while i + 1 < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let end = if depth == 0 { i - 2 } else { bytes.len() };
+                if line[start..end].contains(marker) {
+                    return true;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'r' if i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#') => {
+                let mut hashes = 0usize;
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    i = j + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"'
+                            && i + hashes < bytes.len()
+                            && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+                        {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// The ungated reads in `files`, as `path:line: text`.
 fn violations(files: &[PathBuf]) -> Vec<String> {
     let root = crates();
@@ -1221,7 +1368,7 @@ fn violations(files: &[PathBuf]) -> Vec<String> {
         let text = std::fs::read_to_string(path).expect("read source");
         let lines: Vec<&str> = text.lines().collect();
         let at = |line: usize| lines.get(line.wrapping_sub(1)).copied().unwrap_or_default().trim();
-        let marked = |line: usize| line > 1 && at(line - 1).contains(LABELS_OK);
+        let marked = |line: usize| line > 1 && has_comment_marker(at(line - 1), LABELS_OK);
         let tokens = parse(&text, &rel);
         let about_relatives = family_module || relatives.is_match(&text);
         if !family_module {
@@ -1788,4 +1935,114 @@ fn the_scan_resolves_family_module_aliases_and_pg_statement_boundaries() {
             "tag {tag} should catch filter after internal semicolon: {found:#?}"
         );
     }
+}
+
+#[test]
+fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_comment_markers() {
+    // 1. Quoted "sensitivity" identifier in SQL comparisons (both Rust SQL scan and migrations).
+    let gated = "select m.id, o.id from family_member m join family_member_access a on a.id = m.id \
+                 join observation o on o.profile_id = m.profile_id where not a.sensitive and FILTER";
+    for (filter, fails) in [
+        ("m.\"sensitivity\" = '{}'", true),
+        ("m.sensitivity = '{}'", true),
+        ("o.\"sensitivity\" = '{}'", false),
+    ] {
+        let query = gated.replace("FILTER", filter);
+        let literal = format!("let _ = {:?};\n", query);
+        assert_eq!(
+            !sql_label_filters(&literal).is_empty(),
+            fails,
+            "rust SQL scan for {filter}"
+        );
+        let view = format!("create view v as {query};\n");
+        let found = migration_label_filters(&[("1.sql".to_string(), view)]);
+        assert_eq!(!found.is_empty(), fails, "migration scan for {filter}: {found:#?}");
+    }
+
+    // 2. Aliases of ownhealth_core::family::shared are caught while family::gate stays permitted.
+    let shared_alias = r#"
+        use ownhealth_core::family::shared as fshared;
+        use ownhealth_core::family::gate as fgate;
+        fn ok(c: &mut PgConnection, p: &Permission, id: Uuid) {
+            let _ = fgate::relative(c, p, id, Cutoff::Current);
+        }
+        fn bad(c: &mut PgConnection, ids: &[Uuid]) {
+            let _ = fshared::current(c, ids);
+        }
+    "#;
+    let calls = ungated_calls(&parse(shared_alias, "shared alias probe"));
+    assert_eq!(calls.len(), 1, "expected fshared::current to be caught, got {calls:?}");
+
+    // 3. Canonical PostgreSQL type aliases (int/int4) match across CREATE, CREATE OR REPLACE, DROP
+    //    while distinct overloads stay separate.
+    let pg_types = vec![
+        (
+            "1.sql".to_string(),
+            "create function held(int) returns boolean language sql as $$ select exists (select 1 from family_member m where m.sensitivity = '{}') $$;\n\
+             create function held(text) returns boolean language sql as $$ select exists (select 1 from family_member m where m.sensitivity = '{}') $$;\n"
+                .to_string(),
+        ),
+        (
+            "2.sql".to_string(),
+            "create or replace function held(int4) returns boolean language sql as $$ select true $$;\n".to_string(),
+        ),
+    ];
+    let remaining = migration_label_filters(&pg_types);
+    assert_eq!(
+        remaining.len(),
+        1,
+        "replacing held(int) via held(int4) must leave only held(text): {remaining:#?}"
+    );
+    let dropped_int4 = vec![
+        (
+            "1.sql".to_string(),
+            "create function held(int) returns boolean language sql as $$ select exists (select 1 from family_member m where m.sensitivity = '{}') $$;\n"
+                .to_string(),
+        ),
+        ("2.sql".to_string(), "drop function held(int4);\n".to_string()),
+    ];
+    assert!(
+        migration_label_filters(&dropped_int4).is_empty(),
+        "drop function held(int4) must remove held(int)"
+    );
+
+    // 4. Multi-object DROP FUNCTION and DROP VIEW process every named object.
+    let multi_drop_fn = vec![
+        (
+            "1.sql".to_string(),
+            "create function helper() returns void language sql as $$ select 1 $$;\n\
+             create function held(uuid) returns boolean language sql as $$ select exists (select 1 from family_member m where m.sensitivity = '{}') $$;\n"
+                .to_string(),
+        ),
+        (
+            "2.sql".to_string(),
+            "drop function if exists helper(), held(uuid) cascade;\n".to_string(),
+        ),
+    ];
+    assert!(
+        migration_label_filters(&multi_drop_fn).is_empty(),
+        "multi-object DROP FUNCTION must remove held(uuid)"
+    );
+    let multi_drop_view = vec![
+        (
+            "1.sql".to_string(),
+            "create view v_ok as select 1;\n\
+             create view v_bad as select id from family_member m where m.sensitivity = '{}';\n"
+                .to_string(),
+        ),
+        (
+            "2.sql".to_string(),
+            "drop view if exists v_ok, v_bad cascade;\n".to_string(),
+        ),
+    ];
+    assert!(
+        migration_label_filters(&multi_drop_view).is_empty(),
+        "multi-object DROP VIEW must remove v_bad"
+    );
+
+    // 5. `gate: labels` is only accepted inside an actual comment, never inside a string literal.
+    assert!(!has_comment_marker(r#"let note = "gate: labels";"#, LABELS_OK));
+    assert!(!has_comment_marker(r##"let note = r#"gate: labels"#;"##, LABELS_OK));
+    assert!(has_comment_marker("// gate: labels, UI badge only", LABELS_OK));
+    assert!(has_comment_marker("let x = 1; /* gate: labels */", LABELS_OK));
 }
