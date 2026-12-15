@@ -519,6 +519,63 @@ async fn visibility_review_observation_matches() -> R {
     Ok(())
 }
 
+/// A replay flags a duplicate only while the current grant reads the observation it matched, as a
+/// new call would.
+#[tokio::test]
+async fn a_replay_flags_a_sensitive_match_only_while_the_grant_reads_it() -> R {
+    let w = world().await?;
+    let token = w.tok().await?;
+    let c = w.connect_real(&token).await?;
+    let args = |request_id: Uuid| {
+        json!({"profile":"alex","kind":"observations","request_id": request_id,"payload":{"doc_id":Uuid::nil(),"rows":[
+            {"name":"Colesterol LDL","value":97,"unit":"mg/dL","date":"2026-11-14","page":1}
+        ]}})
+    };
+    let probe = c.call_tool("propose", args(Uuid::new_v4())).await?.ok();
+    let initial = item(&w, probe["data"]["proposal_id"].as_str().expect("proposal id")).await?;
+    let method = initial["payload"]["rows"][0]["observation"]["method"].clone();
+    let o = obs(
+        "Colesterol LDL",
+        "97",
+        Some("mg/dL"),
+        "ldl_c",
+        Some("13457-7"),
+        "2026-11-14",
+    )
+    .sensitive("sexual_health")
+    .printed("method", method);
+    let mut conn = w.conn().await?;
+    add_obs(&mut conn, w.pid("alex"), o, None).await?;
+
+    let request_id = Uuid::new_v4();
+    let first = c.call_tool("propose", args(request_id)).await?.ok();
+    assert!(
+        strs(&first["data"]["rows"][0]["failed"]).contains(&"duplicate".to_string()),
+        "{first}"
+    );
+    // the grant still reads the match: the replay keeps it
+    let kept = c.call_tool("propose", args(request_id)).await?.ok();
+    assert_eq!(kept["data"]["replayed"], true, "{kept}");
+    assert_eq!(kept["data"]["rows"], first["data"]["rows"], "{kept}");
+
+    sqlx::query("update api_token set scopes = array_remove(scopes, 'read:sensitive') where id = $1")
+        .bind(w.token_id(&token).await?)
+        .execute(&w.db.pool)
+        .await?;
+    let replay = c.call_tool("propose", args(request_id)).await?.ok();
+    assert_eq!(replay["data"]["replayed"], true, "{replay}");
+    assert_eq!(replay["data"]["proposal_id"], first["data"]["proposal_id"]);
+    let fresh = c.call_tool("propose", args(Uuid::new_v4())).await?.ok();
+    assert!(
+        !strs(&fresh["data"]["rows"][0]["failed"]).contains(&"duplicate".to_string()),
+        "{fresh}"
+    );
+    for key in ["rows", "summary"] {
+        assert_eq!(replay["data"][key], fresh["data"][key], "{key}: {replay}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_retry_with_the_same_request_id_returns_the_decided_proposal() -> R {
     let w = world().await?;

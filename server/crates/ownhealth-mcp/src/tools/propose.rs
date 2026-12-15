@@ -25,7 +25,7 @@ use ownhealth_core::{Error, Result};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use uuid::Uuid;
 
 use super::{Answer, Call, ToolResult, ToolSpec, parse_iso_date, start_of_day};
@@ -1449,6 +1449,14 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             }
         }
     };
+    // Each shown row's failed checks, kept only in the receipt: a replay drops a duplicate or
+    // conflict whose matched observation the grant no longer reads.
+    let failed_checks: Vec<Value> = out
+        .stored
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().map(|r| json!(row_failed_checks(r))).collect())
+        .unwrap_or_default();
     let handle = proposal_handle(item_id);
     let mut data = Map::new();
     data.insert("proposal_id".into(), json!(handle));
@@ -1492,7 +1500,8 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
             request_id: *request_id,
             fingerprint,
         };
-        let stored = json!({"item": item_id, "data": data, "limitations": limitations});
+        let stored = json!({"item": item_id, "data": data, "limitations": limitations,
+                            "failed_checks": failed_checks});
         lock.record(&mut *call.conn, &key, &stored).await?;
     }
     let mut a = Answer::new(data);
@@ -1565,6 +1574,10 @@ async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
             }
         }
     }
+    if data.get("kind").and_then(Value::as_str) == Some("observations") {
+        let audience = Audience::of(call.perm()?);
+        hide_unseen_matches(&mut *call.conn, &audience, &mut data, stored.get("failed_checks")).await?;
+    }
     data.insert("review_status".into(), json!(status.unwrap_or_else(|| "gone".into())));
     data.insert("replayed".into(), Value::Bool(true));
     let rows = data.contains_key("rows");
@@ -1574,6 +1587,106 @@ async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
     a.prune = false;
     a.pageable = rows.then_some("rows");
     Ok(a)
+}
+
+fn is_match(name: &str) -> bool {
+    matches!(name, "duplicate" | "conflict")
+}
+
+/// A stored row's failed checks in order, as a receipt keeps them: name, reason and matched observation.
+fn row_failed_checks(row: &Value) -> Vec<Value> {
+    row.get("checks")
+        .and_then(Value::as_array)
+        .map(|checks| {
+            checks
+                .iter()
+                .filter(|c| c.get("ok") != Some(&Value::Bool(true)))
+                .map(|c| {
+                    json!({"name": c.get("name"), "reason": c.get("reason"),
+                           "observation_id": c.get("observation_id")})
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A replayed observations answer flags a duplicate or a conflict only while the current grant reads
+/// the observation it matched, as a new call would: a proposal compares only with what its author
+/// may read. A match the receipt cannot name is dropped too.
+async fn hide_unseen_matches(
+    conn: &mut PgConnection,
+    audience: &Audience,
+    data: &mut Map<String, Value>,
+    failed_checks: Option<&Value>,
+) -> ToolResult<()> {
+    let per_row: Vec<Vec<Value>> = failed_checks
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().map(|r| r.as_array().cloned().unwrap_or_default()).collect())
+        .unwrap_or_default();
+    let matched = |c: &Value| c["observation_id"].as_str().and_then(|s| Uuid::parse_str(s).ok());
+    let ids: Vec<Uuid> = per_row
+        .iter()
+        .flatten()
+        .filter(|c| c["name"].as_str().is_some_and(is_match))
+        .filter_map(matched)
+        .collect();
+    let seen: Vec<Uuid> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "select o.id from observation o where o.id = any($1) and {}",
+            audience.observation_sql("o")
+        )))
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    let failed = {
+        let Some(Value::Array(rows)) = data.get_mut("rows") else {
+            return Ok(());
+        };
+        for (i, row) in rows.iter_mut().enumerate() {
+            let names = row["failed"].as_array().cloned().unwrap_or_default();
+            if !names.iter().any(|n| n.as_str().is_some_and(is_match)) {
+                continue;
+            }
+            let kept: Vec<Value> = match per_row.get(i) {
+                Some(checks) if checks.len() == names.len() => checks
+                    .iter()
+                    .filter(|c| {
+                        !c["name"].as_str().is_some_and(is_match) || matched(*c).is_some_and(|id| seen.contains(&id))
+                    })
+                    .cloned()
+                    .collect(),
+                // a receipt without this row's checks: keep the checks that match nothing
+                _ => {
+                    let mut kept: Vec<Value> = names
+                        .iter()
+                        .filter(|n| !n.as_str().is_some_and(is_match))
+                        .map(|n| json!({"name": n, "reason": Value::Null}))
+                        .collect();
+                    let first = row["check"].clone();
+                    if let Some(k) = kept.first_mut()
+                        && !first.as_str().is_some_and(is_match)
+                    {
+                        k["reason"] = first;
+                    }
+                    kept
+                }
+            };
+            row["failed"] = if kept.is_empty() {
+                Value::Null
+            } else {
+                json!(kept.iter().map(|c| c["name"].clone()).collect::<Vec<_>>())
+            };
+            row["check"] = kept.first().map_or(json!("ok"), |c| c["reason"].clone());
+        }
+        rows.iter().filter(|r| !r["failed"].is_null()).count()
+    };
+    if let Some(summary) = data.get_mut("summary").and_then(Value::as_object_mut) {
+        summary.insert("with_failed_checks".into(), json!(failed));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------- accept handler ----
