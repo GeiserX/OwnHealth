@@ -27,8 +27,12 @@ use sqlx::PgConnection;
 use crate::error::ApiError;
 use crate::extract::Caller;
 
+#[path = "wearables_derived.rs"]
+mod derived;
+
 pub fn router() -> Router<Runtime> {
     Router::new()
+        .merge(derived::router())
         .route("/profiles/{p}/wearables/summary", get(summary))
         .route("/profiles/{p}/wearables/{metric}", get(metric_series))
 }

@@ -67,16 +67,17 @@ async fn transfer_review(
         .await?
         .ok_or_else(|| Error::NotFound("No such import proposal.".into()))?;
     tx.commit().await?;
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(json!({
-            "proposal_id": details.proposal_id,
-            "kind": details.kind,
-            "bytes": details.bytes,
-            "filename": crate::routes::documents::untrusted(Some(&details.filename), "filename"),
-            "token_label": crate::routes::documents::untrusted(details.token_label.as_deref(), "token_label"),
-        })),
-    ))
+    let mut response = json!({
+        "proposal_id": details.proposal_id,
+        "kind": details.kind,
+        "bytes": details.bytes,
+        "filename": crate::routes::documents::untrusted(Some(&details.filename), "filename"),
+        "token_label": crate::routes::documents::untrusted(details.token_label.as_deref(), "token_label"),
+    });
+    if let Some(preview) = details.daily {
+        response["daily"] = json!(preview);
+    }
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(response)))
 }
 
 /// A spooled upload part: a locked file of the store's tmp folder, so the spool sweep leaves it alone

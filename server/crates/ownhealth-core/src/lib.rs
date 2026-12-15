@@ -18,6 +18,7 @@ pub mod date_range;
 pub mod dedup;
 pub mod demo;
 pub mod demo_pdf;
+pub mod derived_wearables;
 pub mod documents;
 pub mod error;
 pub mod family;

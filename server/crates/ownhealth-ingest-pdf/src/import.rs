@@ -1429,6 +1429,17 @@ pub async fn assign_locked_document(
     if clash.is_some() {
         return Err(Error::Review("that profile already holds this file".into()));
     }
+    // A daily CSV's series stays on the profile it was imported for, with its original: moving the
+    // file alone would leave the series readable from neither profile.
+    let derived: bool = sqlx::query_scalar("select exists(select 1 from wearable_derivation where document_id = $1)")
+        .bind(document_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if derived {
+        return Err(Error::Review(
+            "this file holds a daily wearable series, so it cannot move to another profile".into(),
+        ));
+    }
     let cgm: bool = sqlx::query_scalar("select flags ? 'cgm_csv' from document where id = $1")
         .bind(document_id)
         .fetch_one(&mut *conn)
