@@ -4,7 +4,9 @@
 
 use anyhow::Context;
 use ownhealth_contract_tests::shape::assert_exact;
-use ownhealth_contract_tests::{ALL_SCOPES, Client, INSTRUCTIONS_PREFIX, LEGACY, MODERN, Mcp, assert_envelope, uniq};
+use ownhealth_contract_tests::{
+    ALL_SCOPES, Client, INSTRUCTIONS_PREFIX, LEGACY, MODERN, Mcp, assert_envelope, uniq,
+};
 use serde_json::{Value, json};
 
 fn v2_tools(tools: &[Value]) -> Vec<Value> {
@@ -66,23 +68,35 @@ async fn both_protocol_versions_on_one_stateless_endpoint() -> anyhow::Result<()
     assert_exact("mcp_initialize_legacy", &without_version(init))?;
     // stateless: no session id, and a call works without a handshake
     let raw = legacy
-        .post_raw(&json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}), &[])
+        .post_raw(
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+            &[],
+        )
         .await?;
     assert_eq!(raw.status, 200);
-    assert!(raw.header("mcp-session-id").is_none(), "the server must be stateless");
+    assert!(
+        raw.header("mcp-session-id").is_none(),
+        "the server must be stateless"
+    );
     assert!(
         raw.header("content-type")
             .is_some_and(|t| t.starts_with("application/json")),
         "JSON responses, not SSE"
     );
     assert_eq!(raw.json["id"], 7);
-    assert_envelope(&legacy.ok("get_health_status", json!({"profile": "alex"})).await?)?;
+    assert_envelope(
+        &legacy
+            .ok("get_health_status", json!({"profile": "alex"}))
+            .await?,
+    )?;
 
     let modern = Mcp::new(&plain)?.modern();
     let disc = modern.result("server/discover", json!({})).await?;
     assert_eq!(disc["supportedVersions"], json!([MODERN]));
     assert_exact("mcp_discover_modern", &without_version(disc))?;
-    let env = modern.ok("get_health_status", json!({"profile": "alex"})).await?;
+    let env = modern
+        .ok("get_health_status", json!({"profile": "alex"}))
+        .await?;
     assert_envelope(&env)?;
     // the modern list carries a private cache hint
     let list = modern.result("tools/list", json!({})).await?;
@@ -136,7 +150,11 @@ async fn missing_bad_and_revoked_tokens_are_401_with_the_metadata_url() -> anyho
         json!({"error": "invalid_token", "message": "A bearer token is required."})
     );
 
-    let meta = c.get("/.well-known/oauth-protected-resource").await?.expect(200)?.json;
+    let meta = c
+        .get("/.well-known/oauth-protected-resource")
+        .await?
+        .expect(200)?
+        .json;
     let mut scopes = ALL_SCOPES.to_vec();
     scopes.sort_unstable();
     assert_eq!(
@@ -144,7 +162,9 @@ async fn missing_bad_and_revoked_tokens_are_401_with_the_metadata_url() -> anyho
         json!({"resource": format!("{}/mcp", c.base), "resource_name": "OwnHealth", "bearer_methods_supported": ["header"], "scopes_supported": scopes})
     );
 
-    let bad = Mcp::new("oh_pat_AAAAAAAA_nope")?.post_raw(&msg, &[]).await?;
+    let bad = Mcp::new("oh_pat_AAAAAAAA_nope")?
+        .post_raw(&msg, &[])
+        .await?;
     assert_eq!(bad.status, 401);
     assert!(
         bad.header("www-authenticate")
@@ -190,7 +210,9 @@ async fn origin_must_match_the_public_url() -> anyhow::Result<()> {
     let m = Mcp::new(&plain)?;
     let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                       "params": {"protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
-    let r = m.post_raw(&init, &[("origin", "https://evil.example")]).await?;
+    let r = m
+        .post_raw(&init, &[("origin", "https://evil.example")])
+        .await?;
     assert_eq!(r.status, 403);
     assert_eq!(
         r.json,
@@ -199,7 +221,9 @@ async fn origin_must_match_the_public_url() -> anyhow::Result<()> {
     let base = c.base.clone();
     let r = m.post_raw(&init, &[("origin", base.as_str())]).await?;
     assert_eq!(r.status, 200);
-    let r = m.post_raw(&init, &[("origin", format!("{base}/").as_str())]).await?;
+    let r = m
+        .post_raw(&init, &[("origin", format!("{base}/").as_str())])
+        .await?;
     assert_eq!(r.status, 200, "a trailing slash is the same origin");
     Ok(())
 }
@@ -265,7 +289,9 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
         );
         assert_eq!(t["outputSchema"]["type"], "object");
         let blob = format!("{}{}", t["name"], t["inputSchema"]).to_lowercase();
-        for w in ["share", "export", "send", "email", "url", "webhook", "upload"] {
+        for w in [
+            "share", "export", "send", "email", "url", "webhook", "upload",
+        ] {
             assert!(!blob.contains(w), "{} mentions {w}", t["name"]);
         }
     }
@@ -278,10 +304,14 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
 #[ignore = "needs a running backend: contract-tests/run.sh rust"]
 async fn shipped_tool_descriptors_are_identical_on_both_protocols() -> anyhow::Result<()> {
     let c = Client::new()?;
-    let (_, plain) = c.token(json!({"scopes": ALL_SCOPES, "profiles": ["alex"]})).await?;
+    let (_, plain) = c
+        .token(json!({"scopes": ALL_SCOPES, "profiles": ["alex"]}))
+        .await?;
     let legacy = Mcp::new(&plain)?;
     let modern = Mcp::new(&plain)?.modern();
-    let shipped: Vec<Value> = serde_json::from_str(include_str!("../golden/mcp_tools_list_all_scopes.exact.json"))?;
+    let shipped: Vec<Value> = serde_json::from_str(include_str!(
+        "../golden/mcp_tools_list_all_scopes.exact.json"
+    ))?;
     let expected = names(&shipped);
 
     let mut encoded = Vec::new();
@@ -454,11 +484,16 @@ async fn tools_list_follows_the_grant_not_only_the_token() -> anyhow::Result<()>
         "a viewer's grant is read:summary"
     );
     let r = mcp
-        .call("search_observations", json!({"profile": slug, "query": "ldl"}))
+        .call(
+            "search_observations",
+            json!({"profile": slug, "query": "ldl"}),
+        )
         .await?;
     assert_eq!(r.code(), Some("scope_missing"));
     // a profile outside the token is profile_not_granted, naming the allowed slugs
-    let r = mcp.call("get_health_status", json!({"profile": "alex"})).await?;
+    let r = mcp
+        .call("get_health_status", json!({"profile": "alex"}))
+        .await?;
     assert_eq!(r.code(), Some("profile_not_granted"));
     assert_eq!(r.sc["allowed"], json!([slug]));
     assert_eq!(r.sc["fix"], json!(format!("Use one of: {slug}.")));
@@ -479,26 +514,44 @@ async fn resources_templates_and_prompts() -> anyhow::Result<()> {
 
     // the status resource is the tool's answer: same state_hash
     let read = m
-        .result("resources/read", json!({"uri": "ownhealth://profile/alex/status"}))
+        .result(
+            "resources/read",
+            json!({"uri": "ownhealth://profile/alex/status"}),
+        )
         .await?;
     let text = read["contents"][0]["text"].as_str().context("contents")?;
     let env: Value = serde_json::from_str(text)?;
-    let tool = m.ok("get_health_status", json!({"profile": "alex"})).await?;
+    let tool = m
+        .ok("get_health_status", json!({"profile": "alex"}))
+        .await?;
     assert_eq!(env["data"]["state_hash"], tool["data"]["state_hash"]);
     assert_eq!(read["contents"][0]["mimeType"], "application/json");
     let md = m
-        .result("resources/read", json!({"uri": "ownhealth://profile/alex/status.md"}))
+        .result(
+            "resources/read",
+            json!({"uri": "ownhealth://profile/alex/status.md"}),
+        )
         .await?;
     assert_eq!(md["contents"][0]["mimeType"], "text/markdown");
     let profiles = m
         .result("resources/read", json!({"uri": "ownhealth://profiles"}))
         .await?;
-    let p: Value = serde_json::from_str(profiles["contents"][0]["text"].as_str().context("profiles")?)?;
+    let p: Value = serde_json::from_str(
+        profiles["contents"][0]["text"]
+            .as_str()
+            .context("profiles")?,
+    )?;
     assert!(p.to_string().contains("alex"));
     let r = m
-        .request("resources/read", json!({"uri": "ownhealth://profile/sam/status"}))
+        .request(
+            "resources/read",
+            json!({"uri": "ownhealth://profile/sam/status"}),
+        )
         .await?;
-    assert!(!r["error"].is_null(), "a profile outside the token is refused: {r}");
+    assert!(
+        !r["error"].is_null(),
+        "a profile outside the token is refused: {r}"
+    );
 
     // a summary-only token sees fewer prompts, and a rendered prompt names the profile
     let few = c.mcp(&["read:summary"], &["alex"]).await?;
@@ -514,7 +567,10 @@ async fn resources_templates_and_prompts() -> anyhow::Result<()> {
         .await?;
     assert!(got["messages"].to_string().contains("alex"), "{got}");
     let r = m
-        .request("prompts/get", json!({"name": "no-such-prompt", "arguments": {}}))
+        .request(
+            "prompts/get",
+            json!({"name": "no-such-prompt", "arguments": {}}),
+        )
         .await?;
     assert_eq!(r["error"]["code"], -32602);
     Ok(())
