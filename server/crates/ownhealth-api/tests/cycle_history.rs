@@ -4244,9 +4244,10 @@ async fn cr_export_csv_uses_own_grant_not_emergency_wearables() -> R {
     set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
     sqlx::query(
         "insert into break_glass_request \
-         (profile_id, contact_user_id, categories, reason, requested_at, activates_at, expires_at, status) \
-         values ($1, $2, array['read:wearables'], 'Emergency review', now() - interval '1 minute', \
-                 now() - interval '1 minute', now() + interval '1 day', 'active')",
+         (profile_id, contact_user_id, categories, reason, requested_at, activates_at, owner_feed_at, activated_at, expires_at, status) \
+         values ($1, $2, array['read:wearables'], 'Emergency review', now() - interval '2 minutes', \
+                 now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', \
+                 now() + interval '1 day', 'active')",
     )
     .bind(alex)
     .bind(sam)
@@ -4276,7 +4277,7 @@ async fn cr_import_does_not_mark_new_item_id_unchanged_from_file_hash() -> R {
     let mut tx = a.rt.pool.begin().await?;
     let doc_id: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, filename, mime, size_bytes, blob_sha256, doc_type, status) \
-         values ($1, $2, 'cycle.csv', 'text/csv', $3, decode($4, 'hex'), 'cycle_import', 'active') returning id",
+         values ($1, $2, 'cycle.csv', 'text/csv', $3, decode($4, 'hex'), 'cycle', 'active') returning id",
     )
     .bind(a.family.household_id)
     .bind(alex)
@@ -4481,7 +4482,7 @@ async fn cr_gate_propagates_live_cycle_corroboration_to_primary_and_corrected_sr
         &mut c,
         &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn {
             kind: "agent_proposal".into(),
-            actor_kind: "agent".into(),
+            actor_kind: "token".into(),
             profile_id: Some(alex),
             ..ownhealth_core::provenance::SrcIn::manual(None)
         }),
