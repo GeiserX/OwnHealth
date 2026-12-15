@@ -1297,7 +1297,8 @@ impl Run<'_> {
         let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
         // judged on the value and bounds it stores: the received ones, of the range that applies
         let ctx = normalize::JudgingContext::new(timing, self.profile.sex_at_birth.as_deref(), self.profile.birth_date);
-        let sent = sent_range(row, &ctx);
+        let value_unit = normalize::units::unit_of(received_ucum.as_deref(), row.printed_unit.as_deref());
+        let sent = sent_range(row, &ctx, value_unit.as_deref(), lang);
         let received = normalize::Received {
             value_num: row.value_num,
             value_cmp: row.value_cmp.clone(),
@@ -1308,6 +1309,8 @@ impl Run<'_> {
             value_ucum: received_ucum.clone(),
             bounds_unit: sent.unit.clone(),
             ref_applies: sent.applies.clone().filter(|a| !a.is_empty()).map(Value::Object),
+            scale_conflict: sent.scale_conflict,
+            unitless_bounds: sent.unitless_bounds,
         };
         let normalized = normalize::normalize_received_row(
             &mut *conn,
@@ -2081,10 +2084,15 @@ pub(crate) fn accept_fhir_boxed<'c>(
     Box::pin(accept_fhir_item(conn, item, user_id, edits))
 }
 
-/// The reference range a FHIR row is judged and stored with: the one `normalize::pick_sent_range`
+/// The reference range a FHIR row is judged and stored with: the one `normalize::pick_sent_range_in`
 /// picks of the ranges its part of the resource sent, for the profile on the row's date.
-fn sent_range(row: &mapping::ObsRow, ctx: &normalize::JudgingContext) -> mapping::SentRange {
-    normalize::pick_sent_range(&row.ref_ranges, ctx)
+fn sent_range(
+    row: &mapping::ObsRow,
+    ctx: &normalize::JudgingContext,
+    value_unit: Option<&str>,
+    lang: &str,
+) -> mapping::SentRange {
+    normalize::pick_sent_range_in(&row.ref_ranges, ctx, value_unit, lang)
 }
 
 #[cfg(test)]

@@ -15,6 +15,10 @@ pub const ACT_CODE: &str = "http://terminology.hl7.org/CodeSystem/v3-ActCode";
 /// The typed fields of a medicine or supplement: `kind`, `name`, `strength`, `ingredient`.
 pub const MEDICATION_EXTENSION: &str = "urn:ownhealth:medication";
 
+/// Marks an exported FHIR `referenceRange` whose stored basis was explicitly unitless (`unit: None`)
+/// beside a unit-bearing value, so reimport does not substitute the value's unit.
+pub const REF_BASIS_UNITLESS_EXTENSION: &str = "urn:ownhealth:ref-basis-unitless";
+
 /// The HL7 v3-ActCode label external readers understand for one of our sensitivity tags. HL7 SEX
 /// covers sexual and reproductive health; our exact tag rides in `meta.tag` beside it.
 pub fn hl7_label(tag: &str) -> Option<&'static str> {

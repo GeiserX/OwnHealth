@@ -117,12 +117,21 @@ pub fn specimen_from_name(folded: &str) -> Option<&'static str> {
 
 re!(SUBSTANCE_FRACTION, r"mol/(?:[a-z]?)mol$");
 
+fn is_substance_fraction(ucum: &str) -> bool {
+    let mut s = ucum.trim();
+    while let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        s = inner.trim();
+    }
+    SUBSTANCE_FRACTION.is_match(s)
+}
+
 /// The unit's dimension matches the LOINC property. mmol/mol is a substance fraction (SFr) only.
 pub fn unit_fits(prop: &str, ucum: Option<&str>) -> bool {
     if prop == "Titr" {
-        // a dilution has no unit or a dimensionless one; mmol/mol cancels to no dimension too but
-        // is a substance fraction, never a titre
-        return ucum.is_none() || (u::dims_of(ucum) == Some(ZERO) && !SUBSTANCE_FRACTION.is_match(ucum.unwrap_or("")));
+        // a dilution has no unit or a dimensionless one; mmol/mol (including parenthesized
+        // spellings like `(mmol/mol)`) cancels to no dimension too but is a substance fraction,
+        // never a titre
+        return ucum.is_none() || (u::dims_of(ucum) == Some(ZERO) && !is_substance_fraction(ucum.unwrap_or("")));
     }
     let Some(allowed) = property_dims(prop) else {
         return true;
@@ -134,7 +143,7 @@ pub fn unit_fits(prop: &str, ucum: Option<&str>) -> bool {
         return false;
     }
     if dims == ZERO && matches!(prop, "SFr" | "MFr" | "NFr" | "VFr") {
-        return (prop == "SFr") == SUBSTANCE_FRACTION.is_match(ucum.unwrap_or(""));
+        return (prop == "SFr") == is_substance_fraction(ucum.unwrap_or(""));
     }
     true
 }
@@ -634,6 +643,7 @@ mod tests {
         assert!(unit_fits("Titr", None));
         assert!(unit_fits("Titr", Some("1")));
         assert!(!unit_fits("Titr", Some("mmol/mol")));
+        assert!(!unit_fits("Titr", Some("(mmol/mol)")));
         assert!(!unit_fits("Titr", Some("mol/mol")));
         assert!(!unit_fits("Titr", Some("mg/dL")));
     }

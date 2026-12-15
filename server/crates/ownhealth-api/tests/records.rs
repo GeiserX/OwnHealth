@@ -6966,28 +6966,28 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             ],
         },
         FixpointCase {
-            // queue alias_group edit stays stable under rederive and keeps its valid printed range
+            // queue identity edit on an unmapped analyte stays stable under rederive and keeps its valid printed range
             label: "queue_alias_group_edit_rederive_fixpoint",
             sex: "female",
-            seed: Seed::PrintedNamed {
-                name: "Glucose",
+            seed: Seed::Printed {
                 lang: "en",
                 range: "70 - 110",
                 value: "95",
                 unit: Some("mg/dL"),
             },
-            via: Via::Queue(json!({"alias_group": "glucose"})),
+            via: Via::Queue(json!({"loinc": "2345-7", "alias_group": "glucose"})),
             at: AT18,
             seed_flag: Some(Some("N")),
             born: None,
             check: Some(|row| {
                 (row.alias_group != "glucose"
+                    || row.loinc.as_deref() != Some("2345-7")
                     || row.ref_low != Some(rust_decimal::Decimal::from(70))
                     || row.ref_high != Some(rust_decimal::Decimal::from(110)))
                 .then(|| {
                     format!(
-                        "queue alias_group edit: group {}, bounds {:?} - {:?}",
-                        row.alias_group, row.ref_low, row.ref_high
+                        "queue identity edit: group {}, loinc {:?}, bounds {:?} - {:?}",
+                        row.alias_group, row.loinc, row.ref_low, row.ref_high
                     )
                 })
             }),
@@ -8157,5 +8157,58 @@ async fn queue_accept_refuses_analyte_edits_that_derived_layer_would_override() 
         .fetch_one(&a.rt.pool)
         .await?;
     assert_eq!(count, 0);
+    Ok(())
+}
+
+/// Unitless groups (INR, urine pH) store canonical UCUM codes (`{INR}`, `[pH]`) even when the
+/// report printed no unit: their unitless reference ranges must still judge on commit, in the
+/// rules engine, and across `rederive` without creating spurious superseding rows.
+#[tokio::test]
+async fn inr_and_ph_without_printed_unit_judge_and_survive_rederive() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectiveTiming, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let at = chrono::DateTime::parse_from_rfc3339(AT18)?;
+    let mut conn = a.rt.pool.acquire().await?;
+
+    for (name, value, range, want_flag) in [("INR", "1.5", "0.8 - 1.2", "H"), ("Urine pH", "8.5", "5.0 - 8.0", "H")] {
+        let normalized = ownhealth_normalize::normalize_pdf_row(
+            &mut conn,
+            &ownhealth_normalize::RowIn {
+                profile_id: pid,
+                printed_name: name,
+                printed_value: value,
+                printed_unit: None,
+                printed_range: Some(range),
+                printed_flag: None,
+                timing: EffectiveTiming::unspecified(at),
+                lang: "en",
+                specimen: None,
+                provider: None,
+                loinc: None,
+                method: None,
+                document_id: None,
+            },
+        )
+        .await?;
+        let obs = normalized.observation;
+        assert_eq!(obs.printed_unit, None, "{name}");
+        assert_eq!(obs.interpretation.as_deref(), Some(want_flag), "{name}");
+        let src = SrcIn {
+            profile_id: Some(pid),
+            ..SrcIn::new("manual")
+        };
+        commit_observation(&mut conn, &obs, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+    }
+
+    let changed = ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?;
+    assert_eq!(changed, 0, "rederive must not supersede unitless INR/pH rows");
+    drop(conn);
+
+    // Rules engine evaluates both unitless rows against their stored unitless bounds (no scale mismatch).
+    let (status, dash) = get(&a, "alex", "/profiles/alex/dashboard").await?;
+    assert_eq!(status, StatusCode::OK, "{dash}");
     Ok(())
 }

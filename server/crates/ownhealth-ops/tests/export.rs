@@ -495,12 +495,21 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
     let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
     let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
     let mut judged = std::collections::BTreeMap::new();
+    let mut ids = std::collections::BTreeSet::new();
     for (n, src) in srcs.iter().enumerate() {
         let source = format!("urn:ownhealth:src:{src}");
-        let resource = exported
+        let matches: Vec<&Value> = exported
             .iter()
-            .find(|r| r["meta"]["source"] == source.as_str())
-            .ok_or_else(|| anyhow::anyhow!("missing exported row of component {n}"))?;
+            .filter(|r| r["meta"]["source"] == source.as_str())
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly one exported row for component {n}, got {}",
+            matches.len()
+        );
+        let resource = matches[0];
+        ids.insert(resource["id"].as_str().expect("id").to_string());
         let components = resource["component"].as_array().expect("the row's component");
         assert_eq!(
             components.len(),
@@ -516,6 +525,11 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
             }
         }
     }
+    assert_eq!(
+        ids.len(),
+        2,
+        "split panel rows must have distinct exported ids: {ids:?}"
+    );
     assert_eq!(
         judged.values().map(Value::to_string).collect::<Vec<_>>(),
         ["\"N\"", "\"H\""]

@@ -164,6 +164,14 @@ pub struct RefBasis {
     #[serde(default)]
     pub unit: Option<String>,
     pub lang: String,
+    /// When true, the retained `printed_ref_range` is evidence only (e.g. after an archive
+    /// analyte change or a FHIR endpoint scale conflict) and never judges the row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
+    /// When true, the row's `loinc` and `alias_group` were explicitly chosen by a reviewer (e.g.
+    /// archive approval identity edit or proposal accept) and are preserved across `rederive`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_identity: bool,
 }
 
 fn laboratory() -> String {
@@ -570,6 +578,9 @@ pub struct Edited {
     /// Opt-in archive approval mode: convert printed bounds on a unit scale change, clear printed
     /// bounds on an analyte change, and keep a person-chosen `loinc`/`alias_group` identity.
     pub archive_reexpression: bool,
+    /// Keep the row's already-resolved `loinc` and `alias_group` (used by `accept_proposal` so an
+    /// unedited proposal is not re-resolved in a different document language).
+    pub keep_identity: bool,
 }
 
 /// A stored bound a reviewer left beside one they typed.
@@ -728,8 +739,7 @@ impl ObservationEdit {
         column!(value_text);
         column!(value_code);
         column!(printed_flag);
-        let previous_alias_group =
-            (self.loinc.is_some() || self.alias_group.is_some()).then(|| obs.alias_group.clone());
+        let prev_alias_group = obs.alias_group.clone();
         column!(loinc);
         column!(method);
         column!(specimen);
@@ -737,6 +747,9 @@ impl ObservationEdit {
             obs.alias_group = v;
             mark("alias_group");
         }
+        let loinc_edited = columns.contains("loinc");
+        let alias_group_edited = columns.contains("alias_group");
+        let previous_alias_group = (loinc_edited || alias_group_edited).then_some(prev_alias_group);
         if let Some(c) = &obs.value_cmp
             && !COMPARATORS.contains(&c.as_str())
         {
@@ -760,15 +773,15 @@ impl ObservationEdit {
             }
         }
         let mut edited = Edited {
-            loinc: self.loinc.is_some(),
-            alias_group: self.alias_group.is_some(),
+            loinc: loinc_edited,
+            alias_group: alias_group_edited,
             previous_alias_group,
             date: date_edited,
             archive_reexpression,
             ..Edited::default()
         };
-        // the unit: a code alone is the value's unit, so the display follows it outside archive
-        // mode; clinical archive approvals keep the received printed_unit (what the paper printed)
+        // the unit: a code alone is the value's unit, so the display follows it (the paper's
+        // original printed unit stays on the candidate row and document)
         let previous_unit = obs.unit_ucum.clone().or_else(|| obs.printed_unit.clone());
         let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);
@@ -776,23 +789,28 @@ impl ObservationEdit {
             edited.unit = true;
             edited.previous_unit = previous_unit;
             // the code the reviewer sent with the edit, changed or not: the judge checks the pair
-            // (a code it cannot read, or one on another scale than the display outside archive
-            // mode, is refused); a display edited with no code sent drops the old code, which
-            // named the old display
+            // (a code it cannot read, or one on another scale than the display, is refused); a
+            // display edited with no code sent drops the old code, which named the old display
             edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
-            let display_edited = display.is_some();
             obs.printed_unit = match (display, &ucum) {
                 (Some(d), _) => d,
-                (None, Some(code)) if !archive_reexpression => code.clone(),
-                (None, _) => obs.printed_unit,
+                (None, Some(code)) => code.clone(),
+                (None, None) => obs.printed_unit,
             };
             obs.unit_ucum = edited.ucum.clone();
-            if !archive_reexpression || display_edited {
-                mark("printed_unit");
-            }
+            mark("printed_unit");
             mark("unit_ucum");
         }
-        // the range: typed bounds are a typed range, a new text is read as printed
+        // the range: typed bounds are a typed range, a new text is read as printed.
+        // Consolidate range/bound invariants here so every approval path (review queue, archive,
+        // amended report) enforces them uniformly.
+        if matches!(self.printed_ref_range, Some(None))
+            && (matches!(self.ref_low, Some(Some(_))) || matches!(self.ref_high, Some(Some(_))))
+        {
+            return Err(Error::Invalid(
+                "a cleared printed range cannot keep reference bounds".into(),
+            ));
+        }
         let range = changed(&self.printed_ref_range, &obs.printed_ref_range);
         let low = changed(&self.ref_low, &obs.ref_low);
         let high = changed(&self.ref_high, &obs.ref_high);
@@ -827,8 +845,11 @@ impl ObservationEdit {
                 (Some(lo), None) => Some(format!("≥ {lo}")),
                 (None, None) => None,
             };
-            obs.printed_ref_range = match range {
-                Some(text) => text,
+            // Use field presence on `self.printed_ref_range`: if the reviewer explicitly supplied
+            // range text (even unchanged from the queued row), keep it so the judge validates it
+            // against the edited bounds; auto-generate `written` only when the field was omitted.
+            obs.printed_ref_range = match &self.printed_ref_range {
+                Some(text) => text.clone(),
                 None => written,
             };
             edited.bounds = true;
@@ -836,6 +857,15 @@ impl ObservationEdit {
             mark("ref_high");
             mark("printed_ref_range");
         } else if let Some(text) = range {
+            // Non-laboratory rows (e.g. vital-signs) are not reparsed by `judged`, so a text-only
+            // range edit cannot rebuild numeric bounds: refuse it when numeric bounds exist rather
+            // than silently clearing them.
+            if obs.category != "laboratory" && text.is_some() && (obs.ref_low.is_some() || obs.ref_high.is_some()) {
+                return Err(Error::Invalid(
+                    "Editing printed_ref_range on a non-laboratory observation requires ref_low or ref_high bounds."
+                        .into(),
+                ));
+            }
             obs.printed_ref_range = text;
             edited.range = true;
             mark("printed_ref_range");
@@ -1337,6 +1367,50 @@ mod tests {
         assert!(matches!(
             ObservationEdit::from_json(Some(&serde_json::json!([]))),
             Err(Error::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn observation_edit_enforces_range_bound_and_non_lab_rules() {
+        // Cleared printed range combined with a numeric bound is refused in ObservationEdit itself.
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({
+            "printed_ref_range": null,
+            "ref_high": "110",
+        })))
+        .expect("edit");
+        assert!(matches!(
+            edit.apply(queued(), EffectivePrecision::Exact),
+            Err(Error::Invalid(_))
+        ));
+
+        // Explicitly resubmitted range text is preserved for judge validation even when equal to
+        // the queued text, rather than being overwritten by auto-generated `written`.
+        let mut q = queued();
+        q.printed_ref_range = Some("< 5".into());
+        q.ref_high = Some(Decimal::from(5));
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({
+            "ref_low": "1",
+            "printed_ref_range": "< 5",
+        })))
+        .expect("edit");
+        let (obs, _, edited) = edit.apply(q, EffectivePrecision::Exact).expect("applied");
+        assert!(edited.bounds);
+        assert_eq!(obs.printed_ref_range.as_deref(), Some("< 5"));
+
+        // Text-only range edit on a non-laboratory row with numeric bounds is refused rather than
+        // silently clearing bounds that `judged` will not rebuild.
+        let mut vital = queued();
+        vital.category = "vital-signs".into();
+        vital.printed_ref_range = Some("100 - 130".into());
+        vital.ref_low = Some(Decimal::from(100));
+        vital.ref_high = Some(Decimal::from(130));
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({
+            "printed_ref_range": "100–130",
+        })))
+        .expect("edit");
+        assert!(matches!(
+            edit.apply(vital, EffectivePrecision::Exact),
+            Err(Error::Invalid(_))
         ));
     }
 }

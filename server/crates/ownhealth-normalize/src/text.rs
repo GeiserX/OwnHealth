@@ -783,6 +783,8 @@ pub struct Age {
     years: i32,
     months: Option<i32>,
     days: Option<i64>,
+    birth: Option<chrono::NaiveDate>,
+    date: Option<chrono::NaiveDate>,
 }
 
 impl Age {
@@ -802,6 +804,8 @@ impl Age {
             years,
             months: Some(months),
             days: Some((date - birth).num_days()),
+            birth: Some(birth),
+            date: Some(date),
         })
     }
 
@@ -811,6 +815,8 @@ impl Age {
             years,
             months: None,
             days: None,
+            birth: None,
+            date: None,
         }
     }
 
@@ -891,13 +897,34 @@ pub fn exact_decimal(v: &Value) -> Option<Decimal> {
 }
 
 /// True when the age fits every age bound of `a`; false when it does not, or when a bound is given
-/// at a precision the age is not known in. Each bound is compared with the age counted in the
-/// bound's own unit, as exact decimals.
+/// at a precision the age is not known in. Integer month bounds compare against the exact calendar
+/// month anniversary when `birth` and `date` are known, so a day after the 6-month anniversary
+/// matches `>= 6 mo` and not `<= 6 mo`.
 fn age_fits(a: &Map<String, Value>, age: Option<&Age>) -> bool {
     for key in AGE_KEYS {
         let Some(bound) = a.get(key) else { continue };
         let Some(age) = age else { return false };
-        let (Some(here), Some(bound)) = (age.count(age_key_unit(key)), exact_decimal(bound)) else {
+        let unit = age_key_unit(key);
+        let Some(bound) = exact_decimal(bound) else {
+            return false;
+        };
+        if unit == AgeUnit::Months
+            && bound.is_integer()
+            && let (Some(birth), Some(date)) = (age.birth, age.date)
+            && let Ok(m) = u32::try_from(bound.trunc())
+            && let Some(anniversary) = birth.checked_add_months(chrono::Months::new(m))
+        {
+            let fits = if key.starts_with("age_min") {
+                date >= anniversary
+            } else {
+                date <= anniversary
+            };
+            if !fits {
+                return false;
+            }
+            continue;
+        }
+        let Some(here) = age.count(unit) else {
             return false;
         };
         let fits = if key.starts_with("age_min") {
@@ -923,12 +950,62 @@ pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<
     pick_range_by(ranges, sex, age, |_, _| true)
 }
 
+/// True when `ranges` has two or more equally specific applicable bands that disagree for `(sex,
+/// age)` (as opposed to no band applying or missing demographics).
+pub fn has_conflicting_tie(ranges: &[RefRange], sex: Option<&str>, age: Option<&Age>) -> bool {
+    let empty = Map::new();
+    let applies = |r: &RefRange| r.applies_to.as_object().unwrap_or(&empty);
+    let mut best: Option<usize> = None;
+    let mut top_count = 0usize;
+    for r in ranges {
+        let a = applies(r);
+        if truthy(a.get("pregnancy")) {
+            continue;
+        }
+        if let Some(s) = a.get("sex")
+            && s.as_str() != sex
+        {
+            continue;
+        }
+        if !age_fits(a, age) {
+            continue;
+        }
+        let n = a.len();
+        match best {
+            Some(b) if n > b => {
+                best = Some(n);
+                top_count = 1;
+            }
+            Some(b) if n == b => top_count += 1,
+            None => {
+                best = Some(n);
+                top_count = 1;
+            }
+            _ => {}
+        }
+    }
+    top_count >= 2 && pick_range_at(ranges, sex, age).is_none()
+}
+
 /// [`pick_range_at`], where two equally specific bands that read the same are one band only when
 /// `same` also says so (a structured source's bands in two units, [`crate::pick_sent_range`]).
 pub fn pick_range_by<'r>(
     ranges: &'r [RefRange],
     sex: Option<&str>,
     age: Option<&Age>,
+    same: impl Fn(&RefRange, &RefRange) -> bool,
+) -> Option<&'r RefRange> {
+    pick_range_by_in(ranges, sex, age, "en", |_| None, same)
+}
+
+/// [`pick_range_by`] using `lang` and each band's effective unit (`band_unit`) to parse text-only
+/// ranges with the same parser that will judge them (`parse_range`).
+pub fn pick_range_by_in<'r>(
+    ranges: &'r [RefRange],
+    sex: Option<&str>,
+    age: Option<&Age>,
+    lang: &str,
+    band_unit: impl Fn(&'r RefRange) -> Option<&'r str>,
     same: impl Fn(&RefRange, &RefRange) -> bool,
 ) -> Option<&'r RefRange> {
     let empty = Map::new();
@@ -954,14 +1031,18 @@ pub fn pick_range_by<'r>(
     let first = top[0];
     let bounds = |r: &RefRange| (r.low, r.high, r.low_inclusive, r.high_inclusive);
     let first_titre = range_titre(&first.text);
-    // a band with no numbers and no code judges by its text, read as a range is typed (`< 50`);
-    // text that does not read as one is compared as written, unless it reads as a titre, which
-    // the titre reading compares (`<1/80 (IFI)` is `<1:80 (IFI)`)
+    // a band with no numbers and no code judges by its text, read with `parse_range` in the
+    // resource's language and the band's effective unit (falling back to manual/folded text),
+    // unless it reads as a titre, which the titre reading compares (`<1/80 (IFI)` is `<1:80 (IFI)`)
     let text_reading = |r: &RefRange| {
         (r.low.is_none() && r.high.is_none() && r.text_code.is_none() && range_titre(&r.text).is_none()).then(|| {
-            match parse_manual_range(&r.text) {
-                Some(p) => Ok((bounds(&p), p.text_code)),
-                None => Err(r.text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()),
+            let parsed = parse_range(&r.text, lang, band_unit(r));
+            if let Some(p) = pick_range_at(&parsed, sex, age) {
+                Ok((bounds(p), p.text_code.clone()))
+            } else if let Some(p) = parse_manual_range(&r.text) {
+                Ok((bounds(&p), p.text_code))
+            } else {
+                Err(r.text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
             }
         })
     };
@@ -1479,5 +1560,32 @@ mod tests {
         assert!(pick_range_at(&[band("< 50"), band("< 80")], None, Some(&child)).is_none());
         assert!(pick_range_at(&[band("< 50"), band("<50")], None, Some(&child)).is_some());
         assert!(pick_range_at(&[band("< 50"), band("< 50")], None, Some(&child)).is_some());
+    }
+
+    #[test]
+    fn month_bounds_use_exact_calendar_anniversary() {
+        let birth = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("birth");
+        let band = |key: &str, hi: i64| RefRange {
+            low: None,
+            high: Some(Decimal::from(hi)),
+            text: format!("< {hi}"),
+            applies_to: serde_json::json!({key: 6}),
+            low_inclusive: true,
+            high_inclusive: true,
+            text_code: None,
+        };
+        let ranges = [band("age_max_months", 50), band("age_min_months", 80)];
+        // Exact 6-month anniversary: both inclusive ranges match -> tie (None).
+        let anniv = Age::on(birth, chrono::NaiveDate::from_ymd_opt(2026, 7, 1).expect("d"));
+        assert_eq!(pick_range_at(&ranges, None, anniv.as_ref()), None);
+        // Day after 6-month anniversary and July 21: only >= 6 mo matches.
+        for day in [2, 21] {
+            let after = Age::on(birth, chrono::NaiveDate::from_ymd_opt(2026, 7, day).expect("d"));
+            assert_eq!(
+                pick_range_at(&ranges, None, after.as_ref()).and_then(|r| r.high),
+                Some(Decimal::from(80)),
+                "2026-07-{day}"
+            );
+        }
     }
 }

@@ -509,10 +509,24 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),
             };
+            let mut split_panel = false;
             if table == "observation"
                 && let Some(part) = src_id.as_ref().and_then(|s| parts.get(s))
             {
+                let before_components = res
+                    .get("component")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
                 crate::ips::only_shown(&mut res, std::slice::from_ref(part));
+                let after_components = res
+                    .get("component")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if before_components > 1 && after_components != before_components {
+                    split_panel = true;
+                }
             }
             if let Some(Json(conditions)) = family_conditions
                 && ancestor.is_none()
@@ -527,7 +541,7 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
                 .unwrap_or("Basic")
                 .to_string();
             res.insert("resourceType".into(), json!(rtype));
-            if !res.contains_key("id") {
+            if split_panel || !res.contains_key("id") {
                 res.insert("id".into(), json!(id));
             }
             // the typed columns the resource does not say (privacy labels, a medicine's own fields),

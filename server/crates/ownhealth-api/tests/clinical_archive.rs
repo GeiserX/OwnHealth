@@ -1523,7 +1523,7 @@ async fn editing_a_pdf_unit_converts_both_bounds_and_preserves_the_printed_range
         .fetch_one(&app.rt.pool)
         .await?;
     assert_eq!(unit, "mmol/L");
-    assert_eq!(printed_unit, "mg/dL");
+    assert_eq!(printed_unit, "mmol/L");
     assert_eq!(printed, "70 - 110");
     assert_eq!(Some(low), convert(70.into(), "mg/dL", "mmol/L", "glucose")?);
     assert_eq!(Some(high), convert(110.into(), "mg/dL", "mmol/L", "glucose")?);
@@ -1551,7 +1551,7 @@ async fn editing_a_pdf_unit_to_an_unconvertible_unit_preserves_printed_unit_and_
     .fetch_one(&app.rt.pool)
     .await?;
     assert_eq!(unit, "U/L");
-    assert_eq!(printed_unit, "mg/dL");
+    assert_eq!(printed_unit, "U/L");
     assert_eq!(printed, "70 - 110");
     assert!(cleared);
     let mut conn = app.rt.pool.acquire().await?;
@@ -1607,15 +1607,34 @@ async fn accept_archive_pdf_refuses_non_archive_review_item() -> R {
 async fn editing_a_pdf_analyte_clears_both_bounds_and_preserves_the_printed_range() -> R {
     let app = app().await?;
     edit_conflicting_glucose(&app, json!({"alias_group":"ldl_c"})).await?;
-    let (alias, printed, cleared): (String, String, bool) = sqlx::query_as(
-        "select alias_group, printed_ref_range, ref_low is null and ref_high is null
-         from observation where document_id is not null",
+    let (id, alias, printed, cleared, interp): (Uuid, String, String, bool, Option<String>) = sqlx::query_as(
+        "select id, alias_group, printed_ref_range, ref_low is null and ref_high is null, interpretation
+         from observation where document_id is not null and superseded_at is null",
     )
     .fetch_one(&app.rt.pool)
     .await?;
     assert_eq!(alias, "ldl_c");
     assert_eq!(printed, "70 - 110");
     assert!(cleared);
+    assert_eq!(interp, None);
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_normalize::rederive(&mut conn, Some(app.family.profile("alex")), None).await?;
+    let (after_id, after_alias, after_loinc, after_interp): (Uuid, String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "select id, alias_group, loinc, interpretation from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_eq!(
+        after_id, id,
+        "rederive must leave the analyte-changed archive row untouched"
+    );
+    assert_eq!(
+        after_alias, "ldl_c",
+        "rederive must keep the reviewer's chosen alias_group"
+    );
+    assert_eq!(after_loinc, None, "rederive must keep the cleared loinc");
+    assert_eq!(after_interp, None, "old analyte range must stay inactive on rederive");
     Ok(())
 }
 

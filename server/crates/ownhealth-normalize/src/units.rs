@@ -480,6 +480,15 @@ pub fn is_absent_unit(printed: Option<&str>) -> bool {
     })
 }
 
+/// Parse a unit string as a valid UCUM code first (preserving exact UCUM spellings like `m/uL`
+/// for metres per microlitre), falling back to display-unit synonyms (`to_ucum`) only when it is
+/// not already valid UCUM.
+fn parsed_unit(s: &str) -> Option<Unit> {
+    parse_ucum(s)
+        .ok()
+        .or_else(|| to_ucum(Some(s)).and_then(|u| parse_ucum(&u).ok()))
+}
+
 /// The scale rule for reference ranges: true when a value in `value_unit` reads on the scale of a
 /// range read in `range_unit`. That holds when neither prints a unit, when both print the same unit,
 /// or when one converts to the other by a factor of exactly 1 (`/uL` and `/mm3`). A unit on one side
@@ -489,14 +498,11 @@ pub fn same_scale(range_unit: Option<&str>, value_unit: Option<&str>) -> bool {
         _ if is_absent_unit(range_unit) && is_absent_unit(value_unit) => true,
         _ if is_absent_unit(range_unit) || is_absent_unit(value_unit) => false,
         (Some(r), Some(v)) if fold_unit(r) == fold_unit(v) => true,
-        _ => match (to_ucum(range_unit), to_ucum(value_unit)) {
-            (Some(a), Some(b)) if a == b => true,
-            (Some(a), Some(b)) => match (parse_ucum(&a), parse_ucum(&b)) {
-                (Ok(x), Ok(y)) => x.dims == y.dims && x.factor == y.factor,
-                _ => false,
-            },
+        (Some(r), Some(v)) => match (parsed_unit(r), parsed_unit(v)) {
+            (Some(x), Some(y)) => x.dims == y.dims && x.factor == y.factor,
             _ => false,
         },
+        _ => false,
     }
 }
 
@@ -507,17 +513,23 @@ pub(crate) fn same_ucum_scale(a: &str, b: &str) -> bool {
 }
 
 /// The unit of a value, or of one reference bound, as every scale decision reads it: the UCUM code
-/// its source gave when we can read it, else its display unit read as UCUM, else the display unit as
-/// printed, so two units we cannot read stay two units. None when neither names a unit. Each endpoint
-/// of a range has a unit of its own.
+/// its source gave when we can read it (parsed as UCUM directly before trying display aliases so
+/// valid UCUM codes like `m/uL` keep their UCUM meaning), else its display unit read as UCUM, else
+/// the display unit as printed, so two units we cannot read stay two units. None when neither names
+/// a unit. Each endpoint of a range has a unit of its own.
 ///
 /// This is the one place a unit is chosen for a scale decision: writers, the review judge, rederive,
 /// the trend view and the rules engine pass their units through it and compare them with
 /// [`same_scale`], and never read a display unit or a stored `unit_ucum` for a scale by themselves.
 pub fn unit_of(ucum: Option<&str>, display: Option<&str>) -> Option<String> {
     let code = ucum.map(str::trim).filter(|c| !is_absent_unit(Some(c)));
-    if let Some(code) = code.and_then(|c| to_ucum(Some(c))).filter(|c| parse_ucum(c).is_ok()) {
-        return Some(code);
+    if let Some(code) = code {
+        if parse_ucum(code).is_ok() {
+            return Some(code.to_string());
+        }
+        if let Some(mapped) = to_ucum(Some(code)).filter(|c| parse_ucum(c).is_ok()) {
+            return Some(mapped);
+        }
     }
     if is_absent_unit(display) {
         return None;
@@ -775,5 +787,12 @@ mod tests {
                 "{unit}"
             );
         }
+    }
+
+    #[test]
+    fn unit_of_and_same_scale_preserve_valid_ucum_m_per_ul() {
+        assert_eq!(unit_of(Some("m/uL"), None).as_deref(), Some("m/uL"));
+        assert!(!same_scale(Some("10*6/uL"), Some("m/uL")));
+        assert_eq!(unit_of(None, Some("m/ul")).as_deref(), Some("10*6/uL"));
     }
 }

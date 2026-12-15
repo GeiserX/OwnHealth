@@ -323,6 +323,7 @@ pub struct Judged<'a> {
     interpretation: Option<&'a str>,
     ref_low: Option<&'a Decimal>,
     ref_high: Option<&'a Decimal>,
+    ref_applies: Option<&'a Value>,
     printed_ref_range: Option<&'a str>,
     printed_unit: Option<&'a str>,
     unit_ucum: Option<&'a str>,
@@ -339,6 +340,7 @@ impl<'a> Judged<'a> {
             interpretation: o.interpretation.as_deref(),
             ref_low: o.ref_low.as_ref(),
             ref_high: o.ref_high.as_ref(),
+            ref_applies: o.ref_applies.as_ref(),
             printed_ref_range: o.printed_ref_range.as_deref(),
             printed_unit: o.printed_unit.as_deref(),
             unit_ucum: o.unit_ucum.as_deref(),
@@ -355,6 +357,7 @@ impl<'a> Judged<'a> {
             interpretation: o.interpretation.as_deref(),
             ref_low: o.ref_low.as_ref(),
             ref_high: o.ref_high.as_ref(),
+            ref_applies: o.ref_applies.as_ref(),
             printed_ref_range: o.printed_ref_range.as_deref(),
             printed_unit: o.printed_unit.as_deref(),
             unit_ucum: o.unit_ucum.as_deref(),
@@ -381,7 +384,8 @@ impl<'a> Judged<'a> {
     }
 
     /// `referenceRange`: the stored bounds, each endpoint in the unit of its basis ([`bounds_unit`]),
-    /// and the printed text; none when the row stores neither.
+    /// the selected range's age/sex applicability (`ref_applies`), and the printed text; none when
+    /// the row stores neither.
     fn reference_range(&self) -> Value {
         let (unit, code) = bounds_unit(self.basis, self.printed_unit, self.unit_ucum);
         // an endpoint is written only with its value: a unit alone states no bound
@@ -394,10 +398,62 @@ impl<'a> Judged<'a> {
             ]),
             None => Value::Null,
         };
+        let (age, applies_to) = self.ref_applies.and_then(Value::as_object).map_or(
+            (Value::Null, Value::Null),
+            |applies| {
+                let age_end = |keys: [(&str, &str); 5]| {
+                    keys.into_iter().find_map(|(k, u)| {
+                        applies.get(k).filter(|v| !v.is_null()).map(|v| {
+                            json!({"value": v, "unit": u, "system": UCUM, "code": u})
+                        })
+                    })
+                };
+                let low = age_end([
+                    ("age_min", "a"),
+                    ("age_min_months", "mo"),
+                    ("age_min_days", "d"),
+                    ("age_min_hours", "h"),
+                    ("age_min_minutes", "min"),
+                ]);
+                let high = age_end([
+                    ("age_max", "a"),
+                    ("age_max_months", "mo"),
+                    ("age_max_days", "d"),
+                    ("age_max_hours", "h"),
+                    ("age_max_minutes", "min"),
+                ]);
+                let age = drop_none(vec![
+                    ("low", low.unwrap_or(Value::Null)),
+                    ("high", high.unwrap_or(Value::Null)),
+                ]);
+                let age = if age.as_object().is_none_or(Map::is_empty) {
+                    Value::Null
+                } else {
+                    age
+                };
+                let applies_to = match applies.get("sex").and_then(Value::as_str) {
+                    Some("female") => json!([{"coding": [{"system": "http://snomed.info/sct", "code": "248152002", "display": "Female"}]}]),
+                    Some("male") => json!([{"coding": [{"system": "http://snomed.info/sct", "code": "248153007", "display": "Male"}]}]),
+                    _ => Value::Null,
+                };
+                (age, applies_to)
+            },
+        );
+        let unitless_ext = if self.basis.is_some_and(|b| b.unit.is_none())
+            && (self.ref_low.is_some() || self.ref_high.is_some())
+            && (self.unit_ucum.is_some_and(|u| !u.is_empty()) || self.printed_unit.is_some_and(|u| !u.is_empty()))
+        {
+            json!([{"url": local::REF_BASIS_UNITLESS_EXTENSION, "valueBoolean": true}])
+        } else {
+            Value::Null
+        };
         let reference = drop_none(vec![
             ("low", endpoint(self.ref_low)),
             ("high", endpoint(self.ref_high)),
+            ("appliesTo", applies_to),
+            ("age", age),
             ("text", s(self.printed_ref_range)),
+            ("extension", unitless_ext),
         ]);
         if reference.as_object().is_none_or(Map::is_empty) {
             Value::Null
@@ -477,8 +533,15 @@ impl<'a> Judged<'a> {
                     put(part, "interpretation", self.interpretation());
                     put(part, "referenceRange", self.reference_range());
                     if let Some(Value::Object(q)) = part.get_mut("valueQuantity") {
-                        for (k, v) in self.quantity_unit() {
-                            put(q, k, v);
+                        let keep_non_ucum = self.unit_ucum.is_none_or(str::is_empty)
+                            && q.get("unit").and_then(Value::as_str) == self.printed_unit
+                            && q.get("system")
+                                .and_then(Value::as_str)
+                                .is_some_and(|sys| !sys.is_empty() && sys != UCUM);
+                        if !keep_non_ucum {
+                            for (k, v) in self.quantity_unit() {
+                                put(q, k, v);
+                            }
                         }
                     }
                 }
@@ -1275,5 +1338,52 @@ mod tests {
             immunization(&first)["protocolApplied"],
             json!([{"doseNumberPositiveInt": 1}])
         );
+    }
+
+    #[test]
+    fn judged_fhir_exports_ref_applies_unitless_extension_and_preserves_non_ucum_quantity() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-09-14T08:00:00Z").expect("at");
+        let timing = EffectiveTiming::exact(at);
+        let mut obs = ObservationIn::from_json(json!({
+            "profile_id": uuid::Uuid::nil(),
+            "printed_name": "Glucose",
+            "printed_value": "92",
+            "printed_unit": "mg/dL",
+            "unit_ucum": "mg/dL",
+            "value_num": "92",
+            "printed_ref_range": "70 - 110",
+            "ref_low": "70",
+            "ref_high": "110",
+            "ref_applies": {"age_min": 18, "sex": "female"},
+            "ref_basis": {"source": "received", "unit": null, "lang": "en"},
+            "alias_group": "glucose",
+            "derivation_version": "test",
+            "effective_at": "2026-09-14T08:00:00+00:00",
+        }))
+        .expect("obs");
+        let rr = Judged::of_new(&obs, timing).reference_range();
+        assert_eq!(rr[0]["age"]["low"]["value"], json!(18));
+        assert_eq!(rr[0]["age"]["low"]["code"], json!("a"));
+        assert_eq!(rr[0]["appliesTo"][0]["coding"][0]["code"], json!("248152002"));
+        assert_eq!(rr[0]["extension"][0]["url"], json!(local::REF_BASIS_UNITLESS_EXTENSION));
+        assert_eq!(rr[0]["extension"][0]["valueBoolean"], json!(true));
+
+        // Non-UCUM valueQuantity system/code is preserved when unit was not edited.
+        obs.unit_ucum = None;
+        obs.printed_unit = Some("custom-u".into());
+        let sent = serde_json::from_value::<Map<String, Value>>(json!({
+            "resourceType": "Observation",
+            "effectiveDateTime": "2026-09-14T08:00:00+00:00",
+            "valueQuantity": {
+                "value": 92,
+                "unit": "custom-u",
+                "system": "http://example.org/units",
+                "code": "CU"
+            }
+        }))
+        .expect("sent");
+        let applied = Judged::of_new(&obs, timing).from_part(ValuePart::Resource).apply(sent);
+        assert_eq!(applied["valueQuantity"]["system"], json!("http://example.org/units"));
+        assert_eq!(applied["valueQuantity"]["code"], json!("CU"));
     }
 }

@@ -681,6 +681,10 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
                     .iter()
                     .any(|c| c.get("code").and_then(Value::as_str) == Some("normal"))
             });
+            let unitless_bounds = list(Some(rr), "extension").iter().any(|e| {
+                e.get("url").and_then(Value::as_str) == Some(ownhealth_core::fhir::local::REF_BASIS_UNITLESS_EXTENSION)
+                    && e.get("valueBoolean").and_then(Value::as_bool) == Some(true)
+            });
             SentRange {
                 text,
                 low,
@@ -688,6 +692,8 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
                 unit,
                 applies: sent_applies(rr),
                 normal,
+                scale_conflict: !one_scale,
+                unitless_bounds,
             }
         })
         .collect()

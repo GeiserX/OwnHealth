@@ -677,10 +677,19 @@ async fn read_in(
                 .and_then(|x| x.rsplit_once('#'))
                 .map_or("", |(_, p)| p)
                 .to_string();
-            match panels
-                .iter_mut()
-                .find(|(c, _)| sent_resource(&found_here[*c]) == Some(sent))
-            {
+            let timing_of = |row: &Map<String, Value>| {
+                row.get("fhir").and_then(Value::as_object).map(|f| {
+                    (
+                        f.get("effectiveDateTime").cloned(),
+                        f.get("effectivePeriod").cloned(),
+                        f.get("effectiveInstant").cloned(),
+                    )
+                })
+            };
+            let this_timing = timing_of(&found_here[i]);
+            match panels.iter_mut().find(|(c, _)| {
+                sent_resource(&found_here[*c]) == Some(sent) && timing_of(&found_here[*c]) == this_timing
+            }) {
                 Some((_, parts)) => {
                     again.insert(st(r, "id").to_string());
                     parts.push((i, part));

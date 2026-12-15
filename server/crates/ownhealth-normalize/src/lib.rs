@@ -221,6 +221,12 @@ pub struct Received {
     /// The sex and age the sent range applies to, when the source sent several ranges and one was
     /// picked for this row by them.
     pub ref_applies: Option<Value>,
+    /// True when the sent range's endpoints were on conflicting scales (so retained text must not
+    /// be judged in the value's unit).
+    pub scale_conflict: bool,
+    /// True when the exported range carried `REF_BASIS_UNITLESS_EXTENSION` (bounds were explicitly
+    /// unitless beside a unit-bearing value).
+    pub unitless_bounds: bool,
 }
 
 /// One FHIR `referenceRange` as sent, read by the FHIR importer
@@ -241,6 +247,11 @@ pub struct SentRange {
     pub applies: Option<serde_json::Map<String, Value>>,
     /// The range is a normal range: it has no `type`, or the type `normal`.
     pub normal: bool,
+    /// The two endpoints carried units on incompatible scales; retained text must not be judged in
+    /// the observation value's unit.
+    pub scale_conflict: bool,
+    /// The range carried `REF_BASIS_UNITLESS_EXTENSION`: its bounds are explicitly unitless.
+    pub unitless_bounds: bool,
 }
 
 /// The range a FHIR row is judged and stored with, of the ranges its part of the resource sent
@@ -252,6 +263,13 @@ pub struct SentRange {
 /// applies, or one applies to something we cannot read, the row stores no range and the flag the
 /// source sent stands. The ranges as sent stay in the stored resource.
 pub fn pick_sent_range(sent: &[SentRange], ctx: &JudgingContext) -> SentRange {
+    pick_sent_range_in(sent, ctx, None, "en")
+}
+
+/// [`pick_sent_range`] with the original FHIR value unit (`value_unit`) and resource language
+/// (`lang`) so tied ranges compare their effective units (`unit.or(value_unit)`) and parse
+/// text-only ranges with the same language and unit that will judge them.
+pub fn pick_sent_range_in(sent: &[SentRange], ctx: &JudgingContext, value_unit: Option<&str>, lang: &str) -> SentRange {
     let normal: Vec<&SentRange> = sent.iter().filter(|r| r.normal).collect();
     let candidates: Vec<&SentRange> = if normal.is_empty() && sent.len() == 1 {
         sent.iter().collect()
@@ -279,10 +297,19 @@ pub fn pick_sent_range(sent: &[SentRange], ctx: &JudgingContext) -> SentRange {
         })
         .collect();
     let index = |band: &RefRange| bands.iter().position(|b| std::ptr::eq(b, band));
-    let unit = |band: &RefRange| index(band).and_then(|i| candidates[i].unit.as_deref());
+    let eff_unit = |band: &RefRange| {
+        index(band).and_then(|i| {
+            let c = candidates[i];
+            if c.unitless_bounds {
+                None
+            } else {
+                c.unit.as_deref().or(value_unit)
+            }
+        })
+    };
     // placed by the age at the precision each range gives its ages in (years, months or days)
-    text::pick_range_by(&bands, ctx.sex(), ctx.age_at_precision(), |a, b| {
-        units::same_scale(unit(a), unit(b))
+    text::pick_range_by_in(&bands, ctx.sex(), ctx.age_at_precision(), lang, eff_unit, |a, b| {
+        units::same_scale(eff_unit(a), eff_unit(b))
     })
     .and_then(index)
     .map_or_else(SentRange::default, |i| candidates[i].clone())
@@ -452,6 +479,9 @@ impl BoundsJudge {
         let Some(basis) = basis else {
             return true;
         };
+        if basis.inactive {
+            return false;
+        }
         let key = (
             basis.unit.clone(),
             value_ucum.map(str::to_string),
@@ -1132,6 +1162,7 @@ mod tests {
             unit: Some(unit.into()),
             applies: Some(serde_json::Map::new()),
             normal: true,
+            ..SentRange::default()
         }
     }
 
@@ -1181,6 +1212,8 @@ mod tests {
             source: BoundsSource::Received,
             unit: unit.map(str::to_string),
             lang: "en".into(),
+            inactive: false,
+            keep_identity: false,
         };
         let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
         let mg = basis(Some("mg/dL"));
@@ -1204,5 +1237,32 @@ mod tests {
                 bounds_judge(low, high, b, code, display),
             );
         }
+    }
+
+    #[test]
+    fn pick_sent_range_in_compares_effective_units_and_locale_text() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00").expect("instant");
+        let ctx = JudgingContext::new(ownhealth_core::observations::EffectiveTiming::exact(at), None, None);
+        let mgdl = sent(70, 100, "mg/dL");
+        let unitless = SentRange {
+            unit: None,
+            ..mgdl.clone()
+        };
+        assert_eq!(
+            pick_sent_range_in(&[mgdl.clone(), unitless], &ctx, Some("mg/dL"), "en").low,
+            Some(Decimal::from(70))
+        );
+
+        let text_range = |t: &str| SentRange {
+            text: Some(t.into()),
+            applies: Some(serde_json::Map::new()),
+            normal: true,
+            ..SentRange::default()
+        };
+        let es_pair = [text_range("<2.234"), text_range("<2,234")];
+        assert_eq!(
+            pick_sent_range_in(&es_pair, &ctx, Some("/uL"), "es"),
+            SentRange::default()
+        );
     }
 }
