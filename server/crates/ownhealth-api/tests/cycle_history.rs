@@ -229,7 +229,7 @@ async fn the_history_keeps_logged_days_and_periods_apart_and_counts_unknown_days
     }
     let (s, h) = get(
         &a,
-        "/profiles/alex/cycle/history?from=2026-09-01&to=2026-09-10&as_of=2026-09-10",
+        "/profiles/alex/cycle/history?from=2026-09-01&to=2026-09-10&as_of=2026-09-29",
     )
     .await?;
     assert_eq!(s, StatusCode::OK, "{h}");
@@ -981,13 +981,21 @@ async fn a_moved_item_on_a_taken_date_audits_the_day_it_shows() -> R {
     .bind(a.family.profile("alex"))
     .fetch_one(&a.rt.pool)
     .await?;
+    let taken: Uuid = sqlx::query_scalar(
+        "select id from cycle_entry where profile_id = $1 and entry_date = '2026-09-03' and status = 'current'",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_one(&a.rt.pool)
+    .await?;
     let audited: Vec<String> = sqlx::query_scalar(
         "select coalesce(resource_ids, '{}') from audit_event where resource_type = 'cycle_import' \
          and action = 'read' order by id desc limit 1",
     )
     .fetch_one(&a.rt.pool)
     .await?;
-    assert_eq!(audited, vec![shown.to_string()]);
+    let mut expected = vec![shown.to_string(), taken.to_string()];
+    expected.sort();
+    assert_eq!(audited, expected);
     Ok(())
 }
 
@@ -1320,12 +1328,21 @@ async fn mcp(a: &App, token: &str, method: &str, params: Value) -> anyhow::Resul
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header("mcp-protocol-version", "2026-07-28")
         .header("mcp-method", method)
-        .header("mcp-name", name)
+        .header("mcp-name", &name)
         .body(Body::from(call.to_string()))?;
     let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
     let v: Value = serde_json::from_slice(&bytes)?;
-    Ok(v["result"].clone())
+    anyhow::ensure!(
+        v.get("error").is_none(),
+        "MCP JSON-RPC error for {method} ({name}): {}",
+        v["error"]
+    );
+    let result = v
+        .get("result")
+        .filter(|r| r.is_object())
+        .with_context(|| format!("MCP response for {method} ({name}) missing result object: {v}"))?;
+    Ok(result.clone())
 }
 
 async fn tool(a: &App, token: &str, name: &str, args: Value) -> anyhow::Result<Value> {
@@ -1919,7 +1936,7 @@ async fn cr3_a_cycle_file_also_read_as_cgm_stays_behind_the_cycle_gate() -> R {
     // with both does; one with read:wearables alone does not learn the file exists.
     let file = format!("/documents/{doc}/file");
     for (categories, listed, read) in [
-        (&["read:records", "read:sensitive"][..], false, StatusCode::FORBIDDEN),
+        (&["read:records", "read:sensitive"][..], false, StatusCode::NOT_FOUND),
         (
             &["read:records", "read:sensitive", "read:wearables"][..],
             true,
@@ -2794,5 +2811,892 @@ async fn an_mcp_end_inside_a_month_known_end_is_refused() -> R {
     )
     .await?;
     assert_eq!(tool_error(&r), None, "{r}");
+    Ok(())
+}
+
+/// Grant `user` on `profile` a specific role and categories, returning a clean starting grant.
+async fn set_grant(a: &App, user: &str, profile: &str, role: &str, categories: &[&str]) -> R {
+    let uid = a.family.user(user);
+    let pid = a.family.profile(profile);
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories) values ($1, $2, $3, $4) \
+         on conflict (user_id, profile_id) do update set role = excluded.role, categories = excluded.categories",
+    )
+    .bind(pid)
+    .bind(uid)
+    .bind(role)
+    .bind(categories)
+    .execute(&a.rt.pool)
+    .await?;
+    Ok(())
+}
+
+// Major 1: REST cycle read paths must exclude CGM-gated cycle records for callers without
+// read:wearables, matching MCP's hidden_record_sources rule.
+#[tokio::test]
+async fn cr7_m1_rest_cycle_reads_hide_cgm_gated_records_without_wearables() -> R {
+    let a = app().await?;
+    let csv = concat!(
+        "record,date,flow,start,end\n",
+        "day,2026-08-01,heavy,,\n",
+        "day,2026-08-29,heavy,,\n",
+        "period,,,2026-08-01,2026-08-04\n",
+        "period,,,2026-08-29,2026-09-01\n",
+    );
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("document_id")?.parse()?;
+    // Tag the cycle CSV document as a CGM CSV too -> requires CYCLE_CGM_DATA (including read:wearables).
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+        .bind(doc_id)
+        .execute(&a.rt.pool)
+        .await?;
+
+    let (s, full_hist) = get(&a, "/profiles/alex/cycle/history?from=2026-08-01&to=2026-09-30").await?;
+    assert_eq!(s, StatusCode::OK, "{full_hist}");
+    let entry_id = full_hist["entries"][0]["id"].as_str().context("entry id")?.to_string();
+    let interval_id = full_hist["intervals"][0]["id"]
+        .as_str()
+        .context("interval id")?
+        .to_string();
+    assert_eq!(full_hist["entries"].as_array().map(Vec::len), Some(2));
+    assert_eq!(full_hist["intervals"].as_array().map(Vec::len), Some(2));
+
+    // Grant sam read:records + read:sensitive (CYCLE_DATA) WITHOUT read:wearables.
+    set_grant(&a, "sam", "alex", "viewer", &["read:records", "read:sensitive"]).await?;
+
+    let (s, hist) = req(
+        &a,
+        "sam",
+        Method::GET,
+        "/profiles/alex/cycle/history?from=2026-08-01&to=2026-09-30",
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{hist}");
+    assert_eq!(
+        hist["entries"],
+        json!([]),
+        "CGM-gated entries hidden from history: {hist}"
+    );
+    assert_eq!(
+        hist["intervals"],
+        json!([]),
+        "CGM-gated intervals hidden from history: {hist}"
+    );
+    assert_eq!(hist["logged_cycles"], json!([]), "{hist}");
+    assert_eq!(hist["period_cycles"], json!([]), "{hist}");
+
+    let (s, intervals) = req(&a, "sam", Method::GET, "/profiles/alex/cycle/intervals", None).await?;
+    assert_eq!(s, StatusCode::OK, "{intervals}");
+    assert_eq!(intervals["items"], json!([]), "{intervals}");
+
+    let (s, one_interval) = req(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/cycle/intervals/{interval_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{one_interval}");
+
+    let (s, versions) = req(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/cycle/{entry_id}/versions"),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{versions}");
+
+    let (s, raw_export, _) = raw(&a, "sam", Method::GET, "/profiles/alex/cycle/export", None).await?;
+    assert_eq!(s, StatusCode::OK);
+    let export_text = String::from_utf8(raw_export)?;
+    assert!(
+        !export_text.contains("2026-08-01"),
+        "export leaked hidden entry: {export_text}"
+    );
+    assert!(
+        !export_text.contains("2026-08-29"),
+        "export leaked hidden period: {export_text}"
+    );
+
+    let (s, priv_list) = req(&a, "sam", Method::GET, "/profiles/alex/cycle", None).await?;
+    assert_eq!(s, StatusCode::OK, "{priv_list}");
+    assert_eq!(priv_list["items"], json!([]), "{priv_list}");
+    assert_eq!(priv_list["cycles"], json!([]), "{priv_list}");
+
+    let (s, priv_one) = req(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/cycle/{entry_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{priv_one}");
+
+    // Control: adding read:wearables restores access on every route.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "viewer",
+        &["read:records", "read:sensitive", "read:wearables"],
+    )
+    .await?;
+    let (s, hist) = req(
+        &a,
+        "sam",
+        Method::GET,
+        "/profiles/alex/cycle/history?from=2026-08-01&to=2026-09-30",
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{hist}");
+    assert_eq!(hist["entries"].as_array().map(Vec::len), Some(2));
+    assert_eq!(hist["intervals"].as_array().map(Vec::len), Some(2));
+    Ok(())
+}
+
+// Major 2: UUID item_ids use one canonical key across duplicate detection, provenance indexing,
+// and record_of lookup, while opaque tracker IDs stay exact-string and day/period stay separate.
+#[tokio::test]
+async fn cr7_m2_csv_uuid_item_id_is_case_insensitive_and_opaque_is_exact() -> R {
+    let a = app().await?;
+    let lower = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+    let upper = lower.to_uppercase();
+
+    // 1. Same UUID in different cases on two day rows in one file -> duplicate_item_id.
+    let dup_csv = format!("date,flow,item_id\n2026-08-01,light,{lower}\n2026-08-02,medium,{upper}\n");
+    let plan = preview(&a, &dup_csv).await?;
+    assert_eq!(actions(&plan), vec!["invalid", "invalid"], "{plan}");
+    assert!(
+        plan["rows"][0]["problems"].to_string().contains("duplicate_item_id"),
+        "{plan}"
+    );
+    assert!(
+        plan["rows"][1]["problems"].to_string().contains("duplicate_item_id"),
+        "{plan}"
+    );
+
+    // 2. Day and period with the same UUID stay separate identities (no duplicate_item_id).
+    let separate_csv = format!(
+        "record,date,flow,start,end,item_id\n\
+         day,2026-08-01,light,,,{lower}\n\
+         period,,,2026-08-01,2026-08-04,{upper}\n"
+    );
+    let (s, done) = import(&a, &separate_csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+
+    // 3. Re-importing the day with UPPERCASE UUID resolves to the same stored record (unchanged, not new).
+    let upper_reimport = format!("date,flow,item_id\n2026-08-01,light,{upper}\n");
+    let plan = preview(&a, &upper_reimport).await?;
+    assert_eq!(actions(&plan), vec!["unchanged"], "{plan}");
+
+    // 4. Moving that day with UPPERCASE UUID is a conflict on the same record, not a new day.
+    let upper_moved = format!("date,flow,item_id\n2026-08-03,medium,{upper}\n");
+    let plan = preview(&a, &upper_moved).await?;
+    assert_eq!(actions(&plan), vec!["conflict"], "{plan}");
+
+    // 5. Opaque tracker IDs stay exact-string (different case -> distinct identities).
+    let opaque_csv = "date,flow,item_id\n2026-08-10,light,Tracker-Abc\n2026-08-11,medium,Tracker-abc\n";
+    let plan = preview(&a, opaque_csv).await?;
+    assert_eq!(actions(&plan), vec!["new", "new"], "{plan}");
+    Ok(())
+}
+
+// Major 3: MCP reviewer permission guard must check every live corroborating source, not only primary.
+#[tokio::test]
+async fn cr7_m3_mcp_reviewer_guard_checks_live_corroborating_sources() -> R {
+    let a = app().await?;
+    // Create a manual day and manual period (primary src is manual, visible without read:wearables).
+    let (s, day_res) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-01", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{day_res}");
+    let (s, per_res) = post(
+        &a,
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "2026-08-01", "end_on": "2026-08-04"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{per_res}");
+
+    // Corroborate both with a CSV import, then tag that CSV document as cgm_csv.
+    let csv = "record,date,flow,start,end\nday,2026-08-01,light,,\nperiod,,,2026-08-01,2026-08-04\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+        .bind(doc_id)
+        .execute(&a.rt.pool)
+        .await?;
+
+    // Proposer (alex, full scopes including read:wearables) proposes corrections to both.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let list = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    let e_row = &list["structuredContent"]["data"]["records"][0];
+    let prop_entry = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "correct",
+            "target": {"id": e_row["id"], "version": e_row["version"]},
+            "reason": "Synthetic entry correction",
+            "fields": {"flow": "medium"}
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&prop_entry), None, "{prop_entry}");
+    let entry_prop_id = prop_entry["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("entry proposal_id")?
+        .to_string();
+
+    let hist = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2026-08-01", "to": "2026-08-31"}),
+    )
+    .await?;
+    let p_row = &hist["structuredContent"]["data"]["periods"][0];
+    let prop_period = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_interval",
+            "op": "correct",
+            "target": {"id": p_row["id"], "version": p_row["version"]},
+            "reason": "Synthetic period correction",
+            "fields": {"end_on": "2026-08-05"}
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&prop_period), None, "{prop_period}");
+    let period_prop_id = prop_period["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("period proposal_id")?
+        .to_string();
+
+    // Reviewer sam has caregiver role + read:records + read:sensitive, WITHOUT read:wearables.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+    for prop_id in [&entry_prop_id, &period_prop_id] {
+        let (s, body) = req(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("/review/{prop_id}/accept"),
+            Some(json!({})),
+        )
+        .await?;
+        assert!(
+            s == StatusCode::NOT_FOUND || s == StatusCode::FORBIDDEN,
+            "reviewer without read:wearables must not accept proposal corroborated by CGM doc: {s} {body}"
+        );
+    }
+
+    // Control: granting read:wearables allows sam to accept both.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:records", "read:sensitive", "read:wearables"],
+    )
+    .await?;
+    for prop_id in [&entry_prop_id, &period_prop_id] {
+        let (s, body) = req(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("/review/{prop_id}/accept"),
+            Some(json!({})),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{prop_id}: {body}");
+    }
+    Ok(())
+}
+
+// Major 4: MCP overlap-conflict error must still reject, but must not disclose a hidden period's dates.
+#[tokio::test]
+async fn cr7_m4_mcp_overlap_conflict_hides_hidden_period_dates() -> R {
+    let a = app().await?;
+    let csv = "record,start,end\nperiod,2026-08-01,2026-08-05\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+        .bind(doc_id)
+        .execute(&a.rt.pool)
+        .await?;
+
+    // Caller without read:wearables cannot read the CGM-gated period, but overlap is still rejected
+    // with a generic message that does not disclose 2026-08-01 or 2026-08-05.
+    let no_wearables = token(&a, "alex", &["alex"], &["read:wearables"], "full").await?;
+    let r = tool(
+        &a,
+        &no_wearables,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_interval",
+            "op": "add",
+            "fields": {"start_on": "2026-08-03", "end_on": "2026-08-07"}
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&r).as_deref(), Some("bad_input"), "{r}");
+    let text = r.to_string();
+    assert!(!text.contains("2026-08-01"), "disclosed hidden start_on: {text}");
+    assert!(!text.contains("2026-08-05"), "disclosed hidden end_on: {text}");
+
+    // Control: caller WITH read:wearables gets the detailed date message.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let r = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_interval",
+            "op": "add",
+            "fields": {"start_on": "2026-08-03", "end_on": "2026-08-07"}
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&r).as_deref(), Some("bad_input"), "{r}");
+    let text = r.to_string();
+    assert!(text.contains("2026-08-01") && text.contains("2026-08-05"), "{text}");
+    Ok(())
+}
+
+// Major 5: MCP pagination cutoff accounts for writers that started a transaction but have no XID yet,
+// so a continuation never includes an add that page one did not see.
+#[tokio::test]
+async fn cr7_m5_mcp_pagination_cutoff_accounts_for_writer_without_xid() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-08-01,light\n2026-08-10,heavy\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+
+    // Start a writer transaction and run a read-only statement so xact_start is set while backend_xid is NULL.
+    let mut writer = a.rt.pool.begin().await?;
+    let _: i32 = sqlx::query_scalar("select 1").fetch_one(&mut *writer).await?;
+    let owner = effective_permission(
+        &mut writer,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+
+    // Page 1 runs while writer is open with NO XID yet.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let first = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex", "limit": 1})).await?;
+    assert_eq!(tool_error(&first), None, "{first}");
+    let cursor = first["structuredContent"]["next_cursor"]
+        .as_str()
+        .context("next_cursor")?
+        .to_string();
+
+    // Now the writer inserts a day (2026-08-05) that sorts between page 1 (2026-08-10) and page 2 (2026-08-01),
+    // and commits. Its recorded_at = now() is writer's xact_start (before page 1 started!).
+    let added = ownhealth_core::private_records::add_cycle_entry(
+        &mut writer,
+        &owner,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 5).context("date")?,
+            flow: Some("medium".into()),
+            pain: None,
+            symptoms: Vec::new(),
+            note: None,
+            sensitivity: Vec::new(),
+        },
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::new("manual")),
+        "person",
+    )
+    .await?;
+    writer.commit().await?;
+
+    // Walk remaining pages with the cursor from page 1: added must NOT appear.
+    let mut seen = first["structuredContent"]["data"]["records"].to_string();
+    let mut next_cursor = Some(cursor);
+    while let Some(c) = next_cursor {
+        let page = tool(
+            &a,
+            &full,
+            "list_cycle_entries",
+            json!({"profile": "alex", "limit": 1, "cursor": c}),
+        )
+        .await?;
+        assert_eq!(tool_error(&page), None, "{page}");
+        seen.push_str(&page["structuredContent"]["data"]["records"].to_string());
+        next_cursor = page["structuredContent"]["next_cursor"].as_str().map(str::to_string);
+    }
+    assert!(
+        !seen.contains(&added.id.to_string()),
+        "continuation included an add from a writer that had no XID at page 1: {seen}"
+    );
+
+    // Control: a fresh read after commit sees the added entry.
+    let fresh = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex", "limit": 10})).await?;
+    assert!(fresh.to_string().contains(&added.id.to_string()), "{fresh}");
+    Ok(())
+}
+
+// Outside-diff 1: /review/bulk-accept checks document visibility before review-role error, returning
+// the same 404 not_found for hidden and missing documents.
+#[tokio::test]
+async fn cr7_o1_bulk_accept_hides_hidden_document_before_role_check() -> R {
+    let a = app().await?;
+    let (s, done) = import(&a, "date,flow\n2026-08-01,light\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let hidden_doc: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+
+    // Viewer sam has read:records ONLY (no read:sensitive, no review role).
+    set_grant(&a, "sam", "alex", "viewer", &["read:records"]).await?;
+    let (sh, bh) = req(
+        &a,
+        "sam",
+        Method::POST,
+        "/review/bulk-accept",
+        Some(json!({"document_id": hidden_doc})),
+    )
+    .await?;
+    let (sm, bm) = req(
+        &a,
+        "sam",
+        Method::POST,
+        "/review/bulk-accept",
+        Some(json!({"document_id": Uuid::new_v4()})),
+    )
+    .await?;
+    assert_eq!(sh, StatusCode::NOT_FOUND, "{bh}");
+    assert_eq!(sh, sm);
+    assert_eq!(bh, bm, "hidden doc must match missing doc identically");
+
+    // Control: viewer who CAN see the document still gets 403 forbidden (cannot review).
+    set_grant(&a, "sam", "alex", "viewer", &["read:records", "read:sensitive"]).await?;
+    let (sv, bv) = req(
+        &a,
+        "sam",
+        Method::POST,
+        "/review/bulk-accept",
+        Some(json!({"document_id": hidden_doc})),
+    )
+    .await?;
+    assert_eq!(sv, StatusCode::FORBIDDEN, "{bv}");
+    Ok(())
+}
+
+// Minor 4: hides_existence uses each file's actual scope for both cycle document types, including
+// CYCLE_CGM_DATA.
+#[tokio::test]
+async fn cr7_m4_documents_hides_existence_uses_actual_scope_for_cycle_cgm() -> R {
+    let a = app().await?;
+    let (s, done) = import(&a, "date,flow\n2026-08-01,light\n", json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+        .bind(doc_id)
+        .execute(&a.rt.pool)
+        .await?;
+
+    // Viewer sam has CYCLE_DATA (read:records + read:sensitive) WITHOUT read:wearables.
+    set_grant(&a, "sam", "alex", "viewer", &["read:records", "read:sensitive"]).await?;
+    let (s, body) = req(&a, "sam", Method::GET, &format!("/documents/{doc_id}"), None).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "GET must hide CYCLE_CGM_DATA doc: {body}");
+    let (s, body) = req(
+        &a,
+        "sam",
+        Method::POST,
+        &format!("/documents/{doc_id}/reassign"),
+        Some(json!({"profile": "sam"})),
+    )
+    .await?;
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "reassign must hide CYCLE_CGM_DATA doc: {body}"
+    );
+
+    // Control: with read:wearables, GET succeeds.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "viewer",
+        &["read:records", "read:sensitive", "read:wearables"],
+    )
+    .await?;
+    let (s, body) = req(&a, "sam", Method::GET, &format!("/documents/{doc_id}"), None).await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+// Minor 8: commit_import reuses existing cycle_source_link when restoring a retracted document makes
+// it live again, while separate files still create separate confirmations.
+#[tokio::test]
+async fn cr7_m8_commit_import_reuses_link_on_restored_document() -> R {
+    let a = app().await?;
+    let (s, day) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-01", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{day}");
+    let entry_id: Uuid = day["id"].as_str().context("id")?.parse()?;
+
+    let csv1 = "date,flow\n2026-08-01,light\n";
+    let (s, done1) = import(&a, csv1, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done1}");
+    let doc1: Uuid = done1["document_id"].as_str().context("doc1")?.parse()?;
+    let count1: i64 = sqlx::query_scalar("select count(*) from cycle_source_link where entry_id = $1")
+        .bind(entry_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(count1, 1);
+
+    // Retract doc1, then re-import the exact same bytes (restores doc1).
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(doc1)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, done2) = import(&a, csv1, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done2}");
+    let doc2: Uuid = done2["document_id"].as_str().context("doc2")?.parse()?;
+    assert_eq!(doc1, doc2);
+    let count2: i64 = sqlx::query_scalar("select count(*) from cycle_source_link where entry_id = $1")
+        .bind(entry_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(
+        count2, 1,
+        "restoring the document must reuse the existing link, not duplicate it"
+    );
+
+    // Control: a different file corroborating the same day still adds its own link.
+    let csv2 = "date,flow,note\n2026-08-01,light,\n";
+    let (s, done3) = import(&a, csv2, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done3}");
+    let count3: i64 = sqlx::query_scalar("select count(*) from cycle_source_link where entry_id = $1")
+        .bind(entry_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(count3, 2, "a different file must add a separate corroboration link");
+    Ok(())
+}
+
+// Minor 9: item_date_taken includes the colliding record B in compared/audit and fingerprint.
+#[tokio::test]
+async fn cr7_m9_item_date_taken_audits_and_fingerprints_both_records() -> R {
+    let a = app().await?;
+    let seed = "date,flow,item_id\n2026-08-01,light,item-a\n2026-08-02,heavy,item-b\n";
+    let (s, done) = import(&a, seed, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let (s, hist) = get(&a, "/profiles/alex/cycle/history?from=2026-08-01&to=2026-08-05").await?;
+    assert_eq!(s, StatusCode::OK, "{hist}");
+    let entries = hist["entries"].as_array().context("entries")?;
+    let id_a = entries
+        .iter()
+        .find(|e| e["date"] == "2026-08-01")
+        .and_then(|e| e["id"].as_str())
+        .context("id_a")?
+        .to_string();
+    let id_b = entries
+        .iter()
+        .find(|e| e["date"] == "2026-08-02")
+        .and_then(|e| e["id"].as_str())
+        .context("id_b")?
+        .to_string();
+
+    let collide = "date,flow,item_id\n2026-08-02,light,item-a\n";
+    let plan1 = preview(&a, collide).await?;
+    assert_eq!(plan1["rows"][0]["existing"]["id"], id_a, "{plan1}");
+    let mut expected = vec![id_a.clone(), id_b.clone()];
+    expected.sort();
+    let rows = audit_rows(&a, "cycle_import", "read").await?;
+    assert_eq!(
+        rows.last(),
+        Some(&expected),
+        "audit must include both A and B: {rows:?}"
+    );
+
+    // Correcting B must change the preview fingerprint.
+    let (s, corr) = post(
+        &a,
+        &format!("/profiles/alex/cycle/{id_b}/correct"),
+        json!({"date": "2026-08-02", "flow": "medium", "reason": "Synthetic change to B"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{corr}");
+    let plan2 = preview(&a, collide).await?;
+    assert_ne!(
+        plan1["fingerprint"], plan2["fingerprint"],
+        "changing B must invalidate the preview fingerprint"
+    );
+    Ok(())
+}
+
+// Minor 10 & 12: new period recorded_at and cycle_source_link linked_at use clock_timestamp().
+#[tokio::test]
+async fn cr7_m10_m12_period_and_link_timestamps_use_clock_timestamp() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let tx_now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
+    let owner = effective_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let period = ownhealth_core::cycle_history::add_interval(
+        &mut tx,
+        &owner,
+        &ownhealth_core::cycle_history::CycleIntervalIn {
+            profile_id: alex,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 1).context("date")?,
+            end_on: Some(chrono::NaiveDate::from_ymd_opt(2026, 8, 5).context("date")?),
+            start_precision: None,
+            end_precision: None,
+            classification: None,
+            sensitivity: Vec::new(),
+        },
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::new("manual")),
+        "person",
+    )
+    .await?;
+    assert!(
+        period.recorded_at > tx_now,
+        "period recorded_at ({}) must be > tx_now ({tx_now})",
+        period.recorded_at
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let src_id = ownhealth_core::cycle_history::link_source(
+        &mut tx,
+        &owner,
+        ownhealth_core::cycle_history::CycleRecord::Interval(period.id),
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::new("manual")),
+    )
+    .await?;
+    let linked_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("select linked_at from cycle_source_link where interval_id = $1 and src_id = $2")
+            .bind(period.id)
+            .bind(&src_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert!(
+        linked_at > tx_now,
+        "cycle_source_link linked_at ({linked_at}) must be > tx_now ({tx_now})"
+    );
+    tx.commit().await?;
+    Ok(())
+}
+
+// Minor 13: periods starting after as_of are excluded from both intervals and period_cycles in REST and MCP.
+#[tokio::test]
+async fn cr7_m13_as_of_between_periods_filters_future_starts_in_rest_and_mcp() -> R {
+    let a = app().await?;
+    let csv = "record,start,end\nperiod,2026-08-01,2026-08-05\nperiod,2026-08-29,2026-09-02\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+
+    // REST: as_of = 2026-08-15 (between the two period starts) with window covering both.
+    let (s, hist) = get(
+        &a,
+        "/profiles/alex/cycle/history?from=2026-08-01&to=2026-09-30&as_of=2026-08-15",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{hist}");
+    assert_eq!(hist["intervals"].as_array().map(Vec::len), Some(1), "{hist}");
+    assert_eq!(hist["intervals"][0]["start_on"], "2026-08-01", "{hist}");
+    assert_eq!(
+        hist["period_cycles"],
+        json!([]),
+        "future period must not close a cycle: {hist}"
+    );
+
+    // MCP: store a future-dated period (start_on > today) and check get_cycle_history with explicit `to` past it.
+    let today = chrono::Utc::now().date_naive();
+    let p1_start = today - chrono::Duration::days(10);
+    let p1_end = p1_start + chrono::Duration::days(3);
+    let p2_start = today + chrono::Duration::days(15);
+    let p2_end = p2_start + chrono::Duration::days(3);
+    let future_csv = format!("record,start,end\nperiod,{p1_start},{p1_end}\nperiod,{p2_start},{p2_end}\n");
+    let (s, done) = import(&a, &future_csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let mcp_hist = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({
+            "profile": "alex",
+            "from": p1_start.to_string(),
+            "to": p2_end.to_string()
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&mcp_hist), None, "{mcp_hist}");
+    let data = &mcp_hist["structuredContent"]["data"];
+    assert_eq!(data["periods"].as_array().map(Vec::len), Some(1), "{data}");
+    assert_eq!(data["periods"][0]["fields"]["start_on"], p1_start.to_string(), "{data}");
+    assert_eq!(
+        data["period_cycles"],
+        json!([]),
+        "MCP must not close cycle using period after as_of: {data}"
+    );
+    Ok(())
+}
+
+// Minor 14: get_source routes cycle_entry and cycle_interval through gate::hidden_v2_record_sources,
+// hiding an agent correction's source when its ancestor was CGM-gated.
+#[tokio::test]
+async fn cr7_m14_get_source_gates_cycle_ancestors_through_v2_record_sources() -> R {
+    let a = app().await?;
+    let csv = "date,flow\n2026-08-01,light\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+
+    // Agent proposes a correction to the CGM-gated entry, and the owner accepts it: the new version
+    // has an `agent_proposal` src_id, while its ancestor is CGM-gated.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let list = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    let row = &list["structuredContent"]["data"]["records"][0];
+    let prop = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "correct",
+            "target": {"id": row["id"], "version": row["version"]},
+            "reason": "Synthetic agent edit",
+            "fields": {"flow": "medium"}
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&prop), None, "{prop}");
+    let prop_id = prop["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("proposal_id")?;
+    let (s, acc) = post(&a, &format!("/review/{prop_id}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "{acc}");
+
+    let list2 = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    let new_src = list2["structuredContent"]["data"]["records"][0]["src"]
+        .as_str()
+        .context("src")?
+        .to_string();
+
+    // Token without read:wearables must get `unknown` from get_source on the corrected version's src.
+    let no_wearables = token(&a, "alex", &["alex"], &["read:wearables"], "full").await?;
+    let r = tool(&a, &no_wearables, "get_source", json!({"src_id": new_src})).await?;
+    assert_eq!(tool_error(&r).as_deref(), Some("unknown"), "{r}");
+
+    // Control: token WITH read:wearables resolves it.
+    let r = tool(&a, &full, "get_source", json!({"src_id": new_src})).await?;
+    assert_eq!(tool_error(&r), None, "{r}");
+    Ok(())
+}
+
+// Minor 15 & 16: derived cycles in get_cycle_history include src (and based_on for multi-source),
+// and propose_change cycle_entry pain accepts whole floats like 4.0 while rejecting 4.5.
+#[tokio::test]
+async fn cr7_m15_m16_mcp_derived_cycle_citations_and_whole_float_pain() -> R {
+    let a = app().await?;
+    let csv = concat!(
+        "record,date,flow,start,end\n",
+        "day,2026-08-01,heavy,,\n",
+        "day,2026-08-29,heavy,,\n",
+        "period,,,2026-08-01,2026-08-04\n",
+        "period,,,2026-08-29,2026-09-01\n",
+    );
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let hist = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2026-08-01", "to": "2026-09-30"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&hist), None, "{hist}");
+    let data = &hist["structuredContent"]["data"];
+    let pc = &data["period_cycles"][0];
+    assert!(pc["src"].as_str().is_some_and(|s| s.starts_with("src_")), "{pc}");
+    assert_eq!(pc["based_on"].as_array().map(Vec::len), Some(2), "{pc}");
+    let lc = &data["logged_cycles"][0];
+    assert!(lc["src"].as_str().is_some_and(|s| s.starts_with("src_")), "{lc}");
+
+    // pain: 4.0 accepted, 4.5 rejected.
+    let ok_pain = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "add",
+            "fields": {"date": "2026-09-10", "pain": 4.0}
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&ok_pain), None, "{ok_pain}");
+    let bad_pain = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "add",
+            "fields": {"date": "2026-09-11", "pain": 4.5}
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&bad_pain).as_deref(), Some("bad_input"), "{bad_pain}");
     Ok(())
 }

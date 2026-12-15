@@ -737,10 +737,12 @@ async fn list_cycle(
     let read_at: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let rows = pr::list_cycle_entries(&mut tx, &perm, &filter).await?;
+    let rows = super::cycle::filter_visible_entries(&mut tx, &perm, rows).await?;
     let all_current = if filter.lifecycle == LifecycleFilter::Current && filter.from.is_none() && filter.to.is_none() {
         rows.clone()
     } else {
-        pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?
+        let current = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
+        super::cycle::filter_visible_entries(&mut tx, &perm, current).await?
     };
     let cycles = pr::derive_cycles(&all_current, as_of);
     let mut ids: Vec<String> = rows
@@ -778,6 +780,10 @@ async fn get_cycle(
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let Some(row) = pr::get_cycle_entry(&mut tx, &perm, entry_id).await? else {
+        return Err(unknown("No such cycle entry."));
+    };
+    let visible = super::cycle::filter_visible_entries(&mut tx, &perm, vec![row]).await?;
+    let Some(row) = visible.into_iter().next() else {
         return Err(unknown("No such cycle entry."));
     };
     audit(

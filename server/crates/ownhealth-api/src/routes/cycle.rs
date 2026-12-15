@@ -145,6 +145,61 @@ fn ids<T>(rows: &[T], id: impl Fn(&T) -> Uuid) -> Vec<String> {
     rows.iter().map(|r| id(r).to_string()).collect()
 }
 
+/// Filter cycle entries and periods through the same source gate MCP uses
+/// (`ownhealth_mcp::gate::hidden_record_sources`): a record is shown only when its primary source
+/// and every live corroborating source are visible to `perm`. Returns the visible entries, visible
+/// intervals, and their corroborating links.
+async fn filter_visible_cycle(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    entries: Vec<CycleEntryRow>,
+    intervals: Vec<CycleIntervalRow>,
+) -> Result<(Vec<CycleEntryRow>, Vec<CycleIntervalRow>, ch::Corroboration), ApiError> {
+    let entry_ids: Vec<Uuid> = entries.iter().map(|e| e.id).collect();
+    let interval_ids: Vec<Uuid> = intervals.iter().map(|i| i.id).collect();
+    let links = ch::corroborating_sources(&mut *conn, perm.profile.id, &entry_ids, &interval_ids).await?;
+    let mut srcs: Vec<String> = entries
+        .iter()
+        .map(|e| e.src_id.clone())
+        .chain(intervals.iter().map(|i| i.src_id.clone()))
+        .chain(links.entries.values().flatten().cloned())
+        .chain(links.intervals.values().flatten().cloned())
+        .collect();
+    srcs.sort();
+    srcs.dedup();
+    let hidden = ownhealth_mcp::gate::hidden_record_sources(&mut *conn, perm, &srcs).await?;
+    let shown = |src: &str, row_links: Option<&Vec<String>>| {
+        !hidden.contains_key(src) && row_links.is_none_or(|l| l.iter().all(|s| !hidden.contains_key(s)))
+    };
+    let entries: Vec<CycleEntryRow> = entries
+        .into_iter()
+        .filter(|e| shown(&e.src_id, links.entries.get(&e.id)))
+        .collect();
+    let intervals: Vec<CycleIntervalRow> = intervals
+        .into_iter()
+        .filter(|i| shown(&i.src_id, links.intervals.get(&i.id)))
+        .collect();
+    Ok((entries, intervals, links))
+}
+
+pub(crate) async fn filter_visible_entries(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    entries: Vec<CycleEntryRow>,
+) -> Result<Vec<CycleEntryRow>, ApiError> {
+    let (entries, _, _) = filter_visible_cycle(conn, perm, entries, Vec::new()).await?;
+    Ok(entries)
+}
+
+async fn filter_visible_intervals(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    intervals: Vec<CycleIntervalRow>,
+) -> Result<Vec<CycleIntervalRow>, ApiError> {
+    let (_, intervals, _) = filter_visible_cycle(conn, perm, Vec::new(), intervals).await?;
+    Ok(intervals)
+}
+
 pub(crate) fn entry_json(row: &CycleEntryRow) -> Value {
     json!({
         "id": row.id,
@@ -197,7 +252,11 @@ async fn history(
     let as_of = parse_opt_date(q.as_of.as_deref(), "as_of")?.unwrap_or_else(|| Utc::now().date_naive());
     let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
-    let h = ch::cycle_history(&mut tx, &perm, from, to, as_of).await?;
+    let (from, to) = ch::history_range(from, to, as_of)?;
+    let all_entries = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
+    let all_intervals = ch::list_intervals(&mut tx, &perm, &CycleListFilter::default()).await?;
+    let (all_entries, all_intervals, links) = filter_visible_cycle(&mut tx, &perm, all_entries, all_intervals).await?;
+    let h = ch::build_cycle_history(from, to, as_of, all_entries, all_intervals, links);
     tx.commit().await?;
     // Every record the answer names: the rows in range and those the derived cycles cite, which can
     // reach past the range (a cycle from an August period into September).
@@ -240,7 +299,8 @@ async fn entry_versions(
     let mut tx = rt.pool.begin().await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
     let chain = pr::cycle_entry_history(&mut tx, &perm, entry_id).await?;
-    if chain.is_empty() {
+    let chain = filter_visible_entries(&mut tx, &perm, chain).await?;
+    if !chain.iter().any(|e| e.id == entry_id) {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "No such cycle entry."));
     }
     audit(&mut tx, &caller.0, &perm, "read", "cycle_entry", &ids(&chain, |e| e.id)).await?;
@@ -316,6 +376,7 @@ async fn list_intervals(
     let mut tx = rt.pool.begin().await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
     let rows = ch::list_intervals(&mut tx, &perm, &filter).await?;
+    let rows = filter_visible_intervals(&mut tx, &perm, rows).await?;
     audit(
         &mut tx,
         &caller.0,
@@ -341,7 +402,8 @@ async fn get_interval(
     let mut tx = rt.pool.begin().await?;
     let perm = require_reader(&mut tx, &caller, &p).await?;
     let chain = ch::interval_history(&mut tx, &perm, interval_id).await?;
-    let Some(row) = chain.first() else {
+    let chain = filter_visible_intervals(&mut tx, &perm, chain).await?;
+    let Some(row) = chain.first().filter(|_| chain.iter().any(|r| r.id == interval_id)) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "No such period."));
     };
     let mut body = interval_json(row);
@@ -616,6 +678,7 @@ async fn export_csv(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Str
     }
     let entries = pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?;
     let intervals = ch::list_intervals(&mut tx, &perm, &CycleListFilter::default()).await?;
+    let (entries, intervals, _) = filter_visible_cycle(&mut tx, &perm, entries, intervals).await?;
     tx.commit().await?;
     let mut parts = csvi::write_csv_parts(&entries, &intervals)?;
     let mut read = ids(&entries, |e| e.id);

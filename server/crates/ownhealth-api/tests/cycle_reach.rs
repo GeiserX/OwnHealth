@@ -569,6 +569,55 @@ async fn probe_rest(
             }
         }
     }
+    if route == "/review/bulk-accept" && *method == Method::POST {
+        for id in &s.probes["document"] {
+            let other = missing_like(id);
+            let h = send(
+                a,
+                user,
+                method.clone(),
+                &format!("{plain}{query}"),
+                Some(json!({"document_id": id})),
+            )
+            .await?;
+            let m = send(
+                a,
+                user,
+                method.clone(),
+                &format!("{plain}{query}"),
+                Some(json!({"document_id": other})),
+            )
+            .await?;
+            if extraction_refused(&h)
+                || extraction_refused(&m)
+                || h.status == http::StatusCode::UNPROCESSABLE_ENTITY
+                || m.status == http::StatusCode::UNPROCESSABLE_ENTITY
+            {
+                found.add(format!(
+                    "{method} {route}: the probe body never reached visibility check: {} {} / {} {}",
+                    h.status,
+                    tail(&h.text),
+                    m.status,
+                    tail(&m.text)
+                ));
+                continue;
+            }
+            let leaks = s.leaks(&h.text, std::slice::from_ref(id), false);
+            if !leaks.is_empty() {
+                found.add(format!("{method} {route} body({id}): {} shows {leaks:?}", h.status));
+            }
+            let (hb, mb) = (masked(&h.text, std::slice::from_ref(id)), masked(&m.text, &[other]));
+            if h.status != m.status || strip_volatile(&hb) != strip_volatile(&mb) {
+                found.add(format!(
+                    "{method} {route} with a hidden document_id: {} {} / with a missing one: {} {}",
+                    h.status,
+                    tail(&h.text),
+                    m.status,
+                    tail(&m.text)
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

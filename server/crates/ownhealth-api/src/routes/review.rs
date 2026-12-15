@@ -22,8 +22,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Utc};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
-use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::cycle_reach::ReviewBatch;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::review_locks::{self, Decision};
@@ -294,6 +295,10 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     let kind = param(&q, "kind").filter(|k| !k.is_empty());
 
     let mut tx = rt.pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let read_at: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perms = accessible_profiles(&mut tx, principal).await?;
     let pids: Vec<Uuid> = perms
         .iter()
@@ -310,9 +315,12 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         Some(d) => document_reader(&mut tx, &perms, d).await?.is_some(),
         None => true,
     };
-    // A page holds only items the caller sees: the query is read in batches, `offset` skips visible
-    // items only, and reading stops once the page is full or the query has no more rows.
-    let mut shown: Vec<ReviewItem> = Vec::new();
+    // A page holds only items the caller sees: the query is read in batches inside one snapshot,
+    // `offset` skips visible items only, and reading stops once the page is full or the query has
+    // no more rows. Each item passes one visibility decision (`opens_document_in` + `item_out`),
+    // so hidden items never consume page slots and the audit names the exact items returned.
+    let mut shown_ids: Vec<String> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
     let mut skipped = 0;
     let kinds = [
         (ownhealth_imaging::import::REVIEW_KIND, imaging_profiles.as_slice()),
@@ -329,14 +337,14 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         },
         &kinds,
     );
-    while filter_readable && (shown.len() as i64) < limit {
+    while filter_readable && (out.len() as i64) < limit {
         let batch = scan.next(&mut tx).await?;
         if batch.is_empty() {
             break;
         }
         let cycle = ReviewBatch::read(&mut tx, &batch).await?;
         for i in batch {
-            if (shown.len() as i64) >= limit {
+            if (out.len() as i64) >= limit {
                 break;
             }
             let show = match i.profile_id {
@@ -349,6 +357,10 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
             if !show {
                 continue;
             }
+            // `-> dict`: pydantic's JSON mode writes the datetimes with `Z` (GET /review/{id} did not)
+            let Some(mut v) = item_out(&mut tx, &perms, &i, &cycle).await? else {
+                continue;
+            };
             if skipped < offset {
                 skipped += 1;
                 continue;
@@ -358,32 +370,28 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
             {
                 p.read_scopes();
             }
-            shown.push(i);
+            pydantic_datetimes(&mut v, &["decided_at", "created_at"]);
+            hide_unread_document(&mut tx, &perms, &i, &mut v).await?;
+            shown_ids.push(i.id.to_string());
+            out.push(v);
         }
     }
     let household = principal.household_id.unwrap_or_default();
     // per kind for the Import & review cards, which would otherwise count only this page
     let open_by_kind = count_shown_by_kind(&mut tx, household, &counted).await?;
     let open: i64 = open_by_kind.values().sum();
+    tx.commit().await?;
+    // The audit chain links entries in a READ COMMITTED transaction, stamped with the start of the
+    // snapshot read, before any byte of the answer is sent.
     let mut audit = review_audit(principal, "read");
     if let [profile_id] = pids.as_slice() {
         audit.profile_id = Some(*profile_id);
     }
-    audit.resource_ids = Some(shown.iter().map(|item| item.id.to_string()).collect());
-    audit.rows_out = i32::try_from(shown.len()).ok();
-    write_audit(&mut tx, &audit).await?;
-    // `-> dict`: pydantic's JSON mode writes the datetimes with `Z` (GET /review/{id} did not)
-    let mut out = Vec::with_capacity(shown.len());
-    let cycle = ReviewBatch::read(&mut tx, &shown).await?;
-    for i in &shown {
-        let Some(mut v) = item_out(&mut tx, &perms, i, &cycle).await? else {
-            continue;
-        };
-        pydantic_datetimes(&mut v, &["decided_at", "created_at"]);
-        hide_unread_document(&mut tx, &perms, i, &mut v).await?;
-        out.push(v);
-    }
-    tx.commit().await?;
+    audit.resource_ids = Some(shown_ids);
+    audit.rows_out = i32::try_from(out.len()).ok();
+    let mut audit_tx = rt.pool.begin().await?;
+    write_audit_at(&mut audit_tx, &audit, Some(read_at)).await?;
+    audit_tx.commit().await?;
     // no count of the items left out: it would tell the caller that hidden items exist
     Ok(Json(json!({
         "items": out,
@@ -864,14 +872,19 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let document_id = document_id.unwrap_or_default();
 
     let mut tx = rt.pool.begin().await?;
+    let no_doc = || Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such document."));
     let profile_id = review_locks::lock_assigned_document(&mut tx, document_id)
         .await?
-        .ok_or_else(|| Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such document.")))?;
-    let perm = effective_permission(&mut tx, principal, profile_id).await?;
-    if !perm.can("review") {
-        return Err(cannot_review(&perm));
+        .ok_or_else(no_doc)?;
+    let doc = match super::documents::visible_document(&mut tx, principal, document_id, None, false).await {
+        Ok(doc) => doc,
+        Err(err) if err.status == StatusCode::NOT_FOUND => return Err(no_doc()),
+        Err(err) => return Err(err.into()),
+    };
+    if !doc.perm.can("review") {
+        return Err(cannot_review(&doc.perm));
     }
-    let doc = changeable_document(&mut tx, principal, document_id, "review", "review on this profile").await?;
+    doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
     // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
     let items = review::lock_bulk_candidates(&mut tx, document_id, profile_id, min_row_conf, |item| {
