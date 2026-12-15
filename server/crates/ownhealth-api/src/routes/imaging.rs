@@ -168,9 +168,8 @@ async fn read_field(field: &mut axum::extract::multipart::Field<'_>) -> R<Vec<u8
     Ok(buf)
 }
 
-async fn spool(field: &mut axum::extract::multipart::Field<'_>, path: &std::path::Path) -> R<()> {
-    // plaintext until the store takes it: readable by this user only
-    let mut out = ownhealth_core::blobs::create_spool(path).await.map_err(Error::from)?;
+async fn spool(field: &mut axum::extract::multipart::Field<'_>, mut out: tokio::fs::File) -> R<()> {
+    // plaintext until the store takes it: readable by this user only (SpoolDir)
     while let Some(chunk) = field.chunk().await.map_err(|_| bad_body())? {
         out.write_all(&chunk).await.map_err(Error::from)?;
     }
@@ -187,6 +186,7 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         )));
     }
     let principal = &caller.0;
+    let mut spool_dir: Option<ownhealth_core::blobs::SpoolDir> = None;
     let mut profile = None;
     let mut files: Vec<Spool> = Vec::new();
     if let Ok(mut form) = Multipart::from_request(req, &rt).await {
@@ -216,14 +216,14 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                                 "application/zip" | "application/x-zip" | "application/x-zip-compressed"
                             )
                         });
-                    let path = rt.blobs.staging_path(&upload::spool_name(false)).map_err(Error::from)?;
-                    // the Spool owns the file before it exists, so a failed read still removes it
-                    files.push(Spool {
-                        name,
-                        path: path.clone(),
-                        zip_intent,
-                    });
-                    spool(&mut field, &path).await?;
+                    let dir = match &spool_dir {
+                        Some(d) => d,
+                        None => spool_dir.insert(rt.blobs.spool_dir().map_err(Error::from)?),
+                    };
+                    let (path, out) = dir.create_async_file(&upload::spool_name(false)).map_err(Error::from)?;
+                    // the SpoolDir keeps every part sweep-protected and removes them on drop
+                    files.push(Spool { name, path, zip_intent });
+                    spool(&mut field, out).await?;
                 }
                 _ if is_file => return Err(bad_body()),
                 name => {
@@ -256,6 +256,7 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     }
     e.done()?;
     let (profile, profile_id) = profile.ok_or_else(bad_body)?;
+    let spool_dir = spool_dir.ok_or_else(bad_body)?;
 
     let one_zip = match files.as_slice() {
         [only] if only.zip_intent => true,
@@ -274,9 +275,10 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         }
         _ => false,
     };
-    // One zip is kept as it came; a folder becomes one zip of its files.
+    // One zip is kept as it came; a folder becomes one zip of its files, both inside `spool_dir`
+    // so they remain sweep-protected from creation through final publication.
     let folder_path = (!one_zip)
-        .then(|| rt.blobs.staging_path(&upload::spool_name(true)))
+        .then(|| spool_dir.file_path(&upload::spool_name(true)))
         .transpose()
         .map_err(Error::from)?;
     let filename = if one_zip {
@@ -284,9 +286,11 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     } else {
         folder_name(&files[0].name, files.len())
     };
-    let (blobs, owner) = (rt.blobs.clone(), BlobOwner::Profile(profile_id));
-    let (count, sha256, size) = tokio::task::spawn_blocking(move || -> Result<_, Fail> {
-        // The blocking task owns every input and the generated ZIP, even if the request ends.
+    let owner = BlobOwner::Profile(profile_id);
+    let (blobs, dir) = (rt.blobs.clone(), spool_dir.clone());
+    let (count, staged_one) = tokio::task::spawn_blocking(move || -> Result<_, Fail> {
+        // The blocking task owns every input and the generated ZIP, even if the request ends, and
+        // stages the ZIP into `spool_dir` before any filing locks are acquired.
         let (count, zip) = if let Some(path) = folder_path {
             let parts: Vec<_> = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
             zip_folder(&parts, &path).map_err(Error::from)?;
@@ -307,21 +311,55 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             })?;
             (count, zip)
         };
-        let (sha256, size) = blobs.put_file(owner, &zip.path).map_err(Error::from)?;
-        Ok((count, sha256, size))
+        let file = std::fs::File::open(&zip.path)
+            .map_err(ownhealth_core::blobs::BlobError::from)
+            .map_err(Error::from)?;
+        let staged = blobs.stage_in(&dir, owner, file).map_err(Error::from)?;
+        Ok((count, staged))
     })
     .await
     .map_err(|e| Error::Other(e.into()))??;
-    // The same check again in the transaction that records the upload.
-    let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
-    if perm.profile.id != profile_id {
-        return Err(Fail::Api(ApiError::new(
-            StatusCode::CONFLICT,
-            "profile_changed",
-            "The profile changed during the upload. Upload the disc again.",
-        )));
+    let sha = staged_one.sha256().to_string();
+    let mut staged = vec![staged_one];
+    // The zip's hold commits on a connection of its own before the transaction that records the upload
+    // opens, so the upload holds one connection at a time. That transaction makes the same check again,
+    // publishes the already-staged zip under the upload's claim, held exclusively until the row that
+    // names it commits, as the upload's own lock takes it (`review_locks::add_imaging_import`), and
+    // ends the hold (`blobs::land_staged_held`): an upload that does not commit leaves the hold, which
+    // removes the zip at its time. A hold whose time came before the zip landed is taken again without
+    // re-staging.
+    let mut filing = None;
+    for _ in 0..HOLD_TRIES {
+        let hold = {
+            let mut c = rt.pool.acquire().await?;
+            let perm = caller.require(&mut c, &profile, None, Some("import")).await?;
+            if perm.profile.id != profile_id {
+                return Err(profile_changed());
+            }
+            ownhealth_core::blobs::hold_request_files(&mut c, perm.profile.household_id, profile_id, &[sha.as_str()])
+                .await?
+        };
+        let mut tx = rt.pool.begin().await?;
+        let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
+        if perm.profile.id != profile_id {
+            return Err(profile_changed());
+        }
+        let claim = ownhealth_core::blobs::claim_writes(
+            &mut tx,
+            &[(owner, sha.as_str())],
+            ownhealth_core::blobs::ClaimMode::WriteAlone,
+        )
+        .await?;
+        if let Some(mut landed) = ownhealth_core::blobs::land_staged_held(&mut tx, claim, &hold, &mut staged).await? {
+            filing = Some((tx, perm, landed.remove(0)));
+            break;
+        }
     }
+    drop(staged);
+    drop(spool_dir);
+    let (mut tx, perm, (sha256, size)) = filing.ok_or_else(|| {
+        Error::Lifecycle("The upload waited too long to file its disc. Upload the disc again.".into())
+    })?;
     let recorded = upload::record(
         &mut tx,
         &rt.blobs,
@@ -347,6 +385,18 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         "job_id": recorded.job_id,
         "files": count,
     })))
+}
+
+/// How many times an upload holds its zip again when the hold's time came before the zip landed.
+const HOLD_TRIES: usize = 3;
+
+/// The profile the caller named resolved to another one during the upload.
+fn profile_changed() -> Fail {
+    Fail::Api(ApiError::new(
+        StatusCode::CONFLICT,
+        "profile_changed",
+        "The profile changed during the upload. Upload the disc again.",
+    ))
 }
 
 /// A folder upload's name: the folder the first part sits in (`CD/DICOM/IM1` is `CD.zip`), or the

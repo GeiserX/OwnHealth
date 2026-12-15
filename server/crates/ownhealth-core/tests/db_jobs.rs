@@ -485,3 +485,594 @@ async fn a_partition_wait_starts_its_delay_when_it_is_recorded() -> R {
     );
     Ok(())
 }
+
+/// A dead job keeps its dedupe key: a kind that waits after a dead run before queueing another (the
+/// imaging rebuild's cooldown) finds that run by its key.
+#[tokio::test]
+async fn a_dead_job_keeps_its_dedupe_key() -> R {
+    let (db, ctx, _dir) = setup().await?;
+    let jid = add(
+        &db.pool,
+        "test.bad_input",
+        json!({}),
+        EnqueueOptions::dedupe("test.cooldown:x"),
+    )
+    .await?
+    .unwrap_or_default();
+    run_one(&ctx, "core", Some(&only("test.bad_input"))).await?;
+    assert_eq!(state(&db.pool, jid).await?.state, "dead");
+    let key: Option<String> = sqlx::query_scalar("select dedupe_key from job where id = $1")
+        .bind(jid)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(key.as_deref(), Some("test.cooldown:x"));
+    Ok(())
+}
+
+/// A job whose death cannot be recorded stays expired for the next pass, and the jobs after it are
+/// still reaped in this one.
+#[tokio::test]
+async fn a_job_the_reaper_cannot_record_does_not_stop_the_jobs_after_it() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let opts = || EnqueueOptions {
+        max_attempts: 1,
+        ..Default::default()
+    };
+    let a = add(&db.pool, "test.crashloop", json!({"n": "a"}), opts())
+        .await?
+        .unwrap_or_default();
+    let b = add(&db.pool, "test.crashloop", json!({"n": "b"}), opts())
+        .await?
+        .unwrap_or_default();
+    for jid in [a, b] {
+        ready(&db.pool, jid).await?;
+        claim(&db.pool, "core", "w", Some(&only("test.crashloop"))).await?;
+        expire(&db.pool, jid).await?;
+    }
+    // the update that marks a dead fails, so its record_failure returns an error
+    let fail_a = format!(
+        "create function fail_dead_a() returns trigger language plpgsql as $$ begin \
+         if new.id = {a} and new.state = 'dead' then perform 1/0; end if; return new; end $$"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(fail_a)).execute(&db.pool).await?;
+    sqlx::query("create trigger fail_dead_a before update on job for each row execute function fail_dead_a()")
+        .execute(&db.pool)
+        .await?;
+    let reaped = jobs::reap_expired(&db.pool).await?;
+    assert_eq!(reaped, 1);
+    assert_eq!(
+        (state(&db.pool, a).await?.state, state(&db.pool, b).await?.state),
+        ("running".into(), "dead".into())
+    );
+    Ok(())
+}
+
+/// When enqueueing a dead job's file removals fails, the job keeps its original terminal failure
+/// instead of rolling back to `running` (where lease expiry would requeue and rerun the handler),
+/// and never commits `dead` until its removals are durably queued.
+#[tokio::test]
+async fn a_removal_enqueue_failure_keeps_the_terminal_error_and_does_not_rerun_the_handler() -> R {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    register_handler("test.perm_with_blob", |_ctx, _job| {
+        RUNS.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(JobError::permanent("malformed fhir bundle")) })
+    });
+    RUNS.store(0, Ordering::SeqCst);
+
+    let (db, ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    drop(c);
+    let alex = f.profile("alex");
+    let sha = "ab".repeat(32);
+
+    // 1. Permanent handler failure while removal enqueueing is blocked by a transient DB error.
+    let jid = add(
+        &db.pool,
+        "test.perm_with_blob",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha}),
+        EnqueueOptions {
+            dedupe_key: Some("test.perm:1"),
+            max_attempts: 5,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+
+    let fail_removal = format!(
+        "create function fail_removal() returns trigger language plpgsql as $$ begin \
+         if new.kind = '{}' then perform 1/0; end if; return new; end $$",
+        ownhealth_core::blobs::REMOVE_UPLOAD_JOB
+    );
+    sqlx::query(sqlx::AssertSqlSafe(fail_removal)).execute(&db.pool).await?;
+    sqlx::query("create trigger fail_removal before insert on job for each row execute function fail_removal()")
+        .execute(&db.pool)
+        .await?;
+
+    assert!(
+        run_one(&ctx, "core", Some(&only("test.perm_with_blob")))
+            .await?
+            .is_some()
+    );
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+    let s = state(&db.pool, jid).await?;
+    assert_eq!(s.state, "failed");
+    assert_eq!(s.attempts, 1);
+    assert_eq!(
+        s.last_error.as_deref(),
+        Some("PermanentJobError: malformed fhir bundle")
+    );
+
+    // While the removal enqueue still fails, the reaper cannot re-queue or drop the removal,
+    // and no worker can claim or rerun the handler.
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 0);
+    assert!(
+        run_one(&ctx, "core", Some(&only("test.perm_with_blob")))
+            .await?
+            .is_none()
+    );
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "failed");
+    let removals: i64 = sqlx::query_scalar("select count(*) from job where kind = $1")
+        .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(removals, 0);
+    // the job has ended for the person: its job_failed item is filed already, once
+    let items = || async {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1",
+        )
+        .bind(jid.to_string())
+        .fetch_one(&db.pool)
+        .await
+    };
+    assert_eq!(items().await?, 1);
+
+    // Once the transient failure clears, the maintenance pass queues the removal and finalizes to dead.
+    sqlx::query("drop trigger fail_removal on job")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    let s = state(&db.pool, jid).await?;
+    assert_eq!(s.state, "dead");
+    assert_eq!(s.attempts, 1);
+    assert_eq!(
+        s.last_error.as_deref(),
+        Some("PermanentJobError: malformed fhir bundle")
+    );
+    let key: Option<String> = sqlx::query_scalar("select dedupe_key from job where id = $1")
+        .bind(jid)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(key.as_deref(), Some("test.perm:1"));
+    let removals: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2")
+            .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+            .bind(&sha)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(removals, 1);
+    let item_err: String = sqlx::query_scalar(
+        "select payload->>'error' from review_item where kind = 'job_failed' and payload->>'job_id' = $1",
+    )
+    .bind(jid.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(item_err, "PermanentJobError: malformed fhir bundle");
+    assert_eq!(items().await?, 1, "finalizing files no second job_failed item");
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+    // 2. Final-attempt lease expiry (Guard::Expired) also defers to `failed` and finalizes on retry.
+    let sha2 = "cd".repeat(32);
+    let jid2 = add(
+        &db.pool,
+        "test.crashloop",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha2}),
+        EnqueueOptions {
+            max_attempts: 1,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+    claim(&db.pool, "core", "w", Some(&only("test.crashloop"))).await?;
+    expire(&db.pool, jid2).await?;
+    sqlx::query("create trigger fail_removal before insert on job for each row execute function fail_removal()")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    let s2 = state(&db.pool, jid2).await?;
+    assert_eq!(s2.state, "failed");
+    assert_eq!(
+        s2.last_error.as_deref(),
+        Some("JobError: lease expired: the worker died mid-job")
+    );
+    sqlx::query("drop trigger fail_removal on job")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    let s2 = state(&db.pool, jid2).await?;
+    assert_eq!(s2.state, "dead");
+    let removals2: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2")
+            .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+            .bind(&sha2)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(removals2, 1);
+    Ok(())
+}
+
+/// A locked removal job row does not stall `finalize_failed_jobs`: the busy import stays `failed`,
+/// other failed imports still finalize in the same pass, and the busy import finalizes on a later
+/// pass once the lock is released.
+#[tokio::test]
+async fn a_busy_removal_row_does_not_stall_finalizing_failed_jobs() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let alex = f.profile("alex");
+    let hh = f.household_id;
+    let sha_busy = "11".repeat(32);
+    let sha_free = "22".repeat(32);
+    // Queue an existing removal for sha_busy so finalize_failed_jobs hits its ON CONFLICT row lock.
+    ownhealth_core::blobs::queue_removal(&mut c, hh, alex, &sha_busy).await?;
+    drop(c);
+
+    let fail_removal = format!(
+        "create function fail_removal_busy() returns trigger language plpgsql as $$ begin \
+         if new.kind = '{}' then perform 1/0; end if; return new; end $$",
+        ownhealth_core::blobs::REMOVE_UPLOAD_JOB
+    );
+    sqlx::query(sqlx::AssertSqlSafe(fail_removal)).execute(&db.pool).await?;
+    sqlx::query(
+        "create trigger fail_removal_busy before insert on job for each row execute function fail_removal_busy()",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let opts = || EnqueueOptions {
+        max_attempts: 1,
+        ..Default::default()
+    };
+    let busy_jid = add(
+        &db.pool,
+        "test.busy_finalize",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha_busy}),
+        opts(),
+    )
+    .await?
+    .expect("queued");
+    let free_jid = add(
+        &db.pool,
+        "test.busy_finalize",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha_free}),
+        opts(),
+    )
+    .await?
+    .expect("queued");
+    for jid in [busy_jid, free_jid] {
+        let job = claim(&db.pool, "core", "w", Some(&only("test.busy_finalize")))
+            .await?
+            .expect("claimed");
+        assert_eq!(job.id, jid);
+        assert_eq!(
+            jobs::fail(&db.pool, &job, &JobError::permanent("bad input"), "w").await?,
+            "failed"
+        );
+    }
+    sqlx::query("drop trigger fail_removal_busy on job")
+        .execute(&db.pool)
+        .await?;
+
+    // Hold the row lock on sha_busy's queued removal in another transaction.
+    let removal_key = format!("{}:{alex}:{sha_busy}", ownhealth_core::blobs::REMOVE_UPLOAD_JOB);
+    let mut holder_tx = db.pool.begin().await?;
+    let locked_id: Option<i64> =
+        sqlx::query_scalar("select id from job where dedupe_key = $1 and state = 'queued' for update")
+            .bind(&removal_key)
+            .fetch_optional(&mut *holder_tx)
+            .await?;
+    assert!(locked_id.is_some(), "expected existing removal job to lock");
+
+    let started = std::time::Instant::now();
+    let reaped = tokio::time::timeout(std::time::Duration::from_secs(5), jobs::reap_expired(&db.pool))
+        .await
+        .map_err(|_| anyhow::anyhow!("reaper pass stalled on busy removal row for >5s"))??;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "reaper pass stalled on busy removal row for {elapsed:?}"
+    );
+    assert_eq!(reaped, 1, "free job should finalize while busy job is skipped");
+    assert_eq!(state(&db.pool, busy_jid).await?.state, "failed");
+    assert_eq!(state(&db.pool, free_jid).await?.state, "dead");
+
+    // Release the lock; the next pass finalizes the busy import.
+    holder_tx.rollback().await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert_eq!(state(&db.pool, busy_jid).await?.state, "dead");
+    Ok(())
+}
+
+/// When both removal enqueueing and `job_failed` review-item insertion fail at failure time,
+/// finalizing the `failed` job files exactly one `job_failed` review item from its stored
+/// `last_error` without rerunning the handler; when an item is already present, finalizing files
+/// none.
+#[tokio::test]
+async fn finalizing_a_failed_job_files_a_missing_review_item_once() -> R {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    register_handler("test.perm_missing_item", |_ctx, _job| {
+        RUNS.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(JobError::permanent("corrupt archive")) })
+    });
+    RUNS.store(0, Ordering::SeqCst);
+
+    let (db, ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    drop(c);
+    let alex = f.profile("alex");
+
+    let fail_removal = format!(
+        "create function fail_removal_item() returns trigger language plpgsql as $$ begin \
+         if new.kind = '{}' then perform 1/0; end if; return new; end $$",
+        ownhealth_core::blobs::REMOVE_UPLOAD_JOB
+    );
+    sqlx::query(sqlx::AssertSqlSafe(fail_removal)).execute(&db.pool).await?;
+    sqlx::query(
+        "create trigger fail_removal_item before insert on job for each row execute function fail_removal_item()",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "create function fail_review_insert() returns trigger language plpgsql as $$ begin \
+         if new.kind = 'job_failed' then perform 1/0; end if; return new; end $$",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "create trigger fail_review_insert before insert on review_item for each row execute function fail_review_insert()",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    // Case 1: both removal enqueue and review item insert fail at failure time.
+    let jid_missing = add(
+        &db.pool,
+        "test.perm_missing_item",
+        json!({"profile_id": alex.to_string(), "blob_sha256": "33".repeat(32)}),
+        EnqueueOptions {
+            max_attempts: 3,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+    assert!(
+        run_one(&ctx, "core", Some(&only("test.perm_missing_item")))
+            .await?
+            .is_some()
+    );
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+    assert_eq!(state(&db.pool, jid_missing).await?.state, "failed");
+
+    let item_count = |jid: i64| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1",
+            )
+            .bind(jid.to_string())
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    assert_eq!(item_count(jid_missing).await?, 0);
+
+    // Case 2: only removal enqueue fails; review item insert succeeds at failure time.
+    sqlx::query("drop trigger fail_review_insert on review_item")
+        .execute(&db.pool)
+        .await?;
+    let jid_present = add(
+        &db.pool,
+        "test.perm_missing_item",
+        json!({"profile_id": alex.to_string(), "blob_sha256": "44".repeat(32)}),
+        EnqueueOptions {
+            max_attempts: 3,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+    assert!(
+        run_one(&ctx, "core", Some(&only("test.perm_missing_item")))
+            .await?
+            .is_some()
+    );
+    assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+    assert_eq!(state(&db.pool, jid_present).await?.state, "failed");
+    assert_eq!(item_count(jid_present).await?, 1);
+
+    // Clear the removal failure and finalize both jobs.
+    sqlx::query("drop trigger fail_removal_item on job")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 2);
+    assert_eq!(state(&db.pool, jid_missing).await?.state, "dead");
+    assert_eq!(state(&db.pool, jid_present).await?.state, "dead");
+    assert_eq!(
+        RUNS.load(Ordering::SeqCst),
+        2,
+        "handler must stay terminal and never rerun"
+    );
+
+    assert_eq!(
+        item_count(jid_missing).await?,
+        1,
+        "missing review item filed on finalize"
+    );
+    assert_eq!(item_count(jid_present).await?, 1, "existing review item not duplicated");
+    let err_text: String = sqlx::query_scalar(
+        "select payload->>'error' from review_item where kind = 'job_failed' and payload->>'job_id' = $1",
+    )
+    .bind(jid_missing.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(err_text, "PermanentJobError: corrupt archive");
+    Ok(())
+}
+
+/// A locked removal job row does not stall `reap_expired` when reaping an expired final-attempt
+/// job: `record_failure` times out on the removal lock, transitions the job to `failed`, and a
+/// later pass finalizes it to `dead` with its removal queued and exactly one `job_failed` item.
+#[tokio::test]
+async fn a_busy_removal_row_does_not_stall_reaping_an_expired_job() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let alex = f.profile("alex");
+    let hh = f.household_id;
+    let sha = "55".repeat(32);
+    ownhealth_core::blobs::queue_removal(&mut c, hh, alex, &sha).await?;
+    drop(c);
+
+    let jid = add(
+        &db.pool,
+        "test.expired_busy_removal",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha}),
+        EnqueueOptions {
+            max_attempts: 1,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+    let job = claim(&db.pool, "core", "w", Some(&only("test.expired_busy_removal")))
+        .await?
+        .expect("claimed");
+    assert_eq!(job.id, jid);
+    expire(&db.pool, jid).await?;
+
+    // Hold the row lock on the queued removal in another transaction.
+    let removal_key = format!("{}:{alex}:{sha}", ownhealth_core::blobs::REMOVE_UPLOAD_JOB);
+    let mut holder_tx = db.pool.begin().await?;
+    let locked_id: Option<i64> =
+        sqlx::query_scalar("select id from job where dedupe_key = $1 and state = 'queued' for update")
+            .bind(&removal_key)
+            .fetch_optional(&mut *holder_tx)
+            .await?;
+    assert!(locked_id.is_some(), "expected existing removal job to lock");
+
+    let reaped = tokio::time::timeout(std::time::Duration::from_secs(5), jobs::reap_expired(&db.pool))
+        .await
+        .map_err(|_| anyhow::anyhow!("reap_expired stalled on busy removal row for >5s"))??;
+    assert_eq!(reaped, 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "failed");
+
+    // Release the lock; the next pass finalizes the job to dead with its removal and one item.
+    holder_tx.rollback().await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "dead");
+    let removals: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2")
+            .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+            .bind(&sha)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(removals, 1);
+    let items: i64 =
+        sqlx::query_scalar("select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1")
+            .bind(jid.to_string())
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(items, 1);
+    Ok(())
+}
+
+/// If filing the `job_failed` review item fails again during `finalize_failed_jobs`, finalize rolls
+/// back and keeps the job in `failed` with zero items instead of committing `dead` without an item;
+/// once the item insert succeeds, a later pass transitions it to `dead` with exactly one item.
+#[tokio::test]
+async fn finalize_stays_failed_when_job_failed_item_insert_fails() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    drop(c);
+    let alex = f.profile("alex");
+    let sha = "66".repeat(32);
+
+    let fail_removal = format!(
+        "create function fail_removal_b() returns trigger language plpgsql as $$ begin \
+         if new.kind = '{}' then perform 1/0; end if; return new; end $$",
+        ownhealth_core::blobs::REMOVE_UPLOAD_JOB
+    );
+    sqlx::query(sqlx::AssertSqlSafe(fail_removal)).execute(&db.pool).await?;
+    sqlx::query("create trigger fail_removal_b before insert on job for each row execute function fail_removal_b()")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(
+        "create function fail_review_insert_b() returns trigger language plpgsql as $$ begin \
+         if new.kind = 'job_failed' then perform 1/0; end if; return new; end $$",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "create trigger fail_review_insert_b before insert on review_item for each row execute function fail_review_insert_b()",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let jid = add(
+        &db.pool,
+        "test.finalize_item_fail",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha}),
+        EnqueueOptions {
+            max_attempts: 1,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+    let job = claim(&db.pool, "core", "w", Some(&only("test.finalize_item_fail")))
+        .await?
+        .expect("claimed");
+    assert_eq!(job.id, jid);
+    assert_eq!(
+        jobs::fail(&db.pool, &job, &JobError::permanent("broken payload"), "w").await?,
+        "failed"
+    );
+
+    let item_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1",
+        )
+        .bind(jid.to_string())
+        .fetch_one(&db.pool)
+        .await
+    };
+    assert_eq!(state(&db.pool, jid).await?.state, "failed");
+    assert_eq!(item_count().await?, 0);
+
+    // Drop only the removal trigger; item insert still fails, so finalize must roll back and stay failed.
+    sqlx::query("drop trigger fail_removal_b on job")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 0);
+    assert_eq!(state(&db.pool, jid).await?.state, "failed");
+    assert_eq!(item_count().await?, 0);
+
+    // Drop the item trigger; the next pass transitions to dead with exactly one item.
+    sqlx::query("drop trigger fail_review_insert_b on review_item")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "dead");
+    assert_eq!(item_count().await?, 1);
+    Ok(())
+}

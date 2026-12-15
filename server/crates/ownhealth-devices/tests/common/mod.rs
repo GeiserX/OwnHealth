@@ -30,6 +30,8 @@ impl Env {
         ownhealth_ingest_structured::register();
         ownhealth_devices::register();
         ownhealth_core::sources::register();
+        // a released upload goes through its removal job (`blobs::queue_removal`), which drains with the rest
+        ownhealth_auth::register();
         let db = TestDb::new().await?;
         let dir = tempfile::tempdir()?;
         let mut settings = db.settings(dir.path())?;

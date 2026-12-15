@@ -63,9 +63,32 @@ async fn a_link_of_our_own_sender_imports_through_our_own_receiver() -> R {
         get_profile(&mut c, env.profile("alex")).await?.expect("alex")
     };
     // our sender's 401 says how many attempts are left
-    let wrong = shl::fetch(&link, Some(WRONG), &env.rt.blobs, profile.id, &route).await?;
+    let mut c = env.pool().acquire().await?;
+    let wrong = shl::fetch(
+        &link,
+        Some(WRONG),
+        shl::Keep {
+            conn: &mut c,
+            blobs: &env.rt.blobs,
+            household: profile.household_id,
+            profile: profile.id,
+        },
+        &route,
+    )
+    .await?;
     assert_eq!(wrong, Err(Refusal::Passcode(Some(4))));
-    let held = shl::fetch(&link, Some(PIN), &env.rt.blobs, profile.id, &route).await??;
+    let held = shl::fetch(
+        &link,
+        Some(PIN),
+        shl::Keep {
+            conn: &mut c,
+            blobs: &env.rt.blobs,
+            household: profile.household_id,
+            profile: profile.id,
+        },
+        &route,
+    )
+    .await??;
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].content_type, shl::FHIR);
     let opened = shl::open(&link, &held, &env.rt.blobs, profile.id).map_err(|s| anyhow::anyhow!("{s:?}"))?;

@@ -131,9 +131,8 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-ops/src/partition.rs",
         "lock table only {table} in access share mode",
     ),
-    // A column list from a constant (`EDGE_COLUMNS`, `NOTE_COLS`, `DIRECTIVE_COLS`, `CYCLE_COLS`, the
-    // quarantine `COLS`): the row of its own table, none of the review order. A released mail takes its
-    // review-order place through the mail-move advisory key, not this row.
+    // A column list from a constant (`EDGE_COLUMNS`, `NOTE_COLS`, `DIRECTIVE_COLS`, `CYCLE_COLS`): the
+    // row of its own table, none of the review order.
     (
         "ownhealth-core/src/family.rs",
         "select {edge_columns} from family_edge where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) for update",
@@ -166,10 +165,6 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-core/src/private_records.rs",
         "select {cycle_cols} from cycle_entry where id = $1 for update",
     ),
-    (
-        "ownhealth-core/src/quarantine.rs",
-        "select {cols} from quarantine_item where id = $1 for update",
-    ),
 ];
 
 /// The tables of the review lock order whose rows a path locks only through `lock_set.rs`. `profile`
@@ -183,6 +178,7 @@ const GUARDED: &[&str] = &[
     "source",
     "genome_dataset",
     "imaging_study",
+    "quarantine_item",
 ];
 
 /// The key prefixes of the advisory locks of the review lock order (`lock_set.rs`).
@@ -191,6 +187,7 @@ const ADVISORY_KEYS: &[&str] = &[
     "ownhealth:exports:",
     "ownhealth.blob_copy",
     "ownhealth.mail_move",
+    "ownhealth.blob_plain",
 ];
 
 /// Where the scan reads Rust: each crate's library and binaries, and its examples.

@@ -22,7 +22,7 @@ use ownhealth_core::jose;
 use ownhealth_core::net::Egress;
 use ownhealth_ingest_structured::shc;
 use ownhealth_ingest_structured::shl_receive::{
-    self as shl, CardsChecked, Held, Link, MAX_BYTES, Opened, Refusal, Stop,
+    self as shl, CardsChecked, Held, Keep, Link, MAX_BYTES, Opened, Refusal, Stop,
 };
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
@@ -191,11 +191,31 @@ async fn fetch(
     f: &Fake,
     link: &Link,
     passcode: Option<&str>,
-    env: &Env,
-    profile: uuid::Uuid,
+    keep: Keep<'_>,
 ) -> anyhow::Result<Result<Vec<Held>, Refusal>> {
     let port = spawn(f).await?;
-    Ok(shl::fetch(link, passcode, &env.blobs, profile, &local(port)).await?)
+    Ok(shl::fetch(link, passcode, keep, &local(port)).await?)
+}
+
+/// Where a fetch keeps the files: `profile`'s copies, in `conn` (the test's transaction, which made
+/// the profile).
+fn keep<'a>(env: &'a Env, conn: &'a mut sqlx::PgConnection, profile: &Profile) -> Keep<'a> {
+    Keep {
+        conn,
+        blobs: &env.blobs,
+        household: profile.household_id,
+        profile: profile.id,
+    }
+}
+
+/// A fetch for nobody in particular: a link refused before anything is kept.
+fn stranger<'a>(env: &'a Env, conn: &'a mut sqlx::PgConnection) -> Keep<'a> {
+    Keep {
+        conn,
+        blobs: &env.blobs,
+        household: uuid::Uuid::new_v4(),
+        profile: uuid::Uuid::new_v4(),
+    }
 }
 
 async fn alex(tx: &mut sqlx::PgConnection) -> anyhow::Result<Profile> {
@@ -218,7 +238,7 @@ async fn a_single_use_location_is_fetched_once_and_its_fhir_file_imports_on_chan
         ..Fake::default()
     };
     let link = link(&format!("{SHL}/m"), Some("P"))?;
-    let held = fetch(&f, &link, Some(PIN), &env, profile.id).await??;
+    let held = fetch(&f, &link, Some(PIN), keep(&env, &mut tx, &profile)).await??;
     // "SMART Health Link Manifest Request": a JSON POST with the recipient and the passcode
     let reqs = f.requests();
     assert_eq!(reqs.len(), 2, "{reqs:?}");
@@ -295,13 +315,14 @@ async fn a_single_use_location_is_fetched_once_and_its_fhir_file_imports_on_chan
 #[tokio::test]
 async fn a_wrong_passcode_says_how_many_attempts_are_left_and_fetches_no_file() -> R {
     let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
     let f = Fake {
         manifest: Some((401, json!({"remainingAttempts": 3}))),
         files: vec![("/f/1".into(), fhir_jwe())],
         ..Fake::default()
     };
     let link = link(&format!("{SHL}/m"), Some("P"))?;
-    let got = fetch(&f, &link, Some("test-pin-0000"), &env, uuid::Uuid::new_v4()).await?;
+    let got = fetch(&f, &link, Some("test-pin-0000"), stranger(&env, &mut c)).await?;
     assert_eq!(got, Err(Refusal::Passcode(Some(3))));
     assert_eq!(Refusal::Passcode(Some(3)).detail().as_deref(), Some("3"));
     assert_eq!(f.requests().len(), 1);
@@ -311,13 +332,14 @@ async fn a_wrong_passcode_says_how_many_attempts_are_left_and_fetches_no_file() 
 #[tokio::test]
 async fn a_passcode_link_without_its_passcode_asks_nothing_of_the_server() -> R {
     let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
     let f = Fake {
         manifest: manifest_with(json!([])),
         ..Fake::default()
     };
     let link = link(&format!("{SHL}/m"), Some("LP"))?;
     for pc in [None, Some("")] {
-        let got = fetch(&f, &link, pc, &env, uuid::Uuid::new_v4()).await?;
+        let got = fetch(&f, &link, pc, stranger(&env, &mut c)).await?;
         assert_eq!(got, Err(Refusal::PasscodeNeeded));
     }
     assert!(f.requests().is_empty());
@@ -327,11 +349,12 @@ async fn a_passcode_link_without_its_passcode_asks_nothing_of_the_server() -> R 
 #[tokio::test]
 async fn an_inactive_link_is_refused() -> R {
     let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
     let link = link(&format!("{SHL}/m"), None)?;
     // "if the SMART Health Link is no longer active, the Resource Server SHALL respond with a 404"
     let f = Fake::default();
     assert_eq!(
-        fetch(&f, &link, None, &env, uuid::Uuid::new_v4()).await?,
+        fetch(&f, &link, None, stranger(&env, &mut c)).await?,
         Err(Refusal::Inactive)
     );
     let f = Fake {
@@ -339,7 +362,7 @@ async fn an_inactive_link_is_refused() -> R {
         ..Fake::default()
     };
     assert_eq!(
-        fetch(&f, &link, None, &env, uuid::Uuid::new_v4()).await?,
+        fetch(&f, &link, None, stranger(&env, &mut c)).await?,
         Err(Refusal::Inactive)
     );
     let f = Fake {
@@ -347,7 +370,7 @@ async fn an_inactive_link_is_refused() -> R {
         ..Fake::default()
     };
     assert_eq!(
-        fetch(&f, &link, None, &env, uuid::Uuid::new_v4()).await?,
+        fetch(&f, &link, None, stranger(&env, &mut c)).await?,
         Err(Refusal::NoFiles)
     );
     let f = Fake {
@@ -355,7 +378,7 @@ async fn an_inactive_link_is_refused() -> R {
         ..Fake::default()
     };
     assert_eq!(
-        fetch(&f, &link, None, &env, uuid::Uuid::new_v4()).await?,
+        fetch(&f, &link, None, stranger(&env, &mut c)).await?,
         Err(Refusal::RateLimited)
     );
     let many: Vec<Value> = (0..11)
@@ -366,7 +389,7 @@ async fn an_inactive_link_is_refused() -> R {
         ..Fake::default()
     };
     assert_eq!(
-        fetch(&f, &link, None, &env, uuid::Uuid::new_v4()).await?,
+        fetch(&f, &link, None, stranger(&env, &mut c)).await?,
         Err(Refusal::TooMany)
     );
     Ok(())
@@ -375,13 +398,14 @@ async fn an_inactive_link_is_refused() -> R {
 #[tokio::test]
 async fn a_redirect_is_refused_and_never_followed() -> R {
     let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
     let link = link(&format!("{SHL}/m"), None)?;
     let f = Fake {
         manifest: Some((302, json!({}))),
         ..Fake::default()
     };
     assert_eq!(
-        fetch(&f, &link, None, &env, uuid::Uuid::new_v4()).await?,
+        fetch(&f, &link, None, stranger(&env, &mut c)).await?,
         Err(Refusal::Redirect)
     );
     assert_eq!(f.requests().len(), 1, "the redirect was followed");
@@ -392,7 +416,7 @@ async fn a_redirect_is_refused_and_never_followed() -> R {
         ..Fake::default()
     };
     assert_eq!(
-        fetch(&f, &link, None, &env, uuid::Uuid::new_v4()).await?,
+        fetch(&f, &link, None, stranger(&env, &mut c)).await?,
         Err(Refusal::Redirect)
     );
     assert_eq!(f.count("GET", "/f/1"), 0, "the redirect was followed");
@@ -402,6 +426,7 @@ async fn a_redirect_is_refused_and_never_followed() -> R {
 #[tokio::test]
 async fn a_private_host_is_refused_without_a_connection() -> R {
     let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
     let f = Fake {
         manifest: manifest_with(json!([{"contentType": "application/fhir+json", "embedded": fhir_jwe()}])),
         ..Fake::default()
@@ -410,7 +435,7 @@ async fn a_private_host_is_refused_without_a_connection() -> R {
     // a name that resolves to loopback, approved by the person: the egress guard refuses it
     let link = shl::parse(&shlink(&format!("https://localhost:{port}/m"), None), now())?;
     assert_eq!(link.host, format!("localhost:{port}"));
-    let got = shl::fetch(&link, None, &env.blobs, uuid::Uuid::new_v4(), &shc::public).await?;
+    let got = shl::fetch(&link, None, stranger(&env, &mut c), &shc::public).await?;
     assert_eq!(got, Err(Refusal::PrivateHost("localhost".into())));
     // a file location on a private address, from a public manifest
     let f2 = Fake {
@@ -419,7 +444,7 @@ async fn a_private_host_is_refused_without_a_connection() -> R {
         ..Fake::default()
     };
     let link2 = link_at(&f2, &format!("{SHL}/m")).await?;
-    let got = shl::fetch(&link2.0, None, &env.blobs, uuid::Uuid::new_v4(), &local(link2.1)).await?;
+    let got = shl::fetch(&link2.0, None, stranger(&env, &mut c), &local(link2.1)).await?;
     assert_eq!(got, Err(Refusal::PrivateHost("localhost".into())));
     assert!(f.requests().is_empty(), "the private address was contacted");
     // a literal private address is refused before anyone is asked
@@ -445,7 +470,7 @@ async fn a_u_link_is_one_get_with_the_recipient_and_no_manifest_request() -> R {
         ..Fake::default()
     };
     let link = link(&format!("{SHL}/u"), Some("U"))?;
-    let held = fetch(&f, &link, None, &env, profile.id).await??;
+    let held = fetch(&f, &link, None, keep(&env, &mut tx, &profile)).await??;
     let reqs = f.requests();
     assert_eq!(reqs.len(), 1, "{reqs:?}");
     assert_eq!(
@@ -465,7 +490,8 @@ async fn a_u_link_is_one_get_with_the_recipient_and_no_manifest_request() -> R {
 async fn the_received_bytes_are_stored_before_they_are_decrypted() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let profile = alex(&mut tx).await?.id;
+    let who = alex(&mut tx).await?;
+    let profile = who.id;
     // a file sealed under another key: it does not open, and is stored all the same
     let other = jose::encrypt(
         &[9; 32],
@@ -480,7 +506,7 @@ async fn the_received_bytes_are_stored_before_they_are_decrypted() -> R {
         ..Fake::default()
     };
     let link = link(&format!("{SHL}/m"), None)?;
-    let held = fetch(&f, &link, None, &env, profile).await??;
+    let held = fetch(&f, &link, None, keep(&env, &mut tx, &who)).await??;
     assert_eq!(
         env.blobs.get_bytes(BlobOwner::Profile(profile), &held[0].sha)?,
         other.as_bytes()
@@ -504,6 +530,7 @@ async fn the_received_bytes_are_stored_before_they_are_decrypted() -> R {
 #[tokio::test]
 async fn a_file_over_the_cap_is_refused() -> R {
     let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
     let f = Fake {
         manifest: manifest_with(json!([{"contentType": "application/fhir+json", "location": format!("{SHL}/f/1")}])),
         files: vec![("/f/1".into(), "a".repeat(MAX_BYTES + 1))],
@@ -511,7 +538,7 @@ async fn a_file_over_the_cap_is_refused() -> R {
     };
     let link = link(&format!("{SHL}/m"), None)?;
     assert_eq!(
-        fetch(&f, &link, None, &env, uuid::Uuid::new_v4()).await?,
+        fetch(&f, &link, None, stranger(&env, &mut c)).await?,
         Err(Refusal::Fetch("too_large".into()))
     );
     Ok(())
@@ -535,7 +562,7 @@ async fn smart_api_access_and_an_unknown_type_are_counted_as_not_imported() -> R
         ..Fake::default()
     };
     let link = link(&format!("{SHL}/m"), None)?;
-    let held = fetch(&f, &link, None, &env, profile.id).await??;
+    let held = fetch(&f, &link, None, keep(&env, &mut tx, &profile)).await??;
     assert_eq!(held.len(), 3);
     assert_eq!(f.requests().len(), 1, "embedded files need no request");
     let opened = shl::open(&link, &held, &env.blobs, profile.id).map_err(|s| anyhow::anyhow!("{s:?}"))?;
@@ -600,7 +627,7 @@ async fn a_card_in_a_link_waits_for_its_issuer_then_imports_from_the_held_file_w
     };
     let port = spawn(&f).await?;
     let link = link(&format!("{SHL}/m"), None)?;
-    let held = shl::fetch(&link, None, &env.blobs, profile.id, &local(port)).await??;
+    let held = shl::fetch(&link, None, keep(&env, &mut tx, &profile), &local(port)).await??;
     let opened = shl::open(&link, &held, &env.blobs, profile.id).map_err(|s| anyhow::anyhow!("{s:?}"))?;
     // slice 22's rule: the issuer host is asked about before its keys are fetched
     let only_link = [SHL_HOST.to_string()];
@@ -643,14 +670,15 @@ async fn a_card_in_a_link_waits_for_its_issuer_then_imports_from_the_held_file_w
 async fn a_damaged_card_in_a_link_stops_the_import_with_slice_22s_reason() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let profile = alex(&mut tx).await?.id;
+    let who = alex(&mut tx).await?;
+    let profile = who.id;
     let f = Fake {
         manifest: manifest_with(json!([{"contentType": "application/smart-health-card",
             "embedded": jwe(br#"{"verifiableCredential": []}"#, None)}])),
         ..Fake::default()
     };
     let link = link(&format!("{SHL}/m"), None)?;
-    let held = fetch(&f, &link, None, &env, profile).await??;
+    let held = fetch(&f, &link, None, keep(&env, &mut tx, &who)).await??;
     assert_eq!(
         shl::open(&link, &held, &env.blobs, profile),
         Err(Stop::Card {
@@ -759,6 +787,7 @@ async fn the_same_file_through_a_second_link_keeps_the_first_links_provenance() 
 #[tokio::test]
 async fn a_link_server_that_never_answers_stops_at_the_fetch_limit() -> R {
     let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
     // a server that accepts every connection and never answers
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = l.local_addr()?.port();
@@ -772,7 +801,7 @@ async fn a_link_server_that_never_answers_stops_at_the_fetch_limit() -> R {
     let limit = std::time::Duration::from_millis(300);
     let got = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        shl::fetch_within(&link, None, &env.blobs, uuid::Uuid::new_v4(), &local(port), limit),
+        shl::fetch_within(&link, None, stranger(&env, &mut c), &local(port), limit),
     )
     .await
     .map_err(|_| anyhow::anyhow!("the fetch ran past its limit"))??;
@@ -792,7 +821,8 @@ fn stored(env: &Env, profile: uuid::Uuid, file: &str, content_type: &str) -> any
 async fn a_fhir_file_that_is_not_fhir_is_refused_when_it_opens() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let profile = alex(&mut tx).await?.id;
+    let who = alex(&mut tx).await?;
+    let profile = who.id;
     let link = link(&format!("{SHL}/m"), None)?;
     let held = stored(
         &env,
@@ -811,7 +841,8 @@ async fn a_fhir_file_that_is_not_fhir_is_refused_when_it_opens() -> R {
 async fn the_manifest_content_type_wins_over_the_files_own_cty() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let profile = alex(&mut tx).await?.id;
+    let who = alex(&mut tx).await?;
+    let profile = who.id;
     let link = link(&format!("{SHL}/m"), None)?;
     // the manifest says api access; the JWE says FHIR: the manifest's type decides
     let held = stored(&env, profile, &fhir_jwe(), shl::API_ACCESS)?;
@@ -832,13 +863,15 @@ async fn the_manifest_content_type_wins_over_the_files_own_cty() -> R {
 #[tokio::test]
 async fn a_passcode_goes_only_to_a_link_with_the_p_flag() -> R {
     let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let profile = alex(&mut tx).await?;
     let f = Fake {
         manifest: manifest_with(json!([{"contentType": "application/fhir+json", "embedded": fhir_jwe()}])),
         ..Fake::default()
     };
     // an API client sends a passcode with a link that has no P flag: the manifest request has none
     let link = link(&format!("{SHL}/m"), Some("L"))?;
-    let held = fetch(&f, &link, Some(PIN), &env, uuid::Uuid::new_v4()).await??;
+    let held = fetch(&f, &link, Some(PIN), keep(&env, &mut tx, &profile)).await??;
     assert_eq!(held.len(), 1);
     let reqs = f.requests();
     assert_eq!(reqs.len(), 1, "{reqs:?}");
@@ -853,6 +886,7 @@ async fn a_passcode_goes_only_to_a_link_with_the_p_flag() -> R {
 #[tokio::test]
 async fn a_file_location_that_is_gone_asks_to_read_the_link_again_and_the_manifest_404_stays_inactive() -> R {
     let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
     let link = link(&format!("{SHL}/m"), None)?;
     // the first file's location answers once; the second location was already used (single use)
     let f = Fake {
@@ -866,12 +900,12 @@ async fn a_file_location_that_is_gone_asks_to_read_the_link_again_and_the_manife
     if let Ok(mut served) = f.served.lock() {
         served.insert("/f/2".into());
     }
-    let got = fetch(&f, &link, None, &env, uuid::Uuid::new_v4()).await?;
+    let got = fetch(&f, &link, None, stranger(&env, &mut c)).await?;
     assert_eq!(got, Err(Refusal::LocationExpired));
     assert_eq!(Refusal::LocationExpired.code(), "location_expired");
     // the manifest's own 404 is still an inactive link
     assert_eq!(
-        fetch(&Fake::default(), &link, None, &env, uuid::Uuid::new_v4()).await?,
+        fetch(&Fake::default(), &link, None, stranger(&env, &mut c)).await?,
         Err(Refusal::Inactive)
     );
     Ok(())
@@ -901,7 +935,7 @@ async fn two_card_files_of_one_issuer_fetch_its_keys_once() -> R {
     };
     let port = spawn(&f).await?;
     let link = link(&format!("{SHL}/m"), None)?;
-    let held = shl::fetch(&link, None, &env.blobs, profile.id, &local(port)).await??;
+    let held = shl::fetch(&link, None, keep(&env, &mut tx, &profile), &local(port)).await??;
     let opened = shl::open(&link, &held, &env.blobs, profile.id).map_err(|s| anyhow::anyhow!("{s:?}"))?;
     let approved = [SHL_HOST.to_string(), ISS_HOST.to_string()];
     let CardsChecked::Verified(cards) = shl::check(&opened, &approved, &local(port), now()).await else {
@@ -921,7 +955,8 @@ async fn two_card_files_of_one_issuer_fetch_its_keys_once() -> R {
 async fn a_held_file_sent_back_under_another_type_is_refused() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
-    let profile = alex(&mut tx).await?.id;
+    let who = alex(&mut tx).await?;
+    let profile = who.id;
     let link = link(&format!("{SHL}/m"), None)?;
     let (key, jwk) = signing_key();
     let cards = json!({"verifiableCredential": [card(&key, jwk["kid"].as_str().unwrap_or_default())]});
@@ -1002,7 +1037,7 @@ async fn a_card_file_in_any_form_the_first_answer_reads_opens_again_after_the_is
         };
         let port = spawn(&f).await?;
         let link = link(&format!("{SHL}/m"), None)?;
-        let held = shl::fetch(&link, None, &env.blobs, profile.id, &local(port)).await??;
+        let held = shl::fetch(&link, None, keep(&env, &mut tx, &profile), &local(port)).await??;
         let first = shl::open(&link, &held, &env.blobs, profile.id).map_err(|s| anyhow::anyhow!("{n}: {s:?}"))?;
         assert!(matches!(&first[..], [Opened::Cards { .. }]), "{n}: {first:?}");
         let only_link = [SHL_HOST.to_string()];

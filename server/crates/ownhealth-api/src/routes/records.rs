@@ -969,48 +969,86 @@ async fn add_label(
     let Some(mime) = label_mime(&bytes) else {
         return Err(ownhealth_core::Error::Upload("A label photo is a PNG, JPEG or WebP image.".into()).into());
     };
-    let mut tx = rt.pool.begin().await?;
-    let perm = writer(&mut tx, &caller, &p).await?;
-    owned(&mut tx, "medication", record_id, &perm).await?;
-    // only the current version takes a new photo; older versions keep the ones they had
-    ownhealth_core::lifecycle::lock_current(&mut tx, "medication_statement", record_id).await?;
-    let blobs = rt.blobs.clone();
     let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-    let owner = ownhealth_core::blobs::BlobOwner::Profile(perm.profile.id);
-    let sha = tokio::task::spawn_blocking(move || blobs.put_bytes(owner, &bytes))
+    let (household_id, profile_id) = {
+        let mut c = rt.pool.acquire().await?;
+        let perm = writer(&mut c, &caller, &p).await?;
+        owned(&mut c, "medication", record_id, &perm).await?;
+        (perm.profile.household_id, perm.profile.id)
+    };
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
+    let store = rt.blobs.clone();
+    let staged_one = tokio::task::spawn_blocking(move || store.stage(owner, &bytes[..]))
         .await
         .map_err(|e| ownhealth_core::Error::Other(e.into()))?
         .map_err(ownhealth_core::Error::from)?;
-    let doc = ownhealth_core::documents::create_document(
-        &mut tx,
-        &ownhealth_core::documents::NewDocument {
-            filename: Some(&filename),
-            doc_type: Some("other"),
-            ..ownhealth_core::documents::NewDocument::upload(
-                perm.profile.household_id,
-                Some(perm.profile.id),
-                &sha,
-                mime,
-                size,
+    let sha = staged_one.sha256().to_string();
+    let mut staged = vec![staged_one];
+    for _ in 0..3 {
+        let hold = {
+            let mut c = rt.pool.acquire().await?;
+            ownhealth_core::blobs::hold_request_files(&mut c, household_id, profile_id, &[sha.as_str()]).await?
+        };
+        let mut tx = rt.pool.begin().await?;
+        let perm = writer(&mut tx, &caller, &p).await?;
+        if perm.profile.id != profile_id {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "profile_changed",
+                "The profile changed during the upload. Upload the label photo again.",
             )
-        },
+            .into());
+        }
+        owned(&mut tx, "medication", record_id, &perm).await?;
+        // only the current version takes a new photo; older versions keep the ones they had
+        ownhealth_core::lifecycle::lock_current(&mut tx, "medication_statement", record_id).await?;
+        let claim = ownhealth_core::blobs::claim_writes(
+            &mut tx,
+            &[(owner, sha.as_str())],
+            ownhealth_core::blobs::ClaimMode::Write,
+        )
+        .await?;
+        if ownhealth_core::blobs::land_staged_held(&mut tx, claim, &hold, &mut staged)
+            .await?
+            .is_none()
+        {
+            continue;
+        }
+        let doc = ownhealth_core::documents::create_document(
+            &mut tx,
+            &ownhealth_core::documents::NewDocument {
+                filename: Some(&filename),
+                doc_type: Some("other"),
+                ..ownhealth_core::documents::NewDocument::upload(
+                    perm.profile.household_id,
+                    Some(perm.profile.id),
+                    &sha,
+                    mime,
+                    size,
+                )
+            },
+        )
+        .await?;
+        rec::add_label(&mut tx, record_id, doc.id).await?;
+        audit(
+            &mut tx,
+            &caller.0,
+            &perm,
+            "write",
+            "medication_label",
+            &[record_id.to_string(), doc.id.to_string()],
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({"medication_id": record_id, "document_id": doc.id})),
+        ));
+    }
+    Err(
+        ownhealth_core::Error::Lifecycle("The upload waited too long to file its label photo. Upload it again.".into())
+            .into(),
     )
-    .await?;
-    rec::add_label(&mut tx, record_id, doc.id).await?;
-    audit(
-        &mut tx,
-        &caller.0,
-        &perm,
-        "write",
-        "medication_label",
-        &[record_id.to_string(), doc.id.to_string()],
-    )
-    .await?;
-    tx.commit().await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({"medication_id": record_id, "document_id": doc.id})),
-    ))
 }
 
 // ------------------------------------------------------ manual observations ----

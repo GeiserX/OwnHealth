@@ -248,7 +248,8 @@ async fn lock_apple_health_job(conn: &mut PgConnection, job: &Job) -> Result<Opt
         if let Some(done) = receipt.filter(|value| value["document_id"].is_string()) {
             return Ok(Some(done));
         }
-        if state == "dead" {
+        // a job recorded as failed (its file removals still owed) has ended as surely as a dead one
+        if state == "dead" || state == "failed" {
             return Err(JobError::retry("Apple Health job ended before staging finished"));
         }
     }

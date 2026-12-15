@@ -492,22 +492,78 @@ async fn backup_verify_restore_and_restore_pass_after_the_job() -> R {
 }
 
 /// A backup that copies the files holds the copy lock: the job waits for it before it removes a
-/// plain file the backup's snapshot names, and goes on once the copy is done.
+/// plain file the backup's snapshot names, and goes on once the copy is done. It waits holding no lock
+/// (it rolls back first), so no profile write waits for the backup through it.
 #[tokio::test]
 async fn a_run_waits_for_a_backup_that_copies_the_files() -> R {
     let m = mixed().await?;
     let mut backup = m.db.pool.acquire().await?;
     blobs::hold_for_copy(&mut backup).await?;
+    let copier: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *backup)
+        .await?;
     let (pool, store, sb) = (m.db.pool.clone(), m.store.clone(), m.sb.clone());
     let run = tokio::spawn(async move { ownhealth_ops::seal_legacy(&pool, &store, &sb, false).await });
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // The run reaches the backup's copy lock and waits on it: seen in the database, within a bound, before
+    // anything below looks at the profile rows.
+    let mut waits = false;
+    for _ in 0..600 {
+        waits = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(copier)
+        .fetch_one(&m.db.pool)
+        .await?;
+        if waits || run.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    if !waits {
+        blobs::end_copy(&mut backup).await?;
+        anyhow::bail!("the run never waited on the backup's copy lock");
+    }
     assert!(!run.is_finished(), "the job did not wait for the backup");
+    // While it waits it holds no profile row: a profile write or a deletion goes ahead.
+    let mut write = m.db.pool.begin().await?;
+    let free = sqlx::query("select id from profile for update nowait")
+        .execute(&mut *write)
+        .await;
+    write.rollback().await?;
+    if let Err(e) = free {
+        blobs::end_copy(&mut backup).await?;
+        anyhow::bail!("the run held a profile row while it waited for the backup: {e}");
+    }
     for sha in [&m.report, &m.scan, &m.held, &m.inbox] {
         assert!(m.plain(sha)?, "a plain file went while a backup copied the files");
     }
     blobs::end_copy(&mut backup).await?;
     let r = run.await??;
     assert_eq!(r["ok"], true, "{r:#}");
+    m.sealed_as_it_should_be().await?;
+    Ok(())
+}
+
+/// Another upload of the same bytes claims the plain copy of a file the run must retire: the plain copy
+/// stays while that claim lasts, and the run says the file is not done (ok false), never that it is.
+/// Once the claim ends, the next run retires it.
+#[tokio::test]
+async fn a_plain_copy_another_upload_claims_leaves_the_run_unfinished() -> R {
+    let m = mixed().await?;
+    let mut writer = m.db.pool.begin().await?;
+    let claim = blobs::try_claim_writes(&mut writer, BlobOwner::Reference, std::slice::from_ref(&m.report)).await?;
+    anyhow::ensure!(claim.is_some(), "the writer could not claim the plain copy");
+    let r = ownhealth_ops::seal_legacy(&m.db.pool, &m.store, &m.sb, false).await;
+    writer.rollback().await?;
+    let r = r?;
+    assert_eq!(
+        r["ok"], false,
+        "a run that left a claimed plain copy said it was done: {r:#}"
+    );
+    assert!(m.plain(&m.report)?, "the claimed plain copy went");
+    m.run(false).await?;
+    assert!(!m.plain(&m.report)?, "the plain copy stayed after its claim ended");
     m.sealed_as_it_should_be().await?;
     Ok(())
 }
@@ -726,7 +782,7 @@ fn the_job_reads_every_blob_column() {
         .collect();
     let all: BTreeSet<(String, String)> = BLOB_COLUMNS
         .iter()
-        .flat_map(|(t, cols, _)| cols.iter().map(|c| ((*t).to_string(), (*c).to_string())))
+        .flat_map(|c| c.columns.iter().map(|col| (c.table.to_string(), (*col).to_string())))
         .chain(
             HOUSEHOLD_BLOB_COLUMNS
                 .iter()
@@ -736,18 +792,18 @@ fn the_job_reads_every_blob_column() {
     assert_eq!(ours, all);
 }
 
-/// The removal check of an upload (`ownhealth_core::blobs::HOLDERS`) counts every blob column the job
-/// counts, which is every blob column a backup lists: a column it leaves out would let the removal of
-/// an upload delete bytes that row still names.
+/// The holders query every removal reads (`ownhealth_core::blobs::holders`, built from `BLOB_COLUMNS`)
+/// counts every blob column the job counts, which is every blob column a backup lists: a column it
+/// leaves out would let a removal delete bytes that row still names.
 #[test]
 fn the_upload_removal_check_counts_every_blob_column() {
     let ours: BTreeSet<(String, String)> = ownhealth_ops::seal::COLUMNS
         .iter()
         .flat_map(|(t, cols)| cols.iter().map(|c| ((*t).to_string(), (*c).to_string())))
         .collect();
-    let removal: BTreeSet<(String, String)> = ownhealth_core::blobs::HOLDERS
+    let removal: BTreeSet<(String, String)> = ownhealth_core::blobs::BLOB_COLUMNS
         .iter()
-        .flat_map(|(t, cols, _, _)| cols.iter().map(|c| ((*t).to_string(), (*c).to_string())))
+        .flat_map(|c| c.columns.iter().map(|col| (c.table.to_string(), (*col).to_string())))
         .collect();
     assert_eq!(removal, ours);
 }
