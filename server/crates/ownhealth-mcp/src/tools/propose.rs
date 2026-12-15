@@ -1097,14 +1097,7 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
             let found = match_medication(&current, &p.name);
             let (ok, reason, detail) = match found.as_slice() {
                 [_] => (true, "", None),
-                [] => (
-                    false,
-                    "unmapped",
-                    Some(
-                        "Use the exact current name or use propose_change with the record id and version from list_records."
-                            .to_string(),
-                    ),
-                ),
+                [] => (false, "unmapped", Some(MEDICATION_NOT_FOUND.to_string())),
                 many => (
                     false,
                     "conflict",
@@ -1144,6 +1137,14 @@ async fn medication(call: &mut Call<'_>, p: &MedicationPayload) -> ToolResult<Ou
     }
     out.limitations = limitations;
     Ok(out)
+}
+
+const MEDICATION_NOT_FOUND: &str =
+    "Use the exact current name or use propose_change with the record id and version from list_records.";
+
+/// The medication match of a name no current medication the caller sees carries.
+fn medication_not_found() -> Value {
+    check("medication_found", false, "unmapped", Some(MEDICATION_NOT_FOUND))
 }
 
 /// The medication match a token without `read:records` gets: nothing about the profile's records.
@@ -1532,11 +1533,35 @@ async fn replay(call: &mut Call<'_>, stored: Value) -> ToolResult<Answer> {
     };
     // What the first answer said about the profile's records follows the current grant, as a new
     // call's would; the receipt and the review status replay whatever the grant.
-    if data.get("kind").and_then(Value::as_str) == Some("medication") && !call.has("read:records") {
-        data.shift_remove("matched");
-        if let Some(Value::Array(checks)) = data.get_mut("checks") {
-            for c in checks.iter_mut().filter(|c| c["name"] == "medication_found") {
-                *c = medication_unchecked();
+    // A sensitive match follows the current grant too: a new call without read:sensitive would not
+    // find it.
+    if data.get("kind").and_then(Value::as_str) == Some("medication") {
+        let audience = Audience::of(call.perm()?);
+        let replace = if !audience.has(Domain::Records) {
+            Some(medication_unchecked())
+        } else if data.contains_key("matched") && !audience.sees(Fact::new(Domain::Records, true)) {
+            let ordinary: bool = match item {
+                Some(id) => {
+                    sqlx::query_scalar(
+                        "select exists(select 1 from review_item r join medication_statement m \
+                         on m.id::text = r.payload->>'match_id' where r.id = $1 and m.sensitivity = '{}')",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut *call.conn)
+                    .await?
+                }
+                None => false,
+            };
+            (!ordinary).then(medication_not_found)
+        } else {
+            None
+        };
+        if let Some(replacement) = replace {
+            data.shift_remove("matched");
+            if let Some(Value::Array(checks)) = data.get_mut("checks") {
+                for c in checks.iter_mut().filter(|c| c["name"] == "medication_found") {
+                    *c = replacement.clone();
+                }
             }
         }
     }
