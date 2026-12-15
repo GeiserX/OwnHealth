@@ -5,7 +5,7 @@
 //! in `private_records`. Writes need a browser session (`Caller` rejects PATs), the `write` action,
 //! and `read:sensitive` on the caller's own grant (the core checks).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -198,6 +198,45 @@ async fn filter_visible_intervals(
 ) -> Result<Vec<CycleIntervalRow>, ApiError> {
     let (_, intervals, _) = filter_visible_cycle(conn, perm, Vec::new(), intervals).await?;
     Ok(intervals)
+}
+
+async fn hidden_cycle_ids(conn: &mut PgConnection, perm: &Permission) -> Result<HashSet<Uuid>, ApiError> {
+    let entries = pr::list_cycle_entries(&mut *conn, perm, &CycleListFilter::default()).await?;
+    let intervals = ch::list_intervals(&mut *conn, perm, &CycleListFilter::default()).await?;
+    let all_ids: HashSet<Uuid> = entries
+        .iter()
+        .map(|e| e.id)
+        .chain(intervals.iter().map(|i| i.id))
+        .collect();
+    let (vis_entries, vis_intervals, _) = filter_visible_cycle(conn, perm, entries, intervals).await?;
+    let vis_ids: HashSet<Uuid> = vis_entries
+        .iter()
+        .map(|e| e.id)
+        .chain(vis_intervals.iter().map(|i| i.id))
+        .collect();
+    Ok(all_ids.difference(&vis_ids).copied().collect())
+}
+
+async fn gate_overlap_error(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    input: &CycleIntervalIn,
+    skip: Option<Uuid>,
+    err: ownhealth_core::Error,
+) -> ApiError {
+    if matches!(&err, ownhealth_core::Error::Coded(c) if c.code == ch::OVERLAP_CODE)
+        && let Ok(valid) = ch::validate_interval(input)
+        && let Ok(overlap) = ch::overlapping_periods(&mut *conn, perm.profile.id, &valid, skip).await
+        && let Some(other) = overlap.first()
+    {
+        let visible = filter_visible_intervals(&mut *conn, perm, vec![other.clone()])
+            .await
+            .unwrap_or_default();
+        if visible.is_empty() {
+            return ch::generic_overlap_error().into();
+        }
+    }
+    err.into()
 }
 
 pub(crate) fn entry_json(row: &CycleEntryRow) -> Value {
@@ -432,8 +471,12 @@ async fn add_interval(
     }
     let mut tx = rt.pool.begin().await?;
     let perm = require_writer(&mut tx, &caller, &p).await?;
+    let input = body.input(perm.profile.id);
     let src = manual_src(&caller.0, perm.profile.id);
-    let row = ch::add_interval(&mut tx, &perm, &body.input(perm.profile.id), &src, "person").await?;
+    let row = match ch::add_interval(&mut tx, &perm, &input, &src, "person").await {
+        Ok(row) => row,
+        Err(err) => return Err(gate_overlap_error(&mut tx, &perm, &input, None, err).await),
+    };
     audit(
         &mut tx,
         &caller.0,
@@ -457,18 +500,12 @@ async fn correct_interval(
     let reason = body.reason.clone().unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let perm = require_writer(&mut tx, &caller, &p).await?;
+    let input = body.input(perm.profile.id);
     let src = manual_src(&caller.0, perm.profile.id);
-    let row = ch::correct_interval(
-        &mut tx,
-        &perm,
-        interval_id,
-        &body.input(perm.profile.id),
-        None,
-        &src,
-        "person",
-        &reason,
-    )
-    .await?;
+    let row = match ch::correct_interval(&mut tx, &perm, interval_id, &input, None, &src, "person", &reason).await {
+        Ok(row) => row,
+        Err(err) => return Err(gate_overlap_error(&mut tx, &perm, &input, Some(interval_id), err).await),
+    };
     audit(
         &mut tx,
         &caller.0,
@@ -541,7 +578,8 @@ async fn import_preview(
     // an import that commits meanwhile is in all of them or in none.
     let (mut tx, read_at) = snapshot(&rt).await?;
     let perm = require_writer(&mut tx, &caller, &p).await?;
-    let plan = csvi::plan_import(&mut tx, &perm, &parsed).await?;
+    let hidden = hidden_cycle_ids(&mut tx, &perm).await?;
+    let plan = csvi::plan_import_gated(&mut tx, &perm, &parsed, &hidden).await?;
     tx.commit().await?;
     // every stored record a row was compared with, a period overlapping several included
     let shown = plan.compared_ids();
@@ -577,7 +615,8 @@ async fn import_commit(
     let perm = require_writer(&mut tx, &caller, &p).await?;
     // One importer at a time per profile, so the plan cannot change between the check and the writes.
     ch::lock_profile_periods(&mut tx, perm.profile.id).await?;
-    let plan = csvi::plan_import(&mut tx, &perm, &parsed).await?;
+    let hidden = hidden_cycle_ids(&mut tx, &perm).await?;
+    let plan = csvi::plan_import_gated(&mut tx, &perm, &parsed, &hidden).await?;
     if plan.fingerprint != body.fingerprint {
         return Err(csvi::stale_preview().into());
     }

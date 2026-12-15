@@ -20,9 +20,7 @@ use uuid::Uuid;
 use crate::access::Permission;
 use crate::error::{Error, Result};
 use crate::notes::{validate_reason, validate_sensitivity};
-use crate::private_records::{
-    CycleEntryRow, CycleListFilter, DerivedCycle, derive_cycles, list_cycle_entries, validate_cycle_date,
-};
+use crate::private_records::{CycleEntryRow, CycleListFilter, DerivedCycle, derive_cycles, validate_cycle_date};
 use crate::provenance::{SrcRef, ensure_src};
 
 /// How well one end of a stored period is known (the `cycle_interval` checks, `check_mirror.rs`).
@@ -306,6 +304,23 @@ pub const OVERLAP_CODE: &str = "period_overlap";
 /// The database constraint that refuses two current periods of one profile that share a day.
 const OVERLAP_CONSTRAINT: &str = "cycle_interval_no_overlap";
 
+/// Assign the transaction an XID before stamping `recorded_at`/`superseded_at`/`linked_at` with
+/// `clock_timestamp()`, so `committed_cutoff` sees any in-flight cycle writer via `backend_xid`.
+pub(crate) async fn claim_write_xid(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query("select pg_current_xact_id()").execute(conn).await?;
+    Ok(())
+}
+
+/// A generic overlap conflict that reveals no stored period's dates or identity.
+pub fn generic_overlap_error() -> Error {
+    Error::coded(
+        OVERLAP_CODE,
+        "This period overlaps a stored period; reload and correct that one instead.",
+        serde_json::json!({}),
+        true,
+    )
+}
+
 /// A period that would share a day with `other`: the code and the stored period's bounds, so a page
 /// says it in the person's language.
 pub fn overlap_error(other: &CycleIntervalRow) -> Error {
@@ -404,6 +419,7 @@ pub async fn add_interval(
     }
     require_sensitive_write(perm)?;
     let valid = validate_interval(input)?;
+    claim_write_xid(&mut *conn).await?;
     lock_profile_periods(&mut *conn, perm.profile.id).await?;
     if let Some(other) = overlapping_periods(&mut *conn, perm.profile.id, &valid, None)
         .await?
@@ -445,12 +461,7 @@ async fn insert_interval(
         .map_err(|e| {
             // a writer that did not take the period lock (another app, plain SQL) committed first
             if crate::error::is_exclusion_violation(&e, OVERLAP_CONSTRAINT) {
-                Error::coded(
-                    OVERLAP_CODE,
-                    "This period overlaps a stored period; reload and correct that one instead.",
-                    serde_json::json!({}),
-                    true,
-                )
+                generic_overlap_error()
             } else {
                 e.into()
             }
@@ -482,6 +493,7 @@ pub async fn correct_interval(
 ) -> Result<CycleIntervalRow> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm)?;
+    claim_write_xid(&mut *conn).await?;
     lock_profile_periods(&mut *conn, perm.profile.id).await?;
     let old = lock_interval(&mut *conn, perm, id).await?;
     if old.status != "current" {
@@ -518,6 +530,7 @@ pub async fn correct_interval(
 pub async fn retract_interval(conn: &mut PgConnection, perm: &Permission, id: Uuid, reason: &str) -> Result<()> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm)?;
+    claim_write_xid(&mut *conn).await?;
     lock_profile_periods(&mut *conn, perm.profile.id).await?;
     let old = lock_interval(&mut *conn, perm, id).await?;
     if old.status != "current" {
@@ -554,6 +567,7 @@ pub async fn link_source(
     src: &SrcRef,
 ) -> Result<String> {
     require_sensitive_write(perm)?;
+    claim_write_xid(&mut *conn).await?;
     let (entry, interval) = match record {
         CycleRecord::Entry(id) => (Some(id), None),
         CycleRecord::Interval(id) => (None, Some(id)),
@@ -857,31 +871,6 @@ pub fn build_cycle_history(
                 .collect(),
         },
     }
-}
-
-pub async fn cycle_history(
-    conn: &mut PgConnection,
-    perm: &Permission,
-    from: Option<NaiveDate>,
-    to: Option<NaiveDate>,
-    as_of: NaiveDate,
-) -> Result<CycleHistory> {
-    let (from, to) = history_range(from, to, as_of)?;
-    require_sensitive_read(perm)?;
-    let all_entries = list_cycle_entries(&mut *conn, perm, &CycleListFilter::default()).await?;
-    let all_intervals = list_intervals(&mut *conn, perm, &CycleListFilter::default()).await?;
-    let entry_ids: Vec<Uuid> = all_entries
-        .iter()
-        .filter(|e| e.entry_date >= from && e.entry_date <= to)
-        .map(|e| e.id)
-        .collect();
-    let interval_ids: Vec<Uuid> = all_intervals
-        .iter()
-        .filter(|i| i.start_on <= as_of && i.start_on <= to && i.last_known_day() >= from)
-        .map(|i| i.id)
-        .collect();
-    let links = corroborating_sources(&mut *conn, perm.profile.id, &entry_ids, &interval_ids).await?;
-    Ok(build_cycle_history(from, to, as_of, all_entries, all_intervals, links))
 }
 
 #[cfg(test)]

@@ -3700,3 +3700,291 @@ async fn cr7_m15_m16_mcp_derived_cycle_citations_and_whole_float_pain() -> R {
     assert_eq!(tool_error(&bad_pain).as_deref(), Some("bad_input"), "{bad_pain}");
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_reader_does_not_hide_fresh_write() -> R {
+    let a = app().await?;
+    // Hold an unrelated read-only transaction open (xact_start set, backend_xid NULL).
+    let mut reader = a.rt.pool.begin().await?;
+    let _: i32 = sqlx::query_scalar("select 1").fetch_one(&mut *reader).await?;
+
+    // Write a fresh cycle day via REST while the idle reader is open.
+    let (s, created) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-15", "flow": "medium"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().context("created id")?;
+
+    // A fresh MCP list_cycle_entries call must see the committed write immediately.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let list = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    assert_eq!(tool_error(&list), None, "{list}");
+    let records = list["structuredContent"]["data"]["records"].to_string();
+    assert!(
+        records.contains(id),
+        "idle reader transaction hid fresh write {id}: {records}"
+    );
+    drop(reader);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_interval_overlap_and_import_preview_hide_hidden_period() -> R {
+    let a = app().await?;
+    let csv = "record,start,end\nperiod,2026-08-01,2026-08-05\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+
+    let (s, all) = req(&a, "alex", Method::GET, "/profiles/alex/cycle/intervals", None).await?;
+    assert_eq!(s, StatusCode::OK, "{all}");
+    let hidden_id = all["items"][0]["id"].as_str().context("hidden id")?.to_string();
+
+    let (s, vis) = post(
+        &a,
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "2026-08-10", "end_on": "2026-08-14"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{vis}");
+    let vis_id = vis["id"].as_str().context("vis id")?.to_string();
+
+    // Caregiver sam has read:records + read:sensitive, WITHOUT read:wearables.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+
+    // Control: GET /cycle/intervals hides the CGM-gated period.
+    let (s, listed) = req(&a, "sam", Method::GET, "/profiles/alex/cycle/intervals", None).await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    let listed_str = listed.to_string();
+    assert!(!listed_str.contains(&hidden_id), "{listed}");
+    assert!(listed_str.contains(&vis_id), "{listed}");
+
+    // 1. Add interval overlapping hidden period -> 409 without disclosing hidden dates or id.
+    let (s, add_err) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "2026-08-03", "end_on": "2026-08-07"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{add_err}");
+    let add_str = add_err.to_string();
+    assert!(
+        !add_str.contains("2026-08-01") && !add_str.contains("2026-08-05") && !add_str.contains(&hidden_id),
+        "REST add_interval disclosed hidden period: {add_str}"
+    );
+
+    // 2. Correct visible interval to overlap hidden period -> 409 without disclosing hidden dates or id.
+    let (s, corr_err) = post_as(
+        &a,
+        "sam",
+        &format!("/profiles/alex/cycle/intervals/{vis_id}/correct"),
+        json!({"start_on": "2026-08-03", "end_on": "2026-08-07", "reason": "Move period"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{corr_err}");
+    let corr_str = corr_err.to_string();
+    assert!(
+        !corr_str.contains("2026-08-01") && !corr_str.contains("2026-08-05") && !corr_str.contains(&hidden_id),
+        "REST correct_interval disclosed hidden period: {corr_str}"
+    );
+
+    // 3. Import preview overlapping hidden period -> refuses row without disclosing hidden dates or id.
+    let (s, prev) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": "record,start,end\nperiod,2026-08-03,2026-08-07\n"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev}");
+    let prev_str = prev.to_string();
+    assert!(
+        !prev_str.contains("2026-08-01") && !prev_str.contains("2026-08-05") && !prev_str.contains(&hidden_id),
+        "REST import preview disclosed hidden period: {prev_str}"
+    );
+    assert_eq!(prev["rows"][0]["action"].as_str(), Some("invalid"), "{prev}");
+    assert!(prev["rows"][0]["existing"].is_null(), "{prev}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn logged_cycle_cites_sources_beyond_shown_entries() -> R {
+    let a = app().await?;
+    let mut srcs = Vec::new();
+    for (date, flow) in [
+        ("2026-08-01", "heavy"),
+        ("2026-08-02", "medium"),
+        ("2026-08-03", "light"),
+        ("2026-08-04", "light"),
+    ] {
+        let (s, row) = post(&a, "/profiles/alex/cycle", json!({"date": date, "flow": flow})).await?;
+        assert_eq!(s, StatusCode::CREATED, "{row}");
+        srcs.push(row["src"].as_str().context("src")?.to_string());
+    }
+
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let hist = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2026-08-01", "to": "2026-08-31"}),
+    )
+    .await?;
+    assert_eq!(tool_error(&hist), None, "{hist}");
+    let lc = &hist["structuredContent"]["data"]["logged_cycles"][0];
+    assert_eq!(lc["entry_ids"].as_array().map(Vec::len), Some(3), "{lc}");
+    assert_eq!(lc["entry_ids_more"].as_u64(), Some(1), "{lc}");
+    let based_on: Vec<&str> = lc["based_on"]
+        .as_array()
+        .context("based_on")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        based_on.contains(&srcs[3].as_str()),
+        "logged_cycle based_on missed 4th day's source {}: {lc}",
+        srcs[3]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewer_cannot_accept_proposal_after_cgm_link_added() -> R {
+    let a = app().await?;
+    let (s, day_res) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-01", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{day_res}");
+    let (s, per_res) = post(
+        &a,
+        "/profiles/alex/cycle/intervals",
+        json!({"start_on": "2026-08-01", "end_on": "2026-08-04"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{per_res}");
+
+    // Propose corrections BEFORE any CGM corroborating link exists.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let list = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    let e_row = &list["structuredContent"]["data"]["records"][0];
+    let prop_entry = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "correct",
+            "target": {"id": e_row["id"], "version": e_row["version"]},
+            "reason": "Synthetic entry correction",
+            "fields": {"flow": "medium"}
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&prop_entry), None, "{prop_entry}");
+    let entry_prop_id = prop_entry["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("entry proposal_id")?
+        .to_string();
+
+    let hist = tool(
+        &a,
+        &full,
+        "get_cycle_history",
+        json!({"profile": "alex", "from": "2026-08-01", "to": "2026-08-31"}),
+    )
+    .await?;
+    let p_row = &hist["structuredContent"]["data"]["periods"][0];
+    let prop_period = tool(
+        &a,
+        &full,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_interval",
+            "op": "correct",
+            "target": {"id": p_row["id"], "version": p_row["version"]},
+            "reason": "Synthetic period correction",
+            "fields": {"end_on": "2026-08-05"}
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&prop_period), None, "{prop_period}");
+    let period_prop_id = prop_period["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("period proposal_id")?
+        .to_string();
+
+    // Now add a CGM-gated corroborating link to both targets BEFORE accept.
+    let csv = "record,date,flow,start,end\nday,2026-08-01,light,,\nperiod,,,2026-08-01,2026-08-04\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+
+    // Reviewer sam has caregiver role + read:records + read:sensitive, WITHOUT read:wearables.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+    for prop_id in [&entry_prop_id, &period_prop_id] {
+        let (s, get_body) = req(&a, "sam", Method::GET, &format!("/review/{prop_id}"), None).await?;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "reviewer without read:wearables must not see proposal after CGM link added: {s} {get_body}"
+        );
+        let (s, acc_body) = req(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("/review/{prop_id}/accept"),
+            Some(json!({})),
+        )
+        .await?;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "reviewer without read:wearables must be refused without leaking on accept: {s} {acc_body}"
+        );
+    }
+
+    // Control: granting read:wearables allows sam to accept both.
+    set_grant(
+        &a,
+        "sam",
+        "alex",
+        "caregiver",
+        &["read:records", "read:sensitive", "read:wearables"],
+    )
+    .await?;
+    for prop_id in [&entry_prop_id, &period_prop_id] {
+        let (s, body) = req(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("/review/{prop_id}/accept"),
+            Some(json!({})),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{prop_id}: {body}");
+    }
+    Ok(())
+}

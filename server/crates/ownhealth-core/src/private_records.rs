@@ -696,6 +696,7 @@ pub async fn add_cycle_entry(
     }
     require_sensitive_write(perm, "cycle records")?;
     let (note, symptoms, sensitivity) = validate_cycle_entry(input)?;
+    crate::cycle_history::claim_write_xid(&mut *conn).await?;
 
     let existing: Option<Uuid> = sqlx::query_scalar(
         "select id from cycle_entry where profile_id = $1 and entry_date = $2 and status = 'current' for update",
@@ -714,8 +715,8 @@ pub async fn add_cycle_entry(
     let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     let sql = format!(
         "insert into cycle_entry (profile_id, entry_date, flow, pain, symptoms, note, \
-         src_id, accepted_by, sensitivity) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         src_id, accepted_by, sensitivity, recorded_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp()) \
          returning {CYCLE_COLS}"
     );
     let row = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(sql.as_str()))
@@ -761,6 +762,7 @@ pub async fn correct_cycle_entry(
 ) -> Result<CycleEntryRow> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm, "cycle records")?;
+    crate::cycle_history::claim_write_xid(&mut *conn).await?;
 
     let lock_sql = format!("select {CYCLE_COLS} from cycle_entry where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(lock_sql.as_str()))
@@ -847,6 +849,7 @@ pub async fn correct_cycle_entry(
 pub async fn retract_cycle_entry(conn: &mut PgConnection, perm: &Permission, id: Uuid, reason: &str) -> Result<()> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm, "cycle records")?;
+    crate::cycle_history::claim_write_xid(&mut *conn).await?;
 
     let lock_sql = format!("select {CYCLE_COLS} from cycle_entry where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(lock_sql.as_str()))

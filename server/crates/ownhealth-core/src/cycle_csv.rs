@@ -1004,6 +1004,17 @@ impl Lines {
 /// the file and every stored record a row touches, so a confirmation on another profile, another
 /// file or changed records is refused.
 pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &ParsedCsv) -> Result<ImportPlan> {
+    plan_import_gated(conn, perm, parsed, &HashSet::new()).await
+}
+
+/// Like [`plan_import`], but any stored record whose id is in `hidden_records` is refused with a
+/// generic conflict and no stored id, dates, or values.
+pub async fn plan_import_gated(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    parsed: &ParsedCsv,
+    hidden_records: &HashSet<Uuid>,
+) -> Result<ImportPlan> {
     let entries = list_cycle_entries(&mut *conn, perm, &CycleListFilter::default()).await?;
     let intervals = list_intervals(&mut *conn, perm, &CycleListFilter::default()).await?;
     let origins = origins(&mut *conn, perm.profile.id).await?;
@@ -1107,6 +1118,30 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                     _ => None,
                 };
                 match (by_item, by_date.get(&day.date).copied()) {
+                    (Some(item), Some(other))
+                        if hidden_records.contains(&item.id) || hidden_records.contains(&other.id) =>
+                    {
+                        compared.push(item.id);
+                        if other.id != item.id {
+                            compared.push(other.id);
+                        }
+                        compared.sort();
+                        problems.push(problem(
+                            "stored_conflict",
+                            Some("date"),
+                            "This row conflicts with a stored record.",
+                        ));
+                        (Action::Invalid, None, None)
+                    }
+                    (Some(stored), None) | (None, Some(stored)) if hidden_records.contains(&stored.id) => {
+                        compared.push(stored.id);
+                        problems.push(problem(
+                            "stored_conflict",
+                            Some("date"),
+                            "This row conflicts with a stored record.",
+                        ));
+                        (Action::Invalid, None, None)
+                    }
                     (Some(item), Some(other)) if other.id != item.id => {
                         compared.push(other.id);
                         problems.push(problem(
@@ -1139,24 +1174,33 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                     .collect();
                 compared = overlapping.iter().map(|i| i.id).chain(by_item.map(|i| i.id)).collect();
                 compared.sort();
-                let single = match (by_item, overlapping.as_slice()) {
-                    (Some(stored), []) => Some(stored),
-                    (None, [stored]) => Some(*stored),
-                    _ => None,
-                };
-                match (single, by_item, overlapping.as_slice()) {
-                    (Some(stored), _, _) => compare(stored.id, stored.same_values(p), interval_json(stored)),
-                    (None, None, []) => (Action::New, None, None),
-                    (None, _, many) => {
-                        problems.push(problem(
-                            "overlaps_many",
-                            Some("start"),
-                            format!(
-                                "This period overlaps {} stored periods; correct those first.",
-                                many.len() + usize::from(by_item.is_some())
-                            ),
-                        ));
-                        (Action::Invalid, None, None)
+                if compared.iter().any(|id| hidden_records.contains(id)) {
+                    problems.push(problem(
+                        "period_overlap",
+                        Some("start"),
+                        "This period overlaps a stored period.",
+                    ));
+                    (Action::Invalid, None, None)
+                } else {
+                    let single = match (by_item, overlapping.as_slice()) {
+                        (Some(stored), []) => Some(stored),
+                        (None, [stored]) => Some(*stored),
+                        _ => None,
+                    };
+                    match (single, by_item, overlapping.as_slice()) {
+                        (Some(stored), _, _) => compare(stored.id, stored.same_values(p), interval_json(stored)),
+                        (None, None, []) => (Action::New, None, None),
+                        (None, _, many) => {
+                            problems.push(problem(
+                                "overlaps_many",
+                                Some("start"),
+                                format!(
+                                    "This period overlaps {} stored periods; correct those first.",
+                                    many.len() + usize::from(by_item.is_some())
+                                ),
+                            ));
+                            (Action::Invalid, None, None)
+                        }
                     }
                 }
             }
@@ -1371,6 +1415,7 @@ pub async fn commit_import(
     source: &ImportSource<'_>,
 ) -> Result<ImportOutcome> {
     plan.check_resolutions(resolutions)?;
+    crate::cycle_history::claim_write_xid(&mut *conn).await?;
     // Every stored version the plan links to or replaces stays as planned until the import commits:
     // lock it and check it is still the current version. A correction that committed after the plan
     // read it makes the preview stale; one that starts now waits for this import.

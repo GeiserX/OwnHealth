@@ -30,7 +30,7 @@ use crate::envelope::ToolError;
 use crate::v2_contract as v2;
 
 const SCOPE: &str = "read:records";
-const ENTRY: &str = "cycle_entry";
+pub(super) const ENTRY: &str = "cycle_entry";
 pub(crate) const INTERVAL: &str = "cycle_interval";
 
 fn readable(perm: &Permission) -> bool {
@@ -754,7 +754,7 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             let mut v = json!(c);
             let shown_ids = &c.entry_ids[..c.entry_ids.len().min(CYCLE_ENTRIES_SHOWN)];
             v["entry_ids"] = json!(shown_ids.iter().map(|id| handle(ENTRY, *id)).collect::<Vec<_>>());
-            cite_sources(&mut v, shown_ids, &entry_sources);
+            cite_sources(&mut v, &c.entry_ids, &entry_sources);
             let more = c.entry_ids.len().saturating_sub(CYCLE_ENTRIES_SHOWN);
             if more > 0 {
                 v["entry_ids_more"] = json!(more);

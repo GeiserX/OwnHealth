@@ -521,7 +521,27 @@ pub(crate) async fn review_record_sources_visible(
             }
         }
     }
-    Ok(crate::gate::hidden_record_sources(conn, perm, &access.sources)
+    let mut sources = access.sources;
+    if let Some((table, col)) = match payload.pointer("/draft/record_kind").and_then(Value::as_str) {
+        Some(super::cycle::ENTRY) => Some((super::cycle::ENTRY, "entry_id")),
+        Some(super::cycle::INTERVAL) => Some((super::cycle::INTERVAL, "interval_id")),
+        _ => None,
+    } {
+        let live: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select l.src_id from cycle_source_link l \
+             join {table} t on t.id = l.{col} \
+             where t.profile_id = $1 and l.profile_id = $1 and t.src_id = any($2) and {}",
+            ownhealth_core::cycle_history::live_link_sql("l")
+        )))
+        .bind(perm.profile.id)
+        .bind(&sources)
+        .fetch_all(&mut *conn)
+        .await?;
+        sources.extend(live);
+        sources.sort_unstable();
+        sources.dedup();
+    }
+    Ok(crate::gate::hidden_record_sources(conn, perm, &sources)
         .await?
         .is_empty())
 }
