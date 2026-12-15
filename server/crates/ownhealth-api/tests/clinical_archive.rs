@@ -1091,7 +1091,7 @@ async fn approve_reviewed_pdf(app: &App, bytes: &[u8]) -> R {
         .await?
         .and_then(|p| p.token_id)
         .context("token id")?;
-    let access = TransferAccess::for_document_token(&mut tx, token, app.family.profile("alex")).await?;
+    let access = TransferAccess::for_mcp_token(&mut tx, token, app.family.profile("alex")).await?;
     let staged = import_transfer::begin_document(
         &mut tx,
         &app.rt.blobs,

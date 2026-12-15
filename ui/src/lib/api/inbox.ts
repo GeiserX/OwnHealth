@@ -1,3 +1,4 @@
+import type { DailyPreview } from './derivedWearables';
 // v0.2 Inboxes (lane F-ui): the endpoints the Inbox screen, the share screen, the OAuth consent screen
 // and the connected-apps list read. Backends: ownhealth-api routes inboxes.rs (registry, health),
 // inbox.rs (quarantine, sender rules, PDF passwords), ingest.rs (share target), oauth.rs (consent).
@@ -96,7 +97,7 @@ export interface SenderRuleOut {
 
 /** The file behind a proposal, visible to its reviewer while the proposal is open. */
 export const getImportReview = (id: Uuid) =>
-	get<{ proposal_id: Uuid; filename: UntrustedText; bytes: number; token_label: UntrustedText | null }>(`/imports/review/${id}`);
+	get<{ proposal_id: Uuid; filename: UntrustedText; bytes: number; token_label: UntrustedText | null; daily?: DailyPreview }>(`/imports/review/${id}`);
 
 export const listInboxes = () => list<InboxSource>('/inboxes');
 export const createInbox = (body: SourceIn) => post<InboxSource>('/inboxes', body);
