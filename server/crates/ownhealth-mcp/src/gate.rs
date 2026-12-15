@@ -515,7 +515,7 @@ pub(crate) async fn hidden_v2_record_sources(
 }
 
 /// Apply the record source gate outside the read pipeline.
-pub(crate) async fn hidden_record_sources(
+pub async fn hidden_record_sources(
     conn: &mut PgConnection,
     perm: &Permission,
     src_ids: &[String],

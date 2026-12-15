@@ -650,8 +650,28 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     let current_intervals: Vec<CycleIntervalRow> = intervals
         .rows
         .iter()
-        .filter(|i| i.status == "current" && shown(&i.src_id, intervals.links.get(&i.id)))
+        .filter(|i| i.status == "current" && i.start_on <= as_of && shown(&i.src_id, intervals.links.get(&i.id)))
         .cloned()
+        .collect();
+    let entry_sources: HashMap<Uuid, Vec<String>> = current_entries
+        .iter()
+        .map(|e| {
+            let mut s = vec![e.src_id.clone()];
+            if let Some(links) = entries.links.get(&e.id) {
+                s.extend(links.iter().cloned());
+            }
+            (e.id, s)
+        })
+        .collect();
+    let interval_sources: HashMap<Uuid, Vec<String>> = current_intervals
+        .iter()
+        .map(|i| {
+            let mut s = vec![i.src_id.clone()];
+            if let Some(links) = intervals.links.get(&i.id) {
+                s.extend(links.iter().cloned());
+            }
+            (i.id, s)
+        })
         .collect();
     let reaches = |start: NaiveDate, end: Option<NaiveDate>| start <= to && end.unwrap_or(as_of) >= from;
     let logged_cycles: Vec<_> = pr::derive_cycles(&current_entries, as_of)
@@ -693,7 +713,25 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         audit.push((h.clone(), id));
         h
     };
-    // Derived cycles name their periods by handle, never by stored ID.
+    let cite_sources = |v: &mut Value, ids: &[Uuid], map: &HashMap<Uuid, Vec<String>>| {
+        let mut sources: Vec<String> = Vec::new();
+        for id in ids {
+            if let Some(list) = map.get(id) {
+                for s in list {
+                    if !sources.contains(s) {
+                        sources.push(s.clone());
+                    }
+                }
+            }
+        }
+        if let Some(first) = sources.first() {
+            v["src"] = json!(first);
+            if sources.len() > 1 {
+                v["based_on"] = json!(sources);
+            }
+        }
+    };
+    // Derived cycles name their periods by handle, never by stored ID, and cite their visible sources.
     let period_cycles: Vec<Value> = period_cycles
         .iter()
         .map(|c| {
@@ -704,22 +742,19 @@ pub async fn get_cycle_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                     .map(|id| handle(INTERVAL, *id))
                     .collect::<Vec<_>>()
             );
+            cite_sources(&mut v, &c.interval_ids, &interval_sources);
             v
         })
         .collect();
     // ... and days by handle too: a pseudonymous token never sees a stored ID. A long cycle names
-    // its first days only; its counts cover all of them.
+    // its first days only so it fits the response budget; its counts cover all of them.
     let logged_cycles: Vec<Value> = logged_cycles
         .iter()
         .map(|c| {
             let mut v = json!(c);
-            v["entry_ids"] = json!(
-                c.entry_ids
-                    .iter()
-                    .take(CYCLE_ENTRIES_SHOWN)
-                    .map(|id| handle(ENTRY, *id))
-                    .collect::<Vec<_>>()
-            );
+            let shown_ids = &c.entry_ids[..c.entry_ids.len().min(CYCLE_ENTRIES_SHOWN)];
+            v["entry_ids"] = json!(shown_ids.iter().map(|id| handle(ENTRY, *id)).collect::<Vec<_>>());
+            cite_sources(&mut v, shown_ids, &entry_sources);
             let more = c.entry_ids.len().saturating_sub(CYCLE_ENTRIES_SHOWN);
             if more > 0 {
                 v["entry_ids_more"] = json!(more);
@@ -1021,7 +1056,10 @@ async fn prepare_entry(
         None => None,
     };
     let before = old.as_ref().map(entry_fields).unwrap_or_default();
-    let sources = old.iter().map(|r| r.src_id.clone()).collect();
+    let mut sources: Vec<String> = old.iter().map(|r| r.src_id.clone()).collect();
+    if let Some(id) = target {
+        sources.extend(live_links(&mut *conn, ctx.permission.profile.id, ENTRY, id).await?);
+    }
     if no_fields(draft) {
         return Ok(EntryChange {
             target,
@@ -1054,6 +1092,11 @@ async fn prepare_entry(
         None | Some(Value::Null) => None,
         Some(v) => Some(
             v.as_i64()
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= i16::MIN as f64 && *f <= i16::MAX as f64)
+                        .map(|f| f as i64)
+                })
                 .and_then(|p| i16::try_from(p).ok())
                 .filter(|p| (CYCLE_PAIN_MIN..=CYCLE_PAIN_MAX).contains(p))
                 .ok_or_else(|| {
@@ -1299,7 +1342,10 @@ async fn prepare_interval(
         None => None,
     };
     let before = old.as_ref().map(interval_fields).unwrap_or_default();
-    let sources = old.iter().map(|r| r.src_id.clone()).collect();
+    let mut sources: Vec<String> = old.iter().map(|r| r.src_id.clone()).collect();
+    if let Some(id) = target {
+        sources.extend(live_links(&mut *conn, ctx.permission.profile.id, INTERVAL, id).await?);
+    }
     if no_fields(draft) {
         return Ok(IntervalChange {
             target,
@@ -1345,16 +1391,24 @@ async fn prepare_interval(
     })?;
     let overlap = ch::overlapping_periods(&mut *conn, ctx.permission.profile.id, &valid, target).await?;
     if let Some(other) = overlap.first() {
-        let end = other
-            .end_on
-            .map_or_else(|| "an unknown end".to_string(), |d| d.to_string());
-        return Err(field_error(
-            "start_on",
-            format!(
-                "dates that do not overlap the stored period from {} to {end}; correct that period instead",
-                other.start_on
-            ),
-        ));
+        let links = live_links(&mut *conn, ctx.permission.profile.id, INTERVAL, other.id).await?;
+        let check_sources: Vec<String> = std::iter::once(other.src_id.clone())
+            .chain(links.iter().cloned())
+            .collect();
+        let hidden = crate::gate::hidden_record_sources(&mut *conn, ctx.permission, &check_sources).await?;
+        if record_shown(&hidden, &other.src_id, Some(&links)) {
+            let end = other
+                .end_on
+                .map_or_else(|| "an unknown end".to_string(), |d| d.to_string());
+            return Err(field_error(
+                "start_on",
+                format!(
+                    "dates that do not overlap the stored period from {} to {end}; correct that period instead",
+                    other.start_on
+                ),
+            ));
+        }
+        return Err(field_error("start_on", "dates that do not overlap a stored period"));
     }
     let stored = Map::from_iter([
         ("start_on".into(), json!(valid.start_on)),

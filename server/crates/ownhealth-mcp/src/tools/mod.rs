@@ -592,14 +592,16 @@ pub async fn db_now(conn: &mut PgConnection) -> ToolResult<DateTime<FixedOffset>
 }
 
 /// The latest cutoff `at` or earlier that no write still in flight can fall before: just before the
-/// start of the oldest transaction of this database that has written and not committed, when that
-/// is earlier. A row such a transaction stamps (`recorded_at`, `superseded_at`) is stamped at or
-/// after its start, so a page pinned here never sees half of a change that commits after the pin:
-/// every page of the answer reads the store as it stood, whatever commits between pages.
+/// start of the oldest client transaction of this database that has not committed (including
+/// writers that have started a transaction but have not yet been assigned an XID), when that is
+/// earlier. A row such a transaction stamps (`recorded_at`, `superseded_at`) is stamped at or
+/// after its start, so a page pinned here never sees half of a change or an add that commits after
+/// the pin: every page of the answer reads the store as it stood, whatever commits between pages.
 pub async fn committed_cutoff(conn: &mut PgConnection, at: DateTime<FixedOffset>) -> ToolResult<DateTime<FixedOffset>> {
     let writer: Option<DateTime<Utc>> = sqlx::query_scalar(
         "select min(xact_start) from pg_stat_activity \
-         where datname = current_database() and pid <> pg_backend_pid() and backend_xid is not null",
+         where datname = current_database() and pid <> pg_backend_pid() \
+           and backend_type = 'client backend' and xact_start is not null",
     )
     .fetch_one(conn)
     .await?;

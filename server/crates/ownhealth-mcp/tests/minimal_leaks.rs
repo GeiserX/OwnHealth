@@ -704,6 +704,11 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
         assert!(r.is_error, "{label}: {}", r.raw);
         errors.push((label.to_string(), r.raw));
     };
+    fn with_code(label: &str, code: &str, r: ToolRes) -> ToolRes {
+        assert!(r.is_error, "{label}: {}", r.raw);
+        assert_eq!(r.err()["code"], code, "{label}: {}", r.raw);
+        r
+    }
     let doc = report_handle(cl, &f.alex).await?;
     let alex = f.alex.as_str();
     expect_error(
@@ -776,63 +781,87 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
     };
     expect_error(
         "cycle schema",
-        cl.call_tool(
-            "propose_change",
-            cycle_add(
-                "cycle_entry",
-                json!({"date": "2026-10-01", "flow": "Alex Rivera 2026-09-14"}),
-            ),
-        )
-        .await?,
+        with_code(
+            "cycle schema",
+            "bad_input",
+            cl.call_tool(
+                "propose_change",
+                cycle_add(
+                    "cycle_entry",
+                    json!({"date": "2026-10-01", "flow": "Alex Rivera 2026-09-14"}),
+                ),
+            )
+            .await?,
+        ),
     );
     expect_error(
         "cycle logged day",
-        cl.call_tool(
-            "propose_change",
-            cycle_add(
-                "cycle_entry",
-                json!({"date": "2026-09-14", "note": "Lucia Rivera, LabNorte, 2026-09-14"}),
-            ),
-        )
-        .await?,
+        with_code(
+            "cycle logged day",
+            "bad_input",
+            cl.call_tool(
+                "propose_change",
+                cycle_add(
+                    "cycle_entry",
+                    json!({"date": "2026-09-14", "note": "Lucia Rivera, LabNorte, 2026-09-14"}),
+                ),
+            )
+            .await?,
+        ),
     );
     expect_error(
         "cycle overlapping period",
-        cl.call_tool(
-            "propose_change",
-            cycle_add(
-                "cycle_interval",
-                json!({"start_on": "2026-09-16", "end_on": "2026-09-20"}),
-            ),
-        )
-        .await?,
+        with_code(
+            "cycle overlapping period",
+            "bad_input",
+            cl.call_tool(
+                "propose_change",
+                cycle_add(
+                    "cycle_interval",
+                    json!({"start_on": "2026-09-16", "end_on": "2026-09-20"}),
+                ),
+            )
+            .await?,
+        ),
     );
     expect_error(
         "cycle precision",
-        cl.call_tool(
-            "propose_change",
-            cycle_add(
-                "cycle_interval",
-                json!({"start_on": "2026-07-14", "start_precision": "month"}),
-            ),
-        )
-        .await?,
+        with_code(
+            "cycle precision",
+            "bad_input",
+            cl.call_tool(
+                "propose_change",
+                cycle_add(
+                    "cycle_interval",
+                    json!({"start_on": "2026-07-14", "start_precision": "month"}),
+                ),
+            )
+            .await?,
+        ),
     );
     expect_error(
         "cycle window",
-        cl.call_tool(
-            "get_cycle_history",
-            json!({"profile": alex, "from": "2000-01-01", "to": "2026-09-14"}),
-        )
-        .await?,
+        with_code(
+            "cycle window",
+            "bad_input",
+            cl.call_tool(
+                "get_cycle_history",
+                json!({"profile": alex, "from": "2000-01-01", "to": "2026-09-14"}),
+            )
+            .await?,
+        ),
     );
     expect_error(
         "cycle unknown record",
-        cl.call_tool(
-            "list_cycle_entries",
-            json!({"profile": alex, "id": "cyc_Alex_Rivera_2026-09-14"}),
-        )
-        .await?,
+        with_code(
+            "cycle unknown record",
+            "unknown",
+            cl.call_tool(
+                "list_cycle_entries",
+                json!({"profile": alex, "id": "cyc_Alex_Rivera_2026-09-14"}),
+            )
+            .await?,
+        ),
     );
     // the document catalogue searches titles and filenames in full mode only
     expect_error(
@@ -955,7 +984,11 @@ async fn error_payloads(f: &Fixture, cl: &Client) -> anyhow::Result<Vec<(String,
     );
     expect_error(
         "cycle scope",
-        ncl.call_tool("get_cycle_history", json!({"profile": nalex})).await?,
+        with_code(
+            "cycle scope",
+            "scope_missing",
+            ncl.call_tool("get_cycle_history", json!({"profile": nalex})).await?,
+        ),
     );
     expect_error(
         "catalogue scope",
