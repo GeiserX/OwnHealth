@@ -123,6 +123,10 @@ label: text("label").unwrap_or_default(),
 d.provider_name \
 let their_lab: Option<String> = r.try_get("provider_name")?;
 
+== ownhealth-core/src/derived_wearables.rs
+-- w.* reads the derivation and s.external_id identifies its CSV source. The document join checks profile and status. Only readable files contribute series.
+"select w.*, s.external_id as source from wearable_derivation w join wearable_source s on s.id = w.source_id
+
 == ownhealth-core/src/documents.rs
 -- the document types the lab scope opens
 ("read:labs", &["lab_report", "lab"]),
@@ -344,6 +348,8 @@ alias_group: cell(&r, "alias_group").into(),
 "alias_group": group,
 
 == ownhealth-ops/src/export.rs
+-- the wearable source provider identifies CSV imports so the export can omit sources without visible series
+&& row["provider"] == "derived_csv"
 -- the owner's export drops a quote's label; the SQL reads note quotes
 obj.shift_remove("label");
 "select to_jsonb(q.*) from note_quote q join note n on n.id = q.note_id \

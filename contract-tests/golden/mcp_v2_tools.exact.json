@@ -414,7 +414,7 @@
   {
     "name": "get_wearables",
     "title": "Wearable rollups",
-    "description": "Daily rollups of a profile's wearable metrics over a date window: the latest value and coverage of every metric (coverage_pct, 0 to 100, over every day of the window), or one metric's daily series (coverage per day, a fraction 0 to 1). One source per day and one source per heart-rate variability series; days from vendors whose terms keep their data from AI agents are counted in withheld.vendor_terms, never shown.",
+    "description": "Daily rollups of a profile's wearable metrics over a date window: the latest value and coverage of every metric (coverage_pct, 0 to 100, over every day of the window), or one metric's daily series (coverage per day, a fraction 0 to 1). One source per day and one source per heart-rate variability series; days from vendors whose terms keep their data from AI agents are counted in withheld.vendor_terms, never shown. Use view derived to find a CSV series, then choose derived_series, metric and statistic in view series to read its daily values, method and row citations.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -457,7 +457,8 @@
         "view": {
           "enum": [
             "summary",
-            "series"
+            "series",
+            "derived"
           ],
           "default": "summary"
         },
@@ -481,6 +482,17 @@
             "glucose_cgm"
           ],
           "description": "Required when view is series; omitted in summary: every metric."
+        },
+        "derived_series": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "statistic": {
+          "enum": [
+            "mean",
+            "median",
+            "sum"
+          ]
         },
         "from": {
           "type": "string",
@@ -548,11 +560,18 @@
             "view": {
               "enum": [
                 "summary",
-                "series"
+                "series",
+                "derived"
               ]
             },
             "metric": {
               "type": "string"
+            },
+            "method": {
+              "type": "object"
+            },
+            "series": {
+              "type": "array"
             },
             "items": {
               "type": "array",
@@ -580,7 +599,10 @@
                     "type": "string"
                   },
                   "coverage": {
-                    "type": "number",
+                    "type": [
+                      "number",
+                      "null"
+                    ],
                     "minimum": 0,
                     "maximum": 1,
                     "description": "Series view: the share of the day's expected samples the rollup holds, 0 to 1."
@@ -590,6 +612,37 @@
                     "minimum": 0,
                     "maximum": 100,
                     "description": "Summary view: the mean of the daily coverage over every day of the window, missing days counted as 0, in percent (0 to 100)."
+                  },
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "version": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "row": {
+                    "type": "integer"
+                  },
+                  "statistic": {
+                    "type": "string"
+                  },
+                  "quality": {
+                    "type": "string"
+                  },
+                  "sample_count": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "starts_at": {
+                    "type": "string"
+                  },
+                  "ends_at": {
+                    "type": "string"
                   },
                   "src": {
                     "type": "string",
@@ -1207,7 +1260,8 @@
             "observation",
             "procedure",
             "supplement_plan",
-            "visit"
+            "visit",
+            "wearable_derived_day"
           ]
         },
         "op": {
@@ -2701,6 +2755,35 @@
                   }
                 },
                 "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "wearable_derived_day"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "value"
+                ],
+                "properties": {
+                  "value": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0
+                  }
+                }
               }
             }
           }

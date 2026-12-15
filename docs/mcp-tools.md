@@ -303,6 +303,16 @@ When all four slots are taken, `begin_import` answers `staging_quota`. Cancel an
 
 Use a fresh request ID for each operation. To retry after losing a response, send the same request ID and arguments. A `begin_import` retry reports the current status and offset. Submitting the same transfer with a fresh request ID returns its original proposal and current review state. Reusing the submit request ID replays that request’s original response.
 
+### Daily wearable CSV
+
+`get_wearables` with `view: "derived"` lists CSV series the token can read. Supply `profile`, `from`, and `to`. To read values, use `view: "series"` with the `derived_series` ID, `metric`, and `statistic` from the list, plus a date range of up to 366 days. Days carry their original units, local periods, sample counts, coverage fractions and source citations. A null value represents a missing reading. Use `get_source` to resolve a citation to its CSV line.
+
+The Wearables page has a sample CSV and a preview. The format accepts heart rate variability (RMSSD and SDNN in ms), resting heart rate (bpm), and steps (count). Use `mean` or `median` for heart measurements and `sum` for steps. Use an IANA time zone and `day` for a local calendar day or `night` for noon on the previous day through noon on the named date. List all input providers separated by `|`, or use `unknown` if you cannot identify them. Mark sensitive inputs `true`. The entire series then needs `read:sensitive`.
+
+For agent imports, use `begin_import` with purpose `wearable_derived_import` and format `wearable_daily_csv`. Send at most 1 MiB of UTF-8 CSV and submit it for review. This requires the import role, `read:wearables` and `write:propose`. Agent reads and submissions follow the terms for all listed input providers.
+
+For a correction, use `propose_change` with `record_kind: "wearable_derived_day"` and `op: "correct"`. Pass the item's `id` and `version` in `target`, a `reason`, and the new number or null in `fields.value`. Review approval saves a new revision of that day and retains its original citation.
+
 ### list_pending_documents
 
 Documents of one profile that wait for someone to read their values: scans and photos with no word layer yet (OCR off or failed), pages no parser could read, and documents whose rows wait in the review queue. `pages_pending` names the pages to read. The title is built from the provider, the kind and the date, never from the file name, and it is still `untrusted_text` because the provider name was read from the document.
