@@ -1707,6 +1707,9 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
         Some(pid),
     )
     .await?;
+    tx.commit().await?;
+
+    let mut tx = db.pool.begin().await?;
     let cgm_period = ownhealth_core::cycle_history::add_interval(
         &mut tx,
         &perm,
