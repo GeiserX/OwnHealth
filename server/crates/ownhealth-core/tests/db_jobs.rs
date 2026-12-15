@@ -546,3 +546,144 @@ async fn a_job_the_reaper_cannot_record_does_not_stop_the_jobs_after_it() -> R {
     );
     Ok(())
 }
+
+/// When enqueueing a dead job's file removals fails, the job keeps its original terminal failure
+/// instead of rolling back to `running` (where lease expiry would requeue and rerun the handler),
+/// and never commits `dead` until its removals are durably queued.
+#[tokio::test]
+async fn a_removal_enqueue_failure_keeps_the_terminal_error_and_does_not_rerun_the_handler() -> R {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    register_handler("test.perm_with_blob", |_ctx, _job| {
+        RUNS.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(JobError::permanent("malformed fhir bundle")) })
+    });
+    RUNS.store(0, Ordering::SeqCst);
+
+    let (db, ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    drop(c);
+    let alex = f.profile("alex");
+    let sha = "ab".repeat(32);
+
+    // 1. Permanent handler failure while removal enqueueing is blocked by a transient DB error.
+    let jid = add(
+        &db.pool,
+        "test.perm_with_blob",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha}),
+        EnqueueOptions {
+            dedupe_key: Some("test.perm:1"),
+            max_attempts: 5,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+
+    let fail_removal = format!(
+        "create function fail_removal() returns trigger language plpgsql as $$ begin \
+         if new.kind = '{}' then perform 1/0; end if; return new; end $$",
+        ownhealth_core::blobs::REMOVE_UPLOAD_JOB
+    );
+    sqlx::query(sqlx::AssertSqlSafe(fail_removal)).execute(&db.pool).await?;
+    sqlx::query("create trigger fail_removal before insert on job for each row execute function fail_removal()")
+        .execute(&db.pool)
+        .await?;
+
+    assert!(
+        run_one(&ctx, "core", Some(&only("test.perm_with_blob")))
+            .await?
+            .is_some()
+    );
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+    let s = state(&db.pool, jid).await?;
+    assert_eq!(s.state, "failed");
+    assert_eq!(s.attempts, 1);
+    assert_eq!(s.last_error.as_deref(), Some("PermanentJobError: malformed fhir bundle"));
+
+    // While the removal enqueue still fails, the reaper cannot re-queue or drop the removal,
+    // and no worker can claim or rerun the handler.
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 0);
+    assert!(
+        run_one(&ctx, "core", Some(&only("test.perm_with_blob")))
+            .await?
+            .is_none()
+    );
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "failed");
+    let removals: i64 = sqlx::query_scalar("select count(*) from job where kind = $1")
+        .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(removals, 0);
+
+    // Once the transient failure clears, the maintenance pass queues the removal and finalizes to dead.
+    sqlx::query("drop trigger fail_removal on job").execute(&db.pool).await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    let s = state(&db.pool, jid).await?;
+    assert_eq!(s.state, "dead");
+    assert_eq!(s.attempts, 1);
+    assert_eq!(s.last_error.as_deref(), Some("PermanentJobError: malformed fhir bundle"));
+    let key: Option<String> = sqlx::query_scalar("select dedupe_key from job where id = $1")
+        .bind(jid)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(key.as_deref(), Some("test.perm:1"));
+    let removals: i64 = sqlx::query_scalar(
+        "select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(&sha)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(removals, 1);
+    let item_err: String = sqlx::query_scalar(
+        "select payload->>'error' from review_item where kind = 'job_failed' and payload->>'job_id' = $1",
+    )
+    .bind(jid.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(item_err, "PermanentJobError: malformed fhir bundle");
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+    // 2. Final-attempt lease expiry (Guard::Expired) also defers to `failed` and finalizes on retry.
+    let sha2 = "cd".repeat(32);
+    let jid2 = add(
+        &db.pool,
+        "test.crashloop",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha2}),
+        EnqueueOptions {
+            max_attempts: 1,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+    claim(&db.pool, "core", "w", Some(&only("test.crashloop"))).await?;
+    expire(&db.pool, jid2).await?;
+    sqlx::query("create trigger fail_removal before insert on job for each row execute function fail_removal()")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    let s2 = state(&db.pool, jid2).await?;
+    assert_eq!(s2.state, "failed");
+    assert_eq!(
+        s2.last_error.as_deref(),
+        Some("JobError: lease expired: the worker died mid-job")
+    );
+    sqlx::query("drop trigger fail_removal on job").execute(&db.pool).await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    let s2 = state(&db.pool, jid2).await?;
+    assert_eq!(s2.state, "dead");
+    let removals2: i64 = sqlx::query_scalar(
+        "select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .bind(&sha2)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(removals2, 1);
+    Ok(())
+}

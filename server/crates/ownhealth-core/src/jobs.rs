@@ -353,7 +353,8 @@ pub async fn complete(pool: &PgPool, job: &Job, worker_id: &str, result: Option<
 }
 
 /// Record a failure while `worker_id` holds the lease. Returns the new state: `queued` (retry
-/// later), `dead`, or `lost` when another worker or the reaper has the job now.
+/// later), `dead`, `failed` (terminal, waiting for a maintenance pass to finish queueing its
+/// file removals), or `lost` when another worker or the reaper has the job now.
 pub async fn fail(pool: &PgPool, job: &Job, err: &JobError, worker_id: &str) -> sqlx::Result<&'static str> {
     let mut tx = pool.begin().await?;
     let state = record_failure(&mut tx, job, err, Guard::Worker(worker_id)).await?;
@@ -431,8 +432,26 @@ async fn record_failure(
     if n == 0 {
         return Ok("lost");
     }
+    if needs_file_release(job) {
+        let mut sp = conn.begin().await?;
+        match release_dead_job_files(&mut sp, job).await {
+            Ok(()) => sp.commit().await?,
+            Err(error) => {
+                sp.rollback().await?;
+                tracing::warn!(
+                    job = job.id,
+                    %error,
+                    "could not queue dead job file removals; keeping terminal failure for cleanup retry"
+                );
+                sqlx::query("update job set state = 'failed' where id = $1")
+                    .bind(job.id)
+                    .execute(&mut *conn)
+                    .await?;
+                return Ok("failed");
+            }
+        }
+    }
     job_failed_item(conn, job, &text).await;
-    release_dead_job_files(conn, job).await?;
     Ok("dead")
 }
 
@@ -503,18 +522,20 @@ async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) {
     }
 }
 
+fn needs_file_release(job: &Job) -> bool {
+    let removal = [crate::blobs::HOLD_JOB, crate::blobs::REMOVE_UPLOAD_JOB].contains(&job.kind.as_str());
+    !removal && !crate::blobs::job_files(&job.payload).is_empty()
+}
+
 /// A dead job that named files ([`crate::blobs::JOB_BLOB_SHAPES`]) let them go: queue their removal in
 /// the transaction that ends it ([`crate::blobs::queue_dead_job_removals`]). While it waited it kept them
 /// from every removal, and one that skipped them then (a profile deletion) does not come back. Errors
 /// propagate so a job cannot transition to `dead` without its cleanup being queued.
 async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) -> sqlx::Result<()> {
-    let p = &job.payload;
-    // a dead removal or hold already is the removal of its file: it comes back once a day
-    // (`blobs::requeue_dead_upload_removals`), never at once, which would loop on a failing disk
-    let removal = [crate::blobs::HOLD_JOB, crate::blobs::REMOVE_UPLOAD_JOB].contains(&job.kind.as_str());
-    if removal || crate::blobs::job_files(p).is_empty() {
+    if !needs_file_release(job) {
         return Ok(());
     }
+    let p = &job.payload;
     let Some(profile) = p
         .get("profile_id")
         .and_then(Value::as_str)
@@ -542,17 +563,64 @@ async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) -> sqlx::Res
         })
 }
 
+/// Retry file-removal enqueueing for terminal jobs left in `failed` when their cleanup enqueue
+/// errored. Each job runs in its own transaction: on success it queues its removals, transitions to
+/// `dead`, and files its `job_failed` review item with its original error; on failure it rolls back
+/// and stays `failed` for the next pass without blocking other jobs.
+async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
+    let ids: Vec<i64> = sqlx::query_scalar("select id from job where state = 'failed' order by id")
+        .fetch_all(pool)
+        .await?;
+    let mut finalized = 0;
+    for id in ids {
+        let mut tx = pool.begin().await?;
+        let Some(job) = sqlx::query_as::<_, Job>(
+            "select id, queue, kind, payload, attempts, max_attempts, dedupe_key from job \
+             where id = $1 and state = 'failed' for update skip locked",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            tx.rollback().await?;
+            continue;
+        };
+        let last_error: String = sqlx::query_scalar("select coalesce(last_error, '') from job where id = $1")
+            .bind(job.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let step: sqlx::Result<()> = async {
+            release_dead_job_files(&mut tx, &job).await?;
+            sqlx::query("update job set state = 'dead', finished_at = coalesce(finished_at, now()) where id = $1")
+                .bind(job.id)
+                .execute(&mut *tx)
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = step {
+            tracing::warn!(job = job.id, %error, "retrying dead job file release failed");
+            tx.rollback().await?;
+            continue;
+        }
+        job_failed_item(&mut tx, &job, &last_error).await;
+        tx.commit().await?;
+        finalized += 1;
+    }
+    Ok(finalized)
+}
+
 /// Running jobs whose lease ran out (the worker died, e.g. OOM) count as a failed attempt, so a
 /// job that keeps killing its worker ends dead with a job_failed item instead of looping forever.
-/// Each expired job is reaped in its own transaction so removal-key locks are never retained across
-/// different expired jobs.
+/// Also retries finalization for terminal jobs left in `failed` when their file-removal enqueue
+/// failed. Each job runs in its own transaction so removal-key locks are never retained across jobs.
 pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
+    let mut reaped = finalize_failed_jobs(pool).await?;
     let ids: Vec<i64> =
         sqlx::query_scalar("select id from job where state = 'running' and locked_until < now() order by id")
             .fetch_all(pool)
             .await?;
     let err = JobError::retry("lease expired: the worker died mid-job");
-    let mut reaped = 0;
     for id in ids {
         let mut tx = pool.begin().await?;
         let Some(job) = sqlx::query_as::<_, Job>(
