@@ -355,6 +355,12 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
     let mut conn = f.db.pool.acquire().await?;
     // a hold whose time has already come: only the landing's lock keeps its job from running
     let hold = hold_files(&mut conn, hh, alex, &[sha.as_str()], chrono::Utc::now()).await?;
+    let hold_id: i64 =
+        sqlx::query_scalar("select id from job where kind = $1 and state = 'queued' and payload->>'blob_sha256' = $2")
+            .bind(ownhealth_core::blobs::HOLD_JOB)
+            .bind(&sha)
+            .fetch_one(&f.db.pool)
+            .await?;
     let (pool, blobs, source, held) = (f.db.pool.clone(), f.blobs.clone(), pipe.clone(), sha.clone());
     let mut landing = tokio::spawn(async move {
         let mut tx = pool.begin().await?;
@@ -363,32 +369,67 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
         tx.commit().await?;
         anyhow::Ok(landed)
     });
-    // Open the FIFO O_WRONLY on a helper thread: POSIX blocks O_WRONLY until landing opens the
-    // read end, giving an explicit handshake that landing reached File::open before we proceed.
-    // On any timeout or early exit, unblock_fifo opens the FIFO O_RDWR to release a blocked open.
-    let unblock_fifo = |p: &std::path::Path| {
-        let _ = std::fs::OpenOptions::new().read(true).write(true).open(p);
-    };
+    // Retry O_WRONLY|O_NONBLOCK on a helper thread: POSIX returns ENXIO until landing opens the
+    // read end, giving an explicit handshake that landing reached File::open while staying
+    // cancellable and bounded if landing fails early.
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    const O_NONBLOCK: i32 = 0x0004;
+    const ENXIO: i32 = 6;
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_cancel = cancel.clone();
     let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<Result<()>>();
     let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<()>>();
     let writer_pipe = pipe.clone();
     let writer = std::thread::spawn(move || {
         use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::Ordering;
         let res = (|| -> Result<()> {
-            let opened = std::fs::OpenOptions::new().write(true).open(&writer_pipe);
-            let mut f = match opened {
-                Ok(f) => {
-                    let _ = opened_tx.send(Ok(()));
-                    f
-                }
-                Err(e) => {
-                    let _ = opened_tx.send(Err(e.into()));
+            let mut f = loop {
+                if writer_cancel.load(Ordering::Acquire) {
                     return Ok(());
+                }
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(O_NONBLOCK)
+                    .open(&writer_pipe)
+                {
+                    Ok(f) => {
+                        let _ = opened_tx.send(Ok(()));
+                        break f;
+                    }
+                    Err(e) if e.raw_os_error() == Some(ENXIO) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        let _ = opened_tx.send(Err(e.into()));
+                        return Ok(());
+                    }
                 }
             };
             if go_rx.recv().is_ok() {
-                f.write_all(&bytes)?;
+                let mut written = 0;
+                while written < bytes.len() {
+                    if writer_cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    match f.write(&bytes[written..]) {
+                        Ok(0) => anyhow::bail!("short write to FIFO"),
+                        Ok(n) => written += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 f.flush()?;
             }
             Ok(())
@@ -413,21 +454,21 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
         }
     };
     if let Err(e) = handshake {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
         drop(go_tx);
         landing.abort();
-        unblock_fifo(&pipe);
         let _ = writer.join();
         return Err(e);
     }
     anyhow::ensure!(
-        hold_taken(&f, &sha).await?,
+        hold_is_locked(&f, hold_id).await?,
         "landing opened the FIFO without holding its hold row"
     );
     // the caller goes away; a landing that outlives it would let its transaction end, and the hold go,
     // while it still waits for the bytes
     landing.abort();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while hold_taken(&f, &sha).await? && std::time::Instant::now() < deadline {
+    while hold_is_locked(&f, hold_id).await? && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     // the worker comes for the due hold while the landing still waits
@@ -438,7 +479,7 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
         Ok(Ok(r)) => r,
         Ok(Err(_)) => Err(anyhow::anyhow!("the pipe writer exited without reporting")),
         Err(_) => {
-            unblock_fifo(&pipe);
+            cancel.store(true, std::sync::atomic::Ordering::Release);
             let _ = writer.join();
             anyhow::bail!("timed out waiting for the pipe writer to finish");
         }
@@ -446,13 +487,21 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
     writer.join().map_err(|_| anyhow::anyhow!("the pipe writer panicked"))?;
     writer_res?;
     match tokio::time::timeout(std::time::Duration::from_secs(10), &mut landing).await {
+        Ok(Err(join_err)) if join_err.is_cancelled() => {}
+        Ok(Err(join_err)) => anyhow::bail!("landing panicked instead of cancelling: {join_err}"),
+        Ok(Ok(Ok(_))) => anyhow::bail!("landing completed instead of being cancelled"),
         Ok(Ok(Err(e))) => anyhow::bail!("landing failed unexpectedly before abort: {e:#}"),
-        Ok(_) => {}
-        Err(_) => {
-            unblock_fifo(&pipe);
-            anyhow::bail!("timed out waiting for aborted landing to exit");
-        }
+        Err(_) => anyhow::bail!("timed out waiting for aborted landing to exit"),
     }
+    let state_before_cleanup: Option<String> = sqlx::query_scalar("select state from job where id = $1")
+        .bind(hold_id)
+        .fetch_optional(&f.db.pool)
+        .await?;
+    assert_eq!(
+        state_before_cleanup.as_deref(),
+        Some("queued"),
+        "expected hold row {hold_id} to stay queued before cleanup"
+    );
     // the hold runs once the landing's transaction is gone. Watch for the whole window, never stopping
     // at a moment the file is missing: a landing left running on its own thread publishes it later
     let mut ran_after = 0;
@@ -461,6 +510,19 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         ran_after += run_removals(&f).await?;
     }
+    let state_after_cleanup: Option<String> = sqlx::query_scalar("select state from job where id = $1")
+        .bind(hold_id)
+        .fetch_optional(&f.db.pool)
+        .await?;
+    assert_eq!(
+        state_after_cleanup.as_deref(),
+        Some("done"),
+        "expected hold row {hold_id} to reach done through the removal worker (ran_after={ran_after})"
+    );
+    assert!(
+        ran_after >= 1,
+        "expected the removal worker to process hold row {hold_id}"
+    );
     assert!(
         !f.blobs.exists(owner, &sha),
         "a dropped landing published a file after its hold ran ({ran_while_landing} holds ran while it \
@@ -469,16 +531,23 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
     Ok(())
 }
 
-/// Whether a transaction holds the queued hold of `sha` (a probe that skips locked rows does not see it).
-async fn hold_taken(f: &Fixture, sha: &str) -> Result<bool> {
+/// Whether the queued hold row `hold_id` exists in `queued` state and is held by another
+/// transaction (an absent or non-queued row does not count as held).
+async fn hold_is_locked(f: &Fixture, hold_id: i64) -> Result<bool> {
     let mut probe = f.db.pool.begin().await?;
-    let free: Option<i64> = sqlx::query_scalar(
-        "select id from job where kind = $1 and state = 'queued' and payload->>'blob_sha256' = $2 for update skip locked",
-    )
-    .bind(ownhealth_core::blobs::HOLD_JOB)
-    .bind(sha)
-    .fetch_optional(&mut *probe)
-    .await?;
+    let state: Option<String> = sqlx::query_scalar("select state from job where id = $1")
+        .bind(hold_id)
+        .fetch_optional(&mut *probe)
+        .await?;
+    if state.as_deref() != Some("queued") {
+        probe.rollback().await?;
+        return Ok(false);
+    }
+    let free: Option<i64> =
+        sqlx::query_scalar("select id from job where id = $1 and state = 'queued' for update skip locked")
+            .bind(hold_id)
+            .fetch_optional(&mut *probe)
+            .await?;
     probe.rollback().await?;
     Ok(free.is_none())
 }

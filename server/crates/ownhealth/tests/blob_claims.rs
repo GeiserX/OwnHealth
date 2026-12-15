@@ -159,6 +159,7 @@ fn collect_external_mods(
     prod_mods: &mut BTreeSet<std::path::PathBuf>,
 ) {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
+    let in_cfg_test = in_cfg_test || trees_have_inner_cfg_test(&trees);
     let mut i = 0;
     while i < trees.len() {
         if is_cfg_test(&trees, i) {
@@ -250,11 +251,7 @@ fn skip_attributed_item(trees: &[TokenTree], start: usize) -> usize {
     trees.len()
 }
 
-fn has_inner_cfg_test(source: &str) -> bool {
-    let Ok(tokens) = source.parse::<TokenStream>() else {
-        return false;
-    };
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+fn trees_have_inner_cfg_test(trees: &[TokenTree]) -> bool {
     for i in 0..trees.len().saturating_sub(2) {
         if let (Some(TokenTree::Punct(hash)), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(attr))) =
             (trees.get(i), trees.get(i + 1), trees.get(i + 2))
@@ -267,6 +264,14 @@ fn has_inner_cfg_test(source: &str) -> bool {
         }
     }
     false
+}
+
+fn has_inner_cfg_test(source: &str) -> bool {
+    let Ok(tokens) = source.parse::<TokenStream>() else {
+        return false;
+    };
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    trees_have_inner_cfg_test(&trees)
 }
 
 /// `source` with each item under a `#[cfg(test)]` attribute cut out, and only that item: a test module,
@@ -546,6 +551,45 @@ fn the_escape_scan_recurses_into_inline_modules_for_cfg_test_declarations() -> R
             "demo/src/storage/tests.rs".to_string(),
             "in nested prod tests".to_string(),
         ),
+        1,
+    )]
+    .into_iter()
+    .collect();
+    assert_eq!(found, expected);
+    Ok(())
+}
+
+/// Inline modules carrying either an outer `#[cfg(test)]` or an inner `#![cfg(test)]` mark their
+/// external child modules test-only, while an unconditional child stays scanned as production.
+#[test]
+fn the_escape_scan_handles_inner_and_outer_cfg_test_inline_modules() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("demo").join("src");
+    fs::create_dir_all(src.join("outer_test"))?;
+    fs::create_dir_all(src.join("inner_test"))?;
+    fs::create_dir_all(src.join("prod_inline"))?;
+    fs::write(
+        src.join("lib.rs"),
+        "#[cfg(test)]\nmod outer_test {\n    mod helper;\n}\n\
+         mod inner_test {\n    #![cfg(test)]\n    mod helpers;\n}\n\
+         mod prod_inline {\n    mod child;\n}\n",
+    )?;
+    fs::write(
+        src.join("outer_test").join("helper.rs"),
+        "pub fn h() { let _ = Claim::unclaimed(\"in outer cfg test\"); }\n",
+    )?;
+    fs::write(
+        src.join("inner_test").join("helpers.rs"),
+        "pub fn h() { let _ = Claim::unclaimed(\"in inner cfg test\"); }\n",
+    )?;
+    fs::write(
+        src.join("prod_inline").join("child.rs"),
+        "pub fn p() { let _ = Claim::unclaimed(\"in prod child\"); }\n",
+    )?;
+    let scanned = sources_under(dir.path())?;
+    let found = escapes(&scanned)?;
+    let expected: BTreeMap<(String, String), usize> = [(
+        ("demo/src/prod_inline/child.rs".to_string(), "in prod child".to_string()),
         1,
     )]
     .into_iter()

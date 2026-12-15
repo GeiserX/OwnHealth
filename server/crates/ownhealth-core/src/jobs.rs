@@ -480,6 +480,16 @@ async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) {
     // back the whole sweep and stall every other expired job.
     let filed: crate::Result<()> = async {
         let mut sp = conn.begin().await?;
+        let exists: bool = sqlx::query_scalar(
+            "select exists(select 1 from review_item where kind = 'job_failed' and payload->>'job_id' = $1)",
+        )
+        .bind(job.id.to_string())
+        .fetch_one(&mut *sp)
+        .await?;
+        if exists {
+            sp.commit().await?;
+            return Ok(());
+        }
         let p = &job.payload;
         let profile_id = existing_id(&mut sp, "profile", p.get("profile_id")).await?;
         let mut household_id = existing_id(&mut sp, "household", p.get("household_id")).await?;
@@ -587,8 +597,16 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
             tx.rollback().await?;
             continue;
         };
+        let last_error: Option<String> = sqlx::query_scalar("select last_error from job where id = $1")
+            .bind(job.id)
+            .fetch_one(&mut *tx)
+            .await?;
         let step: sqlx::Result<()> = async {
+            sqlx::query("set local lock_timeout = '500ms'")
+                .execute(&mut *tx)
+                .await?;
             release_dead_job_files(&mut tx, &job).await?;
+            sqlx::query("reset lock_timeout").execute(&mut *tx).await?;
             sqlx::query("update job set state = 'dead', finished_at = coalesce(finished_at, now()) where id = $1")
                 .bind(job.id)
                 .execute(&mut *tx)
@@ -601,7 +619,7 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
             tx.rollback().await?;
             continue;
         }
-        // its job_failed item was filed when it became failed
+        job_failed_item(&mut tx, &job, last_error.as_deref().unwrap_or("")).await;
         tx.commit().await?;
         finalized += 1;
     }
