@@ -2137,10 +2137,15 @@ async fn plain_only_claim_enables_nowait_and_failed_try_leaves_it_unset() -> Res
     // Distinguish NOWAIT (immediate) from lock_timeout: verify the setting itself is 'on'.
     let mut tx1_check = f.db.pool.begin().await?;
     let _c2 = claim(&mut tx1_check, BlobOwner::Reference, &sha, ClaimMode::Write).await?;
-    let setting: Option<String> = sqlx::query_scalar("select pg_catalog.current_setting('ownhealth.claims_file', true)")
-        .fetch_one(&mut *tx1_check)
-        .await?;
-    assert_eq!(setting.as_deref(), Some("on"), "plain-only claim must set ownhealth.claims_file");
+    let setting: Option<String> =
+        sqlx::query_scalar("select pg_catalog.current_setting('ownhealth.claims_file', true)")
+            .fetch_one(&mut *tx1_check)
+            .await?;
+    assert_eq!(
+        setting.as_deref(),
+        Some("on"),
+        "plain-only claim must set ownhealth.claims_file"
+    );
     tx1_check.rollback().await?;
     tx1.rollback().await?;
 
@@ -2149,10 +2154,14 @@ async fn plain_only_claim_enables_nowait_and_failed_try_leaves_it_unset() -> Res
     let _rem = claim(&mut remover, BlobOwner::Profile(f.profile()), &sha, ClaimMode::Remove).await?;
     let mut tx2 = f.db.pool.begin().await?;
     let tried = try_claim_writes(&mut tx2, BlobOwner::Reference, std::slice::from_ref(&sha)).await?;
-    assert!(tried.is_none(), "try_claim_writes should fail while removal holds plain lock");
-    let setting: Option<String> = sqlx::query_scalar("select pg_catalog.current_setting('ownhealth.claims_file', true)")
-        .fetch_one(&mut *tx2)
-        .await?;
+    assert!(
+        tried.is_none(),
+        "try_claim_writes should fail while removal holds plain lock"
+    );
+    let setting: Option<String> =
+        sqlx::query_scalar("select pg_catalog.current_setting('ownhealth.claims_file', true)")
+            .fetch_one(&mut *tx2)
+            .await?;
     assert_ne!(
         setting.as_deref(),
         Some("on"),
@@ -2175,13 +2184,7 @@ async fn lock_document_writing_does_not_lock_child_documents() -> Result<()> {
     let child = {
         let mut conn = f.db.pool.acquire().await?;
         let sha = "bc".repeat(32);
-        let document = NewDocument::upload(
-            f.family.household_id,
-            Some(f.profile()),
-            &sha,
-            "application/pdf",
-            0,
-        );
+        let document = NewDocument::upload(f.family.household_id, Some(f.profile()), &sha, "application/pdf", 0);
         documents::create_document(&mut conn, &document).await?.id
     };
     assert_ne!(parent, child);
@@ -2196,7 +2199,9 @@ async fn lock_document_writing_does_not_lock_child_documents() -> Result<()> {
 
     // lock_document_writing on the parent must not wait for or lock the child.
     let mut parent_tx = f.db.pool.begin().await?;
-    sqlx::query("set local lock_timeout = '1s'").execute(&mut *parent_tx).await?;
+    sqlx::query("set local lock_timeout = '1s'")
+        .execute(&mut *parent_tx)
+        .await?;
     let sha = "ef".repeat(32);
     let _locked = lock_document_writing(&mut parent_tx, parent, &[sha]).await?;
     parent_tx.rollback().await?;

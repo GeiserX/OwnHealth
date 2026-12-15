@@ -398,9 +398,8 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
         f.flush()?;
         Ok(())
     });
-    match landing.await {
-        Ok(Err(e)) => anyhow::bail!("landing failed unexpectedly before abort: {e:#}"),
-        Ok(Ok(_)) | Err(_) => {}
+    if let Ok(Err(e)) = landing.await {
+        anyhow::bail!("landing failed unexpectedly before abort: {e:#}");
     }
     writer
         .join()
@@ -636,7 +635,10 @@ async fn periodic_maintenance_revives_old_dead_holds_across_profiles() -> Result
     let revived = requeue_dead_upload_removals(&mut conn, None).await?;
     assert_eq!(revived, 1, "only the day-old dead hold should be revived");
     assert_eq!(run_removals(&f).await?, 1);
-    assert!(!f.blobs.exists(owner, &old_sha), "revived dead hold should unlink its file");
+    assert!(
+        !f.blobs.exists(owner, &old_sha),
+        "revived dead hold should unlink its file"
+    );
     assert!(f.blobs.exists(owner, &fresh_sha), "fresh dead hold must wait its day");
     Ok(())
 }
@@ -672,7 +674,9 @@ async fn reaping_expired_jobs_does_not_hold_removal_locks_across_jobs() -> Resul
     }
     // Another transaction locks X first (canonical order: X then Y), without modifying run_after.
     let mut other = f.db.pool.begin().await?;
-    sqlx::query("set local lock_timeout = '10s'").execute(&mut *other).await?;
+    sqlx::query("set local lock_timeout = '10s'")
+        .execute(&mut *other)
+        .await?;
     sqlx::query("select id from job where kind = $1 and payload->>'blob' = $2 for update")
         .bind(REMOVE_UPLOAD_JOB)
         .bind(&sha_x)

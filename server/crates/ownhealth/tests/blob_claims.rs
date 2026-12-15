@@ -466,10 +466,7 @@ fn the_escape_scan_includes_unconditional_tests_rs_and_excludes_cfg_test_modules
     let dir = tempfile::tempdir()?;
     let src = dir.path().join("demo").join("src");
     fs::create_dir_all(&src)?;
-    fs::write(
-        src.join("lib.rs"),
-        "mod tests;\n#[cfg(test)]\nmod only_tests;\n",
-    )?;
+    fs::write(src.join("lib.rs"), "mod tests;\n#[cfg(test)]\nmod only_tests;\n")?;
     fs::write(
         src.join("tests.rs"),
         "pub fn prod() { let _ = Claim::unclaimed(\"in prod tests.rs\"); }\n",
@@ -480,12 +477,10 @@ fn the_escape_scan_includes_unconditional_tests_rs_and_excludes_cfg_test_modules
     )?;
     let scanned = sources_under(dir.path())?;
     let found = escapes(&scanned)?;
-    let expected: BTreeMap<(String, String), usize> = [((
-        "demo/src/tests.rs".to_string(),
-        "in prod tests.rs".to_string(),
-    ), 1)]
-    .into_iter()
-    .collect();
+    let expected: BTreeMap<(String, String), usize> =
+        [(("demo/src/tests.rs".to_string(), "in prod tests.rs".to_string()), 1)]
+            .into_iter()
+            .collect();
     assert_eq!(found, expected);
     Ok(())
 }

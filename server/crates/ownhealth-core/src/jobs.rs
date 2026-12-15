@@ -547,11 +547,10 @@ async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) -> sqlx::Res
 /// Each expired job is reaped in its own transaction so removal-key locks are never retained across
 /// different expired jobs.
 pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "select id from job where state = 'running' and locked_until < now() order by id",
-    )
-    .fetch_all(pool)
-    .await?;
+    let ids: Vec<i64> =
+        sqlx::query_scalar("select id from job where state = 'running' and locked_until < now() order by id")
+            .fetch_all(pool)
+            .await?;
     let err = JobError::retry("lease expired: the worker died mid-job");
     let mut reaped = 0;
     for id in ids {

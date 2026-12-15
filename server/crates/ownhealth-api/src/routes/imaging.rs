@@ -220,15 +220,9 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                         Some(d) => d,
                         None => spool_dir.insert(rt.blobs.spool_dir().map_err(Error::from)?),
                     };
-                    let (path, out) = dir
-                        .create_async_file(&upload::spool_name(false))
-                        .map_err(Error::from)?;
+                    let (path, out) = dir.create_async_file(&upload::spool_name(false)).map_err(Error::from)?;
                     // the SpoolDir keeps every part sweep-protected and removes them on drop
-                    files.push(Spool {
-                        name,
-                        path,
-                        zip_intent,
-                    });
+                    files.push(Spool { name, path, zip_intent });
                     spool(&mut field, out).await?;
                 }
                 _ if is_file => return Err(bad_body()),
@@ -356,9 +350,7 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             ownhealth_core::blobs::ClaimMode::WriteAlone,
         )
         .await?;
-        if let Some(mut landed) =
-            ownhealth_core::blobs::land_staged_held(&mut tx, claim, &hold, &mut staged).await?
-        {
+        if let Some(mut landed) = ownhealth_core::blobs::land_staged_held(&mut tx, claim, &hold, &mut staged).await? {
             filing = Some((tx, perm, landed.remove(0)));
             break;
         }

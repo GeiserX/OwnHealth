@@ -1848,13 +1848,12 @@ async fn a_dead_removal_with_a_retained_key_never_blocks_a_push_that_prunes_the_
     let second_bytes = serde_json::to_vec(&second)?;
     let out = hae::import_push(&mut c, &env.blobs, &source, &second_bytes).await?;
     assert_eq!(out.new, 1, "{out:?}");
-    let queued: i64 = sqlx::query_scalar(
-        "select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2",
-    )
-    .bind(REMOVE_UPLOAD_JOB)
-    .bind(&first_sha)
-    .fetch_one(&mut *c)
-    .await?;
+    let queued: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2")
+            .bind(REMOVE_UPLOAD_JOB)
+            .bind(&first_sha)
+            .fetch_one(&mut *c)
+            .await?;
     assert!(queued >= 1, "expected queued removal after prune + revival");
     Ok(())
 }

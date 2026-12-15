@@ -1045,10 +1045,10 @@ async fn add_label(
             Json(json!({"medication_id": record_id, "document_id": doc.id})),
         ));
     }
-    Err(ownhealth_core::Error::Lifecycle(
-        "The upload waited too long to file its label photo. Upload it again.".into(),
+    Err(
+        ownhealth_core::Error::Lifecycle("The upload waited too long to file its label photo. Upload it again.".into())
+            .into(),
     )
-    .into())
 }
 
 // ------------------------------------------------------ manual observations ----

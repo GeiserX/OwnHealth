@@ -131,10 +131,7 @@ async fn read_capped(field: &mut axum::extract::multipart::Field<'_>) -> R<Vec<u
     Ok(buf)
 }
 
-async fn spool(
-    field: &mut axum::extract::multipart::Field<'_>,
-    mut out: tokio::fs::File,
-) -> R<()> {
+async fn spool(field: &mut axum::extract::multipart::Field<'_>, mut out: tokio::fs::File) -> R<()> {
     // the upload is plaintext until the store takes it: readable by this user only (SpoolDir)
     while let Some(chunk) = field.chunk().await.map_err(|_| bad_body())? {
         out.write_all(&chunk).await.map_err(Error::from)?;
@@ -272,25 +269,24 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     // the async worker): copy, encryption, hashing and fsync all happen here with O(1) open file
     // descriptors. Inside the filing transaction, `land_staged_held` only checks the hold and
     // publishes each already-staged file under its write claim.
-    let stage_all = |blobs: &ownhealth_core::blobs::BlobStore,
-                     dir: &ownhealth_core::blobs::SpoolDir,
-                     files: &[Spool]| {
-        let (blobs, dir) = (blobs.clone(), dir.clone());
-        let paths: Vec<std::path::PathBuf> = files.iter().map(|f| f.path.clone()).collect();
-        let owner = ownhealth_core::blobs::BlobOwner::Profile(owner_profile);
-        async move {
-            tokio::task::spawn_blocking(move || -> Result<Vec<ownhealth_core::blobs::Staged>, Error> {
-                let mut out = Vec::with_capacity(paths.len());
-                for path in paths {
-                    let f = std::fs::File::open(&path).map_err(ownhealth_core::blobs::BlobError::from)?;
-                    out.push(blobs.stage_in(&dir, owner, f)?);
-                }
-                Ok(out)
-            })
-            .await
-            .map_err(|e| Error::Other(e.into()))?
-        }
-    };
+    let stage_all =
+        |blobs: &ownhealth_core::blobs::BlobStore, dir: &ownhealth_core::blobs::SpoolDir, files: &[Spool]| {
+            let (blobs, dir) = (blobs.clone(), dir.clone());
+            let paths: Vec<std::path::PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+            let owner = ownhealth_core::blobs::BlobOwner::Profile(owner_profile);
+            async move {
+                tokio::task::spawn_blocking(move || -> Result<Vec<ownhealth_core::blobs::Staged>, Error> {
+                    let mut out = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let f = std::fs::File::open(&path).map_err(ownhealth_core::blobs::BlobError::from)?;
+                        out.push(blobs.stage_in(&dir, owner, f)?);
+                    }
+                    Ok(out)
+                })
+                .await
+                .map_err(|e| Error::Other(e.into()))?
+            }
+        };
     let mut staged = stage_all(&rt.blobs, &spool_dir, &files).await?;
     let hashes: Vec<String> = staged.iter().map(|s| s.sha256().to_string()).collect();
     let hash_refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
