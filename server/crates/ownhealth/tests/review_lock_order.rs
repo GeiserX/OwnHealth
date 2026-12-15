@@ -2108,3 +2108,98 @@ async fn review_lock_order_an_upgrade_after_a_claim_and_a_write_alone_upload_bot
     assert!(upload.is_none(), "the upload finished");
     Ok(())
 }
+
+/// A plain-only claim (BlobOwner::Reference) sets the post-claim NOWAIT marker so a subsequent
+/// conflicting profile lock fails immediately with 55P03 instead of waiting, while a failed
+/// try_claim_writes leaves the marker unset.
+#[tokio::test]
+async fn plain_only_claim_enables_nowait_and_failed_try_leaves_it_unset() -> Result<()> {
+    use ownhealth_core::blobs::{BlobOwner, ClaimMode, claim, try_claim_writes};
+    use ownhealth_core::lock_set::{RowMode, lock_profile};
+    let f = Fixture::new().await?;
+    let sha = "cd".repeat(32);
+    // Hold the profile row exclusively in a separate transaction.
+    let mut holder = f.db.pool.begin().await?;
+    assert!(lock_profile(&mut holder, f.profile(), RowMode::Update).await?);
+
+    // 1. Plain-only shared claim must set ownhealth.claims_file so lock_profile uses NOWAIT.
+    let mut tx1 = f.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '1s'").execute(&mut *tx1).await?;
+    let _c = claim(&mut tx1, BlobOwner::Reference, &sha, ClaimMode::Write).await?;
+    let err = lock_profile(&mut tx1, f.profile(), RowMode::Share)
+        .await
+        .expect_err("conflicting profile lock after plain-only claim must fail NOWAIT");
+    assert_eq!(
+        sqlstate(&err).as_deref(),
+        Some("55P03"),
+        "expected NOWAIT lock_not_available, got {err:?}"
+    );
+    // Distinguish NOWAIT (immediate) from lock_timeout: verify the setting itself is 'on'.
+    let mut tx1_check = f.db.pool.begin().await?;
+    let _c2 = claim(&mut tx1_check, BlobOwner::Reference, &sha, ClaimMode::Write).await?;
+    let setting: Option<String> = sqlx::query_scalar("select pg_catalog.current_setting('ownhealth.claims_file', true)")
+        .fetch_one(&mut *tx1_check)
+        .await?;
+    assert_eq!(setting.as_deref(), Some("on"), "plain-only claim must set ownhealth.claims_file");
+    tx1_check.rollback().await?;
+    tx1.rollback().await?;
+
+    // 2. Failed try_claim_writes (when removal holds plain lock exclusively) must leave the marker unset.
+    let mut remover = f.db.pool.begin().await?;
+    let _rem = claim(&mut remover, BlobOwner::Profile(f.profile()), &sha, ClaimMode::Remove).await?;
+    let mut tx2 = f.db.pool.begin().await?;
+    let tried = try_claim_writes(&mut tx2, BlobOwner::Reference, std::slice::from_ref(&sha)).await?;
+    assert!(tried.is_none(), "try_claim_writes should fail while removal holds plain lock");
+    let setting: Option<String> = sqlx::query_scalar("select pg_catalog.current_setting('ownhealth.claims_file', true)")
+        .fetch_one(&mut *tx2)
+        .await?;
+    assert_ne!(
+        setting.as_deref(),
+        Some("on"),
+        "failed try_claim_writes must leave ownhealth.claims_file unset"
+    );
+    tx2.rollback().await?;
+    remover.rollback().await?;
+    holder.rollback().await?;
+    Ok(())
+}
+
+/// lock_document_writing locks only the root document, its owner, and its write claims — never
+/// child documents or export peers.
+#[tokio::test]
+async fn lock_document_writing_does_not_lock_child_documents() -> Result<()> {
+    use ownhealth_core::lock_set::{RowMode, lock_document};
+    use ownhealth_core::review_locks::lock_document_writing;
+    let f = Fixture::new().await?;
+    let parent = f.document().await?;
+    let child = {
+        let mut conn = f.db.pool.acquire().await?;
+        let sha = "bc".repeat(32);
+        let document = NewDocument::upload(
+            f.family.household_id,
+            Some(f.profile()),
+            &sha,
+            "application/pdf",
+            0,
+        );
+        documents::create_document(&mut conn, &document).await?.id
+    };
+    assert_ne!(parent, child);
+    sqlx::query("update document set flags = jsonb_build_object('parent_document', $1::text) where id = $2")
+        .bind(parent.to_string())
+        .bind(child)
+        .execute(&f.db.pool)
+        .await?;
+    // Hold an exclusive lock on the child document.
+    let mut child_tx = f.db.pool.begin().await?;
+    let _ = lock_document(&mut child_tx, child, RowMode::Update).await?;
+
+    // lock_document_writing on the parent must not wait for or lock the child.
+    let mut parent_tx = f.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '1s'").execute(&mut *parent_tx).await?;
+    let sha = "ef".repeat(32);
+    let _locked = lock_document_writing(&mut parent_tx, parent, &[sha]).await?;
+    parent_tx.rollback().await?;
+    child_tx.rollback().await?;
+    Ok(())
+}

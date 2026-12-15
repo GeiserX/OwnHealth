@@ -555,10 +555,14 @@ impl LockSet {
             let key = plain_key(sha);
             match mode {
                 BlobMode::Shared => {
-                    sqlx::query("select pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
-                        .bind(key)
-                        .execute(&mut *conn)
-                        .await?;
+                    sqlx::query(
+                        "select pg_advisory_xact_lock_shared(hashtextextended($1, 0)), \
+                         pg_catalog.set_config($2, 'on', true)",
+                    )
+                    .bind(key)
+                    .bind(CLAIM_SETTING)
+                    .execute(&mut *conn)
+                    .await?;
                 }
                 // never waits: a writer that holds it keeps the plain copy
                 BlobMode::Exclusive => {
@@ -1150,15 +1154,14 @@ pub(crate) async fn try_shared_claims(conn: &mut PgConnection, copies: &[(Option
     }
     let mut attempt = conn.begin().await?;
     for (rank, key) in &keys {
-        // a file claim sets `CLAIM_SETTING` once taken (a plain-copy claim does not), in the same statement
+        // any file claim (owned or plain-only) sets `CLAIM_SETTING` once taken, in the same statement
         let got: bool = sqlx::query_scalar(
             "select case when pg_try_advisory_xact_lock_shared(hashtextextended($1, 0)) \
-             then case when $3 then pg_catalog.set_config($2, 'on', true) is not null else true end \
+             then pg_catalog.set_config($2, 'on', true) is not null \
              else false end",
         )
         .bind(key)
         .bind(CLAIM_SETTING)
-        .bind(matches!(rank, Rank::Blob(..)))
         .fetch_one(&mut *attempt)
         .await?;
         if !got {

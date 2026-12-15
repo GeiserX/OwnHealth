@@ -207,9 +207,6 @@ struct DocumentChange {
     id: Uuid,
     destination: Option<Uuid>,
     with_studies: bool,
-    /// Files the change writes for the document's owner (its OCR or PDF word layers): their write claims
-    /// join the plan, before the row ([`lock_document_writing`]).
-    writes: Vec<String>,
 }
 
 impl DocumentChange {
@@ -230,11 +227,6 @@ impl DocumentChange {
             return Ok((set, state));
         };
         row.add_to(&mut set, self.id);
-        // the owner's copies of the files this change writes, claimed with the rest of the plan
-        let owner_key = row.profile_id.unwrap_or(self.id);
-        for sha in &self.writes {
-            set.blob(owner_key, sha, BlobMode::Shared);
-        }
         let moving = self
             .destination
             .is_some_and(|destination| row.profile_id != Some(destination));
@@ -359,38 +351,35 @@ async fn lock_document_change(
         id,
         destination,
         with_studies,
-        writes: Vec::new(),
     };
     let (mut state, held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     state.held = held;
     Ok(state)
 }
 
-/// [`lock_document_for_change`] of a change that writes `files` (hex sha256s) for the document's owner:
-/// its OCR or PDF word layers. Their write claims are part of the plan, taken before the document row
-/// in the lock order, and come back as the [`crate::blobs::Claim`] its writer needs, with the owner they
-/// are for. None for the claim when the document does not exist.
+/// Lock the owner, write claims for `files` (hex sha256s), and the root document row for a change
+/// that writes OCR or PDF word layers, without discovering children or export peers. Rereads the
+/// owner under those locks so a concurrent move forces a replan with the new owner. Returns the
+/// owner and the [`crate::blobs::Claim`] its writer needs, or `None` when the document does not
+/// exist.
 pub async fn lock_document_writing(
     conn: &mut PgConnection,
     id: Uuid,
     files: &[String],
-) -> Result<(DocumentState, Option<(BlobOwner, crate::blobs::Claim)>)> {
-    let mut plan = DocumentChange {
+) -> Result<Option<(BlobOwner, crate::blobs::Claim)>> {
+    let mut plan = FilesOwner {
         id,
-        destination: None,
-        with_studies: false,
         writes: files.to_vec(),
     };
-    let (state, held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
-    let claim = match state.owner {
+    let (owner, held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    match owner {
         Some(profile) => {
             let owner = BlobOwner::of_document(profile, id);
             let claim = crate::blobs::Claim::of_held(&held, files.iter().map(|sha| (owner, sha.as_str())))?;
-            Some((owner, claim))
+            Ok(Some((owner, claim)))
         }
-        None => None,
-    };
-    Ok((state, claim))
+        None => Ok(None),
+    }
 }
 
 /// Lock the owner and any destination before changing a document, with the documents it brought in.
@@ -404,8 +393,11 @@ pub async fn lock_document_for_change(
 
 /// The owner and the row of a document whose OCR layers are recorded: the locks a change of the
 /// document takes for the row itself, without the documents it brought in or its export peers, which
-/// OCR never touches.
-struct FilesOwner(Uuid);
+/// OCR never touches. When `writes` is non-empty, their write claims join the plan before the row.
+struct FilesOwner {
+    id: Uuid,
+    writes: Vec<String>,
+}
 
 impl LockPlan for FilesOwner {
     type Out = Option<Option<Uuid>>;
@@ -413,22 +405,26 @@ impl LockPlan for FilesOwner {
     fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Self::Out> {
         Box::pin(async move {
             let mut set = LockSet::new();
-            let Some(row) = export_document(conn, self.0).await? else {
+            let Some(row) = export_document(conn, self.id).await? else {
                 return Ok(Some((set, None)));
             };
-            row.add_to(&mut set, self.0);
+            row.add_to(&mut set, self.id);
+            let owner_key = row.profile_id.unwrap_or(self.id);
+            for sha in &self.writes {
+                set.blob(owner_key, sha, BlobMode::Shared);
+            }
             Ok(Some((set, Some(row.profile_id))))
         })
     }
 
     fn exhausted(&self) -> Error {
-        Error::Lifecycle(format!("document {} moved repeatedly while recording its OCR", self.0))
+        Error::Lifecycle(format!("document {} moved repeatedly while recording its OCR", self.id))
     }
 }
 
 /// Keep the file owner stable through recording OCR layers and importing their rows.
 pub async fn lock_files_owner(conn: &mut PgConnection, id: Uuid) -> Result<Option<BlobOwner>> {
-    let mut plan = FilesOwner(id);
+    let mut plan = FilesOwner { id, writes: Vec::new() };
     let (owner, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     Ok(owner.map(|owner| BlobOwner::of_document(owner, id)))
 }
@@ -449,7 +445,6 @@ pub async fn document_change_profiles(
         id,
         destination,
         with_studies: false,
-        writes: Vec::new(),
     };
     let (set, _) = plan.read(conn).await?;
     Ok(set.profile_modes())
@@ -473,7 +468,6 @@ pub async fn try_lock_document_change(
         id,
         destination,
         with_studies: false,
-        writes: Vec::new(),
     };
     let fits = |set: &LockSet, state: &DocumentState| {
         state.owner.flatten() == owner
@@ -961,7 +955,6 @@ impl LockPlan for ReviewDecision<'_> {
                                 id: document,
                                 destination,
                                 with_studies: false,
-                                writes: Vec::new(),
                             };
                             read.read(conn).await?.1
                         }

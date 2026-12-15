@@ -424,7 +424,7 @@ pub async fn ocr_document(ctx: &JobContext, document_id: Uuid, pages: &[i32]) ->
         // recorded. The layers' write claims are part of the same plan, before the row, so no removal of
         // the same bytes can take them between landing and commit.
         let shas = layer_shas(&read)?;
-        let Some((owner, claim)) = lock_document_writing(&mut tx, document_id, &shas).await?.1 else {
+        let Some((owner, claim)) = lock_document_writing(&mut tx, document_id, &shas).await? else {
             return Err(JobError::permanent(format!("document {document_id} not found")));
         };
         let failed: Vec<i32> = read.iter().filter(|(_, p)| p.is_err()).map(|(n, _)| *n).collect();
