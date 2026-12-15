@@ -156,10 +156,11 @@ async fn state_hash_is_the_same_for_every_token_language_unit_and_mode() -> anyh
         let (_, plain) = c
             .token(json!({"scopes": scopes, "lang": lang, "units": units, "identity_mode": mode}))
             .await?;
+        // minimal mode takes no slug: alex's own token names alex's profile `me` in every mode
         let env = Mcp::new(&plain)?
             .ok(
                 "get_health_status",
-                json!({"profile": "alex", "as_of": as_of}),
+                json!({"profile": "me", "as_of": as_of}),
             )
             .await?;
         assert_eq!(
@@ -463,10 +464,11 @@ async fn pseudonymous_and_minimal_modes_hide_names() -> anyhow::Result<()> {
         .token(json!({"scopes": ALL_SCOPES, "identity_mode": "minimal"}))
         .await?;
     let m = Mcp::new(&plain)?;
+    // minimal mode takes no slug: alex's own token names alex's profile `me`
     let rows = m
         .ok(
             "search_observations",
-            json!({"profile": "alex", "query": "LDL"}),
+            json!({"profile": "me", "query": "LDL"}),
         )
         .await?;
     let r0 = &rows["data"]["results"][0];
@@ -524,9 +526,14 @@ async fn cursors_are_bound_to_the_query_and_the_token() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(r.code(), Some("bad_input"), "another query's cursor");
-    let (body, mac) = cursor.split_once('.').context("cursor has a mac")?;
-    let tail = if body.ends_with("AA") { "BB" } else { "AA" };
-    let forged = format!("{}{tail}.{mac}", &body[..body.len() - 2]);
+    // the cursor is sealed: one changed character must not open
+    let mid = cursor.len() / 2;
+    let flip = if &cursor[mid..mid + 1] == "A" {
+        "B"
+    } else {
+        "A"
+    };
+    let forged = format!("{}{flip}{}", &cursor[..mid], &cursor[mid + 1..]);
     let r = m1
         .call(
             "get_health_status",

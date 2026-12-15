@@ -1,12 +1,12 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::fhir::received_ucum;
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
-use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation};
+use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation_with_precision};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::text::{is_literal_result, looks_like_range, py_repr};
 use crate::{
     DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, derive_measurement,
-    parse_range, parse_value, pick_range, tables,
+    parse_range, parse_value, pick_range, printed_language, tables,
 };
 
 const LANE: &str = "lane A (ownhealth-normalize)";
@@ -95,15 +95,7 @@ pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) 
             .flatten(),
         None => None,
     };
-    Ok(
-        match doc_lang
-            .as_deref()
-            .and_then(|l| tables::LANGS.iter().copied().find(|known| *known == l))
-        {
-            Some(known) => known,
-            _ => "en",
-        },
-    )
+    Ok(printed_language(doc_lang.as_deref(), "en").locale)
 }
 
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
@@ -171,10 +163,11 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    // a correction reads the stored range in the language it was printed in, as rederive does; the
-    // corrector's language applies to the value they typed, not to the report's range
-    let range_lang = match previous {
-        Some(old) => range_language(&mut *conn, old.document_id).await?,
+    // Even a replacement range is copied from the report. Only an unchanged range reuses
+    // stored bounds. Without a report, use the entry language.
+    let kept_range = previous.filter(|old| old.printed_ref_range.as_deref().filter(|r| !r.is_empty()) == printed_range);
+    let range_lang = match previous.and_then(|old| old.document_id) {
+        Some(id) => range_language(&mut *conn, Some(id)).await?,
         None => row.lang,
     };
     let ranges = match printed_range {
@@ -217,7 +210,7 @@ async fn normalize_with_previous(
     }
 
     let literal_result = pdf && is_literal_result(row.printed_value);
-    if let Some(old) = previous {
+    if let Some(old) = kept_range {
         range = judging_range(old, range, range_lang, row.printed_unit)?;
     } else if pdf
         && pv.value.is_none()
@@ -245,6 +238,7 @@ async fn normalize_with_previous(
             provider: row.provider,
             loinc: row.loinc,
             household_id: prof.household_id,
+            profile_id: Some(row.profile_id),
         },
         pdf,
     )
@@ -280,16 +274,7 @@ async fn normalize_with_previous(
             .then(|| row.printed_value.trim().to_string())
             .filter(|s| crate::text::is_meaningful_text(s))
     };
-    let matched = duplicates(
-        &mut *conn,
-        row.profile_id,
-        &derived,
-        &pv,
-        row.effective_at,
-        row.document_id,
-        audience,
-    )
-    .await?;
+    let matched = duplicates(&mut *conn, row, &derived, &pv, audience).await?;
     let matched_observation_id = matched.map(|(id, check)| {
         checks.push(check);
         id
@@ -312,17 +297,17 @@ async fn normalize_with_previous(
         value_text,
         value_code: pv.text_code.clone(),
         method: derived.method,
-        // a correction keeps the bounds the row stored, as rederive does: the range picked again only
-        // judges the value, it never adds numeric bounds the row did not have
-        ref_low: match previous {
+        // a correction that keeps the range keeps the bounds the row stored, as rederive does: the range
+        // picked again only judges the value, it never adds numeric bounds the row did not have
+        ref_low: match kept_range {
             Some(old) => old.ref_low,
             None => range.as_ref().and_then(|r| r.low),
         },
-        ref_high: match previous {
+        ref_high: match kept_range {
             Some(old) => old.ref_high,
             None => range.as_ref().and_then(|r| r.high),
         },
-        ref_applies: match previous {
+        ref_applies: match kept_range {
             Some(old) if old.ref_low.is_some() || old.ref_high.is_some() => old.ref_applies.clone(),
             // a range without stored bounds was picked again for this date: keep what it applies to
             Some(_) => range
@@ -357,61 +342,115 @@ async fn normalize_with_previous(
 struct Accepted {
     id: Uuid,
     value_canonical: Option<Decimal>,
+    unit_canonical: Option<String>,
     value_num: Option<Decimal>,
+    unit_ucum: Option<String>,
+    printed_unit: Option<String>,
     value_code: Option<String>,
     value_cmp: Option<String>,
     method: Option<String>,
     document_id: Option<Uuid>,
 }
 
+/// True when two units read on one scale: the same UCUM code, or codes of one dimension that convert
+/// by a factor of exactly 1. Two units we cannot read are never the same scale.
+fn one_scale(a_ucum: Option<&str>, a_printed: Option<&str>, b_ucum: Option<&str>, b_printed: Option<&str>) -> bool {
+    let code = |ucum: Option<&str>, printed: Option<&str>| {
+        ucum.filter(|u| !u.is_empty())
+            .map(String::from)
+            .or_else(|| crate::units::to_ucum(printed))
+    };
+    match (code(a_ucum, a_printed), code(b_ucum, b_printed)) {
+        (Some(a), Some(b)) => crate::units::same_scale(&a, &b),
+        _ => a_ucum.is_none() && b_ucum.is_none() && a_printed.is_none() && b_printed.is_none(),
+    }
+}
+
 fn blank(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
 
-/// One fact from two sources (architecture.md, dedup): same alias group and day, equal value, the
+/// One fact from two sources (architecture.md, dedup): same alias group and collection, equal value, the
 /// same comparator and the same method (both empty counts as equal), from another source. A direct
 /// and a calculated LDL are two analytes, not a conflict; `<5` beside `5` is a conflict; rows of one
 /// source are never merged.
 async fn duplicates(
     conn: &mut PgConnection,
-    profile_id: Uuid,
+    row: &RowIn<'_>,
     derived: &Derived,
     pv: &ParsedValue,
-    effective_at: DateTime<FixedOffset>,
-    document_id: Option<Uuid>,
     audience: Option<&Audience>,
 ) -> Result<Option<(Uuid, Check)>> {
+    let (profile_id, effective_at, document_id) = (row.profile_id, row.effective_at, row.document_id);
+    // When both sides state their timing, exact times match by instant, or by the same wall-clock
+    // time when at least one side is stored at +00:00 (a PDF prints its time without a zone and is
+    // stored there); two times with real, different zones never match by wall clock. Any other
+    // pair matches by calendar day. A legacy row ('unspecified', on either side) has no zone, so no
+    // day rule is right for it: it keeps the old rule, 24 hours either side of the incoming
+    // instant, bound as fixed instants so the session's time zone never changes the window.
+    // A proposal compares only with what its author may read.
     let visible = audience.map_or_else(|| "true".into(), |a| a.observation_sql("o"));
     let rows: Vec<Accepted> = sqlx::query_as(AssertSqlSafe(format!(
-        "select id, value_canonical, value_num, value_code, value_cmp, method, document_id from observation o \
+        "select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
+         method, document_id from observation o \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
-         and superseded_at is null and effective_at between $3 and $4 and {visible} order by effective_at, id",
+         and superseded_at is null and case \
+           when effective_precision = 'unspecified' or $4 = 'unspecified' then effective_at between $5 and $6 \
+           when effective_precision = 'exact' and $4 = 'exact' then effective_at = $3 \
+             or ((effective_offset_minutes = 0 or $9 = 0) \
+               and (effective_at at time zone 'UTC') + effective_offset_minutes * interval '1 minute' = $7) \
+           else effective_date = $8 end \
+         and {visible} order by effective_at, id",
     )))
     .bind(profile_id)
     .bind(&derived.alias_group)
-    .bind(effective_at - Duration::days(1))
-    .bind(effective_at + Duration::days(1))
+    .bind(effective_at)
+    .bind(row.effective_precision.as_str())
+    .bind(effective_at - Duration::hours(24))
+    .bind(effective_at + Duration::hours(24))
+    .bind(effective_at.naive_local())
+    .bind(effective_at.date_naive())
+    .bind(effective_at.offset().local_minus_utc() / 60)
     .fetch_all(conn)
     .await?;
-    let rows: Vec<Accepted> = rows
-        .into_iter()
-        .filter(|r| blank(&r.method) == blank(&derived.method))
-        .collect();
     if rows.is_empty() {
         return Ok(None);
     }
-    let mine = derived.value_canonical.or(pv.value);
     let tolerance = Decimal::new(1, 6);
     let mut conflict: Option<Uuid> = None;
+    let mut uncertain: Option<Uuid> = None;
     for r in &rows {
-        let theirs = r.value_canonical.or(r.value_num);
-        let same_number = match (mine, theirs) {
-            (Some(a), Some(b)) => match (a.checked_sub(b), b.abs().checked_mul(tolerance)) {
-                (Some(diff), Some(limit)) => diff.abs() <= limit,
-                _ => false,
+        if blank(&r.method) != blank(&derived.method) {
+            continue;
+        }
+        // two quantities compare only on one scale: canonical values in the same canonical unit, else
+        // the values as printed when their units read on one scale
+        let pair = match (derived.value_canonical, r.value_canonical) {
+            (Some(a), Some(b)) if derived.unit_canonical.is_some() && derived.unit_canonical == r.unit_canonical => {
+                Some((a, b))
+            }
+            _ => match (pv.value, r.value_num) {
+                (Some(a), Some(b))
+                    if one_scale(
+                        derived.unit_ucum.as_deref(),
+                        row.printed_unit.filter(|u| !u.trim().is_empty()),
+                        blank(&r.unit_ucum),
+                        blank(&r.printed_unit),
+                    ) =>
+                {
+                    Some((a, b))
+                }
+                _ => None,
             },
-            _ => false,
         };
+        let same_number = pair.is_some_and(|(a, b)| match (a.checked_sub(b), b.abs().checked_mul(tolerance)) {
+            (Some(diff), Some(limit)) => diff.abs() <= limit,
+            _ => false,
+        });
+        if pair.is_none() && pv.value.is_some() && (r.value_num.is_some() || r.value_canonical.is_some()) {
+            uncertain = uncertain.or(Some(r.id));
+            continue;
+        }
         let same_code = pv
             .text_code
             .as_deref()
@@ -431,16 +470,17 @@ async fn duplicates(
         }
         conflict = conflict.or(Some(r.id));
     }
-    Ok(conflict.map(|id| {
-        (
+    let fail_conflict = |id: Uuid, detail: String| Some((id, fail("conflict", "conflict", detail)));
+    Ok(match (conflict, uncertain) {
+        (Some(id), _) => fail_conflict(id, format!("another value for this analyte and day is accepted ({id})")),
+        (None, Some(id)) => fail_conflict(
             id,
-            fail(
-                "conflict",
-                "conflict",
-                format!("another value for this analyte and day is accepted ({id})"),
+            format!(
+                "another value for this analyte and day is accepted in a unit this one cannot be compared with ({id})"
             ),
-        )
-    }))
+        ),
+        (None, None) => None,
+    })
 }
 
 // -------------------------------------------------------------------- aliases ----
@@ -448,6 +488,8 @@ async fn duplicates(
 #[derive(Debug, Clone, Default)]
 pub struct AliasIn<'a> {
     pub household_id: Uuid,
+    /// The one profile the alias is for; None shares it with the whole household.
+    pub profile_id: Option<Uuid>,
     pub alias: &'a str,
     pub alias_group: &'a str,
     pub lang: Option<&'a str>,
@@ -479,10 +521,11 @@ pub async fn add_alias(conn: &mut PgConnection, a: &AliasIn<'_>) -> Result<Uuid>
     }
     Ok(sqlx::query_scalar(
         "insert into analyte_alias (household_id, alias, alias_norm, lang, alias_group, loinc, unit, specimen, \
-         added_by) values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-         on conflict (coalesce(household_id::text, ''), alias_norm, coalesce(lang, ''), coalesce(unit, ''), \
-         coalesce(specimen, '')) do update set alias_group = excluded.alias_group, loinc = excluded.loinc, \
-         alias = excluded.alias, added_by = excluded.added_by returning id",
+         added_by, profile_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         on conflict (coalesce(household_id::text, ''), coalesce(profile_id::text, ''), alias_norm, \
+         coalesce(lang, ''), coalesce(unit, ''), coalesce(specimen, '')) do update set \
+         alias_group = excluded.alias_group, loinc = excluded.loinc, alias = excluded.alias, \
+         added_by = excluded.added_by returning id",
     )
     .bind(a.household_id)
     .bind(a.alias)
@@ -493,6 +536,7 @@ pub async fn add_alias(conn: &mut PgConnection, a: &AliasIn<'_>) -> Result<Uuid>
     .bind(a.unit)
     .bind(a.specimen)
     .bind(a.added_by)
+    .bind(a.profile_id)
     .fetch_one(conn)
     .await?)
 }
@@ -509,8 +553,6 @@ struct RederiveRow {
     sex_at_birth: Option<String>,
     birth_date: Option<NaiveDate>,
     src_kind: Option<String>,
-    /// `effective_at.date()` as psycopg gives it: in the session's time zone.
-    effective_date: NaiveDate,
 }
 
 /// `_json`: decimals as their `str`, everything else as it is.
@@ -661,7 +703,7 @@ async fn rederive_count(
             .map(|t| t.with_timezone(&Utc))
     });
     let sql = "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, \
-               p.sex_at_birth, p.birth_date, s.kind as src_kind, o.effective_at::date as effective_date \
+               p.sex_at_birth, p.birth_date, s.kind as src_kind \
                from observation o join profile p on p.id = o.profile_id left join src s on s.id = o.src_id \
                left join document d on d.id = o.document_id where o.status = 'current' and o.superseded_at is null \
                and o.category = 'laboratory' and ($1::uuid is null or o.profile_id = $1) \
@@ -676,12 +718,9 @@ async fn rederive_count(
     let mut total = 0i64;
     for row in rows {
         let r = &row.o;
-        let lang = match row.doc_lang.as_deref() {
-            Some(l) if tables::LANGS.contains(&l) => l,
-            _ => "en",
-        };
+        let lang = printed_language(row.doc_lang.as_deref(), "en").locale;
         let sex = row.sex_at_birth.as_deref();
-        let age_then = age_at(row.birth_date, row.effective_date);
+        let age_then = age_at(row.birth_date, r.local_date());
         let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
         let parsed = printed_range
             .map(|pr| reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then))
@@ -691,10 +730,12 @@ async fn rederive_count(
         // a structured source's LOINC and UCUM code are truth: keep them, whoever accepted the row
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
         let received = r.accepted_by == "import" || fhir_import;
+        // A supplied code outside the cut is still evidence. Never replace it by guessing
+        // from the name when an unrelated alias triggers re-derivation.
         let keep_code = r
             .loinc
             .as_deref()
-            .filter(|l| received && tables::loinc_codes().contains_key(*l));
+            .filter(|l| received || !tables::loinc_codes().contains_key(*l));
         let keep_unit = if fhir_import {
             received_ucum(Some(&r.fhir), r.loinc.as_deref())
         } else {
@@ -722,6 +763,7 @@ async fn rederive_count(
                 provider: row.provider_name.as_deref(),
                 loinc: keep_code,
                 household_id: Some(row.household_id),
+                profile_id: Some(r.profile_id),
             },
         )
         .await?;
@@ -757,14 +799,16 @@ async fn rederive_count(
             unit_canonical: derived.unit_canonical,
             interpretation: derived.interpretation,
             derivation_version: version.clone(),
-            effective_at: r.effective_at.fixed_offset(),
+            effective_at: r
+                .effective_at_with_offset()
+                .unwrap_or_else(|| r.effective_at.fixed_offset()),
             document_id: r.document_id,
             candidate_row_id: r.candidate_row_id,
             report_key: r.report_key.clone(),
             sensitivity: r.sensitivity.clone(),
             fhir: if received { Some(r.fhir.clone()) } else { None },
         };
-        let committed = supersede_observation(
+        let committed = supersede_observation_with_precision(
             &mut *conn,
             r.id,
             &new,
@@ -772,6 +816,7 @@ async fn rederive_count(
             &r.accepted_by,
             &format!("rederive {version}"),
             r.reviewed_by,
+            r.precision(),
         )
         .await?;
         // a new version keeps the category and the sensitivity, so one fact covers both

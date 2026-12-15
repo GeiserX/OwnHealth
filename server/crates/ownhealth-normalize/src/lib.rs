@@ -58,6 +58,21 @@ pub fn derivation_version() -> String {
 /// es | en | de | fr
 pub type Locale = str;
 
+/// A fallback lets us display a reading, but cannot settle ambiguous separators.
+pub struct PrintedLanguage<'a> {
+    pub locale: &'a str,
+    pub known: bool,
+}
+
+/// Values and ranges copied from a report use its separators whenever its language is supported.
+pub fn printed_language<'a>(report: Option<&str>, fallback: &'a str) -> PrintedLanguage<'a> {
+    let known = tables::LANGS.into_iter().find(|&lang| Some(lang) == report);
+    PrintedLanguage {
+        locale: known.unwrap_or(fallback),
+        known: known.is_some(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedValue {
     pub printed: String,
@@ -154,8 +169,13 @@ pub struct ResolveQuery<'a> {
     pub provider: Option<&'a str>,
     /// Adds that household's own aliases.
     pub household_id: Option<Uuid>,
+    /// Adds the aliases saved for this profile only.
+    pub profile_id: Option<Uuid>,
     /// Negativo, trazas: picks the group's ordinal code.
     pub text_result: bool,
+    /// A name lookup (search, trend code), not a measured row: an alias saved for a unit or a
+    /// specimen still applies when the lookup states none.
+    pub lookup: bool,
 }
 
 /// One printed row to normalize (`normalize_row` keyword arguments).
@@ -168,6 +188,7 @@ pub struct RowIn<'a> {
     pub printed_range: Option<&'a str>,
     pub printed_flag: Option<&'a str>,
     pub effective_at: chrono::DateTime<chrono::FixedOffset>,
+    pub effective_precision: ownhealth_core::observations::EffectivePrecision,
     pub lang: &'a str,
     pub specimen: Option<&'a str>,
     pub provider: Option<&'a str>,
@@ -302,6 +323,15 @@ pub fn interpret(
     text::interpret(value, text_code, r, comparator)
 }
 
+/// The interpretation with the lab's printed critical flag: `HH` or `LL` only when the lab printed it
+/// and the range gives the same direction (`H` or `L`). Otherwise the interpretation stands.
+pub fn with_printed_critical(interp: Option<&'static str>, printed_flag: Option<&str>) -> Option<&'static str> {
+    match text::printed_flag_code(printed_flag) {
+        Some(flag @ ("HH" | "LL")) if interp == Some(&flag[..1]) => Some(flag),
+        _ => interp,
+    }
+}
+
 pub use text::{
     ParsedTitre, interpret_titre, is_meaningful_text, normalize_comparator, parse_manual_decimal, parse_manual_range,
     parse_titre,
@@ -325,17 +355,20 @@ pub async fn resolve_analyte(
         specimen: q.specimen,
         method: q.method,
         household_id: q.household_id,
+        profile_id: q.profile_id,
         text_result: q.text_result,
+        lookup: q.lookup,
     };
     let (cands, refused, folded) = resolve::resolve(conn, printed_name, &query).await?;
     if refused {
         return Ok(Resolution::unmapped(resolve::unmapped_group(&folded, q.provider), true));
     }
     let Some(best) = cands.first() else {
-        return Ok(Resolution::unmapped(
-            resolve::unmapped_group(&folded, q.provider),
-            false,
-        ));
+        let mut group = resolve::unmapped_group(&folded, q.provider);
+        if tables::groups().contains_key(&group) {
+            group.push_str(":unmapped");
+        }
+        return Ok(Resolution::unmapped(group, false));
     };
     let mut reasons = Vec::new();
     if best.partial {
@@ -496,6 +529,8 @@ pub struct DeriveIn<'a> {
     pub provider: Option<&'a str>,
     pub loinc: Option<&'a str>,
     pub household_id: Option<Uuid>,
+    /// The profile the row belongs to: its own aliases apply too.
+    pub profile_id: Option<Uuid>,
 }
 
 fn py_opt_decimal(d: Option<Decimal>) -> String {
@@ -525,7 +560,9 @@ async fn derive_measurement(
             method: x.method,
             provider: x.provider,
             household_id: x.household_id,
+            profile_id: x.profile_id,
             text_result,
+            lookup: false,
         },
     )
     .await?;
@@ -534,11 +571,29 @@ async fn derive_measurement(
     let code = given.and_then(|l| codes.get(l));
     let printed_ucum = non_empty(x.printed_unit).and_then(to_ucum);
     if let (Some(l), None) = (given, code) {
+        // A structured source can supply a valid code with no local mapping. A candidate
+        // group suggested by the name needs a separate identity check even in that case.
+        let check = if res.candidates.is_empty() {
+            "loinc"
+        } else {
+            "loinc_identity"
+        };
         checks.push(fail(
-            "loinc",
+            check,
             "loinc_unknown",
             format!("LOINC {l} is not in the shipped cut"),
         ));
+        // A code we cannot verify never pairs with the group the name suggests: the source said
+        // one thing and the name another, and nothing here tells which is right. The row stays
+        // unmapped, with the name's groups kept as candidates, until a person confirms one.
+        let candidates = std::mem::take(&mut res.candidates);
+        // A plain slug like "glucose" can itself be a trusted group. Keep unverified
+        // codes in separate series, even when their printed names are identical.
+        let name = resolve::unmapped_group(&tables::fold(x.printed_name), x.provider);
+        res = Resolution {
+            candidates,
+            ..Resolution::unmapped(format!("{name}:loinc:{l}"), false)
+        };
     } else if let Some(code) = code {
         // a structured import brought its own code: keep it, check it like any other
         let eff = resolve::effective_unit(&code.alias_group, printed_ucum.as_deref(), Some(code));
@@ -689,11 +744,7 @@ async fn derive_measurement(
         interp = None;
     }
     let flag = text::printed_flag_code(x.printed_flag);
-    if let Some(f @ ("HH" | "LL")) = flag
-        && interp == Some(&f[..1])
-    {
-        interp = Some(f); // critical only when the lab prints it
-    }
+    interp = with_printed_critical(interp, x.printed_flag); // critical only when the lab prints it
     if text::flag_disagrees(flag, interp) {
         checks.push(fail(
             "flag",

@@ -774,8 +774,8 @@ async fn a_pull_moved_to_another_profile_imports_again_for_its_own() -> R {
 
 #[tokio::test]
 async fn a_failed_summary_write_drops_nothing_without_a_transaction() -> R {
-    // a caller with no transaction of its own: the grouped resources are written to the ledger only
-    // after their summary item is
+    // a caller with no transaction of its own: the pull runs in one of its own, so a summary write that
+    // fails leaves no ledger row for the grouped resources
     let env = Env::new().await?;
     let mut c = env.db.pool.acquire().await?;
     let fam = family(&mut c).await?;

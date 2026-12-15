@@ -127,12 +127,14 @@ impl Audience {
         Audience::build(&perm.scopes, |d| perm.may_read_sensitive(d.scope()))
     }
 
-    /// An audience for a scope set already resolved for one caller (its effective scopes, emergency
-    /// access included), where read:sensitive covers every domain held. For code that is handed
-    /// only scopes; prefer [`Audience::of`], which applies [`Permission::may_read_sensitive`].
+    /// An audience for a bare scope set, where read:sensitive covers every domain held. It cannot
+    /// apply the same-source rule of [`Permission::may_read_sensitive`]: a caller whose
+    /// read:sensitive comes from an emergency grant on other domains would see sensitive facts of
+    /// every domain. Use it only for scopes that come from one source (one token's scopes, or
+    /// [`crate::access::all_scopes`] for an internal everyone-view) and for tests. A request
+    /// handler that has a [`Permission`] uses [`Audience::of`].
     pub fn of_scopes(scopes: &Scopes) -> Audience {
-        let both = scopes.contains("read:sensitive");
-        Audience::build(scopes, |_| both)
+        Audience::build(scopes, |d| crate::access::grants_sensitive(scopes, d.scope()))
     }
 
     fn build(scopes: &Scopes, sensitive: impl Fn(Domain) -> bool) -> Audience {
@@ -236,7 +238,9 @@ impl Audience {
     }
 }
 
-/// Items a [`Audience`] let through. Only an audience makes one.
+/// Items an [`Audience`] let through. Only an audience makes one. This guards against a list
+/// nobody filtered, not against a caller that lies about dependencies: an item whose `facts`
+/// closure returns an empty list depends on no fact and is always shown.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shown<T> {
     items: Vec<T>,
@@ -337,10 +341,31 @@ mod tests {
                 "read:genome",
             ],
         ];
+        let mut audiences: Vec<(String, Audience)> = readers.iter().map(|s| (format!("{s:?}"), audience(s))).collect();
+        // emergency access can grant read:sensitive for some held domains and not others
+        for (name, domains, sensitive) in [
+            (
+                "labs+records, sensitive records only",
+                vec![Domain::Labs, Domain::Records],
+                vec![Domain::Records],
+            ),
+            (
+                "labs+vitals, sensitive labs only",
+                vec![Domain::Labs, Domain::Vitals],
+                vec![Domain::Labs],
+            ),
+        ] {
+            audiences.push((
+                name.to_string(),
+                Audience {
+                    domains: domains.into_iter().collect(),
+                    sensitive: sensitive.into_iter().collect(),
+                },
+            ));
+        }
         let mut categories: Vec<&str> = observations::CATEGORIES.to_vec();
         categories.push("unknown-category");
-        for scopes in &readers {
-            let r = audience(scopes);
+        for (scopes, r) in &audiences {
             for cat in &categories {
                 for sensitive in [false, true] {
                     let sens: Vec<&str> = if sensitive { vec!["mental_health"] } else { vec![] };

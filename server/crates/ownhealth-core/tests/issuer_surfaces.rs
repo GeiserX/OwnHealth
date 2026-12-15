@@ -66,10 +66,12 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The file's code without its unit tests.
+/// The file's code without its unit tests, whatever attributes the test module carries.
 fn code(text: &str) -> &str {
-    match text.find("#[cfg(test)]\nmod tests") {
-        Some(i) => &text[..i],
+    #[allow(clippy::unwrap_used)]
+    let tests = Regex::new(r"#\[cfg\(test\)\]\n(?:#\[[^\n]*\]\n)*mod tests").unwrap();
+    match tests.find(text) {
+        Some(m) => &text[..m.start()],
         None => text,
     }
 }
@@ -294,6 +296,10 @@ fn the_scan_finds_every_kind_of_surface() {
     assert_eq!(found(r#"// json!({"lab": x})"#).len(), 0);
     assert_eq!(
         code("fn a() {}\n#[cfg(test)]\nmod tests {\n json!({\"lab\": x});\n}"),
+        "fn a() {}\n"
+    );
+    assert_eq!(
+        code("fn a() {}\n#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests {\n json!({\"lab\": x});\n}"),
         "fn a() {}\n"
     );
 }

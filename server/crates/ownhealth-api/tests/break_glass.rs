@@ -4434,3 +4434,48 @@ async fn a_timeline_records_emergency_use_only_for_the_events_it_returns() -> R 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn archive_intake_requires_records_on_the_guardians_own_grant() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary", "read:sensitive"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let profile = me_alex(&mut sam).await?;
+    assert_eq!(profile["break_glass"], true);
+    assert_eq!(profile["archive_intake"], false);
+
+    b.grant_sam("guardian", &["read:summary", "read:sensitive", "read:records"])
+        .await?;
+    assert_eq!(b.request(id).await?.0, "active");
+    assert_eq!(me_alex(&mut sam).await?["archive_intake"], true);
+    Ok(())
+}
+
+/// The get-route sweep reaches `/archive` with an ordinary lab PDF, which the route refuses for its
+/// missing archive flag whatever the grant. A real archive PDF opens for a reviewer's own grant and
+/// stays closed when only emergency access adds the scope its file needs: review never reads through
+/// break-glass.
+#[tokio::test]
+async fn archive_review_opens_with_the_reviewers_own_grant_and_not_with_emergency_access() -> R {
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    sqlx::query("update document set flags = flags || '{\"archive_source\":true}' where id = $1")
+        .bind(doc)
+        .execute(b.env.pool())
+        .await?;
+    let path = format!("/api/documents/{doc}/archive");
+    b.grant_sam("guardian", &["read:summary", "read:labs"]).await?;
+    let mut sam = b.sam().await?;
+    let own = sam.get(&path).await?;
+    assert_eq!(own.status, 200, "{:?}", own.json);
+    assert_eq!(own.json["rows"], json!([]));
+
+    b.grant_sam("guardian", &["read:summary"]).await?;
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let facts = sam.get(&format!("/api/documents/{doc}/facts")).await?;
+    assert_eq!(facts.status, 200, "{:?}", facts.json);
+    let emergency = sam.get(&path).await?;
+    assert_eq!(emergency.status, 404, "{:?}", emergency.json);
+    Ok(())
+}

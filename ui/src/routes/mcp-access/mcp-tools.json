@@ -1,0 +1,225 @@
+[
+  {
+    "name": "append_import_chunk",
+    "any": [
+      "read:records"
+    ],
+    "all": [
+      "write:propose"
+    ]
+  },
+  {
+    "name": "begin_import",
+    "any": [
+      "read:records"
+    ],
+    "all": [
+      "write:propose"
+    ]
+  },
+  {
+    "name": "cancel_import",
+    "any": [
+      "read:records"
+    ],
+    "all": [
+      "write:propose"
+    ]
+  },
+  {
+    "name": "check_drug",
+    "any": [
+      "read:genome",
+      "read:records",
+      "read:labs"
+    ],
+    "all": []
+  },
+  {
+    "name": "get_document_page",
+    "any": [
+      "write:propose"
+    ],
+    "all": [
+      "read:documents_text",
+      "write:propose"
+    ]
+  },
+  {
+    "name": "get_family_history",
+    "any": [
+      "read:records"
+    ],
+    "all": []
+  },
+  {
+    "name": "get_genome_findings",
+    "any": [
+      "read:genome"
+    ],
+    "all": []
+  },
+  {
+    "name": "get_health_status",
+    "any": [
+      "read:summary"
+    ],
+    "all": []
+  },
+  {
+    "name": "get_import_status",
+    "any": [
+      "read:records"
+    ],
+    "all": [
+      "write:propose"
+    ]
+  },
+  {
+    "name": "get_note",
+    "any": [
+      "read:records",
+      "read:summary"
+    ],
+    "all": []
+  },
+  {
+    "name": "get_source",
+    "any": [
+      "read:summary",
+      "read:labs",
+      "read:vitals",
+      "read:wearables",
+      "read:records",
+      "read:genome"
+    ],
+    "all": []
+  },
+  {
+    "name": "get_timeline",
+    "any": [
+      "read:labs",
+      "read:records"
+    ],
+    "all": []
+  },
+  {
+    "name": "get_trend",
+    "any": [
+      "read:labs",
+      "read:vitals",
+      "read:wearables"
+    ],
+    "all": []
+  },
+  {
+    "name": "get_wearables",
+    "any": [
+      "read:wearables"
+    ],
+    "all": []
+  },
+  {
+    "name": "list_care_directives",
+    "any": [
+      "read:records"
+    ],
+    "all": []
+  },
+  {
+    "name": "list_documents",
+    "any": [
+      "read:records",
+      "read:labs",
+      "read:wearables"
+    ],
+    "all": []
+  },
+  {
+    "name": "list_genome_comparisons",
+    "any": [
+      "read:genome"
+    ],
+    "all": []
+  },
+  {
+    "name": "list_notes",
+    "any": [
+      "read:records",
+      "read:summary"
+    ],
+    "all": []
+  },
+  {
+    "name": "list_pending_documents",
+    "any": [
+      "write:propose"
+    ],
+    "all": []
+  },
+  {
+    "name": "list_profiles",
+    "any": [
+      "read:summary"
+    ],
+    "all": []
+  },
+  {
+    "name": "list_records",
+    "any": [
+      "read:records",
+      "read:labs",
+      "read:vitals",
+      "read:wearables"
+    ],
+    "all": []
+  },
+  {
+    "name": "lookup_variant",
+    "any": [
+      "read:genome_raw"
+    ],
+    "all": [
+      "read:genome"
+    ]
+  },
+  {
+    "name": "propose",
+    "any": [
+      "write:propose"
+    ],
+    "all": []
+  },
+  {
+    "name": "propose_change",
+    "any": [
+      "read:summary",
+      "read:records",
+      "read:labs",
+      "read:vitals",
+      "read:wearables",
+      "read:genome"
+    ],
+    "all": [
+      "write:propose"
+    ]
+  },
+  {
+    "name": "search_observations",
+    "any": [
+      "read:labs",
+      "read:vitals",
+      "read:wearables"
+    ],
+    "all": []
+  },
+  {
+    "name": "submit_import",
+    "any": [
+      "read:records"
+    ],
+    "all": [
+      "write:propose"
+    ]
+  }
+]

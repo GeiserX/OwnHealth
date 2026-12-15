@@ -20,6 +20,8 @@ pub struct FindingsArgs {
     pub gene: Option<String>,
     pub min_evidence: String,
     pub as_of: NaiveDate,
+    /// The answer's exact cutoff: a dataset imported later the same day is not yet on file.
+    pub known_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +59,8 @@ pub struct ProposedRow {
     pub printed_value: String,
     pub printed_unit: Option<String>,
     pub printed_range: Option<String>,
+    /// The lab's printed flag beside the value (`H`, `L`, `*`), when the row has one.
+    pub printed_flag: Option<String>,
     pub effective_at: DateTime<FixedOffset>,
     pub lang: String,
 }
@@ -126,7 +130,7 @@ pub trait Services: Send + Sync {
         value: &'a str,
         unit: Option<&'a str>,
         near: Option<[f64; 4]>,
-    ) -> BoxFuture<'a, Result<Option<[f64; 4]>>>;
+    ) -> BoxFuture<'a, Result<Option<crate::grounding::Located>>>;
     /// The words of one page, in reading order.
     fn page_words<'a>(
         &'a self,
@@ -207,6 +211,7 @@ impl Services for Lanes {
                 gene: q.gene.as_deref(),
                 min_evidence: Some(q.min_evidence.as_str()),
                 as_of: Some(q.as_of),
+                known_at: q.known_at,
             };
             let mut found = ownhealth_genome::list_findings(&mut *conn, profile_id, gate, &lane_q).await?;
             ownhealth_genome::clinvar::attach_now(conn, profile_id, q.as_of, gate, &mut found).await?;
@@ -273,8 +278,9 @@ impl Services for Lanes {
                 printed_value: &row.printed_value,
                 printed_unit: row.printed_unit.as_deref(),
                 printed_range: row.printed_range.as_deref(),
-                printed_flag: None,
+                printed_flag: row.printed_flag.as_deref(),
                 effective_at: row.effective_at,
+                effective_precision: ownhealth_core::observations::EffectivePrecision::Date,
                 lang: &row.lang,
                 specimen: None,
                 provider: None,
@@ -296,10 +302,10 @@ impl Services for Lanes {
         value: &'a str,
         unit: Option<&'a str>,
         near: Option<[f64; 4]>,
-    ) -> BoxFuture<'a, Result<Option<[f64; 4]>>> {
+    ) -> BoxFuture<'a, Result<Option<crate::grounding::Located>>> {
         Box::pin(async move {
             let words = ownhealth_ingest_pdf::page_words(conn, blobs, document_id, page_no).await?;
-            Ok(crate::grounding::ground_row(&words, name, value, unit, near))
+            Ok(crate::grounding::locate_row(&words, name, value, unit, near))
         })
     }
 

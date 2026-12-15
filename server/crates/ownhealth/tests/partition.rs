@@ -1806,3 +1806,36 @@ async fn partitioning_does_not_inherit_new_table_default_grants() -> R {
     assert_eq!(outcome?, [false; 5], "a reporting role gained wearable access");
     Ok(())
 }
+
+/// A run, a preparation and a drop of pushed samples let go of the run lock before they return, so a
+/// run started right after one never finds it held. Closing the connection is not enough: the server
+/// ends that session, and drops its locks, a moment after the close returns.
+#[tokio::test]
+async fn the_run_lock_is_free_as_soon_as_a_run_returns() -> R {
+    let db = TestDb::new().await?;
+    let pool = &db.pool;
+    let mut probe = pool.acquire().await?;
+    let raised = Options {
+        threshold: u64::MAX,
+        ..opts(Utc::now())
+    };
+    let tomorrow = (Utc::now() + chrono::Duration::days(2)).date_naive();
+    for i in 0..60 {
+        let r = match i % 3 {
+            0 => partition::run(pool, &raised).await?,
+            1 => partition::prepare(pool, &raised).await?,
+            _ => partition::drop_pushed(pool, &raised, tomorrow).await?,
+        };
+        assert_ne!(state(&r), "busy", "call {i}: {r}");
+        let free: bool = sqlx::query_scalar("select pg_try_advisory_lock($1)")
+            .bind(0x6f68_7061_7274_i64)
+            .fetch_one(&mut *probe)
+            .await?;
+        assert!(free, "call {i}: the run lock was still held after the call returned");
+        sqlx::query("select pg_advisory_unlock($1)")
+            .bind(0x6f68_7061_7274_i64)
+            .execute(&mut *probe)
+            .await?;
+    }
+    Ok(())
+}

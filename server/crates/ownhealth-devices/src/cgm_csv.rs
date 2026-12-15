@@ -40,9 +40,11 @@
 //! importers apply to a time without an offset. A file read before keeps its zone. The zone used is a
 //! property of the file
 //! (`flags.cgm_csv.timezone`): an import again after a retraction or a move reads the file in that zone
-//! (by its current name when Postgres no longer knows the stored one), and the
-//! same file uploaded again in another zone has its own readings replaced, so one copy stays, at the
-//! new instants. On the night the clocks go back, the times of the repeated hour are ambiguous: those
+//! (by its current name when Postgres no longer knows the stored one), and the same file uploaded
+//! again from a browser in another zone keeps it too: uploading from another place never moves a
+//! reading. Only a file read before without any zone (as UTC) takes the zone of a later upload, and a
+//! person who asks to read the file again in a zone (`timezone_reread` in the job payload) has its own
+//! readings replaced, so one copy stays, at the new instants. On the night the clocks go back, the times of the repeated hour are ambiguous: those
 //! readings are counted (`ambiguous_time`), not guessed. A time in the hour the clocks skip in spring is
 //! not a local time (`nonexistent_time`). Two readings of one sensor at one instant keep the first
 //! (`repeated_time`).
@@ -90,7 +92,7 @@ use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 use ownhealth_ingest_structured::fhir::mark_imported;
 use ownhealth_ingest_structured::jobs::document_of_type;
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::cgm;
@@ -302,6 +304,10 @@ pub struct Parsed {
     pub unknown_columns: Vec<String>,
     /// Rows that are not glucose readings (insulin, food, notes, strip glucose, calibrations).
     pub other_rows: i64,
+    /// The order of day and month a LibreView file was read in, when nothing in the file says it and the
+    /// two orders give different dates (`04/07` is 4 July or 7 April): `Some(true)` day first,
+    /// `Some(false)` month first. None when the file decides it, or for Clarity's ISO times.
+    pub assumed_day_first: Option<bool>,
 }
 
 fn not_cgm(why: &str) -> Error {
@@ -601,9 +607,9 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
             return Err(too_many());
         }
     }
-    let times: Vec<Option<NaiveDateTime>> = match vendor {
-        Vendor::Clarity => pending.iter().map(|p| iso_time(&p.1)).collect(),
-        Vendor::LibreView => libre_times_with(&pending.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), &hints),
+    let (times, assumed_day_first): (Vec<Option<NaiveDateTime>>, Option<bool>) = match vendor {
+        Vendor::Clarity => (pending.iter().map(|p| iso_time(&p.1)).collect(), None),
+        Vendor::LibreView => libre_times_ordered(&pending.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), &hints),
     };
     let earliest = NaiveDate::from_ymd_opt(EARLIEST_YEAR, 1, 1).unwrap_or_default();
     let mut readings = Vec::with_capacity(pending.len());
@@ -644,6 +650,7 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
         skipped,
         unknown_columns: cols.unknown,
         other_rows,
+        assumed_day_first,
     })
 }
 
@@ -736,7 +743,10 @@ fn date_of(s: &Stamp, day_first: bool) -> Option<NaiveDate> {
 /// export read the wrong way round spans months), and on a tie a 12-hour clock means the US order. Only
 /// stamps that are a date in at least one order, from 2000 on (the earliest reading kept), count: one
 /// impossible date (`99/01`) or one dated 1999 decides nothing, and stays a bad time.
-fn day_first(stamps: &[Stamp]) -> bool {
+///
+/// Returns the order, and whether it was a guess: no number above 12 decides it, the spans tie, and at
+/// least one stamp is a different date in the other order (`05/05` is the same date either way).
+fn date_order(stamps: &[Stamp]) -> (bool, bool) {
     let dm: Vec<&Stamp> = stamps
         .iter()
         .filter(|s| {
@@ -744,10 +754,10 @@ fn day_first(stamps: &[Stamp]) -> bool {
         })
         .collect();
     if dm.iter().any(|s| s.a > 12) {
-        return true;
+        return (true, false);
     }
     if dm.iter().any(|s| s.b > 12) {
-        return false;
+        return (false, false);
     }
     let span = |df: bool| -> Option<i64> {
         let dates: Vec<NaiveDate> = dm.iter().map(|s| date_of(s, df)).collect::<Option<_>>()?;
@@ -756,10 +766,10 @@ fn day_first(stamps: &[Stamp]) -> bool {
         Some((*hi - *lo).num_days())
     };
     match (span(true), span(false)) {
-        (Some(d), Some(m)) if d != m => d < m,
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        _ => !dm.iter().any(|s| s.twelve_hour),
+        (Some(d), Some(m)) if d != m => (d < m, false),
+        (Some(_), None) => (true, false),
+        (None, Some(_)) => (false, false),
+        _ => (!dm.iter().any(|s| s.twelve_hour), dm.iter().any(|s| s.a != s.b)),
     }
 }
 
@@ -772,14 +782,21 @@ fn libre_times(raw: &[&str]) -> Vec<Option<NaiveDateTime>> {
 
 /// [`libre_times`], with the times of the file's other rows (`hints`, its Low and High rows) also
 /// deciding the order of day and month.
+#[cfg(test)]
 fn libre_times_with(raw: &[&str], hints: &[Stamp]) -> Vec<Option<NaiveDateTime>> {
+    libre_times_ordered(raw, hints).0
+}
+
+/// [`libre_times_with`], and the order of day and month when it was a guess ([`date_order`]).
+fn libre_times_ordered(raw: &[&str], hints: &[Stamp]) -> (Vec<Option<NaiveDateTime>>, Option<bool>) {
     let stamps: Vec<Option<Stamp>> = raw.iter().map(|s| stamp(s)).collect();
     let known: Vec<Stamp> = stamps.iter().flatten().chain(hints).copied().collect();
-    let df = day_first(&known);
-    stamps
+    let (df, guessed) = date_order(&known);
+    let times = stamps
         .iter()
         .map(|s| s.and_then(|s| Some(date_of(&s, df)?.and_time(s.time))))
-        .collect()
+        .collect();
+    (times, guessed.then_some(df))
 }
 
 /// A local time read in a zone.
@@ -865,9 +882,13 @@ pub async fn instants(conn: &mut PgConnection, zone: Option<&str>, locals: &[Nai
 /// The zone a run reads the file's times in.
 #[derive(Debug, Clone, Copy)]
 enum Read<'a> {
-    /// An upload, in this zone. A file read before in another zone has its own readings replaced; with
-    /// no zone at all, a file read before keeps its zone.
+    /// An upload, in this zone. A file read before keeps the zone it was read in, so the same file
+    /// uploaded from another place moves nothing; only a file read before without any zone (as UTC) is
+    /// read again in this one.
     Upload(Option<&'a str>),
+    /// A person asked to read the file again in this zone: a file read before in another zone has its
+    /// own readings replaced at the new instants.
+    Reread(&'a str),
     /// An import again of a stored document (a retraction elsewhere queued it): the zone the file was
     /// first read in, or this one for a file never read.
     Again(Option<&'a str>),
@@ -890,8 +911,8 @@ pub async fn known_zones(
 }
 
 /// Import an uploaded CGM export document into its profile, reading its local times in `zone`. Returns
-/// the summary and the details the import result shows (`cgm_csv`). The same file read before in
-/// another zone has its own readings replaced (`replaced`, `replaced_timezone`).
+/// the summary and the details the import result shows (`cgm_csv`). A repeat upload keeps the stored
+/// zone. A file first read without a zone can take the zone of a later upload.
 pub async fn import_cgm_csv(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -961,6 +982,8 @@ async fn delete_own(conn: &mut PgConnection, profile_id: Uuid, document_id: Uuid
     Ok(gone.len() as i64)
 }
 
+/// The import in a transaction of its own: a savepoint under the job's transaction, a transaction under
+/// a bare connection. Its locks hold until its writes are done either way.
 async fn import_in(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -969,37 +992,41 @@ async fn import_in(
     read: Read<'_>,
     queued_for: Option<Uuid>,
 ) -> Result<(ImportSummary, Value)> {
-    // Match assign's export-before-document order. Drop a stale key with its savepoint before
-    // trying another owner, since a replay can race moves in both directions.
-    let mut attempts = 0;
-    let (profile_id, sha, flags, status, doc_type) = loop {
-        let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
-            .bind(document_id)
-            .fetch_one(&mut *conn)
-            .await?;
-        let mut sp = conn.begin().await?;
-        if let Some(owner) = owner.filter(|owner| queued_for.is_none_or(|p| p == *owner)) {
-            ownhealth_core::access::lock_profile_for_share(&mut sp, owner).await?;
-            ownhealth_ingest_structured::retract::lock_exports(&mut sp, owner, "cgm_csv").await?;
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_locked(&mut tx, blobs, document_id, source_id, read, queued_for).await {
+        Ok(done) => {
+            tx.commit().await?;
+            Ok(done)
         }
-        let row: (Option<Uuid>, String, Value, String, Option<String>) = sqlx::query_as(
-            "select profile_id, encode(blob_sha256, 'hex'), flags, status, doc_type from document where id = $1 for no key update",
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_locked(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    source_id: Option<Uuid>,
+    read: Read<'_>,
+    queued_for: Option<Uuid>,
+) -> Result<(ImportSummary, Value)> {
+    // The owner, its export key and the row, then the peers this import may queue again, in the order
+    // a move or a retraction takes them; the plan reads the owner again under the locks and retries a
+    // move.
+    let (_, peers) = ownhealth_core::review_locks::lock_export_import(&mut *conn, document_id, "cgm_csv", queued_for)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
+    let (profile_id, sha, flags, status, doc_type): (Option<Uuid>, String, Value, String, Option<String>) =
+        sqlx::query_as(
+            "select profile_id, encode(blob_sha256, 'hex'), flags, status, doc_type from document where id = $1",
         )
         .bind(document_id)
-        .fetch_one(&mut *sp)
+        .fetch_one(&mut *conn)
         .await?;
-        if row.0 == owner {
-            sp.commit().await?;
-            break row;
-        }
-        sp.rollback().await?;
-        attempts += 1;
-        if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
-            return Err(Error::Lifecycle(format!(
-                "document {document_id} was reassigned repeatedly during CGM import"
-            )));
-        }
-    };
     if let Some(p) = queued_for
         && profile_id != Some(p)
     {
@@ -1035,7 +1062,11 @@ async fn import_in(
     let same = |z: &str| zone_link_target(z).unwrap_or(z).to_string();
     // `named` is the zone the result names: the file's own, when an upload sends another name of it
     let (zone, replace, named): (Option<String>, bool, Option<String>) = match (read, &before) {
-        (Read::Upload(Some(z)), Some(b)) => {
+        // read before in a zone: an ordinary upload keeps it
+        (Read::Upload(Some(_)), Some(Some(b))) => {
+            (stored_zone(&mut *conn, Some(b.as_str())).await?, false, Some(b.clone()))
+        }
+        (Read::Reread(z) | Read::Upload(Some(z)), Some(b)) => {
             let replace = b.as_deref().map(same) != Some(same(z));
             // read in the name Postgres knows now, whichever name the file was read under before
             (
@@ -1050,6 +1081,7 @@ async fn import_in(
             (stored_zone(&mut *conn, b.as_deref()).await?, false, b.clone())
         }
         (Read::Upload(z) | Read::Again(z), None) => (z.map(str::to_string), false, z.map(str::to_string)),
+        (Read::Reread(z), None) => (Some(z.to_string()), false, Some(z.to_string())),
     };
     // imported before (the same file uploaded again): read again, and every reading counts as stored
     let again = !replace && flags.get("import").is_some_and(Value::is_object);
@@ -1125,12 +1157,16 @@ async fn import_in(
         // the instants this file left may hold readings another export brings, which this file kept out
         // until now: the profile's other CGM exports are read again, each in its own zone, as after a
         // retraction
-        ownhealth_ingest_structured::retract::reimport_kind(&mut *conn, document_id, "libreview_csv", "cgm_csv")
-            .await?;
+        ownhealth_ingest_structured::retract::reimport_kind(
+            &mut *conn,
+            document_id,
+            "libreview_csv",
+            "cgm_csv",
+            &peers,
+        )
+        .await?;
     }
-    if w.duplicate() > 0 {
-        reasons.insert("duplicate", w.duplicate());
-    }
+    reasons.extend(w.left_out());
     let mut summary = ImportSummary::new(document_id.to_string());
     summary.accepted = w.new;
     summary.skipped = reasons.values().sum();
@@ -1152,6 +1188,11 @@ async fn import_in(
         "timezone": named,
         "again": again,
     });
+    // dates that read as two different days and nothing in the file to tell which: the order used is
+    // said, so the person can see it and check a date they know
+    if let Some(df) = parsed.assumed_day_first {
+        details["date_order_assumed"] = json!(if df { "day_first" } else { "month_first" });
+    }
     if replace {
         details["replaced"] = json!(replaced);
         details["replaced_timezone"] = json!(before.flatten());
@@ -1203,8 +1244,12 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
     let doc = document_of_type(&mut tx, &ctx.blobs, &job.payload, mime, &channel, WEARABLES_DOC_TYPE).await?;
     let server = std::env::var("OWNHEALTH_TIMEZONE").ok();
     let (server, browser) = known_zones(&mut tx, server.as_deref(), job.str("timezone")).await?;
+    let reread = job.payload.get("timezone_reread").and_then(Value::as_bool) == Some(true);
     let done = if stored {
         import_cgm_csv_again(&mut tx, &ctx.blobs, doc, source_id, server.as_deref(), profile).await
+    } else if let (true, Some(z)) = (reread, browser.as_deref()) {
+        // the person's explicit zone wins over the server's
+        import_in(&mut tx, &ctx.blobs, doc, source_id, Read::Reread(z), profile).await
     } else {
         let zone = zone_choice(server.as_deref(), browser.as_deref());
         import_in(&mut tx, &ctx.blobs, doc, source_id, Read::Upload(zone), profile).await

@@ -107,6 +107,9 @@ pub const UNCONVERTED: &[&str] = &[
     "GET /documents/{document_id}/pages/{page_no}/words",
     "GET /documents/{document_id}/pages/{page}",
     "POST /documents/{document_id}/retract",
+    "GET /documents/{id}/archive",
+    "POST /documents/{id}/archive",
+    "GET /documents/{id}/facts",
     "GET /genome/carrier-couple",
     "DELETE /grants",
     "PUT /grants",
@@ -190,6 +193,11 @@ pub const UNCONVERTED: &[&str] = &[
     "POST /profiles/{p}/directives/{directive_id}/correct",
     "POST /profiles/{p}/directives/{directive_id}/retract",
     "GET /profiles/{p}/documents",
+    "GET /profiles/{p}/dose-events",
+    "POST /profiles/{p}/dose-events",
+    "GET /profiles/{p}/dose-events/{log_id}",
+    "POST /profiles/{p}/dose-events/{log_id}/correct",
+    "POST /profiles/{p}/dose-events/{log_id}/retract",
     "GET /profiles/{p}/drug-check",
     "GET /profiles/{p}/due",
     "DELETE /profiles/{p}/due/{item_key}/decision",
@@ -231,8 +239,10 @@ pub const UNCONVERTED: &[&str] = &[
     "POST /profiles/{p}/notes",
     "GET /profiles/{p}/notes/{note_id}",
     "POST /profiles/{p}/notes/{note_id}/correct",
+    "GET /profiles/{p}/notes/{note_id}/history",
     "POST /profiles/{p}/notes/{note_id}/retract",
     "GET /profiles/{p}/observations",
+    "POST /profiles/{p}/observations/{obs_id}/retract",
     "GET /profiles/{p}/pedigree",
     "GET /profiles/{p}/prevention-answers",
     "PUT /profiles/{p}/prevention-answers",
@@ -277,18 +287,22 @@ pub const UNCONVERTED: &[&str] = &[
     "GET /wearables/setup",
     "mcp tool append_import_chunk",
     "mcp tool begin_import",
+    "mcp tool cancel_import",
     "mcp tool check_drug",
     "mcp tool get_document_page",
     "mcp tool get_family_history",
     "mcp tool get_genome_findings",
     "mcp tool get_health_status",
     "mcp tool get_import_status",
+    "mcp tool get_note",
     "mcp tool get_source",
     "mcp tool get_timeline",
     "mcp tool get_trend",
     "mcp tool get_wearables",
+    "mcp tool list_care_directives",
     "mcp tool list_documents",
     "mcp tool list_genome_comparisons",
+    "mcp tool list_notes",
     "mcp tool list_pending_documents",
     "mcp tool list_profiles",
     "mcp tool list_records",
@@ -371,7 +385,8 @@ mod tests {
     fn an_output_without_a_policy_fails() {
         let declared = [s("GET /a", NoProfileData)];
         assert!(audit_against(Transport::Http, ids(&["GET /a", "GET /b"]), &declared, &["GET /b"]).is_ok());
-        let err = audit_against(Transport::Http, ids(&["GET /a", "GET /c"]), &declared, &["GET /b"]).unwrap_err();
+        let err = audit_against(Transport::Http, ids(&["GET /a", "GET /c"]), &declared, &["GET /b"])
+            .expect_err("missing and obsolete routes must fail the audit");
         assert!(err.iter().any(|e| e.starts_with("GET /c: no declared")), "{err:?}");
         assert!(err.iter().any(|e| e.starts_with("GET /b: listed")), "{err:?}");
     }
@@ -379,7 +394,8 @@ mod tests {
     #[test]
     fn an_output_is_listed_once() {
         let declared = [s("GET /a", Audience)];
-        let err = audit_against(Transport::Http, ids(&["GET /a"]), &declared, &["GET /a"]).unwrap_err();
+        let err = audit_against(Transport::Http, ids(&["GET /a"]), &declared, &["GET /a"])
+            .expect_err("a route cannot be listed twice");
         assert!(err.iter().any(|e| e.contains("listed twice")), "{err:?}");
     }
 

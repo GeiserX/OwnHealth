@@ -113,6 +113,7 @@ async fn export_zip() -> R {
             cells: json!({"value": {"text": v}}),
             row_conf: conf,
             observation: obs(pid, v, "2026-09-14")?,
+            effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
             checks: vec![],
         })
     };
@@ -583,8 +584,13 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
     let blobs = BlobStore::new(dir.path())?;
     let mut tx = db.pool.begin().await?;
     let family = create_rivera_family(&mut tx, "Rivera (note quote export)").await?;
+    tx.commit().await?;
     let mut alex_quotes = Vec::new();
+    let mut alex_citations: Vec<(uuid::Uuid, String)> = Vec::new();
+    // One transaction per person, as their requests run: filing Sam's report after Alex's note locked
+    // Alex's document would be out of the lock order.
     for name in ["alex", "sam"] {
+        let mut tx = db.pool.begin().await?;
         let profile_id = family.profile(name);
         let user = family.user(name);
         let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), profile_id).await?;
@@ -617,30 +623,46 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
         });
         let mut input: NoteIn = serde_json::from_value(json!({
             "profile_id": profile_id, "kind": "note", "body": "Synthetic note",
-            "quotes": [{"src_id": citation, "page_no": 1, "quoted_text": "Synthetic excerpt"}]
+            "quotes": [{"src_id": citation, "page_no": 1, "quoted_text": "Synthetic excerpt"}],
+            "sources": [citation]
         }))?;
-        let original = add_note(&mut tx, &blobs, &perm, &input, &source, None, true).await?;
+        let original = add_note(
+            &mut tx,
+            &blobs,
+            &perm,
+            &ownhealth_core::testing::OpensEverySource,
+            &input,
+            &source,
+            None,
+            true,
+        )
+        .await?;
         if name == "alex" {
+            alex_citations.push((original.note.id, citation.clone()));
             alex_quotes.extend(original.quotes);
             input.quotes[0].quoted_text = "Corrected synthetic excerpt".into();
             let corrected = correct_note(
                 &mut tx,
                 &blobs,
                 &perm,
+                &ownhealth_core::testing::OpensEverySource,
                 original.note.id,
                 NoteCorrection {
                     input: &input,
                     sensitivity_override: None,
                     reason: "Corrected excerpt",
+                    keep_quotes: false,
+                    sources: None,
                 },
                 &source,
                 true,
             )
             .await?;
+            alex_citations.push((corrected.note.id, citation.clone()));
             alex_quotes.extend(corrected.quotes);
         }
+        tx.commit().await?;
     }
-    tx.commit().await?;
 
     let mut out = Cursor::new(Vec::new());
     let manifest = export_profile(
@@ -659,6 +681,25 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
         let row = rows.iter().find(|row| row["id"] == json!(quote.id)).expect("quote");
         assert_eq!(serde_json::from_value::<NoteQuote>(row.clone())?, quote);
     }
+    // Each version keeps its own citations; the other profile's are not in this export.
+    let cited = ndjson(&read(&mut zip, "ownhealth/note_source.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/note_source"], 2);
+    let mut cited: Vec<(String, String)> = cited
+        .iter()
+        .map(|row| {
+            (
+                row["note_id"].as_str().unwrap_or_default().to_owned(),
+                row["src_id"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let mut want: Vec<(String, String)> = alex_citations
+        .into_iter()
+        .map(|(note, src)| (note.to_string(), src))
+        .collect();
+    cited.sort();
+    want.sort();
+    assert_eq!(cited, want);
     Ok(())
 }
 
@@ -722,7 +763,17 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
             {"src_id": cits[2], "page_no": 1, "quoted_text": "Retracted excerpt"}
         ]
     }))?;
-    let note = add_note(&mut tx, &blobs, &perm, &input, &source, None, true).await?;
+    let note = add_note(
+        &mut tx,
+        &blobs,
+        &perm,
+        &ownhealth_core::testing::OpensEverySource,
+        &input,
+        &source,
+        None,
+        true,
+    )
+    .await?;
     let staying_quote = note.quotes[0].clone();
 
     sqlx::query("update document set profile_id = $1 where id = $2")
@@ -1106,6 +1157,7 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
             previous_fields: Map::new(),
             next_fields: None,
             required_documents: vec![doc],
+            replaces_note: None,
         };
         let item = ReviewItemIn {
             kind: MCP_CHANGE_KIND.into(),
@@ -1137,5 +1189,173 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
         !reviews.iter().any(|row| row.to_string().contains(&moving.to_string())),
         "a proposal leaked the moved document: {reviews:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_export_writes_doses_as_medication_administration_and_raw_rows() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (dose export)").await?;
+    let pid = family.profile("alex");
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(pid),
+        ..SrcIn::manual(Some(family.user("alex")))
+    });
+    let opts = WriteOptions::new("person", true);
+    let medicine = |strength: &str| {
+        RecordIn::from_json(
+            "medication",
+            json!({
+                "profile_id": pid, "kind": "medication", "name": "Synthetic ibuprofen", "strength": strength, "med_status": "active"
+            }),
+        )
+    };
+    let course = add_record(&mut tx, &medicine("400 mg")?, &src, RecordOptions::new("person"))
+        .await?
+        .id;
+    let taken = json!({"course_id": course, "dose_state": "taken", "occurred_at": "2026-03-02T08:20:00Z",
+                       "dose": "0.5", "unit": "tablet"});
+    let first = log::add(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        taken.as_object().expect("object"),
+        &[],
+        &src,
+        &opts,
+    )
+    .await?;
+    let fix = json!({"dose": 1});
+    log::correct(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        first.id,
+        fix.as_object().expect("object"),
+        None,
+        &src,
+        &opts,
+        "whole tablet",
+    )
+    .await?;
+    let skip = json!({"course_id": course, "dose_state": "skipped", "scheduled_at": "2026-03-02T20:00:00Z"});
+    let labels = ["mental_health".to_string()];
+    log::add(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        skip.as_object().expect("object"),
+        &labels,
+        &src,
+        &opts,
+    )
+    .await?;
+    supersede_record(
+        &mut tx,
+        course,
+        &medicine("600 mg")?,
+        &src,
+        "person",
+        "changed strength",
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    let manifest = export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    assert_eq!(manifest["counts"]["ownhealth/dose_event"], 3, "{manifest}");
+    let raw = ndjson(&read(&mut zip, "ownhealth/dose_event.ndjson")?)?;
+    assert_eq!(raw.len(), 3);
+    assert!(raw.iter().all(|r| r["course_id"] == json!(course)));
+    let fhir = ndjson(&read(&mut zip, "fhir/MedicationAdministration.ndjson")?)?;
+    assert_eq!(fhir.len(), 3, "every version, tagged with its lifecycle");
+    for resource in &fhir {
+        assert_eq!(
+            resource["supportingInformation"][0]["reference"],
+            format!("MedicationStatement/{course}")
+        );
+    }
+    let old = fhir
+        .iter()
+        .find(|r| r["meta"]["tag"][0]["code"] == "superseded")
+        .expect("original");
+    assert_eq!(old["dosage"]["dose"], json!({"value": 0.5, "unit": "tablet"}));
+    let current: Vec<&Value> = fhir
+        .iter()
+        .filter(|r| r["meta"]["tag"][0]["code"] == "current")
+        .collect();
+    assert_eq!(current.len(), 2);
+    let skipped = current.iter().find(|r| r["status"] == "not-done").expect("skip");
+    assert_eq!(skipped["meta"]["security"][0]["code"], "mental_health");
+    assert!(
+        skipped["subject"]["reference"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("Patient/")
+    );
+    let done = current.iter().find(|r| r["status"] == "completed").expect("dose");
+    assert_eq!(done["dosage"]["dose"]["value"], json!(1));
+    assert_eq!(done["effectiveDateTime"], "2026-03-02T08:20:00Z");
+    Ok(())
+}
+
+#[tokio::test]
+async fn exported_dose_references_the_issuer_course_id_and_inherits_live_labels() -> R {
+    use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let f = create_rivera_family(&mut tx, "Rivera (imported course)").await?;
+    let pid = f.profile("alex");
+    let src = SrcRef::New(SrcIn::manual(Some(f.user("alex"))));
+    let med = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid, "name":"Synthetic course",
+        "fhir":{"resourceType":"MedicationStatement","id":"issuer-course","status":"active"}}),
+    )?;
+    let course = add_record(&mut tx, &med, &src, RecordOptions::new("import")).await?.id;
+    let raw = json!({"course_id":course,"dose_state":"taken","occurred_at":"2026-03-02T08:00:00Z"});
+    log::add(
+        &mut tx,
+        kinds::DOSE_EVENT,
+        pid,
+        raw.as_object().expect("dose"),
+        &[],
+        &src,
+        &WriteOptions::new("person", true),
+    )
+    .await?;
+    let private = RecordIn::from_json(
+        "medication",
+        json!({"profile_id":pid,"name":"Synthetic course","sensitivity":["mental_health"]}),
+    )?;
+    supersede_record(&mut tx, course, &private, &src, "person", "label").await?;
+    tx.commit().await?;
+    let mut c = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let meds = ndjson(&read(&mut zip, "fhir/MedicationStatement.ndjson")?)?;
+    assert!(meds.iter().any(|m| m["id"] == "issuer-course"));
+    let doses = ndjson(&read(&mut zip, "fhir/MedicationAdministration.ndjson")?)?;
+    assert_eq!(
+        doses[0]["supportingInformation"][0]["reference"],
+        "MedicationStatement/issuer-course"
+    );
+    assert_eq!(log::fhir_labels(&doses[0]), ["mental_health"]);
+    let raw = ndjson(&read(&mut zip, "ownhealth/dose_event.ndjson")?)?;
+    assert_eq!(raw[0]["course_id"], json!(course));
+    assert_eq!(raw[0]["sensitivity"], json!(["mental_health"]));
     Ok(())
 }

@@ -18,7 +18,7 @@ use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source};
 use crate::gate::{self, Why, Withheld};
 use crate::v2_contract as v2;
 
-pub(super) use changes::DOMAINS;
+pub(super) use changes::{ADD_REQUIRED, DOMAINS, label_documents_for_approval};
 
 const CLINICAL_SCOPE: &str = "read:records";
 const OBSERVATION_SCOPES: &[&str] = &["read:labs", "read:vitals", "read:wearables"];
@@ -34,10 +34,16 @@ const KINDS: &[&str] = &[
     "supplement_plan",
 ];
 
+/// Every kind `list_records` reads: the clinical kinds, then the health log kinds.
+fn all_kinds() -> Vec<&'static str> {
+    KINDS.iter().copied().chain(super::health_log::kinds()).collect()
+}
+
 pub static SPEC: ToolSpec = ToolSpec {
     name: "list_records",
     title: "Clinical records",
-    description: "List or read clinical records, observations, appointments, and supplement plans with their revisions and source citations.",
+    description: "List or read clinical records, observations, appointments, supplement plans and health log records (doses taken or skipped) with their revisions and source citations. \
+Each record has the id and version that propose_change takes. For observations, query and loinc narrow the list.",
     input_schema,
     any_scope: &[CLINICAL_SCOPE, "read:labs", "read:vitals", "read:wearables"],
     all_scopes: &[],
@@ -49,13 +55,23 @@ fn input_schema() -> Value {
     let mut properties = v2::collection_properties();
     properties.extend([
         ("profile".into(), v2::id_schema()),
-        ("kind".into(), json!({"type": "string", "enum": KINDS})),
+        ("kind".into(), json!({"type": "string", "enum": all_kinds()})),
         ("id".into(), v2::id_schema()),
         ("from".into(), json!({"type": "string", "format": "date"})),
         ("to".into(), json!({"type": "string", "format": "date"})),
         (
             "lifecycle".into(),
             json!({"enum": ["current", "history", "all"], "default": "current"}),
+        ),
+        (
+            "query".into(),
+            json!({"type": "string", "minLength": 1, "maxLength": 200,
+                   "description": "kind observation only: keep rows whose printed name or analyte group contains this text (any case)."}),
+        ),
+        (
+            "loinc".into(),
+            json!({"type": "string", "pattern": v2::LOINC_PATTERN,
+                   "description": "kind observation only: keep rows with this LOINC code (13457-7 or LOINC:13457-7)."}),
         ),
     ]);
     json!({
@@ -71,7 +87,7 @@ pub fn data_schema() -> Value {
         "type": "object",
         "required": ["kind", "records"],
         "properties": {
-            "kind": {"enum": KINDS},
+            "kind": {"enum": all_kinds()},
             "records": {
                 "type": "array",
                 "items": {
@@ -85,6 +101,8 @@ pub fn data_schema() -> Value {
                         "recorded_at": {"type": "string"},
                         "fields": {"type": "object"},
                         "src": v2::src_schema(),
+                        "corroborating_sources": {"type": "array", "items": v2::src_schema()},
+                        "based_on": {"type": "array", "items": v2::src_schema()},
                     },
                     "additionalProperties": false,
                 },
@@ -336,9 +354,26 @@ struct Filter {
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
     after: Option<(String, String)>,
+    /// Observations only: the lowercased text of `query`.
+    query: Option<String>,
+    /// Observations only: the LOINC code as stored (`13457-7`).
+    loinc: Option<String>,
 }
 
 impl Filter {
+    /// The `query` and `loinc` filters of an observation. The query never matches the lab part of
+    /// an analyte group (`ldl_c@labnorte`), which a reader may not be allowed to see.
+    fn matches_observation(&self, row: &Observation) -> bool {
+        let group = row.alias_group.split('@').next().unwrap_or_default();
+        self.loinc
+            .as_deref()
+            .is_none_or(|code| row.loinc.as_deref().and_then(v2::loinc).as_deref() == Some(code))
+            && self
+                .query
+                .as_deref()
+                .is_none_or(|q| row.printed_name.to_lowercase().contains(q) || group.to_lowercase().contains(q))
+    }
+
     fn keeps(&self, id: &str, recorded: &str, current: bool, date: Option<NaiveDate>) -> bool {
         self.selects(id, current, date) && self.follows(id, recorded)
     }
@@ -501,7 +536,10 @@ async fn observation_views(
             let check_source = match hidden.get(&row.src_id) {
                 Some(Why::Foreign) => false,
                 Some(_) => true,
-                None => filter.keeps(&shown, &recorded, row.status == "current", Some(row.local_date())),
+                None => {
+                    filter.keeps(&shown, &recorded, row.status == "current", Some(row.local_date()))
+                        && filter.matches_observation(&row)
+                }
             };
             check_source.then_some((row, shown, recorded))
         })
@@ -541,6 +579,7 @@ async fn observation_views(
 #[derive(sqlx::FromRow)]
 struct LinkedNote {
     id: Uuid,
+    kind: String,
     attach_to: String,
     body: String,
     author_kind: String,
@@ -589,7 +628,7 @@ async fn add_links(
         .map(|row| &row.1)
         .collect();
     let mut notes = sqlx::query_as::<_, LinkedNote>(
-        "select id, attach_to, body, author_kind, src_id from note \
+        "select id, kind, attach_to, body, author_kind, src_id from note \
          where profile_id = $1 and attach_to = any($2) and src_id is not null and status = 'current' \
          and recorded_at <= $3 and ($4 or sensitivity = '{}') order by recorded_at desc, id",
     )
@@ -606,8 +645,10 @@ async fn add_links(
     for row in records {
         let Some(src) = row["src"].as_str() else { continue };
         let linked: Vec<_> = notes.iter().filter(|note| note.attach_to == src).collect();
+        // the note a note correction replaces (changes.rs `shown_note`): the newest journal note;
+        // notes of other kinds are listed in note_ids only
         if kind == "observation"
-            && let Some(note) = linked.first()
+            && let Some(note) = linked.iter().find(|note| note.kind == "journal")
         {
             let origin = match note.author_kind.as_str() {
                 "agent" => "agent_note",
@@ -615,6 +656,7 @@ async fn add_links(
                 _ => "fhir_note",
             };
             row["fields"]["note"] = untrusted(Some(&note.body), origin)?;
+            row["fields"]["note_id"] = json!(handle(secret, call.principal, "note", note.id));
         }
         let handles: Vec<_> = linked
             .into_iter()
@@ -627,10 +669,38 @@ async fn add_links(
     Ok(())
 }
 
+pub(super) async fn add_corroborating<T>(
+    call: &mut Call<'_>,
+    perm: &Permission,
+    records: &mut [Value],
+    backing: &HashMap<String, (Uuid, T)>,
+) -> ToolResult<()> {
+    let id_for = |row: &Value| backing.get(row["id"].as_str()?).map(|(id, _)| *id);
+    let ids: Vec<_> = records.iter().filter_map(id_for).collect();
+    let sources = ownhealth_core::archive::visible_corroborations(call.conn, perm, &ids, call.as_of.at_utc()).await?;
+    for row in records {
+        if let Some(sources) = id_for(row).and_then(|id| sources.get(&id)) {
+            row["corroborating_sources"] = json!(sources);
+        }
+    }
+    Ok(())
+}
+
 pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
+    for key in ["query", "loinc"] {
+        if call.arg_str("kind") != Some("observation") && call.args.contains_key(key) {
+            return Err(v2::bad_input_at(key, "is a filter of kind observation only", None).into());
+        }
+    }
+    if let Some(spec) = call.arg_str("kind").and_then(ownhealth_core::health_log::kind) {
+        if !call.perm()?.has(CLINICAL_SCOPE) {
+            return Err(v2::scope_missing().into());
+        }
+        return super::health_log::list(call, spec).await;
+    }
     match call.arg_str("kind") {
         Some("appointment" | "supplement_plan") if !call.perm()?.has(CLINICAL_SCOPE) => {
-            return Err(v2::scope_missing().into());
+            return Err(v2::scope_missing_on(call.perm()?, &[CLINICAL_SCOPE]).into());
         }
         Some("appointment") => return super::care_plans::list_appointments(call).await,
         Some("supplement_plan") => return super::care_plans::list_supplement_plans(call).await,
@@ -657,22 +727,28 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
         .copied()
         .find(|kind| Some(*kind) == call.arg_str("kind"))
         .ok_or_else(v2::bad_input)?;
+    let loinc = match call.arg_str("loinc") {
+        Some(code) => Some(v2::loinc(code).ok_or_else(|| v2::bad_input_at("loinc", "is not a LOINC code", None))?),
+        None => None,
+    };
     let filter = Filter {
         wanted: call.arg_str("id").map(str::to_owned),
         lifecycle: call.arg_str("lifecycle").unwrap_or("current").to_owned(),
         from,
         to,
         after,
+        query: call.arg_str("query").map(|q| q.trim().to_lowercase()),
+        loinc,
     };
     let mut withheld = Withheld::default();
     let views = if kind == "observation" {
         if !observation_access(&perm) {
-            return Err(v2::scope_missing().into());
+            return Err(v2::scope_missing_for(OBSERVATION_SCOPES, OBSERVATION_SCOPES, true).into());
         }
         observation_views(call, &perm, &filter, &mut withheld).await?
     } else {
         if !perm.has(CLINICAL_SCOPE) {
-            return Err(v2::scope_missing().into());
+            return Err(v2::scope_missing_on(&perm, &[CLINICAL_SCOPE]).into());
         }
         clinical_views(call, kind, &perm, &filter, &mut withheld).await?
     };
@@ -697,6 +773,7 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
     let more = records.len() > limit;
     records.truncate(limit);
     add_links(call, &perm, kind, &mut records, &backing).await?;
+    add_corroborating(call, &perm, &mut records, &backing).await?;
     let audit = records
         .iter()
         .filter_map(|row| {
