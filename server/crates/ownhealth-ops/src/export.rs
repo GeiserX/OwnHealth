@@ -644,15 +644,14 @@ pub async fn export_profile_for<W: Write + Seek>(
                     tags.push(json!({"system": MEMBER_ID, "code": id}));
                 }
             }
+            let mut cite_ref = None;
             if let Some(s) = src_id.filter(|s| !s.is_empty()) {
                 meta.insert("source".into(), json!(format!("urn:ownhealth:src:{s}")));
                 let rid = match &res["id"] {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                let reference = format!("{rtype}/{rid}");
-                by_fact.insert((table.clone(), id.clone()), reference.clone());
-                cites.entry(s).or_default().push(reference);
+                cite_ref = Some((s, format!("{rtype}/{rid}")));
             }
             res.insert("meta".into(), Value::Object(meta));
             if !res.contains_key("subject") && !res.contains_key("patient") {
@@ -664,6 +663,10 @@ pub async fn export_profile_for<W: Write + Seek>(
                 res.insert(field.into(), patient_ref.clone());
             }
             if w.line(&format!("fhir/{rtype}.ndjson"), &Value::Object(res))? {
+                if let Some((s, reference)) = cite_ref {
+                    by_fact.insert((table.clone(), id.clone()), reference.clone());
+                    cites.entry(s).or_default().push(reference);
+                }
                 bump(&mut counts, &rtype, 1);
             }
         }
@@ -813,13 +816,17 @@ pub async fn export_profile_for<W: Write + Seek>(
     .fetch_all(&mut *conn)
     .await?;
     if !observation_links.is_empty() {
-        bump(
-            &mut counts,
-            "ownhealth/observation_link",
-            observation_links.len() as u64,
-        );
+        let mut written = 0u64;
         for link in observation_links {
-            w.line("ownhealth/observation_link.ndjson", &link)?;
+            if names_unexported(&link, &exported_docs) {
+                continue;
+            }
+            if w.line("ownhealth/observation_link.ndjson", &link)? {
+                written += 1;
+            }
+        }
+        if written > 0 {
+            bump(&mut counts, "ownhealth/observation_link", written);
         }
     }
     // provenance: one per src id of the profile

@@ -1527,3 +1527,110 @@ async fn a_withheld_daily_csv_leaves_no_provenance() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn cr7_observation_link_skips_unexported_documents_and_counts_written_only() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document};
+    use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (obs link export)").await?;
+    let pid = family.profile("alex");
+    let hh = family.household_id;
+
+    let visible_bytes = b"visible lab pdf";
+    let visible_sha = blobs.put_bytes(BlobOwner::Profile(pid), visible_bytes)?;
+    let visible_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("lab.pdf"),
+            doc_type: Some("lab_report"),
+            ..NewDocument::upload(
+                hh,
+                Some(pid),
+                &visible_sha,
+                "application/pdf",
+                visible_bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+
+    let cycle_bytes = b"date,flow\n2026-08-01,light\n";
+    let cycle_sha = blobs.put_bytes(BlobOwner::Profile(pid), cycle_bytes)?;
+    let cycle_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cycle.csv"),
+            doc_type: Some(CYCLE_DOC_TYPE),
+            ..NewDocument::upload(hh, Some(pid), &cycle_sha, "text/csv", cycle_bytes.len() as i64)
+        },
+    )
+    .await?;
+
+    let vis_src = ensure_src(
+        &mut tx,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            document_id: Some(visible_doc.id),
+            ..SrcIn::manual(Some(family.user("alex")))
+        }),
+        Some(pid),
+    )
+    .await?;
+    let hid_src = ensure_src(
+        &mut tx,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            document_id: Some(cycle_doc.id),
+            ..SrcIn::manual(Some(family.user("alex")))
+        }),
+        Some(pid),
+    )
+    .await?;
+    let obs_id: Uuid = sqlx::query_scalar(
+        "insert into observation (profile_id, category, printed_name, printed_value, alias_group, \
+         derivation_version, effective_at, src_id, source_kind, accepted_by, fhir) \
+         values ($1, 'laboratory', 'LDL', '100', 'ldl', 'test', now(), $2, 'clinical', 'person', '{}'::jsonb) \
+         returning id",
+    )
+    .bind(pid)
+    .bind(&vis_src)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into observation_link (observation_id, src_id, document_id) \
+         values ($1, $2, $3), ($1, $4, $5)",
+    )
+    .bind(obs_id)
+    .bind(&vis_src)
+    .bind(visible_doc.id)
+    .bind(&hid_src)
+    .bind(cycle_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // Without cycle reach, cycle_doc is not exported: the link referencing it must be omitted
+    // and not counted in manifest["counts"]["ownhealth/observation_link"].
+    let mut conn = db.pool.acquire().await?;
+    let mut out = Cursor::new(Vec::new());
+    let reach = ExportReach {
+        cycle: false,
+        cycle_cgm: false,
+        wearables: (true, true),
+    };
+    let manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
+    assert_eq!(manifest["counts"]["ownhealth/observation_link"], 1, "{manifest}");
+    let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let links = ndjson(&read(&mut z, "ownhealth/observation_link.ndjson")?)?;
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0]["document_id"], json!(visible_doc.id));
+    assert!(!links[0].to_string().contains(&cycle_doc.id.to_string()));
+    Ok(())
+}

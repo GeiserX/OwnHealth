@@ -427,7 +427,7 @@ async fn insert_interval(
         "insert into cycle_interval (profile_id, start_on, end_on, start_precision, end_precision, \
          classification, src_id, accepted_by, supersedes, sensitivity, recorded_at) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-         coalesce((select p.superseded_at from cycle_interval p where p.id = $9), now())) returning {INTERVAL_COLS}"
+         coalesce((select p.superseded_at from cycle_interval p where p.id = $9), clock_timestamp())) returning {INTERVAL_COLS}"
     );
     sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile_id)
@@ -518,6 +518,7 @@ pub async fn correct_interval(
 pub async fn retract_interval(conn: &mut PgConnection, perm: &Permission, id: Uuid, reason: &str) -> Result<()> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm)?;
+    lock_profile_periods(&mut *conn, perm.profile.id).await?;
     let old = lock_interval(&mut *conn, perm, id).await?;
     if old.status != "current" {
         return Err(Error::Lifecycle(format!(
@@ -569,7 +570,8 @@ pub async fn link_source(
     }
     let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     sqlx::query(
-        "insert into cycle_source_link (profile_id, entry_id, interval_id, src_id) values ($1, $2, $3, $4) \
+        "insert into cycle_source_link (profile_id, entry_id, interval_id, src_id, linked_at) \
+         values ($1, $2, $3, $4, clock_timestamp()) \
          on conflict do nothing",
     )
     .bind(perm.profile.id)
@@ -800,6 +802,63 @@ pub fn period_cycle_reaches(start_on: NaiveDate, next_start_on: NaiveDate, from:
     start_on <= to && next_start_on > from
 }
 
+/// Build a [`CycleHistory`] from already-authorized current entries, current periods, and their
+/// corroborating links. Periods starting after `as_of` are excluded before deriving `period_cycles`
+/// and before collecting `intervals`, matching how `derive_cycles` caps daily entries at `as_of`.
+pub fn build_cycle_history(
+    from: NaiveDate,
+    to: NaiveDate,
+    as_of: NaiveDate,
+    all_entries: Vec<CycleEntryRow>,
+    all_intervals: Vec<CycleIntervalRow>,
+    links: Corroboration,
+) -> CycleHistory {
+    let visible_until = to.min(as_of);
+    let reaches = |start: NaiveDate, end: Option<NaiveDate>| start <= to && end.unwrap_or(as_of) >= from;
+    let logged_cycles = derive_cycles(&all_entries, as_of)
+        .into_iter()
+        .filter(|c| reaches(c.start_date, c.end_date))
+        .collect();
+    let intervals_as_of: Vec<CycleIntervalRow> = all_intervals.into_iter().filter(|i| i.start_on <= as_of).collect();
+    let period_cycles = derive_period_cycles(&intervals_as_of)
+        .into_iter()
+        .filter(|c| period_cycle_reaches(c.start_on, c.next_start_on, from, to))
+        .collect();
+    let entries: Vec<CycleEntryRow> = all_entries
+        .into_iter()
+        .filter(|e| e.entry_date >= from && e.entry_date <= to)
+        .collect();
+    let intervals: Vec<CycleIntervalRow> = intervals_as_of
+        .into_iter()
+        .filter(|i| i.start_on <= to && i.last_known_day() >= from)
+        .collect();
+    let coverage = day_coverage(from, visible_until, &entries, &intervals);
+    let entry_ids: HashSet<Uuid> = entries.iter().map(|e| e.id).collect();
+    let interval_ids: HashSet<Uuid> = intervals.iter().map(|i| i.id).collect();
+    CycleHistory {
+        from,
+        to,
+        as_of,
+        entries,
+        intervals,
+        logged_cycles,
+        period_cycles,
+        coverage,
+        corroboration: CorroborationOut {
+            entries: links
+                .entries
+                .into_iter()
+                .filter(|(id, _)| entry_ids.contains(id))
+                .collect(),
+            intervals: links
+                .intervals
+                .into_iter()
+                .filter(|(id, _)| interval_ids.contains(id))
+                .collect(),
+        },
+    }
+}
+
 pub async fn cycle_history(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -811,42 +870,18 @@ pub async fn cycle_history(
     require_sensitive_read(perm)?;
     let all_entries = list_cycle_entries(&mut *conn, perm, &CycleListFilter::default()).await?;
     let all_intervals = list_intervals(&mut *conn, perm, &CycleListFilter::default()).await?;
-    let visible_until = to.min(as_of);
-    let reaches = |start: NaiveDate, end: Option<NaiveDate>| start <= to && end.unwrap_or(as_of) >= from;
-    let logged_cycles = derive_cycles(&all_entries, as_of)
-        .into_iter()
-        .filter(|c| reaches(c.start_date, c.end_date))
-        .collect();
-    let period_cycles = derive_period_cycles(&all_intervals)
-        .into_iter()
-        .filter(|c| period_cycle_reaches(c.start_on, c.next_start_on, from, to))
-        .collect();
-    let entries: Vec<CycleEntryRow> = all_entries
-        .into_iter()
+    let entry_ids: Vec<Uuid> = all_entries
+        .iter()
         .filter(|e| e.entry_date >= from && e.entry_date <= to)
+        .map(|e| e.id)
         .collect();
-    let intervals: Vec<CycleIntervalRow> = all_intervals
-        .into_iter()
-        .filter(|i| i.start_on <= to && i.last_known_day() >= from)
+    let interval_ids: Vec<Uuid> = all_intervals
+        .iter()
+        .filter(|i| i.start_on <= as_of && i.start_on <= to && i.last_known_day() >= from)
+        .map(|i| i.id)
         .collect();
-    let coverage = day_coverage(from, visible_until, &entries, &intervals);
-    let entry_ids: Vec<Uuid> = entries.iter().map(|e| e.id).collect();
-    let interval_ids: Vec<Uuid> = intervals.iter().map(|i| i.id).collect();
     let links = corroborating_sources(&mut *conn, perm.profile.id, &entry_ids, &interval_ids).await?;
-    Ok(CycleHistory {
-        from,
-        to,
-        as_of,
-        entries,
-        intervals,
-        logged_cycles,
-        period_cycles,
-        coverage,
-        corroboration: CorroborationOut {
-            entries: links.entries.into_iter().collect(),
-            intervals: links.intervals.into_iter().collect(),
-        },
-    })
+    Ok(build_cycle_history(from, to, as_of, all_entries, all_intervals, links))
 }
 
 #[cfg(test)]

@@ -859,7 +859,11 @@ impl Origins {
     fn already_from(&self, id: Uuid, sha256: &str, item: Option<&str>, record: ItemRecord) -> bool {
         record == ItemRecord::Current(id)
             || self.files.get(&id).is_some_and(|f| f.contains(sha256))
-            || item.is_some_and(|item| self.items.get(&id).is_some_and(|i| i.contains(&item_ref(item))))
+            || item.is_some_and(|item| {
+                self.items
+                    .get(&id)
+                    .is_some_and(|i| i.contains(&item_ref(&canonical_item_key(item))))
+            })
     }
 
     /// A native version takes precedence over a tracker item with the same text.
@@ -869,7 +873,7 @@ impl Origins {
         {
             return *record;
         }
-        match self.by_item.get(&(kind, item.to_string())).map(Vec::as_slice) {
+        match self.by_item.get(&(kind, canonical_item_key(item))).map(Vec::as_slice) {
             Some([one]) => ItemRecord::Current(*one),
             _ => ItemRecord::Unknown,
         }
@@ -882,6 +886,15 @@ impl Origins {
             Some([one]) => ItemRecord::Current(*one),
             _ => ItemRecord::Unknown,
         }
+    }
+}
+
+/// Canonical key for a CSV `item_id`: recognized UUIDs fold to their canonical lowercase spelling,
+/// while opaque tracker IDs preserve exact-string matching.
+fn canonical_item_key(item: &str) -> String {
+    match item.parse::<Uuid>() {
+        Ok(id) => id.to_string(),
+        Err(_) => item.to_string(),
     }
 }
 
@@ -943,12 +956,15 @@ async fn origins(conn: &mut PgConnection, profile_id: Uuid) -> Result<Origins> {
             }
             if let Some(r) = import_ref {
                 if let Some(item) = r.strip_prefix("item:") {
-                    let ids = out.by_item.entry((kind, item.to_string())).or_default();
+                    let key = canonical_item_key(item);
+                    let ids = out.by_item.entry((kind, key.clone())).or_default();
                     if !ids.contains(&root) {
                         ids.push(root);
                     }
+                    out.items.entry(root).or_default().insert(item_ref(&key));
+                } else {
+                    out.items.entry(root).or_default().insert(r);
                 }
-                out.items.entry(root).or_default().insert(r);
             }
         }
     }
@@ -1002,14 +1018,15 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
     // One item, one record of each kind: two rows that name the same item would both land as new
     // records, and the item would no longer say which record it is.
     let mut item_clashes: BTreeMap<usize, Lines> = BTreeMap::new();
-    let mut first_by_item: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut first_by_item: HashMap<(&str, String), usize> = HashMap::new();
     for row in parsed.rows.iter().filter(|r| r.values.is_some()) {
         let Some(item) = row.item_id.as_deref() else { continue };
-        if let Some(other) = first_by_item.get(&(row.record, item)) {
+        let key = (row.record, canonical_item_key(item));
+        if let Some(other) = first_by_item.get(&key) {
             item_clashes.entry(row.line).or_default().push(*other);
             item_clashes.entry(*other).or_default().push(row.line);
         } else {
-            first_by_item.insert((row.record, item), row.line);
+            first_by_item.insert(key, row.line);
         }
     }
     for row in &parsed.rows {
@@ -1091,6 +1108,7 @@ pub async fn plan_import(conn: &mut PgConnection, perm: &Permission, parsed: &Pa
                 };
                 match (by_item, by_date.get(&day.date).copied()) {
                     (Some(item), Some(other)) if other.id != item.id => {
+                        compared.push(other.id);
                         problems.push(problem(
                             "item_date_taken",
                             Some("date"),
@@ -1323,16 +1341,22 @@ pub struct ImportSource<'a> {
     pub reason: &'a str,
 }
 
-fn row_src(perm: &Permission, source: &ImportSource<'_>, row: &PlannedRow) -> SrcRef {
-    let import_ref = row
-        .item_id
+fn row_import_ref(row: &PlannedRow) -> String {
+    row.item_id
         .as_deref()
-        .map_or_else(|| format!("line:{}", row.line), item_ref);
+        .map_or_else(|| format!("line:{}", row.line), item_ref)
+}
+
+fn row_label(row: &PlannedRow) -> String {
+    format!("{SRC_LABEL_PREFIX} #{}", row.line)
+}
+
+fn row_src(perm: &Permission, source: &ImportSource<'_>, row: &PlannedRow) -> SrcRef {
     SrcRef::New(SrcIn {
         profile_id: Some(perm.profile.id),
         document_id: Some(source.document_id),
-        import_ref: Some(import_ref),
-        label: Some(format!("{SRC_LABEL_PREFIX} #{}", row.line)),
+        import_ref: Some(row_import_ref(row)),
+        label: Some(row_label(row)),
         ..SrcIn::manual(source.user_id)
     })
 }
@@ -1411,11 +1435,29 @@ pub async fn commit_import(
                 let id = row
                     .existing_id
                     .ok_or_else(|| Error::Invalid("A linked row lost its record.".into()))?;
-                let record = match v {
-                    RowValues::Day(_) => CycleRecord::Entry(id),
-                    RowValues::Period(_) => CycleRecord::Interval(id),
+                let (record, col) = match v {
+                    RowValues::Day(_) => (CycleRecord::Entry(id), "entry_id"),
+                    RowValues::Period(_) => (CycleRecord::Interval(id), "interval_id"),
                 };
-                link_source(&mut *conn, perm, record, &row_src(perm, source, row)).await?;
+                // Restoring a retracted document makes its earlier link live again: reuse that
+                // source and link rather than creating a duplicate for the same file and CSV row.
+                let existing_src: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "select l.src_id from cycle_source_link l join src s on s.id = l.src_id \
+                     where l.profile_id = $1 and l.{col} = $2 and s.document_id = $3 \
+                       and s.import_ref = $4 \
+                     order by l.linked_at, l.id limit 1"
+                )))
+                .bind(perm.profile.id)
+                .bind(id)
+                .bind(source.document_id)
+                .bind(row_import_ref(row))
+                .fetch_optional(&mut *conn)
+                .await?;
+                let src = match existing_src {
+                    Some(src_id) => SrcRef::Id(src_id),
+                    None => row_src(perm, source, row),
+                };
+                link_source(&mut *conn, perm, record, &src).await?;
                 out.linked += 1;
             }
             (Action::Conflict, Some(v)) => match resolutions.get(&row.line) {

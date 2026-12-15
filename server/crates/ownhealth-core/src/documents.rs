@@ -1569,13 +1569,12 @@ pub fn scope_for(doc_type: Option<&str>, cgm: bool) -> &'static str {
         .map_or("read:records", |(scope, _)| *scope)
 }
 
-/// A document of `scope` does not show that it exists to `perm`: a cycle CSV original without the
-/// cycle read key. Every documents route and tool asks this before anything else it could answer
-/// differently (a role, a scope, a page rule, a destination), so a hidden document answers as a
-/// missing one does.
+/// A document of `scope` does not show that it exists to `perm`: a cycle CSV original (or a
+/// cycle+CGM original) without its required scope. Every documents route and tool asks this before
+/// anything else it could answer differently (a role, a scope, a page rule, a destination), so a
+/// hidden document answers as a missing one does.
 pub fn hides_existence(scope: &str, perm: &crate::access::Permission) -> bool {
-    (scope == crate::access::CYCLE_DATA || scope == crate::access::CYCLE_CGM_DATA)
-        && !perm.has(crate::access::CYCLE_DATA)
+    (scope == crate::access::CYCLE_DATA || scope == crate::access::CYCLE_CGM_DATA) && !perm.has(scope)
 }
 
 /// The same scope classification as [`scope_for`], over the document alias `d`.
