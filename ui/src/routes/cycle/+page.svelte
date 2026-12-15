@@ -84,6 +84,7 @@
 			editorsFor = slug;
 			entryEditor = null;
 			periodEditor = null;
+			staleNote = false;
 		}
 	});
 

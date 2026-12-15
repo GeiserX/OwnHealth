@@ -314,8 +314,30 @@ test('a recovery waits for the load the page shows, not one a newer load replace
 	assert.ok(key && g.holds(key), 'it ends on the load the page shows, whose outcome (here a failure) decides');
 });
 
+test('a recovery follows a replacement load without waiting for an obsolete request to settle', async () => {
+	const { g } = guard();
+	const hung = deferred();
+	const replacement = deferred();
+	g.run(() => hung.promise);
+	const waiting = g.settled();
+	let settled = false;
+	void waiting.then(() => (settled = true));
+	// A newer load replaces the hung request; recovery switches to it without waiting for hung.
+	g.run(() => replacement.promise);
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(settled, false, 'still waiting while replacement is pending');
+	replacement.resolve();
+	const key = await waiting;
+	assert.ok(key && g.holds(key), 'resolved on the replacement while the obsolete request is still pending');
+});
+
 test('the page keys its stale notice, its month loads and its imports with the guard', () => {
 	const page = cycleSource('+page.svelte');
+	assert.match(
+		page,
+		/if \(slug !== editorsFor\) \{[\s\S]*?staleNote = false;/,
+		'switching profiles clears any stale notice from the previous profile'
+	);
 	assert.doesNotMatch(page, /let recoveries/, 'no second counter beside the guard');
 	assert.match(page, /onstale=\{\(\) => staleEntry\(ed\.id, ed\.key\)\}/, 'a refusal names the view its editor opened on');
 	assert.match(page, /key: days\.begin\(\)/, 'the day editor takes the view it opens on');

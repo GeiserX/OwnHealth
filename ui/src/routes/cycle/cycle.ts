@@ -270,6 +270,7 @@ export type ViewKey<V extends View = View> = { view: V; seq: number };
 export class ViewGuard<V extends View> {
 	#seq = 0;
 	#last: { key: ViewKey<V>; done: Promise<unknown> } | null = null;
+	#waiters = new Set<() => void>();
 	readonly #view: () => V;
 
 	constructor(view: () => V) {
@@ -296,18 +297,30 @@ export class ViewGuard<V extends View> {
 		const key = this.begin();
 		const done = action(key);
 		this.#last = { key, done };
+		for (const wake of this.#waiters) wake();
+		this.#waiters.clear();
 		return done;
 	}
 
 	/**
-	 * The key of the line's latest `run` once it has settled, waiting in turn for any action that
-	 * began meanwhile; null when nothing ran. Its outcome is the one the page shows now.
+	 * The key of the line's latest `run` once it has settled, immediately following any newer `run`
+	 * without waiting for an obsolete request to settle, and continuing to wait while the latest
+	 * replacement is still pending; null when nothing ran. Its outcome is the one the page shows now.
 	 */
 	async settled(): Promise<ViewKey<V> | null> {
 		for (;;) {
 			const last = this.#last;
 			if (!last) return null;
-			await last.done.catch(() => undefined);
+			let wake: (() => void) | undefined;
+			const replaced = new Promise<void>((resolve) => {
+				wake = resolve;
+				this.#waiters.add(resolve);
+			});
+			try {
+				await Promise.race([last.done.catch(() => undefined), replaced]);
+			} finally {
+				if (wake) this.#waiters.delete(wake);
+			}
 			if (last === this.#last) return last.key;
 		}
 	}
