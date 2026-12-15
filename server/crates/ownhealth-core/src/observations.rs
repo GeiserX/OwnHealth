@@ -567,6 +567,9 @@ pub struct Edited {
     pub kept_bound: Option<KeptBound>,
     /// The date changed: a range a structured source sent for an age is picked again for it.
     pub date: bool,
+    /// Opt-in archive approval mode: convert printed bounds on a unit scale change, clear printed
+    /// bounds on an analyte change, and keep a person-chosen `loinc`/`alias_group` identity.
+    pub archive_reexpression: bool,
 }
 
 /// A stored bound a reviewer left beside one they typed.

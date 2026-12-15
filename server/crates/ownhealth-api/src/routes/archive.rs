@@ -547,7 +547,7 @@ async fn save_pdf_reading(
     edits: Option<&Value>,
     src_ids: &mut Vec<String>,
 ) -> R<()> {
-    let created = review::accept(conn, item, user, edits).await?;
+    let created = review::accept_archive_pdf(conn, item, user, edits).await?;
     let sources: Vec<String> = sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
         .bind(&created)
         .fetch_all(conn)

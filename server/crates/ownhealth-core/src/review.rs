@@ -644,7 +644,7 @@ fn accept_candidate_boxed<'c>(
     user_id: Uuid,
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
-    Box::pin(accept_candidate(conn, item, user_id, edits))
+    Box::pin(accept_candidate(conn, item, user_id, edits, false))
 }
 
 async fn accept_candidate(
@@ -652,6 +652,7 @@ async fn accept_candidate(
     item: &ReviewItem,
     user_id: Uuid,
     edits: Option<&Value>,
+    archive_reexpression: bool,
 ) -> Result<Vec<Uuid>> {
     let payload = &item.payload;
     let received = payload
@@ -663,7 +664,8 @@ async fn accept_candidate(
     let edit = crate::observations::ObservationEdit::from_json(edits)?;
     let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
     let precision = payload_precision(payload)?;
-    let (mut obs, mut edited, reread) = edit.apply(obs, precision)?;
+    let (mut obs, mut edited, mut reread) = edit.apply(obs, precision)?;
+    reread.archive_reexpression = archive_reexpression;
     // Numeric bounds come from the printed range: clearing the range clears them, and an edit
     // cannot clear the range while it sets bounds.
     if edited.contains("printed_ref_range") && obs.printed_ref_range.is_none() {
@@ -774,7 +776,18 @@ async fn accept_candidate(
 /// Accept an open item (with optional edits). Returns the ids of the rows it created. A kind whose
 /// accept moves files needs the blob store: [`accept_with`].
 pub async fn accept(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
-    accept_in(conn, None, item_id, user_id, edits, None).await
+    accept_in(conn, None, item_id, user_id, edits, None, false).await
+}
+
+/// [`accept`] for the clinical archive PDF approval route, opting into archive re-expression rules
+/// (bound conversion on unit scale changes, analyte-change bound clearing, and keeping chosen identity).
+pub async fn accept_archive_pdf(
+    conn: &mut PgConnection,
+    item_id: Uuid,
+    user_id: Uuid,
+    edits: Option<&Value>,
+) -> Result<Vec<Uuid>> {
+    accept_in(conn, None, item_id, user_id, edits, None, true).await
 }
 
 /// [`accept`] with the blob store, which a `document_identity` accept needs to move the document's
@@ -787,7 +800,7 @@ pub async fn accept_with(
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
 ) -> Result<Vec<Uuid>> {
-    accept_in(conn, Some(blobs), item_id, user_id, edits, prelocked).await
+    accept_in(conn, Some(blobs), item_id, user_id, edits, prelocked, false).await
 }
 
 /// Returns the profile id to lock `FOR NO KEY UPDATE` before locking `review_item` for family
@@ -832,6 +845,7 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
+    archive_reexpression: bool,
 ) -> Result<Vec<Uuid>> {
     let mut decision = conn.begin().await?;
     let conn = &mut *decision;
@@ -868,7 +882,13 @@ async fn accept_in(
                 item.kind
             )));
         }
-        (None, Some(h), _) => h(&mut *conn, &item, user_id, edits).await?,
+        (None, Some(h), _) => {
+            if archive_reexpression && item.kind == "candidate_row" {
+                accept_candidate(&mut *conn, &item, user_id, edits, true).await?
+            } else {
+                h(&mut *conn, &item, user_id, edits).await?
+            }
+        }
         (None, None, _) => Vec::new(), // refused above
     };
     sqlx::query("update review_item set status = 'accepted', decided_by = $1, decided_at = now(), result_ids = $2 where id = $3")

@@ -1568,8 +1568,10 @@ pub fn judge<'c>(
         .fetch_one(&mut *conn)
         .await?;
         let doc_lang = known_lang(doc_lang.as_deref());
-        // reconcile an explicit analyte identity edit (`loinc` / `alias_group`) against the LOINC table
-        if (edited.loinc || edited.alias_group)
+        // archive approval opt-in: reconcile an explicit analyte identity edit (`loinc` /
+        // `alias_group`) against the LOINC table and keep the reviewer's chosen analyte
+        if edited.archive_reexpression
+            && (edited.loinc || edited.alias_group)
             && let Some(code) = obs.loinc.as_deref().and_then(|code| tables::loinc_codes().get(code))
         {
             if edited.loinc && !edited.alias_group {
@@ -1581,11 +1583,12 @@ pub fn judge<'c>(
                 obs.loinc = None;
             }
         }
-        let identity_edited = edited.loinc || edited.alias_group;
-        let analyte_changed = edited
-            .previous_alias_group
-            .as_deref()
-            .is_some_and(|prev| prev != obs.alias_group);
+        let identity_edited = edited.archive_reexpression && (edited.loinc || edited.alias_group);
+        let analyte_changed = edited.archive_reexpression
+            && edited
+                .previous_alias_group
+                .as_deref()
+                .is_some_and(|prev| prev != obs.alias_group);
         // a code a reviewer gave must name a unit we read, on the scale of the display unit
         if edited.unit
             && let Some(code) = &edited.ucum
@@ -1679,12 +1682,14 @@ pub fn judge<'c>(
             Some(b) => b.source == BoundsSource::Printed,
             None => !received,
         };
-        // when a reviewer changes the unit of a printed row that already had structured bounds on
-        // another scale (for example mg/dL -> mmol/L on a PDF reading), convert both bounds into the
-        // saved unit while preserving the printed range text; clear both if they cannot be converted
+        // archive approval opt-in: when a reviewer re-expresses the unit of a printed row that
+        // already had structured bounds on another scale (for example mg/dL -> mmol/L on a PDF
+        // reading), convert both bounds into the saved unit while preserving the printed range
+        // text; clear both if they cannot be converted
         let mut converted_printed = false;
         let mut unconvertible_printed = false;
-        if edited.unit
+        if edited.archive_reexpression
+            && edited.unit
             && !edited.bounds
             && !edited.range
             && !analyte_changed

@@ -5358,6 +5358,14 @@ enum Seed {
         value: &'static str,
         unit: Option<&'static str>,
     },
+    /// like `Printed`, with an explicit analyte name (for example "Glucose")
+    PrintedNamed {
+        name: &'static str,
+        lang: &'static str,
+        range: &'static str,
+        value: &'static str,
+        unit: Option<&'static str>,
+    },
     /// a FHIR Observation with the resource language, range text and bounds it sends
     Received {
         language: Option<&'static str>,
@@ -6866,6 +6874,131 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 },
             ],
         },
+        FixpointCase {
+            // queue unit correction on a row seeded with a misread unit: the printed range beside
+            // the value is in the corrected unit and is re-read, not converted from the misread unit
+            label: "queue_unit_correction_rereads_printed_range",
+            sex: "female",
+            seed: Seed::PrintedNamed {
+                name: "Glucose",
+                lang: "en",
+                range: "3.9 - 6.1",
+                value: "5.1",
+                unit: Some("mg/dL"),
+            },
+            via: Via::Queue(json!({"unit_ucum": "mmol/L"})),
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: Some(|row| {
+                let lo = rust_decimal::Decimal::new(39, 1);
+                let hi = rust_decimal::Decimal::new(61, 1);
+                (row.ref_low != Some(lo)
+                    || row.ref_high != Some(hi)
+                    || row.basis().and_then(|b| b.unit.as_deref()) != Some("mmol/L"))
+                .then(|| {
+                    format!(
+                        "queue unit correction: bounds {:?} - {:?}, basis {:?}",
+                        row.ref_low,
+                        row.ref_high,
+                        row.basis()
+                    )
+                })
+            }),
+            fixes: [
+                Fix {
+                    value: "6.5",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "5.1",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // amended report unit correction on a row seeded with a misread unit: same re-read rule
+            label: "amended_unit_correction_rereads_printed_range",
+            sex: "female",
+            seed: Seed::PrintedNamed {
+                name: "Glucose",
+                lang: "en",
+                range: "3.9 - 6.1",
+                value: "5.1",
+                unit: Some("mg/dL"),
+            },
+            via: Via::Amended(json!({"printed_unit": "mmol/L", "unit_ucum": "mmol/L"})),
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: Some(|row| {
+                let lo = rust_decimal::Decimal::new(39, 1);
+                let hi = rust_decimal::Decimal::new(61, 1);
+                (row.ref_low != Some(lo)
+                    || row.ref_high != Some(hi)
+                    || row.basis().and_then(|b| b.unit.as_deref()) != Some("mmol/L"))
+                .then(|| {
+                    format!(
+                        "amended unit correction: bounds {:?} - {:?}, basis {:?}",
+                        row.ref_low,
+                        row.ref_high,
+                        row.basis()
+                    )
+                })
+            }),
+            fixes: [
+                Fix {
+                    value: "6.5",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "5.1",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // queue alias_group edit stays stable under rederive and keeps its valid printed range
+            label: "queue_alias_group_edit_rederive_fixpoint",
+            sex: "female",
+            seed: Seed::Printed {
+                lang: "en",
+                range: "70 - 110",
+                value: "95",
+                unit: Some("mg/dL"),
+            },
+            via: Via::Queue(json!({"alias_group": "glucose"})),
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: Some(|row| {
+                (row.ref_low != Some(rust_decimal::Decimal::from(70))
+                    || row.ref_high != Some(rust_decimal::Decimal::from(110)))
+                .then(|| format!("queue alias_group edit: bounds {:?} - {:?}", row.ref_low, row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "120",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "95",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
     ]
 }
 
@@ -6897,13 +7030,22 @@ async fn fixpoint_failure(a: &App, pid: Uuid, what: &str) -> anyhow::Result<Opti
 
 const FIXPOINT_NAME: &str = "Synthetic fixpoint";
 
-async fn fixpoint_row(a: &App, pid: Uuid) -> anyhow::Result<ownhealth_core::observations::Observation> {
+impl FixpointCase {
+    fn printed_name(&self) -> &'static str {
+        match &self.seed {
+            Seed::PrintedNamed { name, .. } => name,
+            _ => FIXPOINT_NAME,
+        }
+    }
+}
+
+async fn fixpoint_row(a: &App, pid: Uuid, name: &str) -> anyhow::Result<ownhealth_core::observations::Observation> {
     Ok(sqlx::query_as(
         "select * from observation where profile_id = $1 and printed_name = $2 \
          and superseded_at is null and status = 'current'",
     )
     .bind(pid)
-    .bind(FIXPOINT_NAME)
+    .bind(name)
     .fetch_one(&a.rt.pool)
     .await?)
 }
@@ -6960,13 +7102,20 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
             range,
             value,
             unit,
+        }
+        | Seed::PrintedNamed {
+            lang,
+            range,
+            value,
+            unit,
+            ..
         } => {
             let doc = document(Some(lang), "application/pdf").await?;
             let normalized = ownhealth_normalize::normalize_pdf_row(
                 &mut conn,
                 &ownhealth_normalize::RowIn {
                     profile_id: pid,
-                    printed_name: FIXPOINT_NAME,
+                    printed_name: tc.printed_name(),
                     printed_value: value,
                     printed_unit: *unit,
                     printed_range: Some(range),
@@ -7260,9 +7409,9 @@ fn fhir_fixpoint_failure(row: &ownhealth_core::observations::Observation, import
     None
 }
 
-async fn fixpoint_fix(a: &App, token: &str, pid: Uuid, uid: Uuid, fixer: Fixer, fix: &Fix) -> R {
+async fn fixpoint_fix(a: &App, token: &str, pid: Uuid, uid: Uuid, name: &str, fixer: Fixer, fix: &Fix) -> R {
     use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation_with_warnings};
-    let old = fixpoint_row(a, pid).await?;
+    let old = fixpoint_row(a, pid, name).await?;
     let at = match fix.at {
         Some(at) => chrono::DateTime::parse_from_rfc3339(at)?,
         None => old.preserved_effective_at(),
@@ -7270,7 +7419,7 @@ async fn fixpoint_fix(a: &App, token: &str, pid: Uuid, uid: Uuid, fixer: Fixer, 
     match fixer {
         Fixer::Http => {
             let mut body =
-                json!({"name": FIXPOINT_NAME, "value": fix.value, "effective_at": at.to_rfc3339(), "corrects": old.id});
+                json!({"name": name, "value": fix.value, "effective_at": at.to_rfc3339(), "corrects": old.id});
             if let Some(u) = fix.unit {
                 body["unit"] = json!(u);
             }
@@ -7287,7 +7436,7 @@ async fn fixpoint_fix(a: &App, token: &str, pid: Uuid, uid: Uuid, fixer: Fixer, 
                 &ManualObservation {
                     profile_id: pid,
                     user_id: uid,
-                    name: FIXPOINT_NAME,
+                    name,
                     value: fix.value,
                     unit: fix.unit,
                     effective_at: at,
@@ -7386,7 +7535,7 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
                 failures.push(format!("{what} seed: {e:#}"));
                 continue;
             }
-            let row = fixpoint_row(&a, pid).await?;
+            let row = fixpoint_row(&a, pid, tc.printed_name()).await?;
             if let Some(check) = tc.check {
                 failures.extend(check(&row).map(|f| format!("{what} seed: {f}")));
             }
@@ -7416,11 +7565,13 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
                         .execute(&a.rt.pool)
                         .await?;
                 }
-                if let Err(e) = fixpoint_fix(&a, &token, pid, uid, fix.fixer.unwrap_or(fixer), fix).await {
+                if let Err(e) =
+                    fixpoint_fix(&a, &token, pid, uid, tc.printed_name(), fix.fixer.unwrap_or(fixer), fix).await
+                {
                     failures.push(format!("{what} fix {n}: {e:#}"));
                     break;
                 }
-                let row = fixpoint_row(&a, pid).await?;
+                let row = fixpoint_row(&a, pid, tc.printed_name()).await?;
                 if let Some(flag) = fix.want_flag
                     && row.interpretation.as_deref() != flag
                 {
