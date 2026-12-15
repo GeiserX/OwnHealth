@@ -156,7 +156,7 @@
 								{:else if d.open_review}<a class="pill p-watch" href="/import-review?doc={d.id}"><i aria-hidden="true"></i>{tf('i2_to_review', { n: d.open_review })}</a>
 								{:else if jobs[d.id] && jobs[d.id].state !== 'done'}
 									{@const j = jobs[d.id]}
-									<span class="pill {j.state === 'dead' ? 'p-out' : 'p-info'}" title={j.last_error ?? ''}><i aria-hidden="true"></i>{t('i2_job_' + j.state)}</span>
+									<span class="pill {j.state === 'dead' || j.state === 'failed' ? 'p-out' : 'p-info'}" title={j.last_error ?? ''}><i aria-hidden="true"></i>{t('i2_job_' + (j.state === 'failed' ? 'dead' : j.state))}</span>
 								{:else}<span class="pill p-ok"><i aria-hidden="true"></i>{t('i2_imported')}</span>{/if}
 								{#each flagWords(d.flags) as fw (fw)} <span class="pill p-out" title="trust: untrusted_text"><i aria-hidden="true"></i>{t('i2_flag_' + fw)}</span>{/each}
 							</td>

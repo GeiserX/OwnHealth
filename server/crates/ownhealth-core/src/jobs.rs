@@ -447,6 +447,8 @@ async fn record_failure(
                     .bind(job.id)
                     .execute(&mut *conn)
                     .await?;
+                // the job has ended for the person now: only its file removals are still owed
+                job_failed_item(conn, job, &text).await;
                 return Ok("failed");
             }
         }
@@ -585,10 +587,6 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
             tx.rollback().await?;
             continue;
         };
-        let last_error: String = sqlx::query_scalar("select coalesce(last_error, '') from job where id = $1")
-            .bind(job.id)
-            .fetch_one(&mut *tx)
-            .await?;
         let step: sqlx::Result<()> = async {
             release_dead_job_files(&mut tx, &job).await?;
             sqlx::query("update job set state = 'dead', finished_at = coalesce(finished_at, now()) where id = $1")
@@ -603,7 +601,7 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
             tx.rollback().await?;
             continue;
         }
-        job_failed_item(&mut tx, &job, &last_error).await;
+        // its job_failed item was filed when it became failed
         tx.commit().await?;
         finalized += 1;
     }
@@ -615,7 +613,14 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
 /// Also retries finalization for terminal jobs left in `failed` when their file-removal enqueue
 /// failed. Each job runs in its own transaction so removal-key locks are never retained across jobs.
 pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
-    let mut reaped = finalize_failed_jobs(pool).await?;
+    // a cleanup pass that cannot run leaves the expired leases to be reaped all the same
+    let mut reaped = match finalize_failed_jobs(pool).await {
+        Ok(n) => n,
+        Err(error) => {
+            tracing::warn!(%error, "finishing failed jobs' file removals failed");
+            0
+        }
+    };
     let ids: Vec<i64> =
         sqlx::query_scalar("select id from job where state = 'running' and locked_until < now() order by id")
             .fetch_all(pool)

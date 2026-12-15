@@ -621,6 +621,16 @@ async fn a_removal_enqueue_failure_keeps_the_terminal_error_and_does_not_rerun_t
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(removals, 0);
+    // the job has ended for the person: its job_failed item is filed already, once
+    let items = || async {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1",
+        )
+        .bind(jid.to_string())
+        .fetch_one(&db.pool)
+        .await
+    };
+    assert_eq!(items().await?, 1);
 
     // Once the transient failure clears, the maintenance pass queues the removal and finalizes to dead.
     sqlx::query("drop trigger fail_removal on job")
@@ -653,6 +663,7 @@ async fn a_removal_enqueue_failure_keeps_the_terminal_error_and_does_not_rerun_t
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(item_err, "PermanentJobError: malformed fhir bundle");
+    assert_eq!(items().await?, 1, "finalizing files no second job_failed item");
     assert_eq!(RUNS.load(Ordering::SeqCst), 1);
 
     // 2. Final-attempt lease expiry (Guard::Expired) also defers to `failed` and finalizes on retry.

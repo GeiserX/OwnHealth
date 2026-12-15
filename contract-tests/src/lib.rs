@@ -295,7 +295,7 @@ impl Client {
             if jobs.len() == ids.len()
                 && jobs
                     .iter()
-                    .all(|j| matches!(j["state"].as_str(), Some("done" | "dead")))
+                    .all(|j| matches!(j["state"].as_str(), Some("done" | "dead" | "failed")))
             {
                 return Ok(jobs);
             }
