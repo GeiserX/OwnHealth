@@ -159,3 +159,23 @@ export function familyTitle(kind: FamilyKind, payload: Record<string, unknown>, 
 	const name = member?.display_name || preview?.display_name;
 	return name ? `${word('i2_kind_' + kind)} · ${name}` : word('i2_kind_' + kind);
 }
+
+/** Format a visible dropped adoption edge using relative names and a translated relationship label
+ * rather than raw UUIDs or database relationship codes. */
+export function droppedEdgeLabel(
+	edge: NonNullable<FamilyPreview['dropped_edges']>[number],
+	word: Word
+): string {
+	const from = edge.from_name?.trim() || word('i2_fs_edge_unnamed');
+	const to = edge.to_member_id === null ? word('i2_fs_edge_self') : (edge.to_name?.trim() || word('i2_fs_edge_unnamed'));
+	const rel = edge.relationship === 'parent_of' ? word('i2_fs_edge_parent_of') : word('i2_fs_edge_other');
+	return `${from} · ${rel} ${to}`;
+}
+
+/** Label for a conflict value's source document: its filename, or a translated unnamed-file label. */
+export function conflictSourceLabel(
+	sources: { filename: string | null }[] | undefined,
+	word: Word
+): string {
+	return (sources ?? []).map((s) => s.filename?.trim() || word('i2_fs_unnamed_file')).join(', ');
+}

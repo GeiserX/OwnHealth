@@ -4467,6 +4467,7 @@ dependencies = [
  "hex",
  "image",
  "ownhealth-core",
+ "ownhealth-ingest-pdf",
  "ownhealth-normalize",
  "ownhealth-rules",
  "p256",

@@ -1226,9 +1226,15 @@ async fn a_relative_sensitive_through_its_file_restores_sensitive() -> anyhow::R
         has_hl7_r,
         "exported restricted relative must carry HL7 confidentiality code R: {exported}"
     );
+    let has_ownhealth_restricted = exported["meta"]["tag"].as_array().is_some_and(|arr| {
+        arr.iter().any(|c| {
+            c.get("system").and_then(Value::as_str) == Some("urn:ownhealth:sensitivity")
+                && c.get("code").and_then(Value::as_str) == Some("restricted")
+        })
+    });
     assert!(
-        family::restricted(exported),
-        "exported restricted relative must carry the OwnHealth restricted tag: {exported}"
+        has_ownhealth_restricted,
+        "exported restricted relative must carry literal meta.tag urn:ownhealth:sensitivity/restricted: {exported}"
     );
     let mut c = db.pool.acquire().await?;
     let (restored, summary) =

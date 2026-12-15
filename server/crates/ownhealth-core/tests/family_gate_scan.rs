@@ -744,8 +744,18 @@ struct SqlScan {
     fragments: Vec<(usize, String, Option<String>)>,
 }
 
-/// The names a query gives the relative table: `family_member m`, `family_member as m`, or the
-/// table's own name when it gives none.
+/// Normalize a SQL identifier: unquoted identifiers fold to lowercase; double-quoted identifiers
+/// preserve case and unescape `""` to `"`.
+fn sql_ident(raw: &str) -> String {
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner.replace("\"\"", "\"")
+    } else {
+        raw.to_lowercase()
+    }
+}
+
+/// The names a query gives the relative table: `family_member m`, `family_member as m`,
+/// `family_member as "m"`, or the table's own name when it gives none.
 fn relative_aliases(sql: &str) -> BTreeSet<String> {
     const NOT_ALIAS: &[&str] = &[
         "where",
@@ -772,13 +782,22 @@ fn relative_aliases(sql: &str) -> BTreeSet<String> {
         "window",
         "offset",
     ];
-    let named = Regex::new(r"(?i)\bfamily_member\b(?:\s+(?:as\s+)?([a-z_]\w*))?").expect("alias pattern");
+    let named =
+        Regex::new(r#"(?i)\bfamily_member\b(?:\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*))?"#).expect("alias pattern");
     named
         .captures_iter(sql)
         .filter(|c| !c.get(0).is_some_and(|m| sql[m.end()..].starts_with('_')))
-        .map(|c| match c.get(1).map(|m| m.as_str().to_lowercase()) {
-            Some(a) if !NOT_ALIAS.contains(&a.as_str()) => a,
-            _ => "family_member".to_string(),
+        .map(|c| match c.get(1).map(|m| m.as_str()) {
+            Some(raw) if raw.starts_with('"') => sql_ident(raw),
+            Some(raw) => {
+                let a = raw.to_lowercase();
+                if NOT_ALIAS.contains(&a.as_str()) {
+                    "family_member".to_string()
+                } else {
+                    a
+                }
+            }
+            None => "family_member".to_string(),
         })
         .collect()
 }
@@ -786,30 +805,37 @@ fn relative_aliases(sql: &str) -> BTreeSet<String> {
 /// Whether label filter `fragment` can filter one of `aliases`: its qualifier (`m` in
 /// `m.sensitivity`) names one, it has none, or the qualifier is filled in at run time (`{a}`).
 fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
-    let qualified = Regex::new(r#"(?i)(\{[^{}]*\}|\b[a-z_]\w*)\s*\.\s*"?sensitivity\b"#).expect("qualifier pattern");
+    let qualified =
+        Regex::new(r#"(?i)(\{[^{}]*\}|"(?:""|[^"])+"|\b[a-z_]\w*)\s*\.\s*"?sensitivity\b"#).expect("qualifier pattern");
     let bare = Regex::new(r#"(?i)(?:^|[^.\w}"])\s*"?sensitivity\b"#).expect("bare pattern");
     bare.is_match(fragment)
         || qualified.captures_iter(fragment).any(|c| {
-            let q = c[1].to_lowercase();
+            let q = sql_ident(&c[1]);
             q.starts_with('{') || aliases.contains(&q)
         })
 }
 
 /// The relations a query block names, by the alias it reads them under: `from observation o`,
-/// `join family_member as m`, or the relation's own name when it gives none (each is also known by
-/// its own name). Does not consume a following `JOIN` or clause keyword as an optional alias.
+/// `join family_member as m`, `from observation as "o"`, or the relation's own name when it gives
+/// none (each is also known by its own name). Does not consume a following `JOIN` or clause keyword
+/// as an optional alias.
 fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
     let named = Regex::new(r"(?i)\b(?:from|join)\s+([a-z_][\w.]*)").expect("relation pattern");
-    let next_alias = Regex::new(r"(?i)^\s+(?:as\s+)?([a-z_]\w*)").expect("alias pattern");
+    let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*)"#).expect("alias pattern");
     let mut out = BTreeMap::new();
     for c in named.captures_iter(sql) {
         let m = c.get(0).expect("full match");
         let table = c[1].to_lowercase();
         out.insert(table.clone(), table.clone());
-        if let Some(alias) = next_alias.captures(&sql[m.end()..]).map(|a| a[1].to_lowercase())
-            && !relative_aliases(&format!("family_member {alias}")).contains("family_member")
-        {
-            out.insert(alias, table);
+        if let Some(raw) = next_alias.captures(&sql[m.end()..]).map(|a| a[1].to_string()) {
+            if raw.starts_with('"') {
+                out.insert(sql_ident(&raw), table);
+            } else {
+                let alias = raw.to_lowercase();
+                if !relative_aliases(&format!("family_member {alias}")).contains("family_member") {
+                    out.insert(alias, table);
+                }
+            }
         }
     }
     out
@@ -824,13 +850,13 @@ fn filters_relatives(sql: &str) -> bool {
     let relatives = relative_aliases(sql);
     let relations = relation_aliases(sql);
     let label = Regex::new(r"(?i)\bsensitivity\b").expect("label pattern");
-    let qualifier = Regex::new(r#"(?i)(\{[^{}]*\}|\b[a-z_]\w*)\s*\.\s*"?$"#).expect("qualifier pattern");
+    let qualifier = Regex::new(r#"(?i)(\{[^{}]*\}|"(?:""|[^"])+"|\b[a-z_]\w*)\s*\.\s*"?$"#).expect("qualifier pattern");
     sensitivity_filter_spans(sql).into_iter().any(|(start, end)| {
         let mut saw_label = false;
         for l in label.find_iter(&sql[start..end]) {
             saw_label = true;
             let at = start + l.start();
-            let Some(q) = qualifier.captures(&sql[..at]).map(|c| c[1].to_lowercase()) else {
+            let Some(q) = qualifier.captures(&sql[..at]).map(|c| sql_ident(&c[1])) else {
                 return true;
             };
             if q.starts_with('{')
@@ -1119,7 +1145,8 @@ fn canonical_pg_type(raw: &str) -> String {
         other => other,
     };
     let mut out = canon.to_string();
-    for _ in 0..arrays {
+    if arrays > 0 {
+        // PostgreSQL treats `integer[]` and `integer[][]` as the same array type (§8.15.1).
         out.push_str("[]");
     }
     out
@@ -1279,25 +1306,43 @@ fn identifiers(nodes: &[Node], out: &mut BTreeSet<String>) {
     }
 }
 
-/// Whether `marker` appears inside an actual Rust comment (`// ...` or `/* ... */`) on `line`,
-/// ignoring occurrences inside string or character literals.
-fn has_comment_marker(line: &str, marker: &str) -> bool {
-    let bytes = line.as_bytes();
+/// The 1-based line numbers in `src` where `marker` appears inside an actual Rust comment
+/// (`// ...` or `/* ... */`), lexed with full-file context so comment-like text inside multiline
+/// regular or raw string literals is never treated as a comment.
+fn comment_marker_lines(src: &str, marker: &str) -> BTreeSet<usize> {
+    let bytes = src.as_bytes();
     let mut i = 0;
+    let mut line = 1usize;
+    let mut marked = BTreeSet::new();
     while i < bytes.len() {
         match bytes[i] {
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                return line[i + 2..].contains(marker);
+                let start = i + 2;
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if src[start..i].contains(marker) {
+                    marked.insert(line);
+                }
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
                 let start = i + 2;
+                let start_line = line;
                 let mut depth = 1usize;
                 i += 2;
-                while i + 1 < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        i += 1;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
                         depth += 1;
                         i += 2;
-                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                         depth -= 1;
                         i += 2;
                     } else {
@@ -1305,15 +1350,50 @@ fn has_comment_marker(line: &str, marker: &str) -> bool {
                     }
                 }
                 let end = if depth == 0 { i - 2 } else { bytes.len() };
-                if line[start..end].contains(marker) {
-                    return true;
+                for (offset, part) in src[start..end].split('\n').enumerate() {
+                    if part.contains(marker) {
+                        marked.insert(start_line + offset);
+                    }
+                }
+            }
+            b'\'' => {
+                // Skip character/byte literals (like `'"'`) without mis-parsing lifetimes (`'a`).
+                if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                        if bytes[j] == b'\\' {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if j < bytes.len() && bytes[j] == b'\'' {
+                        i = j + 1;
+                    } else {
+                        i += 1;
+                    }
+                } else if let Some(ch) = src[i + 1..].chars().next() {
+                    let next = i + 1 + ch.len_utf8();
+                    if ch != '\n' && next < bytes.len() && bytes[next] == b'\'' {
+                        i = next + 1;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
                 }
             }
             b'"' => {
                 i += 1;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                            line += 1;
+                        }
                         i += 2;
+                    } else if bytes[i] == b'\n' {
+                        line += 1;
+                        i += 1;
                     } else if bytes[i] == b'"' {
                         i += 1;
                         break;
@@ -1332,14 +1412,18 @@ fn has_comment_marker(line: &str, marker: &str) -> bool {
                 if j < bytes.len() && bytes[j] == b'"' {
                     i = j + 1;
                     while i < bytes.len() {
-                        if bytes[i] == b'"'
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                            i += 1;
+                        } else if bytes[i] == b'"'
                             && i + hashes < bytes.len()
                             && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
                         {
                             i += 1 + hashes;
                             break;
+                        } else {
+                            i += 1;
                         }
-                        i += 1;
                     }
                 } else {
                     i += 1;
@@ -1348,7 +1432,7 @@ fn has_comment_marker(line: &str, marker: &str) -> bool {
             _ => i += 1,
         }
     }
-    false
+    marked
 }
 
 /// The ungated reads in `files`, as `path:line: text`.
@@ -1368,7 +1452,8 @@ fn violations(files: &[PathBuf]) -> Vec<String> {
         let text = std::fs::read_to_string(path).expect("read source");
         let lines: Vec<&str> = text.lines().collect();
         let at = |line: usize| lines.get(line.wrapping_sub(1)).copied().unwrap_or_default().trim();
-        let marked = |line: usize| line > 1 && has_comment_marker(at(line - 1), LABELS_OK);
+        let marker_lines = comment_marker_lines(&text, LABELS_OK);
+        let marked = |line: usize| line > 1 && marker_lines.contains(&(line - 1));
         let tokens = parse(&text, &rel);
         let about_relatives = family_module || relatives.is_match(&text);
         if !family_module {
@@ -2040,9 +2125,62 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
         "multi-object DROP VIEW must remove v_bad"
     );
 
-    // 5. `gate: labels` is only accepted inside an actual comment, never inside a string literal.
-    assert!(!has_comment_marker(r#"let note = "gate: labels";"#, LABELS_OK));
-    assert!(!has_comment_marker(r##"let note = r#"gate: labels"#;"##, LABELS_OK));
-    assert!(has_comment_marker("// gate: labels, UI badge only", LABELS_OK));
-    assert!(has_comment_marker("let x = 1; /* gate: labels */", LABELS_OK));
+    // 1b. Quoted relation aliases (`observation AS "o"` + `"o"."sensitivity"`) are recognized in
+    //     both Rust SQL and migration scans while quoted relative aliases remain rejected.
+    let quoted_alias_sql = "select \"m\".id, \"o\".id from family_member as \"m\" \
+                            join family_member_access a on a.id = \"m\".id \
+                            join observation as \"o\" on \"o\".profile_id = \"m\".profile_id \
+                            where not a.sensitive and FILTER";
+    for (filter, fails) in [
+        ("\"o\".\"sensitivity\" = '{}'", false),
+        ("\"m\".\"sensitivity\" = '{}'", true),
+    ] {
+        let query = quoted_alias_sql.replace("FILTER", filter);
+        let literal = format!("let _ = {:?};\n", query);
+        assert_eq!(
+            !sql_label_filters(&literal).is_empty(),
+            fails,
+            "rust SQL scan for quoted alias {filter}"
+        );
+        let view = format!("create view v as {query};\n");
+        let found = migration_label_filters(&[("1.sql".to_string(), view)]);
+        assert_eq!(
+            !found.is_empty(),
+            fails,
+            "migration scan for quoted alias {filter}: {found:#?}"
+        );
+    }
+
+    // 3b. Array dimensions collapse to one `[]` suffix (PostgreSQL treats `integer[][]` and
+    //     `integer[]` as the same type) while keeping scalar `integer` distinct.
+    let array_dims = vec![
+        (
+            "1.sql".to_string(),
+            "create function held(integer[][]) returns boolean language sql as $$ select exists (select 1 from family_member m where m.sensitivity = '{}') $$;\n\
+             create function held(integer) returns boolean language sql as $$ select exists (select 1 from family_member m where m.sensitivity = '{}') $$;\n"
+                .to_string(),
+        ),
+        ("2.sql".to_string(), "drop function held(integer[]);\n".to_string()),
+    ];
+    let array_remaining = migration_label_filters(&array_dims);
+    assert_eq!(
+        array_remaining.len(),
+        1,
+        "dropping held(integer[]) must drop held(integer[][]) while keeping scalar held(integer): {array_remaining:#?}"
+    );
+
+    // 5. `gate: labels` is only accepted inside an actual comment (with full-file lexical context),
+    //    never inside a single-line or multiline string literal.
+    assert!(comment_marker_lines(r#"let note = "gate: labels";"#, LABELS_OK).is_empty());
+    assert!(comment_marker_lines(r##"let note = r#"gate: labels"#;"##, LABELS_OK).is_empty());
+    assert!(
+        comment_marker_lines(
+            "let note = \"first line\n// gate: labels\";\nlet _ = member.sensitivity.is_empty();\n",
+            LABELS_OK
+        )
+        .is_empty(),
+        "comment-like text inside a multiline string must not mark its line"
+    );
+    assert!(comment_marker_lines("// gate: labels, UI badge only", LABELS_OK).contains(&1));
+    assert!(comment_marker_lines("let x = 1; /* gate: labels */", LABELS_OK).contains(&1));
 }

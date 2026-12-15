@@ -1418,6 +1418,7 @@ mod shared_history_tests {
         let added = ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
         let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
         ancestors::link_descendant(&mut conn, &shared, alex, "MGRMTH", false, actor, &src).await?;
+        member.sex_at_birth = Some("unknown".into());
         member.conditions.push(family::FamilyCondition {
             kind: "cancer_ovary".into(),
             ..family::FamilyCondition::default()

@@ -1612,10 +1612,14 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
     let Some(ancestor) = target else {
         return Ok(json!({"fields": [], "candidates": candidates, "keep_digest": keep_digest}));
     };
-    let Some((before, after, inputs_before, inputs_after)) = shown.remove(&ancestor) else {
+    let local_restricted = adopt_restricted(&mut *conn, item).await?;
+    let Some((before, mut after, inputs_before, inputs_after)) = shown.remove(&ancestor) else {
         // a relative nobody holds, restored by the same version from this profile: its retained
         // facts stay out of the preview until the restored link shows them (finding 5)
-        if let Some((before, after)) = restoration(&mut *conn, &ctx, ancestor).await? {
+        if let Some((before, mut after)) = restoration(&mut *conn, &ctx, ancestor).await? {
+            if local_restricted {
+                after.sensitive = true;
+            }
             let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
             let drops = adoption_drops(&mut *conn, item, ctx.profile, end.0).await?;
             let shown = drops_shown(&mut *conn, &ctx.viewer, drops.as_deref()).await?;
@@ -1635,6 +1639,9 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
         }
         return Ok(unavailable);
     };
+    if local_restricted {
+        after.sensitive = true;
+    }
     let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
     let drops = adoption_drops(&mut *conn, item, ctx.profile, end.0).await?;
     let shown = drops_shown(&mut *conn, &ctx.viewer, drops.as_deref()).await?;
@@ -1712,8 +1719,9 @@ pub async fn preview_conflict(conn: &mut PgConnection, item: &ReviewItem, user: 
             }
             let filename = filenames
                 .get(&c.document_id)
-                .cloned()
-                .unwrap_or_else(|| c.src_id.clone());
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             out.push(json!({
                 "src_id": c.src_id,
                 "document_id": c.document_id,
@@ -2299,12 +2307,37 @@ fn validated_ops(
     Ok((ops, result))
 }
 
+const EDITOR_ONLY: &str = "Only an editor of this shared relative can change it.";
+const CANNOT_OPEN_FILE: &str = "You cannot open the file this relative comes from.";
+const CONFLICT_CLOSED: &str = "the relative's files are closed to you; leave this for someone who can open them";
+
 fn editor_only() -> Error {
     Error::AccessDenied {
         code: "forbidden".into(),
-        message: "Only an editor of this shared relative can change it.".into(),
+        message: EDITOR_ONLY.into(),
         allowed: Vec::new(),
     }
+}
+
+/// User-facing refusal strings emitted by shared-family review, for the wording lint
+/// (`server/crates/ownhealth/tests/wording_all.rs`).
+pub fn phrases() -> Value {
+    json!({
+        "editor_only": EDITOR_ONLY,
+        "cannot_open_file": CANNOT_OPEN_FILE,
+        "closed": CLOSED,
+        "conflict_closed": CONFLICT_CLOSED,
+        "file_moved": FILE_MOVED,
+        "no_longer_shown": NO_LONGER_SHOWN,
+        "settled": SETTLED,
+        "decided_elsewhere": DECIDED_ELSEWHERE,
+        "shared_relative_changed": ancestors::SHARED_RELATIVE_CHANGED,
+        "promotion_imported": ancestors::PROMOTION_IMPORTED_MESSAGE,
+        "only_current_local": "only a current local relative can be shared",
+        "only_deceased": "only a deceased relative can be shared",
+        "keeps_local": "the profile now keeps this relative local",
+        "other_shared": "the file's stream now points to another shared relative",
+    })
 }
 
 /// Whether the approval restores what nobody holds any more: no profile sees `ancestor`, and this
@@ -2414,7 +2447,7 @@ pub async fn accept(
     if !ctx.viewer.opens.contains(&ctx.obs.document) {
         return Err(Error::AccessDenied {
             code: "forbidden".into(),
-            message: "You cannot open the file this relative comes from.".into(),
+            message: CANNOT_OPEN_FILE.into(),
             allowed: Vec::new(),
         });
     }
@@ -2727,7 +2760,7 @@ pub async fn accept_adopt(
     if !ctx.viewer.opens.contains(&ctx.obs.document) {
         return Err(Error::AccessDenied {
             code: "forbidden".into(),
-            message: "You cannot open the file this relative comes from.".into(),
+            message: CANNOT_OPEN_FILE.into(),
             allowed: Vec::new(),
         });
     }
@@ -2739,13 +2772,16 @@ pub async fn accept_adopt(
     // offer ([`restoration`]): an adoption writes no authored change either way, so the approval
     // takes the restoration the preview offered, under the same limits as a link's (#305 review
     // round 3, finding 2)
-    let (before, after, blind) = match ctx.compare(&mut *conn, target).await? {
+    let (before, mut after, blind) = match ctx.compare(&mut *conn, target).await? {
         Some((before, after, _, _)) => (before, after, false),
         None => match restoration(&mut *conn, &ctx, target).await? {
             Some((before, after)) => (before, after, true),
             None => return Err(Error::Review(CLOSED.into())),
         },
     };
+    if row.restricted {
+        after.sensitive = true;
+    }
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
     match binding {
         Some(None) => return Err(Error::Review("the profile now keeps this relative local".into())),
@@ -2773,7 +2809,8 @@ pub async fn accept_adopt(
     let seen = digest_sent(edits)?;
     let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
     let restoring = blind || (!may_edit && restores(&mut *conn, target, &ctx.obs, ctx.profile).await?);
-    // an adoption writes no authored change: the file's values resolve as they would on a link
+    let restricts = row.restricted && !before.sensitive;
+    // an adoption writes an authored change only when carrying over a local generic restriction
     precondition(
         seen,
         now,
@@ -2781,7 +2818,7 @@ pub async fn accept_adopt(
         &ctx.obs.relationship,
         &before,
         &after,
-        false,
+        restricts,
         may_edit,
         restoring,
     )?;
@@ -2800,6 +2837,22 @@ pub async fn accept_adopt(
         "person",
     )
     .await?;
+    if row.restricted {
+        shared::author(
+            &mut *conn,
+            target,
+            &shared::ChangeSet {
+                actor: Some(user),
+                src_id: Some(&row.src_id),
+                source_member: Some(member),
+                review_item: Some(item.id),
+                reason: Some("shared"),
+                sensitive: true,
+            },
+            &[(Unit::Restricted, Op::Set(Value::Bool(true)))],
+        )
+        .await?;
+    }
     // the local row's profile documents and pedigree edges follow the relative, as a promotion's do
     // (#305 review round 6)
     let dropped = super::carry_relative(&mut *conn, ctx.profile, local, member, "shared").await?;
@@ -2820,6 +2873,28 @@ pub async fn accept_adopt(
 /// The key of an accepted `family_adopt` item's payload that lists the parent links its adoption
 /// dropped because they would close a cycle, and of its preview that lists those it would drop.
 pub const DROPPED_EDGES: &str = "dropped_edges";
+
+/// Whether the local relative named by a `family_adopt` item carries a generic restriction.
+async fn adopt_restricted(conn: &mut PgConnection, item: &ReviewItem) -> Result<bool> {
+    if item.kind != ADOPT {
+        return Ok(false);
+    }
+    let Some(local) = item
+        .payload
+        .get("member_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(false);
+    };
+    Ok(
+        sqlx::query_scalar::<_, bool>("select restricted from family_member where id = $1")
+            .bind(local)
+            .fetch_optional(conn)
+            .await?
+            .unwrap_or(false),
+    )
+}
 
 /// The parent links adopting `item`'s local relative into `ancestor` would drop because they would
 /// close a cycle: the profile's current endpoint of the ancestor keeps its own edges. None for an
@@ -2874,15 +2949,30 @@ async fn drops_shown(
         .flat_map(|e| std::iter::once(e.from_member_id).chain(e.to_member_id))
         .collect();
     let hidden = super::gate::hidden_among(&mut *conn, own, &ends, false).await?;
+    let visible_edges: Vec<&FamilyEdge> = drops
+        .iter()
+        .filter(|e| !hidden.contains(&e.from_member_id) && e.to_member_id.is_none_or(|t| !hidden.contains(&t)))
+        .collect();
+    let visible_ids: BTreeSet<Uuid> = visible_edges
+        .iter()
+        .flat_map(|e| std::iter::once(e.from_member_id).chain(e.to_member_id))
+        .collect();
+    let mut names: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
+    for id in visible_ids {
+        if let Some(member) = super::get(&mut *conn, id).await? {
+            names.insert(id, member.display_name);
+        }
+    }
     Ok(Some(
-        drops
-            .iter()
-            .filter(|e| !hidden.contains(&e.from_member_id) && e.to_member_id.is_none_or(|t| !hidden.contains(&t)))
+        visible_edges
+            .into_iter()
             .map(|e| {
                 json!({
                     "id": e.id,
                     "from_member_id": e.from_member_id,
+                    "from_name": names.get(&e.from_member_id).cloned().flatten(),
                     "to_member_id": e.to_member_id,
+                    "to_name": e.to_member_id.and_then(|t| names.get(&t).cloned().flatten()),
                     "relationship": e.relationship,
                 })
             })
@@ -3019,9 +3109,7 @@ pub async fn accept_conflict(
     ancestors::lock(&mut *conn, &[ancestor]).await?;
     let viewer = Viewer::load(&mut *conn, user, household, item.profile_id).await?;
     let Some((now, loaded)) = conflict_shown(&mut *conn, &viewer, item, ancestor).await? else {
-        return Err(Error::Review(
-            "the relative's files are closed to you; leave this for someone who can open them".into(),
-        ));
+        return Err(Error::Review(CONFLICT_CLOSED.into()));
     };
     let seen = digest_sent(edits)?;
     let current = decision_digest(

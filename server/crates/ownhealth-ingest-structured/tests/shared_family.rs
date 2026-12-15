@@ -4018,9 +4018,14 @@ async fn a_moved_card_preserves_failed_import_checks() -> R {
         item_on_sam.payload
     );
 
-    // Move the card to Lucía (no binding yet, but matching normalized facts for the tagged ancestor).
+    // Move the SMART Health Card to Lucía through the production `assign_document` path
+    // (no binding yet, but matching normalized facts for the tagged ancestor).
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    move_file(&mut tx, doc, lucia).await?;
+    sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, fam.user("alex"), None).await?;
     tx.commit().await?;
     assert!(
         shared_rows(&mut c, lucia).await?.is_empty(),
@@ -4194,13 +4199,31 @@ async fn normal_preview_digest_is_rejected_when_accept_switches_to_blind_restora
         normal_preview.get("restores").is_none(),
         "expected normal comparison preview: {normal_preview}"
     );
+    let normal_digest = Uuid::parse_str(
+        normal_preview["digest"]
+            .as_str()
+            .expect("normal preview must include a string digest"),
+    )
+    .expect("normal preview digest must be a valid UUID");
+    let normal_keep_digest = Uuid::parse_str(
+        normal_preview["keep_digest"]
+            .as_str()
+            .expect("normal preview must include a string keep_digest"),
+    )
+    .expect("normal preview keep_digest must be a valid UUID");
 
     // Lucía unlinks the last visible endpoint.
     family::retract(&mut tx, lucia_row.id, "synthetic unlink").await?;
     assert!(shared_rows(&mut tx, lucia).await?.is_empty());
 
     // Submitting the normal preview's digest must now fail with 409 (Lifecycle).
-    let refused = try_accept(&mut tx, item.id, user, json!({"digest_seen": normal_preview["digest"]})).await?;
+    let refused = try_accept(
+        &mut tx,
+        item.id,
+        user,
+        json!({"digest_seen": normal_digest.to_string()}),
+    )
+    .await?;
     assert!(
         matches!(refused, Some(Error::Lifecycle(_))),
         "normal preview digest must be rejected when accept switches to blind restoration: {refused:?}"
@@ -4209,12 +4232,24 @@ async fn normal_preview_digest_is_rejected_when_accept_switches_to_blind_restora
     // A fresh preview now offers blind restoration with a new digest, while keep_digest stays unchanged.
     let restore_preview = intake::preview(&mut tx, &item, user, None).await?;
     assert_eq!(restore_preview["restores"], json!(true), "{restore_preview}");
+    let restore_digest = Uuid::parse_str(
+        restore_preview["digest"]
+            .as_str()
+            .expect("restore preview must include a string digest"),
+    )
+    .expect("restore preview digest must be a valid UUID");
+    let restore_keep_digest = Uuid::parse_str(
+        restore_preview["keep_digest"]
+            .as_str()
+            .expect("restore preview must include a string keep_digest"),
+    )
+    .expect("restore preview keep_digest must be a valid UUID");
     assert_ne!(
-        restore_preview["digest"], normal_preview["digest"],
+        restore_digest, normal_digest,
         "blind restoration digest must differ from normal preview digest"
     );
     assert_eq!(
-        restore_preview["keep_digest"], normal_preview["keep_digest"],
+        restore_keep_digest, normal_keep_digest,
         "keep_digest must stay independent of preview mode"
     );
 
@@ -4227,42 +4262,112 @@ async fn normal_preview_digest_is_rejected_when_accept_switches_to_blind_restora
 }
 
 /// Moving a card with a pending relative to a profile already bound to the same accepted version
-/// must ask again on the new profile rather than silently auto-publishing.
+/// must ask again (`family_change`) on the new profile rather than silently auto-publishing.
 #[tokio::test]
 async fn moving_pending_card_to_bound_profile_asks_again() -> R {
     let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let fam = own_family(&mut tx).await?;
-    let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
 
     // Alex uploads v1 of a stream -> creates ancestor and binds Alex's profile to it.
     let v1 = Rel {
         version: Some("1"),
         ..TOMAS
     };
-    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v1]).await?;
-    assert_eq!(shared_rows(&mut tx, alex).await?.len(), 1);
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (alex_doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v1]).await?;
+    tx.commit().await?;
+    let alex_shared = the_shared(&mut c, alex).await?;
+    let ancestor = alex_shared.ancestor_id.expect("ancestor");
 
-    // Lucía uploads a card with the same stream & version (matching patient "synthetic-alex" so
-    // it queues a link decision on Lucía, or matching Lucía with a differing fact so it stays pending).
-    let (lucia_doc, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[v1]).await?;
-    let pending_item = one_item(&mut tx, lucia_doc, intake::LINK).await?;
+    // Author a correction on Tomás (death 1955) so Lucía's upload of the same v1 (death 1951)
+    // disagrees with the ancestor's current facts and stays pending as `family_link` on Lucía,
+    // while keeping Alex's binding and accepted `v1` version_key intact.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    shared::lock_history(&mut tx, fam.household_id).await?;
+    ancestors::lock(&mut tx, &[ancestor]).await?;
+    shared::author(
+        &mut tx,
+        ancestor,
+        &shared::ChangeSet {
+            actor: Some(user),
+            reason: Some("synthetic correction"),
+            ..shared::ChangeSet::default()
+        },
+        &[(
+            resolve::Unit::Death,
+            resolve::Op::Set(json!({"date": "1955", "precision": "year"})),
+        )],
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Lucía uploads a card with the SAME issuer Patient identifier ("synthetic-alex") and version
+    // while keeping Lucía's demographics matched to her upload profile -> same version key, pending on Lucía.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (lucia_doc, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-alex"), &[v1]).await?;
+    tx.commit().await?;
+    let pending_item = one_item(&mut c, lucia_doc, intake::LINK).await?;
     assert_eq!(pending_item.profile_id, Some(lucia));
 
-    // Move Lucía's pending card to Alex (who is already bound to this exact accepted version).
-    move_file(&mut tx, lucia_doc, alex).await?;
+    let alex_vk: Vec<u8> =
+        sqlx::query_scalar("select version_key from family_source_observation where document_id = $1")
+            .bind(alex_doc)
+            .fetch_one(&mut *c)
+            .await?;
+    let lucia_vk: Vec<u8> =
+        sqlx::query_scalar("select version_key from family_source_observation where document_id = $1")
+            .bind(lucia_doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(
+        alex_vk, lucia_vk,
+        "positive control: both observations must share the same version key"
+    );
+    let bound_ancestor: Option<Uuid> = sqlx::query_scalar(
+        "select ancestor_id from family_source_binding where profile_id = $1 and retired_at is null",
+    )
+    .bind(alex)
+    .fetch_optional(&mut *c)
+    .await?
+    .flatten();
+    assert_eq!(
+        bound_ancestor,
+        Some(ancestor),
+        "positive control: Alex must hold the stream binding before the move"
+    );
+
+    // Move Lucía's pending SMART Health Card to Alex through the production `assign_document` path.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
+        .bind(lucia_doc)
+        .execute(&mut *tx)
+        .await?;
+    ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, lucia_doc, alex, user, None).await?;
+    tx.commit().await?;
 
     let old_status: String = sqlx::query_scalar("select status from review_item where id = $1")
         .bind(pending_item.id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *c)
         .await?;
-    assert_eq!(old_status, "dismissed");
+    assert_eq!(old_status, "dismissed", "production move must dismiss old pending item");
 
-    let on_alex = asked_on(&mut tx, lucia_doc, alex).await?;
+    let on_alex = asked_on(&mut c, lucia_doc, alex).await?;
     assert_eq!(
-        on_alex.len(),
-        1,
-        "pending relative moved to already-bound profile must ask again: {on_alex:?}"
+        on_alex,
+        vec![intake::CHANGE.to_string()],
+        "pending relative moved to already-bound profile must ask family_change: {on_alex:?}"
+    );
+    let pubs_on_alex: i64 =
+        sqlx::query_scalar("select count(*) from family_publication where document_id = $1 and profile_id = $2")
+            .bind(lucia_doc)
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(
+        pubs_on_alex, 0,
+        "moved document must have no automatic publication on Alex before approval"
     );
     Ok(())
 }
@@ -4358,6 +4463,15 @@ async fn unlinked_endpoint_is_excluded_at_gap_cutoff_even_after_relink() -> R {
         &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(user))),
     )
     .await?;
+    let relinked = the_shared(&mut c, alex).await?;
+    assert_eq!(
+        relinked.ancestor_id, first_link.ancestor_id,
+        "Alex must have a visible endpoint for the same ancestor after relinking"
+    );
+    assert_ne!(
+        relinked.id, first_link.id,
+        "relinking must create a successor endpoint rather than reviving the old row id"
+    );
 
     assert!(
         shared::link_visible_at(&mut c, first_link.id, before_unlink).await?,
@@ -4414,6 +4528,166 @@ async fn keep_current_does_not_cite_incoming_file_while_take_does() -> R {
     approve(&mut tx, &item3, user, json!({"choices": {"death": "take"}})).await?;
     let after_take = the_shared(&mut tx, alex).await?;
     assert_eq!(after_take.death_date.as_deref(), Some("1953"));
-    assert!(after_take.citation().is_some(), "taking v3 must cite v3's file support");
+    let v3_src: String =
+        sqlx::query_scalar("select src_id from family_publication where document_id = $1 and profile_id = $2")
+            .bind(d3)
+            .bind(alex)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(
+        after_take.citation(),
+        Some(v3_src.as_str()),
+        "taking v3 must cite v3's file support"
+    );
+    Ok(())
+}
+
+/// R1 regression test: Alex's file gives shared relative Tomás the note "Synthetic file note".
+/// Sending a correction with only `restricted: true` plus `shared_revision` must keep the file
+/// note while marking the relative sensitive.
+#[tokio::test]
+async fn review_repro_marking_restricted_keeps_file_notes() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = own_family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+
+    let mut file = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    for entry in file["entry"].as_array_mut().expect("entries") {
+        if entry["resource"]["resourceType"] == json!("FamilyMemberHistory") {
+            entry["resource"]["note"] = json!([{"text": "Synthetic file note"}]);
+        }
+    }
+    let (_, summary) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
+    assert_eq!(summary.accepted, 1, "positive control: {summary:?}");
+    assert_eq!(
+        family::list(&mut tx, alex, false).await?.len(),
+        1,
+        "positive control: Tomás starts non-sensitive"
+    );
+    let current = the_shared(&mut tx, alex).await?;
+    assert_eq!(current.notes.as_deref(), Some("Synthetic file note"));
+    assert!(current.ancestor_revision.is_some(), "shared_revision must be set");
+
+    let mut restrict_only = family::MemberIn::new(alex, &current.relationship);
+    restrict_only.display_name = current.display_name.clone();
+    restrict_only.sex_at_birth = current.sex_at_birth.clone();
+    restrict_only.born_year = current.born_year;
+    restrict_only.born_date = current.born_date.clone();
+    restrict_only.born_precision = current.born_precision;
+    restrict_only.born_place = current.born_place.clone();
+    restrict_only.deceased = current.deceased;
+    restrict_only.death_age = current.death_age;
+    restrict_only.death_date = current.death_date.clone();
+    restrict_only.death_precision = current.death_precision;
+    restrict_only.death_place = current.death_place.clone();
+    restrict_only.notes = current.notes.clone();
+    restrict_only.conditions = current.conditions.to_vec();
+    restrict_only.sensitivity = current.sensitivity.clone();
+    restrict_only.restricted = true;
+    let changed = ancestors::correct(&mut tx, &current, &restrict_only, user).await?;
+    assert!(changed.is_some(), "restriction-only correction must write a change set");
+
+    assert!(
+        family::list(&mut tx, alex, false).await?.is_empty(),
+        "marking restricted must hide Tomás from readers without sensitive access"
+    );
+    let after = family::get(&mut tx, current.id).await?.expect("visible with sensitive");
+    assert!(after.is_sensitive(), "Tomás must now be sensitive");
+    assert_eq!(
+        after.notes.as_deref(),
+        Some("Synthetic file note"),
+        "marking restricted must preserve the file note"
+    );
+    Ok(())
+}
+
+/// R2 regression test: adopting a restricted local relative into a non-sensitive shared ancestor
+/// must mark the preview `restricts_access: true` and make the shared ancestor sensitive so readers
+/// without `read:sensitive` cannot see it.
+#[tokio::test]
+async fn adopting_restricted_local_relative_marks_shared_ancestor_sensitive() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+
+    // Alex uploads a clean tagged file creating non-sensitive shared ancestor Tomás.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (_, summary) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    tx.commit().await?;
+    assert_eq!(summary.accepted, 1);
+    assert_eq!(
+        family::list(&mut c, alex, false).await?.len(),
+        1,
+        "positive control: shared Tomás starts visible without sensitive access"
+    );
+
+    // Alex imports an untagged file with Tomás -> stored locally with an adoption suggestion.
+    let mut local_tomas = TOMAS;
+    local_tomas.tag = None;
+    local_tomas.id = "tomas-local-restricted";
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc_adopt, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex-b"), &[local_tomas]).await?;
+    tx.commit().await?;
+    let adopt = one_item(&mut c, doc_adopt, intake::ADOPT).await?;
+    let local_id = Uuid::parse_str(
+        adopt.payload["member_id"]
+            .as_str()
+            .expect("adopt item must name local member_id"),
+    )?;
+    // Mark the local relative restricted via a normal superseding version (respecting immutability),
+    // and point the open adoption suggestion at that restricted current local row.
+    let local_row = family::get(&mut c, local_id).await?.expect("local row");
+    let mut local_restricted = family::MemberIn::new(alex, &local_row.relationship);
+    local_restricted.display_name = local_row.display_name.clone();
+    local_restricted.sex_at_birth = local_row.sex_at_birth.clone();
+    local_restricted.born_year = local_row.born_year;
+    local_restricted.born_date = local_row.born_date.clone();
+    local_restricted.born_precision = local_row.born_precision;
+    local_restricted.born_place = local_row.born_place.clone();
+    local_restricted.deceased = local_row.deceased;
+    local_restricted.death_age = local_row.death_age;
+    local_restricted.death_date = local_row.death_date.clone();
+    local_restricted.death_precision = local_row.death_precision;
+    local_restricted.death_place = local_row.death_place.clone();
+    local_restricted.notes = local_row.notes.clone();
+    local_restricted.conditions = local_row.conditions.to_vec();
+    local_restricted.sensitivity = local_row.sensitivity.clone();
+    local_restricted.restricted = true;
+    let restricted_local = family::supersede(
+        &mut c,
+        local_id,
+        &local_restricted,
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(user))),
+        "person",
+        "restrict local relative",
+        family::LinkChange::Keep,
+    )
+    .await?;
+    sqlx::query("update review_item set payload = jsonb_set(payload, '{member_id}', to_jsonb($2::text)) where id = $1")
+        .bind(adopt.id)
+        .bind(restricted_local.id.to_string())
+        .execute(&mut *c)
+        .await?;
+    let adopt = one_item(&mut c, doc_adopt, intake::ADOPT).await?;
+
+    let preview = intake::preview(&mut c, &adopt, user, None).await?;
+    assert_eq!(
+        preview["restricts_access"],
+        json!(true),
+        "adopting a restricted local relative into a non-sensitive ancestor must warn restricts_access: {preview}"
+    );
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    approve(&mut tx, &adopt, user, json!({})).await?;
+    tx.commit().await?;
+
+    assert!(
+        family::list(&mut c, alex, false).await?.is_empty(),
+        "adopted shared ancestor must be hidden from readers without sensitive access"
+    );
+    let after = the_shared(&mut c, alex).await?;
+    assert!(after.is_sensitive(), "adopted shared ancestor must be marked sensitive");
     Ok(())
 }

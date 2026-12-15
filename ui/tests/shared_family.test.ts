@@ -13,8 +13,10 @@ import {
 	approvable,
 	choicesAfterReload,
 	conflictEdits,
+	conflictSourceLabel,
 	defaultChoices,
 	defaultConflictChoices,
+	droppedEdgeLabel,
 	familyTitle,
 	fieldKey,
 	fieldValue,
@@ -211,11 +213,55 @@ test('an approval that makes the relative sensitive says so, with or without fie
 });
 
 test('the new review lines have words in every language', () => {
-	for (const key of ['i2_fs_failed', 'i2_fs_restricts', 'i2_fs_withheld_by', 'i2_fs_contributed', 'i2_fs_not_contributed', 'retry']) {
+	for (const key of [
+		'i2_fs_failed',
+		'i2_fs_restricts',
+		'i2_fs_withheld_by',
+		'i2_fs_contributed',
+		'i2_fs_not_contributed',
+		'i2_fs_unnamed_file',
+		'i2_fs_edge_parent_of',
+		'i2_fs_edge_self',
+		'i2_fs_edge_unnamed',
+		'i2_fs_edge_other',
+		'retry'
+	]) {
 		for (const l of LANGS) {
 			const table = l.table as unknown as Record<string, string>;
 			assert.ok(table[key], `${l.code} ${key}`);
 		}
 	}
 	assert.ok(en.i2_fs_withheld_by.includes('{field}') && en.i2_fs_withheld_by.includes('{value}'));
+});
+
+test('dropped adoption edges and unnamed conflict sources avoid raw ids and codes', () => {
+	assert.equal(
+		droppedEdgeLabel(
+			{
+				id: 'e1',
+				from_member_id: '00000000-0000-0000-0000-000000000001',
+				from_name: 'Tomás Ortega',
+				to_member_id: '00000000-0000-0000-0000-000000000002',
+				to_name: 'Elena Ortega',
+				relationship: 'parent_of'
+			},
+			word
+		),
+		'Tomás Ortega · Parent of Elena Ortega'
+	);
+	assert.equal(
+		droppedEdgeLabel(
+			{
+				id: 'e2',
+				from_member_id: '00000000-0000-0000-0000-000000000001',
+				from_name: null,
+				to_member_id: null,
+				to_name: null,
+				relationship: 'parent_of'
+			},
+			word
+		),
+		'Unnamed relative · Parent of This profile'
+	);
+	assert.equal(conflictSourceLabel([{ filename: 'clinic.json' }, { filename: null }], word), 'clinic.json, Unnamed file');
 });

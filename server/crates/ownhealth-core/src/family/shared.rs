@@ -531,18 +531,14 @@ fn citation_of(profile: Uuid, resolved: &Resolved, loaded: &Loaded) -> RevisionC
     if resolved.provenance.is_empty() {
         return RevisionCitation::LinkSource;
     }
-    let mut available: BTreeSet<String> = BTreeSet::new();
-    let mut creation_sources: BTreeSet<String> = BTreeSet::new();
+    let mut sources: BTreeSet<String> = BTreeSet::new();
     let mut link_source = false;
     for prov in resolved.provenance.values() {
         match prov {
             resolve::Provenance::Authored { seq } => match loaded.attribution.get(seq) {
                 Some(a) => match (&a.src_id, a.src_profile, a.creation) {
-                    (Some(src), Some(p), true) if p == profile => {
-                        creation_sources.insert(src.clone());
-                    }
-                    (Some(src), Some(p), false) if p == profile => {
-                        available.insert(src.clone());
+                    (Some(src), Some(p), _) if p == profile => {
+                        sources.insert(src.clone());
                     }
                     (None, _, true) => link_source = true,
                     _ => return RevisionCitation::Restricted,
@@ -556,7 +552,7 @@ fn citation_of(profile: Uuid, resolved: &Resolved, loaded: &Loaded) -> RevisionC
                 for pub_id in pubs {
                     match loaded.cited.get(pub_id) {
                         Some(c) if c.profile_id == profile => {
-                            available.insert(c.src_id.clone());
+                            sources.insert(c.src_id.clone());
                         }
                         _ => return RevisionCitation::Restricted,
                     }
@@ -564,18 +560,11 @@ fn citation_of(profile: Uuid, resolved: &Resolved, loaded: &Loaded) -> RevisionC
             }
         }
     }
-    let mut iter = available.into_iter();
-    match (iter.next(), iter.next()) {
-        (Some(src), None) => RevisionCitation::Available(src),
-        (Some(_), Some(_)) => RevisionCitation::Restricted,
-        (None, _) => {
-            let mut c_iter = creation_sources.into_iter();
-            match (c_iter.next(), c_iter.next(), link_source) {
-                (Some(src), None, _) => RevisionCitation::Available(src),
-                (None, None, true) => RevisionCitation::LinkSource,
-                _ => RevisionCitation::Restricted,
-            }
-        }
+    let mut iter = sources.into_iter();
+    match (iter.next(), iter.next(), link_source) {
+        (Some(src), None, false) => RevisionCitation::Available(src),
+        (None, None, true) => RevisionCitation::LinkSource,
+        _ => RevisionCitation::Restricted,
     }
 }
 
@@ -898,6 +887,41 @@ mod tests {
         case(
             "a file elsewhere",
             resolved_with(&[(Unit::Death, resolve::Provenance::Sources(vec![publication]))]),
+            l,
+            RevisionCitation::Restricted,
+        );
+        let mut l = Loaded::default();
+        l.attribution
+            .insert(1, authored(Some("src:create"), Some(profile), true, 1));
+        case(
+            "creation-only with explicit source stays citable",
+            resolved_with(&[(Unit::Death, resolve::Provenance::Authored { seq: 1 })]),
+            l,
+            RevisionCitation::Available("src:create".into()),
+        );
+        let mut l = Loaded::default();
+        l.attribution
+            .insert(1, authored(Some("src:create"), Some(profile), true, 1));
+        l.attribution
+            .insert(2, authored(Some("src:edit"), Some(profile), false, 2));
+        case(
+            "mixed sourced creation and later edit omit citation",
+            resolved_with(&[
+                (Unit::Death, resolve::Provenance::Authored { seq: 1 }),
+                (Unit::Notes, resolve::Provenance::Authored { seq: 2 }),
+            ]),
+            l,
+            RevisionCitation::Restricted,
+        );
+        let mut l = Loaded::default();
+        l.attribution.insert(1, authored(None, None, true, 1));
+        file(&mut l, publication, "src:file", 2, profile);
+        case(
+            "mixed unsourced creation and later file omit citation",
+            resolved_with(&[
+                (Unit::Death, resolve::Provenance::Authored { seq: 1 }),
+                (Unit::Notes, resolve::Provenance::Sources(vec![publication])),
+            ]),
             l,
             RevisionCitation::Restricted,
         );

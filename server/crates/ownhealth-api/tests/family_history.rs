@@ -3797,7 +3797,8 @@ async fn a_shared_correction_cites_its_source_on_the_editing_profile() -> R {
         "PUT",
         &path,
         Some(json!({
-            "relationship":"GGRFTH", "deceased":true, "notes":"Manual correction to the fictional register",
+            "relationship":"GGRFTH", "deceased":true, "sex_at_birth":"unknown", "death_date":"1949",
+            "notes":"Manual correction to the fictional register",
             "shared_revision": row.ancestor_revision, "reason": "  Matched synthetic certificate TR-9  ",
         })),
     )
@@ -3858,7 +3859,7 @@ async fn a_shared_revision_source_does_not_cite_a_later_relink() -> R {
     let sam_id = family::list(&mut conn, sam, true).await?.pop().expect("Sam's link").id;
     let (_, corrected) = send(
         &a, "alex", "PUT", &format!("/profiles/alex/family/{}", original.id),
-        Some(json!({"relationship":"GGRFTH", "deceased":true, "notes":"Synthetic correction", "shared_revision":original.ancestor_revision})),
+        Some(json!({"relationship":"GGRFTH", "deceased":true, "sex_at_birth":"unknown", "death_date":"1949", "notes":"Synthetic correction", "shared_revision":original.ancestor_revision})),
     ).await?;
     let revision_source = corrected["src"].as_str().expect("revision source");
     // Sam edits the relative once Alex's own link is gone, so Sam relinks Alex.

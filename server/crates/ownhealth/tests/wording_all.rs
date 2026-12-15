@@ -169,6 +169,7 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async {
             let mut words = dict_words("i2_fs_")?;
             words.extend(dict_words("i2_kind_family_")?);
+            words.push(ownhealth_core::family::intake::phrases());
             Ok(words)
         })
     }),
