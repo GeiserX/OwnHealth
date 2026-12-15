@@ -190,7 +190,11 @@ fn collect_external_mods(
         if let Some((name, body, next)) = mod_decl(&trees, i) {
             match body {
                 ModBody::External => {
-                    let target = if in_cfg_test { &mut *cfg_test_mods } else { &mut *prod_mods };
+                    let target = if in_cfg_test {
+                        &mut *cfg_test_mods
+                    } else {
+                        &mut *prod_mods
+                    };
                     target.insert(dir.join(format!("{name}.rs")));
                     target.insert(dir.join(&name));
                 }

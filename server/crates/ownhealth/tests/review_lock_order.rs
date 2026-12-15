@@ -2191,9 +2191,7 @@ async fn plain_only_claim_enables_nowait_and_failed_try_leaves_it_unset() -> Res
     // exclusively without waiting on a leaked lock from tx2.
     remover.rollback().await?;
     let mut probe = f.db.pool.begin().await?;
-    sqlx::query("set local lock_timeout = '0'")
-        .execute(&mut *probe)
-        .await?;
+    sqlx::query("set local lock_timeout = '0'").execute(&mut *probe).await?;
     sqlx::query("set local statement_timeout = '1s'")
         .execute(&mut *probe)
         .await?;

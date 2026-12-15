@@ -443,9 +443,7 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
             anyhow::bail!("timed out waiting for the pipe writer to finish");
         }
     };
-    writer
-        .join()
-        .map_err(|_| anyhow::anyhow!("the pipe writer panicked"))?;
+    writer.join().map_err(|_| anyhow::anyhow!("the pipe writer panicked"))?;
     writer_res?;
     match tokio::time::timeout(std::time::Duration::from_secs(10), &mut landing).await {
         Ok(Ok(Err(e))) => anyhow::bail!("landing failed unexpectedly before abort: {e:#}"),
