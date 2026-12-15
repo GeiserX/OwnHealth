@@ -282,6 +282,7 @@ pub(crate) async fn hidden_reasons_for(
             .category
             .as_deref()
             .map_or("read:records", ownhealth_core::observations::category_scope);
+        // gate: labels of a corroborated observation or clinical record, never a relative's
         if row.profile_id != pid || !row.document_id.is_some_and(|d| opened.contains(&d)) {
             hide(&mut out, &row.src_id, Why::Foreign);
         } else if !perm.has(scope) {
