@@ -966,3 +966,30 @@ async fn the_same_pdf_by_email_folder_and_paperless_is_one_document() -> R {
     assert_eq!(a.count("select count(*) from observation_link").await?, facts);
     Ok(())
 }
+
+/// A share or a Shortcut push holds one connection at a time: its files' hold commits before its filing
+/// transaction opens, so a pool with one connection left still files them.
+#[tokio::test]
+async fn share_and_shortcut_pushes_file_on_a_pool_of_one_connection() -> R {
+    let mut a = app().await?;
+    let alex = a.cookie("alex").await?;
+    let (_source, token) = push_source(&a, "shortcut", Some("alex")).await?;
+    a.on_one_connection().await?;
+    let pdf = report("LN-ONE-SHARE");
+    let body = multipart(&[("profile", "alex")], &[("files", "share.pdf", &pdf)]);
+    let (s, v) = a.send(push("/ingest/share", &[("cookie", &alex)], body)?).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["outcome"], "queued", "{v}");
+    let bearer = format!("Bearer {token}");
+    let pdf = report("LN-ONE-SHORTCUT");
+    let (s, v) = a
+        .send(push(
+            "/ingest/shortcut",
+            &[("authorization", &bearer)],
+            multipart(&[], &[("file", "Foto.pdf", &pdf)]),
+        )?)
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["outcome"], "queued", "{v}");
+    Ok(())
+}

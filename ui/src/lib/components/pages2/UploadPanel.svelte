@@ -119,7 +119,7 @@
 			return { word: t(stored ? 'i2_imported' : 'i2_job_queued'), cls: stored ? 'p-ok' : 'p-info' };
 		}
 		if (exportNothing(j)) return { word: t('i2_garmin_nothing'), cls: 'p-stale' };
-		return { word: t('i2_job_' + j.state), cls: j.state === 'done' ? 'p-ok' : j.state === 'failed' || j.state === 'dead' ? 'p-out' : 'p-info' };
+		return { word: t('i2_job_' + (j.state === 'failed' ? 'dead' : j.state)), cls: j.state === 'done' ? 'p-ok' : j.state === 'failed' || j.state === 'dead' ? 'p-out' : 'p-info' };
 	}
 	// the picked files, then an empty picker, so picking the same file again is a new pick
 	const files = (e: Event) => {
