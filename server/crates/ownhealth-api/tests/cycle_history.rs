@@ -4508,7 +4508,7 @@ async fn cr_gate_propagates_live_cycle_corroboration_to_primary_and_corrected_sr
             sensitivity: vec![],
         },
         None,
-        &ownhealth_core::provenance::SrcRef::Existing(prop_src.clone()),
+        &ownhealth_core::provenance::SrcRef::Id(prop_src.clone()),
         "agent",
         "reviewed correction",
     )

@@ -1596,7 +1596,7 @@ async fn cr7_observation_link_skips_unexported_documents_and_counts_written_only
     let committed = commit_observation(
         &mut tx,
         &obs(pid, "100", "2026-10-01")?,
-        &SrcRef::Existing(vis_src.clone()),
+        &SrcRef::Id(vis_src.clone()),
         CommitOptions::new("person"),
     )
     .await?;
@@ -1639,6 +1639,7 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document};
     use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
 
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
@@ -1712,12 +1713,12 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
             profile_id: pid,
             start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
             end_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 5),
-            start_precision: "day".into(),
+            start_precision: Some("day".into()),
             end_precision: Some("day".into()),
-            classification: "reported".into(),
+            classification: Some("reported".into()),
             sensitivity: vec![],
         },
-        &SrcRef::Existing(cgm_src.clone()),
+        &SrcRef::Id(cgm_src.clone()),
         "person",
     )
     .await?;
@@ -1755,6 +1756,7 @@ async fn cr_zip_export_omits_daily_observations_for_redacted_daily_doc() -> R {
     use ownhealth_core::access::{Principal, lock_own_permission};
     use ownhealth_core::derived_wearables as dw;
     use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
 
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
