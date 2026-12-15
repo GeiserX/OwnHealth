@@ -1124,7 +1124,32 @@ pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option
     {
         return edited.ucum.clone();
     }
-    let sent = sent_ucum(source.resource?, source.part, source.loinc)?;
+    let Some(sent) = source.resource.and_then(|r| sent_ucum(r, source.part, source.loinc)) else {
+        // Non-FHIR stored row (e.g. an archive PDF edit that re-expressed unit_ucum while keeping
+        // the paper's printed_unit): when the stored UCUM code is on a different scale from
+        // printed_unit (and not a LOINC unit_reading alias like U/mL -> [arb'U]/mL), the stored
+        // unit_ucum is the value's unit.
+        if let ReviewedUnit::Stored {
+            unit_ucum: Some(ucum),
+            display,
+        } = reviewed
+        {
+            let stored = unit_of(Some(ucum), None);
+            let printed = unit_of(None, display);
+            let loinc_printed = source
+                .loinc
+                .and_then(|l| tables::loinc_codes().get(l))
+                .and_then(|code| crate::resolve::unit_reading(printed.as_deref(), Some(code)));
+            let matches_printed = crate::units::same_scale(printed.as_deref(), stored.as_deref())
+                || loinc_printed
+                    .as_deref()
+                    .is_some_and(|lp| crate::units::same_scale(Some(lp), stored.as_deref()));
+            if stored.is_some() && !matches_printed {
+                return Some(ucum.to_string());
+            }
+        }
+        return None;
+    };
     let ReviewedUnit::Stored { unit_ucum, display } = reviewed else {
         return Some(sent);
     };
@@ -1599,10 +1624,12 @@ pub fn judge<'c>(
                     "unit_ucum: {code:?} is not a UCUM unit we read"
                 )));
             }
-            if !crate::units::same_scale(
-                crate::units::unit_of(None, obs.printed_unit.as_deref()).as_deref(),
-                read.as_deref(),
-            ) {
+            if !edited.archive_reexpression
+                && !crate::units::same_scale(
+                    crate::units::unit_of(None, obs.printed_unit.as_deref()).as_deref(),
+                    read.as_deref(),
+                )
+            {
                 return Err(Error::Invalid(
                     "unit_ucum and printed_unit name units on different scales.".into(),
                 ));
@@ -1842,6 +1869,26 @@ pub fn judge<'c>(
         .await?;
         match derived {
             Some(d) => {
+                if !edited.archive_reexpression {
+                    let loinc_overridden = edited.loinc && d.loinc != obs.loinc;
+                    let group_overridden = edited.alias_group && d.alias_group != obs.alias_group;
+                    if loinc_overridden && group_overridden {
+                        return Err(Error::Invalid(
+                            "loinc and alias_group cannot be changed here: they are derived from the observation."
+                                .into(),
+                        ));
+                    }
+                    if loinc_overridden {
+                        return Err(Error::Invalid(
+                            "loinc cannot be changed here: it is derived from the observation.".into(),
+                        ));
+                    }
+                    if group_overridden {
+                        return Err(Error::Invalid(
+                            "alias_group cannot be changed here: it is derived from the observation.".into(),
+                        ));
+                    }
+                }
                 obs.method = d.method;
                 obs.loinc = d.loinc;
                 obs.alias_group = d.alias_group;
@@ -2174,5 +2221,27 @@ mod tests {
             value_ucum(source, ReviewedUnit::Edit(&Edited::default())).as_deref(),
             Some("mg/dL")
         );
+    }
+
+    #[test]
+    fn value_ucum_reads_archive_reexpressed_unit_and_keeps_loinc_reading() {
+        let reexpressed = value_ucum(
+            ValueSource::new(false, None, None, Some("2345-7")),
+            ReviewedUnit::Stored {
+                unit_ucum: Some("mmol/L"),
+                display: Some("mg/dL"),
+            },
+        );
+        assert_eq!(reexpressed.as_deref(), Some("mmol/L"));
+
+        // CA 125 stores U/mL as [arb'U]/mL via LOINC unit_reading: not a scale re-expression
+        let ca125 = value_ucum(
+            ValueSource::new(false, None, None, Some("10334-1")),
+            ReviewedUnit::Stored {
+                unit_ucum: Some("[arb'U]/mL"),
+                display: Some("U/mL"),
+            },
+        );
+        assert_eq!(ca125, None);
     }
 }

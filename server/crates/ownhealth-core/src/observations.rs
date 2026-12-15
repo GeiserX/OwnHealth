@@ -586,10 +586,12 @@ pub struct KeptBound {
 
 /// The columns of a lab row a reviewer may change when accepting it from the review queue or as an
 /// amended report: the value, its unit and UCUM code, the date and its offset, the printed range
-/// and typed bounds, the name and the analyte identity. Nothing else can be set: an unknown key,
-/// a derived or internal column (`ref_basis`, `ref_applies`, `interpretation`, `fhir`, `src`,
-/// ...) is refused with [`Error::BadRequest`]. Every accept applies it with [`ObservationEdit::apply`]
-/// and runs the result through [`judged`], the path a correction takes.
+/// and typed bounds, the name and (in archive approval mode, or when the derived layer keeps it)
+/// the analyte identity (`loinc`, `alias_group`; an edit the derived layer would override is
+/// refused with [`Error::Invalid`]). Nothing else can be set: an unknown key, a derived or
+/// internal column (`ref_basis`, `ref_applies`, `interpretation`, `fhir`, `src`, ...) is refused
+/// with [`Error::BadRequest`]. Every accept applies it with [`ObservationEdit::apply`] and runs
+/// the result through [`judged`], the path a correction takes.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationEdit {
@@ -686,8 +688,20 @@ impl ObservationEdit {
     /// range; bounds out of order, or on a text value, are refused as on the form.
     pub fn apply(
         &self,
+        obs: ObservationIn,
+        precision: EffectivePrecision,
+    ) -> Result<(ObservationIn, std::collections::BTreeSet<String>, Edited)> {
+        self.apply_with_archive(obs, precision, false)
+    }
+
+    /// Like [`ObservationEdit::apply`], with `archive_reexpression` enabled for clinical archive
+    /// PDF approvals: keeps the received `printed_unit` when re-expressing `unit_ucum` so the
+    /// stored print still matches what the paper printed.
+    pub fn apply_with_archive(
+        &self,
         mut obs: ObservationIn,
         precision: EffectivePrecision,
+        archive_reexpression: bool,
     ) -> Result<(ObservationIn, std::collections::BTreeSet<String>, Edited)> {
         let mut columns = std::collections::BTreeSet::new();
         let mut mark = |c: &str| {
@@ -750,9 +764,11 @@ impl ObservationEdit {
             alias_group: self.alias_group.is_some(),
             previous_alias_group,
             date: date_edited,
+            archive_reexpression,
             ..Edited::default()
         };
-        // the unit: a code alone is the value's unit, so the display follows it
+        // the unit: a code alone is the value's unit, so the display follows it outside archive
+        // mode; clinical archive approvals keep the received printed_unit (what the paper printed)
         let previous_unit = obs.unit_ucum.clone().or_else(|| obs.printed_unit.clone());
         let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);
@@ -760,16 +776,20 @@ impl ObservationEdit {
             edited.unit = true;
             edited.previous_unit = previous_unit;
             // the code the reviewer sent with the edit, changed or not: the judge checks the pair
-            // (a code it cannot read, or one on another scale than the display, is refused); a
-            // display edited with no code sent drops the old code, which named the old display
+            // (a code it cannot read, or one on another scale than the display outside archive
+            // mode, is refused); a display edited with no code sent drops the old code, which
+            // named the old display
             edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
+            let display_edited = display.is_some();
             obs.printed_unit = match (display, &ucum) {
                 (Some(d), _) => d,
-                (None, Some(code)) => code.clone(),
-                (None, None) => obs.printed_unit,
+                (None, Some(code)) if !archive_reexpression => code.clone(),
+                (None, _) => obs.printed_unit,
             };
             obs.unit_ucum = edited.ucum.clone();
-            mark("printed_unit");
+            if !archive_reexpression || display_edited {
+                mark("printed_unit");
+            }
             mark("unit_ucum");
         }
         // the range: typed bounds are a typed range, a new text is read as printed

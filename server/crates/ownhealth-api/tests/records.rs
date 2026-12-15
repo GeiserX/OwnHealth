@@ -6969,7 +6969,8 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             // queue alias_group edit stays stable under rederive and keeps its valid printed range
             label: "queue_alias_group_edit_rederive_fixpoint",
             sex: "female",
-            seed: Seed::Printed {
+            seed: Seed::PrintedNamed {
+                name: "Glucose",
                 lang: "en",
                 range: "70 - 110",
                 value: "95",
@@ -6980,9 +6981,15 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             seed_flag: Some(Some("N")),
             born: None,
             check: Some(|row| {
-                (row.ref_low != Some(rust_decimal::Decimal::from(70))
+                (row.alias_group != "glucose"
+                    || row.ref_low != Some(rust_decimal::Decimal::from(70))
                     || row.ref_high != Some(rust_decimal::Decimal::from(110)))
-                .then(|| format!("queue alias_group edit: bounds {:?} - {:?}", row.ref_low, row.ref_high))
+                .then(|| {
+                    format!(
+                        "queue alias_group edit: group {}, bounds {:?} - {:?}",
+                        row.alias_group, row.ref_low, row.ref_high
+                    )
+                })
             }),
             fixes: [
                 Fix {
@@ -8057,5 +8064,98 @@ async fn a_vaccine_dose_number_is_one_to_ninety_nine_or_empty() -> R {
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     assert_eq!(body["detail"]["dose_number"], 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn queue_accept_refuses_analyte_edits_that_derived_layer_would_override() -> R {
+    use ownhealth_core::observations::{EffectivePrecision, EffectiveTiming};
+    use ownhealth_core::provenance::SrcIn;
+    use ownhealth_core::review::{RouteFact, route_fact};
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let at = chrono::DateTime::parse_from_rfc3339(AT18)?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, language) \
+         values ($1, $2, $3, 'synthetic', 'application/pdf', 10, 'en') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(pid)
+    .bind(Uuid::new_v4().as_bytes().repeat(2))
+    .fetch_one(&mut *conn)
+    .await?;
+    let normalized = ownhealth_normalize::normalize_pdf_row(
+        &mut conn,
+        &ownhealth_normalize::RowIn {
+            profile_id: pid,
+            printed_name: "Glucose",
+            printed_value: "92",
+            printed_unit: Some("mg/dL"),
+            printed_range: Some("70 - 110"),
+            printed_flag: None,
+            timing: EffectiveTiming::unspecified(at),
+            lang: "en",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: Some(doc),
+        },
+    )
+    .await?;
+    let mut obs = normalized.observation;
+    obs.document_id = Some(doc);
+    obs.report_key = Some(format!("synthetic-{doc}"));
+    let src = SrcIn {
+        profile_id: Some(pid),
+        document_id: Some(doc),
+        page_no: Some(1),
+        bbox: Some([0.0, 0.0, 1.0, 1.0]),
+        ..SrcIn::new("document_region")
+    };
+    let routed = route_fact(
+        &mut conn,
+        RouteFact {
+            threshold: 2.0,
+            ..RouteFact::new(
+                &obs,
+                EffectivePrecision::Unspecified,
+                &src,
+                &normalized.checks,
+                1.0,
+                "template_text",
+                "matched",
+            )
+        },
+    )
+    .await?;
+    let item = routed.review_item_id.ok_or_else(|| anyhow::anyhow!("not queued"))?;
+    drop(conn);
+
+    for (edits, field) in [
+        (json!({"alias_group": "ldl_c"}), "alias_group"),
+        (json!({"loinc": "13457-7"}), "loinc"),
+        (json!({"loinc": "13457-7", "alias_group": "glucose"}), "loinc"),
+    ] {
+        let (status, body) = post(&a, "alex", &format!("/review/{item}/accept"), json!({"edits": edits})).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{edits}: {body}");
+        assert!(
+            body.to_string().contains(field),
+            "expected refusal naming {field} for {edits}, got {body}"
+        );
+    }
+
+    let status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(status, "open");
+    let count: i64 = sqlx::query_scalar("select count(*) from observation where document_id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(count, 0);
     Ok(())
 }

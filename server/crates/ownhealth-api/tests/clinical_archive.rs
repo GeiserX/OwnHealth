@@ -1515,15 +1515,91 @@ async fn editing_a_pdf_unit_converts_both_bounds_and_preserves_the_printed_range
     use rust_decimal::Decimal;
     let app = app().await?;
     edit_conflicting_glucose(&app, json!({"unit_ucum":"mmol/L", "value_num":"5.1"})).await?;
-    let (unit, printed, low, high): (String, String, Decimal, Decimal) = sqlx::query_as(
-        "select unit_ucum, printed_ref_range, ref_low, ref_high from observation where document_id is not null",
-    )
-    .fetch_one(&app.rt.pool)
-    .await?;
+    let (id, unit, printed_unit, printed, low, high): (Uuid, String, String, String, Decimal, Decimal) =
+        sqlx::query_as(
+            "select id, unit_ucum, printed_unit, printed_ref_range, ref_low, ref_high
+             from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
     assert_eq!(unit, "mmol/L");
+    assert_eq!(printed_unit, "mg/dL");
     assert_eq!(printed, "70 - 110");
     assert_eq!(Some(low), convert(70.into(), "mg/dL", "mmol/L", "glucose")?);
     assert_eq!(Some(high), convert(110.into(), "mg/dL", "mmol/L", "glucose")?);
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_normalize::rederive(&mut conn, Some(app.family.profile("alex")), None).await?;
+    let after_id: Uuid =
+        sqlx::query_scalar("select id from observation where document_id is not null and superseded_at is null")
+            .fetch_one(&app.rt.pool)
+            .await?;
+    assert_eq!(
+        after_id, id,
+        "rederive must leave the re-expressed archive row untouched"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn editing_a_pdf_unit_to_an_unconvertible_unit_preserves_printed_unit_and_clears_bounds() -> R {
+    let app = app().await?;
+    edit_conflicting_glucose(&app, json!({"unit_ucum":"U/L"})).await?;
+    let (id, unit, printed_unit, printed, cleared): (Uuid, String, String, String, bool) = sqlx::query_as(
+        "select id, unit_ucum, printed_unit, printed_ref_range, ref_low is null and ref_high is null
+         from observation where document_id is not null and superseded_at is null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
+    assert_eq!(unit, "U/L");
+    assert_eq!(printed_unit, "mg/dL");
+    assert_eq!(printed, "70 - 110");
+    assert!(cleared);
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_normalize::rederive(&mut conn, Some(app.family.profile("alex")), None).await?;
+    let after_id: Uuid =
+        sqlx::query_scalar("select id from observation where document_id is not null and superseded_at is null")
+            .fetch_one(&app.rt.pool)
+            .await?;
+    assert_eq!(
+        after_id, id,
+        "rederive must leave the unconvertible archive row untouched"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn accept_archive_pdf_refuses_non_archive_review_item() -> R {
+    let app = app().await?;
+    store_lab(&app, &lab_observation(&app, "92")?, EffectivePrecision::Date).await?;
+    let pdf = glucose_report("14/09/2026 00:00", "70 - 110");
+    let (status, upload) = app
+        .upload("alex", &[("profile", "alex")], &[("ordinary.pdf", &pdf)])
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{upload}");
+    let doc_id: Uuid = serde_json::from_value(upload["items"][0]["document_id"].clone())?;
+    let mut tx = app.rt.pool.begin().await?;
+    ownhealth_ingest_pdf::import_pdf(&mut tx, &app.rt.blobs, doc_id, false).await?;
+    tx.commit().await?;
+    let item_id: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open'",
+    )
+    .bind(doc_id)
+    .fetch_one(&app.rt.pool)
+    .await?;
+    let mut tx = app.rt.pool.begin().await?;
+    let err = ownhealth_core::review::accept_archive_pdf(&mut tx, item_id, app.family.user("alex"), None)
+        .await
+        .expect_err("accept_archive_pdf must refuse a non-archive review item");
+    assert!(
+        matches!(err, ownhealth_core::Error::Review(_)),
+        "expected Error::Review, got {err:?}"
+    );
+    tx.rollback().await?;
+    let status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(item_id)
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert_eq!(status, "open");
     Ok(())
 }
 

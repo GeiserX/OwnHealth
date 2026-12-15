@@ -664,8 +664,7 @@ async fn accept_candidate(
     let edit = crate::observations::ObservationEdit::from_json(edits)?;
     let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
     let precision = payload_precision(payload)?;
-    let (mut obs, mut edited, mut reread) = edit.apply(obs, precision)?;
-    reread.archive_reexpression = archive_reexpression;
+    let (mut obs, mut edited, reread) = edit.apply_with_archive(obs, precision, archive_reexpression)?;
     // Numeric bounds come from the printed range: clearing the range clears them, and an edit
     // cannot clear the range while it sets bounds.
     if edited.contains("printed_ref_range") && obs.printed_ref_range.is_none() {
@@ -851,6 +850,11 @@ async fn accept_in(
     let conn = &mut *decision;
     let LockedDecision { item, change } =
         lock_item_with(&mut *conn, item_id, "open", Decision::Accept(edits), prelocked).await?;
+    if archive_reexpression && !archive_pdf(&item) {
+        return Err(Error::Review(
+            "archive approval only applies to clinical archive PDF review items".into(),
+        ));
+    }
     let moving = MOVING_HANDLERS.read().ok().and_then(|m| m.get(&item.kind).copied());
     let handler = accept_handler(&item.kind);
     if moving.is_none() && handler.is_none() {
@@ -883,7 +887,7 @@ async fn accept_in(
             )));
         }
         (None, Some(h), _) => {
-            if archive_reexpression && item.kind == "candidate_row" {
+            if archive_reexpression {
                 accept_candidate(&mut *conn, &item, user_id, edits, true).await?
             } else {
                 h(&mut *conn, &item, user_id, edits).await?
