@@ -4623,12 +4623,18 @@ async fn adopting_restricted_local_relative_marks_shared_ancestor_sensitive() ->
         "positive control: shared Tomás starts visible without sensitive access"
     );
 
-    // Alex imports an untagged file with Tomás -> stored locally with an adoption suggestion.
+    // Alex imports an untagged file with Tomás marked restricted via family::mark_restricted ->
+    // stored locally with an adoption suggestion through the normal FHIR import path.
     let mut local_tomas = TOMAS;
     local_tomas.tag = None;
     local_tomas.id = "tomas-local-restricted";
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let (doc_adopt, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex-b"), &[local_tomas]).await?;
+    let mut file = bundle(&mut tx, &fam, "alex", Some("synthetic-alex-b"), &[local_tomas]).await?;
+    file["id"] = json!(Uuid::new_v4().to_string());
+    family::mark_restricted(&mut file["entry"][1]["resource"]);
+    let data = serde_json::to_vec(&file)?;
+    let doc_adopt = store_doc(&mut tx, &env.blobs, &fam, "alex", &data, "relatives.json", JSON).await?;
+    import_fhir(&mut tx, &env.blobs, doc_adopt).await?;
     tx.commit().await?;
     let adopt = one_item(&mut c, doc_adopt, intake::ADOPT).await?;
     let local_id = Uuid::parse_str(
@@ -4636,41 +4642,11 @@ async fn adopting_restricted_local_relative_marks_shared_ancestor_sensitive() ->
             .as_str()
             .expect("adopt item must name local member_id"),
     )?;
-    // Mark the local relative restricted via a normal superseding version (respecting immutability),
-    // and point the open adoption suggestion at that restricted current local row.
     let local_row = family::get(&mut c, local_id).await?.expect("local row");
-    let mut local_restricted = family::MemberIn::new(alex, &local_row.relationship);
-    local_restricted.display_name = local_row.display_name.clone();
-    local_restricted.sex_at_birth = local_row.sex_at_birth.clone();
-    local_restricted.born_year = local_row.born_year;
-    local_restricted.born_date = local_row.born_date.clone();
-    local_restricted.born_precision = local_row.born_precision;
-    local_restricted.born_place = local_row.born_place.clone();
-    local_restricted.deceased = local_row.deceased;
-    local_restricted.death_age = local_row.death_age;
-    local_restricted.death_date = local_row.death_date.clone();
-    local_restricted.death_precision = local_row.death_precision;
-    local_restricted.death_place = local_row.death_place.clone();
-    local_restricted.notes = local_row.notes.clone();
-    local_restricted.conditions = local_row.conditions.to_vec();
-    local_restricted.sensitivity = local_row.sensitivity.clone();
-    local_restricted.restricted = true;
-    let restricted_local = family::supersede(
-        &mut c,
-        local_id,
-        &local_restricted,
-        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(user))),
-        "person",
-        "restrict local relative",
-        family::LinkChange::Keep,
-    )
-    .await?;
-    sqlx::query("update review_item set payload = jsonb_set(payload, '{member_id}', to_jsonb($2::text)) where id = $1")
-        .bind(adopt.id)
-        .bind(restricted_local.id.to_string())
-        .execute(&mut *c)
-        .await?;
-    let adopt = one_item(&mut c, doc_adopt, intake::ADOPT).await?;
+    assert!(
+        local_row.restricted && local_row.sensitivity.is_empty(),
+        "positive control: imported local row carries the generic restriction"
+    );
 
     let preview = intake::preview(&mut c, &adopt, user, None).await?;
     assert_eq!(
@@ -4689,5 +4665,80 @@ async fn adopting_restricted_local_relative_marks_shared_ancestor_sensitive() ->
     );
     let after = the_shared(&mut c, alex).await?;
     assert!(after.is_sensitive(), "adopted shared ancestor must be marked sensitive");
+    Ok(())
+}
+
+/// Adopting a restricted local relative writes a permanent authored `Unit::Restricted` change,
+/// so a non-editor must be refused even when the target shared ancestor is already sensitive
+/// through another profile's file.
+#[tokio::test]
+async fn non_editor_cannot_adopt_restricted_local_relative_into_file_sensitive_ancestor() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = own_family(&mut tx).await?;
+    let (lucia, alex, sam) = (fam.profile("lucia"), fam.user("alex"), fam.user("sam"));
+
+    // Sam, a guardian of Lucía, reads Alex's records (including sensitive files) too, so Sam sees
+    // the shared relative and can open Alex's sensitive file, while not being an editor of it.
+    // Alex's sensitive file creates Tomás, so before.sensitive is true purely from Alex's file
+    // (no authored restriction yet), then Alex links Tomás onto Lucía.
+    let all = ownhealth_core::access::all_scopes();
+    ownhealth_core::access::set_grant(
+        &mut tx,
+        sam,
+        fam.profile("alex"),
+        "caregiver",
+        Some(&all),
+        Some(alex),
+        None,
+    )
+    .await?;
+    sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let link = one_item(&mut tx, linked, intake::LINK).await?;
+    approve(&mut tx, &link, alex, json!({})).await?;
+    let before = the_shared(&mut tx, lucia).await?;
+    let ancestor = before.ancestor_id.expect("shared");
+    assert!(!ancestors::can_edit(&mut tx, ancestor, sam).await?, "Sam is no editor");
+    assert!(
+        before.is_sensitive(),
+        "positive control: ancestor is sensitive via Alex's file"
+    );
+    assert!(!before.restricted, "positive control: no authored restriction yet");
+
+    // An untagged, R-tagged file with the same facts arrives on Lucía's profile -> stored locally
+    // as restricted with an adoption suggestion targeting the already-sensitive ancestor.
+    let mut local_tomas = TOMAS;
+    local_tomas.tag = None;
+    local_tomas.id = "tomas-local-restricted-non-editor";
+    let mut file = bundle(&mut tx, &fam, "lucia", Some("synthetic-lucia-r"), &[local_tomas]).await?;
+    file["id"] = json!(Uuid::new_v4().to_string());
+    family::mark_restricted(&mut file["entry"][1]["resource"]);
+    let data = serde_json::to_vec(&file)?;
+    let doc_adopt = store_doc(&mut tx, &env.blobs, &fam, "lucia", &data, "relatives.json", JSON).await?;
+    import_fhir(&mut tx, &env.blobs, doc_adopt).await?;
+    let adopt = one_item(&mut tx, doc_adopt, intake::ADOPT).await?;
+
+    // Sam (not an editor) must be refused because adoption would author Unit::Restricted.
+    let digest = intake::preview(&mut tx, &adopt, sam, None).await?["digest"].clone();
+    let refused = try_accept(&mut tx, adopt.id, sam, json!({"digest_seen": digest})).await?;
+    assert!(matches!(refused, Some(Error::AccessDenied { .. })), "{refused:?}");
+    let authored_restricted: i64 = sqlx::query_scalar(
+        "select count(*) from family_authored_change where ancestor_id = $1 and unit = 'restricted'",
+    )
+    .bind(ancestor)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(authored_restricted, 0, "non-editor must not author Unit::Restricted");
+
+    // Positive control: Alex (the editor) can adopt it and author the restriction.
+    approve(&mut tx, &adopt, alex, json!({})).await?;
+    let authored_restricted: i64 = sqlx::query_scalar(
+        "select count(*) from family_authored_change where ancestor_id = $1 and unit = 'restricted'",
+    )
+    .bind(ancestor)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(authored_restricted, 1, "editor adoption authors Unit::Restricted");
     Ok(())
 }

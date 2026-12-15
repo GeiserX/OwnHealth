@@ -2310,6 +2310,10 @@ fn validated_ops(
 const EDITOR_ONLY: &str = "Only an editor of this shared relative can change it.";
 const CANNOT_OPEN_FILE: &str = "You cannot open the file this relative comes from.";
 const CONFLICT_CLOSED: &str = "the relative's files are closed to you; leave this for someone who can open them";
+const ONLY_CURRENT_LOCAL: &str = "only a current local relative can be shared";
+const ONLY_DECEASED: &str = "only a deceased relative can be shared";
+const KEEPS_LOCAL: &str = "the profile now keeps this relative local";
+const OTHER_SHARED: &str = "the file's stream now points to another shared relative";
 
 fn editor_only() -> Error {
     Error::AccessDenied {
@@ -2333,10 +2337,10 @@ pub fn phrases() -> Value {
         "decided_elsewhere": DECIDED_ELSEWHERE,
         "shared_relative_changed": ancestors::SHARED_RELATIVE_CHANGED,
         "promotion_imported": ancestors::PROMOTION_IMPORTED_MESSAGE,
-        "only_current_local": "only a current local relative can be shared",
-        "only_deceased": "only a deceased relative can be shared",
-        "keeps_local": "the profile now keeps this relative local",
-        "other_shared": "the file's stream now points to another shared relative",
+        "only_current_local": ONLY_CURRENT_LOCAL,
+        "only_deceased": ONLY_DECEASED,
+        "keeps_local": KEEPS_LOCAL,
+        "other_shared": OTHER_SHARED,
     })
 }
 
@@ -2484,8 +2488,8 @@ pub async fn accept(
         return Err(Error::Review(CLOSED.into()));
     }
     let stale = match binding {
-        Some(None) => Some("the profile now keeps this relative local"),
-        Some(Some(bound)) if bound != target => Some("the file's stream now points to another shared relative"),
+        Some(None) => Some(KEEPS_LOCAL),
+        Some(Some(bound)) if bound != target => Some(OTHER_SHARED),
         _ => None,
     };
     if let Some(reason) = stale {
@@ -2747,10 +2751,10 @@ pub async fn accept_adopt(
     let ctx = Context::load(&mut *conn, item, user).await?;
     let row = super::get(&mut *conn, local).await?.ok_or_else(ancestors::unknown)?;
     if row.ancestor_id.is_some() || row.status != "current" || row.profile_id != ctx.profile {
-        return Err(Error::Lifecycle("only a current local relative can be shared".into()));
+        return Err(Error::Lifecycle(ONLY_CURRENT_LOCAL.into()));
     }
     if !row.deceased {
-        return Err(Error::Invalid("only a deceased relative can be shared".into()));
+        return Err(Error::Invalid(ONLY_DECEASED.into()));
     }
     // the history head is held (review::accept_in); then the document, then the ancestor
     let doc = locked_document(&mut *conn, ctx.obs.document).await?;
@@ -2784,11 +2788,9 @@ pub async fn accept_adopt(
     }
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
     match binding {
-        Some(None) => return Err(Error::Review("the profile now keeps this relative local".into())),
+        Some(None) => return Err(Error::Review(KEEPS_LOCAL.into())),
         Some(Some(bound)) if bound != target => {
-            return Err(Error::Review(
-                "the file's stream now points to another shared relative".into(),
-            ));
+            return Err(Error::Review(OTHER_SHARED.into()));
         }
         _ => {}
     }
@@ -2809,8 +2811,8 @@ pub async fn accept_adopt(
     let seen = digest_sent(edits)?;
     let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
     let restoring = blind || (!may_edit && restores(&mut *conn, target, &ctx.obs, ctx.profile).await?);
-    let restricts = row.restricted && !before.sensitive;
-    // an adoption writes an authored change only when carrying over a local generic restriction
+    // an adoption writes an authored change whenever it carries over a local generic restriction,
+    // even if the shared relative is already sensitive through another profile's file
     precondition(
         seen,
         now,
@@ -2818,7 +2820,7 @@ pub async fn accept_adopt(
         &ctx.obs.relationship,
         &before,
         &after,
-        restricts,
+        row.restricted,
         may_edit,
         restoring,
     )?;

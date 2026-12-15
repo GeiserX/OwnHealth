@@ -1399,10 +1399,11 @@ mod shared_history_tests {
         Ok(())
     }
 
-    /// A pattern cites the shared input that supplied its condition, as selected at the cutoff,
-    /// never the source of the descendant link. Another profile's correction source stays restricted.
+    /// A pattern cites the single shared revision that supplied all of its contributing facts,
+    /// omits any citation when creation and correction sources are mixed, and never cites a
+    /// revision from another profile or the source of a descendant link.
     #[tokio::test]
-    async fn a_pattern_cites_the_shared_revision_that_supplied_its_condition() -> anyhow::Result<()> {
+    async fn a_pattern_cites_a_single_shared_revision_and_omits_mixed_sources() -> anyhow::Result<()> {
         let db = TestDb::new().await?;
         let mut conn = db.pool.acquire().await?;
         let household = ownhealth_core::demo::create_rivera_family(&mut conn, "Synthetic revision citations").await?;
@@ -1418,13 +1419,39 @@ mod shared_history_tests {
         let added = ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
         let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
         ancestors::link_descendant(&mut conn, &shared, alex, "MGRMTH", false, actor, &src).await?;
-        member.sex_at_birth = Some("unknown".into());
+        // the history before any correction, for the read at that version below
+        let before_correction = family::shared::capture(&mut conn, household.household_id).await?;
+
+        // Mixed sources: creation (source A) still supplies sex_at_birth while a condition-only
+        // correction (source B) supplies cancer_ovary -> no single source to cite.
         member.conditions.push(family::FamilyCondition {
             kind: "cancer_ovary".into(),
             ..family::FamilyCondition::default()
         });
-        // the history before the correction, for the read at that version below
-        let before_correction = family::shared::capture(&mut conn, household.household_id).await?;
+        let mixed_change_set = ancestors::correct(&mut conn, &shared, &member, actor).await?;
+        let mixed_src: String =
+            sqlx::query_scalar("select distinct src_id from family_authored_change where change_set = $1")
+                .bind(mixed_change_set)
+                .fetch_one(&mut *conn)
+                .await?;
+        assert_ne!(mixed_src, shared.src_id);
+
+        let of = |rows: Vec<Relative>, id: Uuid| rows.into_iter().find(|row| row.id == id).expect("relative");
+        let mixed_on_sam = of(
+            relatives(&mut conn, &sam_reader, sam, true, day, LinkedAccess::Ordinary).await?,
+            shared.id,
+        );
+        assert_eq!(mixed_on_sam.conditions.len(), 1);
+        assert_eq!(
+            mixed_on_sam.src, None,
+            "mixed creation and correction sources omit a single citation"
+        );
+
+        // Single revision source: re-authoring both sex_at_birth and the condition in one
+        // correction leaves a single contributing source, which Sam cites and Alex does not.
+        let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
+        member.sex_at_birth = Some("unknown".into());
+        member.conditions[0].onset_age = Some(55);
         let change_set = ancestors::correct(&mut conn, &shared, &member, actor).await?;
         let revision_src: String =
             sqlx::query_scalar("select distinct src_id from family_authored_change where change_set = $1")
@@ -1432,8 +1459,8 @@ mod shared_history_tests {
                 .fetch_one(&mut *conn)
                 .await?;
         assert_ne!(revision_src, shared.src_id);
+        assert_ne!(revision_src, mixed_src);
 
-        let of = |rows: Vec<Relative>, id: Uuid| rows.into_iter().find(|row| row.id == id).expect("relative");
         let on_sam = of(
             relatives(&mut conn, &sam_reader, sam, true, day, LinkedAccess::Ordinary).await?,
             shared.id,
