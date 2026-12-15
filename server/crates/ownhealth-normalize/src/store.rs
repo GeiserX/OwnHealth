@@ -1134,17 +1134,22 @@ pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option
             display,
         } = reviewed
         {
+            // Fast path: when the stored UCUM code matches the printed unit verbatim (the common
+            // case), avoid unit parsing and LOINC lookup on hot paths like the rules engine.
+            if display == Some(ucum) {
+                return None;
+            }
             let stored = unit_of(Some(ucum), None);
             let printed = unit_of(None, display);
-            let loinc_printed = source
+            if stored.is_none() || crate::units::same_scale(printed.as_deref(), stored.as_deref()) {
+                return None;
+            }
+            let loinc_matches = source
                 .loinc
                 .and_then(|l| tables::loinc_codes().get(l))
-                .and_then(|code| crate::resolve::unit_reading(printed.as_deref(), Some(code)));
-            let matches_printed = crate::units::same_scale(printed.as_deref(), stored.as_deref())
-                || loinc_printed
-                    .as_deref()
-                    .is_some_and(|lp| crate::units::same_scale(Some(lp), stored.as_deref()));
-            if stored.is_some() && !matches_printed {
+                .and_then(|code| crate::resolve::unit_reading(printed.as_deref(), Some(code)))
+                .is_some_and(|lp| crate::units::same_scale(Some(lp.as_str()), stored.as_deref()));
+            if !loinc_matches {
                 return Some(ucum.to_string());
             }
         }
