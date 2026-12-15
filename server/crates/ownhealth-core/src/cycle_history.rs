@@ -304,9 +304,22 @@ pub const OVERLAP_CODE: &str = "period_overlap";
 /// The database constraint that refuses two current periods of one profile that share a day.
 const OVERLAP_CONSTRAINT: &str = "cycle_interval_no_overlap";
 
-/// Assign the transaction an XID before stamping `recorded_at`/`superseded_at`/`linked_at` with
-/// `clock_timestamp()`, so `committed_cutoff` sees any in-flight cycle writer via `backend_xid`.
+/// Advisory lock key `(classid, objid)` taken in shared mode by every cycle writer before it
+/// stamps `recorded_at`, `superseded_at`, or `linked_at` with `clock_timestamp()`.
+/// `ownhealth-mcp`'s `committed_cutoff` inspects `pg_locks` for this key so page cutoffs wait
+/// only for in-flight cycle writers, not unrelated database transactions.
+pub const CYCLE_WRITE_LOCK_CLASSID: i32 = 0x4f48_4359; // "OHCY"
+pub const CYCLE_WRITE_LOCK_OBJID: i32 = 1;
+
+/// Mark this transaction as an in-flight cycle writer (shared advisory lock first, then XID)
+/// before stamping `recorded_at`/`superseded_at`/`linked_at` with `clock_timestamp()`, so
+/// `committed_cutoff` pins strictly before any in-flight cycle writer and ignores unrelated ones.
 pub(crate) async fn claim_write_xid(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock_shared($1, $2)")
+        .bind(CYCLE_WRITE_LOCK_CLASSID)
+        .bind(CYCLE_WRITE_LOCK_OBJID)
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("select pg_current_xact_id()").execute(conn).await?;
     Ok(())
 }

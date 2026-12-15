@@ -566,6 +566,16 @@ struct ImportBody {
     reason: Option<String>,
 }
 
+fn import_audit_event(principal: &Principal, perm: &Permission, plan: &csvi::ImportPlan) -> AuditEvent {
+    let shown = plan.compared_ids();
+    let mut ev = audit_event(principal, perm, "read", "cycle_import", &shown);
+    let hidden = plan.hidden_compared_count();
+    if hidden > 0 {
+        ev.withheld = Some(json!({ "hidden": hidden }));
+    }
+    ev
+}
+
 async fn import_preview(
     State(rt): State<Runtime>,
     caller: Caller,
@@ -581,14 +591,9 @@ async fn import_preview(
     let hidden = hidden_cycle_ids(&mut tx, &perm).await?;
     let plan = csvi::plan_import_gated(&mut tx, &perm, &parsed, &hidden).await?;
     tx.commit().await?;
-    // every stored record a row was compared with, a period overlapping several included
-    let shown = plan.compared_ids();
-    audit_at(
-        &rt,
-        &audit_event(&caller.0, &perm, "read", "cycle_import", &shown),
-        read_at,
-    )
-    .await?;
+    // every visible stored record a row was compared with; hidden ones are counted in `withheld`
+    let ev = import_audit_event(&caller.0, &perm, &plan);
+    audit_at(&rt, &ev, read_at).await?;
     Ok((StatusCode::OK, Json(json!(plan))))
 }
 
@@ -622,9 +627,10 @@ async fn import_commit(
     }
     plan.check_resolutions(&body.resolutions)?;
     // The confirmation compared the file with these stored records, whether or not it writes: they
-    // are read, as the preview's audit says (the same set, `ImportPlan::compared_ids`).
-    let compared = plan.compared_ids();
-    audit(&mut tx, &caller.0, &perm, "read", "cycle_import", &compared).await?;
+    // are read, as the preview's audit says (the same set, `ImportPlan::compared_ids`, with hidden
+    // records counted in `withheld`).
+    let ev = import_audit_event(&caller.0, &perm, &plan);
+    write_audit(&mut tx, &ev).await?;
     if plan.writes(&body.resolutions) == 0 {
         tx.commit().await?;
         return Ok((

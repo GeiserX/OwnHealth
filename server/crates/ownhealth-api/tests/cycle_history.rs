@@ -3988,3 +3988,166 @@ async fn reviewer_cannot_accept_proposal_after_cgm_link_added() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn unrelated_writer_xid_does_not_hide_fresh_cycle_write() -> R {
+    let a = app().await?;
+    // Hold an unrelated write transaction open with an XID (no cycle advisory lock).
+    let mut writer = a.rt.pool.begin().await?;
+    sqlx::query("select pg_current_xact_id()").execute(&mut *writer).await?;
+
+    // Write a fresh cycle day via REST while the unrelated writer holds its XID.
+    let (s, created) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-15", "flow": "medium"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().context("created id")?;
+
+    // A fresh MCP list_cycle_entries call must see the committed cycle write immediately.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let list = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    assert_eq!(tool_error(&list), None, "{list}");
+    let records = list["structuredContent"]["data"]["records"].to_string();
+    assert!(
+        records.contains(id),
+        "unrelated open writer with XID hid fresh cycle write {id}: {records}"
+    );
+    drop(writer);
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_preview_audit_redacts_hidden_period_id() -> R {
+    let a = app().await?;
+    let csv = "record,start,end\nperiod,2026-08-01,2026-08-05\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+    let doc_id: Uuid = done["document_id"].as_str().context("doc")?.parse()?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(doc_id)
+    .execute(&a.rt.pool)
+    .await?;
+
+    let (s, all) = req(&a, "alex", Method::GET, "/profiles/alex/cycle/intervals", None).await?;
+    assert_eq!(s, StatusCode::OK, "{all}");
+    let hidden_id = all["items"][0]["id"].as_str().context("hidden id")?.to_string();
+
+    // Caregiver sam has read:records + read:sensitive, WITHOUT read:wearables.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:records", "read:sensitive"]).await?;
+
+    // Preview a CSV overlapping the hidden period.
+    let (s, prev) = post_as(
+        &a,
+        "sam",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": "record,start,end\nperiod,2026-08-03,2026-08-07\n"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev}");
+
+    // Caregiver reads /api/audit: the cycle_import audit row must NOT contain the hidden period ID,
+    // and must record only the withheld count.
+    let (s, audit_body) = req(&a, "sam", Method::GET, "/audit?profile=alex", None).await?;
+    assert_eq!(s, StatusCode::OK, "{audit_body}");
+    let audit_str = audit_body.to_string();
+    assert!(
+        !audit_str.contains(&hidden_id),
+        "GET /api/audit disclosed hidden period id {hidden_id}: {audit_str}"
+    );
+    let items = audit_body["items"].as_array().context("audit items")?;
+    let import_row = items
+        .iter()
+        .find(|row| row["resource_type"].as_str() == Some("cycle_import"))
+        .context("cycle_import audit row")?;
+    assert_eq!(import_row["withheld"], json!({"hidden": 1}), "{import_row}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_pagination_hides_cycle_write_from_earlier_open_transaction() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    // Seed two entries so limit=1 returns 2026-08-03 on page 1 and 2026-08-01 on page 2.
+    for (date, flow) in [("2026-08-03", "heavy"), ("2026-08-01", "light")] {
+        let (s, row) = post(&a, "/profiles/alex/cycle", json!({"date": date, "flow": flow})).await?;
+        assert_eq!(s, StatusCode::CREATED, "{row}");
+    }
+
+    // Begin a transaction and run a read statement so xact_start is set (no XID yet).
+    let mut tx = a.rt.pool.begin().await?;
+    let _: i32 = sqlx::query_scalar("select 1").fetch_one(&mut *tx).await?;
+    let perm = effective_permission(
+        &mut tx,
+        &Principal::session(a.family.user("alex"), a.family.household_id),
+        alex,
+    )
+    .await?;
+
+    // Run page 1 of MCP list_cycle_entries while tx is open without an XID: pins the cutoff.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let page1 = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex", "limit": 1})).await?;
+    assert_eq!(tool_error(&page1), None, "{page1}");
+    let cursor = page1["structuredContent"]["next_cursor"]
+        .as_str()
+        .context("next_cursor")?
+        .to_string();
+
+    // Now write a new cycle entry (2026-08-02, which sorts onto page 2) inside the earlier open
+    // transaction and commit it before page 2 is fetched.
+    let inserted = ownhealth_core::private_records::add_cycle_entry(
+        &mut tx,
+        &perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: alex,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 2).context("date")?,
+            flow: Some("medium".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(None)),
+        "person",
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Page 2 with the cursor must NOT contain the late-written row from the earlier transaction.
+    let page2 = tool(
+        &a,
+        &full,
+        "list_cycle_entries",
+        json!({"profile": "alex", "limit": 1, "cursor": cursor}),
+    )
+    .await?;
+    assert_eq!(tool_error(&page2), None, "{page2}");
+    let page2_records = page2["structuredContent"]["data"]["records"].to_string();
+    assert!(
+        !page2_records.contains(&inserted.id.to_string()) && !page2_records.contains("2026-08-02"),
+        "page 2 leaked cycle write committed after page 1 cutoff: {page2_records}"
+    );
+    assert!(
+        page2_records.contains("2026-08-01"),
+        "page 2 missing older entry: {page2_records}"
+    );
+    assert!(
+        page2["structuredContent"]["next_cursor"].is_null(),
+        "page 2 should have no further pages: {page2}"
+    );
+
+    // Control: a fresh call without the cursor sees the committed row.
+    let fresh = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    assert_eq!(tool_error(&fresh), None, "{fresh}");
+    assert!(
+        fresh["structuredContent"]["data"]["records"]
+            .to_string()
+            .contains(&inserted.id.to_string()),
+        "fresh call did not see committed row: {fresh}"
+    );
+    Ok(())
+}

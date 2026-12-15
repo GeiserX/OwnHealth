@@ -764,11 +764,15 @@ pub struct PlannedRow {
     /// The stored record of a row with one comparison target.
     #[serde(skip)]
     pub existing_id: Option<Uuid>,
-    /// Every stored record the row was compared with, `existing_id` included: a period that
+    /// Every visible stored record the row was compared with, `existing_id` included: a period that
     /// overlaps several stored periods names them all, though it has no single target. The read
     /// audits of the preview and the confirmation name these ([`ImportPlan::compared_ids`]).
     #[serde(skip)]
     pub compared: Vec<Uuid>,
+    /// Stored records hidden from this caller that the row was compared with; hashed into the
+    /// fingerprint and counted in the audit's `withheld` field, never named in `compared_ids()`.
+    #[serde(skip)]
+    pub hidden_compared: Vec<Uuid>,
     /// Other lines that would write to the same stored record (the first few); only one may
     /// replace it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -802,11 +806,22 @@ pub struct ImportPlan {
 }
 
 impl ImportPlan {
-    /// Every stored record the plan compared a row with, once each and sorted: what a preview or a
-    /// confirmation of this file read, for its audit row.
+    /// Every visible stored record the plan compared a row with, once each and sorted: what a
+    /// preview or a confirmation of this file read, for its audit row. Hidden records are excluded.
     pub fn compared_ids(&self) -> Vec<String> {
         let ids: BTreeSet<Uuid> = self.rows.iter().flat_map(|r| r.compared.iter().copied()).collect();
         ids.iter().map(Uuid::to_string).collect()
+    }
+
+    /// Number of distinct stored records hidden from this caller that the plan compared a row with,
+    /// for the audit row's `withheld` count without disclosing their IDs.
+    pub fn hidden_compared_count(&self) -> usize {
+        let ids: BTreeSet<Uuid> = self
+            .rows
+            .iter()
+            .flat_map(|r| r.hidden_compared.iter().copied())
+            .collect();
+        ids.len()
     }
 }
 
@@ -1226,6 +1241,13 @@ pub async fn plan_import_gated(
         for id in &compared {
             digest.update(format!(",{id}"));
         }
+        let (mut hidden_compared, mut visible_compared): (Vec<Uuid>, Vec<Uuid>) =
+            compared.into_iter().partition(|id| hidden_records.contains(id));
+        visible_compared.extend(existing_id);
+        visible_compared.sort();
+        visible_compared.dedup();
+        hidden_compared.sort();
+        hidden_compared.dedup();
         rows.push(PlannedRow {
             line: row.line,
             record: row.record,
@@ -1236,14 +1258,10 @@ pub async fn plan_import_gated(
                 .flatten(),
             existing,
             existing_id,
-            // what the read audits name: the record the row names and every period it overlaps
-            compared: {
-                let mut ids = compared;
-                ids.extend(existing_id);
-                ids.sort();
-                ids.dedup();
-                ids
-            },
+            // what the read audits name: visible records the row names or overlaps (hidden records
+            // stay out of compared_ids and are counted only in hidden_compared)
+            compared: visible_compared,
+            hidden_compared,
             same_record: Vec::new(),
             same_record_more: 0,
             problems,
