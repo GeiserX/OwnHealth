@@ -125,9 +125,17 @@ pub async fn list_items(
         .await?)
 }
 
-/// Lock a held item for its release (`select ... for update`); `Error::Review` when it is not held.
-pub async fn lock_held(conn: &mut PgConnection, id: Uuid) -> Result<QuarantineItem> {
-    let sql = format!("select {COLS} from quarantine_item where id = $1 for update");
+/// Lock a held item for its release into `profile`: the profile row in share mode, then the item's row
+/// `FOR UPDATE`, in one acquisition of the lock order (`lock_set`). A profile delete takes the profile
+/// first and deletes its held mail after, so a release that held the item while it waited for the
+/// profile would close a cycle with it. `Error::Review` when the item is not held.
+pub async fn lock_held(conn: &mut PgConnection, id: Uuid, profile: Uuid) -> Result<QuarantineItem> {
+    crate::lock_set::LockSet::new()
+        .profile(profile, crate::lock_set::RowMode::Share)
+        .quarantine_item(id)
+        .acquire(&mut *conn)
+        .await?;
+    let sql = format!("select {COLS} from quarantine_item where id = $1");
     let item: Option<QuarantineItem> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(&mut *conn)

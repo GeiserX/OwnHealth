@@ -65,8 +65,11 @@ const GENOME: &[&str] = &[
 
 /// How often the job says how far it got.
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
-/// How many times a file is tried again when its owners change between the key lookup and the lock.
+/// How many times a file is tried again when its owners change between the key lookup and the lock, or
+/// while another upload of the same bytes claims the plain copy that must go.
 const TRIES: usize = 3;
+/// How long the run waits before it looks again at a plain copy another upload claims.
+const PLAIN_BUSY_WAIT: Duration = Duration::from_millis(500);
 /// How many error lines the report keeps.
 const ERRORS_KEPT: usize = 20;
 /// How many kept files the report names, of each kind.
@@ -273,8 +276,8 @@ async fn owners(conn: &mut PgConnection, sha: &[u8], locked: bool) -> Result<Own
     Ok(out)
 }
 
-/// Lock the rows `rows` names until the transaction ends: documents, imaging uploads and genome datasets
-/// through the lock primitive, in its order, then the held mail, ancestor evidence and inbox rows, which
+/// Lock the rows `rows` names until the transaction ends: documents, imaging uploads, genome datasets and
+/// held mails through the lock primitive, in its order, then the ancestor evidence and inbox rows, which
 /// are outside that order, each by key. The caller holds the profiles and the copy lock, which come
 /// first.
 async fn lock_owner_rows(conn: &mut PgConnection, rows: &OwnerRows) -> Result<()> {
@@ -288,14 +291,12 @@ async fn lock_owner_rows(conn: &mut PgConnection, rows: &OwnerRows) -> Result<()
     for &dataset in &rows.datasets {
         set.dataset(dataset);
     }
+    for &item in &rows.held {
+        set.quarantine_item(item);
+    }
     // Rows only, after the profiles and the copy lock the caller holds. A row that went meanwhile is
     // left alone: the copy below reads the rows again under these locks.
     ownhealth_core::lock_set::lock_rows(&mut *conn, &set).await?;
-    let held: Vec<Uuid> = rows.held.iter().copied().collect();
-    sqlx::query("select id from quarantine_item where id = any($1) order by id for update")
-        .bind(&held)
-        .execute(&mut *conn)
-        .await?;
     let evidence: Vec<Uuid> = rows.evidence.iter().copied().collect();
     sqlx::query("select id from family_ancestor_document where id = any($1) order by id for update")
         .bind(&evidence)
@@ -385,7 +386,9 @@ async fn warm(blobs: &BlobStore, owners: &[BlobOwner]) -> Result<()> {
 /// row that names it says whose it is (a backup that reads the row in between finds the plain file).
 async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut FileProgress) -> Result<Outcome> {
     let bytes = sha256_hex_to_bytes(sha)?;
-    for _ in 0..TRIES {
+    let mut tries = 0;
+    while tries < TRIES {
+        tries += 1;
         let mut conn = pool.acquire().await?;
         let before = owners(&mut conn, &bytes, false).await?;
         warm(blobs, &before.owners).await?;
@@ -403,11 +406,27 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
         if ownhealth_core::review_locks::lock_existing_profiles(&mut tx, &profiles).await? != profiles {
             continue;
         }
-        // a backup that copies the files now may name the plain file: wait for its copy
-        if !blobs::removal_lock(&mut tx, false).await? {
+        // A backup that copies the files now may name the plain file. Its copy is never waited for
+        // while this transaction holds the profiles, which would stall every write and deletion of
+        // them for the whole copy: roll back, wait in a transaction that holds nothing, and look again
+        // (a wait spends no try).
+        if !blobs::claim_folders(&mut tx).await? {
+            tx.rollback().await?;
             tracing::info!("waiting for a running backup to finish copying the files");
-            blobs::removal_lock(&mut tx, true).await?;
+            blobs::wait_for_copy(&mut conn).await?;
+            tries -= 1;
+            continue;
         }
+        // The write claims of the copies this run seals, one for each owner, before the owners' rows: the
+        // copies land under them ([`BlobStore::rekey_claimed`]), and an owner that came later is not covered, so
+        // the run looks again.
+        let writes: Vec<(BlobOwner, &str)> = before
+            .owners
+            .iter()
+            .filter(|owner| !matches!(owner, BlobOwner::Reference))
+            .map(|owner| (*owner, sha))
+            .collect();
+        let write = blobs::claim_writes(&mut tx, &writes, blobs::ClaimMode::Write).await?;
         lock_owner_rows(&mut tx, &before.rows).await?;
         let now = owners(&mut tx, &bytes, true).await?;
         // A row that names the file came after the lookup (a move, a new link): lock it too, and an owner
@@ -418,19 +437,28 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
         if !now.named() {
             return Ok(Outcome::Unnamed);
         }
+        // The removal claim of the plain copy, last of this transaction's locks: it never waits, and
+        // while a writer of any owner claims the same bytes the plain copy stays, for the next run.
+        let removal = match blobs::claim(&mut tx, BlobOwner::Reference, sha, blobs::ClaimMode::RemoveForgotten).await? {
+            blobs::Claimed::Remove(removal) => removal,
+            _ => continue,
+        };
         let claimed = !now.claims.is_empty();
         let (store, sha_owned, owners_now) = (blobs.clone(), sha.to_string(), now.owners.clone());
         let removed_plain = !now.ownerless && !claimed;
+        // A writer of another upload of the same bytes holds the plain copy's claim: it stays for now, and
+        // this file is not done until it goes (the run looks again, and says so when it runs out of tries).
+        let plain_busy = removed_plain && !removal.plain();
         let (sealed, removal) = tokio::task::spawn_blocking(move || {
             let mut sealed = 0;
             let removal = (|| -> Result<bool> {
                 for owner in owners_now {
                     // Verify the plain file against its sha256 before placing each copy.
-                    if store.rekey(BlobOwner::Reference, owner, &sha_owned)? {
+                    if store.rekey_claimed(&write, BlobOwner::Reference, owner, &sha_owned)? {
                         sealed += 1;
                     }
                 }
-                Ok(removed_plain && store.drop_plain(&sha_owned)?)
+                Ok(removed_plain && store.retire_plain(&removal)?)
             })();
             (sealed, removal)
         })
@@ -453,6 +481,10 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
         if claimed {
             continue; // the rows say their profile now: the plain file goes next
         }
+        if plain_busy {
+            tokio::time::sleep(PLAIN_BUSY_WAIT).await;
+            continue;
+        }
         return Ok(if now.ownerless {
             Outcome::Ownerless
         } else {
@@ -461,7 +493,7 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
     }
     Err(io::Error::new(
         io::ErrorKind::WouldBlock,
-        "the file's owners kept changing while it was sealed; run the job again",
+        "the file's owners kept changing, or another upload kept its plain copy, while it was sealed; run the job again",
     )
     .into())
 }

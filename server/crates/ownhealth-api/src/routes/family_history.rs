@@ -1063,14 +1063,14 @@ async fn store_ancestor_document(
     sensitive: bool,
 ) -> Result<FamilyDocument, ApiError> {
     let id = Uuid::new_v4();
-    let (hash, size) = rt
-        .blobs
-        .put_async(
-            ownhealth_core::blobs::BlobOwner::Pending(id),
-            std::io::Cursor::new(bytes),
-        )
-        .await
-        .map_err(ownhealth_core::Error::from)?;
+    // lands under this transaction's write claim, held until the row that names it commits
+    let (hash, size) = ownhealth_core::arrive::store_bytes(
+        &mut *conn,
+        &rt.blobs,
+        ownhealth_core::blobs::BlobOwner::Pending(id),
+        bytes.to_vec(),
+    )
+    .await?;
     sqlx::query(
         "insert into family_ancestor_document
            (id, ancestor_id, staged_profile_id, blob_sha256, filename, mime, size_bytes, sensitivity, uploaded_by, created_at)

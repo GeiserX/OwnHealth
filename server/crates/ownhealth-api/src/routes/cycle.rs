@@ -616,41 +616,24 @@ async fn import_commit(
         reason.to_string()
     };
     let reason = reason.as_str();
-    let mut tx = rt.pool.begin().await?;
-    let perm = require_writer(&mut tx, &caller, &p).await?;
-    // One importer at a time per profile, so the plan cannot change between the check and the writes.
-    ch::lock_profile_periods(&mut tx, perm.profile.id).await?;
-    let hidden = hidden_cycle_ids(&mut tx, &perm).await?;
-    let plan = csvi::plan_import_gated(&mut tx, &perm, &parsed, &hidden).await?;
-    if plan.fingerprint != body.fingerprint {
-        return Err(csvi::stale_preview().into());
-    }
-    plan.check_resolutions(&body.resolutions)?;
-    // The confirmation compared the file with these stored records, whether or not it writes: they
-    // are read, as the preview's audit says (the same set, `ImportPlan::compared_ids`, with hidden
-    // records counted in `withheld`).
-    let ev = import_audit_event(&caller.0, &perm, &plan);
-    write_audit(&mut tx, &ev).await?;
-    if plan.writes(&body.resolutions) == 0 {
-        tx.commit().await?;
-        return Ok((
-            StatusCode::OK,
-            Json(json!({ "document_id": null, "outcome": csvi::ImportOutcome {
-                unchanged: plan.counts.unchanged,
-                kept: body.resolutions.values().filter(|r| **r == Resolution::Keep).count(),
-                unresolved: plan.counts.conflict.saturating_sub(body.resolutions.len()),
-                invalid: plan.counts.invalid,
-                ..Default::default()
-            } })),
-        ));
-    }
-    // The document names the file by its hash before the bytes are stored: every check and write
-    // below runs first, and the file is stored last, just before the commit. A refusal (a reason,
-    // a stale preview, a taken date) leaves no file behind, and no cleanup has to decide whether
-    // another import of the same bytes still needs them.
+    let (household_id, profile_id) = {
+        let mut c = rt.pool.acquire().await?;
+        let perm = require_writer(&mut c, &caller, &p).await?;
+        (perm.profile.household_id, perm.profile.id)
+    };
     let bytes = body.csv.into_bytes();
     let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-    let sha = parsed.sha256.clone();
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
+    let store = rt.blobs.clone();
+    let staged_one = tokio::task::spawn_blocking(move || store.stage(owner, &bytes[..]))
+        .await
+        .map_err(|e| ownhealth_core::Error::Io(std::io::Error::other(e)))?
+        .map_err(ownhealth_core::Error::from)?;
+    let sha = staged_one.sha256().to_string();
+    if sha != parsed.sha256 {
+        return Err(ownhealth_core::Error::Io(std::io::Error::other("the staged cycle CSV has another hash")).into());
+    }
+    let mut staged = vec![staged_one];
     let filename = body
         .filename
         .as_deref()
@@ -658,53 +641,108 @@ async fn import_commit(
         .filter(|f| !f.is_empty())
         .unwrap_or("cycle.csv")
         .to_string();
-    let doc = create_document(
-        &mut tx,
-        &NewDocument {
-            filename: Some(&filename),
-            doc_type: Some(CYCLE_DOC_TYPE),
-            ..NewDocument::upload(perm.profile.household_id, Some(perm.profile.id), &sha, "text/csv", size)
-        },
-    )
-    .await?;
-    // The same bytes may already be a document of this profile (an upload in Documents): it holds
-    // cycle data all the same, so it takes the cycle type, which only a cycle reader sees.
-    sqlx::query(
-        "update document set doc_type = $2, flags = flags || jsonb_build_object('sensitive', true) where id = $1",
-    )
-    .bind(doc.id)
-    .bind(CYCLE_DOC_TYPE)
-    .execute(&mut *tx)
-    .await?;
-    let source = ImportSource {
-        user_id: caller.0.user_id,
-        document_id: doc.id,
-        reason: if reason.is_empty() { "import" } else { reason },
-    };
-    let outcome = csvi::commit_import(&mut tx, &perm, &parsed, &plan, &body.resolutions, &source).await?;
-    audit(
-        &mut tx,
-        &caller.0,
-        &perm,
-        "import",
-        "cycle_import",
-        &[doc.id.to_string()],
-    )
-    .await?;
-    let blobs = rt.blobs.clone();
-    let owner = ownhealth_core::blobs::BlobOwner::Profile(perm.profile.id);
-    let stored = tokio::task::spawn_blocking(move || blobs.put_bytes(owner, &bytes))
-        .await
-        .map_err(|e| ownhealth_core::Error::Io(std::io::Error::other(e)))?
-        .map_err(ownhealth_core::Error::from)?;
-    if stored != sha {
-        return Err(ownhealth_core::Error::Io(std::io::Error::other("the stored cycle CSV has another hash")).into());
+    for _ in 0..3 {
+        let hold = {
+            let mut c = rt.pool.acquire().await?;
+            ownhealth_core::blobs::hold_request_files(&mut c, household_id, profile_id, &[sha.as_str()]).await?
+        };
+        let mut tx = rt.pool.begin().await?;
+        let perm = require_writer(&mut tx, &caller, &p).await?;
+        if perm.profile.id != profile_id {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "profile_changed",
+                "The profile changed during the import.",
+            ));
+        }
+        // Global review lock order: profile (step 1), period export key (step 2), then blob write
+        // claim (step 3), before any document or cycle row lock.
+        if !ownhealth_core::lock_set::lock_profile(&mut tx, perm.profile.id, ownhealth_core::lock_set::RowMode::Share)
+            .await?
+        {
+            return Err(ownhealth_core::Error::NotFound("The profile is unavailable.".into()).into());
+        }
+        // One importer at a time per profile, so the plan cannot change between the check and the writes.
+        ch::lock_profile_periods(&mut tx, perm.profile.id).await?;
+        let claim = ownhealth_core::blobs::claim_writes(
+            &mut tx,
+            &[(owner, sha.as_str())],
+            ownhealth_core::blobs::ClaimMode::Write,
+        )
+        .await?;
+        let hidden = hidden_cycle_ids(&mut tx, &perm).await?;
+        let plan = csvi::plan_import_gated(&mut tx, &perm, &parsed, &hidden).await?;
+        if plan.fingerprint != body.fingerprint {
+            return Err(csvi::stale_preview().into());
+        }
+        plan.check_resolutions(&body.resolutions)?;
+        // The confirmation compared the file with these stored records, whether or not it writes: they
+        // are read, as the preview's audit says (the same set, `ImportPlan::compared_ids`, with hidden
+        // records counted in `withheld`).
+        let ev = import_audit_event(&caller.0, &perm, &plan);
+        write_audit(&mut tx, &ev).await?;
+        if plan.writes(&body.resolutions) == 0 {
+            if hold.lock_waiting(&mut tx).await? {
+                hold.release(&mut tx).await?;
+            }
+            tx.commit().await?;
+            return Ok((
+                StatusCode::OK,
+                Json(json!({ "document_id": null, "outcome": csvi::ImportOutcome {
+                    unchanged: plan.counts.unchanged,
+                    kept: body.resolutions.values().filter(|r| **r == Resolution::Keep).count(),
+                    unresolved: plan.counts.conflict.saturating_sub(body.resolutions.len()),
+                    invalid: plan.counts.invalid,
+                    ..Default::default()
+                } })),
+            ));
+        }
+        if ownhealth_core::blobs::land_staged_held(&mut tx, claim, &hold, &mut staged)
+            .await?
+            .is_none()
+        {
+            continue;
+        }
+        let doc = create_document(
+            &mut tx,
+            &NewDocument {
+                filename: Some(&filename),
+                doc_type: Some(CYCLE_DOC_TYPE),
+                ..NewDocument::upload(perm.profile.household_id, Some(perm.profile.id), &sha, "text/csv", size)
+            },
+        )
+        .await?;
+        // The same bytes may already be a document of this profile (an upload in Documents): it holds
+        // cycle data all the same, so it takes the cycle type, which only a cycle reader sees.
+        sqlx::query(
+            "update document set doc_type = $2, flags = flags || jsonb_build_object('sensitive', true) where id = $1",
+        )
+        .bind(doc.id)
+        .bind(CYCLE_DOC_TYPE)
+        .execute(&mut *tx)
+        .await?;
+        let source = ImportSource {
+            user_id: caller.0.user_id,
+            document_id: doc.id,
+            reason: if reason.is_empty() { "import" } else { reason },
+        };
+        let outcome = csvi::commit_import(&mut tx, &perm, &parsed, &plan, &body.resolutions, &source).await?;
+        audit(
+            &mut tx,
+            &caller.0,
+            &perm,
+            "import",
+            "cycle_import",
+            &[doc.id.to_string()],
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({ "document_id": doc.id, "outcome": outcome })),
+        ));
     }
-    tx.commit().await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "document_id": doc.id, "outcome": outcome })),
-    ))
+    Err(ownhealth_core::Error::Lifecycle("The import waited too long to file its CSV.".into()).into())
 }
 
 // -------------------------------------------------------------------- Export ----
