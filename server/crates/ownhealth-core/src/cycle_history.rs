@@ -304,20 +304,20 @@ pub const OVERLAP_CODE: &str = "period_overlap";
 /// The database constraint that refuses two current periods of one profile that share a day.
 const OVERLAP_CONSTRAINT: &str = "cycle_interval_no_overlap";
 
-/// Advisory lock key `(classid, objid)` taken in shared mode by every cycle writer before it
-/// stamps `recorded_at`, `superseded_at`, or `linked_at` with `clock_timestamp()`.
-/// `ownhealth-mcp`'s `committed_cutoff` inspects `pg_locks` for this key so page cutoffs wait
-/// only for in-flight cycle writers, not unrelated database transactions.
+/// Advisory lock classid taken in shared mode with `objid = pg_catalog.hashtext(profile_id::text)`
+/// by every cycle writer before it stamps `recorded_at`, `superseded_at`, or `linked_at` with
+/// `clock_timestamp()`. `ownhealth-mcp`'s `committed_cutoff` inspects `pg_locks` for this per-profile
+/// key so page cutoffs wait only for in-flight cycle writers on the same profile.
 pub const CYCLE_WRITE_LOCK_CLASSID: i32 = 0x4f48_4359; // "OHCY"
-pub const CYCLE_WRITE_LOCK_OBJID: i32 = 1;
 
-/// Mark this transaction as an in-flight cycle writer (shared advisory lock first, then XID)
-/// before stamping `recorded_at`/`superseded_at`/`linked_at` with `clock_timestamp()`, so
-/// `committed_cutoff` pins strictly before any in-flight cycle writer and ignores unrelated ones.
-pub(crate) async fn claim_write_xid(conn: &mut PgConnection) -> Result<()> {
-    sqlx::query("select pg_advisory_xact_lock_shared($1, $2)")
+/// Mark this transaction as an in-flight cycle writer for `profile_id` (per-profile shared advisory
+/// lock first, then XID) before stamping `recorded_at`/`superseded_at`/`linked_at` with
+/// `clock_timestamp()`, so `committed_cutoff` pins strictly before any in-flight cycle writer on
+/// that profile and ignores unrelated transactions and writers on other profiles.
+pub(crate) async fn claim_write_xid(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock_shared($1, pg_catalog.hashtext($2::text))")
         .bind(CYCLE_WRITE_LOCK_CLASSID)
-        .bind(CYCLE_WRITE_LOCK_OBJID)
+        .bind(profile_id)
         .execute(&mut *conn)
         .await?;
     sqlx::query("select pg_current_xact_id()").execute(conn).await?;
@@ -432,7 +432,7 @@ pub async fn add_interval(
     }
     require_sensitive_write(perm)?;
     let valid = validate_interval(input)?;
-    claim_write_xid(&mut *conn).await?;
+    claim_write_xid(&mut *conn, perm.profile.id).await?;
     lock_profile_periods(&mut *conn, perm.profile.id).await?;
     if let Some(other) = overlapping_periods(&mut *conn, perm.profile.id, &valid, None)
         .await?
@@ -506,7 +506,7 @@ pub async fn correct_interval(
 ) -> Result<CycleIntervalRow> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm)?;
-    claim_write_xid(&mut *conn).await?;
+    claim_write_xid(&mut *conn, perm.profile.id).await?;
     lock_profile_periods(&mut *conn, perm.profile.id).await?;
     let old = lock_interval(&mut *conn, perm, id).await?;
     if old.status != "current" {
@@ -543,7 +543,7 @@ pub async fn correct_interval(
 pub async fn retract_interval(conn: &mut PgConnection, perm: &Permission, id: Uuid, reason: &str) -> Result<()> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm)?;
-    claim_write_xid(&mut *conn).await?;
+    claim_write_xid(&mut *conn, perm.profile.id).await?;
     lock_profile_periods(&mut *conn, perm.profile.id).await?;
     let old = lock_interval(&mut *conn, perm, id).await?;
     if old.status != "current" {
@@ -580,7 +580,7 @@ pub async fn link_source(
     src: &SrcRef,
 ) -> Result<String> {
     require_sensitive_write(perm)?;
-    claim_write_xid(&mut *conn).await?;
+    claim_write_xid(&mut *conn, perm.profile.id).await?;
     let (entry, interval) = match record {
         CycleRecord::Entry(id) => (Some(id), None),
         CycleRecord::Interval(id) => (None, Some(id)),

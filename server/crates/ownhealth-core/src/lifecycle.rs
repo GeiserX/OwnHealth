@@ -65,10 +65,15 @@ pub async fn lock_current(conn: &mut PgConnection, table: &str, row_id: Uuid) ->
 
 pub async fn mark_superseded(conn: &mut PgConnection, table: &str, row_id: Uuid, reason: Option<&str>) -> Result<()> {
     let t = checked(table)?;
+    let row = lock_current(&mut *conn, t, row_id).await?;
     if matches!(t, "cycle_entry" | "cycle_interval") {
-        crate::cycle_history::claim_write_xid(&mut *conn).await?;
+        let profile_id = row
+            .get("profile_id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| Error::Lifecycle(format!("{t} {row_id} is missing profile_id")))?;
+        crate::cycle_history::claim_write_xid(&mut *conn, profile_id).await?;
     }
-    lock_current(&mut *conn, t, row_id).await?;
     sqlx::query(AssertSqlSafe(format!(
         "update {t} set status = 'superseded', status_reason = $2, superseded_at = clock_timestamp() where id = $1"
     )))
@@ -86,10 +91,15 @@ pub async fn retract(conn: &mut PgConnection, table: &str, row_id: Uuid, reason:
         return Err(Error::Lifecycle("a retraction needs a reason".into()));
     }
     let t = checked(table)?;
+    let row = lock_current(&mut *conn, t, row_id).await?;
     if matches!(t, "cycle_entry" | "cycle_interval") {
-        crate::cycle_history::claim_write_xid(&mut *conn).await?;
+        let profile_id = row
+            .get("profile_id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| Error::Lifecycle(format!("{t} {row_id} is missing profile_id")))?;
+        crate::cycle_history::claim_write_xid(&mut *conn, profile_id).await?;
     }
-    lock_current(&mut *conn, t, row_id).await?;
     sqlx::query(AssertSqlSafe(format!(
         "update {t} set status = 'retracted', status_reason = $2, superseded_at = clock_timestamp() where id = $1"
     )))

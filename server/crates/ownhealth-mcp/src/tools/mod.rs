@@ -591,13 +591,17 @@ pub async fn db_now(conn: &mut PgConnection) -> ToolResult<DateTime<FixedOffset>
     Ok(now.fixed_offset())
 }
 
-/// The latest cutoff `at` or earlier that no cycle write still in flight can fall before: just
-/// before the start of the oldest transaction of this database holding the shared cycle-write
-/// advisory lock, when that is earlier. Every cycle writer takes that lock before stamping
-/// `recorded_at`, `superseded_at`, or `linked_at` with `clock_timestamp()`, so a cycle writer not
-/// yet visible in `pg_locks` stamps later than the cutoff and unrelated readers or writers never
-/// hold it back.
-pub async fn committed_cutoff(conn: &mut PgConnection, at: DateTime<FixedOffset>) -> ToolResult<DateTime<FixedOffset>> {
+/// The latest cutoff `at` or earlier that no cycle write still in flight on `profile_id` can fall
+/// before: just before the start of the oldest transaction of this database holding the shared
+/// per-profile cycle-write advisory lock, when that is earlier. Every cycle writer takes that lock
+/// before stamping `recorded_at`, `superseded_at`, or `linked_at` with `clock_timestamp()`, so a
+/// cycle writer not yet visible in `pg_locks` stamps later than the cutoff and unrelated readers,
+/// unrelated writers, or cycle writers on other profiles never hold it back.
+pub async fn committed_cutoff(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    at: DateTime<FixedOffset>,
+) -> ToolResult<DateTime<FixedOffset>> {
     let writer: Option<DateTime<Utc>> = sqlx::query_scalar(
         "select min(a.xact_start) \
          from pg_stat_activity a \
@@ -607,12 +611,12 @@ pub async fn committed_cutoff(conn: &mut PgConnection, at: DateTime<FixedOffset>
            and l.database = (select oid from pg_database where datname = current_database()) \
            and l.locktype = 'advisory' \
            and l.classid = $1::oid \
-           and l.objid = $2::oid \
+           and l.objid = pg_catalog.hashtext($2::text)::oid \
            and l.objsubid = 2 \
            and l.granted",
     )
     .bind(ownhealth_core::cycle_history::CYCLE_WRITE_LOCK_CLASSID)
-    .bind(ownhealth_core::cycle_history::CYCLE_WRITE_LOCK_OBJID)
+    .bind(profile_id)
     .fetch_one(conn)
     .await?;
     Ok(

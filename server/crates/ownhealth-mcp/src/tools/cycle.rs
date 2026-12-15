@@ -108,7 +108,8 @@ async fn pin_cutoff(call: &mut Call<'_>) -> ToolResult<()> {
     if call.inner_cursor.is_none()
         && let Some(at) = call.as_of.at
     {
-        let pinned = super::committed_cutoff(&mut *call.conn, at).await?;
+        let profile_id = call.perm()?.profile.id;
+        let pinned = super::committed_cutoff(&mut *call.conn, profile_id, at).await?;
         call.as_of = pinned_as_of(&call.as_of, pinned);
     }
     Ok(())

@@ -4078,27 +4078,16 @@ async fn mcp_pagination_hides_cycle_write_from_earlier_open_transaction() -> R {
         assert_eq!(s, StatusCode::CREATED, "{row}");
     }
 
-    // Begin a transaction and run a read statement so xact_start is set (no XID yet).
+    // Begin a transaction and insert a new cycle entry (2026-08-02, which sorts onto page 2)
+    // WITHOUT committing yet. Its recorded_at is stamped BEFORE page 1 runs, while the transaction
+    // still holds the per-profile cycle advisory lock.
     let mut tx = a.rt.pool.begin().await?;
-    let _: i32 = sqlx::query_scalar("select 1").fetch_one(&mut *tx).await?;
     let perm = effective_permission(
         &mut tx,
         &Principal::session(a.family.user("alex"), a.family.household_id),
         alex,
     )
     .await?;
-
-    // Run page 1 of MCP list_cycle_entries while tx is open without an XID: pins the cutoff.
-    let full = token(&a, "alex", &["alex"], &[], "full").await?;
-    let page1 = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex", "limit": 1})).await?;
-    assert_eq!(tool_error(&page1), None, "{page1}");
-    let cursor = page1["structuredContent"]["next_cursor"]
-        .as_str()
-        .context("next_cursor")?
-        .to_string();
-
-    // Now write a new cycle entry (2026-08-02, which sorts onto page 2) inside the earlier open
-    // transaction and commit it before page 2 is fetched.
     let inserted = ownhealth_core::private_records::add_cycle_entry(
         &mut tx,
         &perm,
@@ -4115,9 +4104,22 @@ async fn mcp_pagination_hides_cycle_write_from_earlier_open_transaction() -> R {
         "person",
     )
     .await?;
+
+    // Run page 1 of MCP list_cycle_entries while tx is open with its uncommitted insert:
+    // committed_cutoff must pull the cutoff back before tx's xact_start (earlier than recorded_at).
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let page1 = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex", "limit": 1})).await?;
+    assert_eq!(tool_error(&page1), None, "{page1}");
+    let cursor = page1["structuredContent"]["next_cursor"]
+        .as_str()
+        .context("next_cursor")?
+        .to_string();
+
+    // Commit the earlier transaction before page 2 is fetched.
     tx.commit().await?;
 
-    // Page 2 with the cursor must NOT contain the late-written row from the earlier transaction.
+    // Page 2 with the cursor must NOT contain the row from the earlier transaction, even though
+    // its recorded_at precedes page 1's wall-clock start.
     let page2 = tool(
         &a,
         &full,
@@ -4149,5 +4151,58 @@ async fn mcp_pagination_hides_cycle_write_from_earlier_open_transaction() -> R {
             .contains(&inserted.id.to_string()),
         "fresh call did not see committed row: {fresh}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cycle_writer_on_other_profile_does_not_hide_fresh_write() -> R {
+    let a = app().await?;
+    let sam = a.family.profile("sam");
+
+    // Hold an open cycle write transaction on profile X (sam).
+    let mut writer = a.rt.pool.begin().await?;
+    let sam_perm = effective_permission(
+        &mut writer,
+        &Principal::session(a.family.user("sam"), a.family.household_id),
+        sam,
+    )
+    .await?;
+    let _in_flight = ownhealth_core::private_records::add_cycle_entry(
+        &mut writer,
+        &sam_perm,
+        &ownhealth_core::private_records::CycleEntryIn {
+            profile_id: sam,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 8, 14).context("date")?,
+            flow: Some("light".into()),
+            pain: None,
+            symptoms: vec![],
+            note: None,
+            sensitivity: vec![],
+        },
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(None)),
+        "person",
+    )
+    .await?;
+
+    // Commit a fresh cycle write on profile Y (alex) while sam's writer transaction stays open.
+    let (s, created) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-15", "flow": "medium"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().context("created id")?;
+
+    // MCP list_cycle_entries for alex must see alex's committed write immediately.
+    let full = token(&a, "alex", &["alex"], &[], "full").await?;
+    let list = tool(&a, &full, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    assert_eq!(tool_error(&list), None, "{list}");
+    let records = list["structuredContent"]["data"]["records"].to_string();
+    assert!(
+        records.contains(id),
+        "open cycle writer on another profile hid fresh cycle write {id}: {records}"
+    );
+    drop(writer);
     Ok(())
 }

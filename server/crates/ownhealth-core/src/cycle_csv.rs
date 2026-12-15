@@ -1433,7 +1433,7 @@ pub async fn commit_import(
     source: &ImportSource<'_>,
 ) -> Result<ImportOutcome> {
     plan.check_resolutions(resolutions)?;
-    crate::cycle_history::claim_write_xid(&mut *conn).await?;
+    crate::cycle_history::claim_write_xid(&mut *conn, perm.profile.id).await?;
     // Every stored version the plan links to or replaces stays as planned until the import commits:
     // lock it and check it is still the current version. A correction that committed after the plan
     // read it makes the preview stale; one that starts now waits for this import.

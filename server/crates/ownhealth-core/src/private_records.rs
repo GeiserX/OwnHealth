@@ -696,7 +696,7 @@ pub async fn add_cycle_entry(
     }
     require_sensitive_write(perm, "cycle records")?;
     let (note, symptoms, sensitivity) = validate_cycle_entry(input)?;
-    crate::cycle_history::claim_write_xid(&mut *conn).await?;
+    crate::cycle_history::claim_write_xid(&mut *conn, perm.profile.id).await?;
 
     let existing: Option<Uuid> = sqlx::query_scalar(
         "select id from cycle_entry where profile_id = $1 and entry_date = $2 and status = 'current' for update",
@@ -762,7 +762,7 @@ pub async fn correct_cycle_entry(
 ) -> Result<CycleEntryRow> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm, "cycle records")?;
-    crate::cycle_history::claim_write_xid(&mut *conn).await?;
+    crate::cycle_history::claim_write_xid(&mut *conn, perm.profile.id).await?;
 
     let lock_sql = format!("select {CYCLE_COLS} from cycle_entry where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(lock_sql.as_str()))
@@ -849,7 +849,7 @@ pub async fn correct_cycle_entry(
 pub async fn retract_cycle_entry(conn: &mut PgConnection, perm: &Permission, id: Uuid, reason: &str) -> Result<()> {
     let reason = validate_reason(reason)?;
     require_sensitive_write(perm, "cycle records")?;
-    crate::cycle_history::claim_write_xid(&mut *conn).await?;
+    crate::cycle_history::claim_write_xid(&mut *conn, perm.profile.id).await?;
 
     let lock_sql = format!("select {CYCLE_COLS} from cycle_entry where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, CycleEntryRow>(AssertSqlSafe(lock_sql.as_str()))
