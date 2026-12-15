@@ -3635,6 +3635,7 @@ async fn queued_candidate(a: &App) -> anyhow::Result<Uuid> {
             row_conf: 0.5,
             observation: lane_i::obs(a.family.profile("alex"), "97", json!({})),
             checks: vec![],
+            effective_precision: ownhealth_core::observations::EffectivePrecision::Unspecified,
         },
         "rules_text",
         "matched",
