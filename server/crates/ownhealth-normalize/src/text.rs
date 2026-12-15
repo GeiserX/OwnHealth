@@ -954,11 +954,10 @@ pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<
 /// age)` (as opposed to no band applying or missing demographics).
 pub fn has_conflicting_tie(ranges: &[RefRange], sex: Option<&str>, age: Option<&Age>) -> bool {
     let empty = Map::new();
-    let applies = |r: &RefRange| r.applies_to.as_object().unwrap_or(&empty);
     let mut best: Option<usize> = None;
     let mut top_count = 0usize;
     for r in ranges {
-        let a = applies(r);
+        let a = r.applies_to.as_object().unwrap_or(&empty);
         if truthy(a.get("pregnancy")) {
             continue;
         }
@@ -1000,19 +999,18 @@ pub fn pick_range_by<'r>(
 
 /// [`pick_range_by`] using `lang` and each band's effective unit (`band_unit`) to parse text-only
 /// ranges with the same parser that will judge them (`parse_range`).
-pub fn pick_range_by_in<'r>(
+pub fn pick_range_by_in<'r, 'u>(
     ranges: &'r [RefRange],
     sex: Option<&str>,
     age: Option<&Age>,
     lang: &str,
-    band_unit: impl Fn(&'r RefRange) -> Option<&'r str>,
+    band_unit: impl Fn(&RefRange) -> Option<&'u str>,
     same: impl Fn(&RefRange, &RefRange) -> bool,
 ) -> Option<&'r RefRange> {
     let empty = Map::new();
-    let applies = |r: &'r RefRange| r.applies_to.as_object().unwrap_or(&empty).clone();
-    let mut fits: Vec<(&RefRange, usize)> = Vec::new();
+    let mut fits: Vec<(&'r RefRange, usize)> = Vec::new();
     for r in ranges {
-        let a = applies(r);
+        let a = r.applies_to.as_object().unwrap_or(&empty);
         if truthy(a.get("pregnancy")) {
             continue; // we do not know a pregnancy stage in v0.1: never pick a trimester range
         }
@@ -1021,20 +1019,20 @@ pub fn pick_range_by_in<'r>(
         {
             continue;
         }
-        if !age_fits(&a, age) {
+        if !age_fits(a, age) {
             continue;
         }
         fits.push((r, a.len()));
     }
     let best = fits.iter().map(|(_, n)| *n).max()?;
-    let top: Vec<&RefRange> = fits.iter().filter(|(_, n)| *n == best).map(|(r, _)| *r).collect();
+    let top: Vec<&'r RefRange> = fits.iter().filter(|(_, n)| *n == best).map(|(r, _)| *r).collect();
     let first = top[0];
     let bounds = |r: &RefRange| (r.low, r.high, r.low_inclusive, r.high_inclusive);
     let first_titre = range_titre(&first.text);
     // a band with no numbers and no code judges by its text, read with `parse_range` in the
     // resource's language and the band's effective unit (falling back to manual/folded text),
     // unless it reads as a titre, which the titre reading compares (`<1/80 (IFI)` is `<1:80 (IFI)`)
-    let text_reading = |r: &RefRange| {
+    let text_reading = |r: &'r RefRange| {
         (r.low.is_none() && r.high.is_none() && r.text_code.is_none() && range_titre(&r.text).is_none()).then(|| {
             let parsed = parse_range(&r.text, lang, band_unit(r));
             if let Some(p) = pick_range_at(&parsed, sex, age) {
@@ -1047,7 +1045,7 @@ pub fn pick_range_by_in<'r>(
         })
     };
     let first_reading = text_reading(first);
-    if top.iter().skip(1).any(|r| {
+    if top.iter().copied().skip(1).any(|r| {
         bounds(r) != bounds(first)
             || r.text_code != first.text_code
             || range_titre(&r.text) != first_titre
