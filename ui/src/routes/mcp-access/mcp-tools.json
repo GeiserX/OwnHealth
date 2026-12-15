@@ -2,7 +2,8 @@
   {
     "name": "append_import_chunk",
     "any": [
-      "read:records"
+      "read:records",
+      "read:wearables"
     ],
     "all": [
       "write:propose"
@@ -11,7 +12,8 @@
   {
     "name": "begin_import",
     "any": [
-      "read:records"
+      "read:records",
+      "read:wearables"
     ],
     "all": [
       "write:propose"
@@ -20,7 +22,8 @@
   {
     "name": "cancel_import",
     "any": [
-      "read:records"
+      "read:records",
+      "read:wearables"
     ],
     "all": [
       "write:propose"
@@ -69,7 +72,8 @@
   {
     "name": "get_import_status",
     "any": [
-      "read:records"
+      "read:records",
+      "read:wearables"
     ],
     "all": [
       "write:propose"
@@ -216,7 +220,8 @@
   {
     "name": "submit_import",
     "any": [
-      "read:records"
+      "read:records",
+      "read:wearables"
     ],
     "all": [
       "write:propose"

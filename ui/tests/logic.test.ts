@@ -32,6 +32,16 @@ test('line axes stay padded around the data', () => {
 	assert.ok(r.lo < 40 && r.hi > 60);
 });
 
+test('an axis over values too large or too small for its step still ends', () => {
+	for (const nums of [[1e20, 1.0000000000000002e20], [100000000000000000000, 100000000000000020000], [1e-300, 2e-300], [5e-324, 1e-323], [0, 1e308]]) {
+		for (const floor of [undefined, 0]) {
+			const r = axisTicks(nums, floor);
+			assert.ok(r.ticks.length >= 1 && r.ticks.length <= 24, `${nums} from ${floor}: ${r.ticks.length} ticks`);
+			assert.ok(r.ticks.every(Number.isFinite), `${nums}: ${r.ticks}`);
+		}
+	}
+});
+
 test('an ongoing medication draws as a bar to today, a one-day annotation as a dot', () => {
 	const x = (d: string) => Number(d.slice(0, 4)) * 10;
 	const bars = buildBars(

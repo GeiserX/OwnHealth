@@ -1,4 +1,5 @@
 <script lang="ts">
+	import DailyPreview from '../wearables/DailyPreview.svelte';
 	// Mockup screen #import-review: inbox tiles, upload, and the split view (document page with the
 	// extracted rows boxed on the left, the rows waiting for a person on the right).
 	import '#lib/components/pages2/pages2.css';
@@ -44,7 +45,7 @@
 	import { shcCards, shcWaiting, shcWithheld } from '#lib/logic/shc';
 	import { cgmDoc, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocLines } from '#lib/logic/fit_import';
-	import { changeRows, storedValuesUnknown } from '#lib/logic/mcp_change';
+	import { changeRows, dailySeriesLabel, storedValuesUnknown } from '#lib/logic/mcp_change';
 	import { fieldKey, kindUi, optionKey, reviewFields } from '../health-log/kinds';
 	import { proposalTitle, type FamilyProposal } from '#lib/logic/gedcom';
 	import { focusOrder } from '#lib/logic/imaging';
@@ -468,6 +469,8 @@
 	function otherTitle(i: ReviewItem): string {
 		const p = i.payload as Record<string, unknown>;
 		const change = mcpChange(i);
+		if (change?.draft.record_kind === 'wearable_derived_import') return t('wd_import');
+		if (change?.draft.record_kind === 'wearable_derived_day') return t('wd_correct');
 		if (change?.draft.record_kind === 'inbox_import') return t('i2_transfer_title');
 		if (change) {
 			const kind = change.draft.record_kind;
@@ -794,8 +797,8 @@
 					{@const prows = proposalRows(it)}
 					{@const change = mcpChange(it)}
 					{@const log = it.kind === 'fhir_unmapped' ? reviewFields(it.payload) : null}
-					{@const isTransfer = change?.draft.record_kind === 'inbox_import'}
-					{@const transferFormat = transferFormats[String(change?.draft.fields?.format ?? '')]}
+					{@const isTransfer = change?.draft.record_kind === 'inbox_import' || change?.draft.record_kind === 'wearable_derived_import'}
+					{@const transferFormat = isTransfer && change?.draft.record_kind === 'wearable_derived_import' ? t('wd_file') : transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
 					{@const hold = birthDateHold(it, i18n.lang)}
 					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change || it.id === itemParam ? -1 : undefined}>
@@ -820,6 +823,7 @@
 										{#if transferFile.token_label}
 											<p style="overflow-wrap:anywhere">{tf('i2_transfer_sender', { name: plain(transferFile.token_label) })}</p>
 										{/if}
+										{#if transferFile.daily}<DailyPreview preview={transferFile.daily} />{/if}
 									{:else if inspectingTransfer === it.id && transfer.loading}
 										<p role="status">{t('i2_transfer_loading')}</p>
 									{:else if inspectingTransfer === it.id && transfer.error}
@@ -842,11 +846,15 @@
 										</div>
 									{/if}
 									{#if storedValuesUnknown(change)}<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_mc_stored_unknown')}</div>{/if}
+									{#if change.draft.record_kind === 'wearable_derived_day'}
+										<p>{changeValue(change.previous_fields.date)} · {t('wd_' + changeValue(change.previous_fields.metric))} · {t('wd_' + changeValue(change.previous_fields.statistic))} · {changeValue(change.previous_fields.unit)} · {t('wd_csv_row')} {changeValue(change.previous_fields.row)}</p>
+										{#if dailySeriesLabel(change)}<p class="dim" style="overflow-wrap:anywhere">{t('wd_imported_source')} · {dailySeriesLabel(change)}</p>{/if}
+									{/if}
 									<dl class="mcp-change-fields">
 										<!-- the fields the proposal names and the ones approval changes with them -->
 										{#each changeRows(change) as row (row.field)}
 											{#if !procedureTarget || change.draft.fields || (row.field !== 'text' && row.field !== 'performed')}
-												<dt>{logKind?.fields.some((f) => f.name === row.field) ? t(fieldKey(logKind.kind, row.field)) : kindWord('i2_mc_', row.field)}</dt>
+												<dt>{change.draft.record_kind === 'wearable_derived_day' ? t('wd_value') : logKind?.fields.some((f) => f.name === row.field) ? t(fieldKey(logKind.kind, row.field)) : kindWord('i2_mc_', row.field)}</dt>
 												<dd>
 													{#if row.hasBefore}
 														<span class="dim">{t('i2_mc_before')} · {reviewValue(change.draft.record_kind, row.field, row.before)}</span>
