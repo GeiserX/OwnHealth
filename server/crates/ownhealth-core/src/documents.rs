@@ -2085,7 +2085,7 @@ pub async fn rekey_document(
         .into_iter()
         .collect();
     // the copies land under the plan's claims of the destination's copies, taken before the row
-    let claim = crate::blobs::Claim::of_set(&locked.set, copies.iter().map(|(sha, _, to, _)| (*to, sha.as_str())))?;
+    let claim = crate::blobs::Claim::of_held(&locked.held, copies.iter().map(|(sha, _, to, _)| (*to, sha.as_str())))?;
     let blobs = blobs.clone();
     let moved = tokio::task::spawn_blocking(move || {
         'copies: for (sha, read_from, to, what) in &copies {

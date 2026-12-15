@@ -176,6 +176,8 @@ pub struct DocumentState {
     /// Everything the plan locked, a move's destination files and mail-move locks included
     /// (`documents::rekey_document` checks those).
     pub(crate) set: LockSet,
+    /// What the plan's acquisition took: the claims of a move's destination copies come from it.
+    pub(crate) held: Held,
 }
 
 impl DocumentState {
@@ -223,6 +225,7 @@ impl DocumentChange {
                 tree: BTreeMap::new(),
                 peers: BTreeSet::new(),
                 set: set.clone(),
+                held: Held::default(),
             };
             return Ok((set, state));
         };
@@ -308,6 +311,7 @@ impl DocumentChange {
             tree,
             peers,
             set: set.clone(),
+            held: Held::default(),
         };
         Ok((set, state))
     }
@@ -357,7 +361,8 @@ async fn lock_document_change(
         with_studies,
         writes: Vec::new(),
     };
-    let (state, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    let (mut state, held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    state.held = held;
     Ok(state)
 }
 
@@ -376,11 +381,11 @@ pub async fn lock_document_writing(
         with_studies: false,
         writes: files.to_vec(),
     };
-    let (state, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    let (state, held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     let claim = match state.owner {
         Some(profile) => {
             let owner = BlobOwner::of_document(profile, id);
-            let claim = crate::blobs::Claim::of_set(&state.set, files.iter().map(|sha| (owner, sha.as_str())))?;
+            let claim = crate::blobs::Claim::of_held(&held, files.iter().map(|sha| (owner, sha.as_str())))?;
             Some((owner, claim))
         }
         None => None,
@@ -482,13 +487,14 @@ pub async fn try_lock_document_change(
     if !fits(&want, &state) {
         return Ok(None);
     }
-    want.without_profiles().acquire(conn).await?;
+    let held = want.without_profiles().acquire(conn).await?;
     let (now, mut state) = plan.read(conn).await?;
     if !(fits(&now, &state) && want.covers(&now)) {
         return Ok(None);
     }
     // The route holds the profiles; the set records them with what this took.
     state.set = want;
+    state.held = held;
     Ok(Some(state))
 }
 
@@ -1009,7 +1015,15 @@ pub async fn lock_decision(
         decision,
         prelocked,
     };
-    Ok(lock_planned(conn, &mut plan).await?.and_then(|(locked, _)| locked))
+    Ok(lock_planned(conn, &mut plan).await?.and_then(|(locked, held)| {
+        locked.map(|mut locked| {
+            // a move's destination copies are claimed from what this plan's acquisition took
+            if let Some(change) = locked.change.as_mut() {
+                change.held = held;
+            }
+            locked
+        })
+    }))
 }
 
 /// Every open candidate of a document that bulk approval may accept, in one set: what a decision on
@@ -1178,14 +1192,14 @@ pub async fn lock_upload_profiles(
     let hashes: BTreeSet<String> = hashes.iter().map(|sha| sha.to_ascii_lowercase()).collect();
     let hashes: Vec<String> = hashes.into_iter().collect();
     let mut plan = UploadFiles { owner, hashes: &hashes };
-    let ((locked, set), _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    let ((locked, _), held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     if !locked.contains(&owner) {
         return Err(Error::NotFound("The upload profile is unavailable.".into()));
     }
     let owner_copies = hashes
         .iter()
         .map(|sha| (crate::blobs::BlobOwner::Profile(owner), sha.as_str()));
-    let claim = crate::blobs::Claim::of_set(&set, owner_copies)?;
+    let claim = crate::blobs::Claim::of_held(&held, owner_copies)?;
     Ok((locked, claim))
 }
 
@@ -1699,7 +1713,7 @@ pub(crate) async fn lock_upload_duplicate(
     sha: &str,
 ) -> Result<(Option<Uuid>, crate::blobs::Claim)> {
     let mut plan = UploadDuplicate { profile, digest, sha };
-    let ((existing, set), _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
-    let claim = crate::blobs::Claim::of_set(&set, [(crate::blobs::BlobOwner::Profile(profile), sha)])?;
+    let ((existing, _), held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    let claim = crate::blobs::Claim::of_held(&held, [(crate::blobs::BlobOwner::Profile(profile), sha)])?;
     Ok((existing, claim))
 }

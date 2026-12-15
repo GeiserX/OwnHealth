@@ -568,7 +568,8 @@ pub enum Claimed {
 ///
 /// Only a lock acquisition that took the claim makes one: [`claim`] and its landing helpers
 /// ([`land_claimed`], [`land_all_claimed`], [`store_claimed`], `arrive::store_bytes`), and a lock plan
-/// whose set holds the copies (`review_locks::DocumentState::claim`, `review_locks::lock_upload`). The
+/// whose acquisition took the copies (`review_locks::DocumentState::claim`, `review_locks::lock_upload`,
+/// `import_transfer::StagedOriginal::lock`), each through [`Claim::of_held`]. The
 /// locks live until the transaction ends.
 ///
 /// A claim is not `Clone`: one value per acquisition, moved into the landing that uses it
@@ -604,23 +605,25 @@ impl Claim {
         }
     }
 
-    /// The claim of `pairs` that `set`, already acquired by this transaction, holds: a blob lock of each
-    /// profile's or pending item's copy, and the plain-copy lock of every hash. An error names the first
-    /// copy the set does not cover.
-    pub(crate) fn of_set<'s>(
-        set: &crate::lock_set::LockSet,
+    /// The claim of `pairs` that `held`, what this transaction's acquisition actually took, covers: a
+    /// blob lock of each profile's or pending item's copy, and the plain-copy lock of every hash. Only
+    /// [`crate::lock_set::LockSet::acquire`] and a lock plan make a [`crate::lock_set::Held`] that took
+    /// locks, so a set that was built but never acquired claims nothing. An error names the first copy
+    /// the acquisition did not take.
+    pub(crate) fn of_held<'s>(
+        held: &crate::lock_set::Held,
         pairs: impl IntoIterator<Item = (BlobOwner, &'s str)>,
     ) -> crate::Result<Claim> {
         let mut covered = BTreeSet::new();
         for (owner, sha) in pairs {
             let sha = sha256_hex(sha)?;
             let copy = match owner {
-                BlobOwner::Profile(id) | BlobOwner::Pending(id) => set.blobs().any(|(p, s)| p == id && s == sha),
+                BlobOwner::Profile(id) | BlobOwner::Pending(id) => held.took_blob(id, &sha),
                 BlobOwner::Reference => true,
             };
-            if !copy || !set.plains().any(|s| s == sha) {
+            if !copy || !held.took_plain(&sha) {
                 return Err(crate::Error::Other(anyhow::anyhow!(
-                    "no write claim of {owner:?}'s copy of {sha} in this lock set"
+                    "no write claim of {owner:?}'s copy of {sha} in this acquisition"
                 )));
             }
             covered.insert((owner, sha));
@@ -772,7 +775,7 @@ pub async fn claim_writes(
             return Err(crate::Error::NotFound("The upload profile is unavailable.".into()));
         }
     }
-    Claim::of_set(&set, pairs.iter().copied())
+    Claim::of_held(&held, pairs.iter().copied())
 }
 
 /// Land `staged` under its writer's claim, in the transaction whose rows will name it. Returns

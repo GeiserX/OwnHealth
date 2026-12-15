@@ -546,6 +546,7 @@ impl LockSet {
                 .bind(CLAIM_SETTING)
                 .execute(&mut *conn)
                 .await?;
+            held.blobs_taken.insert((*profile, sha.to_ascii_lowercase()));
             order.record(rank, *mode as u8);
         }
         for (sha, mode) in &self.plains {
@@ -571,6 +572,7 @@ impl LockSet {
                     held.plain_held.insert(sha.clone());
                 }
             }
+            held.plains_taken.insert(sha.to_ascii_lowercase());
             order.record(rank, *mode as u8);
         }
         let (candidates, datasets) = (updates(&self.candidate_rows), updates(&self.datasets));
@@ -1008,6 +1010,10 @@ pub struct Held {
     copy_refused: bool,
     /// Plain copies whose exclusive claim the set holds (no writer claimed them).
     plain_held: BTreeSet<String>,
+    /// Each profile's or pending item's copy whose blob lock this acquisition took.
+    blobs_taken: BTreeSet<(Uuid, String)>,
+    /// Each plain copy whose lock this acquisition took, shared or exclusive.
+    plains_taken: BTreeSet<String>,
 }
 
 impl Held {
@@ -1036,6 +1042,16 @@ impl Held {
     /// any owner claims those bytes, or when the set did not ask for it.
     pub fn plain_free(&self, sha256: &str) -> bool {
         self.plain_held.contains(&sha256.to_ascii_lowercase())
+    }
+
+    /// Whether this acquisition took the blob lock of `profile`'s (or a pending item's) copy of `sha256`.
+    pub(crate) fn took_blob(&self, profile: Uuid, sha256: &str) -> bool {
+        self.blobs_taken.contains(&(profile, sha256.to_ascii_lowercase()))
+    }
+
+    /// Whether this acquisition took the plain-copy lock of `sha256`, shared or exclusive.
+    pub(crate) fn took_plain(&self, sha256: &str) -> bool {
+        self.plains_taken.contains(&sha256.to_ascii_lowercase())
     }
 }
 

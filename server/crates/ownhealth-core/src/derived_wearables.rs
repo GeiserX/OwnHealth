@@ -422,8 +422,8 @@ pub(crate) async fn lock_import(conn: &mut PgConnection, profile: Uuid, source: 
 }
 
 /// The original bytes have been parsed against this preview before this operation.
-/// The original file is the caller's to publish, with the decision ([`import`] and the reviewed
-/// approval both publish a [`StagedOriginal`]): this writes rows only.
+/// The original file is the caller's to publish, with the decision ([`import`] publishes a
+/// [`StagedOriginal`], the reviewed approval lands its spool under its own claim): this writes rows only.
 pub async fn save(
     conn: &mut PgConnection,
     perm: &Permission,

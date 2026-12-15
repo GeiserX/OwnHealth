@@ -1440,9 +1440,9 @@ impl StagedOriginal {
             &self.publication.sha,
             crate::lock_set::BlobMode::Exclusive,
         );
-        set.acquire(conn).await?;
-        Claim::of_set(
-            &set,
+        let held = set.acquire(conn).await?;
+        Claim::of_held(
+            &held,
             [(
                 BlobOwner::Profile(self.publication.profile_id),
                 self.publication.sha.as_str(),
