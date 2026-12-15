@@ -346,9 +346,9 @@ pub fn plain_hashed_on(sha256: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Remove a temporary file only while holding its exclusive lock, verifying after locking that the path
-/// still refers to the same inode and remains older than `older_than`. A file another handle holds locked
-/// stays.
+/// Remove a spool directory only while holding its `.lock` file's exclusive lock (a directory without
+/// one, left by a crash before it was locked, goes too), and only while it is still older than
+/// `older_than`. A directory whose request still holds the lock stays.
 fn remove_dir_if_unlocked(dir: &Path, older_than: std::time::Duration) -> io::Result<bool> {
     let lock_path = dir.join(".lock");
     let _lock = match File::open(&lock_path) {
@@ -381,6 +381,9 @@ fn remove_dir_if_unlocked(dir: &Path, older_than: std::time::Duration) -> io::Re
     }
 }
 
+/// Remove a temporary file only while holding its exclusive lock, verifying after locking that the path
+/// still refers to the same inode and remains older than `older_than`. A file another handle holds locked
+/// stays.
 fn remove_if_unlocked(path: &Path, older_than: std::time::Duration) -> io::Result<bool> {
     let file = match File::open(path) {
         Ok(f) => f,

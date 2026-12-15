@@ -485,3 +485,64 @@ async fn a_partition_wait_starts_its_delay_when_it_is_recorded() -> R {
     );
     Ok(())
 }
+
+/// A dead job keeps its dedupe key: a kind that waits after a dead run before queueing another (the
+/// imaging rebuild's cooldown) finds that run by its key.
+#[tokio::test]
+async fn a_dead_job_keeps_its_dedupe_key() -> R {
+    let (db, ctx, _dir) = setup().await?;
+    let jid = add(
+        &db.pool,
+        "test.bad_input",
+        json!({}),
+        EnqueueOptions::dedupe("test.cooldown:x"),
+    )
+    .await?
+    .unwrap_or_default();
+    run_one(&ctx, "core", Some(&only("test.bad_input"))).await?;
+    assert_eq!(state(&db.pool, jid).await?.state, "dead");
+    let key: Option<String> = sqlx::query_scalar("select dedupe_key from job where id = $1")
+        .bind(jid)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(key.as_deref(), Some("test.cooldown:x"));
+    Ok(())
+}
+
+/// A job whose death cannot be recorded stays expired for the next pass, and the jobs after it are
+/// still reaped in this one.
+#[tokio::test]
+async fn a_job_the_reaper_cannot_record_does_not_stop_the_jobs_after_it() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let opts = || EnqueueOptions {
+        max_attempts: 1,
+        ..Default::default()
+    };
+    let a = add(&db.pool, "test.crashloop", json!({"n": "a"}), opts())
+        .await?
+        .unwrap_or_default();
+    let b = add(&db.pool, "test.crashloop", json!({"n": "b"}), opts())
+        .await?
+        .unwrap_or_default();
+    for jid in [a, b] {
+        ready(&db.pool, jid).await?;
+        claim(&db.pool, "core", "w", Some(&only("test.crashloop"))).await?;
+        expire(&db.pool, jid).await?;
+    }
+    // the update that marks a dead fails, so its record_failure returns an error
+    let fail_a = format!(
+        "create function fail_dead_a() returns trigger language plpgsql as $$ begin \
+         if new.id = {a} and new.state = 'dead' then perform 1/0; end if; return new; end $$"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(fail_a)).execute(&db.pool).await?;
+    sqlx::query("create trigger fail_dead_a before update on job for each row execute function fail_dead_a()")
+        .execute(&db.pool)
+        .await?;
+    let reaped = jobs::reap_expired(&db.pool).await?;
+    assert_eq!(reaped, 1);
+    assert_eq!(
+        (state(&db.pool, a).await?.state, state(&db.pool, b).await?.state),
+        ("running".into(), "dead".into())
+    );
+    Ok(())
+}

@@ -420,7 +420,7 @@ async fn record_failure(
     }
     let n = sqlx::query(sqlx::AssertSqlSafe(format!(
         "update job set state = 'dead', finished_at = now(), locked_by = null, locked_until = null, \
-         dedupe_key = null, last_error = $2 where id = $1 and state = 'running' and {guard_sql}"
+         last_error = $2 where id = $1 and state = 'running' and {guard_sql}"
     )))
     .bind(job.id)
     .bind(&text)
@@ -566,7 +566,12 @@ pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
             tx.rollback().await?;
             continue;
         };
-        record_failure(&mut tx, &job, &err, Guard::Expired).await?;
+        // one job that cannot be recorded leaves the others to this pass: it stays expired for the next
+        if let Err(error) = record_failure(&mut tx, &job, &err, Guard::Expired).await {
+            tracing::warn!(job = job.id, %error, "reaping an expired job failed");
+            tx.rollback().await?;
+            continue;
+        }
         tx.commit().await?;
         reaped += 1;
     }
