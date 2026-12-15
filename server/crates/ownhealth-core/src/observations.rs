@@ -740,15 +740,20 @@ impl ObservationEdit {
         column!(value_code);
         column!(printed_flag);
         let prev_alias_group = obs.alias_group.clone();
-        column!(loinc);
+        let mut loinc_edited = false;
+        if let Some(v) = changed(&self.loinc, &obs.loinc) {
+            obs.loinc = v;
+            mark("loinc");
+            loinc_edited = true;
+        }
         column!(method);
         column!(specimen);
+        let mut alias_group_edited = false;
         if let Some(v) = required("alias_group", &self.alias_group, &obs.alias_group)? {
             obs.alias_group = v;
             mark("alias_group");
+            alias_group_edited = true;
         }
-        let loinc_edited = columns.contains("loinc");
-        let alias_group_edited = columns.contains("alias_group");
         let previous_alias_group = (loinc_edited || alias_group_edited).then_some(prev_alias_group);
         if let Some(c) = &obs.value_cmp
             && !COMPARATORS.contains(&c.as_str())
