@@ -1568,6 +1568,24 @@ pub fn judge<'c>(
         .fetch_one(&mut *conn)
         .await?;
         let doc_lang = known_lang(doc_lang.as_deref());
+        // reconcile an explicit analyte identity edit (`loinc` / `alias_group`) against the LOINC table
+        if (edited.loinc || edited.alias_group)
+            && let Some(code) = obs.loinc.as_deref().and_then(|code| tables::loinc_codes().get(code))
+        {
+            if edited.loinc && !edited.alias_group {
+                obs.alias_group.clone_from(&code.alias_group);
+            } else if edited.alias_group && obs.alias_group != code.alias_group {
+                if edited.loinc {
+                    return Err(Error::Invalid("This LOINC code uses a different analyte group.".into()));
+                }
+                obs.loinc = None;
+            }
+        }
+        let identity_edited = edited.loinc || edited.alias_group;
+        let analyte_changed = edited
+            .previous_alias_group
+            .as_deref()
+            .is_some_and(|prev| prev != obs.alias_group);
         // a code a reviewer gave must name a unit we read, on the scale of the display unit
         if edited.unit
             && let Some(code) = &edited.ucum
@@ -1657,15 +1675,51 @@ pub fn judge<'c>(
             obs.ref_applies = picked.applies.filter(|a| !a.is_empty()).map(Value::Object);
             obs.ref_basis = Some(read_basis(BoundsSource::Received, unit.as_deref(), lang));
         }
-        let reread_printed = edited.unit
-            && match &obs.ref_basis {
-                Some(b) => b.source == BoundsSource::Printed,
-                None => !received,
+        let printed_bounds = match &obs.ref_basis {
+            Some(b) => b.source == BoundsSource::Printed,
+            None => !received,
+        };
+        // when a reviewer changes the unit of a printed row that already had structured bounds on
+        // another scale (for example mg/dL -> mmol/L on a PDF reading), convert both bounds into the
+        // saved unit while preserving the printed range text; clear both if they cannot be converted
+        let mut converted_printed = false;
+        let mut unconvertible_printed = false;
+        if edited.unit
+            && !edited.bounds
+            && !edited.range
+            && !analyte_changed
+            && printed_bounds
+            && (obs.ref_low.is_some() || obs.ref_high.is_some())
+            && let Some(from) = edited.previous_unit.as_deref()
+            && !crate::units::same_scale(Some(from), value_unit.as_deref())
+        {
+            let convert_bound = |value: Option<Decimal>| match (value, value_unit.as_deref()) {
+                (None, _) => Some(None),
+                (Some(value), Some(to)) => crate::convert(value, from, to, &obs.alias_group)
+                    .ok()
+                    .flatten()
+                    .map(Some),
+                _ => None,
             };
+            if let Some((low, high)) = convert_bound(obs.ref_low).zip(convert_bound(obs.ref_high)) {
+                obs.ref_low = low;
+                obs.ref_high = high;
+                converted_printed = true;
+            } else {
+                obs.ref_low = None;
+                obs.ref_high = None;
+                obs.ref_applies = None;
+                unconvertible_printed = true;
+            }
+        }
+        let reread_printed = edited.unit && printed_bounds && !converted_printed && !unconvertible_printed;
         let basis = if edited.bounds {
             // typed bounds: a typed range, which reads the same in every unit
             read_basis(BoundsSource::Typed, value_unit.as_deref(), RANGE_DEFAULT_LANG)
-        } else if edited.range || reread_printed {
+        } else if unconvertible_printed {
+            // the printed range stays on its original unit's scale so it does not judge the new unit
+            read_basis(BoundsSource::Printed, edited.previous_unit.as_deref(), lang)
+        } else if edited.range || reread_printed || converted_printed {
             // a range text a reviewer edited is read now as printed, in the value's unit; so is the
             // printed range of a row whose unit a reviewer corrected, since the range was printed
             // for the unit the reviewer read off the report (received and typed bounds keep theirs)
@@ -1697,22 +1751,65 @@ pub fn judge<'c>(
                 ));
             }
         }
-        let input = if edited.bounds || edited.range || reread_printed {
-            RangeInput::fresh(
-                obs.printed_ref_range.as_deref(),
-                obs.value_num,
-                source.as_deref(),
-                obs.printed_unit.as_deref(),
-                &basis,
-            )
+        let clear_analyte_bounds = analyte_changed && !edited.bounds && !edited.range;
+        let resolved = if clear_analyte_bounds {
+            // the printed range text belonged to the original analyte: preserve the print, clear
+            // both structured bounds, and do not interpret the new analyte against the old range
+            obs.ref_low = None;
+            obs.ref_high = None;
+            obs.ref_applies = None;
+            obs.ref_basis = Some(basis.clone());
+            None
         } else {
-            RangeInput::committing(&obs, &basis, source.as_deref())
+            let input = if edited.bounds || edited.range || reread_printed {
+                RangeInput::fresh(
+                    obs.printed_ref_range.as_deref(),
+                    obs.value_num,
+                    source.as_deref(),
+                    obs.printed_unit.as_deref(),
+                    &basis,
+                )
+            } else {
+                RangeInput::committing(&obs, &basis, source.as_deref())
+            };
+            let resolved = resolve_stored_range(&input, &ctx)?;
+            obs.ref_low = resolved.ref_low();
+            obs.ref_high = resolved.ref_high();
+            obs.ref_applies = resolved.ref_applies();
+            obs.ref_basis = Some(resolved.basis().clone());
+            Some(resolved)
         };
-        let resolved = resolve_stored_range(&input, &ctx)?;
-        obs.ref_low = resolved.ref_low();
-        obs.ref_high = resolved.ref_high();
-        obs.ref_applies = resolved.ref_applies();
-        obs.ref_basis = Some(resolved.basis().clone());
+        if identity_edited {
+            // keep the reviewer's chosen analyte identity; derive canonical unit/value and
+            // interpretation for it without overwriting `loinc` / `alias_group` from `printed_name`
+            let unit_ucum = crate::units::to_ucum(value_unit.as_deref()).or(value_unit);
+            let canonical = crate::canonical_unit(&obs.alias_group).filter(|unit| !unit.is_empty());
+            let value_canonical = match (obs.value_num, unit_ucum.as_deref(), canonical.as_deref()) {
+                (Some(value), Some(from), Some(to)) => crate::convert(value, from, to, &obs.alias_group)?,
+                _ => None,
+            };
+            obs.unit_ucum = unit_ucum;
+            obs.value_canonical = value_canonical;
+            obs.unit_canonical = canonical;
+            obs.interpretation = if let Some(resolved) = &resolved {
+                let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
+                    value: obs.value_num,
+                    comparator: obs.value_cmp.as_deref(),
+                    text_code: obs.value_code.as_deref(),
+                    printed_value: Some(&obs.printed_value),
+                    range: resolved.range(),
+                    printed_flag: obs.printed_flag.as_deref(),
+                });
+                stored_flag(interpretation, resolved.basis(), obs.printed_flag.as_deref())
+            } else {
+                None
+            };
+            obs.derivation_version = derivation_version();
+            return Ok(obs);
+        }
+        let Some(resolved) = resolved else {
+            return Ok(obs);
+        };
         // the derived layer rederive stores for the row as it is committed: an accept commits with
         // `accepted_by = person`, so only a FHIR source's codes are received truth
         let derived = derived_layer(

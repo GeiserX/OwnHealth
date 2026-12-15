@@ -33,10 +33,6 @@ provider: doc.row["provider_name"].as_str(),
 .map_or(doc.row["provider_name"].as_str(), |page| page.provider_name.as_deref()),
 -- the string names an allowed edit field
 .any(|key| !["value_num", "unit_ucum", "loinc", "alias_group"].contains(&key.as_str())))
--- the LOINC table supplies the analyte group for the edited value
-if edits.contains_key("loinc") && !edits.contains_key("alias_group") {
-edits.insert("alias_group".into(), json!(updated.alias_group));
-} else if edits.contains_key("alias_group") && updated.alias_group != code.alias_group {
 
 == ownhealth-api/src/routes/core.rs
 -- GET /sources/{id}: the label comes from the resolved source after ResolvedSrc::hide_issuer

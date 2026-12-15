@@ -550,6 +550,14 @@ pub struct Edited {
     pub unit: bool,
     /// The UCUM code the reviewer gave for the value, when they gave one.
     pub ucum: Option<String>,
+    /// The unit the row carried before a unit edit, when it had one.
+    pub previous_unit: Option<String>,
+    /// The reviewer included `loinc` in the edit.
+    pub loinc: bool,
+    /// The reviewer included `alias_group` in the edit.
+    pub alias_group: bool,
+    /// The `alias_group` the row carried before an analyte identity edit.
+    pub previous_alias_group: Option<String>,
     /// The printed range text changed (re-read as printed).
     pub range: bool,
     /// Numeric bounds were typed (stored as a typed range).
@@ -703,6 +711,8 @@ impl ObservationEdit {
         column!(value_text);
         column!(value_code);
         column!(printed_flag);
+        let previous_alias_group =
+            (self.loinc.is_some() || self.alias_group.is_some()).then(|| obs.alias_group.clone());
         column!(loinc);
         column!(method);
         column!(specimen);
@@ -733,14 +743,19 @@ impl ObservationEdit {
             }
         }
         let mut edited = Edited {
+            loinc: self.loinc.is_some(),
+            alias_group: self.alias_group.is_some(),
+            previous_alias_group,
             date: date_edited,
             ..Edited::default()
         };
         // the unit: a code alone is the value's unit, so the display follows it
+        let previous_unit = obs.unit_ucum.clone().or_else(|| obs.printed_unit.clone());
         let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);
         if ucum.is_some() || display.is_some() {
             edited.unit = true;
+            edited.previous_unit = previous_unit;
             // the code the reviewer sent with the edit, changed or not: the judge checks the pair
             // (a code it cannot read, or one on another scale than the display, is refused); a
             // display edited with no code sent drops the old code, which named the old display
