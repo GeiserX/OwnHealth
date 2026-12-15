@@ -2123,8 +2123,13 @@ async fn plain_only_claim_enables_nowait_and_failed_try_leaves_it_unset() -> Res
     assert!(lock_profile(&mut holder, f.profile(), RowMode::Update).await?);
 
     // 1. Plain-only shared claim must set ownhealth.claims_file so lock_profile uses NOWAIT.
+    // Disable lock_timeout and bound statement_timeout so a regression that waits fails with
+    // statement cancellation (57014) rather than a lock_timeout 55P03.
     let mut tx1 = f.db.pool.begin().await?;
-    sqlx::query("set local lock_timeout = '1s'").execute(&mut *tx1).await?;
+    sqlx::query("set local lock_timeout = '0'").execute(&mut *tx1).await?;
+    sqlx::query("set local statement_timeout = '1s'")
+        .execute(&mut *tx1)
+        .await?;
     let _c = claim(&mut tx1, BlobOwner::Reference, &sha, ClaimMode::Write).await?;
     let err = lock_profile(&mut tx1, f.profile(), RowMode::Share)
         .await
@@ -2149,14 +2154,20 @@ async fn plain_only_claim_enables_nowait_and_failed_try_leaves_it_unset() -> Res
     tx1_check.rollback().await?;
     tx1.rollback().await?;
 
-    // 2. Failed try_claim_writes (when removal holds plain lock exclusively) must leave the marker unset.
+    // 2. Failed try_claim_writes after a partial acquisition must roll back both the marker and
+    // the earlier blob lock. Remover holds profile A's blob lock and the shared plain-copy lock;
+    // tx2 tries to claim the same hash for profile B, so it acquires B's blob lock and sets the
+    // marker before failing on the shared plain-copy key.
+    let profile_a = f.family.profile("alex");
+    let profile_b = f.family.profile("sam");
+    assert_ne!(profile_a, profile_b);
     let mut remover = f.db.pool.begin().await?;
-    let _rem = claim(&mut remover, BlobOwner::Profile(f.profile()), &sha, ClaimMode::Remove).await?;
-    let mut tx2 = f.db.pool.begin().await?;
-    let tried = try_claim_writes(&mut tx2, BlobOwner::Reference, std::slice::from_ref(&sha)).await?;
+    let _rem = claim(&mut remover, BlobOwner::Profile(profile_a), &sha, ClaimMode::Remove).await?;
+    let (mut tx2, tx2_pid) = transaction(&f.db.pool).await?;
+    let tried = try_claim_writes(&mut tx2, BlobOwner::Profile(profile_b), std::slice::from_ref(&sha)).await?;
     assert!(
         tried.is_none(),
-        "try_claim_writes should fail while removal holds plain lock"
+        "try_claim_writes should fail while removal holds the shared plain-copy lock"
     );
     let setting: Option<String> =
         sqlx::query_scalar("select pg_catalog.current_setting('ownhealth.claims_file', true)")
@@ -2165,10 +2176,30 @@ async fn plain_only_claim_enables_nowait_and_failed_try_leaves_it_unset() -> Res
     assert_ne!(
         setting.as_deref(),
         Some("on"),
-        "failed try_claim_writes must leave ownhealth.claims_file unset"
+        "failed try_claim_writes must roll back ownhealth.claims_file"
     );
-    tx2.rollback().await?;
+    let held_advisory: i64 =
+        sqlx::query_scalar("select count(*) from pg_locks where pid = $1 and locktype = 'advisory'")
+            .bind(tx2_pid)
+            .fetch_one(&f.db.pool)
+            .await?;
+    assert_eq!(
+        held_advisory, 0,
+        "failed try_claim_writes must release profile B's earlier blob lock"
+    );
+    // Release remover while tx2 stays open, then verify another transaction can claim profile B
+    // exclusively without waiting on a leaked lock from tx2.
     remover.rollback().await?;
+    let mut probe = f.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '0'")
+        .execute(&mut *probe)
+        .await?;
+    sqlx::query("set local statement_timeout = '1s'")
+        .execute(&mut *probe)
+        .await?;
+    let _probe_claim = claim(&mut probe, BlobOwner::Profile(profile_b), &sha, ClaimMode::Remove).await?;
+    probe.rollback().await?;
+    tx2.rollback().await?;
     holder.rollback().await?;
     Ok(())
 }
