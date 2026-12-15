@@ -1707,7 +1707,7 @@ mod tests {
         let principal = access::live_mcp_principal(&mut tx, token.id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("live test token"))?;
-        let access = TransferAccess::for_document_token(&mut tx, token.id, profile).await?;
+        let access = TransferAccess::for_mcp_token(&mut tx, token.id, profile).await?;
         let staging = ownhealth_core::documents::import_transfer::begin_document(
             &mut tx,
             &rt.blobs,

@@ -2,7 +2,7 @@
 // with their current values and the values approval stores, as the server sends them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { changeRows, storedValuesUnknown } from '../src/lib/logic/mcp_change.ts';
+import { changeRows, dailySeriesLabel, storedValuesUnknown } from '../src/lib/logic/mcp_change.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 
 const shown = (rows: ReturnType<typeof changeRows>) =>
@@ -113,4 +113,17 @@ test('every field of a relative change has a heading of its own', () => {
 	];
 	const missing = fields.filter((f) => !(`i2_mc_${f}` in dict.en) || !(`i2_mc_${f}` in dict.es));
 	assert.deepEqual(missing, []);
+});
+
+test('a daily correction card names the series it corrects', () => {
+	const change = (previous: Record<string, unknown>) => ({
+		draft: { record_kind: 'wearable_derived_day', fields: { value: 41 } },
+		previous_fields: { date: '2026-03-29', metric: 'steps', statistic: 'sum', unit: 'count', row: 2, value: 560, ...previous }
+	});
+	assert.equal(
+		dailySeriesLabel(change({ source: 'Sample phone', method_key: 'step-sum', method_version: '1' })),
+		'Sample phone · step-sum (1)'
+	);
+	assert.equal(dailySeriesLabel(change({})), null);
+	assert.equal(dailySeriesLabel({ draft: { record_kind: 'condition' }, previous_fields: { source: 'x', method_key: 'y' } }), null);
 });
