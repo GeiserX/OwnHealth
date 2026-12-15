@@ -126,7 +126,7 @@ async fn a_label_photo_is_a_document_with_no_job_and_no_review_item() -> R {
     assert_eq!(out["medication_id"], json!(id));
 
     let (doc_type, mime, owner, sha): (Option<String>, String, Option<Uuid>, String) =
-        sqlx::query_as("select doc_type, mime, profile_id, encode(sha256, 'hex') from document where id = $1")
+        sqlx::query_as("select doc_type, mime, profile_id, encode(blob_sha256, 'hex') from document where id = $1")
             .bind(doc)
             .fetch_one(&a.db.pool)
             .await?;
