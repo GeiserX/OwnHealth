@@ -19,7 +19,7 @@ use crate::access::{
     review_mcp_principal, review_mcp_principal_hint,
 };
 use crate::audit::{AuditEvent, write_audit};
-use crate::blobs::{BlobOwner, BlobStore, create_locked_private, upload_holders};
+use crate::blobs::{BlobOwner, BlobStore, Claim, create_locked_private, holders};
 use crate::derived_wearables as daily;
 use crate::jobs::{EnqueueOptions, JobError, enqueue, register_handler};
 use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer, Slot};
@@ -925,13 +925,22 @@ impl Publication {
 
     async fn settle(&self, conn: &mut PgConnection, blobs: &BlobStore) -> Result<bool> {
         let mut tx = conn.begin().await?;
-        if !crate::lock_set::lock_blob_removal(&mut tx, self.profile_id, &self.sha, false).await? {
+        // the removal claim of the profile's copy: it waits for the copy's writers, and answers at once
+        // while a backup copies the files
+        let claimed = crate::blobs::claim(
+            &mut tx,
+            BlobOwner::Profile(self.profile_id),
+            &self.sha,
+            crate::blobs::ClaimMode::Remove,
+        )
+        .await?;
+        if !matches!(claimed, crate::blobs::Claimed::Remove(_)) {
             return Ok(false);
         }
         if Self::spool_path(blobs, self.spool)?.try_exists()? {
             return Ok(false);
         }
-        let (mine, _) = upload_holders(&mut tx, self.profile_id, &self.sha).await?;
+        let mine = holders(&mut tx, Some(self.profile_id), &self.sha).await?.mine;
         self.finish(blobs, mine)?;
         tx.commit().await?;
         Ok(true)
@@ -1421,21 +1430,30 @@ impl StagedOriginal {
         &self.publication.sha
     }
 
-    /// Take the profile's blob lock exclusively in the decision transaction, in the review lock order:
-    /// after the profile and before any document.
-    pub async fn lock(&self, conn: &mut PgConnection) -> Result<()> {
-        crate::lock_set::lock_blob(
-            conn,
+    /// Take the profile's blob lock exclusively (and its plain-copy lock shared) in the decision
+    /// transaction, in the review lock order: after the profile and before any document. Returns the
+    /// write claim for [`StagedOriginal::publish`].
+    pub async fn lock(&self, conn: &mut PgConnection) -> Result<Claim> {
+        let mut set = crate::lock_set::LockSet::new();
+        set.blob(
             self.publication.profile_id,
             &self.publication.sha,
             crate::lock_set::BlobMode::Exclusive,
+        );
+        let held = set.acquire(conn).await?;
+        Claim::of_held(
+            &held,
+            [(
+                BlobOwner::Profile(self.publication.profile_id),
+                self.publication.sha.as_str(),
+            )],
         )
-        .await
     }
 
-    /// Publish after every write of the decision, holding [`StagedOriginal::lock`].
-    pub fn publish(&self, blobs: &BlobStore) -> Result<()> {
+    /// Publish after every write of the decision, under the claim from [`StagedOriginal::lock`].
+    pub fn publish(&self, blobs: &BlobStore, claim: &Claim) -> Result<()> {
         Ok(blobs.land_reviewed(
+            claim,
             &self.spool.0,
             Slot::Profile(self.publication.profile_id),
             &self.key,
@@ -1553,8 +1571,8 @@ async fn approve_locked(
                         daily::lock_import(conn, profile_id, &preview.source).await?;
                     }
                     let sha = verified.upload.publication.sha.clone();
-                    let existing = lock_upload_duplicate(conn, profile_id, &verified.upload.sha, &sha).await?;
-                    Ok((verified, proposer, sha, existing, daily_csv))
+                    let (existing, claim) = lock_upload_duplicate(conn, profile_id, &verified.upload.sha, &sha).await?;
+                    Ok((verified, proposer, sha, existing, claim, daily_csv))
                 }
                 Err(error) => Err(error),
             }
@@ -1569,7 +1587,7 @@ async fn approve_locked(
         write_audit(conn, &event("mcp_change_accept_replay")).await?;
         return Ok(());
     }
-    let (verified, proposer_permission, sha, existing, daily_csv) = prepared?;
+    let (verified, proposer_permission, sha, existing, claim, daily_csv) = prepared?;
     let VerifiedTransfer {
         transfer,
         key,
@@ -1652,7 +1670,7 @@ async fn approve_locked(
     if visible {
         // Publish only after every decision write, a daily CSV's original too. The job for this exact
         // spool is already durable.
-        blobs.land_reviewed(&upload.path.0, Slot::Profile(profile_id), &key, &upload.sha)?;
+        blobs.land_reviewed(&claim, &upload.path.0, Slot::Profile(profile_id), &key, &upload.sha)?;
     }
     Ok(())
 }

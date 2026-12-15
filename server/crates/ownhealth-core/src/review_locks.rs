@@ -176,6 +176,8 @@ pub struct DocumentState {
     /// Everything the plan locked, a move's destination files and mail-move locks included
     /// (`documents::rekey_document` checks those).
     pub(crate) set: LockSet,
+    /// What the plan's acquisition took: the claims of a move's destination copies come from it.
+    pub(crate) held: Held,
 }
 
 impl DocumentState {
@@ -220,6 +222,7 @@ impl DocumentChange {
                 tree: BTreeMap::new(),
                 peers: BTreeSet::new(),
                 set: set.clone(),
+                held: Held::default(),
             };
             return Ok((set, state));
         };
@@ -307,6 +310,7 @@ impl DocumentChange {
             tree,
             peers,
             set: set.clone(),
+            held: Held::default(),
         };
         Ok((set, state))
     }
@@ -361,7 +365,7 @@ async fn lock_document_change(
     let mut head = crate::family::intake::lock_for_document_event(&mut *conn, id).await?;
     for _ in 0..MAX_LOCK_ATTEMPTS {
         let mut attempt = conn.begin().await?;
-        let (state, _) = lock_planned(&mut attempt, &mut plan)
+        let (mut state, held) = lock_planned(&mut attempt, &mut plan)
             .await?
             .ok_or_else(|| plan.exhausted())?;
         if !head && crate::family::intake::tracked(&mut attempt, id).await? {
@@ -370,9 +374,35 @@ async fn lock_document_change(
             continue;
         }
         attempt.commit().await?;
+        state.held = held;
         return Ok(state);
     }
     Err(plan.exhausted())
+}
+
+/// Lock the owner, write claims for `files` (hex sha256s), and the root document row for a change
+/// that writes OCR or PDF word layers, without discovering children or export peers. Rereads the
+/// owner under those locks so a concurrent move forces a replan with the new owner. Returns the
+/// owner and the [`crate::blobs::Claim`] its writer needs, or `None` when the document does not
+/// exist.
+pub async fn lock_document_writing(
+    conn: &mut PgConnection,
+    id: Uuid,
+    files: &[String],
+) -> Result<Option<(BlobOwner, crate::blobs::Claim)>> {
+    let mut plan = FilesOwner {
+        id,
+        writes: files.to_vec(),
+    };
+    let (owner, held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    match owner {
+        Some(profile) => {
+            let owner = BlobOwner::of_document(profile, id);
+            let claim = crate::blobs::Claim::of_held(&held, files.iter().map(|sha| (owner, sha.as_str())))?;
+            Ok(Some((owner, claim)))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Lock the owner and any destination before changing a document, with the documents it brought in.
@@ -386,8 +416,11 @@ pub async fn lock_document_for_change(
 
 /// The owner and the row of a document whose OCR layers are recorded: the locks a change of the
 /// document takes for the row itself, without the documents it brought in or its export peers, which
-/// OCR never touches.
-struct FilesOwner(Uuid);
+/// OCR never touches. When `writes` is non-empty, their write claims join the plan before the row.
+struct FilesOwner {
+    id: Uuid,
+    writes: Vec<String>,
+}
 
 impl LockPlan for FilesOwner {
     type Out = Option<Option<Uuid>>;
@@ -395,22 +428,26 @@ impl LockPlan for FilesOwner {
     fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Self::Out> {
         Box::pin(async move {
             let mut set = LockSet::new();
-            let Some(row) = export_document(conn, self.0).await? else {
+            let Some(row) = export_document(conn, self.id).await? else {
                 return Ok(Some((set, None)));
             };
-            row.add_to(&mut set, self.0);
+            row.add_to(&mut set, self.id);
+            let owner_key = row.profile_id.unwrap_or(self.id);
+            for sha in &self.writes {
+                set.blob(owner_key, sha, BlobMode::Shared);
+            }
             Ok(Some((set, Some(row.profile_id))))
         })
     }
 
     fn exhausted(&self) -> Error {
-        Error::Lifecycle(format!("document {} moved repeatedly while recording its OCR", self.0))
+        Error::Lifecycle(format!("document {} moved repeatedly while recording its OCR", self.id))
     }
 }
 
 /// Keep the file owner stable through recording OCR layers and importing their rows.
 pub async fn lock_files_owner(conn: &mut PgConnection, id: Uuid) -> Result<Option<BlobOwner>> {
-    let mut plan = FilesOwner(id);
+    let mut plan = FilesOwner { id, writes: Vec::new() };
     let (owner, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     Ok(owner.map(|owner| BlobOwner::of_document(owner, id)))
 }
@@ -467,13 +504,14 @@ pub async fn try_lock_document_change(
     if !fits(&want, &state) {
         return Ok(None);
     }
-    want.without_profiles().acquire(conn).await?;
+    let held = want.without_profiles().acquire(conn).await?;
     let (now, mut state) = plan.read(conn).await?;
     if !(fits(&now, &state) && want.covers(&now)) {
         return Ok(None);
     }
     // The route holds the profiles; the set records them with what this took.
     state.set = want;
+    state.held = held;
     Ok(Some(state))
 }
 
@@ -599,6 +637,12 @@ struct ExportImport<'k> {
     queued_for: Option<Uuid>,
 }
 
+/// A test's step for one document's export import, run between the plan's owner read and its peer
+/// query: a move that commits there (`ExportImport`).
+#[cfg(any(test, feature = "testing"))]
+pub static BETWEEN_OWNER_AND_PEERS: std::sync::Mutex<Option<(Uuid, futures::future::BoxFuture<'static, ()>)>> =
+    std::sync::Mutex::new(None);
+
 impl LockPlan for ExportImport<'_> {
     type Out = (Option<Uuid>, BTreeSet<Uuid>);
 
@@ -613,14 +657,30 @@ impl LockPlan for ExportImport<'_> {
                 set.profile(owner, RowMode::Share).export(owner, self.kind);
             }
             set.document(self.id, RowMode::NoKeyUpdate);
-            let stale = current.is_none() && self.queued_for.is_some();
-            let peers: BTreeSet<Uuid> = if stale {
-                BTreeSet::new()
-            } else {
-                crate::documents::export_peers(conn, &[self.id])
+            #[cfg(any(test, feature = "testing"))]
+            {
+                let step = {
+                    let mut hook = BETWEEN_OWNER_AND_PEERS
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if hook.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                        hook.take().map(|(_, step)| step)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(step) = step {
+                    step.await;
+                }
+            }
+            // the peers of the owner this read found and the set locks, never of an owner a move
+            // committed after that read; a stale run, or a document with no owner, has none
+            let peers: BTreeSet<Uuid> = match current {
+                Some(owner) => crate::documents::export_peers_on(conn, &[self.id], Some(owner))
                     .await?
                     .into_iter()
-                    .collect()
+                    .collect(),
+                None => BTreeSet::new(),
             };
             for &peer in &peers {
                 set.document(peer, RowMode::NoKeyUpdate);
@@ -971,7 +1031,15 @@ pub async fn lock_decision(
         decision,
         prelocked,
     };
-    Ok(lock_planned(conn, &mut plan).await?.and_then(|(locked, _)| locked))
+    Ok(lock_planned(conn, &mut plan).await?.and_then(|(locked, held)| {
+        locked.map(|mut locked| {
+            // a move's destination copies are claimed from what this plan's acquisition took
+            if let Some(change) = locked.change.as_mut() {
+                change.held = held;
+            }
+            locked
+        })
+    }))
 }
 
 /// Every open candidate of a document that bulk approval may accept, in one set: what a decision on
@@ -1085,9 +1153,13 @@ struct UploadFiles<'h> {
 }
 
 impl LockPlan for UploadFiles<'_> {
-    type Out = BTreeSet<Uuid>;
+    type Out = (BTreeSet<Uuid>, LockSet);
 
-    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, BTreeSet<Uuid>> {
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> Gathered<'a, (BTreeSet<Uuid>, LockSet)> {
         Box::pin(async move {
             let documents: Vec<Uuid> = sqlx::query_scalar(DOCUMENTS_FOR_FILES)
                 .bind(self.owner)
@@ -1112,7 +1184,8 @@ impl LockPlan for UploadFiles<'_> {
             }
             let locked = set.profiles().filter(|p| held.is_none_or(|held| held.has_profile(*p)));
             let locked = locked.collect();
-            Ok(Some((set, locked)))
+            let out = (locked, set.clone());
+            Ok(Some((set, out)))
         })
     }
 
@@ -1124,16 +1197,26 @@ impl LockPlan for UploadFiles<'_> {
 /// Fence deletion of the upload owner and the profiles of any studies it may restore. Then lock the
 /// owner's copies of the files and the documents it holds for them, in one order, and read them again:
 /// a document that moved onto the owner meanwhile is locked too, before anything is written. Filing,
-/// reactivating and restoring then wait for no lock, so they keep the request's order.
-pub async fn lock_upload_profiles(conn: &mut PgConnection, owner: Uuid, hashes: &[&str]) -> Result<BTreeSet<Uuid>> {
+/// reactivating and restoring then wait for no lock, so they keep the request's order. Returns the
+/// profiles it locked and the write claim of the owner's copies (`blobs::Claim`), which the upload
+/// lands its files under: the claim is part of the plan, after the profiles, never before them.
+pub async fn lock_upload_profiles(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    hashes: &[&str],
+) -> Result<(BTreeSet<Uuid>, crate::blobs::Claim)> {
     let hashes: BTreeSet<String> = hashes.iter().map(|sha| sha.to_ascii_lowercase()).collect();
     let hashes: Vec<String> = hashes.into_iter().collect();
     let mut plan = UploadFiles { owner, hashes: &hashes };
-    let (locked, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    let ((locked, _), held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     if !locked.contains(&owner) {
         return Err(Error::NotFound("The upload profile is unavailable.".into()));
     }
-    Ok(locked)
+    let owner_copies = hashes
+        .iter()
+        .map(|sha| (crate::blobs::BlobOwner::Profile(owner), sha.as_str()));
+    let claim = crate::blobs::Claim::of_held(&held, owner_copies)?;
+    Ok((locked, claim))
 }
 
 /// Lock the studies to restore after locking every involved profile. A new link to an
@@ -1607,9 +1690,13 @@ struct UploadDuplicate<'d> {
 }
 
 impl LockPlan for UploadDuplicate<'_> {
-    type Out = Option<Uuid>;
+    type Out = (Option<Uuid>, LockSet);
 
-    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Option<Uuid>> {
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        _: Option<&'a Held>,
+    ) -> Gathered<'a, (Option<Uuid>, LockSet)> {
         Box::pin(async move {
             let existing: Option<Uuid> =
                 sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2")
@@ -1622,7 +1709,8 @@ impl LockPlan for UploadDuplicate<'_> {
             if let Some(id) = existing {
                 set.document(id, RowMode::Update);
             }
-            Ok(Some((set, existing)))
+            let out = (existing, set.clone());
+            Ok(Some((set, out)))
         })
     }
 
@@ -1632,13 +1720,16 @@ impl LockPlan for UploadDuplicate<'_> {
 }
 
 /// With the profile held, lock the blob before checking for a duplicate. The exclusive
-/// lock keeps another upload from creating a duplicate between this check and dispatch.
+/// lock keeps another upload from creating a duplicate between this check and dispatch. Returns the
+/// duplicate, and the write claim of the profile's copy that the lock is (`blobs::Claim`).
 pub(crate) async fn lock_upload_duplicate(
     conn: &mut PgConnection,
     profile: Uuid,
     digest: &[u8],
     sha: &str,
-) -> Result<Option<Uuid>> {
+) -> Result<(Option<Uuid>, crate::blobs::Claim)> {
     let mut plan = UploadDuplicate { profile, digest, sha };
-    Ok(lock_planned(conn, &mut plan).await?.and_then(|(existing, _)| existing))
+    let ((existing, _), held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    let claim = crate::blobs::Claim::of_held(&held, [(crate::blobs::BlobOwner::Profile(profile), sha)])?;
+    Ok((existing, claim))
 }

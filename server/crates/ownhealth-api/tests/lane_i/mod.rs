@@ -145,6 +145,18 @@ impl App {
         self.send(req).await
     }
 
+    /// Serve every later request from a pool of one connection, with the same settings: a route that
+    /// waits for a second connection while it holds the first times out (5 s) instead of answering.
+    pub async fn on_one_connection(&mut self) -> anyhow::Result<()> {
+        let small = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&self.db.url)
+            .await?;
+        self.rt = Runtime::with_pool((*self.rt.settings).clone(), small)?;
+        Ok(())
+    }
+
     pub async fn conn(&self) -> anyhow::Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
         Ok(self.rt.pool.acquire().await?)
     }

@@ -23,7 +23,6 @@
 //! ([`jobs`]).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -31,11 +30,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::import_transfer::review_details;
 use ownhealth_core::documents::{
-    StoredFile, classify_archive_uploads, classify_uploads, dispatch_archive_upload,
-    dispatch_classified_upload_in_zone, dispatch_classified_upload_rereading_zone,
+    StoredFile, dispatch_archive_upload, dispatch_classified_upload_in_zone, dispatch_classified_upload_rereading_zone,
 };
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
@@ -83,16 +80,30 @@ async fn transfer_review(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(response)))
 }
 
-/// A spooled upload part, removed from disk when dropped.
+/// A spooled upload part inside the request's locked [`ownhealth_core::blobs::SpoolDir`]: its own
+/// file descriptor is closed right after writing, so even a 1,000-part batch uses O(1) descriptors
+/// while staying protected from the spool sweep until the request finishes.
 struct Spool {
     filename: String,
-    path: PathBuf,
+    path: std::path::PathBuf,
 }
 
-impl Drop for Spool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+/// The profile the caller named resolved to another one between the files' hold and their filing.
+fn profile_changed() -> Fail {
+    Fail::Api(ApiError::new(
+        StatusCode::CONFLICT,
+        "profile_changed",
+        "The profile changed during the upload. Upload the files again.",
+    ))
+}
+
+/// A clinical archive upload from someone without both read scopes.
+fn archive_scope() -> Fail {
+    Error::access_denied(
+        "insufficient_scope",
+        "Clinical archive intake needs read:records and read:sensitive.",
+    )
+    .into()
 }
 
 fn bad_body() -> Fail {
@@ -120,9 +131,8 @@ async fn read_capped(field: &mut axum::extract::multipart::Field<'_>) -> R<Vec<u
     Ok(buf)
 }
 
-async fn spool(field: &mut axum::extract::multipart::Field<'_>, path: &std::path::Path) -> R<()> {
-    // the upload is plaintext until the store takes it: readable by this user only
-    let mut out = ownhealth_core::blobs::create_spool(path).await.map_err(Error::from)?;
+async fn spool(field: &mut axum::extract::multipart::Field<'_>, mut out: tokio::fs::File) -> R<()> {
+    // the upload is plaintext until the store takes it: readable by this user only (SpoolDir)
     while let Some(chunk) = field.chunk().await.map_err(|_| bad_body())? {
         out.write_all(&chunk).await.map_err(Error::from)?;
     }
@@ -136,6 +146,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let mut timezone: Option<String> = None;
     let mut archive = false;
     let mut reread = false;
+    let spool_dir = rt.blobs.spool_dir().map_err(Error::from)?;
     let mut files: Vec<Spool> = Vec::new();
     // a body that is not multipart has neither field, which FastAPI reports as two missing fields
     if let Ok(mut form) = Multipart::from_request(req, &rt).await {
@@ -172,16 +183,11 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                         .filter(|f| !f.is_empty())
                         .unwrap_or("upload")
                         .to_string();
-                    let path = rt
-                        .blobs
-                        .staging_path(&format!("upload-{}", ids::token_hex(16)))
+                    let (path, out) = spool_dir
+                        .create_async_file(&format!("part-{file_parts}-{}", ids::token_hex(8)))
                         .map_err(Error::from)?;
-                    // the Spool owns the file before it exists, so a failed read still removes it
-                    files.push(Spool {
-                        filename,
-                        path: path.clone(),
-                    });
-                    spool(&mut field, &path).await?;
+                    spool(&mut field, out).await?;
+                    files.push(Spool { filename, path });
                 }
                 _ if !is_file => {
                     read_capped(&mut field).await?;
@@ -200,26 +206,27 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     e.done()?;
     let profile = profile.unwrap_or_default();
 
-    let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
-    let archive_permission = if archive {
-        let permission = ownhealth_core::access::lock_own_permission(&mut tx, principal, perm.profile.id).await?;
-        if !ownhealth_core::archive::may_intake(&permission) {
-            return Err(Error::access_denied(
-                "insufficient_scope",
-                "Clinical archive intake needs read:records and read:sensitive.",
-            )
-            .into());
+    use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
+    // A caller who may not import here (or, for the clinical archive, lacks its read scopes) hears that
+    // first, whatever the files hold: the same checks as the filing transaction below, which makes them
+    // again, in a short transaction of their own that ends before the files are read.
+    let (household, owner_profile) = {
+        let mut conn = rt.pool.acquire().await?;
+        let mut check = sqlx::Connection::begin(&mut *conn).await?;
+        let perm = caller.require(&mut check, &profile, None, Some("import")).await?;
+        if archive {
+            let permission =
+                ownhealth_core::access::lock_own_permission(&mut check, principal, perm.profile.id).await?;
+            if !ownhealth_core::archive::may_intake(&permission) {
+                return Err(archive_scope());
+            }
         }
-        Some(permission)
-    } else {
-        None
+        check.rollback().await?;
+        (perm.profile.household_id, perm.profile.id)
     };
-    // never a refusal: a zone Postgres does not know, even by its current name, is no zone
-    let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
     // The format checks dispatch applies run on the spool first, so a refused file never publishes a blob.
     for file in &files {
-        let (filename, path, archive) = (file.filename.clone(), file.path.clone(), archive_permission.is_some());
+        let (filename, path) = (file.filename.clone(), file.path.clone());
         let result = tokio::task::spawn_blocking(move || {
             ownhealth_core::documents::check_upload_spool(&filename, &path, archive)
         })
@@ -232,90 +239,12 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             other => other?,
         }
     }
-    let mut stored = Vec::with_capacity(files.len());
+    // Read the files before any lock, once for every attempt below, from the spooled bytes the attempts
+    // land.
+    let mut kinds = Vec::with_capacity(files.len());
     for f in &files {
-        let blobs = rt.blobs.clone();
-        let path = f.path.clone();
-        let owner = BlobOwner::Profile(perm.profile.id);
-        let (sha256, size) = tokio::task::spawn_blocking(move || blobs.put_file(owner, &path))
-            .await
-            .map_err(|e| Error::Other(e.into()))?
-            .map_err(Error::from)?;
-        stored.push(StoredFile {
-            filename: f.filename.clone(),
-            sha256,
-            size: i64::try_from(size).unwrap_or(i64::MAX),
-        });
-    }
-    use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
-    // Read the files before any profile lock, and once for every attempt below.
-    let classified = match &archive_permission {
-        Some(_) => classify_archive_uploads(&rt.blobs, perm.profile.id, &stored).await,
-        None => classify_uploads(&rt.blobs, perm.profile.id, &stored).await,
-    };
-    let kinds = match classified {
-        Ok(kinds) => kinds,
-        Err(Error::Upload(m)) => {
-            return Err(Fail::Api(ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported_file",
-                m,
-            )));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    // A batch with a file no importer takes is refused before it waits for any lock.
-    if let Err(Error::Upload(m)) =
-        ownhealth_core::documents::refuse_uploads(stored.iter().map(|f| f.filename.as_str()), &kinds)
-    {
-        return Err(Fail::Api(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported_file",
-            m,
-        )));
-    }
-    if let Some(permission) = &archive_permission {
-        // The profile's archive turn: after its profile and grant locks (`lock_own_permission` above),
-        // before any later lock of the order, as archive review takes it.
-        ownhealth_core::archive::lock_profile(&mut tx, permission.profile.id).await?;
-    }
-    let hashes: Vec<&str> = stored.iter().map(|file| file.sha256.as_str()).collect();
-    let mut result = None;
-    for _ in 0..MAX_REASSIGN_RETRIES {
-        let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
-        let locked = lock_upload_profiles(&mut attempt, perm.profile.id, &hashes).await?;
-        // A removal of the same bytes (a duplicate arrival's, queued while a backup copied) may have run
-        // between storing a file and these locks, which it takes too. Under them, store again what it
-        // removed, from the spooled copy: the jobs below then name files that exist.
-        restage_removed(&rt.blobs, perm.profile.id, &stored, &files).await?;
-        let dispatched = match (&archive_permission, zone.as_deref()) {
-            (Some(permission), _) => dispatch_archive_upload(&mut attempt, permission, &stored, &kinds).await,
-            // an explicit request to read a CGM export again in this zone
-            (None, Some(z)) if reread => {
-                dispatch_classified_upload_rereading_zone(
-                    &mut attempt,
-                    perm.profile.household_id,
-                    perm.profile.id,
-                    &stored,
-                    &kinds,
-                    z,
-                )
-                .await
-            }
-            _ => {
-                dispatch_classified_upload_in_zone(
-                    &mut attempt,
-                    perm.profile.household_id,
-                    perm.profile.id,
-                    &stored,
-                    &kinds,
-                    zone.as_deref(),
-                )
-                .await
-            }
-        };
-        let result_for_attempt = match dispatched {
-            Ok(r) => r,
+        match ownhealth_core::documents::classify_spooled(&f.filename, &f.path, archive).await {
+            Ok(kind) => kinds.push(kind),
             Err(Error::Upload(m)) => {
                 return Err(Fail::Api(ApiError::new(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -324,78 +253,178 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                 )));
             }
             Err(e) => return Err(e.into()),
+        }
+    }
+    // A batch with a file no importer takes is refused before it stores anything or waits for any lock.
+    if let Err(Error::Upload(m)) =
+        ownhealth_core::documents::refuse_uploads(files.iter().map(|f| f.filename.as_str()), &kinds)
+    {
+        return Err(Fail::Api(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_file",
+            m,
+        )));
+    }
+    // Stage every file into the request's locked SpoolDir BEFORE acquiring any filing locks (and off
+    // the async worker): copy, encryption, hashing and fsync all happen here with O(1) open file
+    // descriptors. Inside the filing transaction, `land_staged_held` only checks the hold and
+    // publishes each already-staged file under its write claim.
+    let stage_all =
+        |blobs: &ownhealth_core::blobs::BlobStore, dir: &ownhealth_core::blobs::SpoolDir, files: &[Spool]| {
+            let (blobs, dir) = (blobs.clone(), dir.clone());
+            let paths: Vec<std::path::PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+            let owner = ownhealth_core::blobs::BlobOwner::Profile(owner_profile);
+            async move {
+                tokio::task::spawn_blocking(move || -> Result<Vec<ownhealth_core::blobs::Staged>, Error> {
+                    let mut out = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let f = std::fs::File::open(&path).map_err(ownhealth_core::blobs::BlobError::from)?;
+                        out.push(blobs.stage_in(&dir, owner, f)?);
+                    }
+                    Ok(out)
+                })
+                .await
+                .map_err(|e| Error::Other(e.into()))?
+            }
         };
-        // a report uploaded again brings back the studies retracted with it that the caller may change
-        let documents: Vec<Uuid> = result_for_attempt
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|i| i.get("document_id").and_then(Value::as_str))
-            .filter_map(|id| Uuid::parse_str(id).ok())
-            .collect();
-        let mut complete = true;
-        for document_id in documents {
-            if !crate::routes::documents::restore_studies(&mut attempt, principal, document_id, &locked).await? {
-                complete = false;
+    let mut staged = stage_all(&rt.blobs, &spool_dir, &files).await?;
+    let hashes: Vec<String> = staged.iter().map(|s| s.sha256().to_string()).collect();
+    let hash_refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    async {
+        let mut hold: Option<ownhealth_core::blobs::Hold> = None;
+        let mut done = None;
+        for _ in 0..MAX_REASSIGN_RETRIES {
+            if staged.is_empty() {
+                staged = stage_all(&rt.blobs, &spool_dir, &files).await?;
+            }
+            let held = match hold.take() {
+                Some(h) => h,
+                None => {
+                    let mut c = rt.pool.acquire().await?;
+                    ownhealth_core::blobs::hold_request_files(&mut c, household, owner_profile, &hash_refs).await?
+                }
+            };
+            let mut tx = rt.pool.begin().await?;
+            let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
+            if perm.profile.id != owner_profile {
+                return Err(profile_changed());
+            }
+            let archive_permission = if archive {
+                let permission =
+                    ownhealth_core::access::lock_own_permission(&mut tx, principal, perm.profile.id).await?;
+                if !ownhealth_core::archive::may_intake(&permission) {
+                    return Err(archive_scope());
+                }
+                Some(permission)
+            } else {
+                None
+            };
+            // never a refusal: a zone Postgres does not know, even by its current name, is no zone
+            let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
+            if let Some(permission) = &archive_permission {
+                // The profile's archive turn: after its profile and grant locks (`lock_own_permission` above),
+                // before any later lock of the order, as archive review takes it.
+                ownhealth_core::archive::lock_profile(&mut tx, permission.profile.id).await?;
+            }
+            let (locked, claim) = lock_upload_profiles(&mut tx, perm.profile.id, &hash_refs).await?;
+            // None: the hold's time came first; `staged` stays intact for the next try with a fresh hold
+            let Some(landed) = ownhealth_core::blobs::land_staged_held(&mut tx, claim, &held, &mut staged).await?
+            else {
+                continue;
+            };
+            hold = Some(held);
+            let stored: Vec<StoredFile> = files
+                .iter()
+                .zip(landed)
+                .map(|(f, (sha256, size))| StoredFile {
+                    filename: f.filename.clone(),
+                    sha256,
+                    size: i64::try_from(size).unwrap_or(i64::MAX),
+                })
+                .collect();
+            let dispatched = match (&archive_permission, zone.as_deref()) {
+                (Some(permission), _) => dispatch_archive_upload(&mut tx, permission, &stored, &kinds).await,
+                // an explicit request to read a CGM export again in this zone
+                (None, Some(z)) if reread => {
+                    dispatch_classified_upload_rereading_zone(
+                        &mut tx,
+                        perm.profile.household_id,
+                        perm.profile.id,
+                        &stored,
+                        &kinds,
+                        z,
+                    )
+                    .await
+                }
+                _ => {
+                    dispatch_classified_upload_in_zone(
+                        &mut tx,
+                        perm.profile.household_id,
+                        perm.profile.id,
+                        &stored,
+                        &kinds,
+                        zone.as_deref(),
+                    )
+                    .await
+                }
+            };
+            let result = match dispatched {
+                Ok(r) => r,
+                Err(Error::Upload(m)) => {
+                    return Err(Fail::Api(ApiError::new(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "unsupported_file",
+                        m,
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            // a report uploaded again brings back the studies retracted with it that the caller may change
+            let documents: Vec<Uuid> = result
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.get("document_id").and_then(Value::as_str))
+                .filter_map(|id| Uuid::parse_str(id).ok())
+                .collect();
+            let mut complete = true;
+            for document_id in documents {
+                if !crate::routes::documents::restore_studies(&mut tx, principal, document_id, &locked).await? {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                done = Some((tx, perm.profile.id, result));
                 break;
             }
+            tx.rollback().await?;
         }
-        if complete {
-            attempt.commit().await?;
-            result = Some(result_for_attempt);
-            break;
-        }
-        attempt.rollback().await?;
+        drop(files);
+        let (mut tx, profile_id, result) =
+            done.ok_or_else(|| Error::Lifecycle("The upload's linked studies changed repeatedly.".into()))?;
+        let shas: Vec<String> = result
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|i| i.get("sha256").and_then(Value::as_str).unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "import");
+        audit.actor_id = principal.user_id;
+        audit.tool = Some("POST /api/imports".into());
+        audit.profile_id = Some(profile_id);
+        audit.resource_type = Some("upload".into());
+        audit.resource_ids = Some(shas);
+        write_audit(&mut tx, &audit).await?;
+        tx.commit().await?;
+        Ok::<_, Fail>(Json(result))
     }
-    drop(files);
-    let result = result.ok_or_else(|| Error::Lifecycle("The upload's linked studies changed repeatedly.".into()))?;
-    let shas: Vec<String> = result
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|i| i.get("sha256").and_then(Value::as_str).unwrap_or_default().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "import");
-    audit.actor_id = principal.user_id;
-    audit.tool = Some("POST /api/imports".into());
-    audit.profile_id = Some(perm.profile.id);
-    audit.resource_type = Some("upload".into());
-    audit.resource_ids = Some(shas);
-    write_audit(&mut tx, &audit).await?;
-    tx.commit().await?;
-    Ok(Json(result))
-}
-
-/// Store again each file of `stored` that is gone from `profile`'s store, from its spool (`spools`
-/// follows `stored`). The caller holds the files' upload locks, so no removal runs meanwhile.
-async fn restage_removed(
-    blobs: &ownhealth_core::blobs::BlobStore,
-    profile: Uuid,
-    stored: &[StoredFile],
-    spools: &[Spool],
-) -> Result<(), Error> {
-    let owner = BlobOwner::Profile(profile);
-    for (file, spool) in stored.iter().zip(spools) {
-        if blobs.exists(owner, &file.sha256) {
-            continue;
-        }
-        let (store, path) = (blobs.clone(), spool.path.clone());
-        let (sha256, _) = tokio::task::spawn_blocking(move || store.put_file(owner, &path))
-            .await
-            .map_err(|e| Error::Other(e.into()))?
-            .map_err(Error::from)?;
-        if sha256 != file.sha256 {
-            return Err(Error::Lifecycle(
-                "A file of the upload changed while it was stored.".into(),
-            ));
-        }
-    }
-    Ok(())
+    .await
 }
 
 /// A job's filename, error and result, left out of what the caller is shown.
@@ -445,11 +474,14 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
          payload->>'profile_id' as profile_id, payload->>'filename' as filename, \
          payload->>'document_id' as document_id from job \
          where payload->>'profile_id' = any($1) and ($2::bigint[] is null or id = any($2)) \
+         and ($2::bigint[] is not null or kind <> $4) \
          order by id desc limit $3",
     )
     .bind(&pids)
     .bind(&ids)
     .bind(limit)
+    // a file's hold is no import: the list leaves it out, so it takes none of the newest imports' places
+    .bind(ownhealth_core::blobs::HOLD_JOB)
     .fetch_all(&mut *tx)
     .await?;
     let mut jobs = rows
