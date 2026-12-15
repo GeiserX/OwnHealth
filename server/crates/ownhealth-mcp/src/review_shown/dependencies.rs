@@ -45,12 +45,17 @@ fn match_reason(check: &Value) -> Option<&str> {
 }
 
 fn matched(check: &Value) -> Option<Uuid> {
-    // Pre-existing proposals have only the two exact messages emitted by normalize::duplicates.
+    // Pre-existing proposals have only the exact messages emitted by normalize::duplicates.
     let detail = check.get("detail")?.as_str()?;
     let legacy: Uuid = match match_reason(check)? {
         "duplicate" => detail.strip_prefix("the same value is already accepted as observation ")?,
         "conflict" => detail
-            .strip_prefix("another value for this analyte and day is accepted (")?
+            .strip_prefix("another value for this analyte and day is accepted (")
+            .or_else(|| {
+                detail.strip_prefix(
+                    "another value for this analyte and day is accepted in a unit this one cannot be compared with (",
+                )
+            })?
             .strip_suffix(')')?,
         _ => return None,
     }
