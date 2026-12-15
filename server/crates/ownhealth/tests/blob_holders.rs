@@ -372,16 +372,6 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
     // Retry O_WRONLY|O_NONBLOCK on a helper thread: POSIX returns ENXIO until landing opens the
     // read end, giving an explicit handshake that landing reached File::open while staying
     // cancellable and bounded if landing fails early.
-    #[cfg(target_os = "linux")]
-    const O_NONBLOCK: i32 = 0o4000;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ))]
-    const O_NONBLOCK: i32 = 0x0004;
-    const ENXIO: i32 = 6;
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer_cancel = cancel.clone();
     let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<Result<()>>();
@@ -399,14 +389,14 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
                 }
                 match std::fs::OpenOptions::new()
                     .write(true)
-                    .custom_flags(O_NONBLOCK)
+                    .custom_flags(libc::O_NONBLOCK)
                     .open(&writer_pipe)
                 {
                     Ok(f) => {
                         let _ = opened_tx.send(Ok(()));
                         break f;
                     }
-                    Err(e) if e.raw_os_error() == Some(ENXIO) => {
+                    Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                     Err(e) => {

@@ -927,3 +927,152 @@ async fn finalizing_a_failed_job_files_a_missing_review_item_once() -> R {
     assert_eq!(err_text, "PermanentJobError: corrupt archive");
     Ok(())
 }
+
+/// A locked removal job row does not stall `reap_expired` when reaping an expired final-attempt
+/// job: `record_failure` times out on the removal lock, transitions the job to `failed`, and a
+/// later pass finalizes it to `dead` with its removal queued and exactly one `job_failed` item.
+#[tokio::test]
+async fn a_busy_removal_row_does_not_stall_reaping_an_expired_job() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let alex = f.profile("alex");
+    let hh = f.household_id;
+    let sha = "55".repeat(32);
+    ownhealth_core::blobs::queue_removal(&mut c, hh, alex, &sha).await?;
+    drop(c);
+
+    let jid = add(
+        &db.pool,
+        "test.expired_busy_removal",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha}),
+        EnqueueOptions {
+            max_attempts: 1,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+    let job = claim(&db.pool, "core", "w", Some(&only("test.expired_busy_removal")))
+        .await?
+        .expect("claimed");
+    assert_eq!(job.id, jid);
+    expire(&db.pool, jid).await?;
+
+    // Hold the row lock on the queued removal in another transaction.
+    let removal_key = format!("{}:{alex}:{sha}", ownhealth_core::blobs::REMOVE_UPLOAD_JOB);
+    let mut holder_tx = db.pool.begin().await?;
+    let locked_id: Option<i64> =
+        sqlx::query_scalar("select id from job where dedupe_key = $1 and state = 'queued' for update")
+            .bind(&removal_key)
+            .fetch_optional(&mut *holder_tx)
+            .await?;
+    assert!(locked_id.is_some(), "expected existing removal job to lock");
+
+    let reaped = tokio::time::timeout(std::time::Duration::from_secs(5), jobs::reap_expired(&db.pool))
+        .await
+        .map_err(|_| anyhow::anyhow!("reap_expired stalled on busy removal row for >5s"))??;
+    assert_eq!(reaped, 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "failed");
+
+    // Release the lock; the next pass finalizes the job to dead with its removal and one item.
+    holder_tx.rollback().await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "dead");
+    let removals: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2")
+            .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+            .bind(&sha)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(removals, 1);
+    let items: i64 =
+        sqlx::query_scalar("select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1")
+            .bind(jid.to_string())
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(items, 1);
+    Ok(())
+}
+
+/// If filing the `job_failed` review item fails again during `finalize_failed_jobs`, finalize rolls
+/// back and keeps the job in `failed` with zero items instead of committing `dead` without an item;
+/// once the item insert succeeds, a later pass transitions it to `dead` with exactly one item.
+#[tokio::test]
+async fn finalize_stays_failed_when_job_failed_item_insert_fails() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    drop(c);
+    let alex = f.profile("alex");
+    let sha = "66".repeat(32);
+
+    let fail_removal = format!(
+        "create function fail_removal_b() returns trigger language plpgsql as $$ begin \
+         if new.kind = '{}' then perform 1/0; end if; return new; end $$",
+        ownhealth_core::blobs::REMOVE_UPLOAD_JOB
+    );
+    sqlx::query(sqlx::AssertSqlSafe(fail_removal)).execute(&db.pool).await?;
+    sqlx::query("create trigger fail_removal_b before insert on job for each row execute function fail_removal_b()")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(
+        "create function fail_review_insert_b() returns trigger language plpgsql as $$ begin \
+         if new.kind = 'job_failed' then perform 1/0; end if; return new; end $$",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "create trigger fail_review_insert_b before insert on review_item for each row execute function fail_review_insert_b()",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let jid = add(
+        &db.pool,
+        "test.finalize_item_fail",
+        json!({"profile_id": alex.to_string(), "blob_sha256": sha}),
+        EnqueueOptions {
+            max_attempts: 1,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued");
+    let job = claim(&db.pool, "core", "w", Some(&only("test.finalize_item_fail")))
+        .await?
+        .expect("claimed");
+    assert_eq!(job.id, jid);
+    assert_eq!(
+        jobs::fail(&db.pool, &job, &JobError::permanent("broken payload"), "w").await?,
+        "failed"
+    );
+
+    let item_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1",
+        )
+        .bind(jid.to_string())
+        .fetch_one(&db.pool)
+        .await
+    };
+    assert_eq!(state(&db.pool, jid).await?.state, "failed");
+    assert_eq!(item_count().await?, 0);
+
+    // Drop only the removal trigger; item insert still fails, so finalize must roll back and stay failed.
+    sqlx::query("drop trigger fail_removal_b on job")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 0);
+    assert_eq!(state(&db.pool, jid).await?.state, "failed");
+    assert_eq!(item_count().await?, 0);
+
+    // Drop the item trigger; the next pass transitions to dead with exactly one item.
+    sqlx::query("drop trigger fail_review_insert_b on review_item")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "dead");
+    assert_eq!(item_count().await?, 1);
+    Ok(())
+}

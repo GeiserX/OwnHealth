@@ -4140,6 +4140,7 @@ dependencies = [
  "chrono",
  "clap",
  "http",
+ "libc",
  "mime_guess",
  "ownhealth-api",
  "ownhealth-auth",

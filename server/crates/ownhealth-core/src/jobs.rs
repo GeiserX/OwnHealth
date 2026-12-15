@@ -434,7 +434,16 @@ async fn record_failure(
     }
     if needs_file_release(job) {
         let mut sp = conn.begin().await?;
-        match release_dead_job_files(&mut sp, job).await {
+        let released: sqlx::Result<()> = async {
+            sqlx::query("set local lock_timeout = '500ms'")
+                .execute(&mut *sp)
+                .await?;
+            release_dead_job_files(&mut sp, job).await?;
+            sqlx::query("reset lock_timeout").execute(&mut *sp).await?;
+            Ok(())
+        }
+        .await;
+        match released {
             Ok(()) => sp.commit().await?,
             Err(error) => {
                 sp.rollback().await?;
@@ -475,61 +484,61 @@ async fn existing_id(conn: &mut PgConnection, table: &str, value: Option<&Value>
         .await
 }
 
-async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) {
+async fn try_job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) -> crate::Result<()> {
     // In a savepoint: the job is dead either way, and in reap_expired one bad insert must not roll
     // back the whole sweep and stall every other expired job.
-    let filed: crate::Result<()> = async {
-        let mut sp = conn.begin().await?;
-        let exists: bool = sqlx::query_scalar(
-            "select exists(select 1 from review_item where kind = 'job_failed' and payload->>'job_id' = $1)",
-        )
-        .bind(job.id.to_string())
-        .fetch_one(&mut *sp)
-        .await?;
-        if exists {
-            sp.commit().await?;
-            return Ok(());
-        }
-        let p = &job.payload;
-        let profile_id = existing_id(&mut sp, "profile", p.get("profile_id")).await?;
-        let mut household_id = existing_id(&mut sp, "household", p.get("household_id")).await?;
-        let document_id = existing_id(&mut sp, "document", p.get("document_id")).await?;
-        if household_id.is_none()
-            && let Some(pid) = profile_id
-        {
-            household_id = sqlx::query_scalar("select household_id from profile where id = $1")
-                .bind(pid)
-                .fetch_optional(&mut *sp)
-                .await?;
-        }
-        if household_id.is_none()
-            && let Some(did) = document_id
-        {
-            household_id = sqlx::query_scalar("select household_id from document where id = $1")
-                .bind(did)
-                .fetch_optional(&mut *sp)
-                .await?;
-        }
-        let item = ReviewItemIn {
-            kind: "job_failed".into(),
-            household_id,
-            profile_id,
-            document_id,
-            payload: json!({
-                "job_id": job.id,
-                "kind": job.kind,
-                "attempts": job.attempts,
-                "error": error,
-                "payload_document_id": p.get("document_id").cloned().unwrap_or(Value::Null),
-            }),
-            ..ReviewItemIn::default()
-        };
-        create_item(&mut sp, &item).await?;
+    let mut sp = conn.begin().await?;
+    let exists: bool = sqlx::query_scalar(
+        "select exists(select 1 from review_item where kind = 'job_failed' and payload->>'job_id' = $1)",
+    )
+    .bind(job.id.to_string())
+    .fetch_one(&mut *sp)
+    .await?;
+    if exists {
         sp.commit().await?;
-        Ok(())
+        return Ok(());
     }
-    .await;
-    if let Err(e) = filed {
+    let p = &job.payload;
+    let profile_id = existing_id(&mut sp, "profile", p.get("profile_id")).await?;
+    let mut household_id = existing_id(&mut sp, "household", p.get("household_id")).await?;
+    let document_id = existing_id(&mut sp, "document", p.get("document_id")).await?;
+    if household_id.is_none()
+        && let Some(pid) = profile_id
+    {
+        household_id = sqlx::query_scalar("select household_id from profile where id = $1")
+            .bind(pid)
+            .fetch_optional(&mut *sp)
+            .await?;
+    }
+    if household_id.is_none()
+        && let Some(did) = document_id
+    {
+        household_id = sqlx::query_scalar("select household_id from document where id = $1")
+            .bind(did)
+            .fetch_optional(&mut *sp)
+            .await?;
+    }
+    let item = ReviewItemIn {
+        kind: "job_failed".into(),
+        household_id,
+        profile_id,
+        document_id,
+        payload: json!({
+            "job_id": job.id,
+            "kind": job.kind,
+            "attempts": job.attempts,
+            "error": error,
+            "payload_document_id": p.get("document_id").cloned().unwrap_or(Value::Null),
+        }),
+        ..ReviewItemIn::default()
+    };
+    create_item(&mut sp, &item).await?;
+    sp.commit().await?;
+    Ok(())
+}
+
+async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) {
+    if let Err(e) = try_job_failed_item(conn, job, error).await {
         tracing::error!(job = job.id, error = %e, "could not file its job_failed item");
     }
 }
@@ -619,7 +628,11 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
             tx.rollback().await?;
             continue;
         }
-        job_failed_item(&mut tx, &job, last_error.as_deref().unwrap_or("")).await;
+        if let Err(error) = try_job_failed_item(&mut tx, &job, last_error.as_deref().unwrap_or("")).await {
+            tracing::warn!(job = job.id, %error, "filing job_failed item during finalize failed");
+            tx.rollback().await?;
+            continue;
+        }
         tx.commit().await?;
         finalized += 1;
     }
