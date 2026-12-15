@@ -696,3 +696,44 @@ async fn reaping_expired_jobs_does_not_hold_removal_locks_across_jobs() -> Resul
     assert_eq!(due, 2, "both expired jobs must queue their removal without deadlock");
     Ok(())
 }
+
+/// Pre-staged files landed under `land_staged_held` stay intact when a hold expires before landing
+/// (so the caller can take a fresh hold without re-staging), and if the transaction rolls back after
+/// landing, the hold cleans up the unreferenced file.
+#[tokio::test]
+async fn land_staged_held_retries_lapsed_hold_and_cleans_up_on_rollback() -> Result<()> {
+    use ownhealth_core::blobs::{ClaimMode, claim_writes, hold_files, hold_request_files, land_staged_held};
+    let f = Fixture::new().await?;
+    let (hh, alex) = (f.family.household_id, f.family.profile("alex"));
+    let owner = BlobOwner::Profile(alex);
+    let staged_one = f.blobs.stage(owner, &b"synthetic staged label photo"[..])?;
+    let sha = staged_one.sha256().to_string();
+    let mut staged = vec![staged_one];
+
+    let mut conn = f.db.pool.acquire().await?;
+    // First hold expires and runs before landing: land_staged_held returns None and keeps `staged`.
+    let lapsed = hold_files(&mut conn, hh, alex, &[sha.as_str()], chrono::Utc::now()).await?;
+    assert_eq!(run_removals(&f).await?, 1);
+    let mut tx = f.db.pool.begin().await?;
+    let claim = claim_writes(&mut tx, &[(owner, sha.as_str())], ClaimMode::Write).await?;
+    assert!(
+        land_staged_held(&mut tx, claim, &lapsed, &mut staged).await?.is_none(),
+        "lapsed hold must refuse landing"
+    );
+    assert_eq!(staged.len(), 1, "staged file must stay intact for retry");
+    tx.rollback().await?;
+
+    // Fresh hold lands the already-staged file; rolling back the tx leaves the hold to remove it.
+    let fresh = hold_request_files(&mut conn, hh, alex, &[sha.as_str()]).await?;
+    let mut tx = f.db.pool.begin().await?;
+    let claim = claim_writes(&mut tx, &[(owner, sha.as_str())], ClaimMode::Write).await?;
+    let landed = land_staged_held(&mut tx, claim, &fresh, &mut staged).await?;
+    assert!(landed.is_some());
+    assert!(staged.is_empty());
+    tx.rollback().await?;
+    assert!(f.blobs.exists(owner, &sha));
+    holds_end(&f, &sha).await?;
+    assert_eq!(run_removals(&f).await?, 1);
+    assert!(!f.blobs.exists(owner, &sha), "hold must remove file after rollback");
+    Ok(())
+}

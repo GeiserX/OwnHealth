@@ -801,7 +801,38 @@ pub async fn land_all_claimed(
     let shas: Vec<String> = staged.iter().map(|s| s.sha.clone()).collect();
     let pairs: Vec<(BlobOwner, &str)> = shas.iter().map(|sha| (owner, sha.as_str())).collect();
     let claim = claim_writes(conn, &pairs, mode).await?;
-    land_all(claim, staged).await
+    land_all(claim, staged)
+}
+
+/// Land pre-staged files under `claim`, in `conn`, the transaction whose rows will name them, while
+/// `hold` keeps them ([`hold_files`]). Returns `(sha256 hex, size)` of each, in order, or `None`
+/// (leaving `staged` intact for a retry with a fresh hold) when the hold's time already came.
+///
+/// Publication runs in place on this thread so the transaction and its locks stay live until
+/// publication stops, and `hold` ends in this transaction ([`Hold::release`]): on rollback or drop,
+/// the hold remains and removes any file nobody holds.
+pub async fn land_staged_held(
+    conn: &mut sqlx::PgConnection,
+    claim: Claim,
+    hold: &Hold,
+    staged: &mut Vec<Staged>,
+) -> crate::Result<Option<Vec<(String, u64)>>> {
+    if !hold.lock_waiting(conn).await? {
+        return Ok(None);
+    }
+    for s in staged.iter() {
+        if !hold.covers(s.owner, &s.sha) {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "no hold of {:?}'s copy of {}: hold the files before they land",
+                s.owner,
+                s.sha
+            )));
+        }
+    }
+    let out: Vec<(String, u64)> = staged.iter().map(|s| (s.sha.clone(), s.size)).collect();
+    in_place(|| staged.drain(..).try_for_each(|s| s.land(&claim)))?;
+    hold.release(conn).await?;
+    Ok(Some(out))
 }
 
 /// Land the spooled files at `sources` under `claim`, in `conn`, the transaction whose rows will name
@@ -872,12 +903,11 @@ pub fn sha256_file(path: &Path) -> Result<String, BlobError> {
     Ok(hex::encode(digest.finalize()))
 }
 
-/// Land every staged file under `claim`, off the async runtime. Returns `(sha256 hex, size)` of each.
-async fn land_all(claim: Claim, staged: Vec<Staged>) -> crate::Result<Vec<(String, u64)>> {
+/// Land every staged file under `claim`, in place on this thread so the caller's transaction cannot
+/// roll back before publication stops. Returns `(sha256 hex, size)` of each.
+fn land_all(claim: Claim, staged: Vec<Staged>) -> crate::Result<Vec<(String, u64)>> {
     let out: Vec<(String, u64)> = staged.iter().map(|s| (s.sha.clone(), s.size)).collect();
-    tokio::task::spawn_blocking(move || staged.into_iter().try_for_each(|s| s.land(&claim)))
-        .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("blob write task failed: {e}")))??;
+    in_place(|| staged.into_iter().try_for_each(|s| s.land(&claim)))?;
     Ok(out)
 }
 
@@ -899,7 +929,7 @@ pub async fn land_imaging_report(
             "another write holds the report's file; the import runs again".into(),
         ));
     };
-    let mut landed = land_all(claim, vec![staged]).await?;
+    let mut landed = land_all(claim, vec![staged])?;
     Ok(landed.remove(0))
 }
 
