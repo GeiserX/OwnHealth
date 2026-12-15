@@ -2896,7 +2896,7 @@ export const ca: Table = {
 	i2_fs_keep_local: "Deixar en aquest perfil",
 	i2_fs_target: "Familiar compartit",
 	i2_fs_choose: "Tria el familiar compartit",
-	i2_fs_unnamed: "un familiar que no pots obrir",
+	i2_fs_unnamed: "Familiar sense nom",
 	i2_fs_unavailable: "Hi ha fitxers d'aquest familiar que no pots obrir, així que no es mostren els valors.",
 	i2_fs_relinks: "Aquest perfil va desvincular aquest familiar. En aprovar, es torna a vincular.",
 	i2_fs_drops_links: "En aprovar-ho, es treuen alguns vincles de parentiu de l'arbre d'aquest perfil, perquè farien algú avantpassat de si mateix.",

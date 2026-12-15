@@ -1046,6 +1046,8 @@ async fn to_ancestor(
             &mut *conn, obs, profile, generation, ancestor, &src_id, None, None, "import",
         )
         .await?;
+        // Publishing or making a link visible can expose an existing unresolved conflict on this profile.
+        flag_conflicts(&mut *conn, obs.household, &[ancestor]).await?;
         return Ok(Routed::Published {
             ancestor,
             created: false,
@@ -1109,19 +1111,75 @@ async fn create(conn: &mut PgConnection, obs: &Observation, profile: Uuid, src: 
     })
 }
 
+/// Pending shared-relative observations of a document captured before a move dismisses open review
+/// items, along with any failed import checks carried on those items.
+#[derive(Debug, Default)]
+pub struct PendingOnMove {
+    checks: BTreeMap<Uuid, Vec<Check>>,
+}
+
+/// Capture the open `family_link` and `family_change` observations of `document` (excluding
+/// `skip_item`) before a move dismisses them, together with their failed import checks.
+pub async fn pending_before_move(
+    conn: &mut PgConnection,
+    document: Uuid,
+    skip_item: Option<Uuid>,
+) -> Result<PendingOnMove> {
+    let rows: Vec<(Uuid, Option<Value>)> = sqlx::query_as(
+        "select (payload->>'observation_id')::uuid, payload->'checks'
+         from review_item
+         where document_id = $1 and status = 'open'
+           and kind in ('family_link', 'family_change')
+           and id is distinct from $2
+           and payload->>'observation_id' is not null
+         order by id",
+    )
+    .bind(document)
+    .bind(skip_item)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut checks: BTreeMap<Uuid, Vec<Check>> = BTreeMap::new();
+    for (obs_id, raw_checks) in rows {
+        let entry = checks.entry(obs_id).or_default();
+        if let Some(raw) = raw_checks
+            && let Ok(parsed) = serde_json::from_value::<Vec<Check>>(raw)
+        {
+            for check in parsed {
+                if !entry.iter().any(|c| c.name == check.name && c.ok == check.ok) {
+                    entry.push(check);
+                }
+            }
+        }
+    }
+    Ok(PendingOnMove { checks })
+}
+
 /// Route again the observations of a document that moved to `profile` with no re-import (a
-/// SMART Health Card): each one that fed a shared relative before follows the new profile's
-/// binding or tag, as a new placement (section 5.7, move).
+/// SMART Health Card): each one that fed a shared relative before or was pending review follows
+/// the new profile's binding or tag, as a new placement (section 5.7, move).
 pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: Uuid) -> Result<Vec<Routed>> {
+    let pending = pending_before_move(&mut *conn, document, None).await?;
+    reroute_document_with(conn, document, profile, &pending).await
+}
+
+/// Like [`reroute_document`], using the pending observation IDs and failed import checks captured
+/// before the move dismissed open review items.
+pub async fn reroute_document_with(
+    conn: &mut PgConnection,
+    document: Uuid,
+    profile: Uuid,
+    pending: &PendingOnMove,
+) -> Result<Vec<Routed>> {
+    let pending_ids: Vec<Uuid> = pending.checks.keys().copied().collect();
     let rows: Vec<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {OBSERVATION_COLUMNS} from family_source_observation o
          where o.document_id = $1
            and (exists (select 1 from family_publication p where p.observation_id = o.id)
-                or exists (select 1 from review_item r where r.kind in ('family_link', 'family_change')
-                           and r.payload->>'observation_id' = o.id::text))
+                or o.id = any($2))
          order by o.entry_locator"
     )))
     .bind(document)
+    .bind(&pending_ids)
     .fetch_all(&mut *conn)
     .await?;
     let mut out = Vec::new();
@@ -1131,6 +1189,8 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
             .fetch_one(&mut *conn)
             .await?;
         let obs = row.into_observation(true)?;
+        let checks = pending.checks.get(&obs.id).map(Vec::as_slice).unwrap_or(&[]);
+        let checked = checks.iter().all(|c| c.ok);
         let member = obs.local_member(profile);
         let src = SrcIn {
             profile_id: Some(profile),
@@ -1142,12 +1202,12 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
         // a person placed this file on the profile, which stands in for the identity check of the
         // relatives of the Patient the file is about, and of no other Patient's (#328 review round 14)
         let vouched = obs.placement_vouches(true);
-        let routed = route(&mut *conn, &obs, profile, &member, &src, false, vouched, &[]).await?;
+        let routed = route(&mut *conn, &obs, profile, &member, &src, false, vouched, checks).await?;
         let binding = open_binding(&mut *conn, profile, &obs.support).await?;
         // No job reads the file again: every outcome is settled here (#305 review round 2,
         // finding 7). A stream the new profile keeps local adds the relative there, as a file of
-        // that stream would.
-        if matches!(routed, Routed::Local { .. }) && binding == Some(None) && vouched {
+        // that stream would, unless an import check failed (a keep-local binding cannot bypass review).
+        if matches!(routed, Routed::Local { .. }) && binding == Some(None) && vouched && checked {
             let generation = placement(&mut *conn, obs.document, profile, None).await?;
             if !decided(&mut *conn, obs.id, generation).await? {
                 super::add(&mut *conn, &member, &SrcRef::New(src), "import", None, None).await?;
@@ -1157,9 +1217,9 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
         }
         // A relative the new profile has no binding for would be dropped: it asks where it goes
         // instead, among the relatives it fed or was offered (#305 review, finding 11). So does a
-        // relative of another Patient of the file, whatever the binding: the placement never
-        // vouched for it, so a person decides (#328 review round 14).
-        if matches!(routed, Routed::Local { .. }) && (binding.is_none() || !vouched) {
+        // relative of another Patient of the file, or one with a failed import check, whatever the
+        // binding: a person decides.
+        if matches!(routed, Routed::Local { .. }) && (binding.is_none() || !vouched || !checked) {
             let before: Vec<Uuid> = sqlx::query_scalar(
                 "select distinct t.a from (
                      select p.ancestor_id as a from family_publication p where p.observation_id = $1
@@ -1177,22 +1237,17 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
             .bind(obs.household)
             .fetch_all(&mut *conn)
             .await?;
-            if !before.is_empty() {
+            if !before.is_empty() || !checked {
                 let generation = placement(&mut *conn, obs.document, profile, None).await?;
                 if !decided(&mut *conn, obs.id, generation).await? {
                     let suggested = before.first().copied().filter(|_| before.len() == 1);
+                    let reason = if !checked {
+                        "an import check failed"
+                    } else {
+                        "the file moved here from another profile"
+                    };
                     let item = queue(
-                        &mut *conn,
-                        LINK,
-                        &obs,
-                        profile,
-                        generation,
-                        suggested,
-                        &before,
-                        &member,
-                        &src,
-                        "the file moved here from another profile",
-                        &[],
+                        &mut *conn, LINK, &obs, profile, generation, suggested, &before, &member, &src, reason, checks,
                     )
                     .await?;
                     out.push(Routed::Queued(item));
@@ -1571,8 +1626,47 @@ fn with_drops(mut preview: Value, drops: Option<Vec<Value>>) -> Value {
 pub async fn preview_conflict(conn: &mut PgConnection, item: &ReviewItem, user: Uuid) -> Result<Value> {
     let (ancestor, household) = conflict_target(item)?;
     let viewer = Viewer::load(&mut *conn, user, household, item.profile_id).await?;
-    let Some((now, _)) = conflict_shown(&mut *conn, &viewer, item, ancestor).await? else {
+    let Some((now, loaded)) = conflict_shown(&mut *conn, &viewer, item, ancestor).await? else {
         return Ok(json!({"unavailable": true}));
+    };
+    let doc_ids: Vec<Uuid> = loaded
+        .cited
+        .values()
+        .filter(|c| viewer.opens.contains(&c.document_id))
+        .map(|c| c.document_id)
+        .collect();
+    let filenames: BTreeMap<Uuid, String> = if doc_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        sqlx::query_as::<_, (Uuid, Option<String>)>("select id, filename from document where id = any($1)")
+            .bind(&doc_ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .filter_map(|(id, name)| Some((id, name?)))
+            .collect()
+    };
+    let sources_of = |pubs: &[Uuid]| -> Vec<Value> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for pub_id in pubs {
+            let Some(c) = loaded.cited.get(pub_id) else {
+                continue;
+            };
+            if !viewer.opens.contains(&c.document_id) || !seen.insert(c.src_id.clone()) {
+                continue;
+            }
+            let filename = filenames
+                .get(&c.document_id)
+                .cloned()
+                .unwrap_or_else(|| c.src_id.clone());
+            out.push(json!({
+                "src_id": c.src_id,
+                "document_id": c.document_id,
+                "filename": filename,
+            }));
+        }
+        out
     };
     let conflicts: Vec<Value> = now
         .conflicts
@@ -1582,6 +1676,7 @@ pub async fn preview_conflict(conn: &mut PgConnection, item: &ReviewItem, user: 
                 "field": c.unit.to_string(),
                 "current": now.facts.get(&c.unit),
                 "values": c.values.iter().map(|v| v.value.clone()).collect::<Vec<_>>(),
+                "sources": c.values.iter().map(|v| sources_of(&v.publications)).collect::<Vec<_>>(),
                 // the other field's value that withholds this one: a reason, not a choice
                 "withheld_by": c.withheld_by.as_ref().map(|(u, v)| json!({"field": u.to_string(), "value": v})),
             })
@@ -2369,6 +2464,7 @@ pub async fn accept(
             "person",
         )
         .await?;
+        flag_conflicts(&mut *conn, ctx.obs.household, &[target]).await?;
         return Ok(vec![member]);
     }
     let Some((before, after, inputs_before, inputs_after)) = compared else {
@@ -2475,9 +2571,10 @@ pub async fn accept(
             &ops,
         )
         .await?;
-        // a value the reviewer set can settle a conflict another item asks about, or raise one
-        flag_conflicts(&mut *conn, ctx.obs.household, &[target]).await?;
     }
+    // Reconcile conflicts after final facts and links are in place, even when no authored ops were
+    // written (publishing or making a link visible can expose an existing conflict on this profile).
+    flag_conflicts(&mut *conn, ctx.obs.household, &[target]).await?;
     Ok(vec![member])
 }
 
@@ -2653,6 +2750,8 @@ pub async fn accept_adopt(
         .bind(json!(dropped))
         .execute(&mut *conn)
         .await?;
+    // Adoption publishes a file input onto target: reconcile conflict items with the final facts and links.
+    flag_conflicts(&mut *conn, ctx.obs.household, &[target]).await?;
     Ok(vec![member])
 }
 

@@ -31,7 +31,9 @@ export function fieldValue(field: string, value: unknown, word: Word): string {
 	}
 	if (field.startsWith('condition:')) {
 		// every attribute two files may differ in shows, so two choices never read the same
-		const parts = [String(v.text ?? v.kind ?? '')];
+		const text = typeof v.text === 'string' && v.text ? v.text : null;
+		const kind = typeof v.kind === 'string' && v.kind ? v.kind : null;
+		const parts = [text && kind && text.toLowerCase() !== kind.toLowerCase() ? `${text} (${kind})` : (text ?? kind ?? '')];
 		// two files can give the same text with different codes: the code tells them apart
 		const code = typeof v.code === 'string' && v.code ? v.code : null;
 		const system = typeof v.code_system === 'string' && v.code_system ? v.code_system : null;

@@ -77,12 +77,34 @@ fn names_relation() -> Regex {
 }
 
 /// A filter on a `sensitivity` column or key: compared with the empty array (`'{}'`, or `'{{}}'` in
-/// a `format!` string), or counted with `cardinality`, `array_length` or `jsonb_array_length`.
-fn sensitivity_filter() -> Regex {
-    Regex::new(
-        r"(?i)\bsensitivity'?\s*(?:=|<>|!=)\s*'\{\{?\}\}?'|\b(?:cardinality|array_length|jsonb_array_length)\s*\(\s*[^()]*\bsensitivity\b[^()]*\)",
-    )
-    .expect("filter pattern")
+/// a `format!` string), or counted with `cardinality`, `array_length` or `jsonb_array_length`
+/// (including nested argument expressions such as `cardinality(coalesce(m.sensitivity, '{}'))`).
+fn sensitivity_filter_spans(sql: &str) -> Vec<(usize, usize)> {
+    use std::sync::OnceLock;
+    static EQ: OnceLock<Regex> = OnceLock::new();
+    static COUNT_CALL: OnceLock<Regex> = OnceLock::new();
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    let eq = EQ.get_or_init(|| Regex::new(r"(?i)\bsensitivity'?\s*(?:=|<>|!=)\s*'\{\{?\}\}?'").expect("eq pattern"));
+    let count_call = COUNT_CALL.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:cardinality|array_length|jsonb_array_length)\s*\(").expect("count pattern")
+    });
+    let label = LABEL.get_or_init(|| Regex::new(r"(?i)\bsensitivity\b").expect("label pattern"));
+    let mut spans: Vec<(usize, usize)> = eq.find_iter(sql).map(|m| (m.start(), m.end())).collect();
+    for m in count_call.find_iter(sql) {
+        let open = m.end() - 1;
+        if let Some(inner) = parenthesised(&sql[open..]) {
+            let close = open + 1 + inner.len() + 1;
+            if label.is_match(inner) {
+                spans.push((m.start(), close));
+            }
+        }
+    }
+    spans.sort_unstable();
+    spans
+}
+
+fn has_sensitivity_filter(sql: &str) -> bool {
+    !sensitivity_filter_spans(sql).is_empty()
 }
 
 /// A Rust string literal as the program sees it: a raw literal as written, an ordinary one with its
@@ -454,13 +476,85 @@ fn blocks(nodes: &[Node], out: &mut Vec<(usize, bool, usize)>) {
     }
 }
 
-/// The ungated reads in `nodes`, by line: a call of one of [`UNGATED`]'s paths.
+/// Module aliases introduced by `use ...::family as <alias>;` or `use ...::family::<submod> as <alias>;`
+/// (excluding `family::gate`). Returns `(alias, target_prefix)` pairs where `target_prefix` starts with `"family"`.
+fn module_aliases(nodes: &[Node]) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut collect = |nodes: &[Node], prefix: &[String], out: &mut Vec<(String, Vec<String>)>| {
+        fn walk(nodes: &[Node], prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
+            for part in nodes.split(|n| n.is_punct(',')) {
+                let mut path = prefix.to_vec();
+                let mut iter = part.iter().peekable();
+                while let Some(n) = iter.next() {
+                    match n {
+                        Node::Ident(name, _) if name == "as" => {
+                            if let Some(Node::Ident(alias, _)) = iter.next()
+                                && alias != "_"
+                                && let Some(pos) = path.iter().rposition(|s| s == "family")
+                            {
+                                let tail = &path[pos..];
+                                if tail.get(1).map(String::as_str) != Some("gate") {
+                                    out.push((alias.clone(), tail.to_vec()));
+                                }
+                            }
+                            break;
+                        }
+                        Node::Ident(name, _) if name == "self" => {}
+                        Node::Ident(name, _) => path.push(name.clone()),
+                        Node::Group(Delimiter::Brace, inner, _) => {
+                            walk(inner, &path, out);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        walk(nodes, prefix, out);
+    };
+    fn scan(
+        nodes: &[Node],
+        collect: &mut impl FnMut(&[Node], &[String], &mut Vec<(String, Vec<String>)>),
+        out: &mut Vec<(String, Vec<String>)>,
+    ) {
+        for (i, n) in nodes.iter().enumerate() {
+            if n.is_ident("use") {
+                let end = nodes[i..]
+                    .iter()
+                    .position(|n| n.is_punct(';'))
+                    .map_or(nodes.len(), |p| i + p);
+                collect(&nodes[i + 1..end], &[], out);
+            }
+            if let Node::Group(_, inner, _) = n {
+                scan(inner, collect, out);
+            }
+        }
+    }
+    scan(nodes, &mut collect, &mut out);
+    out
+}
+
+/// The ungated reads in `nodes`, by line: a call of one of [`UNGATED`]'s paths, including through
+/// module aliases such as `use ownhealth_core::family as relatives; relatives::get(...)`.
 fn ungated_calls(nodes: &[Node]) -> Vec<usize> {
+    let mut paths: Vec<Vec<String>> = UNGATED
+        .iter()
+        .map(|p| p.iter().map(|s| (*s).to_string()).collect())
+        .collect();
+    for (alias, target) in module_aliases(nodes) {
+        for base in UNGATED {
+            if base.len() > target.len() && base[..target.len()].iter().zip(&target).all(|(a, b)| a == b) {
+                let mut aliased = vec![alias.clone()];
+                aliased.extend(base[target.len()..].iter().map(|s| (*s).to_string()));
+                paths.push(aliased);
+            }
+        }
+    }
     let mut seq = Vec::new();
     flatten(nodes, true, &mut seq);
     let mut found = Vec::new();
     for i in 0..seq.len() {
-        for path in UNGATED {
+        for path in &paths {
             let mut k = i;
             let mut ok = true;
             for (n, segment) in path.iter().enumerate() {
@@ -468,7 +562,7 @@ fn ungated_calls(nodes: &[Node]) -> Vec<usize> {
                     ok &= punct(seq.get(k), ':') && punct(seq.get(k + 1), ':');
                     k += 2;
                 }
-                ok &= ident(seq.get(k), &[segment]);
+                ok &= ident(seq.get(k), &[segment.as_str()]);
                 k += 1;
             }
             if ok && matches!(seq.get(k), Some((Flat::Open(Delimiter::Parenthesis), _))) {
@@ -697,15 +791,16 @@ fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
 
 /// The relations a query block names, by the alias it reads them under: `from observation o`,
 /// `join family_member as m`, or the relation's own name when it gives none (each is also known by
-/// its own name).
+/// its own name). Does not consume a following `JOIN` or clause keyword as an optional alias.
 fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
-    let named =
-        Regex::new(r"(?i)\b(?:from|join)\s+([a-z_][\w.]*)(?:\s+(?:as\s+)?([a-z_]\w*))?").expect("relation pattern");
+    let named = Regex::new(r"(?i)\b(?:from|join)\s+([a-z_][\w.]*)").expect("relation pattern");
+    let next_alias = Regex::new(r"(?i)^\s+(?:as\s+)?([a-z_]\w*)").expect("alias pattern");
     let mut out = BTreeMap::new();
     for c in named.captures_iter(sql) {
+        let m = c.get(0).expect("full match");
         let table = c[1].to_lowercase();
         out.insert(table.clone(), table.clone());
-        if let Some(alias) = c.get(2).map(|m| m.as_str().to_lowercase())
+        if let Some(alias) = next_alias.captures(&sql[m.end()..]).map(|a| a[1].to_lowercase())
             && !relative_aliases(&format!("family_member {alias}")).contains("family_member")
         {
             out.insert(alias, table);
@@ -724,24 +819,27 @@ fn filters_relatives(sql: &str) -> bool {
     let relations = relation_aliases(sql);
     let label = Regex::new(r"(?i)\bsensitivity\b").expect("label pattern");
     let qualifier = Regex::new(r"(?i)(\{[^{}]*\}|\b[a-z_]\w*)\s*\.\s*$").expect("qualifier pattern");
-    sensitivity_filter().find_iter(sql).any(|m| {
-        let Some(at) = label.find(m.as_str()).map(|l| m.start() + l.start()) else {
-            return true;
-        };
-        let Some(q) = qualifier.captures(&sql[..at]).map(|c| c[1].to_lowercase()) else {
-            return true;
-        };
-        q.starts_with('{') || relatives.contains(&q) || relations.get(&q).is_none_or(|table| table == "family_member")
+    sensitivity_filter_spans(sql).into_iter().any(|(start, end)| {
+        let mut saw_label = false;
+        for l in label.find_iter(&sql[start..end]) {
+            saw_label = true;
+            let at = start + l.start();
+            let Some(q) = qualifier.captures(&sql[..at]).map(|c| c[1].to_lowercase()) else {
+                return true;
+            };
+            if q.starts_with('{')
+                || relatives.contains(&q)
+                || relations.get(&q).is_none_or(|table| table == "family_member")
+            {
+                return true;
+            }
+        }
+        !saw_label
     })
 }
 
 fn sql_scan(literals: &[Literal]) -> SqlScan {
-    let (table, held, relation, filter) = (
-        names_family_member(),
-        reads_held_member_labels(),
-        names_relation(),
-        sensitivity_filter(),
-    );
+    let (table, held, relation) = (names_family_member(), reads_held_member_labels(), names_relation());
     let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let reads_relatives = literals.iter().any(|l| table.is_match(&l.sql) || held.is_match(&l.sql));
     let aliases: BTreeSet<String> = literals
@@ -752,11 +850,11 @@ fn sql_scan(literals: &[Literal]) -> SqlScan {
     let mut filters = Vec::new();
     let mut fragments = Vec::new();
     for l in literals {
-        let fragment = filter.is_match(&l.sql) && !relation.is_match(&l.sql);
+        let has_filter = has_sensitivity_filter(&l.sql);
+        let fragment = has_filter && !relation.is_match(&l.sql);
         // a held relative's labels are read through `oh_held_is_sensitive` only (#328 review round 5)
         // a complete query counts when one of its label filters is the relative's ([`filters_relatives`])
-        let direct =
-            (filter.is_match(&l.sql) && table.is_match(&l.sql) && filters_relatives(&l.sql)) || held.is_match(&l.sql);
+        let direct = (has_filter && table.is_match(&l.sql) && filters_relatives(&l.sql)) || held.is_match(&l.sql);
         // a fragment counts with this file's relative queries when it filters the table they read
         // (#328 review round 14: an observation filter beside a gated relative query is not one)
         if direct || (fragment && reads_relatives && filters_alias(&l.sql, &aliases)) {
@@ -783,33 +881,132 @@ fn sql_label_filters(text: &str) -> Vec<(usize, String)> {
     sql_scan(&literals).filters
 }
 
-/// The statements of a migration, its `--` comments dropped, split on `;` outside `$$` bodies.
-fn statements(sql: &str) -> Vec<String> {
-    let code: String = sql
-        .lines()
-        .map(|l| l.split("--").next().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut out = Vec::new();
-    let mut current = String::new();
-    for (i, part) in code.split("$$").enumerate() {
-        if i > 0 {
-            current.push_str("$$");
+/// Parse a PostgreSQL dollar-quote opening tag (`$$` or `$tag$`) starting at `bytes[i] == b'$'`.
+fn dollar_tag(bytes: &[u8], i: usize) -> Option<&[u8]> {
+    if bytes.get(i) != Some(&b'$') {
+        return None;
+    }
+    let mut j = i + 1;
+    if bytes.get(j) == Some(&b'$') {
+        return Some(&bytes[i..=j]);
+    }
+    if bytes.get(j).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+        j += 1;
+        while bytes.get(j).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+            j += 1;
         }
-        if i % 2 == 1 {
-            current.push_str(part);
-            continue;
-        }
-        let mut pieces = part.split(';').peekable();
-        while let Some(piece) = pieces.next() {
-            current.push_str(piece);
-            if pieces.peek().is_some() {
-                out.push(std::mem::take(&mut current));
-            }
+        if bytes.get(j) == Some(&b'$') {
+            return Some(&bytes[i..=j]);
         }
     }
-    out.push(current);
-    out.retain(|s| !s.trim().is_empty());
+    None
+}
+
+/// The statements of a migration, splitting at PostgreSQL `;` statement boundaries while preserving
+/// semicolons and `--` inside single/double-quoted strings and dollar-quoted bodies (`$$` and `$tag$`).
+fn statements(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Line comment outside quotes
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment outside quotes
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            current.push(' ');
+            continue;
+        }
+        // Single-quoted string literal ('' escape)
+        if bytes[i] == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            current.push_str(&sql[start..i]);
+            continue;
+        }
+        // Double-quoted identifier ("" escape)
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            current.push_str(&sql[start..i]);
+            continue;
+        }
+        // Dollar-quoted string ($$ or $tag$)
+        if bytes[i] == b'$'
+            && let Some(tag) = dollar_tag(bytes, i)
+        {
+            let start = i;
+            i += tag.len();
+            while i < bytes.len() {
+                if bytes[i..].starts_with(tag) {
+                    i += tag.len();
+                    break;
+                }
+                i += 1;
+            }
+            current.push_str(&sql[start..i]);
+            continue;
+        }
+        // Statement terminator
+        if bytes[i] == b';' {
+            if !current.trim().is_empty() {
+                out.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            i += 1;
+            continue;
+        }
+        let ch = sql[i..].chars().next().expect("valid utf-8");
+        current.push(ch);
+        i += ch.len_utf8();
+    }
+    if !current.trim().is_empty() {
+        out.push(current);
+    }
     out
 }
 
@@ -938,11 +1135,11 @@ fn live_definitions(migrations: &[(String, String)]) -> (Vec<(String, String, St
 /// the restriction elsewhere in its body (#328 review round 5: `oh_document_is_sensitive` calls
 /// `oh_held_is_sensitive`, which once excused a bare label filter beside it).
 fn migration_label_filters(migrations: &[(String, String)]) -> Vec<String> {
-    let (table, held, filter) = (names_family_member(), reads_held_member_labels(), sensitivity_filter());
+    let (table, held) = (names_family_member(), reads_held_member_labels());
     let (live, ambiguous) = live_definitions(migrations);
     live.into_iter()
         .filter(|(_, key, def)| {
-            (key != SQL_RULE && filter.is_match(def) && table.is_match(def) && filters_relatives(def))
+            (key != SQL_RULE && has_sensitivity_filter(def) && table.is_match(def) && filters_relatives(def))
                 || held.is_match(def)
         })
         .map(|(file, key, _)| format!("{file}: {key} filters relatives on their labels without the restriction"))
@@ -1525,8 +1722,10 @@ fn the_scan_ties_a_filter_in_a_complete_query_to_the_relation_it_filters() {
                  join observation o on o.profile_id = m.profile_id where not a.sensitive and FILTER";
     let cases = [
         ("cardinality(o.sensitivity) = 0", false),
+        ("cardinality(coalesce(o.sensitivity, '{}')) = 0", false),
         ("o.sensitivity = '{}'", false),
         ("cardinality(m.sensitivity) = 0", true),
+        ("cardinality(coalesce(m.sensitivity, '{}')) = 0", true),
         ("m.sensitivity = '{}'", true),
         ("cardinality(sensitivity) = 0", true),
         ("cardinality(x.sensitivity) = 0", true),
@@ -1546,5 +1745,47 @@ fn the_scan_ties_a_filter_in_a_complete_query_to_the_relation_it_filters() {
             wrong.push(format!("view, {filter}: want fails {fails}: {found:#?}"));
         }
     }
+    // Without an explicit alias on family_member, JOIN must not be consumed as its alias.
+    let unaliased = "select family_member.id, o.id from family_member join family_member_access a on a.id = family_member.id \
+                     join observation o on o.profile_id = family_member.profile_id where not a.sensitive and cardinality(o.sensitivity) = 0";
+    assert!(
+        sql_label_filters(&format!("let _ = \"{unaliased}\";\n")).is_empty(),
+        "FROM family_member JOIN observation o must record o"
+    );
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_scan_resolves_family_module_aliases_and_pg_statement_boundaries() {
+    let aliased = r#"
+        use ownhealth_core::family as relatives;
+        use ownhealth_core::family::gate as fgate;
+        fn ok(c: &mut PgConnection, p: &Permission, id: Uuid) {
+            let _ = fgate::relative(c, p, id, Cutoff::Current);
+        }
+        fn bad(c: &mut PgConnection, id: Uuid) {
+            let _ = relatives::get(c, id);
+        }
+    "#;
+    let calls = ungated_calls(&parse(aliased, "alias probe"));
+    assert_eq!(calls.len(), 1, "expected relatives::get to be caught, got {calls:?}");
+
+    // Tagged dollar quotes ($body$) and quoted '--' must preserve statement boundaries.
+    for tag in ["$$", "$body$"] {
+        let sql = format!(
+            "create function f() returns boolean language plpgsql as {tag}\n\
+             declare x text := 'keep--dash;here';\n\
+             begin\n\
+               perform 1;\n\
+               return exists (select 1 from family_member m where cardinality(coalesce(m.sensitivity, '{{}}')) = 0);\n\
+             end;\n\
+             {tag};\n"
+        );
+        let found = migration_label_filters(&[("1.sql".to_string(), sql)]);
+        assert_eq!(
+            found.len(),
+            1,
+            "tag {tag} should catch filter after internal semicolon: {found:#?}"
+        );
+    }
 }

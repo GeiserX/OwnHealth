@@ -1509,7 +1509,7 @@ async fn prepare_member(
         conditions,
         sensitivity: sensitivity.clone(),
         fhir: None,
-        restricted: false,
+        restricted: old.as_ref().is_some_and(|row| row.restricted),
         queued_before_dates: false,
         queued_before_onset_limit: false,
         drop_late_onsets: false,
@@ -1717,7 +1717,7 @@ async fn apply_member(
                 ctx.proposer.principal.user_id,
             )
             .await?;
-            (result.id, result.src_id)
+            (result.id, Some(result.src_id))
         }
         (Some(old_id), Some(member)) if candidate.shared => {
             let row = relatives::changeable(conn, ctx.proposer.permission, old_id)
@@ -1735,16 +1735,16 @@ async fn apply_member(
                 if !ancestors::can_edit(conn, ancestor, reviewer).await? {
                     return Err(unknown_record().into());
                 }
-                let (_, source) = ancestors::correct_from(conn, &row, &member, proposer, &SrcRef::New(source), reason)
+                let authored = ancestors::correct_from(conn, &row, &member, proposer, &SrcRef::New(source), reason)
                     .await
                     .map_err(|error| match error {
                         ownhealth_core::Error::Lifecycle(_) => super::Fail::from(v2::stale_version()),
                         other => super::Fail::from(other),
                     })?;
-                (old_id, source)
+                (old_id, authored.map(|(_, src_id)| src_id))
             } else {
                 let committed = ancestors::promote(conn, &row, &member, &SrcRef::New(source), proposer, reason).await?;
-                (committed.id, committed.src_id)
+                (committed.id, Some(committed.src_id))
             }
         }
         (None, Some(member)) => {
@@ -1758,7 +1758,7 @@ async fn apply_member(
                     ownhealth_core::Error::Invalid(_) => v2::bad_input().into(),
                     other => super::Fail::from(other),
                 })?;
-            (result.id, result.src_id)
+            (result.id, Some(result.src_id))
         }
         (Some(old_id), Some(member)) => {
             let result = family::supersede(
@@ -1776,7 +1776,7 @@ async fn apply_member(
                 ownhealth_core::Error::Lifecycle(_) => v2::stale_version().into(),
                 other => super::Fail::from(other),
             })?;
-            (result.id, result.src_id)
+            (result.id, Some(result.src_id))
         }
         (Some(old_id), None) => {
             family::retract(conn, old_id, reason).await.map_err(|e| match e {
@@ -1784,7 +1784,7 @@ async fn apply_member(
                 ownhealth_core::Error::Lifecycle(_) => v2::stale_version().into(),
                 other => super::Fail::from(other),
             })?;
-            (old_id, create_src(conn, &source).await?)
+            (old_id, Some(create_src(conn, &source).await?))
         }
         (None, None) => return Err(v2::bad_input().into()),
     };
@@ -1822,7 +1822,7 @@ async fn apply_member(
     }
     Ok(AppliedChange {
         ids: vec![id],
-        src_ids: vec![src],
+        src_ids: src.into_iter().collect(),
     })
 }
 

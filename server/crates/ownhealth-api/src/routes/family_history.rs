@@ -354,6 +354,9 @@ fn member_in(profile_id: Uuid, body: &Map<String, Value>, old: Option<&Member>) 
             data.entry("death_place").or_insert_with(|| json!(old.death_place));
         }
         data.entry("notes").or_insert_with(|| json!(old.notes));
+        if old.restricted {
+            data.insert("restricted".into(), Value::Bool(true));
+        }
     }
     let m: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| bad_input(e.to_string()))?;
     m.normalized_correction(old, None).map_err(|e| bad_input(e.to_string()))

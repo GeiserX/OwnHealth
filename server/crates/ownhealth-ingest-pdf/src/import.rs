@@ -1467,6 +1467,10 @@ pub async fn assign_locked_document(
             ));
         }
     }
+    // Capture pending family observations (and their failed import checks) before dismissing open
+    // items so a card move only reroutes prior publications and pending items, never rejected-only ones.
+    let pending_family =
+        ownhealth_core::family::intake::pending_before_move(&mut *conn, document_id, skip_item).await?;
     let open: Vec<Uuid> = sqlx::query_scalar(
         "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2 order by id",
     )
@@ -1484,7 +1488,7 @@ pub async fn assign_locked_document(
     }
     // the file's stay on the old profile ends as a move, before its facts are withdrawn; the shared
     // relatives it fed are checked for conflicts once it stops counting (#305 review round 4)
-    let fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
+    let mut fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
     ownhealth_core::family::intake::close(&mut *conn, document_id, "moved").await?;
     retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", locked).await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
@@ -1497,10 +1501,20 @@ pub async fn assign_locked_document(
     ownhealth_core::family::intake::mark_placed(&mut *conn, document_id, profile_id).await?;
     if kind == "import.pdf" {
         // no job reads a card's bundle again: its relatives route on the new profile now
-        ownhealth_core::family::intake::reroute_document(&mut *conn, document_id, profile_id).await?;
+        let routed =
+            ownhealth_core::family::intake::reroute_document_with(&mut *conn, document_id, profile_id, &pending_family)
+                .await?;
+        for r in routed {
+            if let ownhealth_core::family::intake::Routed::Published { ancestor, .. } = r {
+                let pair = (doc.household_id, ancestor);
+                if !fed.contains(&pair) {
+                    fed.push(pair);
+                }
+            }
+        }
     }
     // after the move, and after a card's relatives route again: values the moved file decided may
-    // now disagree with nobody to choose
+    // now disagree with nobody to choose, and any destination target it published to is reconciled too
     ownhealth_core::family::intake::flag_fed(&mut *conn, &fed).await?;
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))

@@ -1937,8 +1937,12 @@ async fn a_list_never_pairs_a_link_it_chose_with_facts_read_after_its_file_left(
     let fam = family(&mut c).await?;
     let (alex, user) = (fam.profile("alex"), fam.user("alex"));
     // Alex's only file of Tomás is sensitive; Lucía's file of him is not
-    let (secret, _) = sensitive_upload(&mut c, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
-    let (plain, _) = upload(&mut c, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (secret, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    tx.commit().await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (plain, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    tx.commit().await?;
     let link = one_item(&mut c, plain, intake::LINK).await?;
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     approve(&mut tx, &link, user, json!({})).await?;
@@ -1994,7 +1998,9 @@ async fn a_list_shows_one_state_of_the_history_across_its_statements() -> R {
     let mut c = pool.acquire().await?;
     let fam = family(&mut c).await?;
     let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
-    upload(&mut c, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    tx.commit().await?;
     let tomas_ancestor = the_shared(&mut c, alex).await?.ancestor_id;
     let rosa = Rel {
         id: "rosa",
@@ -2006,7 +2012,9 @@ async fn a_list_shows_one_state_of_the_history_across_its_statements() -> R {
         tag: Some("pedro"),
         ..TOMAS
     };
-    upload(&mut c, &env, &fam, "lucia", Some("synthetic-lucia"), &[rosa, pedro]).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[rosa, pedro]).await?;
+    tx.commit().await?;
     for in_transaction in [false, true] {
         let before = shown(&mut c, alex).await?;
         assert_eq!(
@@ -2103,12 +2111,18 @@ async fn a_link_that_comes_back_sensitive_mid_read_stays_hidden() -> R {
     // Sam reads Alex's records as a caregiver: no read:sensitive
     set_grant(&mut c, fam.user("sam"), alex, "caregiver", None, Some(owner), None).await?;
     let reader = effective_permission(&mut c, &Principal::session(fam.user("sam"), fam.household_id), alex).await?;
-    let (first, _) = upload(&mut c, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (first, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    tx.commit().await?;
     let endpoint = the_shared(&mut c, alex).await?.id;
     let captured = shared::capture(&mut c, fam.household_id).await?;
-    retract_document_facts(&mut c, first, "synthetic withdrawal").await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
+    tx.commit().await?;
     // the same relative again, in a file another entry makes sensitive: it waits for review
-    let (second, _) = sensitive_upload(&mut c, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (second, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    tx.commit().await?;
     let queued: Vec<ReviewItem> = open_items(&mut c, second)
         .await?
         .into_iter()
@@ -2693,8 +2707,12 @@ async fn a_family_approval_waits_for_its_profile_before_the_file() -> R {
     let mut c = pool.acquire().await?;
     let fam = family(&mut c).await?;
     let (lucia, alex) = (fam.profile("lucia"), fam.user("alex"));
-    upload(&mut c, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
-    let (doc, _) = upload(&mut c, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    tx.commit().await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    tx.commit().await?;
     let item = one_item(&mut c, doc, intake::LINK).await?;
     let digest = intake::preview(&mut c, &item, alex, None).await?["digest"].clone();
 
@@ -2756,7 +2774,9 @@ async fn a_file_tracked_while_its_retraction_locks_puts_the_head_first() -> R {
     let mut c = pool.acquire().await?;
     let fam = family(&mut c).await?;
     // a family file with no relative yet: no placement, so no head
-    let (doc, _) = upload(&mut c, &env, &fam, "alex", Some("synthetic-alex"), &[]).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[]).await?;
+    tx.commit().await?;
     assert!(
         !intake::tracked(&mut c, doc).await?,
         "positive control: the file starts untracked"
@@ -3150,8 +3170,12 @@ async fn a_manual_link_on_a_dormant_endpoint_does_not_show_in_the_gap_before_it(
     let mut c = env.db.pool.acquire().await?;
     let fam = family(&mut c).await?;
     let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
-    upload(&mut c, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
-    let (linked, _) = upload(&mut c, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    tx.commit().await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    tx.commit().await?;
     let link = one_item(&mut c, linked, intake::LINK).await?;
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     approve(&mut tx, &link, user, json!({})).await?;
@@ -3626,6 +3650,10 @@ async fn identifiers_that_join_alike_keep_two_streams() -> R {
                 .await?;
         ancestors_.push(stream);
     }
+    assert!(
+        ancestors_[0].is_some() && ancestors_[1].is_some(),
+        "both Patient identifiers must produce stream keys: {ancestors_:?}"
+    );
     assert_ne!(ancestors_[0], ancestors_[1], "the two streams share a patient key");
     assert_eq!(count(&mut tx, "select count(*) from family_ancestor").await?, 2);
     Ok(())
@@ -3862,7 +3890,9 @@ async fn a_publications_source_names_its_own_endpoint_once() -> R {
     let mut tx = pool.acquire().await?;
     let fam = family(&mut tx).await?;
     let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
-    let (first, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let mut step = sqlx::Connection::begin(&mut *tx).await?;
+    let (first, _) = upload(&mut step, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    step.commit().await?;
     let endpoint = the_shared(&mut tx, alex).await?;
     let published = "select src_id from family_publication where document_id = $1";
     let src: String = sqlx::query_scalar(published).bind(first).fetch_one(&mut *tx).await?;
@@ -3891,7 +3921,9 @@ async fn a_publications_source_names_its_own_endpoint_once() -> R {
     );
 
     // Lucía's file publishes through her file endpoint; it leaves, and a person links Tomás by hand
-    let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let mut step = sqlx::Connection::begin(&mut *tx).await?;
+    let (linked, _) = upload(&mut step, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    step.commit().await?;
     let link = one_item(&mut tx, linked, intake::LINK).await?;
     let mut step = sqlx::Connection::begin(&mut *tx).await?;
     approve(&mut step, &link, user, json!({})).await?;
@@ -3924,5 +3956,126 @@ async fn a_publications_source_names_its_own_endpoint_once() -> R {
         "the publication names the link that accepted it, not {successor}: {:?}",
         resolved.facts
     );
+    Ok(())
+}
+
+/// Moving a card with a failed import check preserves the failed check on the destination:
+/// it does not auto-publish to a matching ancestor, keeps the check in the replacement item,
+/// and does not let a destination keep-local binding bypass review.
+#[tokio::test]
+async fn a_moved_card_preserves_failed_import_checks() -> R {
+    let onset = |file: &mut Value, age: Option<i64>| {
+        let relative = &mut file["entry"][1]["resource"];
+        relative["bornDate"] = json!("1881");
+        let mut cond = json!({"code": {"text": "Synthetic condition"}});
+        if let Some(a) = age {
+            cond["onsetAge"] = json!({"value": a, "unit": "a", "system": "http://unitsofmeasure.org", "code": "a"});
+        }
+        relative["condition"] = json!([cond]);
+    };
+    let failed = |payload: &Value| {
+        payload["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["name"] == json!("conditions.onset_age") && c["ok"] == json!(false))
+    };
+
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, sam, lucia) = (fam.profile("alex"), fam.profile("sam"), fam.profile("lucia"));
+
+    // Alex uploads a clean file creating the shared ancestor (died at 70, no onset age).
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let mut clean = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    onset(&mut clean, None);
+    let (_, summary) = upload_file(&mut tx, &env, &fam, "alex", clean).await?;
+    tx.commit().await?;
+    assert_eq!(summary.accepted, 1, "positive control: {summary:?}");
+
+    // Sam uploads a card with the same tagged relative whose condition onset (80) exceeds death age (70).
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let mut bad = bundle(&mut tx, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
+    onset(&mut bad, Some(80));
+    let (doc, summary) = upload_file(&mut tx, &env, &fam, "sam", bad).await?;
+    tx.commit().await?;
+    assert_eq!(summary.accepted, 0, "must queue, not publish: {summary:?}");
+    let item_on_sam = one_item(&mut c, doc, intake::LINK).await?;
+    assert!(
+        failed(&item_on_sam.payload),
+        "positive control: original item carries failed check: {}",
+        item_on_sam.payload
+    );
+
+    // Move the card to Lucía (no binding yet, but matching normalized facts for the tagged ancestor).
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    move_file(&mut tx, doc, lucia).await?;
+    tx.commit().await?;
+    assert!(
+        shared_rows(&mut c, lucia).await?.is_empty(),
+        "moved card with failed check must not auto-publish on destination"
+    );
+    let items_on_lucia: Vec<_> = open_items(&mut c, doc)
+        .await?
+        .into_iter()
+        .filter(|i| i.profile_id == Some(lucia))
+        .collect();
+    assert_eq!(
+        items_on_lucia.len(),
+        1,
+        "moved card must queue one replacement review item on destination: {items_on_lucia:?}"
+    );
+    assert!(
+        failed(&items_on_lucia[0].payload),
+        "replacement review item must preserve failed check: {}",
+        items_on_lucia[0].payload
+    );
+    // Keep alex used so the compiler is happy.
+    let _ = (alex, sam);
+    Ok(())
+}
+
+/// Adopting a local relative whose file disagrees with the shared ancestor reconciles conflict
+/// items so the reviewer is asked to resolve the disagreement.
+#[tokio::test]
+async fn an_adoption_reconciles_conflict_items() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+
+    // Alex creates the shared ancestor Tomás (death 1951).
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (_, summary) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    tx.commit().await?;
+    assert_eq!(summary.accepted, 1);
+    let ancestor = the_shared(&mut c, alex).await?.ancestor_id.expect("ancestor");
+
+    // Alex imports an untagged file with Tomás (death 1953): stored locally with an adoption suggestion.
+    let mut tomas_1953 = TOMAS;
+    tomas_1953.died = "1953";
+    tomas_1953.tag = None;
+    tomas_1953.id = "tomas-local-1953";
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc_adopt, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex-b"), &[tomas_1953]).await?;
+    tx.commit().await?;
+    let adopt = one_item(&mut c, doc_adopt, intake::ADOPT).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    approve(&mut tx, &adopt, user, json!({})).await?;
+    tx.commit().await?;
+
+    let conflicts: Vec<Uuid> = sqlx::query_scalar(
+        "select id from review_item where kind = 'family_conflict' and status = 'open'
+         and payload->>'ancestor_id' = $1",
+    )
+    .bind(ancestor.to_string())
+    .fetch_all(&mut *c)
+    .await?;
+    assert!(
+        !conflicts.is_empty(),
+        "adoption introducing a conflicting death year must open a family_conflict review item"
+    );
+    let _ = lucia;
     Ok(())
 }

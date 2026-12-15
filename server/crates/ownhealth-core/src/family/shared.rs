@@ -520,38 +520,51 @@ pub fn hydrate(member: &mut Member, resolved: &Resolved, loaded: &Loaded) {
     resolve::apply_facts(member, &resolved.facts, &resolved.condition_order);
     member.ancestor_revision = Some(resolved.token());
     member.shared_sensitive = resolved.sensitive;
-    member.revision_citation = citation_of(member.profile_id, loaded);
+    member.revision_citation = citation_of(member.profile_id, resolved, loaded);
 }
 
-/// The citation of a shared relative of `profile` from its loaded inputs: the source of the newest
-/// input, an authored change's source or a publication's file source. A source on another profile
-/// is restricted. A change that names no source cites the link's source only when it created the
-/// relative; a later one (a conflict decision) cites nothing, never a file it did not come from
-/// (#328 review round 15). The one rule for which source a shared relative's facts name.
-fn citation_of(profile: Uuid, loaded: &Loaded) -> RevisionCitation {
-    let newest_authored = loaded
-        .attribution
-        .iter()
-        .max_by_key(|(seq, a)| (a.recorded_in, **seq))
-        .map(|(_, a)| a);
-    let newest_publication = loaded
-        .cited
-        .iter()
-        .max_by_key(|(id, c)| (loaded.accepted_in.get(id).copied().unwrap_or(0), c.seq))
-        .map(|(id, c)| (loaded.accepted_in.get(id).copied().unwrap_or(0), c));
-    let source = match (newest_authored, newest_publication) {
-        (Some(a), Some((accepted, c))) if accepted > a.recorded_in => {
-            Some((Some(c.src_id.clone()), Some(c.profile_id), false))
+/// The citation of a shared relative of `profile` from the inputs that support its displayed facts
+/// (`resolved.provenance`). Includes a citation only when one visible source supports all displayed
+/// facts; if multiple sources contribute, any supporting source is on another profile, or a fact
+/// came from an unsourced conflict decision, omits the citation (`Restricted`).
+fn citation_of(profile: Uuid, resolved: &Resolved, loaded: &Loaded) -> RevisionCitation {
+    if resolved.provenance.is_empty() {
+        return RevisionCitation::LinkSource;
+    }
+    let mut available: BTreeSet<String> = BTreeSet::new();
+    let mut link_source = false;
+    for prov in resolved.provenance.values() {
+        match prov {
+            resolve::Provenance::Authored { seq } => match loaded.attribution.get(seq) {
+                Some(a) => match (&a.src_id, a.src_profile, a.creation) {
+                    (Some(src), Some(p), _) if p == profile => {
+                        available.insert(src.clone());
+                    }
+                    (None, _, true) => link_source = true,
+                    _ => return RevisionCitation::Restricted,
+                },
+                None => return RevisionCitation::Restricted,
+            },
+            resolve::Provenance::Sources(pubs) => {
+                if pubs.is_empty() {
+                    return RevisionCitation::Restricted;
+                }
+                for pub_id in pubs {
+                    match loaded.cited.get(pub_id) {
+                        Some(c) if c.profile_id == profile => {
+                            available.insert(c.src_id.clone());
+                        }
+                        _ => return RevisionCitation::Restricted,
+                    }
+                }
+            }
         }
-        (Some(a), _) => Some((a.src_id.clone(), a.src_profile, a.creation)),
-        (None, Some((_, c))) => Some((Some(c.src_id.clone()), Some(c.profile_id), false)),
-        (None, None) => None,
-    };
-    match source {
-        None | Some((None, _, true)) => RevisionCitation::LinkSource,
-        Some((None, _, false)) => RevisionCitation::Restricted,
-        Some((Some(src), Some(p), _)) if p == profile => RevisionCitation::Available(src),
-        Some((Some(_), _, _)) => RevisionCitation::Restricted,
+    }
+    let mut iter = available.into_iter();
+    match (iter.next(), iter.next(), link_source) {
+        (Some(src), None, _) => RevisionCitation::Available(src),
+        (None, None, true) => RevisionCitation::LinkSource,
+        _ => RevisionCitation::Restricted,
     }
 }
 
@@ -645,6 +658,9 @@ pub struct ChangeSet<'a> {
     pub source_member: Option<Uuid>,
     pub review_item: Option<Uuid>,
     pub reason: Option<&'a str>,
+    /// Marks every authored op in this change set as carrying a generic restriction without
+    /// inventing a clinical sensitivity category.
+    pub sensitive: bool,
 }
 
 /// Write `ops` for `ancestor` as one change set. The caller holds the history head and the
@@ -663,7 +679,7 @@ pub async fn author(conn: &mut PgConnection, ancestor: Uuid, set: &ChangeSet<'_>
             Op::Set(v) => Op::Set(normalized_value(unit, v.clone())),
             other => other.clone(),
         };
-        let sensitive = resolve::authored_sensitive(&inputs, unit, &op);
+        let sensitive = set.sensitive || resolve::authored_sensitive(&inputs, unit, &op);
         let (value, chosen) = match &op {
             Op::Set(v) => (Some(v.clone()), None),
             Op::Choose(s) => (None, Some(s.to_json())),
@@ -766,39 +782,63 @@ mod tests {
             creation,
         };
         let publication = Uuid::new_v4();
-        let file = |loaded: &mut Loaded, accepted_in: i64, on: Uuid| {
+        let older_reupload = Uuid::new_v4();
+        let file = |loaded: &mut Loaded, id: Uuid, src: &str, accepted_in: i64, on: Uuid| {
             loaded.cited.insert(
-                publication,
+                id,
                 Cited {
-                    src_id: "src:file".into(),
+                    src_id: src.into(),
                     profile_id: on,
                     document_id: Uuid::new_v4(),
                     seq: 1,
                     version_key: Vec::new(),
                 },
             );
-            loaded.accepted_in.insert(publication, accepted_in);
+            loaded.accepted_in.insert(id, accepted_in);
+        };
+        let resolved_with = |entries: &[(Unit, resolve::Provenance)]| {
+            let mut r = resolve::resolve(&resolve::Inputs::default());
+            for (u, p) in entries {
+                r.provenance.insert(u.clone(), p.clone());
+            }
+            r
         };
         let mut wrong = Vec::new();
-        let mut case = |name: &str, loaded: Loaded, want: RevisionCitation| {
-            let got = citation_of(profile, &loaded);
+        let mut case = |name: &str, resolved: Resolved, loaded: Loaded, want: RevisionCitation| {
+            let got = citation_of(profile, &resolved, &loaded);
             if got != want {
                 wrong.push(format!("{name}: {got:?}, want {want:?}"));
             }
         };
-        case("nothing", Loaded::default(), RevisionCitation::LinkSource);
+        case(
+            "nothing",
+            resolved_with(&[]),
+            Loaded::default(),
+            RevisionCitation::LinkSource,
+        );
         let mut l = Loaded::default();
         l.attribution.insert(1, authored(None, None, true, 1));
-        case("the creation", l, RevisionCitation::LinkSource);
+        case(
+            "the creation",
+            resolved_with(&[(Unit::Death, resolve::Provenance::Authored { seq: 1 })]),
+            l,
+            RevisionCitation::LinkSource,
+        );
         let mut l = Loaded::default();
-        file(&mut l, 1, profile);
+        file(&mut l, publication, "src:file", 1, profile);
         l.attribution.insert(2, authored(None, None, false, 2));
-        case("a conflict decision after the file", l, RevisionCitation::Restricted);
+        case(
+            "a conflict decision after the file",
+            resolved_with(&[(Unit::Death, resolve::Provenance::Authored { seq: 2 })]),
+            l,
+            RevisionCitation::Restricted,
+        );
         let mut l = Loaded::default();
         l.attribution.insert(1, authored(None, None, true, 1));
         l.attribution.insert(2, authored(None, None, false, 2));
         case(
             "a conflict decision after the creation",
+            resolved_with(&[(Unit::Death, resolve::Provenance::Authored { seq: 2 })]),
             l,
             RevisionCitation::Restricted,
         );
@@ -807,24 +847,48 @@ mod tests {
             .insert(1, authored(Some("src:review"), Some(profile), false, 1));
         case(
             "a sourced change here",
+            resolved_with(&[(Unit::Death, resolve::Provenance::Authored { seq: 1 })]),
             l,
             RevisionCitation::Available("src:review".into()),
         );
         let mut l = Loaded::default();
         l.attribution
             .insert(1, authored(Some("src:elsewhere"), Some(other), false, 1));
-        case("a sourced change elsewhere", l, RevisionCitation::Restricted);
-        let mut l = Loaded::default();
-        l.attribution.insert(1, authored(None, None, false, 1));
-        file(&mut l, 2, profile);
         case(
-            "a file after the decision",
+            "a sourced change elsewhere",
+            resolved_with(&[(Unit::Death, resolve::Provenance::Authored { seq: 1 })]),
             l,
-            RevisionCitation::Available("src:file".into()),
+            RevisionCitation::Restricted,
         );
         let mut l = Loaded::default();
-        file(&mut l, 1, other);
-        case("a file elsewhere", l, RevisionCitation::Restricted);
+        file(&mut l, publication, "src:v2", 1, profile);
+        file(&mut l, older_reupload, "src:v1-reupload", 99, profile);
+        case(
+            "re-uploaded older version with newer acceptance does not override resolved provenance",
+            resolved_with(&[(Unit::Death, resolve::Provenance::Sources(vec![publication]))]),
+            l,
+            RevisionCitation::Available("src:v2".into()),
+        );
+        let mut l = Loaded::default();
+        file(&mut l, publication, "src:file1", 1, profile);
+        file(&mut l, older_reupload, "src:file2", 2, profile);
+        case(
+            "multiple distinct files supporting displayed facts omit citation",
+            resolved_with(&[
+                (Unit::Born, resolve::Provenance::Sources(vec![publication])),
+                (Unit::Death, resolve::Provenance::Sources(vec![older_reupload])),
+            ]),
+            l,
+            RevisionCitation::Restricted,
+        );
+        let mut l = Loaded::default();
+        file(&mut l, publication, "src:file", 1, other);
+        case(
+            "a file elsewhere",
+            resolved_with(&[(Unit::Death, resolve::Provenance::Sources(vec![publication]))]),
+            l,
+            RevisionCitation::Restricted,
+        );
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

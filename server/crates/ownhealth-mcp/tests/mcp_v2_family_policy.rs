@@ -3419,3 +3419,76 @@ async fn a_pedigree_cursor_keeps_an_edge_a_relink_moved() -> R {
     assert_eq!(now.len(), 2, "a fresh read shows both moved edges: {now:?}");
     Ok(())
 }
+
+/// Promoting a local relative with generic restriction (`restricted = true`, empty `sensitivity`)
+/// must keep the resulting shared ancestor hidden from non-sensitive readers without inventing
+/// a clinical sensitivity category.
+#[tokio::test]
+async fn promoting_a_restricted_local_relative_keeps_it_hidden_from_non_sensitive_readers() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+
+    // Create a deceased local relative with generic restriction, no sensitivity category, and private notes.
+    let mut conn = w.conn().await?;
+    let mut local_in = MemberIn::new(alex, "GGRFTH");
+    local_in.display_name = Some("Restricted Ancestor".into());
+    local_in.deceased = true;
+    local_in.death_date = Some("1958".into());
+    local_in.notes = Some("Private restricted note".into());
+    local_in.restricted = true;
+    let local = family::add(&mut conn, &local_in, &manual_src(alex), "person", None, None).await?;
+    drop(conn);
+
+    // Propose promotion via MCP with a sensitive-access token, changing only ancestor_record = true.
+    let sensitive_tok = w
+        .token(Tok {
+            profiles: vec!["alex"],
+            scopes: scopes(&["read:records", "read:sensitive", "write:propose"]),
+            ..Tok::default()
+        })
+        .await?;
+    let sensitive_client = w.connect(&sensitive_tok).await?;
+    let before = family_view(&sensitive_client, json!({"profile": "alex", "id": local.id})).await?;
+    let prop = proposal(
+        &sensitive_client,
+        member_change(
+            "correct",
+            Some(&before["data"]["items"][0]),
+            json!({"ancestor_record": true}),
+        ),
+    )
+    .await?;
+    let promoted_ids = review(&w, &owner, prop)
+        .await?
+        .map_err(|e| anyhow::anyhow!("accept failed: {e:?}"))?;
+    let promoted_id = promoted_ids[0];
+
+    // A non-sensitive reader (read:records only) must NOT see the promoted relative or its private notes.
+    let plain_tok = w
+        .token(Tok {
+            profiles: vec!["alex"],
+            scopes: scopes(&["read:records"]),
+            ..Tok::default()
+        })
+        .await?;
+    let plain_client = w.connect(&plain_tok).await?;
+    let rows = all_pages(&plain_client, json!({"profile": "alex", "view": "members"})).await?;
+    assert!(
+        !mentions(&rows, "Restricted Ancestor") && !mentions(&rows, "Private restricted note"),
+        "non-sensitive reader must not see promoted restricted relative: {rows:?}"
+    );
+
+    // The sensitive reader still sees it, with no invented clinical category.
+    let mut conn = w.conn().await?;
+    let hydrated = family::get(&mut conn, promoted_id)
+        .await?
+        .context("promoted relative")?;
+    assert!(hydrated.is_sensitive(), "promoted relative must remain sensitive");
+    assert!(
+        hydrated.sensitivity.is_empty(),
+        "promotion must not invent a clinical sensitivity category: {:?}",
+        hydrated.sensitivity
+    );
+    Ok(())
+}

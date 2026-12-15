@@ -136,8 +136,15 @@ export interface FamilyPreview {
 	unavailable?: boolean;
 	fields?: { field: string; current: unknown; incoming: unknown; after: unknown }[];
 	candidates?: { id: Uuid; display_name: string | null }[];
-	/** `withheld_by`: the other field's value that withholds this one, a reason and never a choice. */
-	conflicts?: { field: string; current: unknown; values: unknown[]; withheld_by?: { field: string; value: unknown } | null }[];
+	/** `withheld_by`: the other field's value that withholds this one, a reason and never a choice.
+	 * `sources`: reviewer-visible source references parallel to `values`. */
+	conflicts?: {
+		field: string;
+		current: unknown;
+		values: unknown[];
+		sources?: { src_id: string; document_id: Uuid; filename: string }[][];
+		withheld_by?: { field: string; value: unknown } | null;
+	}[];
 	/** An adoption only: the parent links its approval drops because they would close a cycle in the
 	 * pedigree. The digest covers them, so a change meanwhile sends the approval back (409). */
 	dropped_edges?: { id: Uuid; from_member_id: Uuid; to_member_id: Uuid | null; relationship: string }[];

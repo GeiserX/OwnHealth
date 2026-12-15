@@ -288,8 +288,14 @@ async fn create_record(
     let mut tx = sqlx::Connection::begin(conn).await?;
     shared::lock_history_of_profile(&mut tx, member.profile_id).await?;
     let household = lock_profile(&mut tx, member.profile_id).await?;
+    let mut restricted = member.restricted || member.fhir.as_ref().is_some_and(super::restricted);
     if let Some((old, _)) = replaces {
         ensure_promotable(&mut tx, old).await?;
+        restricted |= sqlx::query_scalar::<_, bool>("select restricted from family_member where id = $1")
+            .bind(old)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(false);
     }
     let actor = match actor {
         Some(user) => Some(user),
@@ -321,16 +327,20 @@ async fn create_record(
         other => other.clone(),
     };
     let src_id = ensure_src(&mut tx, &src, Some(member.profile_id)).await?;
-    let ops: Vec<(Unit, Op)> = resolve::units_of(&member)
+    let mut ops: Vec<(Unit, Op)> = resolve::units_of(&member)
         .into_iter()
         .map(|(unit, value)| (unit, Op::Set(value)))
         .collect();
+    if restricted && ops.is_empty() {
+        ops.push((Unit::Notes, Op::Clear));
+    }
     shared::author(
         &mut tx,
         id,
         &shared::ChangeSet {
             actor,
             reason: Some("created"),
+            sensitive: restricted,
             ..shared::ChangeSet::default()
         },
         &ops,
@@ -359,7 +369,7 @@ async fn create_record(
     Ok(link)
 }
 
-pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn, actor: Uuid) -> Result<Uuid> {
+pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn, actor: Uuid) -> Result<Option<Uuid>> {
     let source = SrcRef::New(SrcIn {
         profile_id: Some(current.profile_id),
         ..SrcIn::manual(Some(actor))
@@ -368,10 +378,12 @@ pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn
     member.deceased = true;
     Ok(correct_from(conn, current, &member, actor, &source, "corrected")
         .await?
-        .0)
+        .map(|(change_set, _)| change_set))
 }
 
 /// Record the correction and its source together, keeping the descendant's original link intact.
+/// Returns `None` when the submitted values match the current values (no source or change set is
+/// created, while revision checks and conflict reconciliation still run).
 pub async fn correct_from(
     conn: &mut PgConnection,
     current: &Member,
@@ -379,7 +391,7 @@ pub async fn correct_from(
     actor: Uuid,
     source: &SrcRef,
     reason: &str,
-) -> Result<(Uuid, String)> {
+) -> Result<Option<(Uuid, String)>> {
     let ancestor = current.ancestor_id.ok_or_else(unknown)?;
     if !input.deceased {
         return Err(Error::Invalid("A shared relative must be deceased.".into()));
@@ -414,26 +426,36 @@ pub async fn correct_from(
     if current.ancestor_revision != Some(now.token()) {
         return Err(Error::Lifecycle(SHARED_RELATIVE_CHANGED.into()));
     }
-    let ops = shared::diff(&now.facts, &resolve::units_of(&input))?;
-    let source = ensure_src(&mut tx, source, Some(current.profile_id)).await?;
-    let change_set = shared::author(
-        &mut tx,
-        ancestor,
-        &shared::ChangeSet {
-            actor: Some(actor),
-            src_id: Some(&source),
-            source_member: Some(current.id),
-            reason: Some(reason),
-            ..shared::ChangeSet::default()
-        },
-        &ops,
-    )
-    .await?;
+    let restricted = input.restricted || input.fhir.as_ref().is_some_and(super::restricted);
+    let mut ops = shared::diff(&now.facts, &resolve::units_of(&input))?;
+    if restricted && !now.sensitive && ops.is_empty() {
+        ops.push((Unit::Notes, Op::Clear));
+    }
+    let authored = if ops.is_empty() {
+        None
+    } else {
+        let source = ensure_src(&mut tx, source, Some(current.profile_id)).await?;
+        let change_set = shared::author(
+            &mut tx,
+            ancestor,
+            &shared::ChangeSet {
+                actor: Some(actor),
+                src_id: Some(&source),
+                source_member: Some(current.id),
+                reason: Some(reason),
+                sensitive: restricted,
+                ..shared::ChangeSet::default()
+            },
+            &ops,
+        )
+        .await?;
+        Some((change_set, source))
+    };
     // a correction can settle a conflict the review queue asks about, or raise one (#328 review
     // round 15)
     super::intake::flag_conflicts(&mut tx, household, &[ancestor]).await?;
     tx.commit().await?;
-    Ok((change_set, source))
+    Ok(authored)
 }
 
 /// Serialize changes to shared evidence and descendant links after locking any affected profiles.
@@ -570,6 +592,8 @@ pub async fn link_descendant(
             add_version(&mut tx, &link, src, "person", None, None, Some(ancestor)).await?;
         }
     }
+    // Making a link visible on a profile can expose an existing unresolved conflict there.
+    super::intake::flag_conflicts(&mut tx, household, &[ancestor]).await?;
     tx.commit().await?;
     Ok(())
 }

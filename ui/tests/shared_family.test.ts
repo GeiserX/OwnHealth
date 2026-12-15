@@ -47,7 +47,12 @@ test('values read as a person reads them', () => {
 	assert.equal(fieldValue('death', { date: '1951', precision: 'year' }, word), '1951');
 	assert.equal(fieldValue('death', { date: '1951', age: 72 }, word), '1951 · age 72');
 	assert.equal(fieldValue('born', null, word), word('i2_mc_empty'));
-	assert.equal(fieldValue('condition:mi', { kind: 'mi', text: 'Heart attack', onset_age: 60 }, word), 'Heart attack · age 60');
+	assert.equal(fieldValue('condition:mi', { kind: 'mi', text: 'Heart attack', onset_age: 60 }, word), 'Heart attack (mi) · age 60');
+	assert.notEqual(
+		fieldValue('condition:22298006', { kind: 'mi', text: 'Heart attack', code: '22298006' }, word),
+		fieldValue('condition:22298006', { kind: 'other', text: 'Heart attack', code: '22298006' }, word),
+		'conditions with the same text and code but different kinds must read apart'
+	);
 	assert.equal(fieldValue('display_name', 'Tomás Ortega', word), 'Tomás Ortega');
 	assert.equal(fieldKey('condition:mi#2'), 'i2_fs_f_condition');
 });
@@ -161,17 +166,17 @@ test('a stale approval asks for the preview again and still reports the error', 
 // so; every new line has its words in every language.
 test('a condition shows every attribute two files may differ in', () => {
 	const mi = { kind: 'mi', text: 'Heart attack', onset_age: 60 };
-	assert.equal(fieldValue('condition:mi', { ...mi, onset_approx: true }, word), 'Heart attack · ~age 60');
-	assert.equal(fieldValue('condition:mi', { ...mi, contributed_to_death: true }, word), `Heart attack · age 60 · ${en.i2_fs_contributed}`);
-	assert.equal(fieldValue('condition:mi', { ...mi, contributed_to_death: false }, word), `Heart attack · age 60 · ${en.i2_fs_not_contributed}`);
-	assert.equal(fieldValue('condition:mi', { kind: 'mi', text: 'Heart attack', source_note: 'per aunt' }, word), 'Heart attack · “per aunt”');
+	assert.equal(fieldValue('condition:mi', { ...mi, onset_approx: true }, word), 'Heart attack (mi) · ~age 60');
+	assert.equal(fieldValue('condition:mi', { ...mi, contributed_to_death: true }, word), `Heart attack (mi) · age 60 · ${en.i2_fs_contributed}`);
+	assert.equal(fieldValue('condition:mi', { ...mi, contributed_to_death: false }, word), `Heart attack (mi) · age 60 · ${en.i2_fs_not_contributed}`);
+	assert.equal(fieldValue('condition:mi', { kind: 'mi', text: 'Heart attack', source_note: 'per aunt' }, word), 'Heart attack (mi) · “per aunt”');
 	// #328 review round 15: the same text with different codes reads as two values
 	const a = fieldValue('condition:other', { kind: 'other', text: 'Condition', code: 'A' }, word);
 	const b = fieldValue('condition:other', { kind: 'other', text: 'Condition', code: 'B' }, word);
 	assert.notEqual(a, b, 'two codes, two choices');
-	assert.equal(a, 'Condition · A');
-	assert.equal(fieldValue('condition:other', { kind: 'other', text: 'Condition', code_system: 'snomed', code: '22298006' }, word), 'Condition · snomed 22298006');
-	assert.equal(fieldValue('condition:other', { kind: 'other', text: 'Condition' }, word), 'Condition', 'no code, the text alone');
+	assert.equal(a, 'Condition (other) · A');
+	assert.equal(fieldValue('condition:other', { kind: 'other', text: 'Condition', code_system: 'snomed', code: '22298006' }, word), 'Condition (other) · snomed 22298006');
+	assert.equal(fieldValue('condition:other', { kind: 'other', text: 'Condition' }, word), 'Condition (other)', 'no code, text and kind');
 	assert.notEqual(
 		fieldValue('condition:mi', { ...mi, contributed_to_death: true }, word),
 		fieldValue('condition:mi', mi, word),

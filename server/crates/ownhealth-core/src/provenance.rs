@@ -432,7 +432,8 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
     // takes its value from it) or a file's publication (superseded once it is no longer eligible).
     // A later relink has its own provenance and is never part of that historical source.
     for row in sqlx::query(
-        "select m.id, m.profile_id,
+        "select id, profile_id, status, status_reason, src_id from (
+         select 1 as priority, m.id, m.profile_id,
                 case when m.status = 'current' then 'superseded' else m.status end as status,
                 m.status_reason, r.src_id
          from family_ancestor_revision r
@@ -442,7 +443,7 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
          join family_member m on m.id = r.source_member_id and m.ancestor_id = a.id and m.profile_id = p.id
          where r.src_id = any($1)
          union all
-         select m.id, m.profile_id,
+         select 2 as priority, m.id, m.profile_id,
                 case when m.status = 'current' and not exists (
                   select 1 from family_authored_change c2
                   where c2.ancestor_id = c.ancestor_id and c2.src_id = c.src_id
@@ -457,7 +458,7 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
          join profile p on p.id = s.profile_id and p.household_id = a.household_id
          join family_member m on m.id = c.source_member_id and m.ancestor_id = a.id and m.profile_id = p.id
          union all
-         select m.id, m.profile_id,
+         select 3 as priority, m.id, m.profile_id,
                 case when m.status = 'current' and not exists (
                   select 1 from family_eligible_publication e where e.id = fp.id
                 ) then 'superseded' else m.status end,
@@ -474,7 +475,9 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
            order by m.linked_in desc, m.recorded_at desc, m.id desc
            limit 1
          ) m on true
-         where fp.src_id = any($1)",
+         where fp.src_id = any($1)
+         ) family_facts
+         order by priority, id",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)

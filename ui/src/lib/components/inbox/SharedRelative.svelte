@@ -111,6 +111,13 @@
 			<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_fs_unavailable')}</div>
 		{:else if ready}
 			{#each notices as n (n)}<div class="dim" style="font-size:11.5px{warns(n) ? ';color:var(--watch)' : ''}">{t(n)}</div>{/each}
+			{#if (ready.dropped_edges ?? []).length}
+				<ul class="dim" style="font-size:11.5px;margin:4px 0 0;padding-left:16px">
+					{#each ready.dropped_edges ?? [] as e (e.id)}
+						<li>{e.from_member_id} → {e.to_member_id ?? '—'} ({e.relationship})</li>
+					{/each}
+				</ul>
+			{/if}
 			{#if (ready.fields ?? []).length}
 				<table class="t fs">
 					<thead><tr><th></th><th>{t('i2_fs_current')}</th><th>{t('i2_fs_incoming')}</th></tr></thead>
@@ -139,11 +146,16 @@
 			<!-- the relative's name, from the preview the reviewer may read; an unavailable one stays anonymous -->
 			{#if ready.display_name}<div style="font-size:12px">{ready.display_name}</div>{/if}
 			{#each ready.conflicts ?? [] as c (c.field)}
+				{@const curIdx = c.values.findIndex((v) => sameValue(v, c.current))}
+				{@const curSrc = curIdx >= 0 ? (c.sources?.[curIdx] ?? []).map((s) => s.filename).join(', ') : ''}
 				<fieldset>
 					<legend>{t(fieldKey(c.field))}</legend>
-					<label><input type="radio" name="{item.id}-{c.field}" checked={choices[c.field] === 'keep'} disabled={busy} onchange={() => (choices[c.field] = 'keep')} /> {t('i2_fs_current')} · {fieldValue(c.field, c.current, word)}</label>
-					{#each c.values.filter((v) => !sameValue(v, c.current)) as v, i (i)}
-						<label><input type="radio" name="{item.id}-{c.field}" checked={chose(c.field, v)} disabled={busy} onchange={() => (choices[c.field] = { value: v })} /> {fieldValue(c.field, v, word)}</label>
+					<label><input type="radio" name="{item.id}-{c.field}" checked={choices[c.field] === 'keep'} disabled={busy} onchange={() => (choices[c.field] = 'keep')} /> {t('i2_fs_current')} · {fieldValue(c.field, c.current, word)}{#if curSrc} <span class="dim">({curSrc})</span>{/if}</label>
+					{#each c.values as v, i (i)}
+						{#if !sameValue(v, c.current)}
+							{@const src = (c.sources?.[i] ?? []).map((s) => s.filename).join(', ')}
+							<label><input type="radio" name="{item.id}-{c.field}" checked={chose(c.field, v)} disabled={busy} onchange={() => (choices[c.field] = { value: v })} /> {fieldValue(c.field, v, word)}{#if src} <span class="dim">({src})</span>{/if}</label>
+						{/if}
 					{/each}
 					{#if c.withheld_by}
 						<div class="dim" style="font-size:11.5px">{word('i2_fs_withheld_by', { field: t(fieldKey(c.withheld_by.field)), value: fieldValue(c.withheld_by.field, c.withheld_by.value, word) })}</div>

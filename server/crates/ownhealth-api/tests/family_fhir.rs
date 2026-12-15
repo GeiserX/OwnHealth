@@ -1195,7 +1195,9 @@ async fn a_relative_sensitive_through_its_file_restores_sensitive() -> anyhow::R
         },
     )
     .await?;
-    ownhealth_ingest_structured::fhir::import_fhir(&mut c, &blobs, doc.id).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &blobs, doc.id).await?;
+    tx.commit().await?;
     let rows = family::list(&mut c, alex, true).await?;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].sensitivity.is_empty(), "positive control: no label of its own");
