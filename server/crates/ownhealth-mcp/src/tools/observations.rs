@@ -472,6 +472,21 @@ fn slug_of(name: &str) -> String {
         .to_string()
 }
 
+/// Folded analyte slug matching `ownhealth_normalize::resolve::unmapped_group` so accented queries
+/// find unmapped analytes stored under folded slugs, without matching `"unnamed"` on punctuation.
+fn folded_slug(name: &str) -> String {
+    let folded = ownhealth_normalize::tables::fold(name);
+    if folded.is_empty() {
+        return String::new();
+    }
+    let slug = ownhealth_normalize::resolve::unmapped_group(&folded, None);
+    if slug == "unnamed" && !folded.contains("unnamed") {
+        String::new()
+    } else {
+        slug
+    }
+}
+
 /// One read of a profile's observations for an answer: rows in the requested window at the answer's
 /// as_of, with lifecycle and cutoff applied once. Which groups a query names, the rows the caller
 /// may see, the counts it may not, the resolution shown and the statistics all come from these
@@ -642,40 +657,48 @@ async fn query_observations(
                 visible_groups.extend(named);
                 WithheldMatch::Groups
             } else {
-                method = "normalizer";
                 let lang = call.lang.clone();
-                if let Some(g) = call.svc.resolve_analyte(&mut *call.conn, query, &lang).await? {
+                let mapped = call.svc.resolve_analyte(&mut *call.conn, query, &lang).await?;
+                let has_mapped_visible = mapped
+                    .as_deref()
+                    .is_some_and(|g| candidates.visible.iter().any(|r| r.alias_group == g));
+                if let Some(g) = mapped {
                     visible_groups.insert(g.clone());
                     vocabulary = Some(g);
+                }
+                if has_mapped_visible {
+                    method = "normalizer";
                     WithheldMatch::Groups
                 } else {
                     // Fallback priority runs strictly on `candidates.visible`: exact analyte/slug
                     // selection wins only when the reader can see a matching row, so an invisible
-                    // sensitive or out-of-category group never hides a visible printed-name match.
-                    method = "name_match";
-                    let slug = slug_of(query);
-                    visible_groups.extend(
-                        candidates
-                            .visible
-                            .iter()
-                            .filter(|r| {
-                                let analyte = analyte_of(&r.alias_group);
-                                analyte == trimmed || analyte == slug
-                            })
-                            .map(|r| r.alias_group.clone()),
-                    );
-                    let needle = if visible_groups.is_empty() {
+                    // sensitive, out-of-category, or absent mapped group never hides a visible
+                    // printed-name match.
+                    let slug = folded_slug(query);
+                    let mut fallback_matched = false;
+                    for r in &candidates.visible {
+                        let analyte = analyte_of(&r.alias_group);
+                        if analyte == trimmed || (!slug.is_empty() && analyte == slug) {
+                            visible_groups.insert(r.alias_group.clone());
+                            fallback_matched = true;
+                        }
+                    }
+                    let needle = if !fallback_matched {
                         let n = query.to_lowercase();
-                        visible_groups.extend(
-                            candidates
-                                .visible
-                                .iter()
-                                .filter(|r| r.printed_name.to_lowercase().contains(&n))
-                                .map(|r| r.alias_group.clone()),
-                        );
+                        for r in &candidates.visible {
+                            if r.printed_name.to_lowercase().contains(&n) {
+                                visible_groups.insert(r.alias_group.clone());
+                                fallback_matched = true;
+                            }
+                        }
                         Some(n)
                     } else {
                         None
+                    };
+                    method = if fallback_matched || vocabulary.is_none() {
+                        "name_match"
+                    } else {
+                        "normalizer"
                     };
                     WithheldMatch::Name { trimmed, slug, needle }
                 }
@@ -706,7 +729,7 @@ async fn query_observations(
                 visible_groups.contains(&r.alias_group)
                     || {
                         let analyte = analyte_of(&r.alias_group);
-                        analyte == *trimmed || analyte == slug.as_str()
+                        analyte == *trimmed || (!slug.is_empty() && analyte == slug.as_str())
                     }
                     || needle
                         .as_deref()
@@ -831,11 +854,46 @@ struct Day {
     srcs: Vec<String>,
 }
 
+struct Rollups {
+    days: Vec<Day>,
+    /// Matching days in the window before summary mode slices to the latest day.
+    total_days: usize,
+    vendor_terms: usize,
+}
+
+fn rollup_bounds(since: Option<NaiveDate>, until: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
+    // window "all": from year 1, which Postgres can store (chrono's minimum it cannot)
+    let first = NaiveDate::from_ymd_opt(1, 1, 1).unwrap_or(NaiveDate::MIN);
+    let since_t = start_of_day(since.unwrap_or(first)).with_timezone(&Utc);
+    let until_t = end_of_day(until).with_timezone(&Utc);
+    (since_t, until_t)
+}
+
+async fn has_wearable_day_in_window(
+    call: &mut Call<'_>,
+    metric: &str,
+    since: Option<NaiveDate>,
+    until: NaiveDate,
+) -> ToolResult<bool> {
+    let pid = call.profile_id()?;
+    let (since_t, until_t) = rollup_bounds(since, until);
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from wearable_rollup \
+         where profile_id = $1 and metric = $2 and bucket = 'day' and t >= $3 and t <= $4)",
+    )
+    .bind(pid)
+    .bind(metric)
+    .bind(since_t)
+    .bind(until_t)
+    .fetch_one(&mut *call.conn)
+    .await?)
+}
+
 /// Daily rollups of one metric, newest first, one source per day: the best source that has the day
 /// (source_priority, then the default order), as the REST summary picks them. An HRV series is one
 /// source's, and the source it left out goes in `limitations`. Only providers the provider policy
-/// serves (`ownhealth_core::providers`): the days a withheld provider holds are counted in the second
-/// value (`withheld.vendor_terms`) and said in `limitations`, never shown or named.
+/// serves (`ownhealth_core::providers`): the days a withheld provider holds are counted in
+/// `vendor_terms` (`withheld.vendor_terms`) and said in `limitations`, never shown or named.
 async fn rollups(
     call: &mut Call<'_>,
     metric: &str,
@@ -843,12 +901,9 @@ async fn rollups(
     until: NaiveDate,
     latest_only: bool,
     limitations: &mut Vec<Value>,
-) -> ToolResult<(Vec<Day>, usize)> {
+) -> ToolResult<Rollups> {
     let pid = call.profile_id()?;
-    // window "all": from year 1, which Postgres can store (chrono's minimum it cannot)
-    let first = NaiveDate::from_ymd_opt(1, 1, 1).unwrap_or(NaiveDate::MIN);
-    let since_t = start_of_day(since.unwrap_or(first)).with_timezone(&Utc);
-    let until_t = end_of_day(until).with_timezone(&Utc);
+    let (since_t, until_t) = rollup_bounds(since, until);
     let series = ownhealth_ingest_structured::wearables::points_and_left_out(
         &mut *call.conn,
         pid,
@@ -871,7 +926,8 @@ async fn rollups(
             "left_out": names.iter().map(|n| wrap(Some(n), "fhir_note")).collect::<Vec<_>>(),
         }));
     }
-    let withheld = series.withheld;
+    let vendor_terms = series.withheld;
+    let total_days = series.points.len();
     let points = if latest_only {
         // Resolve citations only for the day the brief observation search returns.
         &series.points[series.points.len().saturating_sub(1)..]
@@ -912,7 +968,11 @@ async fn rollups(
             },
         })
         .collect();
-    Ok((days, withheld))
+    Ok(Rollups {
+        days,
+        total_days,
+        vendor_terms,
+    })
 }
 
 /// The last day of a window: `to`, never past the day of an as_of the caller asked for. A window
@@ -967,15 +1027,16 @@ enum Absence {
     Withheld,
     /// Matching results the caller's own filter (flagged_only) left out.
     Filtered,
+    /// Both withheld results and visible results left out by flagged_only.
+    WithheldAndFiltered,
 }
 
 fn absence(withheld: bool, filtered: usize) -> Absence {
-    if withheld {
-        Absence::Withheld
-    } else if filtered > 0 {
-        Absence::Filtered
-    } else {
-        Absence::NotMeasured
+    match (withheld, filtered > 0) {
+        (true, true) => Absence::WithheldAndFiltered,
+        (true, false) => Absence::Withheld,
+        (false, true) => Absence::Filtered,
+        (false, false) => Absence::NotMeasured,
     }
 }
 
@@ -1090,51 +1151,52 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
         && let Some(q) = wearable_query
     {
         let metric = wearable_metric(call, q).await?;
-        if metric.is_some() && !call.has("read:wearables") {
-            if let Some(Value::Array(a)) = withheld.get_mut("by_scope") {
-                let mut set: BTreeSet<String> = a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
-                set.insert("wearables".into());
-                *a = set.into_iter().map(Value::String).collect();
-            }
-        } else if let Some(metric) = metric {
-            let (days, vendor_terms) = rollups(
-                call,
-                &metric,
-                window.from,
-                window
-                    .to
-                    .unwrap_or_else(|| call.as_of.at.map_or(call.as_of.day, |a| a.date_naive())),
-                !full,
-                &mut limitations,
-            )
-            .await?;
-            if !days.is_empty() {
-                wearable_snapshot_limit(call, &mut limitations);
-            }
-            add_vendor_terms(&mut withheld, vendor_terms);
-            if flagged_only {
-                // a wearable day carries no flag: flagged_only leaves it out, and says so
-                unflagged += days.len();
-                if !days.is_empty() {
-                    limitations.push(json!("Wearable days carry no flag, so flagged_only leaves them out."));
+        let until = window
+            .to
+            .unwrap_or_else(|| call.as_of.at.map_or(call.as_of.day, |a| a.date_naive()));
+        if let Some(metric) = metric {
+            if !call.has("read:wearables") {
+                if has_wearable_day_in_window(call, &metric, window.from, until).await?
+                    && let Some(Value::Array(a)) = withheld.get_mut("by_scope")
+                {
+                    let mut set: BTreeSet<String> = a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                    set.insert("wearables".into());
+                    *a = set.into_iter().map(Value::String).collect();
                 }
+            } else {
+                let Rollups {
+                    days,
+                    total_days,
+                    vendor_terms,
+                } = rollups(call, &metric, window.from, until, !full, &mut limitations).await?;
+                if !days.is_empty() {
+                    wearable_snapshot_limit(call, &mut limitations);
+                }
+                add_vendor_terms(&mut withheld, vendor_terms);
+                if flagged_only {
+                    // a wearable day carries no flag: flagged_only leaves it out, and says so
+                    unflagged += total_days;
+                    if total_days > 0 {
+                        limitations.push(json!("Wearable days carry no flag, so flagged_only leaves them out."));
+                    }
+                }
+                for d in days.into_iter().filter(|_| !flagged_only) {
+                    let mut row = Map::from_iter([
+                        ("name".into(), json!(metric)),
+                        ("metric".into(), json!(metric)),
+                        ("value".into(), rnd(d.v_day)),
+                        ("min".into(), rnd(d.v_min)),
+                        ("max".into(), rnd(d.v_max)),
+                        ("unit".into(), metric_unit(&metric)),
+                        ("n".into(), json!(d.n)),
+                        ("date".into(), json!(py_date(&d.t.date_naive()))),
+                        ("src".into(), Value::Null),
+                    ]);
+                    add_day_sources(&mut row, &d.srcs);
+                    results.push(Value::Object(row));
+                }
+                resolved.insert("metric".into(), json!(metric));
             }
-            for d in days.into_iter().filter(|_| !flagged_only) {
-                let mut row = Map::from_iter([
-                    ("name".into(), json!(metric)),
-                    ("metric".into(), json!(metric)),
-                    ("value".into(), rnd(d.v_day)),
-                    ("min".into(), rnd(d.v_min)),
-                    ("max".into(), rnd(d.v_max)),
-                    ("unit".into(), metric_unit(&metric)),
-                    ("n".into(), json!(d.n)),
-                    ("date".into(), json!(py_date(&d.t.date_naive()))),
-                    ("src".into(), Value::Null),
-                ]);
-                add_day_sources(&mut row, &d.srcs);
-                results.push(Value::Object(row));
-            }
-            resolved.insert("metric".into(), json!(metric));
         }
     }
 
@@ -1205,6 +1267,16 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
                 "{unflagged} matching results in this window carry no flag, so flagged_only left them out: \
                  this is not an absence of measurements."
             ))),
+            Absence::WithheldAndFiltered => {
+                limitations.push(json!(
+                    "Matching results in this window are withheld from this token (see withheld): this is not \
+                     an absence of measurements."
+                ));
+                limitations.push(json!(format!(
+                    "{unflagged} matching results in this window carry no flag, so flagged_only left them out: \
+                     this is not an absence of measurements."
+                )));
+            }
         }
     }
     limitations.push(json!("Flags use each lab's own printed range."));
@@ -1490,9 +1562,8 @@ fn ambiguous_trend(rows: &[Observation], withheld: Value) -> Answer {
         ("annotations".into(), json!([])),
     ]);
     let mut a = Answer::new(data);
-    a.pageable = Some("points");
+    a.pageable = Some("choices");
     a.budget = 2000;
-    a.finalize = Some(ascending);
     a.limitations = vec![json!(
         "This name matches more than one analyte, and a trend is one analyte: call get_trend again with \
          one code from choices."
@@ -1548,7 +1619,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             )
             .into());
         }
-        let (days, vendor_terms) = rollups(call, &metric, since, until, false, &mut limitations).await?;
+        let Rollups { days, vendor_terms, .. } = rollups(call, &metric, since, until, false, &mut limitations).await?;
         if !days.is_empty() {
             wearable_snapshot_limit(call, &mut limitations);
         }
@@ -1849,9 +1920,15 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             })
             .collect();
         let mut stats = stats_follow_points(stats_of(series), &measured, stat_key);
-        // as on the HTTP chart: no change when the latest result cannot count in the series (a bound,
-        // text or a value in another unit); the change would describe an older pair as the latest
-        if rows.last().zip(cans.last()).is_some_and(|(r, c)| !contributes(r, c)) {
+        // as on the HTTP chart: no change when the latest result in clinical-day order cannot count
+        // in the series (a bound, text or a value in another unit); the change would describe an
+        // older pair as the latest
+        if rows
+            .iter()
+            .zip(&cans)
+            .max_by_key(|(r, _)| r.local_date())
+            .is_some_and(|(r, c)| !contributes(r, c))
+        {
             stats["last_vs_previous_pct"] = Value::Null;
         }
         let with_canonical = raw_points.iter().filter(|p| p.contains_key("canonical")).count();
@@ -1931,7 +2008,7 @@ mod tests {
         assert_eq!(absence(false, 0), Absence::NotMeasured);
         assert_eq!(absence(false, 1), Absence::Filtered);
         assert_eq!(absence(true, 0), Absence::Withheld);
-        assert_eq!(absence(true, 3), Absence::Withheld);
+        assert_eq!(absence(true, 3), Absence::WithheldAndFiltered);
     }
 
     #[test]

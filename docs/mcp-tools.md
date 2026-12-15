@@ -127,7 +127,7 @@ Input: `profile`, `as_of`, `cursor`. Scope: `read:summary`; domain scopes add th
 
 ### search_observations
 
-Lab results, vitals and wearable rollups by name in any language, or by LOINC code, in a date window. Summary mode returns the latest value per analyte. `resolved` says how the query was matched. An empty result means not measured in the requested window only if `withheld.vendor_terms` is absent. That field counts days omitted due to vendor terms.
+Lab results, vitals and wearable rollups by name in any language, or by LOINC code, in a date window. Summary mode returns the latest value per analyte. `resolved` says how the query was matched, and `data.resolved` comes from the same rows as the answer: a code only a withheld, retracted or later row holds never shows. `not_measured` is set only when nothing matched in the window: results withheld from the token (including `withheld.vendor_terms`, which counts days omitted due to vendor terms), or left out by `flagged_only`, are said in `limitations` instead. `flagged_only` keeps lab and vital results the lab flagged; wearable days carry no flag and are left out.
 
 A wearable day cites its newest contributing export in `src` and lists any others in `based_on`.
 
@@ -155,7 +155,7 @@ Day points use `src` for the main citation and `based_on` for any other contribu
 
 A trend is one analyte. A name that matches more than one analyte the token can see (a panel name over LDL and HDL) returns no points and lists `choices`, each with the `code` to ask for and its LOINC codes. One analyte read at two labs stays one series. In a weekly or monthly answer only measured values in the series unit are averaged, counted in `n` and cited; bounds, text results and values in another unit are listed apart as printed, and `last_vs_previous_pct` is null when the newest result is one of them.
 
-`data.resolved`, `codes` and `name` come from the same rows as the answer: a code only a withheld, retracted or later row holds never shows. `not_measured` is set only when nothing matched in the window: results withheld from the token, or left out by `flagged_only`, are said in `limitations` instead. `flagged_only` keeps lab and vital results the lab flagged; wearable days carry no flag and are left out.
+`codes` and `name` come from the same rows as the answer: a code only a withheld, retracted or later row holds never shows. For labs and vitals, `not_measured` is set only when nothing matched in the window: results withheld from the token are said in `limitations` instead.
 
 Input: `code`, `window` (`P3Y`, `P90D`, `all`), `resolution`, `cursor`, `as_of`. Scope: as for `search_observations`.
 

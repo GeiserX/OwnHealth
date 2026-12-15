@@ -549,10 +549,10 @@ async fn an_empty_search_says_measured_but_filtered_or_withheld_apart_from_not_m
             json!({"profile": "alex", "loinc": "13457-7", "category": "lab"}),
         )
         .await?;
-    if !by_scope.is_error {
-        let env = by_scope.ok();
-        assert!(env["data"].get("not_measured").is_none(), "{env}");
-    }
+    let env = by_scope.ok();
+    assert_eq!(env["data"]["results"], json!([]), "{env}");
+    assert!(arr(&env["withheld"]["by_scope"]).contains(&json!("labs")), "{env}");
+    assert!(env["data"].get("not_measured").is_none(), "{env}");
     Ok(())
 }
 
@@ -671,6 +671,7 @@ async fn resolution_shows_only_codes_of_rows_the_answer_reads() -> R {
     pinned["as_of"] = json!("2026-01-05");
     let before = plain.call("search_observations", pinned).await?.ok();
     let codes = before["data"]["resolved"]["codes"].clone();
+    assert!(arr(&codes).contains(&json!("LOINC:90001-1")), "{before}");
     assert!(!arr(&codes).contains(&json!("LOINC:90004-4")), "{before}");
     assert!(!arr(&codes).contains(&json!("LOINC:90003-3")), "{before}");
     // a search by the retracted row's code finds nothing, and names nothing
@@ -757,6 +758,358 @@ async fn buckets_count_and_cite_only_the_values_they_average() -> R {
     assert!(
         says(&env, "Some points are in a unit that could not be converted"),
         "{env}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn accented_query_matches_unmapped_analyte_folded_slug() -> R {
+    let w = world().await?;
+    // Stored with unaccented printed name under folded slug; an accented query misses both
+    // `slug_of` (strips non-ASCII) and raw printed-name substring, and only matches via folded slug.
+    let shown = add(
+        &w,
+        obs(
+            "Acido sintetico unico",
+            "42",
+            Some("mg/dL"),
+            "acido_sintetico_unico",
+            None,
+            "2026-03-01",
+        ),
+    )
+    .await?;
+    add(
+        &w,
+        obs(
+            "Acido sintetico oculto",
+            "99",
+            Some("mg/dL"),
+            "acido_sintetico_oculto",
+            None,
+            "2026-03-02",
+        )
+        .sensitive("sexual_health"),
+    )
+    .await?;
+    let plain = w
+        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
+        .await?;
+    let env = plain
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Ácido sintético único"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(col(&env["data"]["results"], "src"), vec![json!(shown)], "{env}");
+    assert_eq!(env["data"]["resolved"]["method"], json!("name_match"), "{env}");
+    let held = plain
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Ácido sintético oculto"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(held["data"]["results"], json!([]), "{held}");
+    assert!(held["data"].get("not_measured").is_none(), "{held}");
+    assert_eq!(held["withheld"]["sensitive"], 1, "{held}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_trend_paginates_oversized_choices() -> R {
+    let w = world().await?;
+    for i in 1..=150 {
+        let name = format!("Synthetic bigpanel item {i:03}");
+        let group = format!("tw_bigpanel_analyte_choice_{i:03}");
+        let loinc = format!("91{i:03}-1");
+        add(&w, obs(&name, "10", Some("mg/dL"), &group, Some(&loinc), "2026-03-01")).await?;
+    }
+    backdate(&w).await?;
+    let c = w.connect_real(&as_reported(&w).await?).await?;
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut pages = 0usize;
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = json!({
+            "profile": "alex",
+            "code": "Synthetic bigpanel",
+            "window": "all",
+            "as_of": "2026-04-01",
+        });
+        if let Some(cur) = &cursor {
+            args["cursor"] = json!(cur);
+        }
+        let env = c.call("get_trend", args).await?.ok();
+        assert_eq!(env["data"]["points"], json!([]), "{env}");
+        let choices = arr(&env["data"]["choices"]);
+        assert!(!choices.is_empty(), "{env}");
+        for ch in choices {
+            let code = ch["code"].as_str().expect("choice code").to_string();
+            assert!(seen.insert(code), "duplicate choice across pages: {env}");
+        }
+        pages += 1;
+        cursor = env["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 20, "too many pages");
+    }
+    assert!(pages > 1, "expected choices to paginate across multiple pages");
+    assert_eq!(seen.len(), 150);
+    Ok(())
+}
+
+#[tokio::test]
+async fn flagged_only_reports_excluded_rows_even_when_other_matches_are_withheld() -> R {
+    let w = world().await?;
+    add(
+        &w,
+        obs("Synthetic combo", "10", Some("mg/dL"), "tw_combo", None, "2026-03-01").flag("N"),
+    )
+    .await?;
+    add(
+        &w,
+        obs("Synthetic combo", "99", Some("mg/dL"), "tw_combo", None, "2026-03-02")
+            .flag("H")
+            .sensitive("sexual_health"),
+    )
+    .await?;
+    let plain = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    let env = plain
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Synthetic combo", "flagged_only": true}),
+        )
+        .await?
+        .ok();
+    assert_eq!(env["data"]["results"], json!([]), "{env}");
+    assert!(env["data"].get("not_measured").is_none(), "{env}");
+    assert_eq!(env["withheld"]["sensitive"], 1, "{env}");
+    assert!(says(&env, "Matching results in this window are withheld"), "{env}");
+    assert!(says(&env, "1 matching results in this window carry no flag"), "{env}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn flagged_only_counts_all_matching_wearable_days_in_summary_mode() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let sid: i16 = sqlx::query_scalar(
+        "insert into wearable_source (profile_id, provider, device) values ($1, 'apple_health', 'Synthetic Watch') \
+         returning id",
+    )
+    .bind(pid)
+    .fetch_one(&w.db.pool)
+    .await?;
+    for day in ["2026-11-01", "2026-11-02", "2026-11-03"] {
+        sqlx::query(
+            "insert into wearable_rollup (profile_id, metric, source_id, bucket, t, n, v_min, v_max, v_avg, v_sum, \
+             v_p10, v_p50, v_p90, coverage) values ($1, 'hr_resting', $2, 'day', $3::timestamptz, 1, 55, 55, 55, \
+             55, 55, 55, 55, 1)",
+        )
+        .bind(pid)
+        .bind(sid)
+        .bind(format!("{day}T00:00:00Z"))
+        .execute(&w.db.pool)
+        .await?;
+    }
+    let c = w.connect_real(&w.tok().await?).await?;
+    let flagged = c
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "hr_resting", "category": "wearable", "flagged_only": true,
+                   "as_of": "2026-11-05"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(flagged["data"]["results"], json!([]), "{flagged}");
+    assert!(flagged["data"].get("not_measured").is_none(), "{flagged}");
+    assert!(says(&flagged, "Wearable days carry no flag"), "{flagged}");
+    assert!(
+        says(&flagged, "3 matching results in this window carry no flag"),
+        "{flagged}"
+    );
+    // ordinary summary mode still renders only the latest day
+    let summary = c
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "hr_resting", "category": "wearable", "as_of": "2026-11-05"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(arr(&summary["data"]["results"]).len(), 1, "{summary}");
+    assert_eq!(summary["data"]["results"][0]["date"], json!("2026-11-03"), "{summary}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_result_uses_clinical_day_order_not_utc_instant_order() -> R {
+    let w = world().await?;
+    add(
+        &w,
+        obs("Synthetic tz", "10", Some("mg/dL"), "tw_tz", None, "2026-03-01"),
+    )
+    .await?;
+    let num_src = add(
+        &w,
+        obs("Synthetic tz", "20", Some("mg/dL"), "tw_tz", None, "2026-04-01"),
+    )
+    .await?;
+    let text_src = add(
+        &w,
+        obs("Synthetic tz", "positive", Some("mg/dL"), "tw_tz", None, "2026-04-02").text("positive"),
+    )
+    .await?;
+    // Give the 2026-04-02 clinical-day text row an earlier UTC instant than the 2026-04-01 numeric
+    // row (e.g. UTC+2 vs UTC-5), so effective_at order puts the numeric row last while local_date
+    // order puts the non-contributing text row last.
+    sqlx::query("alter table observation disable trigger user")
+        .execute(&w.db.pool)
+        .await?;
+    sqlx::query(
+        "update observation set effective_at = '2026-04-01T23:45:00Z', effective_date = '2026-04-01', \
+         effective_precision = 'exact', effective_offset_minutes = -300 where src_id = $1",
+    )
+    .bind(&num_src)
+    .execute(&w.db.pool)
+    .await?;
+    sqlx::query(
+        "update observation set effective_at = '2026-04-01T23:30:00Z', effective_date = '2026-04-02', \
+         effective_precision = 'exact', effective_offset_minutes = 120 where src_id = $1",
+    )
+    .bind(&text_src)
+    .execute(&w.db.pool)
+    .await?;
+    sqlx::query("alter table observation enable trigger user")
+        .execute(&w.db.pool)
+        .await?;
+    backdate(&w).await?;
+    let c = w.connect(&as_reported(&w).await?).await?;
+    let env = c
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "Synthetic tz", "window": "all", "resolution": "raw",
+                   "as_of": "2026-05-01"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(env["data"]["stats"]["n"], 2, "{env}");
+    assert_eq!(env["data"]["stats"]["last_vs_previous_pct"], Value::Null, "{env}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mapped_lab_group_without_visible_rows_falls_back_to_printed_name() -> R {
+    let w = world().await?;
+    // A mapped vocabulary group ("iron") exists only as a withheld sensitive row, while a visible
+    // unmapped row has "iron" in its printed name.
+    add(
+        &w,
+        obs("Iron", "80", Some("ug/dL"), "iron", Some("2498-4"), "2026-03-01").sensitive("sexual_health"),
+    )
+    .await?;
+    let shown = add(
+        &w,
+        obs(
+            "Iron synthetic panel",
+            "310",
+            Some("ug/dL"),
+            "tw_iron_panel",
+            Some("90055-5"),
+            "2026-03-02",
+        ),
+    )
+    .await?;
+    let plain = w
+        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
+        .await?;
+    let env = plain
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "iron", "category": "lab"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(col(&env["data"]["results"], "src"), vec![json!(shown)], "{env}");
+    assert_eq!(env["withheld"]["sensitive"], 1, "{env}");
+    assert_eq!(env["data"]["resolved"]["codes"], json!(["LOINC:90055-5"]), "{env}");
+    let groups = arr(&env["data"]["resolved"]["alias_groups"]);
+    assert!(groups.contains(&json!("iron")), "{env}");
+    assert!(groups.contains(&json!("tw_iron_panel")), "{env}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn wearable_withholding_respects_search_window_and_as_of() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let sid: i16 = sqlx::query_scalar(
+        "insert into wearable_source (profile_id, provider, device) values ($1, 'apple_health', 'Synthetic Watch') \
+         returning id",
+    )
+    .bind(pid)
+    .fetch_one(&w.db.pool)
+    .await?;
+    sqlx::query(
+        "insert into wearable_rollup (profile_id, metric, source_id, bucket, t, n, v_min, v_max, v_avg, v_sum, \
+         v_p10, v_p50, v_p90, coverage) values ($1, 'hr_resting', $2, 'day', '2026-11-03T00:00:00Z', 1, 55, 55, 55, \
+         55, 55, 55, 55, 1)",
+    )
+    .bind(pid)
+    .bind(sid)
+    .execute(&w.db.pool)
+    .await?;
+    let labs_only = w.connect_real(&w.tok_scopes(scopes(&["read:labs"])).await?).await?;
+    // Outside [from, to]: no wearable day in window, so must not report wearables as withheld
+    let out_of_window = labs_only
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "hr_resting", "from": "2025-01-01", "to": "2025-12-31"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(out_of_window["data"]["results"], json!([]), "{out_of_window}");
+    assert!(
+        !arr(&out_of_window["withheld"]["by_scope"]).contains(&json!("wearables")),
+        "{out_of_window}"
+    );
+    assert_eq!(out_of_window["data"]["not_measured"], json!(true), "{out_of_window}");
+
+    // Before as_of: rollup is after the pin, so must not leak existence via withheld.by_scope
+    let before_as_of = labs_only
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "hr_resting", "as_of": "2026-10-01"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(before_as_of["data"]["results"], json!([]), "{before_as_of}");
+    assert!(
+        !arr(&before_as_of["withheld"]["by_scope"]).contains(&json!("wearables")),
+        "{before_as_of}"
+    );
+    assert_eq!(before_as_of["data"]["not_measured"], json!(true), "{before_as_of}");
+
+    // In window: matching day exists, so withheld.by_scope reports wearables and omits not_measured
+    let in_window = labs_only
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "hr_resting", "from": "2026-11-01", "to": "2026-11-05",
+                   "as_of": "2026-11-05"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(in_window["data"]["results"], json!([]), "{in_window}");
+    assert!(
+        arr(&in_window["withheld"]["by_scope"]).contains(&json!("wearables")),
+        "{in_window}"
+    );
+    assert!(in_window["data"].get("not_measured").is_none(), "{in_window}");
+    assert!(
+        says(&in_window, "Matching results in this window are withheld"),
+        "{in_window}"
     );
     Ok(())
 }
