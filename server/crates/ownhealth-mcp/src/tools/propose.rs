@@ -1654,7 +1654,7 @@ async fn hide_unseen_matches(
                 Some(checks) if checks.len() == names.len() => checks
                     .iter()
                     .filter(|c| {
-                        !c["name"].as_str().is_some_and(is_match) || matched(*c).is_some_and(|id| seen.contains(&id))
+                        !c["name"].as_str().is_some_and(is_match) || matched(c).is_some_and(|id| seen.contains(&id))
                     })
                     .cloned()
                     .collect(),
