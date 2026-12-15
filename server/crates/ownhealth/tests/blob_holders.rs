@@ -356,30 +356,73 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
     // a hold whose time has already come: only the landing's lock keeps its job from running
     let hold = hold_files(&mut conn, hh, alex, &[sha.as_str()], chrono::Utc::now()).await?;
     let (pool, blobs, source, held) = (f.db.pool.clone(), f.blobs.clone(), pipe.clone(), sha.clone());
-    let landing = tokio::spawn(async move {
+    let mut landing = tokio::spawn(async move {
         let mut tx = pool.begin().await?;
         let claim = claim_writes(&mut tx, &[(owner, held.as_str())], ClaimMode::Write).await?;
         let landed = land_held(&mut tx, &blobs, claim, &hold, &[source.as_path()]).await?;
         tx.commit().await?;
         anyhow::Ok(landed)
     });
-    // the landing takes the hold's job, then waits for the spool's bytes on the FIFO
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !hold_taken(&f, &sha).await? {
-        if landing.is_finished() {
-            landing.await??;
-            anyhow::bail!("landing finished before taking its hold");
+    // Open the FIFO O_WRONLY on a helper thread: POSIX blocks O_WRONLY until landing opens the
+    // read end, giving an explicit handshake that landing reached File::open before we proceed.
+    // On any timeout or early exit, unblock_fifo opens the FIFO O_RDWR to release a blocked open.
+    let unblock_fifo = |p: &std::path::Path| {
+        let _ = std::fs::OpenOptions::new().read(true).write(true).open(p);
+    };
+    let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+    let writer_pipe = pipe.clone();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let res = (|| -> Result<()> {
+            let opened = std::fs::OpenOptions::new().write(true).open(&writer_pipe);
+            let mut f = match opened {
+                Ok(f) => {
+                    let _ = opened_tx.send(Ok(()));
+                    f
+                }
+                Err(e) => {
+                    let _ = opened_tx.send(Err(e.into()));
+                    return Ok(());
+                }
+            };
+            if go_rx.recv().is_ok() {
+                f.write_all(&bytes)?;
+                f.flush()?;
+            }
+            Ok(())
+        })();
+        let _ = done_tx.send(res);
+    });
+    let handshake = tokio::select! {
+        res = tokio::time::timeout(std::time::Duration::from_secs(20), opened_rx) => {
+            match res {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(e))) => Err(anyhow::anyhow!("FIFO writer open failed: {e:#}")),
+                Ok(Err(_)) => Err(anyhow::anyhow!("FIFO writer exited before handshake")),
+                Err(_) => Err(anyhow::anyhow!("timed out waiting for landing to open the FIFO")),
+            }
         }
-        anyhow::ensure!(std::time::Instant::now() < deadline, "the landing never took its hold");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        res = &mut landing => {
+            match res {
+                Ok(Ok(_)) => Err(anyhow::anyhow!("landing finished before opening the FIFO")),
+                Ok(Err(e)) => Err(anyhow::anyhow!("landing failed before opening the FIFO: {e:#}")),
+                Err(e) => Err(anyhow::anyhow!("landing panicked before opening the FIFO: {e}")),
+            }
+        }
+    };
+    if let Err(e) = handshake {
+        drop(go_tx);
+        landing.abort();
+        unblock_fifo(&pipe);
+        let _ = writer.join();
+        return Err(e);
     }
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    // If landing already exited with an error before blocking on the FIFO, report it immediately
-    // instead of spawning a FIFO writer that would hang waiting for a reader.
-    if landing.is_finished() {
-        landing.await??;
-        anyhow::bail!("landing finished before blocking on the FIFO");
-    }
+    anyhow::ensure!(
+        hold_taken(&f, &sha).await?,
+        "landing opened the FIFO without holding its hold row"
+    );
     // the caller goes away; a landing that outlives it would let its transaction end, and the hold go,
     // while it still waits for the bytes
     landing.abort();
@@ -389,21 +432,29 @@ async fn a_landing_dropped_midway_publishes_nothing_its_hold_does_not_remove() -
     }
     // the worker comes for the due hold while the landing still waits
     let ran_while_landing = run_removals(&f).await?;
-    // Open the FIFO read+write so the open never blocks if landing already exited without opening
-    // the read end, while still delivering the bytes immediately to any reader that did open it.
-    let writer = std::thread::spawn(move || -> Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
-        f.write_all(&bytes)?;
-        f.flush()?;
-        Ok(())
-    });
-    if let Ok(Err(e)) = landing.await {
-        anyhow::bail!("landing failed unexpectedly before abort: {e:#}");
-    }
+    // Release the FIFO writer now that the hold probe has run.
+    let _ = go_tx.send(());
+    let writer_res = match tokio::time::timeout(std::time::Duration::from_secs(10), done_rx).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => Err(anyhow::anyhow!("the pipe writer exited without reporting")),
+        Err(_) => {
+            unblock_fifo(&pipe);
+            let _ = writer.join();
+            anyhow::bail!("timed out waiting for the pipe writer to finish");
+        }
+    };
     writer
         .join()
-        .map_err(|_| anyhow::anyhow!("the pipe writer panicked"))??;
+        .map_err(|_| anyhow::anyhow!("the pipe writer panicked"))?;
+    writer_res?;
+    match tokio::time::timeout(std::time::Duration::from_secs(10), &mut landing).await {
+        Ok(Ok(Err(e))) => anyhow::bail!("landing failed unexpectedly before abort: {e:#}"),
+        Ok(_) => {}
+        Err(_) => {
+            unblock_fifo(&pipe);
+            anyhow::bail!("timed out waiting for aborted landing to exit");
+        }
+    }
     // the hold runs once the landing's transaction is gone. Watch for the whole window, never stopping
     // at a moment the file is missing: a landing left running on its own thread publishes it later
     let mut ran_after = 0;
