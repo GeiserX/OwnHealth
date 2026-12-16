@@ -8895,7 +8895,7 @@ async fn vital_signs_typed_bounds_validate_text_and_allow_unit_tail() -> R {
 }
 
 /// Helper: import a FHIR bundle containing `entries` for Alex and accept all queued candidate rows.
-async fn import_and_accept_fhir(a: &TestApp, pid: Uuid, tag: &str, entries: Vec<Value>) -> R {
+async fn import_and_accept_fhir(a: &App, pid: Uuid, tag: &str, entries: Vec<Value>) -> R {
     let mut all_entries = vec![json!({
         "resource": {
             "resourceType": "Patient",
