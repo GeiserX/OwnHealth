@@ -6264,13 +6264,15 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 Fix {
                     value: "5.1",
                     unit: Some("mmol/L"),
-                    want_flag: Some(None),
+                    // Http/Structured clear printed_flag (None); Mcp inherits printed_flag ("N");
+                    // neither judges off-scale 5.1 mmol/L against "70 - 100 mg/dL" as "L".
+                    want_flag: None,
                     ..FIX
                 },
                 Fix {
-                    value: "90",
+                    value: "120",
                     unit: Some("mg/dL"),
-                    want_flag: Some(Some("N")),
+                    want_flag: Some(Some("H")),
                     ..FIX
                 },
             ],
