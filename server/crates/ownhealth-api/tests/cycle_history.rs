@@ -5611,6 +5611,16 @@ async fn cr_import_refuses_document_moved_to_another_profile_before_lock() -> R 
 
     let a = app().await?;
     let (alex, sam) = (a.family.profile("alex"), a.family.profile("sam"));
+    // Grant alex full access on sam so visible_document alone would allow reading sam's document;
+    // the profile ownership check under the row lock must be what refuses cross-profile reuse.
+    set_grant(
+        &a,
+        "alex",
+        "sam",
+        "caregiver",
+        &["read:records", "read:sensitive", "write"],
+    )
+    .await?;
     let csv = "date,flow\n2026-07-22,medium\n";
 
     // File the CSV bytes on alex first as an ordinary "other" document.
