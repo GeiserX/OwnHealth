@@ -1347,12 +1347,13 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
 }
 
 /// Confirm or change a document's profile. Open items of the old reading are dismissed, values
-/// already committed from it are retracted, and the import runs again for the new profile.
+/// already committed from it are retracted, and the import runs again for the new profile (except
+/// for a family-only SMART Health Card whose shared family observations are rerouted directly).
 /// Everything the old reading brought in (observations, records, wearable samples) is withdrawn.
-/// Returns the new import job id (None when the profile did not change). A refusal (another
-/// household, the file already on that profile, a genome-facts file, a document that added local
-/// relatives, or a SMART Health Card that added records or has non-family items waiting for review)
-/// is `Error::Review` (409).
+/// Returns the new import job id (None when the profile did not change, or when a family-only SMART
+/// Health Card moved with no re-import). A refusal (another household, the file already on that
+/// profile, a genome-facts file, a document that added local relatives, or a SMART Health Card that
+/// added records or has non-family items waiting for review) is `Error::Review` (409).
 /// The files move to the new profile's key in the same transaction, from the owner the locked row
 /// holds, and the removal of the old copies is queued with it
 /// (`ownhealth_core::documents::rekey_document`): every move path re-keys, and the re-import opens them.
@@ -1442,9 +1443,10 @@ pub async fn assign_locked_document(
             "this file holds a daily wearable series, so it cannot move to another profile".into(),
         ));
     }
-    let (cgm, is_shc): (bool, bool) = sqlx::query_as(
+    let (cgm, is_shc, shc_only): (bool, bool, bool) = sqlx::query_as(
         "select flags ? 'cgm_csv', \
-         (flags ? 'shc' or mime = $2 or exists (select 1 from document_source where document_id = $1 and channel = $3)) \
+         (flags ? 'shc' or mime = $2 or exists (select 1 from document_source where document_id = $1 and channel = $3)), \
+         coalesce((select bool_and(channel = $3) from document_source where document_id = $1), false) \
          from document where id = $1",
     )
     .bind(document_id)
@@ -1577,10 +1579,12 @@ pub async fn assign_locked_document(
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))
         .await?;
-    if kind == "import.pdf" && is_shc {
-        // Family-only SMART Health Cards were already rerouted above; queuing `import.pdf` would
-        // treat the card as an unreadable PDF and open a `pending_document` item that blocks any
-        // subsequent move.
+    if kind == "import.pdf" && shc_only {
+        // Family-only SMART Health Cards (every document_source channel is `shc`) were already
+        // rerouted above; queuing `import.pdf` would treat the card as an unreadable PDF and open
+        // a `pending_document` item that blocks any subsequent move. A file that also arrived
+        // through a non-`shc` channel (e.g. a photo uploaded normally and later scanned as a card)
+        // still queues `import.pdf` so it is read again on the destination profile.
         return Ok(None);
     }
     let key = format!("{kind}:{document_id}:{profile_id}");

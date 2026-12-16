@@ -796,7 +796,7 @@ fn is_sql_clause_keyword(word: &str) -> bool {
 fn relative_aliases(sql: &str) -> BTreeSet<String> {
     let clean = String::from_utf8(strip_sql_noise(sql)).expect("valid utf-8");
     let named = Regex::new(
-        r#"(?i)(?:\b(?:from|join|update)\s+(?:\(\s*)*|,\s*)(?:only\s+(?:\(\s*(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b)\s*\)|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))(?:\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*))?"#,
+        r#"(?i)(?:\b(?:from|join|update|into|using)\s+(?:\(\s*)*|,\s*)(?:only\s+(?:\(\s*(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b)\s*\)|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))|(?:(?:"(?:""|[^"])+"|[a-z_]\w*)\s*\.\s*)?(?:"family_member"|\bfamily_member\b))(?:\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*))?"#,
     )
     .expect("alias pattern");
     named
@@ -2217,6 +2217,7 @@ fn the_scan_ties_a_filter_in_a_complete_query_to_the_relation_it_filters() {
         ("cardinality(sensitivity) = 0", true),
         ("cardinality(x.sensitivity) = 0", true),
         ("cardinality(family_member.sensitivity) = 0", true),
+        ("cardinality(observation.sensitivity) = 0", true),
     ];
     let mut wrong = Vec::new();
     for (filter, fails) in cases {
@@ -2589,6 +2590,31 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
         }
     }
     assert!(wrong_scoped.is_empty(), "{wrong_scoped:#?}");
+
+    // `INSERT INTO family_member AS m` and `DELETE/MERGE ... USING family_member m` bind alias `m`.
+    assert!(
+        relative_aliases("INSERT INTO family_member AS m (id) VALUES ($1)").contains("m"),
+        "INSERT INTO family_member AS m must bind alias m"
+    );
+    assert!(
+        relative_aliases("DELETE FROM review_item USING family_member m WHERE cardinality(m.sensitivity) = 0")
+            .contains("m"),
+        "DELETE ... USING family_member m must bind alias m"
+    );
+    assert!(
+        !sql_label_filters(
+            "let _ = \"INSERT INTO family_member AS m (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET notes = 'x' WHERE cardinality(m.sensitivity) = 0\";\n"
+        )
+        .is_empty(),
+        "INSERT INTO family_member AS m label filter must be caught"
+    );
+    assert!(
+        !sql_label_filters(
+            "let _ = \"DELETE FROM review_item USING family_member m WHERE cardinality(m.sensitivity) = 0\";\n"
+        )
+        .is_empty(),
+        "DELETE ... USING family_member m label filter must be caught"
+    );
 
     // 3b. Array dimensions collapse to one `[]` suffix (PostgreSQL treats `integer[][]` and
     //     `integer[]` as the same type) while keeping scalar `integer` distinct.

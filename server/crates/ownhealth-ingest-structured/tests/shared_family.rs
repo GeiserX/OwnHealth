@@ -4834,15 +4834,33 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
     let fam = family(&mut c).await?;
     let (sam, lucia, user) = (fam.profile("sam"), fam.profile("lucia"), fam.user("alex"));
 
-    // Seed shared Tomás on Alex so Sam's card creates an open `family_link` review item alongside
-    // its clinical `Condition` record.
+    // 1. An SHC carrying both published Tomás and a current `Condition` record on Alex must refuse
+    //    to move, keeping the record current and `shared_rows(alex).len() == 1`.
     let alex = fam.profile("alex");
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
-    let (_, summary) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let (doc_published_mixed, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
+        .bind(doc_published_mixed)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    assert_eq!(summary.accepted, 1);
+    assert_eq!(shared_rows(&mut c, alex).await?.len(), 1);
 
-    // 1. An SHC carrying both an open `family_link` item and a current `Condition` record on Sam
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let refused_pub =
+        ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_published_mixed, lucia, user, None).await;
+    tx.commit().await?;
+    assert!(
+        matches!(&refused_pub, Err(Error::Review(m)) if m == SHC_REFUSAL),
+        "SHC with published relative and clinical record must refuse to move: {refused_pub:?}"
+    );
+    assert_eq!(
+        shared_rows(&mut c, alex).await?.len(),
+        1,
+        "refused SHC must keep published Tomás intact on Alex"
+    );
+
+    // 2. An SHC carrying both an open `family_link` item and a current `Condition` record on Sam
     //    must refuse to move, leaving the record current and the `family_link` item still open.
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     let (doc_mixed, _) = sensitive_upload(&mut tx, &env, &fam, "sam", "synthetic-sam-mixed", &[TOMAS]).await?;
@@ -4960,10 +4978,15 @@ async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_
         "refused text/plain SHC must leave its fhir_unmapped item open"
     );
 
-    // 3. Positive control: an SHC whose only contribution is shared family data still moves.
+    // 4. Positive control: an SHC whose only contribution is shared family data (channel = `shc`)
+    //    still moves without queuing `import.pdf`.
     let mut tx = sqlx::Connection::begin(&mut *c).await?;
     let (doc_family_only, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
     sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
+        .bind(doc_family_only)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update document_source set channel = 'shc' where document_id = $1")
         .bind(doc_family_only)
         .execute(&mut *tx)
         .await?;
@@ -5025,6 +5048,10 @@ async fn a_family_only_shc_moves_back_and_forth_without_queuing_import_pdf() -> 
         .bind(doc)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("update document_source set channel = 'shc' where document_id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
 
     // Move A (sam) -> B (lucia).
@@ -5068,5 +5095,136 @@ async fn a_family_only_shc_moves_back_and_forth_without_queuing_import_pdf() -> 
         .fetch_one(&mut *c)
         .await?;
     assert_eq!(owner_back, Some(sam), "family-only SHC must move back to Sam");
+    Ok(())
+}
+
+/// Round 8 item 1: a document that arrived through both `upload` and `shc` channels (e.g. a photo
+/// first uploaded normally and later scanned as a card) with nothing kept must still queue
+/// `import.pdf` on move so the photo is read again on the destination profile.
+#[tokio::test]
+async fn a_photo_with_upload_and_shc_channels_still_queues_import_pdf_on_move() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (lucia, user) = (fam.profile("lucia"), fam.user("alex"));
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"synthetic-photo-bytes",
+        "photo.png",
+        "image/png",
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || jsonb_build_object('shc', '[{\"jws\":\"synthetic\"}]'::jsonb) where id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("insert into document_source (document_id, channel) values ($1, 'shc')")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let job = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await?;
+    tx.commit().await?;
+    assert!(
+        job.is_some(),
+        "document with {{upload, shc}} channels must still queue import.pdf on move"
+    );
+    let queued: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = 'import.pdf' and payload->>'document_id' = $1")
+            .bind(doc.to_string())
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!(queued, 1, "import.pdf job must be queued for mixed-channel photo");
+    Ok(())
+}
+
+/// Isolated red-proof test for `flags ? 'shc'` detection: a `text/plain` document with `flags.shc`
+/// set (and channel `upload`, not `shc`) that holds a current clinical record must refuse to move.
+#[tokio::test]
+async fn a_text_plain_shc_with_flags_shc_and_clinical_record_refuses_to_move() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (lucia, user) = (fam.profile("lucia"), fam.user("alex"));
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex-flags", &[TOMAS]).await?;
+    sqlx::query(
+        "update document set mime = 'text/plain', \
+         flags = flags || jsonb_build_object('shc', '[{\"jws\":\"synthetic\"}]'::jsonb) where id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let refused = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await;
+    tx.commit().await?;
+    assert!(
+        matches!(refused, Err(Error::Review(_))),
+        "text/plain document with flags.shc and clinical record must refuse to move: {refused:?}"
+    );
+    Ok(())
+}
+
+/// Isolated red-proof test for `has_non_family_open`: an SHC (`application/smart-health-card`)
+/// whose only content is an open non-family `fhir_unmapped` review item must refuse to move.
+#[tokio::test]
+async fn an_shc_with_only_an_open_non_family_review_item_refuses_to_move() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"shc:/synthetic-open-item-only",
+        "card.smart-health-card",
+        "application/smart-health-card",
+    )
+    .await?;
+    review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(fam.household_id),
+            profile_id: Some(alex),
+            payload: json!({"resource_type": "CarePlan"}),
+            reasons: vec!["unmapped".into()],
+            document_id: Some(doc),
+            candidate_row_id: None,
+            observation_id: None,
+            ref_table: None,
+            ref_id: None,
+            row_conf: None,
+            proposed_by_token: None,
+            context_documents: None,
+            context_src_ids: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let refused = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc, lucia, user, None).await;
+    tx.commit().await?;
+    assert!(
+        matches!(refused, Err(Error::Review(_))),
+        "SHC with only an open non-family review item must refuse to move: {refused:?}"
+    );
     Ok(())
 }
