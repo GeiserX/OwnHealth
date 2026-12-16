@@ -677,9 +677,38 @@ async fn import_commit(
     };
     let reason = reason.as_str();
     let (household_id, profile_id) = {
-        let mut c = rt.pool.acquire().await?;
-        let perm = require_writer(&mut c, &caller, &p).await?;
-        (perm.profile.household_id, perm.profile.id)
+        let mut tx = rt.pool.begin().await?;
+        let perm = require_writer(&mut tx, &caller, &p).await?;
+        if !ownhealth_core::lock_set::lock_profile(&mut tx, perm.profile.id, ownhealth_core::lock_set::RowMode::Share)
+            .await?
+        {
+            return Err(ownhealth_core::Error::NotFound("The profile is unavailable.".into()).into());
+        }
+        ch::lock_profile_periods(&mut tx, perm.profile.id).await?;
+        let hidden = hidden_cycle_ids(&mut tx, &perm).await?;
+        let plan = csvi::plan_import_gated(&mut tx, &perm, &parsed, &hidden).await?;
+        if plan.fingerprint != body.fingerprint {
+            return Err(csvi::stale_preview().into());
+        }
+        plan.check_resolutions(&body.resolutions)?;
+        if plan.writes(&body.resolutions) == 0 {
+            let ev = import_audit_event(&caller.0, &perm, &plan);
+            write_audit(&mut tx, &ev).await?;
+            tx.commit().await?;
+            return Ok((
+                StatusCode::OK,
+                Json(json!({ "document_id": null, "outcome": csvi::ImportOutcome {
+                    unchanged: plan.counts.unchanged,
+                    kept: body.resolutions.values().filter(|r| **r == Resolution::Keep).count(),
+                    unresolved: plan.counts.conflict.saturating_sub(body.resolutions.len()),
+                    invalid: plan.counts.invalid,
+                    ..Default::default()
+                } })),
+            ));
+        }
+        let ids = (perm.profile.household_id, perm.profile.id);
+        tx.rollback().await?;
+        ids
     };
     let bytes = body.csv.into_bytes();
     let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);

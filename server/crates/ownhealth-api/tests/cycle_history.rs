@@ -4737,3 +4737,71 @@ async fn cr_rest_entry_correct_and_retract_serialize_with_import_corroboration()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cr_import_decides_stale_and_no_write_before_staging_csv() -> R {
+    let a = app().await?;
+    let csv = "date,flow\n2026-08-26,light\n";
+    let (s, done) = import(&a, csv, json!({}), None).await?;
+    assert_eq!(s, StatusCode::CREATED, "{done}");
+
+    // Preview the same CSV again: valid unchanged confirmation has 0 writes.
+    let (s, preview) = post(
+        &a,
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "unchanged.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{preview}");
+    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+
+    // Break the blob store's staging dir so any call to store.stage fails with an I/O error.
+    let tmp_dir = a.rt.settings.blobs_path().join("tmp");
+    if tmp_dir.exists() {
+        std::fs::remove_dir_all(&tmp_dir)?;
+    }
+    std::fs::write(&tmp_dir, b"not-a-directory")?;
+
+    // 1. Stale confirmation must return 409 stale_preview without touching the spool.
+    let (s_stale, stale_body) = post(
+        &a,
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "unchanged.csv",
+            "fingerprint": "stale-fingerprint",
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(
+        s_stale,
+        StatusCode::CONFLICT,
+        "stale confirmation must not fail on staging I/O: {stale_body}"
+    );
+    assert_eq!(stale_body["detail"]["code"], "stale_preview", "{stale_body}");
+
+    // 2. Unchanged / no-write confirmation must return audited 200 OK without touching the spool.
+    let (s_noop, noop_body) = post(
+        &a,
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "unchanged.csv",
+            "fingerprint": fp,
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(
+        s_noop,
+        StatusCode::OK,
+        "no-write confirmation must return audited 200 without staging: {noop_body}"
+    );
+    assert!(noop_body["document_id"].is_null(), "{noop_body}");
+
+    // Restore tmp dir so TempDir cleanup is clean.
+    std::fs::remove_file(&tmp_dir)?;
+    std::fs::create_dir_all(&tmp_dir)?;
+    Ok(())
+}
