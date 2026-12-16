@@ -1673,6 +1673,20 @@ async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &Reso
     if derived.loinc.is_none() && x.loinc.is_some() {
         return Ok(None);
     }
+    // When an authoritative UCUM code was supplied (received FHIR code or reviewer `unit_ucum`
+    // edit), keep it as `unit_ucum` instead of letting `derive`'s display synonym pass rewrite it
+    // (e.g. UCUM `m/uL` -> display `10*6/uL`), and recompute `value_canonical` from it.
+    if let Some(ucum) = x
+        .source_ucum
+        .and_then(|c| crate::units::read_unit(Some(c), crate::units::UnitOrigin::UcumCode))
+        && derived.unit_ucum.as_deref() != Some(ucum.as_str())
+    {
+        derived.value_canonical = match (x.value_num, derived.unit_canonical.as_deref()) {
+            (Some(value), Some(to)) => crate::convert(value, &ucum, to, &derived.alias_group)?,
+            _ => None,
+        };
+        derived.unit_ucum = Some(ucum);
+    }
     derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
     Ok(Some(derived))
 }
