@@ -2562,7 +2562,10 @@ mod tests {
             "valueQuantity": {"value": 5.1}
         })));
         assert_eq!(
-            original_fhir_value_unit(&unitless_fhir, Some(ValuePart::default())),
+            original_fhir_value_unit(
+                &unitless_fhir,
+                Some(ValuePart::of_import_ref(Some("fhir:Observation/obs-1")))
+            ),
             None
         );
     }
