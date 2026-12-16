@@ -8714,7 +8714,7 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
                 payload: json!({
                     "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
                         profile_id: Some(pid),
-                        ..ownhealth_core::provenance::SrcIn::new("manual_entry")
+                        ..ownhealth_core::provenance::SrcIn::new("manual")
                     })?,
                     "observation": {
                         "profile_id": pid,
@@ -8768,7 +8768,7 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
                 payload: json!({
                     "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
                         profile_id: Some(pid),
-                        ..ownhealth_core::provenance::SrcIn::new("manual_entry")
+                        ..ownhealth_core::provenance::SrcIn::new("manual")
                     })?,
                     "observation": {
                         "profile_id": pid,
@@ -9062,7 +9062,7 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
                 payload: json!({
                     "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
                         profile_id: Some(pid),
-                        ..ownhealth_core::provenance::SrcIn::new("manual_entry")
+                        ..ownhealth_core::provenance::SrcIn::new("manual")
                     })?,
                     "observation": {
                         "profile_id": pid,
