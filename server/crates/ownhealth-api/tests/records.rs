@@ -8357,7 +8357,7 @@ async fn inr_and_ph_without_printed_unit_judge_and_survive_rederive() -> R {
         }
     })];
     for row in &exported_rows {
-        let mut r = ownhealth_core::fhir::rederived_observation(row, None)?;
+        let mut r = ownhealth_core::fhir::rederived_observation(row, None).map_err(anyhow::Error::msg)?;
         r["subject"] = json!({"reference": "Patient/alex-rivera"});
         r["id"] = json!(format!("rt-{}", row.id));
         entries.push(json!({"resource": r}));
