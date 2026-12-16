@@ -108,13 +108,13 @@ async fn item_out(
         }
         if item.status == "accepted"
             && let Some(ids) = item.result_ids.as_deref()
-            && let Some(perm) = item
-                .profile_id
-                .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))
-            && let Some(record_kind) = item.payload.pointer("/draft/record_kind").and_then(Value::as_str)
         {
-            let visible_ids =
-                ownhealth_mcp::tools::change::visible_cycle_result_ids(conn, perm, record_kind, ids).await?;
+            let visible_ids = match mcp_change_result_filter(perms, item) {
+                Some((perm, record_kind)) => {
+                    ownhealth_mcp::tools::change::visible_cycle_result_ids(conn, perm, record_kind, ids).await?
+                }
+                None => Vec::new(),
+            };
             out.insert("result_ids".into(), json!(visible_ids));
         }
     }
@@ -917,4 +917,52 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     write_audit(&mut tx, &a).await?;
     tx.commit().await?;
     Ok(Json(json!({"accepted": accepted})))
+}
+
+fn mcp_change_result_filter<'a>(perms: &'a [Permission], item: &'a ReviewItem) -> Option<(&'a Permission, &'a str)> {
+    let perm = item
+        .profile_id
+        .and_then(|pid| perms.iter().find(|p| p.profile.id == pid))?;
+    let record_kind = item.payload.pointer("/draft/record_kind").and_then(Value::as_str)?;
+    Some((perm, record_kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accepted_mcp_item(profile_id: Option<Uuid>, payload: Value) -> ReviewItem {
+        ReviewItem {
+            id: Uuid::new_v4(),
+            household_id: None,
+            profile_id,
+            kind: ownhealth_core::review::MCP_CHANGE_KIND.into(),
+            reasons: Vec::new(),
+            document_id: None,
+            candidate_row_id: None,
+            observation_id: None,
+            ref_table: None,
+            ref_id: None,
+            payload,
+            row_conf: None,
+            proposed_by_token: None,
+            context_documents: None,
+            context_src_ids: None,
+            status: "accepted".into(),
+            decided_by: None,
+            decided_at: None,
+            decision_reason: None,
+            result_ids: Some(vec![Uuid::new_v4()]),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn mcp_change_result_filter_fails_closed_without_perm_or_record_kind() {
+        let with_kind = accepted_mcp_item(Some(Uuid::new_v4()), json!({"draft": {"record_kind": "cycle_entry"}}));
+        assert!(mcp_change_result_filter(&[], &with_kind).is_none());
+
+        let without_kind = accepted_mcp_item(Some(Uuid::new_v4()), json!({"draft": {}}));
+        assert!(mcp_change_result_filter(&[], &without_kind).is_none());
+    }
 }

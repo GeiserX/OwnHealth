@@ -5734,16 +5734,22 @@ async fn cr_import_refuses_document_moved_to_another_profile_before_lock() -> R 
     Ok(())
 }
 
-#[tokio::test]
-async fn cr_accepted_cycle_add_hides_result_id_after_cgm_link() -> R {
+struct AcceptedCycleAddFixture {
+    proposal_cgm: String,
+    id_cgm: Uuid,
+    proposal_plain: String,
+    id_plain: Uuid,
+    alex_cookie: String,
+    sam_cookie: String,
+}
+
+async fn setup_accepted_cycle_add_with_cgm_link(a: &App, record_kind: &str) -> anyhow::Result<AcceptedCycleAddFixture> {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};
 
-    let a = app().await?;
     let alex = a.family.profile("alex");
-
     set_grant(
-        &a,
+        a,
         "sam",
         "alex",
         "caregiver",
@@ -5757,26 +5763,37 @@ async fn cr_accepted_cycle_add_hides_result_id_after_cgm_link() -> R {
     )
     .await?;
 
-    let alex_tok = token(&a, "alex", &["alex"], &[], "full").await?;
+    let alex_tok = token(a, "alex", &["alex"], &[], "full").await?;
     let mut c = a.rt.pool.acquire().await?;
     let alex_cookie = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
     let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
     drop(c);
 
-    // Propose and accept two uncited cycle_entry ADDs.
+    let pairs = if record_kind == "cycle_interval" {
+        [
+            json!({"start_on": "2026-07-10", "end_on": "2026-07-14"}),
+            json!({"start_on": "2026-08-08", "end_on": "2026-08-12"}),
+        ]
+    } else {
+        [
+            json!({"date": "2026-07-24", "flow": "light"}),
+            json!({"date": "2026-07-25", "flow": "medium"}),
+        ]
+    };
+
     let mut created = Vec::new();
-    for (date, flow) in [("2026-07-24", "light"), ("2026-07-25", "medium")] {
+    for fields in pairs {
         let p = tool(
-            &a,
+            a,
             &alex_tok,
             "propose_change",
             json!({
                 "profile": "alex",
                 "request_id": Uuid::new_v4(),
-                "record_kind": "cycle_entry",
+                "record_kind": record_kind,
                 "op": "add",
                 "reason": "daily log",
-                "fields": {"date": date, "flow": flow},
+                "fields": fields,
             }),
         )
         .await?;
@@ -5785,17 +5802,16 @@ async fn cr_accepted_cycle_add_hides_result_id_after_cgm_link() -> R {
             .as_str()
             .context("proposal_id")?
             .to_string();
-        let (s, acc) = post_as(&a, "alex", &format!("/review/{proposal_id}/accept"), json!({})).await?;
+        let (s, acc) = post_as(a, "alex", &format!("/review/{proposal_id}/accept"), json!({})).await?;
         assert_eq!(s, StatusCode::OK, "{acc}");
-        let entry_id: Uuid = acc["result_ids"][0].as_str().context("result_id")?.parse()?;
-        created.push((proposal_id, entry_id));
+        let id: Uuid = acc["result_ids"][0].as_str().context("result_id")?.parse()?;
+        created.push((proposal_id, id));
     }
-    let (proposal_cgm, entry_cgm) = created[0].clone();
-    let (proposal_plain, entry_plain) = created[1].clone();
+    let (proposal_cgm, id_cgm) = created[0].clone();
+    let (proposal_plain, id_plain) = created[1].clone();
 
-    // Link a CGM-backed source to the first accepted entry only.
-    let cgm_bytes = b"cgm-result-id-test";
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), cgm_bytes)?;
+    let cgm_bytes = format!("cgm-result-id-{record_kind}-{}", Uuid::new_v4());
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), cgm_bytes.as_bytes())?;
     let mut tx = a.rt.pool.begin().await?;
     let cgm_doc = create_document(
         &mut tx,
@@ -5828,38 +5844,51 @@ async fn cr_accepted_cycle_add_hides_result_id_after_cgm_link() -> R {
         Some(alex),
     )
     .await?;
-    sqlx::query(
-        "insert into cycle_source_link (profile_id, entry_id, src_id, linked_at) \
-         values ($1, $2, $3, clock_timestamp())",
-    )
+    let link_col = if record_kind == "cycle_interval" {
+        "interval_id"
+    } else {
+        "entry_id"
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "insert into cycle_source_link (profile_id, {link_col}, src_id, linked_at) \
+         values ($1, $2, $3, clock_timestamp())"
+    )))
     .bind(alex)
-    .bind(entry_cgm)
+    .bind(id_cgm)
     .bind(&cgm_src)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
 
-    let get_review = |cookie: &str, id: &str| {
-        let rt = a.rt.clone();
-        let cookie = cookie.to_string();
-        let uri = format!("/review/{id}");
-        async move {
-            let req = Request::builder()
-                .method(Method::GET)
-                .uri(&uri)
-                .header(header::COOKIE, format!("{COOKIE}={cookie}"))
-                .body(Body::empty())?;
-            let res = ownhealth_api::router().with_state(rt).oneshot(req).await?;
-            let status = res.status();
-            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
-            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            anyhow::Ok((status, body))
-        }
-    };
+    Ok(AcceptedCycleAddFixture {
+        proposal_cgm,
+        id_cgm,
+        proposal_plain,
+        id_plain,
+        alex_cookie,
+        sam_cookie,
+    })
+}
 
-    // Sam (no read:wearables) must not see entry_cgm in review detail or accept replay,
-    // while still seeing the unlinked entry_plain.
-    let (s, detail_sam) = get_review(&sam_cookie, &proposal_cgm).await?;
+async fn get_review_json(a: &App, cookie: &str, uri: &str) -> anyhow::Result<(StatusCode, Value)> {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header(header::COOKIE, format!("{COOKIE}={cookie}"))
+        .body(Body::empty())?;
+    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Ok((status, body))
+}
+
+#[tokio::test]
+async fn cr_accepted_cycle_entry_hides_result_id_in_review_detail() -> R {
+    let a = app().await?;
+    let f = setup_accepted_cycle_add_with_cgm_link(&a, "cycle_entry").await?;
+
+    let (s, detail_sam) = get_review_json(&a, &f.sam_cookie, &format!("/review/{}", f.proposal_cgm)).await?;
     assert_eq!(s, StatusCode::OK, "{detail_sam}");
     assert_eq!(
         detail_sam["result_ids"],
@@ -5867,7 +5896,61 @@ async fn cr_accepted_cycle_add_hides_result_id_after_cgm_link() -> R {
         "review detail leaked CGM result_id: {detail_sam}"
     );
 
-    let (s, replay_sam) = post_as(&a, "sam", &format!("/review/{proposal_cgm}/accept"), json!({})).await?;
+    let (s, detail_sam_plain) = get_review_json(&a, &f.sam_cookie, &format!("/review/{}", f.proposal_plain)).await?;
+    assert_eq!(s, StatusCode::OK, "{detail_sam_plain}");
+    assert_eq!(
+        detail_sam_plain["result_ids"],
+        json!([f.id_plain]),
+        "{detail_sam_plain}"
+    );
+
+    let (s, detail_alex) = get_review_json(&a, &f.alex_cookie, &format!("/review/{}", f.proposal_cgm)).await?;
+    assert_eq!(s, StatusCode::OK, "{detail_alex}");
+    assert_eq!(detail_alex["result_ids"], json!([f.id_cgm]), "{detail_alex}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_accepted_cycle_entry_hides_result_id_in_review_list() -> R {
+    let a = app().await?;
+    let f = setup_accepted_cycle_add_with_cgm_link(&a, "cycle_entry").await?;
+
+    let (s, list_sam) = get_review_json(&a, &f.sam_cookie, "/review?status=accepted&limit=100").await?;
+    assert_eq!(s, StatusCode::OK, "{list_sam}");
+    let items_sam = list_sam["items"].as_array().context("items")?;
+    let row_cgm = items_sam
+        .iter()
+        .find(|item| item["id"].as_str() == Some(f.proposal_cgm.as_str()))
+        .context("proposal_cgm row in sam list")?;
+    assert_eq!(
+        row_cgm["result_ids"],
+        json!([]),
+        "review list leaked CGM result_id: {row_cgm}"
+    );
+    let row_plain = items_sam
+        .iter()
+        .find(|item| item["id"].as_str() == Some(f.proposal_plain.as_str()))
+        .context("proposal_plain row in sam list")?;
+    assert_eq!(row_plain["result_ids"], json!([f.id_plain]), "{row_plain}");
+
+    let (s, list_alex) = get_review_json(&a, &f.alex_cookie, "/review?status=accepted&limit=100").await?;
+    assert_eq!(s, StatusCode::OK, "{list_alex}");
+    let row_alex = list_alex["items"]
+        .as_array()
+        .context("items")?
+        .iter()
+        .find(|item| item["id"].as_str() == Some(f.proposal_cgm.as_str()))
+        .context("proposal_cgm row in alex list")?;
+    assert_eq!(row_alex["result_ids"], json!([f.id_cgm]), "{row_alex}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_accepted_cycle_entry_hides_result_id_in_accept_replay() -> R {
+    let a = app().await?;
+    let f = setup_accepted_cycle_add_with_cgm_link(&a, "cycle_entry").await?;
+
+    let (s, replay_sam) = post_as(&a, "sam", &format!("/review/{}/accept", f.proposal_cgm), json!({})).await?;
     assert_eq!(s, StatusCode::OK, "{replay_sam}");
     assert_eq!(
         replay_sam["result_ids"],
@@ -5875,30 +5958,65 @@ async fn cr_accepted_cycle_add_hides_result_id_after_cgm_link() -> R {
         "accept replay leaked CGM result_id: {replay_sam}"
     );
 
-    let (s, detail_sam_plain) = get_review(&sam_cookie, &proposal_plain).await?;
-    assert_eq!(s, StatusCode::OK, "{detail_sam_plain}");
-    assert_eq!(
-        detail_sam_plain["result_ids"],
-        json!([entry_plain]),
-        "{detail_sam_plain}"
-    );
-
-    let (s, replay_sam_plain) = post_as(&a, "sam", &format!("/review/{proposal_plain}/accept"), json!({})).await?;
+    let (s, replay_sam_plain) = post_as(&a, "sam", &format!("/review/{}/accept", f.proposal_plain), json!({})).await?;
     assert_eq!(s, StatusCode::OK, "{replay_sam_plain}");
     assert_eq!(
         replay_sam_plain["result_ids"],
-        json!([entry_plain]),
+        json!([f.id_plain]),
         "{replay_sam_plain}"
     );
 
-    // Alex (with read:wearables) still sees entry_cgm in both review detail and accept replay.
-    let (s, detail_alex) = get_review(&alex_cookie, &proposal_cgm).await?;
-    assert_eq!(s, StatusCode::OK, "{detail_alex}");
-    assert_eq!(detail_alex["result_ids"], json!([entry_cgm]), "{detail_alex}");
-
-    let (s, replay_alex) = post_as(&a, "alex", &format!("/review/{proposal_cgm}/accept"), json!({})).await?;
+    let (s, replay_alex) = post_as(&a, "alex", &format!("/review/{}/accept", f.proposal_cgm), json!({})).await?;
     assert_eq!(s, StatusCode::OK, "{replay_alex}");
-    assert_eq!(replay_alex["result_ids"], json!([entry_cgm]), "{replay_alex}");
+    assert_eq!(replay_alex["result_ids"], json!([f.id_cgm]), "{replay_alex}");
+    Ok(())
+}
 
+#[tokio::test]
+async fn cr_accepted_cycle_interval_hides_result_id_after_cgm_link() -> R {
+    let a = app().await?;
+    let f = setup_accepted_cycle_add_with_cgm_link(&a, "cycle_interval").await?;
+
+    let (s, detail_sam) = get_review_json(&a, &f.sam_cookie, &format!("/review/{}", f.proposal_cgm)).await?;
+    assert_eq!(s, StatusCode::OK, "{detail_sam}");
+    assert_eq!(
+        detail_sam["result_ids"],
+        json!([]),
+        "cycle_interval review detail leaked CGM result_id: {detail_sam}"
+    );
+
+    let (s, list_sam) = get_review_json(&a, &f.sam_cookie, "/review?status=accepted&limit=100").await?;
+    assert_eq!(s, StatusCode::OK, "{list_sam}");
+    let row_cgm = list_sam["items"]
+        .as_array()
+        .context("items")?
+        .iter()
+        .find(|item| item["id"].as_str() == Some(f.proposal_cgm.as_str()))
+        .context("proposal_cgm interval row in sam list")?;
+    assert_eq!(
+        row_cgm["result_ids"],
+        json!([]),
+        "cycle_interval review list leaked CGM result_id: {row_cgm}"
+    );
+
+    let (s, replay_sam) = post_as(&a, "sam", &format!("/review/{}/accept", f.proposal_cgm), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "{replay_sam}");
+    assert_eq!(
+        replay_sam["result_ids"],
+        json!([]),
+        "cycle_interval accept replay leaked CGM result_id: {replay_sam}"
+    );
+
+    let (s, detail_sam_plain) = get_review_json(&a, &f.sam_cookie, &format!("/review/{}", f.proposal_plain)).await?;
+    assert_eq!(s, StatusCode::OK, "{detail_sam_plain}");
+    assert_eq!(
+        detail_sam_plain["result_ids"],
+        json!([f.id_plain]),
+        "{detail_sam_plain}"
+    );
+
+    let (s, detail_alex) = get_review_json(&a, &f.alex_cookie, &format!("/review/{}", f.proposal_cgm)).await?;
+    assert_eq!(s, StatusCode::OK, "{detail_alex}");
+    assert_eq!(detail_alex["result_ids"], json!([f.id_cgm]), "{detail_alex}");
     Ok(())
 }
