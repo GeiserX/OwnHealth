@@ -8394,14 +8394,29 @@ async fn inr_and_ph_without_printed_unit_judge_and_survive_rederive() -> R {
         assert_eq!(flag.as_deref(), Some("H"), "round-trip flag for {name}");
     }
 
-    // Nit: assert the H flag appears on the dashboard output, not just HTTP 200.
-    let (status, dash) = get(&a, "alex", "/profiles/alex/dashboard").await?;
-    assert_eq!(status, StatusCode::OK, "{dash}");
-    let serialized = dash.to_string();
-    assert!(
-        serialized.contains("\"H\"") || serialized.contains("\"flag\":\"H\""),
-        "expected H flag in dashboard payload: {serialized}"
-    );
+    // Nit: assert the H flag and numeric bounds appear on the trend output for both INR and pH.
+    for row in &exported_rows {
+        let (status, trend) = get(
+            &a,
+            "alex",
+            &format!("/profiles/alex/trend?code={}&window=all", row.alias_group),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{}: {trend}", row.printed_name);
+        let pts = trend["points"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("points: {trend}"))?;
+        assert!(
+            !pts.is_empty(),
+            "expected trend points for {}: {trend}",
+            row.printed_name
+        );
+        assert!(
+            pts.iter().all(|p| p["flag"] == "H" && p["ref_high"].is_number()),
+            "expected H flag and numeric ref_high on trend for {}: {trend}",
+            row.printed_name
+        );
+    }
     Ok(())
 }
 
@@ -8495,9 +8510,10 @@ async fn mcp_proposal_keeps_explicit_identity_and_allows_unmapped_rederive() -> 
     let mut conn = a.rt.pool.acquire().await?;
     sqlx::query(
         "insert into analyte_alias (household_id, alias, alias_norm, lang, alias_group, loinc, added_by)
-         values ($1, 'Ferritina Sintetica R5', 'ferritina sintetica r5', null, 'ferritin', '2276-4', 'test')",
+         values ($1, 'Ferritina Sintetica R5', 'ferritina sintetica r5', null, 'ferritin', '2276-4', $2)",
     )
     .bind(a.family.household_id)
+    .bind(a.family.user("alex"))
     .execute(&mut *conn)
     .await?;
     let changed = ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?;
