@@ -650,22 +650,17 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
         .iter()
         .filter(|r| truthy(Some(r)))
         .map(|rr| {
-            let low_unit = quantity_unit(rr.get("low").filter(|q| truthy(Some(q))));
-            let high_unit = quantity_unit(rr.get("high").filter(|q| truthy(Some(q))));
+            let low_val = py::dec(rr.get("low").and_then(|l| l.get("value")));
+            let high_val = py::dec(rr.get("high").and_then(|h| h.get("value")));
+            let low_unit = low_val.and_then(|_| quantity_unit(rr.get("low").filter(|q| truthy(Some(q)))));
+            let high_unit = high_val.and_then(|_| quantity_unit(rr.get("high").filter(|q| truthy(Some(q)))));
             // endpoints on two scales (70 mg/dL and 5.6 mmol/L) are no range of one scale: no
             // numeric bounds are read from them
             let one_scale = match (&low_unit, &high_unit) {
                 (Some(l), Some(h)) => normalize::units::same_scale(Some(l), Some(h)),
                 _ => true,
             };
-            let (low, high) = if one_scale {
-                (
-                    py::dec(rr.get("low").and_then(|l| l.get("value"))),
-                    py::dec(rr.get("high").and_then(|h| h.get("value"))),
-                )
-            } else {
-                (None, None)
-            };
+            let (low, high) = if one_scale { (low_val, high_val) } else { (None, None) };
             let mut text = get_truthy(Some(rr), "text").map(text_of);
             if text.is_none() {
                 text = match (&low, &high) {
@@ -682,10 +677,15 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
                     .iter()
                     .any(|c| c.get("code").and_then(Value::as_str) == Some("normal"))
             });
-            let unitless_bounds = list(Some(rr), "extension").iter().any(|e| {
-                e.get("url").and_then(Value::as_str) == Some(ownhealth_core::fhir::local::REF_BASIS_UNITLESS_EXTENSION)
-                    && e.get("valueBoolean").and_then(Value::as_bool) == Some(true)
-            });
+            let extensions = list(Some(rr), "extension");
+            let has_bool_ext = |url: &str| {
+                extensions.iter().any(|e| {
+                    e.get("url").and_then(Value::as_str) == Some(url)
+                        && e.get("valueBoolean").and_then(Value::as_bool) == Some(true)
+                })
+            };
+            let unitless_bounds = has_bool_ext(ownhealth_core::fhir::local::REF_BASIS_UNITLESS_EXTENSION);
+            let inactive = has_bool_ext(ownhealth_core::fhir::local::REF_BASIS_INACTIVE_EXTENSION);
             SentRange {
                 text,
                 low,
@@ -695,6 +695,7 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
                 normal,
                 scale_conflict: !one_scale,
                 unitless_bounds,
+                inactive,
             }
         })
         .collect()
@@ -730,8 +731,7 @@ fn range_text_unit(text: &str) -> Option<String> {
             return None;
         }
     }
-    normalize::units::read_unit(Some(tail), normalize::units::UnitOrigin::Display)
-        .filter(|u| normalize::units::parse_ucum(u).is_ok())
+    normalize::units::read_unit(Some(tail), normalize::units::UnitOrigin::DisplayUcum)
 }
 
 fn interp(src: &Value) -> Option<String> {
@@ -2775,5 +2775,33 @@ mod tests {
         assert_eq!(range_text_unit("70 - 100 mg/dL (fasting)").as_deref(), Some("mg/dL"));
         assert_eq!(range_text_unit("70 - 100 mg/dL.").as_deref(), Some("mg/dL"));
         assert_eq!(range_text_unit("4.0 - 10.0 10*3/uL").as_deref(), Some("10*3/uL"));
+    }
+
+    #[test]
+    fn ref_ranges_ignores_valueless_endpoint_unit_and_reads_inactive_extension() {
+        // 4944597946: an endpoint with a unit but no numeric value must not invalidate the other bound.
+        let src = json!({
+            "referenceRange": [{
+                "low": {"unit": "mmol/L"},
+                "high": {"value": 100, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"}
+            }]
+        });
+        let ranges = ref_ranges(&src);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].low, None);
+        assert_eq!(ranges[0].high, Some(rust_decimal::Decimal::from(100)));
+        assert_eq!(ranges[0].unit.as_deref(), Some("mg/dL"));
+        assert!(!ranges[0].scale_conflict);
+
+        // 4944597905: REF_BASIS_INACTIVE_EXTENSION maps to SentRange.inactive = true.
+        let inactive_src = json!({
+            "referenceRange": [{
+                "text": "70 - 110",
+                "extension": [{"url": ownhealth_core::fhir::local::REF_BASIS_INACTIVE_EXTENSION, "valueBoolean": true}]
+            }]
+        });
+        let inactive = ref_ranges(&inactive_src);
+        assert_eq!(inactive.len(), 1);
+        assert!(inactive[0].inactive);
     }
 }

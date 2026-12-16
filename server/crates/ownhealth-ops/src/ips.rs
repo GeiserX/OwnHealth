@@ -347,7 +347,7 @@ fn sent_resource(row: &Map<String, Value>) -> Option<&Value> {
 /// Put `part` (`component<n>`, or "" for the panel's own value) of `from`, the panel as that part's
 /// row stored it, into the panel `into`: each row stores the panel with only its own part judged.
 fn take_part(into: &mut Map<String, Value>, from: &Value, part: &str) {
-    let judged = |k: &str| k.starts_with("value") || k == "interpretation" || k == "referenceRange";
+    let judged = |k: &str| k.starts_with("value") || k == "interpretation" || k == "referenceRange" || k == "code";
     if part.is_empty() {
         into.retain(|k, _| !judged(k));
         if let Value::Object(from) = from {
@@ -1092,5 +1092,23 @@ mod tests {
             empty["div"],
             format!("<div xmlns=\"{XHTML}\"><p>None on record.</p></div>")
         );
+    }
+
+    #[test]
+    fn take_part_copies_root_code_when_merging_root_row() {
+        let mut carrier: Map<String, Value> = serde_json::from_value(json!({
+            "resourceType": "Observation",
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+            "valueQuantity": {"value": 90, "unit": "mg/dL"}
+        }))
+        .expect("carrier");
+        let root_row = json!({
+            "resourceType": "Observation",
+            "code": {"coding": [{"system": "http://loinc.org", "code": "13457-7"}]},
+            "valueQuantity": {"value": 120, "unit": "mg/dL"}
+        });
+        take_part(&mut carrier, &root_row, "");
+        assert_eq!(carrier["code"]["coding"][0]["code"], json!("13457-7"));
+        assert_eq!(carrier["valueQuantity"]["value"], json!(120));
     }
 }

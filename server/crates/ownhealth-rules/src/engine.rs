@@ -488,7 +488,8 @@ async fn load_points(
                 source_fhir.as_ref(),
                 import_ref.as_deref(),
                 loinc.as_deref(),
-            ),
+            )
+            .with_carried_ucum(basis.as_deref().and_then(|b| b.carried_ucum.as_deref())),
             ownhealth_normalize::ReviewedUnit::Stored {
                 unit_ucum: unit_ucum.as_deref(),
                 display: unit.as_deref(),

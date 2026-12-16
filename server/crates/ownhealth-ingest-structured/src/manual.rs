@@ -328,34 +328,40 @@ pub async fn prepare_manual_observation(
             (None, None) => None,
         }
     };
-    let prev_basis = match input.previous {
-        Some(prev) => Some(normalize::stored_basis(&mut *conn, prev).await?),
+    let prev_with_basis = match input.previous {
+        Some(prev) => Some((prev, normalize::stored_basis(&mut *conn, prev).await?)),
         None => None,
     };
+    let source_ucum = match input.previous {
+        Some(prev) if prev.printed_unit.as_deref() == unit => normalize::stored_value_ucum(&mut *conn, prev).await?,
+        _ => None,
+    };
+    let carried_ucum = normalize::carried_ucum_for(source_ucum.as_deref(), unit);
     let identity_changed = input.previous.is_some_and(|prev| {
-        prev.printed_name != input.name.trim()
-            || input
-                .loinc
-                .filter(|l| !l.is_empty())
-                .is_some_and(|l| Some(l) != prev.loinc.as_deref())
+        normalize::tables::fold(&prev.printed_name).trim() != normalize::tables::fold(input.name).trim()
+            || input.loinc.map(str::trim).is_some_and(|l| {
+                let next = (!l.is_empty()).then_some(l);
+                next != prev.loinc.as_deref()
+            })
     });
-    let keep_prev_identity = prev_basis.as_ref().is_some_and(|b| b.keep_identity) && !identity_changed;
+    let keep_prev_identity = prev_with_basis.as_ref().is_some_and(|(_, b)| b.keep_identity) && !identity_changed;
     let (basis, resolved, printed_range) = if let Some(text) = typed_range {
-        let mut basis = normalize::read_basis(normalize::BoundsSource::Typed, unit, &lang);
+        let value_unit = normalize::units::unit_of(source_ucum.as_deref(), unit);
+        let mut basis = normalize::basis_with_unit(normalize::BoundsSource::Typed, value_unit, &lang);
         if keep_prev_identity {
             basis.keep_identity = true;
         }
-        let typed = normalize::RangeInput::fresh(Some(&text), value_num, None, unit, &basis);
+        basis.carried_ucum = carried_ucum;
+        let typed = normalize::RangeInput::fresh(Some(&text), value_num, source_ucum.as_deref(), unit, &basis);
         let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
         (basis, Some(resolved), Some(text))
-    } else if let Some(prev) = input.previous {
-        let mut basis = prev_basis.expect("previous implies prev_basis");
+    } else if let Some((prev, mut basis)) = prev_with_basis {
         if identity_changed {
             basis.keep_identity = false;
-            basis.inactive = false;
         }
+        basis.carried_ucum = carried_ucum;
         // judged as the row will be stored: the corrected value, in the unit saved now
-        let stored = normalize::RangeInput::replacing(prev, &basis, value_num, unit);
+        let stored = normalize::RangeInput::replacing_with_ucum(prev, &basis, value_num, source_ucum.as_deref(), unit);
         let resolved = normalize::resolve_stored_range(&stored, &ctx)?;
         (basis, Some(resolved), prev.printed_ref_range.clone())
     } else {
@@ -373,7 +379,7 @@ pub async fn prepare_manual_observation(
         Some(&mut *conn),
         &normalize::DeriveIn {
             printed_name: input.name.trim(),
-            printed_unit: unit,
+            printed_unit: source_ucum.as_deref().or(unit),
             value: value_num,
             comparator: value_cmp,
             text_code,
@@ -447,7 +453,7 @@ pub async fn prepare_manual_observation(
         obs.alias_group.clone_from(&prev.alias_group);
         obs.method.clone_from(&prev.method);
         if !is_text_result {
-            let value_unit = normalize::units::read_unit(unit, normalize::units::UnitOrigin::Display);
+            let value_unit = normalize::units::unit_of(source_ucum.as_deref(), unit);
             normalize::derive_canonical_fields(&mut obs, value_unit)?;
         }
     }

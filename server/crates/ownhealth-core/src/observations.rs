@@ -172,6 +172,11 @@ pub struct RefBasis {
     /// archive approval identity edit or proposal accept) and are preserved across `rederive`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_identity: bool,
+    /// Authoritative UCUM unit carried from a received FHIR value (or reviewer `unit_ucum` edit)
+    /// when `printed_unit` alone does not resolve to the same unit, so later corrections that
+    /// change provenance without editing the unit keep reading the value's UCUM code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_ucum: Option<String>,
 }
 
 fn laboratory() -> String {
@@ -558,6 +563,9 @@ pub struct Edited {
     pub unit: bool,
     /// The UCUM code the reviewer gave for the value, when they gave one.
     pub ucum: Option<String>,
+    /// True when the reviewer explicitly included `printed_unit` in the unit edit (so the judge
+    /// checks its scale against `ucum`; false when `printed_unit` was synthesized from `ucum`).
+    pub display_unit_sent: bool,
     /// The unit the row carried before a unit edit, when it had one.
     pub previous_unit: Option<String>,
     /// The reviewer changed `printed_name`.
@@ -580,9 +588,12 @@ pub struct Edited {
     /// Opt-in archive approval mode: convert printed bounds on a unit scale change, clear printed
     /// bounds on an analyte change, and keep a person-chosen `loinc`/`alias_group` identity.
     pub archive_reexpression: bool,
-    /// Keep the row's already-resolved `loinc` and `alias_group` (when explicitly named in a
-    /// proposal or archive approval).
+    /// Keep the row's already-resolved `loinc` and `alias_group` during this approval pass (for
+    /// example an unchanged MCP proposal).
     pub keep_identity: bool,
+    /// Also persist `ref_basis.keep_identity = true` so future `rederive` calls keep the
+    /// reviewer's explicitly chosen `loinc` and `alias_group`.
+    pub pin_identity: bool,
     /// Optional language override for analyte/range resolution (e.g. an MCP proposal's language).
     pub lang: Option<String>,
 }
@@ -660,6 +671,12 @@ mod edit {
     }
 }
 
+/// Case- and whitespace-insensitive comparison for observation printed names (matches `alias_norm`
+/// folding for basic Latin/Unicode case and surrounding whitespace).
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
 /// One edited column: the new value when it differs from the one the item carries.
 fn changed<T: PartialEq + Clone>(edit: &Option<Option<T>>, current: &Option<T>) -> Option<Option<T>> {
     edit.as_ref().filter(|new| *new != current).cloned()
@@ -724,9 +741,9 @@ impl ObservationEdit {
         };
         let mut name_edited = false;
         if let Some(v) = required("printed_name", &self.printed_name, &obs.printed_name)? {
+            name_edited = !same_name(&obs.printed_name, &v);
             obs.printed_name = v;
             mark("printed_name");
-            name_edited = true;
         }
         if let Some(v) = required("printed_value", &self.printed_value, &obs.printed_value)? {
             obs.printed_value = v;
@@ -804,8 +821,9 @@ impl ObservationEdit {
             // (a code it cannot read, or one on another scale than the display, is refused); a
             // display edited with no code sent drops the old code, which named the old display
             edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
-            obs.printed_unit = match (display, &ucum) {
-                (Some(d), _) => d,
+            edited.display_unit_sent = self.printed_unit.is_some();
+            obs.printed_unit = match (&self.printed_unit, &ucum) {
+                (Some(d), _) => d.clone(),
                 (None, Some(code)) => code.clone(),
                 (None, None) => obs.printed_unit,
             };
@@ -826,7 +844,9 @@ impl ObservationEdit {
         let range = changed(&self.printed_ref_range, &obs.printed_ref_range);
         let low = changed(&self.ref_low, &obs.ref_low);
         let high = changed(&self.ref_high, &obs.ref_high);
-        if low.is_some() || high.is_some() {
+        let resubmit_non_lab_bounds =
+            obs.category != "laboratory" && range.is_some() && (self.ref_low.is_some() || self.ref_high.is_some());
+        if low.is_some() || high.is_some() || resubmit_non_lab_bounds {
             // a bound the reviewer sent is typed, also when they sent it unchanged; a bound they
             // left out is kept, read in its basis's unit
             let kept = match (self.ref_low.is_some(), self.ref_high.is_some()) {
@@ -891,6 +911,16 @@ impl ObservationEdit {
             }
         }
         if edited.range || edited.bounds {
+            // Preserve a reviewer-pinned analyte identity before clearing `ref_basis` so editing
+            // the range or typed bounds without changing the analyte does not drop the pin.
+            if obs.ref_basis.as_ref().is_some_and(|b| b.keep_identity)
+                && !name_edited
+                && !loinc_edited
+                && !alias_group_edited
+            {
+                edited.keep_identity = true;
+                edited.pin_identity = true;
+            }
             // a range read now: the bounds and applicability of the old reading go
             if !edited.bounds {
                 obs.ref_low = None;
@@ -939,8 +969,8 @@ pub async fn judged(
 ) -> Result<ObservationIn> {
     let judge = JUDGE.read().ok().and_then(|j| *j);
     match judge {
-        Some(judge) if obs.category == "laboratory" => judge(conn, obs, timing, received, edited).await,
-        _ => Ok(obs),
+        Some(judge) => judge(conn, obs, timing, received, edited).await,
+        None => Ok(obs),
     }
 }
 

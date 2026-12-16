@@ -15,6 +15,12 @@ const SENT: &str = "sent_ucum";
 /// Where it is defined, and where `value_ucum` calls it once.
 const SENT_HOME: &str = "ownhealth-core/src/fhir.rs";
 const SENT_READER: &str = "ownhealth-normalize/src/store.rs";
+/// Where low-level unit parsing lives; callers outside use `units::read_unit` or `units::unit_of`.
+const UNITS_HOME: &str = "ownhealth-normalize/src/units.rs";
+/// Display-only `to_ucum` callers outside `units.rs`:
+/// - `ownhealth-normalize/src/lib.rs`: public `to_ucum` facade and `parse_value` display-unit wrapper.
+/// - `ownhealth-ingest-pdf/src/tables.rs`: PDF table-column layout classifier for printed tokens.
+const TO_UCUM_ALLOWLIST: [&str; 2] = ["ownhealth-normalize/src/lib.rs", "ownhealth-ingest-pdf/src/tables.rs"];
 
 fn rust_files(dir: &Path, check: &mut impl FnMut(&Path)) {
     for entry in dir.read_dir().expect("read source directory") {
@@ -63,8 +69,36 @@ fn is_call(next: Option<&TokenTree>) -> bool {
     matches!(next, Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
 }
 
+/// True when a call's argument list is `(x, x)` with the exact same two arguments (such as
+/// `unit_of(unit, unit)`, which guesses both UCUM and display from one string instead of naming
+/// the string's origin via `read_unit`).
+fn has_duplicate_two_args(next: Option<&TokenTree>) -> bool {
+    let Some(TokenTree::Group(g)) = next else {
+        return false;
+    };
+    if g.delimiter() != Delimiter::Parenthesis {
+        return false;
+    }
+    let mut parts: Vec<String> = vec![String::new()];
+    for token in g.stream() {
+        match &token {
+            TokenTree::Punct(p) if p.as_char() == ',' => parts.push(String::new()),
+            _ => {
+                if let Some(last) = parts.last_mut() {
+                    last.push_str(&token.to_string());
+                }
+            }
+        }
+    }
+    if parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    parts.len() == 2 && !parts[0].is_empty() && parts[0] == parts[1]
+}
+
 /// What one file breaks: a retired reader called, `sent_ucum` named outside its two places, a
-/// `ValuePart` built outside core instead of read from the row's `import_ref`. With the count of
+/// `ValuePart` built outside core instead of read from the row's `import_ref`, or a low-level
+/// `to_ucum` / `parse_ucum` / `unit_of(x, x)` call outside `units.rs`. With the count of
 /// `sent_ucum` calls.
 fn breaks(relative: &str, source: &str) -> (Vec<String>, usize) {
     let mut found = Vec::new();
@@ -72,6 +106,7 @@ fn breaks(relative: &str, source: &str) -> (Vec<String>, usize) {
     let mut broken = Vec::new();
     let mut sent_calls = 0;
     let in_core = relative.starts_with("ownhealth-core/src/");
+    let in_units = relative == UNITS_HOME;
     for Ident { name, next, path_next } in &found {
         if RETIRED.contains(&name.as_str()) && is_call(next.as_ref()) {
             broken.push(format!("{relative}: calls {name}, read the unit with value_ucum"));
@@ -82,6 +117,23 @@ fn breaks(relative: &str, source: &str) -> (Vec<String>, usize) {
             }
             if is_call(next.as_ref()) {
                 sent_calls += 1;
+            }
+        }
+        if !in_units && is_call(next.as_ref()) {
+            if name == "to_ucum" && !TO_UCUM_ALLOWLIST.contains(&relative) {
+                broken.push(format!(
+                    "{relative}: calls to_ucum directly, route through units::read_unit(raw, UnitOrigin::...)"
+                ));
+            }
+            if name == "parse_ucum" {
+                broken.push(format!(
+                    "{relative}: calls parse_ucum directly, route through units::read_unit(raw, UnitOrigin::UcumCode)"
+                ));
+            }
+            if name == "unit_of" && has_duplicate_two_args(next.as_ref()) {
+                broken.push(format!(
+                    "{relative}: calls unit_of(x, x) with duplicate arguments, pass an explicit UnitOrigin to units::read_unit"
+                ));
             }
         }
         // `ValuePart::<variant>` or `ValuePart::default()`: a part not read from the row
@@ -171,4 +223,18 @@ fn comments_and_docs_naming_a_reader_are_not_calls() {
         "/// once received_ucum(x) and source_ucum(y)\n// stored_unit_code(z)\nfn f() {}",
     );
     assert_eq!((broken.len(), calls), (0, 0), "{broken:?}");
+}
+
+#[test]
+fn guessing_unit_readers_outside_units_are_caught() {
+    let (broken, _) = breaks(
+        "ownhealth-normalize/src/store.rs",
+        "fn f(u: Option<&str>) { let _ = to_ucum(u); let _ = parse_ucum(\"mg/dL\"); let _ = unit_of(u, u); }",
+    );
+    assert_eq!(broken.len(), 3, "{broken:?}");
+    let (ok, _) = breaks(
+        "ownhealth-normalize/src/store.rs",
+        "fn f(c: Option<&str>, d: Option<&str>) { let _ = unit_of(c, d); }",
+    );
+    assert!(ok.is_empty(), "{ok:?}");
 }

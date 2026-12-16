@@ -1002,7 +1002,26 @@ pub fn pick_range_by_in<'r, 'u>(
         fits.push((r, a.len()));
     }
     let best = fits.iter().map(|(_, n)| *n).max()?;
-    let top: Vec<&'r RefRange> = fits.iter().filter(|(_, n)| *n == best).map(|(r, _)| *r).collect();
+    let mut top: Vec<&'r RefRange> = fits.iter().filter(|(_, n)| *n == best).map(|(r, _)| *r).collect();
+    // Break adjacent-band boundary ties (e.g. "1-6 mo" vs "6-12 mo" at 6m15d) in favour of the
+    // band whose lower age bound equals the person's completed age count in that unit.
+    if top.len() > 1
+        && let Some(age) = age
+    {
+        let starts_at_age = |r: &&RefRange| {
+            let a = r.applies_to.as_object().unwrap_or(&empty);
+            AGE_KEYS.iter().filter(|k| k.starts_with("age_min")).any(|key| {
+                let Some(bound) = a.get(*key).and_then(exact_decimal) else {
+                    return false;
+                };
+                age.count(age_key_unit(key)) == Some(bound)
+            })
+        };
+        let lower_match: Vec<&'r RefRange> = top.iter().copied().filter(starts_at_age).collect();
+        if !lower_match.is_empty() && lower_match.len() < top.len() {
+            top = lower_match;
+        }
+    }
     let first = top[0];
     let bounds = |r: &RefRange| (r.low, r.high, r.low_inclusive, r.high_inclusive);
     let first_titre = range_titre(&first.text);
@@ -1559,11 +1578,15 @@ mod tests {
             pick_range_at(&disjoint, None, six_m_15d.as_ref()).and_then(|r| r.high),
             Some(Decimal::from(50)),
         );
-        // Shared inclusive boundary: 1-6 months vs 6-12 months -> both match 6 completed months -> tie (None).
+        // O6: shared inclusive boundary (1-6 months vs 6-12 months) at 6m15d breaks the tie in
+        // favour of the band whose minimum equals the completed count (6-12 months).
         let shared = [
             band(serde_json::json!({"age_min_months": 1, "age_max_months": 6}), 50),
             band(serde_json::json!({"age_min_months": 6, "age_max_months": 12}), 80),
         ];
-        assert_eq!(pick_range_at(&shared, None, six_m_15d.as_ref()), None);
+        assert_eq!(
+            pick_range_at(&shared, None, six_m_15d.as_ref()).and_then(|r| r.high),
+            Some(Decimal::from(80)),
+        );
     }
 }

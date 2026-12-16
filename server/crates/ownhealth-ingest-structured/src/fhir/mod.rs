@@ -1311,6 +1311,7 @@ impl Run<'_> {
             ref_applies: sent.applies.clone().filter(|a| !a.is_empty()).map(Value::Object),
             scale_conflict: sent.scale_conflict,
             unitless_bounds: sent.unitless_bounds,
+            inactive: sent.inactive,
         };
         let normalized = normalize::normalize_received_row(
             &mut *conn,

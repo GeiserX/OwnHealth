@@ -118,11 +118,8 @@ pub fn specimen_from_name(folded: &str) -> Option<&'static str> {
 re!(SUBSTANCE_FRACTION, r"mol/(?:[a-z]?)mol$");
 
 fn is_substance_fraction(ucum: &str) -> bool {
-    let mut s = ucum.trim();
-    while let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
-        s = inner.trim();
-    }
-    SUBSTANCE_FRACTION.is_match(s)
+    let stripped: String = ucum.chars().filter(|c| !matches!(c, '(' | ')' | ' ')).collect();
+    SUBSTANCE_FRACTION.is_match(&stripped)
 }
 
 /// The unit's dimension matches the LOINC property. mmol/mol is a substance fraction (SFr) only.
@@ -331,7 +328,7 @@ async fn user_aliases(
     .fetch_all(conn)
     .await?;
     let fits_unit = |unit: &str| {
-        let Some(want) = u::to_ucum(Some(unit)) else {
+        let Some(want) = u::read_unit(Some(unit), u::UnitOrigin::DisplayUcum) else {
             return false;
         };
         q.unit_ucum.is_some_and(|have| u::same_ucum_scale(have, &want))
@@ -644,6 +641,9 @@ mod tests {
         assert!(unit_fits("Titr", Some("1")));
         assert!(!unit_fits("Titr", Some("mmol/mol")));
         assert!(!unit_fits("Titr", Some("(mmol/mol)")));
+        assert!(!unit_fits("Titr", Some("mmol/(mol)")));
+        assert!(!unit_fits("Titr", Some("(mmol)/(mol)")));
+        assert!(unit_fits("SFr", Some("mmol/(mol)")));
         assert!(!unit_fits("Titr", Some("mol/mol")));
         assert!(!unit_fits("Titr", Some("mg/dL")));
     }

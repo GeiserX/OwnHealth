@@ -513,18 +513,19 @@ pub async fn export_profile_with_wearables<W: Write + Seek>(
             if table == "observation"
                 && let Some(part) = src_id.as_ref().and_then(|s| parts.get(s))
             {
+                let has_root_value = res.keys().any(|k| k.starts_with("value"));
                 let before_components = res
                     .get("component")
                     .and_then(Value::as_array)
-                    .map(Vec::len)
+                    .map(|cs| {
+                        cs.iter()
+                            .filter(|c| c.as_object().is_some_and(|o| o.keys().any(|k| k.starts_with("value"))))
+                            .count()
+                    })
                     .unwrap_or(0);
+                let before_parts = usize::from(has_root_value) + before_components;
                 crate::ips::only_shown(&mut res, std::slice::from_ref(part));
-                let after_components = res
-                    .get("component")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or(0);
-                if before_components > 1 && after_components != before_components {
+                if before_parts > 1 {
                     split_panel = true;
                 }
             }

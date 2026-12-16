@@ -45,9 +45,10 @@ pub mod units;
 
 pub use store::{
     AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
-    ValueSource, add_alias, age_at, derive_canonical_fields, has_fhir_bounds, judge, known_sex, normalize_correction,
-    normalize_pdf_row, normalize_received_row, normalize_row, range_language, read_basis, rederive, register,
-    register_sent_ranges, report_provider, resolve_stored_range, resource_language, stored_basis, value_ucum,
+    ValueSource, add_alias, age_at, basis_with_unit, carried_ucum_for, derive_canonical_fields, has_fhir_bounds, judge,
+    known_sex, normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row,
+    normalize_row, range_language, read_basis, rederive, register, register_sent_ranges, report_provider,
+    resolve_stored_range, resource_language, stored_basis, stored_value_ucum, value_ucum,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
@@ -227,6 +228,9 @@ pub struct Received {
     /// True when the exported range carried `REF_BASIS_UNITLESS_EXTENSION` (bounds were explicitly
     /// unitless beside a unit-bearing value).
     pub unitless_bounds: bool,
+    /// True when the exported range carried `REF_BASIS_INACTIVE_EXTENSION` (evidence-only range
+    /// that must stay inactive across export and reimport).
+    pub inactive: bool,
 }
 
 /// One FHIR `referenceRange` as sent, read by the FHIR importer
@@ -252,6 +256,8 @@ pub struct SentRange {
     pub scale_conflict: bool,
     /// The range carried `REF_BASIS_UNITLESS_EXTENSION`: its bounds are explicitly unitless.
     pub unitless_bounds: bool,
+    /// The range carried `REF_BASIS_INACTIVE_EXTENSION`: it is evidence-only and must not judge.
+    pub inactive: bool,
 }
 
 /// The range a FHIR row is judged and stored with, of the ranges its part of the resource sent
@@ -296,7 +302,15 @@ pub fn pick_sent_range_in(sent: &[SentRange], ctx: &JudgingContext, value_unit: 
             text_code: None,
         })
         .collect();
-    let index = |band: &RefRange| bands.iter().position(|b| std::ptr::eq(b, band));
+    let base = bands.as_ptr() as usize;
+    let stride = std::mem::size_of::<RefRange>();
+    let index = |band: &RefRange| {
+        let ptr = std::ptr::from_ref(band) as usize;
+        ptr.checked_sub(base)
+            .filter(|off| stride > 0 && off % stride == 0)
+            .map(|off| off / stride)
+            .filter(|&i| i < bands.len())
+    };
     let eff_unit = |band: &RefRange| {
         index(band).and_then(|i| {
             let c = candidates[i];
@@ -307,9 +321,15 @@ pub fn pick_sent_range_in(sent: &[SentRange], ctx: &JudgingContext, value_unit: 
             }
         })
     };
+    let is_inactive = |band: &RefRange| {
+        index(band).is_some_and(|i| {
+            let c = candidates[i];
+            c.inactive || (c.scale_conflict && c.unit.is_none())
+        })
+    };
     // placed by the age at the precision each range gives its ages in (years, months or days)
     text::pick_range_by_in(&bands, ctx.sex(), ctx.age_at_precision(), lang, eff_unit, |a, b| {
-        units::same_scale(eff_unit(a), eff_unit(b))
+        is_inactive(a) == is_inactive(b) && units::same_scale(eff_unit(a), eff_unit(b))
     })
     .and_then(index)
     .map_or_else(SentRange::default, |i| candidates[i].clone())
@@ -1214,6 +1234,7 @@ mod tests {
             lang: "en".into(),
             inactive: false,
             keep_identity: false,
+            carried_ucum: None,
         };
         let (low, high) = (Some(Decimal::from(70)), Some(Decimal::from(100)));
         let mg = basis(Some("mg/dL"));
@@ -1264,5 +1285,23 @@ mod tests {
             pick_sent_range_in(&es_pair, &ctx, Some("/uL"), "es"),
             SentRange::default()
         );
+
+        // 4944597985: an inactive mixed-scale range and an active text-only range with the same
+        // text disagree in both orders (different judgment eligibility).
+        let active_text = text_range("70 - 100");
+        let inactive_conflict = SentRange {
+            scale_conflict: true,
+            ..active_text.clone()
+        };
+        for pair in [
+            [active_text.clone(), inactive_conflict.clone()],
+            [inactive_conflict, active_text],
+        ] {
+            assert_eq!(
+                pick_sent_range_in(&pair, &ctx, Some("mg/dL"), "en"),
+                SentRange::default(),
+                "ranges with different judgment eligibility must disagree regardless of order"
+            );
+        }
     }
 }

@@ -446,19 +446,28 @@ impl<'a> Judged<'a> {
             },
         );
         // Write `REF_BASIS_UNITLESS_EXTENSION` only when the value actually carries a real unit
-        // (skip bare UCUM annotation codes like `{INR}` and `[pH]` when `printed_unit` is absent,
-        // so unitless analytes survive an export->import round trip and keep judging).
+        // (skip dimensionless UCUM codes like `1`, `{INR}`, and `[pH]` when `printed_unit` is
+        // absent, so unitless analytes survive an export->import round trip and keep judging).
+        let is_dimensionless_code =
+            |u: &str| u.is_empty() || u == "1" || u == "[pH]" || (u.starts_with('{') && u.ends_with('}'));
         let has_real_unit = self.printed_unit.is_some_and(|u| !u.is_empty())
-            || self
-                .unit_ucum
-                .is_some_and(|u| !u.is_empty() && !(u.starts_with('{') && u.ends_with('}')) && u != "[pH]");
-        let unitless_ext = if self.basis.is_some_and(|b| b.unit.is_none())
+            || self.unit_ucum.is_some_and(|u| !is_dimensionless_code(u));
+        let mut extensions = Vec::new();
+        if self.basis.is_some_and(|b| b.unit.is_none())
             && (self.ref_low.is_some() || self.ref_high.is_some())
             && has_real_unit
         {
-            json!([{"url": local::REF_BASIS_UNITLESS_EXTENSION, "valueBoolean": true}])
-        } else {
+            extensions.push(json!({"url": local::REF_BASIS_UNITLESS_EXTENSION, "valueBoolean": true}));
+        }
+        if self.basis.is_some_and(|b| b.inactive)
+            && (self.printed_ref_range.is_some() || self.ref_low.is_some() || self.ref_high.is_some())
+        {
+            extensions.push(json!({"url": local::REF_BASIS_INACTIVE_EXTENSION, "valueBoolean": true}));
+        }
+        let range_extensions = if extensions.is_empty() {
             Value::Null
+        } else {
+            Value::Array(extensions)
         };
         let reference = drop_none(vec![
             ("low", endpoint(self.ref_low)),
@@ -466,7 +475,7 @@ impl<'a> Judged<'a> {
             ("appliesTo", applies_to),
             ("age", age),
             ("text", s(self.printed_ref_range)),
-            ("extension", unitless_ext),
+            ("extension", range_extensions),
         ]);
         if reference.as_object().is_none_or(Map::is_empty) {
             Value::Null
@@ -546,8 +555,12 @@ impl<'a> Judged<'a> {
                     put(part, "interpretation", self.interpretation());
                     put(part, "referenceRange", self.reference_range());
                     if let Some(Value::Object(q)) = part.get_mut("valueQuantity") {
+                        let qty_display = q
+                            .get("unit")
+                            .and_then(Value::as_str)
+                            .or_else(|| q.get("code").and_then(Value::as_str));
                         let keep_non_ucum = self.unit_ucum.is_none_or(str::is_empty)
-                            && q.get("unit").and_then(Value::as_str) == self.printed_unit
+                            && qty_display == self.printed_unit
                             && q.get("system")
                                 .and_then(Value::as_str)
                                 .is_some_and(|sys| !sys.is_empty() && sys != UCUM);
@@ -1417,9 +1430,9 @@ mod tests {
         assert_eq!(applied["valueQuantity"]["system"], json!("http://example.org/units"));
         assert_eq!(applied["valueQuantity"]["code"], json!("CU"));
 
-        // M4: unitless analytes ({INR}, [pH]) with no printed_unit must NOT emit
-        // REF_BASIS_UNITLESS_EXTENSION, so export->import round-trips keep judging.
-        for code in ["{INR}", "[pH]"] {
+        // M4 + O7: unitless/dimensionless analytes ({INR}, [pH], 1) with no printed_unit must NOT
+        // emit REF_BASIS_UNITLESS_EXTENSION, so export->import round-trips keep judging.
+        for code in ["{INR}", "[pH]", "1"] {
             let mut unitless = obs.clone();
             unitless.printed_unit = None;
             unitless.unit_ucum = Some(code.into());
@@ -1429,6 +1442,50 @@ mod tests {
                 "{code} must not emit REF_BASIS_UNITLESS_EXTENSION: {rr}"
             );
         }
+
+        // 4944597905: inactive basis emits REF_BASIS_INACTIVE_EXTENSION so reimport keeps it inactive.
+        let mut inactive_obs = obs.clone();
+        inactive_obs.ref_low = None;
+        inactive_obs.ref_high = None;
+        inactive_obs.printed_ref_range = Some("70 - 110".into());
+        inactive_obs.ref_basis = Some(RefBasis {
+            source: crate::observations::BoundsSource::Printed,
+            unit: Some("mg/dL".into()),
+            lang: "en".into(),
+            inactive: true,
+            keep_identity: false,
+            carried_ucum: None,
+        });
+        let rr_inactive = Judged::of_new(&inactive_obs, timing).reference_range();
+        assert_eq!(
+            rr_inactive[0]["extension"][0]["url"],
+            json!(local::REF_BASIS_INACTIVE_EXTENSION)
+        );
+        assert_eq!(rr_inactive[0]["extension"][0]["valueBoolean"], json!(true));
+
+        // fhir.rs:550 minor: non-UCUM valueQuantity with `code` only (no `unit`) keeps system/code.
+        let mut code_only_obs = obs.clone();
+        code_only_obs.printed_unit = Some("CU".into());
+        code_only_obs.unit_ucum = None;
+        let sent_code_only: Map<String, Value> = serde_json::from_value(json!({
+            "resourceType": "Observation",
+            "status": "final",
+            "effectiveDateTime": "2026-09-14T08:00:00+00:00",
+            "valueQuantity": {
+                "value": 92,
+                "system": "http://example.org/units",
+                "code": "CU"
+            }
+        }))
+        .expect("sent_code_only");
+        let applied_code_only = Judged::of_new(&code_only_obs, timing)
+            .from_part(ValuePart::Resource)
+            .apply(sent_code_only);
+        assert_eq!(
+            applied_code_only["valueQuantity"]["system"],
+            json!("http://example.org/units")
+        );
+        assert_eq!(applied_code_only["valueQuantity"]["code"], json!("CU"));
 
         // 4936134450: value-only edit (Rebuilt.value=true, Rebuilt.unit=false) preserves non-UCUM
         // valueQuantity system/code; unit edit (Rebuilt.unit=true) replaces them.

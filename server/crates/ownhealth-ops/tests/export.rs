@@ -466,6 +466,7 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
         ],
     });
     let mut srcs = Vec::new();
+    let mut committed_ids = Vec::new();
     for (n, (loinc, value, judged)) in [("2345-7", "120", "H"), ("2339-0", "80", "N")].into_iter().enumerate() {
         let mut row = obs(pid, value, "2026-11-06")?;
         row.loinc = Some(loinc.into());
@@ -488,6 +489,7 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
             .await?;
         assert_eq!(sent, panel, "source_fhir is not the panel as sent");
         srcs.push(committed.src_id);
+        committed_ids.push(committed.id.to_string());
     }
 
     let mut out = Cursor::new(Vec::new());
@@ -509,7 +511,12 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
             matches.len()
         );
         let resource = matches[0];
-        ids.insert(resource["id"].as_str().expect("id").to_string());
+        let exported_id = resource["id"].as_str().expect("id");
+        assert_eq!(
+            exported_id, committed_ids[n],
+            "split panel component {n} must export with its own observation UUID"
+        );
+        ids.insert(exported_id.to_string());
         let components = resource["component"].as_array().expect("the row's component");
         assert_eq!(
             components.len(),
@@ -534,6 +541,66 @@ async fn a_panel_row_exports_only_its_own_component() -> R {
         judged.values().map(Value::to_string).collect::<Vec<_>>(),
         ["\"N\"", "\"H\""]
     );
+    Ok(())
+}
+
+/// 4944598058: a FHIR Observation carrying both a root value and one valued component exports
+/// each split row with its own distinct observation UUID id.
+#[tokio::test]
+async fn root_and_single_component_export_with_distinct_ids() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (root+comp export)").await?;
+    let pid = family.profile("alex");
+
+    let qty = |v: f64| json!({"value": v, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"});
+    let panel = json!({
+        "resourceType": "Observation",
+        "id": "root-plus-one-comp",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "effectiveDateTime": "2026-11-06T08:00:00+00:00",
+        "valueQuantity": qty(120.0),
+        "component": [{
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]},
+            "valueQuantity": qty(80.0),
+        }],
+    });
+    let mut expected = Vec::new();
+    for (import_ref, loinc, value) in [
+        ("bundle/Observation/root-plus-one-comp", "2345-7", "120"),
+        ("bundle/Observation/root-plus-one-comp#component0", "2339-0", "80"),
+    ] {
+        let mut row = obs(pid, value, "2026-11-06")?;
+        row.loinc = Some(loinc.into());
+        row.fhir = Some(ownhealth_core::fhir::Received::new(panel.clone()));
+        let src = SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some(import_ref.into()),
+            ..SrcIn::new("fhir_import")
+        };
+        let committed = commit_observation(&mut c, &row, &SrcRef::New(src), CommitOptions::new("auto")).await?;
+        expected.push((committed.src_id, committed.id.to_string()));
+    }
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    assert_eq!(exported.len(), 2, "expected 2 exported observations: {exported:?}");
+    for (src_id, obs_id) in &expected {
+        let source = format!("urn:ownhealth:src:{src_id}");
+        let res = exported
+            .iter()
+            .find(|r| r["meta"]["source"] == source.as_str())
+            .expect("exported row");
+        assert_eq!(
+            res["id"].as_str(),
+            Some(obs_id.as_str()),
+            "root+component split row must export with its own observation UUID: {res}"
+        );
+    }
     Ok(())
 }
 

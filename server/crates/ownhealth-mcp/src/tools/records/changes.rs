@@ -14,7 +14,7 @@ use ownhealth_core::records::{
 use ownhealth_core::review::{ChangeCheck, ChangeDraft, McpChange, ReplacedNote};
 use ownhealth_ingest_structured::manual;
 use ownhealth_normalize::{
-    DerivedIdentity, RowIn, SMOKING, SMOKING_LOINC, apply_derived_identity, normalize_correction, normalize_row,
+    DerivedIdentity, RowIn, SMOKING, SMOKING_LOINC, apply_derived_identity, normalize_correction_edited, normalize_row,
     parse_value, report_provider,
 };
 use serde_json::{Map, Value, json};
@@ -841,8 +841,14 @@ async fn observation_input(
             && old.printed_unit.as_deref() == unit
             && old.loinc.as_deref() == loinc
             && requested_code.is_none_or(|code| Some(code) == old_code);
-        let normalized =
-            normalize_correction(conn, &inputs, old, if keep_fields { None } else { corrected_value }).await?;
+        let normalized = normalize_correction_edited(
+            conn,
+            &inputs,
+            old,
+            if keep_fields { None } else { corrected_value },
+            edited("loinc"),
+        )
+        .await?;
         checks = range_change_checks(&normalized.checks);
         let judged = normalized.observation;
         let identity = DerivedIdentity::from_observation(&judged);

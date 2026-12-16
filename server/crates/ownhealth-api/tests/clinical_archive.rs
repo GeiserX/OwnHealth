@@ -1654,21 +1654,27 @@ async fn editing_a_pdf_analyte_clears_both_bounds_and_preserves_the_printed_rang
         )
         .await?;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    let (http_id, http_alias, http_loinc, http_cleared, http_interp): (
+    type ArchiveObsRow = (
         Uuid,
         String,
         Option<String>,
+        Option<rust_decimal::Decimal>,
+        Option<Uuid>,
         bool,
         Option<String>,
-    ) = sqlx::query_as(
-        "select id, alias_group, loinc, ref_low is null and ref_high is null, interpretation
-         from observation where document_id is not null and superseded_at is null",
-    )
-    .fetch_one(&app.rt.pool)
-    .await?;
+    );
+    let (http_id, http_alias, http_loinc, http_val, http_doc, http_cleared, http_interp): ArchiveObsRow =
+        sqlx::query_as(
+            "select id, alias_group, loinc, value_num, document_id, ref_low is null and ref_high is null, interpretation
+             from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
     assert_ne!(http_id, id);
     assert_eq!(http_alias, "ldl_c", "HTTP value fix must keep alias_group=ldl_c");
     assert_eq!(http_loinc, None, "HTTP value fix must keep cleared loinc");
+    assert_eq!(http_val, Some(rust_decimal::Decimal::from(95)));
+    assert!(http_doc.is_some());
     assert!(http_cleared, "HTTP value fix must keep cleared bounds");
     assert_eq!(http_interp, None, "HTTP value fix must keep inactive range");
 
@@ -1757,23 +1763,62 @@ async fn editing_a_pdf_analyte_clears_both_bounds_and_preserves_the_printed_rang
         .post("alex", &format!("/review/{proposal}/accept"), Some(json!({})))
         .await?;
     assert_eq!(s, StatusCode::OK, "{out}");
-    let (mcp_id, mcp_alias, mcp_loinc, mcp_cleared, mcp_interp): (Uuid, String, Option<String>, bool, Option<String>) =
-        sqlx::query_as(
-            "select id, alias_group, loinc, ref_low is null and ref_high is null, interpretation
+    let (mcp_id, mcp_alias, mcp_loinc, mcp_val, mcp_doc, mcp_cleared, mcp_interp): ArchiveObsRow = sqlx::query_as(
+        "select id, alias_group, loinc, value_num, document_id, ref_low is null and ref_high is null, interpretation
          from observation where document_id is not null and superseded_at is null",
-        )
-        .fetch_one(&app.rt.pool)
-        .await?;
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
     assert_ne!(mcp_id, http_id);
     assert_eq!(mcp_alias, "ldl_c", "MCP value fix must keep alias_group=ldl_c");
     assert_eq!(mcp_loinc, None, "MCP value fix must keep cleared loinc");
+    assert_eq!(mcp_val, Some(rust_decimal::Decimal::from(96)));
+    assert_eq!(mcp_doc, http_doc);
     assert!(mcp_cleared, "MCP value fix must keep cleared bounds");
     assert_eq!(mcp_interp, None, "MCP value fix must keep inactive range");
+
+    // O1 / CR 4944597997: renaming the ldl_c row with its retained inactive glucose range must
+    // keep the range inactive (never re-activate an evidence-only range on an identity change).
+    let (rename_status, rename_body) = app
+        .post(
+            "alex",
+            "/profiles/alex/observations",
+            Some(json!({
+                "name": "Glucose",
+                "value": "200",
+                "unit": "mg/dL",
+                "effective_at": "2026-09-14T00:00:00Z",
+                "corrects": mcp_id,
+                "reason": "rename back to Glucose"
+            })),
+        )
+        .await?;
+    assert_eq!(rename_status, StatusCode::CREATED, "{rename_body}");
+    let (renamed_cleared, renamed_interp, renamed_basis): (
+        bool,
+        Option<String>,
+        Option<sqlx::types::Json<ownhealth_core::observations::RefBasis>>,
+    ) = sqlx::query_as(
+        "select ref_low is null and ref_high is null, interpretation, ref_basis
+         from observation where document_id is not null and superseded_at is null",
+    )
+    .fetch_one(&app.rt.pool)
+    .await?;
+    assert!(renamed_cleared, "rename must keep cleared bounds");
+    assert_eq!(
+        renamed_interp, None,
+        "rename must not re-activate inactive glucose range"
+    );
+    assert!(
+        renamed_basis.as_ref().is_some_and(|b| b.inactive),
+        "rename must keep ref_basis.inactive = true"
+    );
+
     let mut conn = app.rt.pool.acquire().await?;
     assert_eq!(
         ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?,
         0,
-        "rederive must be a fixpoint after HTTP and MCP value fixes"
+        "rederive must be a fixpoint after HTTP, MCP, and rename fixes"
     );
     Ok(())
 }

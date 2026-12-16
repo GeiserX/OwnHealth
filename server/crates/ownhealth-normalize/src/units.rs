@@ -520,6 +520,9 @@ pub enum UnitOrigin {
     /// Printed or typed display text from a report or form: display synonyms first (`to_ucum`),
     /// falling back to the trimmed text when unreadable.
     Display,
+    /// Printed or typed display text from a report or form: display synonyms first (`to_ucum`),
+    /// returning `None` when the result is not valid UCUM.
+    DisplayUcum,
     /// A received FHIR UCUM code, reviewer-entered `unit_ucum`, or stored received basis unit:
     /// valid UCUM syntax first (`parse_ucum`), falling back to `to_ucum` only if it yields valid
     /// UCUM.
@@ -527,7 +530,7 @@ pub enum UnitOrigin {
 }
 
 /// Turn a unit string into its canonical unit for `origin`, or `None` when blank/placeholder (or
-/// unreadable as UCUM for [`UnitOrigin::UcumCode`]).
+/// unreadable as UCUM for [`UnitOrigin::UcumCode`] / [`UnitOrigin::DisplayUcum`]).
 pub fn read_unit(raw: Option<&str>, origin: UnitOrigin) -> Option<String> {
     let s = raw?.trim();
     if is_absent_unit(Some(s)) {
@@ -541,6 +544,7 @@ pub fn read_unit(raw: Option<&str>, origin: UnitOrigin) -> Option<String> {
                 to_ucum(Some(s)).filter(|c| parse_ucum(c).is_ok())
             }
         }
+        UnitOrigin::DisplayUcum => to_ucum(Some(s)).filter(|c| parse_ucum(c).is_ok()),
         UnitOrigin::Display => Some(to_ucum(Some(s)).unwrap_or_else(|| s.to_string())),
     }
 }
