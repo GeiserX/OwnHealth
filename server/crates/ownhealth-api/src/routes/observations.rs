@@ -204,15 +204,22 @@ fn shown(r: &Observation, units: &str) -> ApiResult<(Option<f64>, Option<String>
 
 /// Lane E's status word for this marker as of the point's day: the UI colours points with it and
 /// never computes one itself.
-/// The status of chart point `r` as of itself: the engine sees the readings up to and including it.
-async fn status(conn: &mut PgConnection, profile_id: Uuid, r: &Observation, day: NaiveDate) -> ApiResult<Value> {
+/// The status of chart point `r` as of itself: the engine sees only readings in `categories`
+/// (the categories the caller may read) up to and including `r`.
+async fn status(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    r: &Observation,
+    day: NaiveDate,
+    categories: &[&str],
+) -> ApiResult<Value> {
     let through = ownhealth_rules::engine::Cutoff {
         effective_at: r.effective_at,
         recorded_at: r.recorded_at,
         id: r.id,
     };
     Ok(json!(
-        ownhealth_rules::status_word_through(conn, profile_id, &r.alias_group, day, through).await?
+        ownhealth_rules::status_word_through(conn, profile_id, &r.alias_group, day, through, Some(categories)).await?
     ))
 }
 
@@ -1074,11 +1081,12 @@ async fn trend(
         }
         let unassessed =
             ownhealth_rules::is_point_unassessed(has_prior_exact, has_ref_bounds, has_flag, r.value_cmp.is_some());
-        // each point's status is judged as of the point itself, never with a later reading of its day
+        // each point's status is judged as of the point itself, never with a later reading of its
+        // day and never using observations from categories the caller cannot read
         let point_status = if unassessed {
             Value::Null
         } else {
-            status(&mut tx, profile_id, r, day).await?
+            status(&mut tx, profile_id, r, day, &cats).await?
         };
         let lab = r.document_id.and_then(|d| labs.get(&d)).and_then(DocIssuer::raw);
         let key = method_key(r.method.as_deref(), r.loinc.as_deref(), lab);

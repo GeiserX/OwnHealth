@@ -116,9 +116,14 @@ pub fn specimen_from_name(folded: &str) -> Option<&'static str> {
 }
 
 re!(SUBSTANCE_FRACTION, r"mol/(?:[a-z]?)mol$");
+re!(UCUM_ANNOTATION, r"\{[^}]*\}");
 
 fn is_substance_fraction(ucum: &str) -> bool {
-    let stripped: String = ucum.chars().filter(|c| !matches!(c, '(' | ')' | ' ')).collect();
+    let without_annotations = UCUM_ANNOTATION.replace_all(ucum, "");
+    let stripped: String = without_annotations
+        .chars()
+        .filter(|c| !matches!(c, '(' | ')' | ' '))
+        .collect();
     SUBSTANCE_FRACTION.is_match(&stripped)
 }
 

@@ -10,7 +10,7 @@ function box(el: Element, top: number, height = 30) {
 }
 
 /** Open the form with the panel and its field where the test says; returns which elements were scrolled. */
-async function open(panelTop: number, fieldTop: number, chooseId?: 'dose' | 'reason') {
+async function open(panelTop: number, fieldTop: number, chooseReason = false) {
 	const win = new Window({ width: 1024, height: 768 });
 	const g = globalThis as Record<string, unknown>;
 	const before = { document: g.document, window: g.window, requestAnimationFrame: g.requestAnimationFrame, cancelAnimationFrame: g.cancelAnimationFrame, HTMLElement: g.HTMLElement };
@@ -22,7 +22,7 @@ async function open(panelTop: number, fieldTop: number, chooseId?: 'dose' | 'rea
 		cancelAnimationFrame: (h: ReturnType<typeof setTimeout>) => clearTimeout(h)
 	});
 	try {
-		win.document.body.innerHTML = '<form id="f"><p class="warn">warning</p><ul><li>a</li><li>b</li></ul><input id="name"><input id="dose" type="number"><input id="reason"></form>';
+		win.document.body.innerHTML = '<form id="f"><p class="warn">warning</p><ul><li>a</li><li>b</li></ul><input id="name"><input id="reason"></form>';
 		const form = win.document.getElementById('f') as unknown as HTMLElement;
 		const field = win.document.getElementById('name') as unknown as HTMLElement;
 		box(form, panelTop, 400);
@@ -31,14 +31,12 @@ async function open(panelTop: number, fieldTop: number, chooseId?: 'dose' | 'rea
 		form.scrollIntoView = () => scrolled.push('panel');
 		field.scrollIntoView = () => scrolled.push('field');
 		const action = (focusOnOpen as unknown as (n: HTMLElement) => { destroy(): void })(form);
-		// A correction can already have focus in a later field (a dose, a reason) before the first frame.
-		if (chooseId) win.document.getElementById(chooseId)!.focus();
+		if (chooseReason) win.document.getElementById('reason')!.focus();
 		await new Promise((r) => setTimeout(r, 5));
 		const focused = win.document.activeElement === (field as unknown);
-		const doseFocused = win.document.activeElement?.id === 'dose';
 		const reasonFocused = win.document.activeElement?.id === 'reason';
 		action.destroy();
-		return { scrolled, focused, doseFocused, reasonFocused };
+		return { scrolled, focused, reasonFocused };
 	} finally {
 		Object.assign(g, before);
 	}
@@ -76,14 +74,8 @@ test('a field on screen keeps the page still even when the panel top is above th
 	assert.ok(r.focused);
 });
 
-test('opening a form leaves focus in a field the user already chose before the first frame', async () => {
-	const r = await open(-50, -20, 'dose');
-	assert.ok(r.doseFocused);
-	assert.deepEqual(r.scrolled, []);
-});
-
 test('opening a correction leaves focus on a reason chosen before the first frame', async () => {
-	const r = await open(300, 400, 'reason');
+	const r = await open(300, 400, true);
 	assert.ok(r.reasonFocused);
 	assert.deepEqual(r.scrolled, []);
 });

@@ -17,10 +17,11 @@ const SENT_HOME: &str = "ownhealth-core/src/fhir.rs";
 const SENT_READER: &str = "ownhealth-normalize/src/store.rs";
 /// Where low-level unit parsing lives; callers outside use `units::read_unit` or `units::unit_of`.
 const UNITS_HOME: &str = "ownhealth-normalize/src/units.rs";
+/// Public `to_ucum` facade home: only the single `fn to_ucum` definition is allowed here.
+const TO_UCUM_FACADE_HOME: &str = "ownhealth-normalize/src/lib.rs";
 /// Display-only `to_ucum` callers outside `units.rs`:
-/// - `ownhealth-normalize/src/lib.rs`: public `to_ucum` facade and `parse_value` display-unit wrapper.
 /// - `ownhealth-ingest-pdf/src/tables.rs`: PDF table-column layout classifier for printed tokens.
-const TO_UCUM_ALLOWLIST: [&str; 2] = ["ownhealth-normalize/src/lib.rs", "ownhealth-ingest-pdf/src/tables.rs"];
+const TO_UCUM_ALLOWLIST: [&str; 1] = ["ownhealth-ingest-pdf/src/tables.rs"];
 
 fn rust_files(dir: &Path, check: &mut impl FnMut(&Path)) {
     for entry in dir.read_dir().expect("read source directory") {
@@ -34,8 +35,9 @@ fn rust_files(dir: &Path, check: &mut impl FnMut(&Path)) {
     }
 }
 
-/// An identifier, the token after it, and the identifier its path names next (`a::b`: `b`).
+/// An identifier, the identifier before it, the token after it, and the identifier its path names next (`a::b`: `b`).
 struct Ident {
+    prev: Option<String>,
     name: String,
     next: Option<TokenTree>,
     path_next: Option<String>,
@@ -48,12 +50,17 @@ fn idents(stream: TokenStream, out: &mut Vec<Ident>) {
     for (i, token) in tokens.iter().enumerate() {
         match token {
             TokenTree::Ident(id) => {
+                let prev = match i.checked_sub(1).and_then(|j| tokens.get(j)) {
+                    Some(TokenTree::Ident(p)) => Some(p.to_string()),
+                    _ => None,
+                };
                 let colon = |j: usize| matches!(tokens.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ':');
                 let path_next = match tokens.get(i + 3) {
                     Some(TokenTree::Ident(n)) if colon(i + 1) && colon(i + 2) => Some(n.to_string()),
                     _ => None,
                 };
                 out.push(Ident {
+                    prev,
                     name: id.to_string(),
                     next: tokens.get(i + 1).cloned(),
                     path_next,
@@ -107,7 +114,14 @@ fn breaks(relative: &str, source: &str) -> (Vec<String>, usize) {
     let mut sent_calls = 0;
     let in_core = relative.starts_with("ownhealth-core/src/");
     let in_units = relative == UNITS_HOME;
-    for Ident { name, next, path_next } in &found {
+    let mut facade_to_ucum_defs = 0usize;
+    for Ident {
+        prev,
+        name,
+        next,
+        path_next,
+    } in &found
+    {
         if RETIRED.contains(&name.as_str()) && is_call(next.as_ref()) {
             broken.push(format!("{relative}: calls {name}, read the unit with value_ucum"));
         }
@@ -119,18 +133,24 @@ fn breaks(relative: &str, source: &str) -> (Vec<String>, usize) {
                 sent_calls += 1;
             }
         }
-        if !in_units && is_call(next.as_ref()) {
-            if name == "to_ucum" && !TO_UCUM_ALLOWLIST.contains(&relative) {
-                broken.push(format!(
-                    "{relative}: calls to_ucum directly, route through units::read_unit(raw, UnitOrigin::...)"
-                ));
+        if !in_units {
+            if name == "to_ucum" {
+                let is_facade_def =
+                    relative == TO_UCUM_FACADE_HOME && prev.as_deref() == Some("fn") && facade_to_ucum_defs == 0;
+                if is_facade_def {
+                    facade_to_ucum_defs += 1;
+                } else if !TO_UCUM_ALLOWLIST.contains(&relative) {
+                    broken.push(format!(
+                        "{relative}: names to_ucum directly, route through units::read_unit(raw, UnitOrigin::...) or UnitInput"
+                    ));
+                }
             }
             if name == "parse_ucum" {
                 broken.push(format!(
-                    "{relative}: calls parse_ucum directly, route through units::read_unit(raw, UnitOrigin::UcumCode)"
+                    "{relative}: names parse_ucum directly, route through units::read_unit(raw, UnitOrigin::UcumCode)"
                 ));
             }
-            if name == "unit_of" && has_duplicate_two_args(next.as_ref()) {
+            if is_call(next.as_ref()) && name == "unit_of" && has_duplicate_two_args(next.as_ref()) {
                 broken.push(format!(
                     "{relative}: calls unit_of(x, x) with duplicate arguments, pass an explicit UnitOrigin to units::read_unit"
                 ));
@@ -232,6 +252,16 @@ fn guessing_unit_readers_outside_units_are_caught() {
         "fn f(u: Option<&str>) { let _ = to_ucum(u); let _ = parse_ucum(\"mg/dL\"); let _ = unit_of(u, u); }",
     );
     assert_eq!(broken.len(), 3, "{broken:?}");
+    let (fn_ptr, _) = breaks(
+        "ownhealth-api/src/routes/archive.rs",
+        "fn f(u: Option<&str>) { let _ = u.and_then(ownhealth_normalize::to_ucum); }",
+    );
+    assert_eq!(fn_ptr.len(), 1, "{fn_ptr:?}");
+    let (lib_extra, _) = breaks(
+        "ownhealth-normalize/src/lib.rs",
+        "pub fn to_ucum(s: &str) -> Option<String> { None } fn g(u: Option<&str>) { let _ = u.and_then(to_ucum); }",
+    );
+    assert_eq!(lib_extra.len(), 1, "{lib_extra:?}");
     let (ok, _) = breaks(
         "ownhealth-normalize/src/store.rs",
         "fn f(c: Option<&str>, d: Option<&str>) { let _ = unit_of(c, d); }",

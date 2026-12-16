@@ -337,8 +337,14 @@ pub async fn prepare_manual_observation(
         _ => None,
     };
     let carried_ucum = normalize::carried_ucum_for(source_ucum.as_deref(), unit);
+    let unit_input = match input.previous {
+        Some(prev) if prev.printed_unit.as_deref() == unit => {
+            normalize::UnitInput::unchanged(source_ucum.as_deref(), prev.unit_ucum.as_deref(), unit)
+        }
+        _ => unit.map(normalize::UnitInput::Display),
+    };
     let identity_changed = input.previous.is_some_and(|prev| {
-        normalize::tables::fold(&prev.printed_name).trim() != normalize::tables::fold(input.name).trim()
+        !ownhealth_core::observations::same_printed_name(&prev.printed_name, input.name)
             || input.loinc.map(str::trim).is_some_and(|l| {
                 let next = (!l.is_empty()).then_some(l);
                 next != prev.loinc.as_deref()
@@ -346,8 +352,7 @@ pub async fn prepare_manual_observation(
     });
     let keep_prev_identity = prev_with_basis.as_ref().is_some_and(|(_, b)| b.keep_identity) && !identity_changed;
     let (basis, resolved, printed_range) = if let Some(text) = typed_range {
-        let value_unit = normalize::units::unit_of(source_ucum.as_deref(), unit);
-        let mut basis = normalize::basis_with_unit(normalize::BoundsSource::Typed, value_unit, &lang);
+        let mut basis = normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang);
         if keep_prev_identity {
             basis.keep_identity = true;
         }
@@ -366,7 +371,7 @@ pub async fn prepare_manual_observation(
         (basis, Some(resolved), prev.printed_ref_range.clone())
     } else {
         (
-            normalize::read_basis(normalize::BoundsSource::Typed, unit, &lang),
+            normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang),
             None,
             None,
         )
@@ -379,7 +384,7 @@ pub async fn prepare_manual_observation(
         Some(&mut *conn),
         &normalize::DeriveIn {
             printed_name: input.name.trim(),
-            printed_unit: source_ucum.as_deref().or(unit),
+            unit: unit_input,
             value: value_num,
             comparator: value_cmp,
             text_code,

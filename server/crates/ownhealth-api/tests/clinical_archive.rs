@@ -1607,12 +1607,14 @@ async fn accept_archive_pdf_refuses_non_archive_review_item() -> R {
 async fn editing_a_pdf_analyte_clears_both_bounds_and_preserves_the_printed_range() -> R {
     let app = app().await?;
     edit_conflicting_glucose(&app, json!({"alias_group":"ldl_c"})).await?;
-    let (id, alias, printed, cleared, interp): (Uuid, String, String, bool, Option<String>) = sqlx::query_as(
-        "select id, alias_group, printed_ref_range, ref_low is null and ref_high is null, interpretation
-         from observation where document_id is not null and superseded_at is null",
-    )
-    .fetch_one(&app.rt.pool)
-    .await?;
+    let (id, orig_doc, alias, printed, cleared, interp): (Uuid, Option<Uuid>, String, String, bool, Option<String>) =
+        sqlx::query_as(
+            "select id, document_id, alias_group, printed_ref_range, ref_low is null and ref_high is null, interpretation
+             from observation where document_id is not null and superseded_at is null",
+        )
+        .fetch_one(&app.rt.pool)
+        .await?;
+    assert!(orig_doc.is_some());
     assert_eq!(alias, "ldl_c");
     assert_eq!(printed, "70 - 110");
     assert!(cleared);
@@ -1674,7 +1676,7 @@ async fn editing_a_pdf_analyte_clears_both_bounds_and_preserves_the_printed_rang
     assert_eq!(http_alias, "ldl_c", "HTTP value fix must keep alias_group=ldl_c");
     assert_eq!(http_loinc, None, "HTTP value fix must keep cleared loinc");
     assert_eq!(http_val, Some(rust_decimal::Decimal::from(95)));
-    assert!(http_doc.is_some());
+    assert_eq!(http_doc, orig_doc, "HTTP value fix must stay on the original document");
     assert!(http_cleared, "HTTP value fix must keep cleared bounds");
     assert_eq!(http_interp, None, "HTTP value fix must keep inactive range");
 

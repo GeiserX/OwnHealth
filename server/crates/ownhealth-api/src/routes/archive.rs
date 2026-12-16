@@ -194,11 +194,10 @@ async fn sidecar(conn: &mut PgConnection, rt: &Runtime, doc: &Doc, perm: &Permis
         // The unit the normalizer reads from the printed one, as a PDF row's derivation does: through
         // the LOINC code it picks for the group, so CA 125's printed U/mL reads as [arb'U]/mL there too.
         use ownhealth_normalize::resolve;
-        let printed = lab
-            .unit
-            .as_deref()
-            .filter(|unit| !unit.is_empty())
-            .and_then(ownhealth_normalize::to_ucum);
+        let printed = ownhealth_normalize::units::read_unit(
+            lab.unit.as_deref().filter(|unit| !unit.is_empty()),
+            ownhealth_normalize::units::UnitOrigin::DisplayUcum,
+        );
         let specimen = resolve::specimen_code(lab.specimen.as_deref())
             .or_else(|| resolve::specimen_from_name(&ownhealth_normalize::tables::fold(&lab.name)).map(String::from));
         let methods = resolve::group_methods(&lab.alias_group);

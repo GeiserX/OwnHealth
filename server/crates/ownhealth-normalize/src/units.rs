@@ -549,6 +549,87 @@ pub fn read_unit(raw: Option<&str>, origin: UnitOrigin) -> Option<String> {
     }
 }
 
+/// A unit string paired with its provenance: authoritative UCUM code vs printed/typed display text.
+/// Passed end-to-end through derivation (`DeriveIn`) and range-basis construction (`read_basis`)
+/// so an authoritative UCUM code (such as `m/uL`) is never re-parsed through display synonyms
+/// (`10*6/uL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitInput<'a> {
+    /// Authoritative UCUM code (received FHIR code, reviewer `unit_ucum`, stored `unit_ucum`).
+    Ucum(&'a str),
+    /// Printed or typed display text from a report or form.
+    Display(&'a str),
+}
+
+impl<'a> UnitInput<'a> {
+    /// Build a [`UnitInput`] from an optional authoritative UCUM code and an optional display unit.
+    /// Uses [`UnitInput::Ucum`] when `ucum` parses as valid UCUM, else [`UnitInput::Display`].
+    pub fn from_pair(ucum: Option<&'a str>, display: Option<&'a str>) -> Option<Self> {
+        if let Some(u) = ucum.map(str::trim).filter(|s| !is_absent_unit(Some(s)))
+            && read_unit(Some(u), UnitOrigin::UcumCode).is_some()
+        {
+            return Some(Self::Ucum(u));
+        }
+        display
+            .map(str::trim)
+            .filter(|s| !is_absent_unit(Some(s)))
+            .map(Self::Display)
+    }
+
+    /// Build a [`UnitInput`] when an edit did not change the row's unit: prefer an explicit
+    /// received `source_ucum`, else the row's own stored `unit_ucum` when a printed unit is
+    /// present (after O3, `unit_ucum` only ever holds parsed UCUM, so it is authoritative even on
+    /// a row with no reference range), else the display string.
+    pub fn unchanged(
+        source_ucum: Option<&'a str>,
+        stored_ucum: Option<&'a str>,
+        display: Option<&'a str>,
+    ) -> Option<Self> {
+        let auth = source_ucum.filter(|s| !s.trim().is_empty()).or_else(|| {
+            display
+                .filter(|d| !d.trim().is_empty())
+                .and(stored_ucum.filter(|s| !s.trim().is_empty()))
+        });
+        Self::from_pair(auth, display)
+    }
+
+    /// Classify an already-resolved unit string (such as a stored `RefBasis::unit` or `RangeInput`
+    /// scale unit): valid UCUM stays [`UnitInput::Ucum`] (never rewritten by display synonyms),
+    /// while an unreadable display unit stays [`UnitInput::Display`] (preserved rather than dropped).
+    pub fn from_stored(unit: Option<&'a str>) -> Option<Self> {
+        let s = unit.map(str::trim).filter(|s| !is_absent_unit(Some(s)))?;
+        if parse_ucum(s).is_ok() {
+            Some(Self::Ucum(s))
+        } else {
+            Some(Self::Display(s))
+        }
+    }
+
+    /// The underlying raw text (for diagnostic messages).
+    pub fn raw(self) -> &'a str {
+        match self {
+            Self::Ucum(s) | Self::Display(s) => s,
+        }
+    }
+
+    /// Resolve to the canonical scale unit (UCUM code, or trimmed display text when unreadable).
+    pub fn resolve(self) -> Option<String> {
+        match self {
+            Self::Ucum(s) => read_unit(Some(s), UnitOrigin::UcumCode),
+            Self::Display(s) => read_unit(Some(s), UnitOrigin::Display),
+        }
+    }
+
+    /// Resolve to a valid UCUM code only (`None` for unreadable display text). Never applies
+    /// display synonyms to [`UnitInput::Ucum`].
+    pub fn as_ucum(self) -> Option<String> {
+        match self {
+            Self::Ucum(s) => read_unit(Some(s), UnitOrigin::UcumCode),
+            Self::Display(s) => read_unit(Some(s), UnitOrigin::DisplayUcum),
+        }
+    }
+}
+
 /// The unit of a value, or of one reference bound, as every scale decision reads it: the UCUM code
 /// its source gave when we can read it ([`UnitOrigin::UcumCode`]), else its display unit read as
 /// printed ([`UnitOrigin::Display`]), so two units we cannot read stay two units. None when neither

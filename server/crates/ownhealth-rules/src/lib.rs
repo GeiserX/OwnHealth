@@ -282,16 +282,29 @@ pub async fn status_word(
 }
 
 /// [`status_word`] of one reading: the group's status with the readings up to and including that
-/// reading only, so an earlier reading of a day never shows the status a later one of the day sets.
+/// reading only (restricted to `categories` when given, so hidden-category readings never change
+/// a visible point's status), so an earlier reading of a day never shows the status a later one of
+/// the day sets.
 pub async fn status_word_through(
     conn: &mut PgConnection,
     profile_id: Uuid,
     alias_group: &str,
     as_of: NaiveDate,
     through: engine::Cutoff,
+    categories: Option<&[&str]>,
 ) -> Result<&'static str> {
     let pack = load_pack()?;
-    let ev = engine::evaluate_through(conn, profile_id, as_of, &pack, None, Some(alias_group), Some(through)).await?;
+    let ev = engine::evaluate_through(
+        conn,
+        profile_id,
+        as_of,
+        &pack,
+        None,
+        Some(alias_group),
+        Some(through),
+        categories,
+    )
+    .await?;
     Ok(ev.marker(alias_group).map_or("nodata", |m| m.status))
 }
 

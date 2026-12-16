@@ -671,10 +671,27 @@ mod edit {
     }
 }
 
-/// Case- and whitespace-insensitive comparison for observation printed names (matches `alias_norm`
-/// folding for basic Latin/Unicode case and surrounding whitespace).
-fn same_name(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
+/// Fold an observation printed name for identity-change comparison: strips accents (NFKD),
+/// folds case, normalises `µ`/`ß`/`œ`/dashes/NBSP, and collapses surrounding/internal whitespace
+/// so every writer (`ObservationEdit`, `normalize_with_previous`, `manual`) agrees on whether
+/// a name edit changed the analyte (e.g. `"Hemoglobína"` == `"Hemoglobina"`).
+pub fn fold_printed_name(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::canonical_combining_class;
+
+    let s = text.replace(['µ', 'μ'], "u").replace('ß', "ss");
+    let s: String = s.nfkd().filter(|c| canonical_combining_class(*c) == 0).collect();
+    let s = s
+        .to_lowercase()
+        .replace('œ', "oe")
+        .replace(['–', '−'], "-")
+        .replace('\u{a0}', " ");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// True when two printed observation names are the same after [`fold_printed_name`].
+pub fn same_printed_name(a: &str, b: &str) -> bool {
+    fold_printed_name(a) == fold_printed_name(b)
 }
 
 /// One edited column: the new value when it differs from the one the item carries.
@@ -741,7 +758,7 @@ impl ObservationEdit {
         };
         let mut name_edited = false;
         if let Some(v) = required("printed_name", &self.printed_name, &obs.printed_name)? {
-            name_edited = !same_name(&obs.printed_name, &v);
+            name_edited = !same_printed_name(&obs.printed_name, &v);
             obs.printed_name = v;
             mark("printed_name");
         }
@@ -841,6 +858,9 @@ impl ObservationEdit {
                 "a cleared printed range cannot keep reference bounds".into(),
             ));
         }
+        // Capture the reviewer-pinned analyte flag BEFORE `clear_reference_range()` clears
+        // `ref_basis` when `printed_ref_range` is set to null.
+        let had_keep_identity = obs.ref_basis.as_ref().is_some_and(|b| b.keep_identity);
         let range = changed(&self.printed_ref_range, &obs.printed_ref_range);
         let low = changed(&self.ref_low, &obs.ref_low);
         let high = changed(&self.ref_high, &obs.ref_high);
@@ -912,12 +932,8 @@ impl ObservationEdit {
         }
         if edited.range || edited.bounds {
             // Preserve a reviewer-pinned analyte identity before clearing `ref_basis` so editing
-            // the range or typed bounds without changing the analyte does not drop the pin.
-            if obs.ref_basis.as_ref().is_some_and(|b| b.keep_identity)
-                && !name_edited
-                && !loinc_edited
-                && !alias_group_edited
-            {
+            // or clearing the range / typed bounds without changing the analyte does not drop the pin.
+            if had_keep_identity && !name_edited && !loinc_edited && !alias_group_edited {
                 edited.keep_identity = true;
                 edited.pin_identity = true;
             }
@@ -970,7 +986,14 @@ pub async fn judged(
     let judge = JUDGE.read().ok().and_then(|j| *j);
     match judge {
         Some(judge) => judge(conn, obs, timing, received, edited).await,
-        None => Ok(obs),
+        None => {
+            if edited.bounds && obs.printed_ref_range.is_some() {
+                return Err(Error::Invalid(
+                    "Reference range could not be validated: no range validator is registered.".into(),
+                ));
+            }
+            Ok(obs)
+        }
     }
 }
 

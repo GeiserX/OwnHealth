@@ -2334,8 +2334,16 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
     )
     .await?;
     let prev_back_18 = get_observation(&mut tx, back_18.id).await?.expect("row back at 18");
-    let printed_basis = read_basis(BoundsSource::Printed, Some("mg/dL"), "es");
-    let received_basis = read_basis(BoundsSource::Received, Some("mg/dL"), "es");
+    let printed_basis = read_basis(
+        BoundsSource::Printed,
+        Some(ownhealth_normalize::UnitInput::Display("mg/dL")),
+        "es",
+    );
+    let received_basis = read_basis(
+        BoundsSource::Received,
+        Some(ownhealth_normalize::UnitInput::Ucum("mg/dL")),
+        "es",
+    );
     let res_again = resolve_stored_range(&RangeInput::stored(&prev_back_18, &printed_basis, None), &aged(17))?;
     assert_eq!(res_again.ref_high(), Some(Decimal::from(170)), "no one-way ratchet");
     assert_eq!(res_again.ref_applies(), Some(json!({"age_min": 0, "age_max": 17})));
@@ -2686,8 +2694,16 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_normalize::{BoundsSource, RangeInput, read_basis, resolve_stored_range};
 
-    let printed = read_basis(BoundsSource::Printed, Some("U/mL"), "en");
-    let received = read_basis(BoundsSource::Received, Some("U/mL"), "en");
+    let printed = read_basis(
+        BoundsSource::Printed,
+        Some(ownhealth_normalize::UnitInput::Display("U/mL")),
+        "en",
+    );
+    let received = read_basis(
+        BoundsSource::Received,
+        Some(ownhealth_normalize::UnitInput::Ucum("U/mL")),
+        "en",
+    );
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
     let f = family(&mut tx).await?;
@@ -2907,12 +2923,16 @@ async fn parsed_titre_rejects_incompatible_unit_and_accepts_unitless() -> R {
     use ownhealth_normalize::{DeriveIn, derive};
 
     // (printed value, printed unit, unit check fails): an annotated titre is a titre for the unit
-    // check too, a substance fraction is never a titre unit, and a placeholder cell is no unit
+    // check too, a substance fraction (including annotated UCUM `mmol/mol{ratio}`) is never a
+    // titre unit, and a placeholder cell or dimensionless `"1"` passes
     let cases = [
         ("1/160", Some("mg/dL"), true),
         ("1/320 (AC-4)", Some("mg/dL"), true),
         ("1/160", Some("mmol/mol"), true),
         ("1/320 (AC-4)", Some("mmol/mol"), true),
+        ("1/160", Some("mmol/mol{ratio}"), true),
+        ("1/320 (AC-4)", Some("mmol/mol{ratio}"), true),
+        ("1/160", Some("1"), false),
         ("1/160", None, false),
         ("1/160", Some("-"), false),
         ("1/320 (AC-4)", None, false),
@@ -2923,7 +2943,7 @@ async fn parsed_titre_rejects_incompatible_unit_and_accepts_unitless() -> R {
             None,
             &DeriveIn {
                 printed_name: "ANA",
-                printed_unit: unit,
+                unit: unit.map(ownhealth_normalize::UnitInput::Display),
                 value: None,
                 comparator: None,
                 text_code: None,
@@ -3016,7 +3036,11 @@ async fn a_cleared_unit_reads_the_range_again_never_on_another_scale() -> R {
     .await?;
     let row = get_observation(&mut tx, committed.id).await?.expect("row");
     let value = Some(Decimal::from(1001));
-    let basis = read_basis(BoundsSource::Printed, Some("/uL"), "es");
+    let basis = read_basis(
+        BoundsSource::Printed,
+        Some(ownhealth_normalize::UnitInput::Display("/uL")),
+        "es",
+    );
 
     // unit cleared at 18: the adult band read with no unit replaces the `/uL` cutoff
     let cleared = resolve_stored_range(&RangeInput::replacing(&row, &basis, value, None), &aged(18))?;

@@ -1569,13 +1569,21 @@ async fn the_trend_reads_a_reviewed_unit_over_the_code_sent() -> R {
             10,
             "70",
             "100",
-            ownhealth_normalize::read_basis(ownhealth_normalize::BoundsSource::Received, Some("mg/dL"), "en"),
+            ownhealth_normalize::read_basis(
+                ownhealth_normalize::BoundsSource::Received,
+                Some(ownhealth_normalize::UnitInput::Ucum("mg/dL")),
+                "en",
+            ),
         ),
         (
             11,
             "3.9",
             "5.5",
-            ownhealth_normalize::read_basis(ownhealth_normalize::BoundsSource::Typed, Some("mmol/L"), "en"),
+            ownhealth_normalize::read_basis(
+                ownhealth_normalize::BoundsSource::Typed,
+                Some(ownhealth_normalize::UnitInput::Display("mmol/L")),
+                "en",
+            ),
         ),
     ] {
         let sent = sent.clone();
@@ -1792,5 +1800,104 @@ async fn a_name_lookup_reads_the_alias_of_the_requested_language() -> R {
         assert_eq!(s, StatusCode::OK, "{tail}: {o}");
         assert_eq!(groups(&o), vec![group.to_string()], "{tail}: {o}");
     }
+    Ok(())
+}
+
+/// Round 7 architecture (privacy): per-point trend status must use only observations in categories
+/// the caller can read. A hidden-category reading (`laboratory`) must never turn a visible
+/// (`vital-signs`) point's status from `"watch"` (1 out-of-range reading) into `"out"` (2
+/// consecutive out-of-range readings).
+#[tokio::test]
+async fn hidden_category_reading_cannot_change_visible_trend_point_status() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    // Earlier reading in `laboratory` (hidden from `sam`, who only has `read:vitals`): out-of-range H.
+    cited_row(
+        &mut tx,
+        &a,
+        None,
+        "LabA",
+        "manual",
+        "LabA · 2026-03-01",
+        "glucose",
+        1,
+        |o| {
+            o.category = "laboratory".into();
+            o.printed_name = "Glucose".into();
+            o.printed_value = "130".into();
+            o.value_num = "130".parse().ok();
+            o.printed_unit = Some("mg/dL".into());
+            o.unit_ucum = Some("mg/dL".into());
+            o.value_canonical = "130".parse().ok();
+            o.unit_canonical = Some("mg/dL".into());
+            o.printed_ref_range = Some("70 - 100".into());
+            o.ref_low = "70".parse().ok();
+            o.ref_high = "100".parse().ok();
+            o.interpretation = Some("H".into());
+        },
+    )
+    .await?;
+    // Later reading in `vital-signs` (visible to `sam`): also out-of-range H.
+    cited_row(
+        &mut tx,
+        &a,
+        None,
+        "HomeMeter",
+        "manual",
+        "HomeMeter · 2026-03-10",
+        "glucose",
+        10,
+        |o| {
+            o.category = "vital-signs".into();
+            o.printed_name = "Glucose".into();
+            o.printed_value = "125".into();
+            o.value_num = "125".parse().ok();
+            o.printed_unit = Some("mg/dL".into());
+            o.unit_ucum = Some("mg/dL".into());
+            o.value_canonical = "125".parse().ok();
+            o.unit_canonical = Some("mg/dL".into());
+            o.printed_ref_range = Some("70 - 100".into());
+            o.ref_low = "70".parse().ok();
+            o.ref_high = "100".parse().ok();
+            o.interpretation = Some("H".into());
+        },
+    )
+    .await?;
+    // Restrict `sam` on `alex`'s profile to `read:vitals` only (cannot read `laboratory`).
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(vec!["read:vitals".to_string()])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let uri = "/profiles/alex/trend?code=glucose&window=all";
+    // Owner (`alex`) sees both readings: 2nd reading status reflects both ("out").
+    let (s, alex_trend) = get(&a, "alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{alex_trend}");
+    let alex_pts = alex_trend["points"].as_array().expect("alex points");
+    assert_eq!(alex_pts.len(), 2, "{alex_trend}");
+    let alex_second_status = alex_pts[1]["status"].as_str().expect("alex status");
+
+    // Restricted reader (`sam`) sees ONLY the `vital-signs` reading: its status must be computed
+    // without the hidden `laboratory` reading, so it cannot inherit the two-reading status.
+    let (s, sam_trend) = get(&a, "sam", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{sam_trend}");
+    let sam_pts = sam_trend["points"].as_array().expect("sam points");
+    assert_eq!(sam_pts.len(), 1, "{sam_trend}");
+    let sam_status = sam_pts[0]["status"].as_str().expect("sam status");
+    assert_ne!(
+        sam_status, alex_second_status,
+        "hidden laboratory reading leaked into sam's vital-signs trend point status (both {sam_status:?})"
+    );
+    assert_eq!(
+        sam_status, "watch",
+        "single visible H reading must be watch: {sam_trend}"
+    );
+    assert_eq!(
+        alex_second_status, "out",
+        "two H readings for owner must be out: {alex_trend}"
+    );
     Ok(())
 }

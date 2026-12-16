@@ -256,7 +256,7 @@ async fn derive_without_a_database() {
             None,
             &DeriveIn {
                 printed_name: name,
-                printed_unit: unit,
+                unit: unit.map(n::UnitInput::Display),
                 value: pv.value,
                 comparator: pv.comparator.as_deref(),
                 text_code: pv.text_code.as_deref(),

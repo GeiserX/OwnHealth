@@ -1004,22 +1004,50 @@ pub fn pick_range_by_in<'r, 'u>(
     let best = fits.iter().map(|(_, n)| *n).max()?;
     let mut top: Vec<&'r RefRange> = fits.iter().filter(|(_, n)| *n == best).map(|(r, _)| *r).collect();
     // Break adjacent-band boundary ties (e.g. "1-6 mo" vs "6-12 mo" at 6m15d) in favour of the
-    // band whose lower age bound equals the person's completed age count in that unit.
+    // band whose lower age bound equals the person's completed age count in that unit, ONLY when
+    // every excluded band ends at that exact same boundary in the same age unit (so genuinely
+    // overlapping bands like "1-7 mo" vs "6-12 mo" stay an ambiguous tie and return None).
     if top.len() > 1
         && let Some(age) = age
     {
-        let starts_at_age = |r: &&RefRange| {
+        let start_boundary = |r: &RefRange| -> Option<(&'static str, Decimal)> {
             let a = r.applies_to.as_object().unwrap_or(&empty);
-            AGE_KEYS.iter().filter(|k| k.starts_with("age_min")).any(|key| {
-                let Some(bound) = a.get(*key).and_then(exact_decimal) else {
-                    return false;
-                };
-                age.count(age_key_unit(key)) == Some(bound)
+            AGE_KEYS.iter().filter(|k| k.starts_with("age_min")).find_map(|key| {
+                let bound = a.get(*key).and_then(exact_decimal)?;
+                (age.count(age_key_unit(key)) == Some(bound)).then_some((age_key_unit(key), bound))
             })
         };
-        let lower_match: Vec<&'r RefRange> = top.iter().copied().filter(starts_at_age).collect();
-        if !lower_match.is_empty() && lower_match.len() < top.len() {
-            top = lower_match;
+        let ends_at = |r: &RefRange, unit: &str, bound: Decimal| -> bool {
+            let a = r.applies_to.as_object().unwrap_or(&empty);
+            AGE_KEYS
+                .iter()
+                .filter(|k| k.starts_with("age_max") && age_key_unit(k) == unit)
+                .any(|key| a.get(*key).and_then(exact_decimal) == Some(bound))
+        };
+        let mut preferred: Vec<&'r RefRange> = Vec::new();
+        let mut excluded: Vec<&'r RefRange> = Vec::new();
+        let mut boundary: Option<(&'static str, Decimal)> = None;
+        let mut single_boundary = true;
+        for &r in &top {
+            if let Some(b) = start_boundary(r) {
+                if let Some(prev) = boundary
+                    && prev != b
+                {
+                    single_boundary = false;
+                }
+                boundary = Some(b);
+                preferred.push(r);
+            } else {
+                excluded.push(r);
+            }
+        }
+        if single_boundary
+            && !preferred.is_empty()
+            && !excluded.is_empty()
+            && let Some((unit, bound)) = boundary
+            && excluded.iter().all(|r| ends_at(r, unit, bound))
+        {
+            top = preferred;
         }
     }
     let first = top[0];
@@ -1587,6 +1615,17 @@ mod tests {
         assert_eq!(
             pick_range_at(&shared, None, six_m_15d.as_ref()).and_then(|r| r.high),
             Some(Decimal::from(80)),
+        );
+        // 4950292195: genuinely overlapping bands (1-7 months vs 6-12 months) at 6m15d do NOT
+        // share a boundary (7 != 6), so pick_range_at must return None.
+        let overlap = [
+            band(serde_json::json!({"age_min_months": 1, "age_max_months": 7}), 50),
+            band(serde_json::json!({"age_min_months": 6, "age_max_months": 12}), 80),
+        ];
+        assert_eq!(
+            pick_range_at(&overlap, None, six_m_15d.as_ref()),
+            None,
+            "1-7 mo vs 6-12 mo at 6m15d is a genuine overlap and must return None"
         );
     }
 }

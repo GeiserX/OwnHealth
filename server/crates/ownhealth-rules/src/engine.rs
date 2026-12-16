@@ -384,6 +384,7 @@ pub struct Cutoff {
     pub id: Uuid,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_points(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -392,20 +393,14 @@ async fn load_points(
     group: Option<&str>,
     pack: &Pack,
     through: Option<Cutoff>,
+    categories: Option<&[&str]>,
 ) -> Result<(HashMap<String, Vec<Point>>, i64)> {
     let mut where_ = vec![
         "o.profile_id = $1".to_string(),
         visible_sql("o", "$2"),
         "o.effective_at < $3".to_string(),
     ];
-    let cut = if group.is_some() { 6 } else { 4 };
-    if through.is_some() {
-        where_.push(format!(
-            "(o.effective_at, o.recorded_at, o.id) <= (${cut}, ${}, ${})",
-            cut + 1,
-            cut + 2
-        ));
-    }
+    let mut next_param = 4;
     let mut codes: Vec<String> = Vec::new();
     if let Some(g) = group {
         codes = pack
@@ -415,7 +410,22 @@ async fn load_points(
             .and_then(Value::as_array)
             .map(|c| c.iter().map(text).collect())
             .unwrap_or_default();
-        where_.push("(o.alias_group = any($4) or o.loinc = any($5))".into());
+        where_.push(format!(
+            "(o.alias_group = any(${next_param}) or o.loinc = any(${}))",
+            next_param + 1
+        ));
+        next_param += 2;
+    }
+    if through.is_some() {
+        where_.push(format!(
+            "(o.effective_at, o.recorded_at, o.id) <= (${next_param}, ${}, ${})",
+            next_param + 1,
+            next_param + 2
+        ));
+        next_param += 3;
+    }
+    if categories.is_some() {
+        where_.push(format!("o.category = any(${next_param})"));
     }
     // a dump restored from before migration 1780 (the basis) or 1781 (the resource as sent) is read
     // as no basis and as the resource stored; the columns are named only where they exist, since
@@ -458,6 +468,9 @@ async fn load_points(
     }
     if let Some(c) = through {
         q = q.bind(c.effective_at).bind(c.recorded_at).bind(c.id);
+    }
+    if let Some(cats) = categories {
+        q = q.bind(cats.iter().map(|s| (*s).to_string()).collect::<Vec<String>>());
     }
     let rows = q.fetch_all(&mut *conn).await?;
     let mut series: HashMap<String, Vec<Point>> = HashMap::new();
@@ -1011,10 +1024,13 @@ pub async fn evaluate(
     known_at: Option<DateTime<Utc>>,
     only_group: Option<&str>,
 ) -> Result<Evaluation> {
-    evaluate_through(conn, profile_id, as_of, pack, known_at, only_group, None).await
+    evaluate_through(conn, profile_id, as_of, pack, known_at, only_group, None, None).await
 }
 
-/// [`evaluate`] seeing only the readings up to and including `through`, when given.
+/// [`evaluate`] seeing only the readings up to and including `through`, when given, and restricted
+/// to `categories` when supplied (so a caller without access to a category cannot have hidden
+/// readings influence a visible point's status).
+#[allow(clippy::too_many_arguments)]
 pub async fn evaluate_through(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1023,13 +1039,17 @@ pub async fn evaluate_through(
     known_at: Option<DateTime<Utc>>,
     only_group: Option<&str>,
     through: Option<Cutoff>,
+    categories: Option<&[&str]>,
 ) -> Result<Evaluation> {
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("profile {profile_id} not found")))?;
     let minor = profile.is_minor(as_of, majority(&mut *conn, profile.household_id).await?);
     let age = profile.age_on(as_of);
-    let (series, sensitive) = load_points(&mut *conn, profile_id, as_of, known_at, only_group, pack, through).await?;
+    let (series, sensitive) = load_points(
+        &mut *conn, profile_id, as_of, known_at, only_group, pack, through, categories,
+    )
+    .await?;
 
     let mut flags: Vec<Map<String, Value>> = Vec::new();
     let mut stale: Vec<Map<String, Value>> = Vec::new();

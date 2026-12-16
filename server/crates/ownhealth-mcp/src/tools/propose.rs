@@ -1630,20 +1630,36 @@ pub async fn accept_proposal(
                     continue;
                 }
                 let obs = ObservationIn::from_json(obs_v.clone())?;
-                // judged again in the proposal's own language: when the proposal already mapped to
-                // a known LOINC analyte, keep and pin that identity so approving an unchanged
-                // proposal never silently saves a later alias remap (and stays a fixpoint on
-                // `rederive`); leave unmapped rows unpinned so future table/alias updates map them
+                // judged again in the proposal's own language: keep the queued identity without
+                // permanently pinning it (`pin_identity: false`) so future alias-table fixes still
+                // reach committed rows on `rederive`. When a mapped proposal would now resolve to a
+                // different LOINC or alias group under the current table, refuse with 409 Conflict
+                // so the caller refreshes the proposal instead of committing a stale mapping.
                 let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
                 let row_lang = obs.ref_basis.as_ref().map(|b| b.lang.clone());
                 let mapped = obs.loinc.is_some();
                 let keep = ownhealth_core::observations::Edited {
                     keep_identity: mapped,
-                    pin_identity: mapped,
-                    lang: row_lang,
+                    pin_identity: false,
+                    lang: row_lang.clone(),
                     ..ownhealth_core::observations::Edited::default()
                 };
                 let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, None, &keep).await?;
+                if mapped && obs.category == "laboratory" {
+                    let check_fresh = ownhealth_core::observations::Edited {
+                        lang: row_lang,
+                        ..ownhealth_core::observations::Edited::default()
+                    };
+                    let fresh =
+                        ownhealth_core::observations::judged(&mut *conn, obs.clone(), timing, None, &check_fresh)
+                            .await?;
+                    if fresh.loinc != obs.loinc || fresh.alias_group != obs.alias_group {
+                        return Err(Error::Lifecycle(
+                            "The analyte mapping for this proposal has changed; refresh the proposal before accepting."
+                                .into(),
+                        ));
+                    }
+                }
                 let bbox: Option<[f64; 4]> = row
                     .get("bbox")
                     .filter(|b| crate::envelope::truthy(b))

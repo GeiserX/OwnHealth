@@ -8463,11 +8463,12 @@ async fn mcp_token(a: &App, pid: Uuid, uid: Uuid) -> anyhow::Result<String> {
     .plaintext)
 }
 
-/// O2 + CR 4944597972: through `propose` (kind=observations), an unmapped row does NOT pin
-/// `keep_identity` so adding a household alias + `rederive` maps it, while a mapped row keeps the
-/// analyte resolved when proposed even if the household alias is remapped before acceptance.
+/// Opus M2: through `propose` (kind=observations):
+/// - if a household alias remaps a queued row before acceptance, accepting returns 409 Conflict;
+/// - when unchanged, accepting succeeds with `keep_identity: false` (not pinned forever), so later
+///   alias-table fixes reach both previously-mapped and previously-unmapped rows on `rederive`.
 #[tokio::test]
-async fn mcp_proposal_keeps_queued_analyte_and_allows_unmapped_rederive() -> R {
+async fn mcp_proposal_refuses_remapped_analyte_with_409_and_allows_rederive() -> R {
     ownhealth_ingest_structured::register_judge();
     ownhealth_mcp::register();
     let a = app().await?;
@@ -8489,49 +8490,48 @@ async fn mcp_proposal_keeps_queued_analyte_and_allows_unmapped_rederive() -> R {
         .await?;
     }
 
-    let proposed = mcp_tool(
-        &a,
-        &token,
-        "propose",
-        json!({
-            "profile": "alex",
-            "kind": "observations",
-            "based_on": [doc_id],
-            "payload": {
-                "doc_id": doc_id,
-                "rows": [
-                    {
-                        "name": "Ferritina Sintetica R5",
-                        "value": 45,
-                        "unit": "ng/mL",
-                        "range": "15 - 150",
-                        "date": "2026-09-14",
-                        "page": 1
-                    },
-                    {
-                        "name": "Synthetic chemistry R6",
-                        "value": 95,
-                        "unit": "mg/dL",
-                        "range": "70 - 110",
-                        "date": "2026-09-14",
-                        "page": 1
+    let propose_rows = |rows: Value| {
+        let a = &a;
+        let token = &token;
+        async move {
+            let proposed = mcp_tool(
+                a,
+                token,
+                "propose",
+                json!({
+                    "profile": "alex",
+                    "kind": "observations",
+                    "based_on": [doc_id],
+                    "payload": {
+                        "doc_id": doc_id,
+                        "rows": rows
                     }
-                ]
-            }
-        }),
-    )
-    .await?;
-    let _prop_id = proposed["data"]["proposal_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("proposal_id: {proposed}"))?;
-    let item_id: Uuid = sqlx::query_scalar(
-        "select id from review_item where profile_id = $1 and kind = 'agent_proposal' and status = 'open' order by created_at desc limit 1",
-    )
-    .bind(pid)
-    .fetch_one(&a.rt.pool)
-    .await?;
+                }),
+            )
+            .await?;
+            let _prop_id = proposed["data"]["proposal_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("proposal_id: {proposed}"))?;
+            let item_id: Uuid = sqlx::query_scalar(
+                "select id from review_item where profile_id = $1 and kind = 'agent_proposal' and status = 'open' order by created_at desc limit 1",
+            )
+            .bind(pid)
+            .fetch_one(&a.rt.pool)
+            .await?;
+            Ok::<Uuid, anyhow::Error>(item_id)
+        }
+    };
 
-    // Remap the household alias from glucose -> total_cholesterol BEFORE approving the proposal.
+    // 1. Propose a mapped row, then remap the household alias before acceptance -> 409 Conflict.
+    let stale_item = propose_rows(json!([{
+        "name": "Synthetic chemistry R6",
+        "value": 95,
+        "unit": "mg/dL",
+        "range": "70 - 110",
+        "date": "2026-09-14",
+        "page": 1
+    }]))
+    .await?;
     {
         let mut conn = a.rt.pool.acquire().await?;
         sqlx::query(
@@ -8542,17 +8542,41 @@ async fn mcp_proposal_keeps_queued_analyte_and_allows_unmapped_rederive() -> R {
         .execute(&mut *conn)
         .await?;
     }
+    let (s, out) = post(&a, "alex", &format!("/review/{stale_item}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "remapped proposal must return 409: {out}");
 
-    let (s, out) = post(&a, "alex", &format!("/review/{item_id}/accept"), json!({})).await?;
-    assert_eq!(s, StatusCode::OK, "proposal accept: {out}");
+    // 2. Refresh the proposal (now mapped to total_cholesterol) + an unmapped row -> 200 OK,
+    //    neither row pins `keep_identity`, so a later alias update reaches both on `rederive`.
+    let fresh_item = propose_rows(json!([
+        {
+            "name": "Ferritina Sintetica R5",
+            "value": 45,
+            "unit": "ng/mL",
+            "range": "15 - 150",
+            "date": "2026-09-14",
+            "page": 1
+        },
+        {
+            "name": "Synthetic chemistry R6",
+            "value": 95,
+            "unit": "mg/dL",
+            "range": "70 - 110",
+            "date": "2026-09-14",
+            "page": 1
+        }
+    ]))
+    .await?;
+    let (s, out) = post(&a, "alex", &format!("/review/{fresh_item}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "fresh proposal accept: {out}");
 
-    // CR 4944597972: approving the unchanged proposal kept glucose (the analyte resolved when proposed).
     let mapped_at_propose = fixpoint_row(&a, pid, "Synthetic chemistry R6").await?;
-    assert_eq!(mapped_at_propose.alias_group, "glucose");
-    assert_eq!(mapped_at_propose.loinc.as_deref(), Some("2345-7"));
+    assert_eq!(mapped_at_propose.alias_group, "total_cholesterol");
+    assert_eq!(mapped_at_propose.loinc.as_deref(), Some("2093-3"));
+    assert!(
+        !mapped_at_propose.basis().is_some_and(|b| b.keep_identity),
+        "mapped MCP proposal must not pin keep_identity forever"
+    );
 
-    // O2 / M3: unmapped row started unmapped and did NOT pin keep_identity, so adding a household
-    // alias + rederive maps it.
     let unmapped_row = fixpoint_row(&a, pid, "Ferritina Sintetica R5").await?;
     assert_eq!(unmapped_row.alias_group, "ferritina_sintetica_r5");
     assert_eq!(unmapped_row.loinc, None);
@@ -8567,18 +8591,29 @@ async fn mcp_proposal_keeps_queued_analyte_and_allows_unmapped_rederive() -> R {
     .bind(uid)
     .execute(&mut *conn)
     .await?;
+    sqlx::query(
+        "update analyte_alias set alias_group = 'glucose', loinc = '2345-7'
+         where household_id = $1 and alias_norm = 'synthetic chemistry r6'",
+    )
+    .bind(a.family.household_id)
+    .execute(&mut *conn)
+    .await?;
     let changed = ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?;
-    assert!(changed >= 1, "rederive must map the unmapped proposal row");
+    assert!(changed >= 2, "rederive must update both proposal rows");
     drop(conn);
     let mapped_row = fixpoint_row(&a, pid, "Ferritina Sintetica R5").await?;
     assert_eq!(mapped_row.alias_group, "ferritin");
     assert_eq!(mapped_row.loinc.as_deref(), Some("2276-4"));
+    let updated_mapped = fixpoint_row(&a, pid, "Synthetic chemistry R6").await?;
+    assert_eq!(updated_mapped.alias_group, "glucose");
+    assert_eq!(updated_mapped.loinc.as_deref(), Some("2345-7"));
     Ok(())
 }
 
-/// 4898313859: a legacy queued FHIR item with no `ref_basis` and no units on value or range must
-/// refuse a partial bound edit (`KeptUnit::Unknown`), still accept typing both bounds, and still
-/// accept a partial bound edit on a known unitless analyte (INR).
+/// 4898313859 + Opus m4 (4944598046): a legacy queued FHIR item with no `ref_basis` and no units
+/// on value or range refuses a partial bound edit with "cannot be told", accepts typing both
+/// bounds, and accepts partial bound edits on a known unitless analyte (INR) or a range carrying
+/// `REF_BASIS_UNITLESS_EXTENSION`.
 #[tokio::test]
 async fn legacy_fhir_partial_bound_edit_refuses_unknown_unit_and_accepts_known_unitless() -> R {
     use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -8588,7 +8623,14 @@ async fn legacy_fhir_partial_bound_edit_refuses_unknown_unit_and_accepts_known_u
     let pid = a.family.profile("alex");
     let mut conn = a.rt.pool.acquire().await?;
 
-    let queue_legacy = |name: &str, group: &str, val: &str, lo: i64, hi: i64, id: &str| {
+    let queue_legacy = |name: &str, group: &str, val: &str, lo: i64, hi: i64, id: &str, unitless_ext: bool| {
+        let mut rr = json!({"low": {"value": lo}, "high": {"value": hi}});
+        if unitless_ext {
+            rr["extension"] = json!([{
+                "url": ownhealth_core::fhir::local::REF_BASIS_UNITLESS_EXTENSION,
+                "valueBoolean": true
+            }]);
+        }
         json!({
             "observation": {
                 "profile_id": pid,
@@ -8609,7 +8651,7 @@ async fn legacy_fhir_partial_bound_edit_refuses_unknown_unit_and_accepts_known_u
                     "status": "final",
                     "code": {"text": name},
                     "valueQuantity": {"value": val.parse::<f64>().expect("numeric test value")},
-                    "referenceRange": [{"low": {"value": lo}, "high": {"value": hi}}]
+                    "referenceRange": [rr]
                 }
             },
             "src": {"kind": "fhir_import", "profile_id": pid, "import_ref": format!("fhir:Observation/{id}")},
@@ -8623,7 +8665,7 @@ async fn legacy_fhir_partial_bound_edit_refuses_unknown_unit_and_accepts_known_u
             household_id: Some(a.family.household_id),
             profile_id: Some(pid),
             kind: "candidate_row".into(),
-            payload: queue_legacy("Glucose", "glucose", "92", 70, 100, "legacy-unknown-unit"),
+            payload: queue_legacy("Glucose", "glucose", "92", 70, 100, "legacy-unknown-unit", false),
             ..Default::default()
         },
     )
@@ -8634,14 +8676,25 @@ async fn legacy_fhir_partial_bound_edit_refuses_unknown_unit_and_accepts_known_u
             household_id: Some(a.family.household_id),
             profile_id: Some(pid),
             kind: "candidate_row".into(),
-            payload: queue_legacy("INR", "inr", "1", 1, 2, "legacy-inr-unitless"),
+            payload: queue_legacy("INR", "inr", "1", 1, 2, "legacy-inr-unitless", false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let ext_unitless_item = create_item(
+        &mut conn,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(pid),
+            kind: "candidate_row".into(),
+            payload: queue_legacy("Glucose Ext", "glucose", "92", 70, 100, "legacy-ext-unitless", true),
             ..Default::default()
         },
     )
     .await?;
     drop(conn);
 
-    // 1. Legacy item with unknown source unit: partial bound edit is refused with 422.
+    // 1. Legacy item with unknown source unit: partial bound edit is refused with 422 "cannot be told".
     let (status, body) = post(
         &a,
         "alex",
@@ -8654,6 +8707,10 @@ async fn legacy_fhir_partial_bound_edit_refuses_unknown_unit_and_accepts_known_u
         StatusCode::UNPROCESSABLE_ENTITY,
         "unknown unit partial edit: {body}"
     );
+    assert!(
+        body.to_string().contains("cannot be told"),
+        "expected 'cannot be told' message, got: {body}"
+    );
 
     // 2. Same legacy item: typing both bounds succeeds.
     let (status, body) = post(
@@ -8665,7 +8722,7 @@ async fn legacy_fhir_partial_bound_edit_refuses_unknown_unit_and_accepts_known_u
     .await?;
     assert_eq!(status, StatusCode::OK, "both bounds typed: {body}");
 
-    // 3. Control: known unitless analyte (INR) accepts the partial bound edit.
+    // 3. Known unitless analyte (INR) accepts the partial bound edit.
     let (status, body) = post(
         &a,
         "alex",
@@ -8674,35 +8731,28 @@ async fn legacy_fhir_partial_bound_edit_refuses_unknown_unit_and_accepts_known_u
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "known unitless INR partial edit: {body}");
+
+    // 4. 4944598046: row carrying REF_BASIS_UNITLESS_EXTENSION accepts the partial bound edit.
+    let (status, body) = post(
+        &a,
+        "alex",
+        &format!("/review/{ext_unitless_item}/accept"),
+        json!({"edits": {"ref_high": "110"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "unitless extension partial edit: {body}");
     Ok(())
 }
 
-/// Round 6:
-/// - CR 4944597905: inactive range stays inactive across FHIR export -> reimport.
-/// - CR 4944597917 + m3 nit: conflicting printed_unit + unit_ucum is refused (422); code-only
-///   `unit_ucum: "m/uL"` is accepted.
-/// - CR 4944597936 + non-lab resubmit: vital-signs rejects mismatched printed_ref_range + bounds
-///   and accepts resubmitted matching bounds.
-/// - CR 4944597959 + 4944598020: FHIR UCUM `mg/dL` with unreadable display `"mg per deciliter"`
-///   survives 1st and 2nd corrections (HTTP `manual.rs` + MCP) and `rederive`.
-/// - O1: rename on scale-conflict row keeps `inactive: true` and `interpretation: None` through
-///   both `judge` and MCP correction.
-/// - O4 + O5 + O8: case/whitespace-only name edit and range edit keep `keep_identity`; clearing a
-///   pinned LOINC drops `keep_identity`.
-/// - Coverage loss: `mg/dL` value with `REF_BASIS_UNITLESS_EXTENSION` unitless range has no flag.
+/// CR 4944597917 + m3 nit: conflicting printed_unit + unit_ucum is refused (422); code-only
+/// `unit_ucum: "m/uL"` is accepted.
 #[tokio::test]
-async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
+async fn review_unit_ucum_mismatch_refused_and_code_only_accepted() -> R {
     use ownhealth_core::review::{ReviewItemIn, create_item};
 
     ownhealth_ingest_structured::register_judge();
-    ownhealth_mcp::register();
     let a = app().await?;
     let pid = a.family.profile("alex");
-    let uid = a.family.user("alex");
-    let token = mcp_token(&a, pid, uid).await?;
-
-    // 1. CR 4944597917 + m3 nit: resubmitting conflicting printed_unit + unit_ucum -> 422,
-    //    while code-only unit_ucum: "m/uL" -> 200.
     let unit_item = {
         let mut conn = a.rt.pool.acquire().await?;
         create_item(
@@ -8754,42 +8804,56 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
     )
     .await?;
     assert_eq!(s, StatusCode::OK, "m3 code-only m/uL edit: {out}");
+    Ok(())
+}
 
-    // 2. CR 4944597936 + non-lab resubmit: vital-signs rejects mismatched range text + bounds
-    //    and accepts resubmitted matching bounds.
-    let vital_item = {
-        let mut conn = a.rt.pool.acquire().await?;
-        create_item(
-            &mut conn,
-            &ReviewItemIn {
-                household_id: Some(a.family.household_id),
-                profile_id: Some(pid),
-                kind: "candidate_row".into(),
-                payload: json!({
-                    "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
-                        profile_id: Some(pid),
-                        ..ownhealth_core::provenance::SrcIn::new("manual")
-                    })?,
-                    "observation": {
-                        "profile_id": pid,
-                        "category": "vital-signs",
-                        "printed_name": "Heart rate",
-                        "printed_value": "72",
-                        "value_num": "72",
-                        "printed_unit": "/min",
-                        "printed_ref_range": "55 - 105",
-                        "ref_low": "60",
-                        "ref_high": "100",
-                        "alias_group": "heart_rate",
-                        "derivation_version": "test",
-                        "effective_at": AT18,
-                    }
-                }),
-                ..Default::default()
-            },
-        )
-        .await?
+/// CR 4944597936 + Opus m5: vital-signs rejects mismatched printed_ref_range + bounds, accepts
+/// matching bounds, and accepts range text carrying a unit tail (`100 - 130 mmHg`).
+#[tokio::test]
+async fn vital_signs_typed_bounds_validate_text_and_allow_unit_tail() -> R {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let queue_vital = |name: &str, range: &str, lo: &str, hi: &str| {
+        let a = &a;
+        async move {
+            let mut conn = a.rt.pool.acquire().await?;
+            create_item(
+                &mut conn,
+                &ReviewItemIn {
+                    household_id: Some(a.family.household_id),
+                    profile_id: Some(pid),
+                    kind: "candidate_row".into(),
+                    payload: json!({
+                        "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
+                            profile_id: Some(pid),
+                            ..ownhealth_core::provenance::SrcIn::new("manual")
+                        })?,
+                        "observation": {
+                            "profile_id": pid,
+                            "category": "vital-signs",
+                            "printed_name": name,
+                            "printed_value": "115",
+                            "value_num": "115",
+                            "printed_unit": "mmHg",
+                            "printed_ref_range": range,
+                            "ref_low": lo,
+                            "ref_high": hi,
+                            "alias_group": "systolic_bp",
+                            "derivation_version": "test",
+                            "effective_at": AT18,
+                        }
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
     };
+
+    let vital_item = queue_vital("Heart rate", "55 - 105", "60", "100").await?;
     let (s, out) = post(
         &a,
         "alex",
@@ -8808,100 +8872,54 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
     .await?;
     assert_eq!(s, StatusCode::OK, "non-lab resubmit matching bounds: {out}");
 
-    // 3. CR 4944597959 + 4944598020: FHIR row with UCUM `mg/dL` + unreadable display
-    //    `"mg per deciliter"` keeps `mg/dL` across HTTP correction, MCP correction, and rederive.
+    // Opus m5: vital-sign range text with a unit tail (`100 - 130 mmHg`) resent unchanged with
+    // matching typed bounds must succeed, while mismatched bounds still get 422.
+    let bp_item = queue_vital("Blood pressure", "100 - 130 mmHg", "90", "130").await?;
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{bp_item}/accept"),
+        json!({"edits": {"printed_ref_range": "100 - 130 mmHg", "ref_low": "95", "ref_high": "130"}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "unit-tail mismatch: {out}");
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{bp_item}/accept"),
+        json!({"edits": {"printed_ref_range": "100 - 130 mmHg", "ref_low": "100", "ref_high": "130"}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "Opus m5 unit-tail matching bounds: {out}");
+    Ok(())
+}
+
+/// Helper: import a FHIR bundle containing `entries` for Alex and accept all queued candidate rows.
+async fn import_and_accept_fhir(a: &TestApp, pid: Uuid, tag: &str, entries: Vec<Value>) -> R {
+    let mut all_entries = vec![json!({
+        "resource": {
+            "resourceType": "Patient",
+            "id": "alex-rivera",
+            "name": [{"text": "Alex Rivera"}],
+            "birthDate": "2008-12-07"
+        }
+    })];
+    all_entries.extend(entries);
     let bundle = json!({
         "resourceType": "Bundle",
         "type": "collection",
-        "entry": [
-            {
-                "resource": {
-                    "resourceType": "Patient",
-                    "id": "alex-rivera",
-                    "name": [{"text": "Alex Rivera"}],
-                    "birthDate": "2008-12-07"
-                }
-            },
-            {
-                "resource": {
-                    "resourceType": "Observation",
-                    "id": "unreadable-display-ucum",
-                    "status": "final",
-                    "category": [{"coding": [{"code": "laboratory"}]}],
-                    "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}], "text": "Unreadable Display Glucose"},
-                    "subject": {"reference": "Patient/alex-rivera"},
-                    "effectiveDateTime": AT18,
-                    "valueQuantity": {
-                        "value": 120,
-                        "unit": "mg per deciliter",
-                        "system": "http://unitsofmeasure.org",
-                        "code": "mg/dL"
-                    },
-                    "referenceRange": [{
-                        "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
-                        "high": {"value": 100, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"}
-                    }]
-                }
-            },
-            {
-                "resource": {
-                    "resourceType": "Observation",
-                    "id": "scale-conflict-o1",
-                    "status": "final",
-                    "category": [{"coding": [{"code": "laboratory"}]}],
-                    "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}], "text": "Scale Conflict O1"},
-                    "subject": {"reference": "Patient/alex-rivera"},
-                    "effectiveDateTime": AT18,
-                    "valueQuantity": {
-                        "value": 5,
-                        "unit": "mmol/L",
-                        "system": "http://unitsofmeasure.org",
-                        "code": "mmol/L"
-                    },
-                    "referenceRange": [{
-                        "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
-                        "high": {"value": 5.6, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": "mmol/L"},
-                        "text": "70 - 100"
-                    }]
-                }
-            },
-            {
-                "resource": {
-                    "resourceType": "Observation",
-                    "id": "mgdl-unitless-range-no-flag",
-                    "status": "final",
-                    "category": [{"coding": [{"code": "laboratory"}]}],
-                    "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}], "text": "Mgdl Unitless Range"},
-                    "subject": {"reference": "Patient/alex-rivera"},
-                    "effectiveDateTime": AT18,
-                    "valueQuantity": {
-                        "value": 120,
-                        "unit": "mg/dL",
-                        "system": "http://unitsofmeasure.org",
-                        "code": "mg/dL"
-                    },
-                    "referenceRange": [{
-                        "low": {"value": 70},
-                        "high": {"value": 100},
-                        "text": "70 - 100",
-                        "extension": [{"url": ownhealth_core::fhir::local::REF_BASIS_UNITLESS_EXTENSION, "valueBoolean": true}]
-                    }]
-                }
-            }
-        ]
+        "entry": all_entries
     });
-    {
-        let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
-        let mut conn = a.rt.pool.acquire().await?;
-        let profile = ownhealth_core::access::get_profile(&mut conn, pid)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("profile"))?;
-        let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
-        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "r6-bundle", "FHIR").await?;
-        tx.commit().await?;
-    }
-    // Accept any queued candidate rows from the import.
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("profile"))?;
+    let doc = synthetic_doc(a, "en", "application/fhir+json").await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, tag, "FHIR").await?;
+    tx.commit().await?;
+    drop(conn);
     let open_items: Vec<Uuid> = sqlx::query_scalar(
         "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
     )
@@ -8909,18 +8927,96 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
     .fetch_all(&a.rt.pool)
     .await?;
     for item in open_items {
-        let (s, out) = post(&a, "alex", &format!("/review/{item}/accept"), json!({})).await?;
-        assert_eq!(s, StatusCode::OK, "r6 accept: {out}");
+        let (s, out) = post(a, "alex", &format!("/review/{item}/accept"), json!({})).await?;
+        assert_eq!(s, StatusCode::OK, "{tag} accept: {out}");
     }
+    Ok(())
+}
 
-    // Coverage loss: mg/dL value with explicitly unitless range produces no flag.
-    let unitless_range_row = fixpoint_row(&a, pid, "Mgdl Unitless Range").await?;
-    assert_eq!(unitless_range_row.interpretation, None);
+/// Coverage: a `mg/dL` value with an explicitly unitless range (`REF_BASIS_UNITLESS_EXTENSION`)
+/// stays unflagged.
+#[tokio::test]
+async fn mgdl_value_with_explicit_unitless_range_is_unflagged() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r7-unitless-range",
+        vec![json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "mgdl-unitless-range-no-flag",
+                "status": "final",
+                "category": [{"coding": [{"code": "laboratory"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}], "text": "Mgdl Unitless Range"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": AT18,
+                "valueQuantity": {
+                    "value": 120,
+                    "unit": "mg/dL",
+                    "system": "http://unitsofmeasure.org",
+                    "code": "mg/dL"
+                },
+                "referenceRange": [{
+                    "low": {"value": 70},
+                    "high": {"value": 100},
+                    "text": "70 - 100",
+                    "extension": [{"url": ownhealth_core::fhir::local::REF_BASIS_UNITLESS_EXTENSION, "valueBoolean": true}]
+                }]
+            }
+        })],
+    )
+    .await?;
+    let row = fixpoint_row(&a, pid, "Mgdl Unitless Range").await?;
+    assert_eq!(row.interpretation, None);
+    Ok(())
+}
 
-    // 3a. HTTP manual correction (changes src.kind from fhir_import to manual_entry) keeps mg/dL and H.
+/// CR 4944597959 + 4944598020: FHIR UCUM `mg/dL` with unreadable display `"mg per deciliter"`
+/// keeps `mg/dL` and flag `H` across HTTP correction, MCP correction, and `rederive`.
+#[tokio::test]
+async fn fhir_unreadable_display_ucum_survives_two_corrections_and_rederive() -> R {
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let token = mcp_token(&a, pid, uid).await?;
+
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r7-unreadable-display",
+        vec![json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "unreadable-display-ucum",
+                "status": "final",
+                "category": [{"coding": [{"code": "laboratory"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}], "text": "Unreadable Display Glucose"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": AT18,
+                "valueQuantity": {
+                    "value": 120,
+                    "unit": "mg per deciliter",
+                    "system": "http://unitsofmeasure.org",
+                    "code": "mg/dL"
+                },
+                "referenceRange": [{
+                    "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                    "high": {"value": 100, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"}
+                }]
+            }
+        })],
+    )
+    .await?;
+
     let orig = fixpoint_row(&a, pid, "Unreadable Display Glucose").await?;
     assert_eq!(orig.interpretation.as_deref(), Some("H"));
     assert_eq!(orig.unit_ucum.as_deref(), Some("mg/dL"));
+
     let (s, out) = post(
         &a,
         "alex",
@@ -8940,7 +9036,6 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
     assert_eq!(after_http.interpretation.as_deref(), Some("H"));
     assert_eq!(after_http.unit_ucum.as_deref(), Some("mg/dL"));
 
-    // 3b. Second correction via MCP (after provenance already changed!) STILL keeps mg/dL and H.
     let listed = mcp_tool(
         &a,
         &token,
@@ -8972,52 +9067,243 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
     assert_eq!(after_mcp.interpretation.as_deref(), Some("H"));
     assert_eq!(after_mcp.unit_ucum.as_deref(), Some("mg/dL"));
 
-    // 4. CR 4944597905 + O1: inactive scale-conflict row stays inactive across FHIR export->reimport
-    //    AND across a rename via MCP correction.
-    let conflict = fixpoint_row(&a, pid, "Scale Conflict O1").await?;
+    let mut conn = a.rt.pool.acquire().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    Ok(())
+}
+
+/// Lead Rule A + M3 (4950292144 / 4944598007 / 4944598020): two consecutive note-only corrections
+/// plus `rederive` on a FHIR `m/uL` RBC row with NO reference range keep `unit_ucum = "m/uL"`,
+/// and on a `mg/dL` row with a bound keep `H`.
+#[tokio::test]
+async fn fhir_m_per_ul_no_range_survives_two_note_only_corrections_and_rederive() -> R {
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let token = mcp_token(&a, pid, uid).await?;
+
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r7-m-per-ul-no-range",
+        vec![
+            json!({
+                "resource": {
+                    "resourceType": "Observation",
+                    "id": "rbc-m-per-ul-no-range",
+                    "status": "final",
+                    "category": [{"coding": [{"code": "laboratory"}]}],
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "789-8"}], "text": "RBC No Range"},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": AT18,
+                    "valueQuantity": {
+                        "value": 4.5,
+                        "unit": "m/uL",
+                        "system": "http://unitsofmeasure.org",
+                        "code": "m/uL"
+                    }
+                }
+            }),
+            json!({
+                "resource": {
+                    "resourceType": "Observation",
+                    "id": "glucose-mgdl-with-bound",
+                    "status": "final",
+                    "category": [{"coding": [{"code": "laboratory"}]}],
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}], "text": "Glucose Bound H"},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": AT18,
+                    "valueQuantity": {
+                        "value": 120,
+                        "unit": "mg/dL",
+                        "system": "http://unitsofmeasure.org",
+                        "code": "mg/dL"
+                    },
+                    "referenceRange": [{
+                        "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                        "high": {"value": 100, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"}
+                    }]
+                }
+            }),
+        ],
+    )
+    .await?;
+
+    // RBC row with NO reference range: 2 consecutive note-only corrections (HTTP + MCP) + rederive.
+    let rbc0 = fixpoint_row(&a, pid, "RBC No Range").await?;
+    assert_eq!(rbc0.unit_ucum.as_deref(), Some("m/uL"));
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "RBC No Range",
+            "value": "4.5",
+            "unit": "m/uL",
+            "effective_at": AT18,
+            "corrects": rbc0.id,
+            "reason": "1st note-only correction"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "1st note-only HTTP fix: {out}");
+    let rbc1 = fixpoint_row(&a, pid, "RBC No Range").await?;
+    assert_eq!(rbc1.unit_ucum.as_deref(), Some("m/uL"));
+
+    let listed = mcp_tool(
+        &a,
+        &token,
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": rbc1.id}),
+    )
+    .await?;
+    let queued = mcp_tool(
+        &a,
+        &token,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "observation",
+            "op": "correct",
+            "target": {"id": rbc1.id, "version": listed["data"]["records"][0]["version"]},
+            "reason": "2nd note-only correction",
+            "fields": {"value": "4.8"}
+        }),
+    )
+    .await?;
+    let prop_id = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+    let (s, out) = post(&a, "alex", &format!("/review/{prop_id}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "2nd MCP fix: {out}");
+    let rbc2 = fixpoint_row(&a, pid, "RBC No Range").await?;
+    assert_eq!(rbc2.unit_ucum.as_deref(), Some("m/uL"));
+
+    // Glucose row with bound: 2 consecutive note-only corrections keep `H`.
+    let g0 = fixpoint_row(&a, pid, "Glucose Bound H").await?;
+    assert_eq!(g0.interpretation.as_deref(), Some("H"));
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Glucose Bound H",
+            "value": "120",
+            "unit": "mg/dL",
+            "effective_at": AT18,
+            "corrects": g0.id,
+            "reason": "1st note-only"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "glucose 1st fix: {out}");
+    let g1 = fixpoint_row(&a, pid, "Glucose Bound H").await?;
+    assert_eq!(g1.interpretation.as_deref(), Some("H"));
+
+    let mut conn = a.rt.pool.acquire().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    drop(conn);
+    let rbc_final = fixpoint_row(&a, pid, "RBC No Range").await?;
+    assert_eq!(rbc_final.unit_ucum.as_deref(), Some("m/uL"));
+    let g_final = fixpoint_row(&a, pid, "Glucose Bound H").await?;
+    assert_eq!(g_final.interpretation.as_deref(), Some("H"));
+    Ok(())
+}
+
+/// CR 4944597905: inactive range stays inactive across FHIR export -> reimport.
+#[tokio::test]
+async fn inactive_range_stays_inactive_across_fhir_roundtrip() -> R {
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r7-inactive-src",
+        vec![json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "scale-conflict-rt-src",
+                "status": "final",
+                "category": [{"coding": [{"code": "laboratory"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}], "text": "Scale Conflict Src"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": AT18,
+                "valueQuantity": {
+                    "value": 5,
+                    "unit": "mmol/L",
+                    "system": "http://unitsofmeasure.org",
+                    "code": "mmol/L"
+                },
+                "referenceRange": [{
+                    "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                    "high": {"value": 5.6, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": "mmol/L"},
+                    "text": "70 - 100"
+                }]
+            }
+        })],
+    )
+    .await?;
+    let conflict = fixpoint_row(&a, pid, "Scale Conflict Src").await?;
     assert!(conflict.basis().is_some_and(|b| b.inactive));
     assert_eq!(conflict.interpretation, None);
+
     let mut rt_res = conflict.fhir.clone();
     rt_res["subject"] = json!({"reference": "Patient/alex-rivera"});
     rt_res["id"] = json!("scale-conflict-rt");
     rt_res["code"]["text"] = json!("Scale Conflict RT");
-    let rt_bundle = json!({
-        "resourceType": "Bundle",
-        "type": "collection",
-        "entry": [
-            {"resource": {"resourceType": "Patient", "id": "alex-rivera", "name": [{"text": "Alex Rivera"}], "birthDate": "2008-12-07"}},
-            {"resource": rt_res}
-        ]
-    });
-    {
-        let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&rt_bundle)?, false)?;
-        let mut conn = a.rt.pool.acquire().await?;
-        let profile = ownhealth_core::access::get_profile(&mut conn, pid)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("profile"))?;
-        let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
-        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        ownhealth_ingest_structured::fhir::import_read(&mut tx, &file, &profile, doc, "r6-inactive-rt", "FHIR").await?;
-        tx.commit().await?;
-    }
-    let rt_items: Vec<Uuid> = sqlx::query_scalar(
-        "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
-    )
-    .bind(pid)
-    .fetch_all(&a.rt.pool)
-    .await?;
-    for item in rt_items {
-        let (s, out) = post(&a, "alex", &format!("/review/{item}/accept"), json!({})).await?;
-        assert_eq!(s, StatusCode::OK, "inactive rt accept: {out}");
-    }
+    import_and_accept_fhir(&a, pid, "r7-inactive-rt", vec![json!({"resource": rt_res})]).await?;
     let rt_conflict = fixpoint_row(&a, pid, "Scale Conflict RT").await?;
     assert!(
         rt_conflict.basis().is_some_and(|b| b.inactive),
         "4944597905: inactive range must stay inactive after FHIR export->reimport"
     );
     assert_eq!(rt_conflict.interpretation, None);
+    Ok(())
+}
 
-    // O1: rename scale-conflict row via MCP correction -> stays inactive and unflagged.
+/// O1 (CR 4944597997): renaming a scale-conflict row via MCP correction keeps the range inactive.
+#[tokio::test]
+async fn scale_conflict_rename_keeps_range_inactive() -> R {
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let token = mcp_token(&a, pid, uid).await?;
+
+    import_and_accept_fhir(
+        &a,
+        pid,
+        "r7-o1-rename",
+        vec![json!({
+            "resource": {
+                "resourceType": "Observation",
+                "id": "scale-conflict-o1",
+                "status": "final",
+                "category": [{"coding": [{"code": "laboratory"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}], "text": "Scale Conflict O1"},
+                "subject": {"reference": "Patient/alex-rivera"},
+                "effectiveDateTime": AT18,
+                "valueQuantity": {
+                    "value": 5,
+                    "unit": "mmol/L",
+                    "system": "http://unitsofmeasure.org",
+                    "code": "mmol/L"
+                },
+                "referenceRange": [{
+                    "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                    "high": {"value": 5.6, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": "mmol/L"},
+                    "text": "70 - 100"
+                }]
+            }
+        })],
+    )
+    .await?;
+    let conflict = fixpoint_row(&a, pid, "Scale Conflict O1").await?;
     let listed = mcp_tool(
         &a,
         &token,
@@ -9048,10 +9334,159 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
     let renamed_conflict = fixpoint_row(&a, pid, "Scale Conflict O1 Renamed").await?;
     assert!(renamed_conflict.basis().is_some_and(|b| b.inactive));
     assert_eq!(renamed_conflict.interpretation, None);
+    Ok(())
+}
 
-    // 5. O4 + O5 + O8: case/whitespace-only name edit and range edit preserve `keep_identity`,
-    //    while clearing a pinned LOINC (`loinc: null` via MCP) drops `keep_identity`.
-    let pinned_item = {
+/// Items 1 (4950292118), 10 (Opus m2), O4, O5, O8:
+/// - accent/case/whitespace-only name edit (`"Hemoglobína"` -> `" hemoglobina "`) and range edit
+///   preserve `keep_identity`;
+/// - clearing `printed_ref_range: null` on a pinned candidate preserves `keep_identity`;
+/// - clearing a pinned LOINC (`loinc: null` via MCP) drops `keep_identity` and re-derives.
+#[tokio::test]
+async fn pinned_identity_survives_accent_fold_range_clear_and_drops_on_loinc_clear() -> R {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+
+    ownhealth_ingest_structured::register_judge();
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let token = mcp_token(&a, pid, uid).await?;
+
+    let queue_pinned = |name: &str| {
+        let a = &a;
+        async move {
+            let mut conn = a.rt.pool.acquire().await?;
+            create_item(
+                &mut conn,
+                &ReviewItemIn {
+                    household_id: Some(a.family.household_id),
+                    profile_id: Some(pid),
+                    kind: "candidate_row".into(),
+                    payload: json!({
+                        "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
+                            profile_id: Some(pid),
+                            ..ownhealth_core::provenance::SrcIn::new("manual")
+                        })?,
+                        "observation": {
+                            "profile_id": pid,
+                            "printed_name": name,
+                            "printed_value": "95",
+                            "value_num": "95",
+                            "printed_unit": "mg/dL",
+                            "printed_ref_range": "70 - 110",
+                            "ref_low": "70",
+                            "ref_high": "110",
+                            "ref_basis": {
+                                "source": "printed",
+                                "unit": "mg/dL",
+                                "lang": "en",
+                                "keep_identity": true
+                            },
+                            "alias_group": "ldl_c",
+                            "loinc": "13457-7",
+                            "derivation_version": "test",
+                            "effective_at": AT18,
+                        }
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+
+    // 1. Item 10 (Opus m2) + O5 + O8: accent/case/whitespace-only name edit + range edit keeps pin.
+    let item1 = queue_pinned("Hemoglobína").await?;
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item1}/accept"),
+        json!({"edits": {"printed_name": " hemoglobina ", "printed_ref_range": "60 - 130"}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "Opus m2 + O8 accept: {out}");
+    let row1 = fixpoint_row(&a, pid, " hemoglobina ").await?;
+    assert_eq!(
+        row1.alias_group, "ldl_c",
+        "accent-fold name edit must keep pinned alias_group"
+    );
+    assert!(
+        row1.basis().is_some_and(|b| b.keep_identity),
+        "accent-fold name edit + range edit must preserve keep_identity"
+    );
+
+    // 2. Item 1 (CR 4950292118): clearing `printed_ref_range: null` keeps `keep_identity`.
+    let item2 = queue_pinned("Glucose Clear Range").await?;
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item2}/accept"),
+        json!({"edits": {"printed_ref_range": null}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "4950292118 null range clear: {out}");
+    let row2 = fixpoint_row(&a, pid, "Glucose Clear Range").await?;
+    assert_eq!(row2.alias_group, "ldl_c");
+    assert!(
+        row2.basis().is_some_and(|b| b.keep_identity),
+        "4950292118: clearing printed_ref_range to null must preserve keep_identity"
+    );
+
+    // 3. O4: clearing the pinned LOINC via MCP (`loinc: null`) drops `keep_identity` and re-derives.
+    let item3 = queue_pinned("Glucose").await?;
+    let (s, out) = post(&a, "alex", &format!("/review/{item3}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "item3 accept: {out}");
+    let row3 = fixpoint_row(&a, pid, "Glucose").await?;
+    let listed = mcp_tool(
+        &a,
+        &token,
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": row3.id}),
+    )
+    .await?;
+    let queued = mcp_tool(
+        &a,
+        &token,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "observation",
+            "op": "correct",
+            "target": {"id": row3.id, "version": listed["data"]["records"][0]["version"]},
+            "reason": "O4 clear pinned LOINC",
+            "fields": {"loinc": null}
+        }),
+    )
+    .await?;
+    let prop_id = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+    let (s, out) = post(&a, "alex", &format!("/review/{prop_id}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "O4 clear loinc accept: {out}");
+    let unpinned = fixpoint_row(&a, pid, "Glucose").await?;
+    assert!(
+        !unpinned.basis().is_some_and(|b| b.keep_identity),
+        "O4 clearing pinned LOINC must drop keep_identity"
+    );
+    assert_eq!(
+        unpinned.alias_group, "glucose",
+        "O4 must re-derive after clearing LOINC"
+    );
+    Ok(())
+}
+
+/// Item 3 (CR 4950292175): a legacy non-FHIR queued row with no `ref_basis` checks a retained
+/// bound against the PRE-edit unit and refuses a partial bound edit when the unit changed scale.
+#[tokio::test]
+async fn legacy_pdf_partial_bound_edit_refuses_cross_scale_unit_change() -> R {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let item = {
         let mut conn = a.rt.pool.acquire().await?;
         create_item(
             &mut conn,
@@ -9066,22 +9501,18 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
                     })?,
                     "observation": {
                         "profile_id": pid,
+                        "category": "laboratory",
+                        "source_kind": "clinical",
                         "printed_name": "Glucose",
-                        "printed_value": "95",
-                        "value_num": "95",
+                        "printed_value": "92",
+                        "value_num": "92",
                         "printed_unit": "mg/dL",
+                        "unit_ucum": "mg/dL",
                         "printed_ref_range": "70 - 110",
                         "ref_low": "70",
                         "ref_high": "110",
-                        "ref_basis": {
-                            "source": "printed",
-                            "unit": "mg/dL",
-                            "lang": "en",
-                            "keep_identity": true
-                        },
-                        "alias_group": "ldl_c",
-                        "loinc": "13457-7",
-                        "derivation_version": "test",
+                        "alias_group": "glucose",
+                        "derivation_version": "legacy",
                         "effective_at": AT18,
                     }
                 }),
@@ -9090,61 +9521,23 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
         )
         .await?
     };
-    // O5 + O8: case-only name tweak + range edit keeps `ldl_c` and `keep_identity: true`.
+
+    // Editing unit from mg/dL -> mmol/L while keeping ref_low=70 (mg/dL) must be refused (422).
     let (s, out) = post(
         &a,
         "alex",
-        &format!("/review/{pinned_item}/accept"),
-        json!({"edits": {"printed_name": " glucose ", "printed_ref_range": "60 - 130"}}),
+        &format!("/review/{item}/accept"),
+        json!({"edits": {"printed_unit": "mmol/L", "ref_high": "6.1"}}),
     )
     .await?;
-    assert_eq!(s, StatusCode::OK, "O5+O8 accept: {out}");
-    let pinned_row = fixpoint_row(&a, pid, " glucose ").await?;
-    assert_eq!(pinned_row.alias_group, "ldl_c", "O5+O8 must keep pinned alias_group");
-    assert!(
-        pinned_row.basis().is_some_and(|b| b.keep_identity),
-        "O5+O8 must preserve keep_identity across range edit"
-    );
-
-    // O4: clearing the pinned LOINC via MCP (`loinc: null`) drops `keep_identity` and re-derives.
-    let listed = mcp_tool(
-        &a,
-        &token,
-        "list_records",
-        json!({"profile": "alex", "kind": "observation", "id": pinned_row.id}),
-    )
-    .await?;
-    let queued = mcp_tool(
-        &a,
-        &token,
-        "propose_change",
-        json!({
-            "profile": "alex",
-            "request_id": Uuid::new_v4(),
-            "record_kind": "observation",
-            "op": "correct",
-            "target": {"id": pinned_row.id, "version": listed["data"]["records"][0]["version"]},
-            "reason": "O4 clear pinned LOINC",
-            "fields": {"loinc": null}
-        }),
-    )
-    .await?;
-    let prop_id = queued["data"]["proposal_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
-    let (s, out) = post(&a, "alex", &format!("/review/{prop_id}/accept"), json!({})).await?;
-    assert_eq!(s, StatusCode::OK, "O4 clear loinc accept: {out}");
-    let unpinned = fixpoint_row(&a, pid, " glucose ").await?;
-    assert!(
-        !unpinned.basis().is_some_and(|b| b.keep_identity),
-        "O4 clearing pinned LOINC must drop keep_identity"
-    );
     assert_eq!(
-        unpinned.alias_group, "glucose",
-        "O4 must re-derive after clearing LOINC"
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "4950292175 cross-scale partial edit must be refused: {out}"
     );
-
-    let mut conn = a.rt.pool.acquire().await?;
-    assert_eq!(ownhealth_normalize::rederive(&mut conn, Some(pid), None).await?, 0);
+    assert!(
+        out.to_string().contains("not in the value's unit"),
+        "expected unit mismatch error, got: {out}"
+    );
     Ok(())
 }

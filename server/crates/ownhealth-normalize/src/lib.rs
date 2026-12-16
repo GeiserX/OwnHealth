@@ -45,11 +45,12 @@ pub mod units;
 
 pub use store::{
     AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
-    ValueSource, add_alias, age_at, basis_with_unit, carried_ucum_for, derive_canonical_fields, has_fhir_bounds, judge,
-    known_sex, normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row,
-    normalize_row, range_language, read_basis, rederive, register, register_sent_ranges, report_provider,
-    resolve_stored_range, resource_language, stored_basis, stored_value_ucum, value_ucum,
+    ValueSource, add_alias, age_at, carried_ucum_for, derive_canonical_fields, has_fhir_bounds, judge, known_sex,
+    normalize_correction, normalize_correction_edited, normalize_pdf_row, normalize_received_row, normalize_row,
+    range_language, read_basis, rederive, register, register_sent_ranges, report_provider, resolve_stored_range,
+    resource_language, stored_basis, stored_value_ucum, value_ucum,
 };
+pub use units::UnitInput;
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
 
@@ -342,7 +343,7 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
 }
 
 pub fn parse_value(printed: &str, locale: &Locale, unit: Option<&str>) -> Result<ParsedValue> {
-    let ucum = non_empty(unit).and_then(to_ucum);
+    let ucum = units::read_unit(non_empty(unit), units::UnitOrigin::DisplayUcum);
     let v = text::parse_value(printed, locale, ucum.as_deref());
     Ok(ParsedValue {
         printed: printed.to_string(),
@@ -354,7 +355,7 @@ pub fn parse_value(printed: &str, locale: &Locale, unit: Option<&str>) -> Result
 }
 
 pub fn to_ucum(printed_unit: &str) -> Option<String> {
-    units::to_ucum(Some(printed_unit))
+    units::read_unit(Some(printed_unit), units::UnitOrigin::DisplayUcum)
 }
 
 pub fn canonical_unit(alias_group: &str) -> Option<String> {
@@ -424,15 +425,15 @@ pub fn fraction_to_decimal(x: &BigRational) -> Option<Decimal> {
 }
 
 /// None when the conversion is not possible (the row then gets `unit_unconvertible`).
-pub fn convert(value: Decimal, from_ucum: &str, to_ucum: &str, alias_group: &str) -> Result<Option<Decimal>> {
-    if from_ucum == to_ucum {
+pub fn convert(value: Decimal, from_ucum: &str, target_ucum: &str, alias_group: &str) -> Result<Option<Decimal>> {
+    if from_ucum == target_ucum {
         return Ok(Some(value));
     }
     let m = tables::molar().get(alias_group);
     let out = units::convert_fraction(
         &tables::decimal_fraction(&value),
         from_ucum,
-        to_ucum,
+        target_ucum,
         alias_group,
         m.and_then(|m| m.g_per_mol.as_ref()),
         m.and_then(|m| m.valence),
@@ -441,7 +442,7 @@ pub fn convert(value: Decimal, from_ucum: &str, to_ucum: &str, alias_group: &str
 }
 
 pub fn parse_range(printed: &str, locale: &Locale, unit: Option<&str>) -> Result<Vec<RefRange>> {
-    let ucum = non_empty(unit).and_then(to_ucum);
+    let ucum = units::read_unit(non_empty(unit), units::UnitOrigin::DisplayUcum);
     Ok(text::parse_range(printed, locale, ucum.as_deref()))
 }
 
@@ -549,7 +550,17 @@ pub async fn resolve_analyte(
     printed_name: &str,
     q: &ResolveQuery<'_>,
 ) -> Result<Resolution> {
-    let ucum = non_empty(q.unit).and_then(to_ucum);
+    let unit = non_empty(q.unit).map(UnitInput::Display);
+    resolve_analyte_with_unit(conn, printed_name, unit, q).await
+}
+
+async fn resolve_analyte_with_unit(
+    conn: Option<&mut PgConnection>,
+    printed_name: &str,
+    unit: Option<UnitInput<'_>>,
+    q: &ResolveQuery<'_>,
+) -> Result<Resolution> {
+    let ucum = unit.and_then(UnitInput::as_ucum);
     let query = resolve::Query {
         lang: q.lang,
         unit_ucum: ucum.as_deref(),
@@ -716,7 +727,7 @@ pub fn apply_derived_identity(
 /// The truth and parsed layers `derive` reads.
 pub struct DeriveIn<'a> {
     pub printed_name: &'a str,
-    pub printed_unit: Option<&'a str>,
+    pub unit: Option<UnitInput<'a>>,
     pub value: Option<Decimal>,
     pub comparator: Option<&'a str>,
     pub text_code: Option<&'a str>,
@@ -751,12 +762,14 @@ async fn derive_measurement(
     use text::py_repr;
     let mut checks: Vec<Check> = Vec::new();
     let text_result = x.value.is_none() && x.text_code.is_some();
-    let mut res = resolve_analyte(
+    let raw_unit = x.unit.map(UnitInput::raw);
+    let mut res = resolve_analyte_with_unit(
         conn,
         x.printed_name,
+        x.unit,
         &ResolveQuery {
             lang: x.lang,
-            unit: x.printed_unit,
+            unit: raw_unit,
             specimen: x.specimen,
             method: x.method,
             provider: x.provider,
@@ -770,7 +783,7 @@ async fn derive_measurement(
     let codes = tables::loinc_codes();
     let given = non_empty(x.loinc);
     let code = given.and_then(|l| codes.get(l));
-    let printed_ucum = non_empty(x.printed_unit).and_then(to_ucum);
+    let printed_ucum = x.unit.and_then(UnitInput::as_ucum);
     if let (Some(l), None) = (given, code) {
         // A structured source can supply a valid code with no local mapping. A candidate
         // group suggested by the name needs a separate identity check even in that case.
@@ -854,10 +867,10 @@ async fn derive_measurement(
                 ucum.is_none()
             } else {
                 // a titre takes no unit: a placeholder (`-`) is no unit, a real unit we cannot read is
-                !units::is_absent_unit(x.printed_unit) && printed_ucum.is_none()
+                !units::is_absent_unit(raw_unit) && printed_ucum.is_none()
             };
         if bad_unit {
-            let what = match non_empty(x.printed_unit) {
+            let what = match non_empty(raw_unit) {
                 Some(pu) => format!(
                     "unit {} ({})",
                     py_repr(pu),
@@ -903,7 +916,7 @@ async fn derive_measurement(
                 "unit_unconvertible",
                 format!(
                     "{} does not convert to {cu} for {}",
-                    non_empty(x.printed_unit).unwrap_or("no unit"),
+                    non_empty(raw_unit).unwrap_or("no unit"),
                     res.alias_group
                 ),
             ));

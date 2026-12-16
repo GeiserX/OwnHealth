@@ -1384,11 +1384,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn judged_fhir_exports_ref_applies_unitless_extension_and_preserves_non_ucum_quantity() {
+    fn sample_judged_obs() -> (ObservationIn, EffectiveTiming) {
         let at = chrono::DateTime::parse_from_rfc3339("2026-09-14T08:00:00Z").expect("at");
         let timing = EffectiveTiming::exact(at);
-        let mut obs = ObservationIn::from_json(json!({
+        let obs = ObservationIn::from_json(json!({
             "profile_id": uuid::Uuid::nil(),
             "printed_name": "Glucose",
             "printed_value": "92",
@@ -1405,33 +1404,23 @@ mod tests {
             "effective_at": "2026-09-14T08:00:00+00:00",
         }))
         .expect("obs");
+        (obs, timing)
+    }
+
+    #[test]
+    fn judged_fhir_exports_ref_applies_and_unitless_extension() {
+        let (obs, timing) = sample_judged_obs();
         let rr = Judged::of_new(&obs, timing).reference_range();
         assert_eq!(rr[0]["age"]["low"]["value"], json!(18));
         assert_eq!(rr[0]["age"]["low"]["code"], json!("a"));
         assert_eq!(rr[0]["appliesTo"][0]["coding"][0]["code"], json!("248152002"));
         assert_eq!(rr[0]["extension"][0]["url"], json!(local::REF_BASIS_UNITLESS_EXTENSION));
         assert_eq!(rr[0]["extension"][0]["valueBoolean"], json!(true));
+    }
 
-        // Non-UCUM valueQuantity system/code is preserved when unit was not edited.
-        obs.unit_ucum = None;
-        obs.printed_unit = Some("custom-u".into());
-        let sent = serde_json::from_value::<Map<String, Value>>(json!({
-            "resourceType": "Observation",
-            "effectiveDateTime": "2026-09-14T08:00:00+00:00",
-            "valueQuantity": {
-                "value": 92,
-                "unit": "custom-u",
-                "system": "http://example.org/units",
-                "code": "CU"
-            }
-        }))
-        .expect("sent");
-        let applied = Judged::of_new(&obs, timing).from_part(ValuePart::Resource).apply(sent);
-        assert_eq!(applied["valueQuantity"]["system"], json!("http://example.org/units"));
-        assert_eq!(applied["valueQuantity"]["code"], json!("CU"));
-
-        // M4 + O7: unitless/dimensionless analytes ({INR}, [pH], 1) with no printed_unit must NOT
-        // emit REF_BASIS_UNITLESS_EXTENSION, so export->import round-trips keep judging.
+    #[test]
+    fn judged_fhir_omits_unitless_extension_for_dimensionless_analytes() {
+        let (obs, timing) = sample_judged_obs();
         for code in ["{INR}", "[pH]", "1"] {
             let mut unitless = obs.clone();
             unitless.printed_unit = None;
@@ -1442,9 +1431,12 @@ mod tests {
                 "{code} must not emit REF_BASIS_UNITLESS_EXTENSION: {rr}"
             );
         }
+    }
 
-        // 4944597905: inactive basis emits REF_BASIS_INACTIVE_EXTENSION so reimport keeps it inactive.
-        let mut inactive_obs = obs.clone();
+    #[test]
+    fn judged_fhir_exports_inactive_extension() {
+        let (obs, timing) = sample_judged_obs();
+        let mut inactive_obs = obs;
         inactive_obs.ref_low = None;
         inactive_obs.ref_high = None;
         inactive_obs.printed_ref_range = Some("70 - 110".into());
@@ -1462,11 +1454,31 @@ mod tests {
             json!(local::REF_BASIS_INACTIVE_EXTENSION)
         );
         assert_eq!(rr_inactive[0]["extension"][0]["valueBoolean"], json!(true));
+    }
 
-        // fhir.rs:550 minor: non-UCUM valueQuantity with `code` only (no `unit`) keeps system/code.
+    #[test]
+    fn judged_fhir_preserves_non_ucum_quantity_on_value_only_edit() {
+        let (mut obs, timing) = sample_judged_obs();
+        obs.unit_ucum = None;
+        obs.printed_unit = Some("custom-u".into());
+        let sent = serde_json::from_value::<Map<String, Value>>(json!({
+            "resourceType": "Observation",
+            "effectiveDateTime": "2026-09-14T08:00:00+00:00",
+            "valueQuantity": {
+                "value": 92,
+                "unit": "custom-u",
+                "system": "http://example.org/units",
+                "code": "CU"
+            }
+        }))
+        .expect("sent");
+        let applied = Judged::of_new(&obs, timing).from_part(ValuePart::Resource).apply(sent);
+        assert_eq!(applied["valueQuantity"]["system"], json!("http://example.org/units"));
+        assert_eq!(applied["valueQuantity"]["code"], json!("CU"));
+
+        // Non-UCUM valueQuantity with `code` only (no `unit`) keeps system/code.
         let mut code_only_obs = obs.clone();
         code_only_obs.printed_unit = Some("CU".into());
-        code_only_obs.unit_ucum = None;
         let sent_code_only: Map<String, Value> = serde_json::from_value(json!({
             "resourceType": "Observation",
             "status": "final",
@@ -1487,8 +1499,7 @@ mod tests {
         );
         assert_eq!(applied_code_only["valueQuantity"]["code"], json!("CU"));
 
-        // 4936134450: value-only edit (Rebuilt.value=true, Rebuilt.unit=false) preserves non-UCUM
-        // valueQuantity system/code; unit edit (Rebuilt.unit=true) replaces them.
+        // 4936134450: value-only edit preserves non-UCUM system/code; unit edit replaces them.
         let sent_obs = json!({
             "resourceType": "Observation",
             "status": "final",
@@ -1511,7 +1522,7 @@ mod tests {
         assert_eq!(stored_val["valueQuantity"]["system"], json!("http://example.org/units"));
         assert_eq!(stored_val["valueQuantity"]["code"], json!("CU"));
 
-        let mut unit_edited = value_only.clone();
+        let mut unit_edited = value_only;
         unit_edited.printed_unit = Some("mg/dL".into());
         unit_edited.unit_ucum = Some("mg/dL".into());
         let mut r_unit = Rebuilt::default();
