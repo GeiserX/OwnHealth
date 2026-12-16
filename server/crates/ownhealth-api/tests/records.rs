@@ -8816,7 +8816,7 @@ async fn vital_signs_typed_bounds_validate_text_and_allow_unit_tail() -> R {
     ownhealth_ingest_structured::register_judge();
     let a = app().await?;
     let pid = a.family.profile("alex");
-    let queue_vital = |name: &str, range: &str, lo: &str, hi: &str| {
+    let queue_vital = |name: &'static str, range: &'static str, lo: &'static str, hi: &'static str| {
         let a = &a;
         async move {
             let mut conn = a.rt.pool.acquire().await?;
@@ -9353,7 +9353,7 @@ async fn pinned_identity_survives_accent_fold_range_clear_and_drops_on_loinc_cle
     let uid = a.family.user("alex");
     let token = mcp_token(&a, pid, uid).await?;
 
-    let queue_pinned = |name: &str| {
+    let queue_pinned = |name: &'static str| {
         let a = &a;
         async move {
             let mut conn = a.rt.pool.acquire().await?;
