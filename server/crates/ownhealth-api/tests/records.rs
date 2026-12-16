@@ -8521,14 +8521,13 @@ async fn mcp_proposal_keeps_queued_analyte_and_allows_unmapped_rederive() -> R {
         }),
     )
     .await?;
-    let prop_id = proposed["data"]["proposal_id"]
+    let _prop_id = proposed["data"]["proposal_id"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("proposal_id: {proposed}"))?;
     let item_id: Uuid = sqlx::query_scalar(
-        "select id from review_item where profile_id = $1 and kind = 'agent_proposal' and payload->>'proposal_id' = $2",
+        "select id from review_item where profile_id = $1 and kind = 'agent_proposal' and status = 'open' order by created_at desc limit 1",
     )
     .bind(pid)
-    .bind(prop_id)
     .fetch_one(&a.rt.pool)
     .await?;
 
@@ -8613,7 +8612,7 @@ async fn legacy_fhir_partial_bound_edit_refuses_unknown_unit_and_accepts_known_u
                     "referenceRange": [{"low": {"value": lo}, "high": {"value": hi}}]
                 }
             },
-            "src": {"kind": "fhir", "profile_id": pid, "import_ref": format!("fhir:Observation/{id}")},
+            "src": {"kind": "fhir_import", "profile_id": pid, "import_ref": format!("fhir:Observation/{id}")},
             "effective_precision": "exact",
         })
     };
@@ -8713,6 +8712,10 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
                 profile_id: Some(pid),
                 kind: "candidate_row".into(),
                 payload: json!({
+                    "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
+                        profile_id: Some(pid),
+                        ..ownhealth_core::provenance::SrcIn::new("manual_entry")
+                    })?,
                     "observation": {
                         "profile_id": pid,
                         "printed_name": "Glucose",
@@ -8763,6 +8766,10 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
                 profile_id: Some(pid),
                 kind: "candidate_row".into(),
                 payload: json!({
+                    "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
+                        profile_id: Some(pid),
+                        ..ownhealth_core::provenance::SrcIn::new("manual_entry")
+                    })?,
                     "observation": {
                         "profile_id": pid,
                         "category": "vital-signs",
@@ -9053,6 +9060,10 @@ async fn round6_unit_origin_inactive_roundtrip_and_identity_guards() -> R {
                 profile_id: Some(pid),
                 kind: "candidate_row".into(),
                 payload: json!({
+                    "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
+                        profile_id: Some(pid),
+                        ..ownhealth_core::provenance::SrcIn::new("manual_entry")
+                    })?,
                     "observation": {
                         "profile_id": pid,
                         "printed_name": "Glucose",

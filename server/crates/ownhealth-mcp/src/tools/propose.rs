@@ -1630,15 +1630,16 @@ pub async fn accept_proposal(
                     continue;
                 }
                 let obs = ObservationIn::from_json(obs_v.clone())?;
-                // judged again in the proposal's own language: keep the queued analyte identity
-                // resolved at proposal time (so a later alias remap cannot silently save another
-                // analyte), without pinning `ref_basis.keep_identity` so unmapped rows still pick
-                // up future table updates on `rederive`
+                // judged again in the proposal's own language: when the proposal already mapped to
+                // a known LOINC analyte, keep and pin that identity so approving an unchanged
+                // proposal never silently saves a later alias remap (and stays a fixpoint on
+                // `rederive`); leave unmapped rows unpinned so future table/alias updates map them
                 let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
                 let row_lang = obs.ref_basis.as_ref().map(|b| b.lang.clone());
+                let mapped = obs.loinc.is_some();
                 let keep = ownhealth_core::observations::Edited {
-                    keep_identity: true,
-                    pin_identity: false,
+                    keep_identity: mapped,
+                    pin_identity: mapped,
                     lang: row_lang,
                     ..ownhealth_core::observations::Edited::default()
                 };
