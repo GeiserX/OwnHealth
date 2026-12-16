@@ -756,6 +756,75 @@ fn sql_ident(raw: &str) -> String {
 
 /// The names a query gives the relative table: `family_member m`, `family_member as m`,
 /// `family_member as "m"`, or the table's own name when it gives none.
+/// Byte spans `(start, end)` of double-quoted SQL identifiers (`"..."` with `""` escapes),
+/// ignoring single-quoted string literals and SQL comments.
+fn double_quoted_spans(sql: &str) -> Vec<(usize, usize)> {
+    let bytes = sql.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut cdepth = 1usize;
+            i += 2;
+            while i < bytes.len() && cdepth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    cdepth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    cdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            spans.push((start, i));
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
 fn relative_aliases(sql: &str) -> BTreeSet<String> {
     const NOT_ALIAS: &[&str] = &[
         "where",
@@ -782,11 +851,19 @@ fn relative_aliases(sql: &str) -> BTreeSet<String> {
         "window",
         "offset",
     ];
-    let named =
-        Regex::new(r#"(?i)\bfamily_member\b(?:\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*))?"#).expect("alias pattern");
+    let quoted = double_quoted_spans(sql);
+    let named = Regex::new(
+        r#"(?i)(?:\bonly\s*\(\s*(?:[a-z_]\w*\s*\.\s*)?family_member\s*\)|\bfamily_member\b)(?:\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*))?"#,
+    )
+    .expect("alias pattern");
     named
         .captures_iter(sql)
-        .filter(|c| !c.get(0).is_some_and(|m| sql[m.end()..].starts_with('_')))
+        .filter(|c| {
+            let Some(m) = c.get(0) else {
+                return false;
+            };
+            !sql[m.end()..].starts_with('_') && !quoted.iter().any(|&(qs, qe)| qs <= m.start() && m.start() < qe)
+        })
         .map(|c| match c.get(1).map(|m| m.as_str()) {
             Some(raw) if raw.starts_with('"') => sql_ident(raw),
             Some(raw) => {
@@ -820,22 +897,38 @@ fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
 /// relation's own name when it gives none (each is also known by its own name). Does not consume a
 /// following `JOIN` or clause keyword as an optional alias.
 fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
-    let named = Regex::new(r"(?i)\b(?:from|join)\s+(?:\(\s*)*([a-z_][\w.]*)").expect("relation pattern");
+    let named = Regex::new(
+        r"(?i)\b(?:from|join)\s+(?:\(\s*)*(?:only\s+(?:\(\s*([a-z_][\w.]*)\s*\)|([a-z_][\w.]*))|([a-z_][\w.]*))",
+    )
+    .expect("relation pattern");
     let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*)"#).expect("alias pattern");
     let mut out = BTreeMap::new();
     for c in named.captures_iter(sql) {
         let m = c.get(0).expect("full match");
-        let table = c[1].to_lowercase();
-        out.insert(table.clone(), table.clone());
+        let table = c
+            .get(1)
+            .or_else(|| c.get(2))
+            .or_else(|| c.get(3))
+            .expect("table name")
+            .as_str()
+            .to_lowercase();
+        let mut aliased = false;
         if let Some(raw) = next_alias.captures(&sql[m.end()..]).map(|a| a[1].to_string()) {
             if raw.starts_with('"') {
-                out.insert(sql_ident(&raw), table);
+                out.insert(sql_ident(&raw), table.clone());
+                aliased = true;
             } else {
                 let alias = raw.to_lowercase();
                 if !relative_aliases(&format!("family_member {alias}")).contains("family_member") {
-                    out.insert(alias, table);
+                    out.insert(alias, table.clone());
+                    aliased = true;
                 }
             }
+        }
+        if aliased {
+            out.entry(table.clone()).or_insert(table);
+        } else {
+            out.insert(table.clone(), table);
         }
     }
     out
@@ -1046,12 +1139,15 @@ fn aliases_at(sql: &str, at: usize) -> BTreeMap<String, String> {
     for (s, e) in blocks {
         let surface = block_surface_sql(&sql[s..e], &is_select);
         let branch = branch_slice(&surface, at.saturating_sub(s));
-        for (alias, table) in relation_aliases(branch) {
-            env.insert(alias, table);
+        let explicit = relation_aliases(branch);
+        for (alias, table) in &explicit {
+            env.insert(alias.clone(), table.clone());
         }
         if fam_table.is_match(branch) {
             for alias in relative_aliases(branch) {
-                env.insert(alias, "family_member".to_string());
+                if !explicit.contains_key(&alias) {
+                    env.insert(alias, "family_member".to_string());
+                }
             }
         }
     }
@@ -2469,6 +2565,21 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
             "SELECT 1 FROM observation m \
              WHERE EXISTS (SELECT 1 FROM ONLY family_member m WHERE cardinality(m.sensitivity) = 0)",
             true,
+        ),
+        (
+            "FROM ONLY (family_member) AS m shadows outer observation alias m",
+            "SELECT 1 FROM observation m \
+             WHERE EXISTS (SELECT 1 FROM ONLY (family_member) AS m WHERE cardinality(m.sensitivity) = 0)",
+            true,
+        ),
+        (
+            "quoted observation alias \"family_member\" is not rebound to family_member",
+            "SELECT f.id \
+             FROM family_member f \
+             JOIN family_member_access a ON a.id = f.id \
+             JOIN observation AS \"family_member\" ON \"family_member\".profile_id = f.profile_id \
+             WHERE NOT a.sensitive AND cardinality(\"family_member\".sensitivity) = 0",
+            false,
         ),
     ];
     let mut wrong_scoped = Vec::new();

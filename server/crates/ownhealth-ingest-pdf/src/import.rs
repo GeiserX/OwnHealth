@@ -1440,10 +1440,16 @@ pub async fn assign_locked_document(
             "this file holds a daily wearable series, so it cannot move to another profile".into(),
         ));
     }
-    let cgm: bool = sqlx::query_scalar("select flags ? 'cgm_csv' from document where id = $1")
-        .bind(document_id)
-        .fetch_one(&mut *conn)
-        .await?;
+    let (cgm, is_shc): (bool, bool) = sqlx::query_as(
+        "select flags ? 'cgm_csv', \
+         (flags ? 'shc' or mime = $2 or exists (select 1 from document_source where document_id = $1 and channel = $3)) \
+         from document where id = $1",
+    )
+    .bind(document_id)
+    .bind(ownhealth_ingest_structured::shc::MIME)
+    .bind(ownhealth_ingest_structured::shc::CHANNEL)
+    .fetch_one(&mut *conn)
+    .await?;
     let kind = reimport_kind(&doc.mime, cgm);
     // No job replays a card's bundle on the new profile (it re-runs as a PDF). Whatever the card
     // gave the family history would be retracted or dismissed with nothing to bring it back: the
@@ -1465,6 +1471,56 @@ pub async fn assign_locked_document(
             return Err(Error::Review(
                 "this document added relatives to the family history, so it cannot move to another profile".into(),
             ));
+        }
+        if is_shc {
+            // `import.pdf` does not replay a SMART Health Card's signed bundles, so moving one
+            // would permanently retract any non-family clinical records and dismiss any non-family
+            // open review items it supplied. Allow the move only when the card's sole contribution
+            // is shared family data that `reroute_document_with` transfers below.
+            let mut has_clinical = false;
+            for table in ownhealth_core::lifecycle::LIFECYCLE_TABLES {
+                if table == ownhealth_core::family::TABLE {
+                    continue;
+                }
+                let direct = if table == "observation" {
+                    " or f.document_id = $1"
+                } else {
+                    ""
+                };
+                let sql = format!(
+                    "select exists (select 1 from {table} f left join src s on s.id = f.src_id \
+                     where (s.document_id = $1{direct}) and f.status in ('current', 'provisional'))"
+                );
+                if sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(document_id)
+                    .fetch_one(&mut *conn)
+                    .await?
+                {
+                    has_clinical = true;
+                    break;
+                }
+            }
+            let has_non_family_open: bool = if has_clinical {
+                false
+            } else {
+                sqlx::query_scalar(
+                    "select exists (select 1 from review_item where document_id = $1 and status = 'open' \
+                     and id is distinct from $2 and kind not in ($3, $4, $5, $6))",
+                )
+                .bind(document_id)
+                .bind(skip_item)
+                .bind(ownhealth_core::family::intake::LINK)
+                .bind(ownhealth_core::family::intake::CHANGE)
+                .bind(ownhealth_core::family::intake::CONFLICT)
+                .bind(ownhealth_core::family::intake::ADOPT)
+                .fetch_one(&mut *conn)
+                .await?
+            };
+            if has_clinical || has_non_family_open {
+                return Err(Error::Review(
+                    "this SMART Health Card holds clinical records that cannot transfer to another profile".into(),
+                ));
+            }
         }
     }
     // Capture pending family observations (and their failed import checks) before dismissing open

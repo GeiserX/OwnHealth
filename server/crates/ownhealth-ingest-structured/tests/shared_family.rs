@@ -4821,3 +4821,102 @@ async fn restriction_only_correction_on_file_sensitive_relative_survives_file_re
     );
     Ok(())
 }
+
+/// CodeRabbit review 6365490176 (architecture): `import.pdf` does not replay a SMART Health Card's
+/// signed bundles, so moving an SHC that supplied any non-family clinical record (or non-family
+/// open review item) must be refused with nothing retracted or dismissed on the source profile;
+/// an SHC whose sole contribution is shared family data still moves.
+#[tokio::test]
+async fn a_smart_health_card_with_clinical_records_refuses_to_move_while_family_only_moves() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+
+    // 1. An SHC carrying both shared Tomás and a current Condition record on Alex must refuse to move.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc_mixed, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
+        .bind(doc_mixed)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let conds_before: i64 = sqlx::query_scalar(
+        "select count(*) from condition f join src s on s.id = f.src_id \
+         where s.document_id = $1 and f.status = 'current'",
+    )
+    .bind(doc_mixed)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(
+        conds_before, 1,
+        "positive control: SHC created a current Condition record"
+    );
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let refused = ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_mixed, lucia, user, None).await;
+    tx.commit().await?;
+    assert!(
+        matches!(refused, Err(Error::Review(_))),
+        "SHC with clinical records must refuse to move: {refused:?}"
+    );
+    let owner_after: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc_mixed)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(owner_after, Some(alex), "refused SHC must stay on source profile");
+    let conds_after: i64 = sqlx::query_scalar(
+        "select count(*) from condition f join src s on s.id = f.src_id \
+         where s.document_id = $1 and f.status = 'current'",
+    )
+    .bind(doc_mixed)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(conds_after, 1, "refused SHC must not retract its clinical records");
+    assert_eq!(
+        shared_rows(&mut c, alex).await?.len(),
+        1,
+        "refused SHC must keep its shared relative intact on source profile"
+    );
+
+    // 2. Positive control: an SHC whose only contribution is shared family data still moves.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc_family_only, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
+    sqlx::query("update document set mime = 'application/smart-health-card' where id = $1")
+        .bind(doc_family_only)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let item_on_sam = one_item(&mut c, doc_family_only, intake::LINK).await?;
+
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    ownhealth_ingest_pdf::assign_document(&mut tx, &env.blobs, doc_family_only, lucia, user, None).await?;
+    tx.commit().await?;
+
+    let moved_owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc_family_only)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(
+        moved_owner,
+        Some(lucia),
+        "family-only SHC must move to destination profile"
+    );
+    let old_status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(item_on_sam.id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(old_status, "dismissed", "old pending item must be dismissed on move");
+    let items_on_lucia: Vec<_> = open_items(&mut c, doc_family_only)
+        .await?
+        .into_iter()
+        .filter(|i| i.profile_id == Some(lucia))
+        .collect();
+    assert_eq!(
+        items_on_lucia.len(),
+        1,
+        "family-only SHC must reroute its shared family observation to destination: {items_on_lucia:?}"
+    );
+    Ok(())
+}
