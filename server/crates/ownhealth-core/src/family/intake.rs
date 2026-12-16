@@ -2773,9 +2773,9 @@ pub async fn accept_adopt(
     };
     ancestors::lock(&mut *conn, &[target]).await?;
     // the relative shows to the reviewer, or the preview offered to restore it, with no field on
-    // offer ([`restoration`]): an adoption writes no authored change either way, so the approval
-    // takes the restoration the preview offered, under the same limits as a link's (#305 review
-    // round 3, finding 2)
+    // offer ([`restoration`]): an adoption authors only a local generic restriction (which needs
+    // an editor in `precondition`), so an unrestricted approval takes the restoration the preview
+    // offered under the same limits as a link's (#305 review round 3, finding 2)
     let (before, mut after, blind) = match ctx.compare(&mut *conn, target).await? {
         Some((before, after, _, _)) => (before, after, false),
         None => match restoration(&mut *conn, &ctx, target).await? {
@@ -2961,7 +2961,9 @@ async fn drops_shown(
         .collect();
     let mut names: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
     for id in visible_ids {
-        if let Some(member) = super::get(&mut *conn, id).await? {
+        if let Some(member) = super::get(&mut *conn, id).await?
+            && super::gate::sees(own, &member)
+        {
             names.insert(id, member.display_name);
         }
     }

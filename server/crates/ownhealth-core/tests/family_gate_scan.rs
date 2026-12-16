@@ -816,11 +816,11 @@ fn filters_alias(fragment: &str, aliases: &BTreeSet<String>) -> bool {
 }
 
 /// The relations a query block names, by the alias it reads them under: `from observation o`,
-/// `join family_member as m`, `from observation as "o"`, or the relation's own name when it gives
-/// none (each is also known by its own name). Does not consume a following `JOIN` or clause keyword
-/// as an optional alias.
+/// `join family_member as m`, `from observation as "o"`, `from (family_member m join ...)`, or the
+/// relation's own name when it gives none (each is also known by its own name). Does not consume a
+/// following `JOIN` or clause keyword as an optional alias.
 fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
-    let named = Regex::new(r"(?i)\b(?:from|join)\s+([a-z_][\w.]*)").expect("relation pattern");
+    let named = Regex::new(r"(?i)\b(?:from|join)\s+(?:\(\s*)*([a-z_][\w.]*)").expect("relation pattern");
     let next_alias = Regex::new(r#"(?i)^\s+(?:as\s+)?("(?:""|[^"])+"|[a-z_]\w*)"#).expect("alias pattern");
     let mut out = BTreeMap::new();
     for c in named.captures_iter(sql) {
@@ -841,13 +841,12 @@ fn relation_aliases(sql: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// Mask SQL comments, string literals, and nested parenthesised groups inside `sql` with spaces,
-/// returning a same-length string containing only the top-level SQL tokens of `sql`.
-fn top_level_sql(sql: &str) -> String {
+/// Mask SQL comments and single-quoted string literals with spaces, keeping all other bytes
+/// (including parentheses and double-quoted identifiers) at their original offsets.
+fn strip_sql_noise(sql: &str) -> Vec<u8> {
     let bytes = sql.as_bytes();
     let mut out = vec![b' '; bytes.len()];
     let mut i = 0;
-    let mut depth = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i += 2;
@@ -903,25 +902,40 @@ fn top_level_sql(sql: &str) -> String {
                     i += 1;
                 }
             }
-            if depth == 0 {
-                out[start..i].copy_from_slice(&bytes[start..i]);
-            }
+            out[start..i].copy_from_slice(&bytes[start..i]);
             continue;
         }
-        if bytes[i] == b'(' {
-            depth += 1;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b')' {
-            depth = depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if depth == 0 {
-            out[i] = bytes[i];
-        }
+        out[i] = bytes[i];
         i += 1;
+    }
+    out
+}
+
+/// Mask SQL comments, string literals, and the interiors of nested parenthesised groups with
+/// spaces while preserving `(` and `)` delimiters at their original byte offsets.
+fn top_level_sql(sql: &str) -> String {
+    let mut out = strip_sql_noise(sql);
+    for (ps, pe) in sql_paren_spans(sql) {
+        out[ps..pe].fill(b' ');
+    }
+    String::from_utf8(out).expect("valid utf-8")
+}
+
+/// Whether `sql` contains a `SELECT` keyword at its own top level (outside nested parens).
+fn is_query_block(sql: &str, is_select: &Regex) -> bool {
+    is_select.is_match(&top_level_sql(sql))
+}
+
+/// Mask SQL comments, string literals, and only those nested parenthesised groups that are query
+/// blocks (contain a top-level `SELECT`), preserving `(` and `)` delimiters so derived-table
+/// aliases (`FROM ( ... ) r`) stay unbound while aliases inside parenthesised joins
+/// (`FROM (family_member m JOIN ...)`) remain visible.
+fn block_surface_sql(sql: &str, is_select: &Regex) -> String {
+    let mut out = strip_sql_noise(sql);
+    for (ps, pe) in sql_paren_spans(sql) {
+        if is_query_block(&sql[ps..pe], is_select) {
+            out[ps..pe].fill(b' ');
+        }
     }
     String::from_utf8(out).expect("valid utf-8")
 }
@@ -1021,7 +1035,7 @@ fn aliases_at(sql: &str, at: usize) -> BTreeMap<String, String> {
     let is_select = Regex::new(r"(?i)\bselect\b").expect("select pattern");
     let mut blocks = vec![(0usize, sql.len())];
     for (s, e) in sql_paren_spans(sql) {
-        if s <= at && at <= e && is_select.is_match(&top_level_sql(&sql[s..e])) {
+        if s <= at && at <= e && is_query_block(&sql[s..e], &is_select) {
             blocks.push((s, e));
         }
     }
@@ -1029,8 +1043,8 @@ fn aliases_at(sql: &str, at: usize) -> BTreeMap<String, String> {
     blocks.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
     let mut env = BTreeMap::new();
     for (s, e) in blocks {
-        let top = top_level_sql(&sql[s..e]);
-        let branch = branch_slice(&top, at.saturating_sub(s));
+        let surface = block_surface_sql(&sql[s..e], &is_select);
+        let branch = branch_slice(&surface, at.saturating_sub(s));
         for (alias, table) in relation_aliases(branch) {
             env.insert(alias, table);
         }
@@ -2278,6 +2292,10 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
         1,
         "replacing held(int) via held(int4) must leave only held(text): {remaining:#?}"
     );
+    assert!(
+        remaining[0].contains("held(text)"),
+        "expected held(text) to remain after int4 replacement, got {remaining:#?}"
+    );
     let dropped_int4 = vec![
         (
             "1.sql".to_string(),
@@ -2403,14 +2421,55 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
                AND cardinality(m.sensitivity) = 0",
             true,
         ),
+        (
+            "derived table alias r on family_member stays unbound and is rejected",
+            "SELECT r.id \
+             FROM (SELECT * FROM family_member WHERE status = 'current') r \
+             WHERE cardinality(r.sensitivity) = 0",
+            true,
+        ),
+        (
+            "parenthesised join binds inner family_member alias m over outer observation alias m",
+            "SELECT 1 \
+             FROM observation m \
+             WHERE EXISTS ( \
+               SELECT 1 FROM (family_member m JOIN family_member_access a ON a.id = m.id) \
+               WHERE cardinality(m.sensitivity) = 0 \
+             )",
+            true,
+        ),
+        (
+            "UNION sibling branch does not inherit observation alias m from earlier branch",
+            "SELECT 1 FROM observation m \
+             UNION ALL \
+             SELECT 1 FROM family_member x WHERE cardinality(m.sensitivity) = 0",
+            true,
+        ),
+        (
+            "UNION sibling branch on observation m is not poisoned by earlier family_member alias m",
+            "SELECT m.id FROM family_member m JOIN family_member_access a ON a.id = m.id WHERE NOT a.sensitive \
+             UNION ALL \
+             SELECT m.id FROM observation m WHERE cardinality(m.sensitivity) = 0",
+            false,
+        ),
     ];
+    let mut wrong_scoped = Vec::new();
     for (desc, query, fails) in scoped_cases {
         let literal = format!("let _ = {:?};\n", query);
-        assert_eq!(!sql_label_filters(&literal).is_empty(), fails, "rust SQL scan: {desc}");
+        let rust_failed = !sql_label_filters(&literal).is_empty();
+        if rust_failed != fails {
+            wrong_scoped.push(format!("rust SQL scan: {desc} (got {rust_failed}, want {fails})"));
+        }
         let view = format!("create view v as {query};\n");
         let found = migration_label_filters(&[("1.sql".to_string(), view)]);
-        assert_eq!(!found.is_empty(), fails, "migration scan: {desc}: {found:#?}");
+        let mig_failed = !found.is_empty();
+        if mig_failed != fails {
+            wrong_scoped.push(format!(
+                "migration scan: {desc} (got {mig_failed}, want {fails}): {found:#?}"
+            ));
+        }
     }
+    assert!(wrong_scoped.is_empty(), "{wrong_scoped:#?}");
 
     // 3b. Array dimensions collapse to one `[]` suffix (PostgreSQL treats `integer[][]` and
     //     `integer[]` as the same type) while keeping scalar `integer` distinct.
@@ -2428,6 +2487,10 @@ fn the_scan_handles_quoted_sensitivity_shared_aliases_pg_types_multi_drop_and_co
         array_remaining.len(),
         1,
         "dropping held(integer[]) must drop held(integer[][]) while keeping scalar held(integer): {array_remaining:#?}"
+    );
+    assert!(
+        array_remaining[0].contains("held(integer)"),
+        "expected scalar held(integer) to remain after array drop, got {array_remaining:#?}"
     );
 
     // 5. `gate: labels` is only accepted inside an actual comment (with full-file lexical context),

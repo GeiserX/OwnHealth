@@ -1246,6 +1246,10 @@ async fn a_relative_sensitive_through_its_file_restores_sensitive() -> anyhow::R
         "the restricted relative restores shared, not local: {back:?}"
     );
     assert!(
+        back[0].sensitivity.is_empty(),
+        "restoring a generic restriction must not invent a clinical sensitivity label: {back:?}"
+    );
+    assert!(
         family::list(&mut c, restored, false).await?.is_empty(),
         "the restored relative is readable without sensitive access"
     );

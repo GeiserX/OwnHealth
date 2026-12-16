@@ -420,7 +420,7 @@ pub async fn correct_from(
     if !can_edit(&mut tx, ancestor, actor).await? {
         return Err(unknown());
     }
-    let (now, _) = shared::current(&mut tx, &[ancestor])
+    let (now, loaded) = shared::current(&mut tx, &[ancestor])
         .await?
         .remove(&ancestor)
         .ok_or_else(unknown)?;
@@ -429,7 +429,12 @@ pub async fn correct_from(
     }
     let restricted = input.restricted || input.fhir.as_ref().is_some_and(super::restricted);
     let mut ops = shared::diff(&now.facts, &resolve::units_of(&input))?;
-    if restricted && !now.sensitive && ops.is_empty() {
+    let already_restricted = loaded
+        .inputs
+        .authored
+        .iter()
+        .any(|c| c.unit == Unit::Restricted && matches!(&c.op, Op::Set(serde_json::Value::Bool(true))));
+    if restricted && !already_restricted {
         ops.push((Unit::Restricted, Op::Set(serde_json::Value::Bool(true))));
     }
     let authored = if ops.is_empty() {

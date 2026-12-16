@@ -2896,7 +2896,7 @@ export const de: Table = {
 	i2_fs_keep_local: "Nur in diesem Profil behalten",
 	i2_fs_target: "Geteilter Angehöriger",
 	i2_fs_choose: "Geteilten Angehörigen wählen",
-	i2_fs_unnamed: "ein Angehöriger, den du nicht öffnen kannst",
+	i2_fs_unnamed: "Unbenannter Angehöriger",
 	i2_fs_unnamed_file: "Unbenannte Datei",
 	i2_fs_edge_parent_of: "Elternteil von",
 	i2_fs_edge_self: "Dieses Profil",

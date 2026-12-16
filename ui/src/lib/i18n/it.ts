@@ -2896,7 +2896,7 @@ export const it: Table = {
 	i2_fs_keep_local: "Tieni su questo profilo",
 	i2_fs_target: "Familiare condiviso",
 	i2_fs_choose: "Scegli il familiare condiviso",
-	i2_fs_unnamed: "un familiare che non puoi aprire",
+	i2_fs_unnamed: "Familiare senza nome",
 	i2_fs_unnamed_file: "File senza nome",
 	i2_fs_edge_parent_of: "Genitore di",
 	i2_fs_edge_self: "Questo profilo",

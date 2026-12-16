@@ -2896,7 +2896,7 @@ export const fr: Table = {
 	i2_fs_keep_local: "Garder sur ce profil",
 	i2_fs_target: "Proche partagé",
 	i2_fs_choose: "Choisis le proche partagé",
-	i2_fs_unnamed: "un proche que tu ne peux pas ouvrir",
+	i2_fs_unnamed: "Proche sans nom",
 	i2_fs_unnamed_file: "Fichier sans nom",
 	i2_fs_edge_parent_of: "Parent de",
 	i2_fs_edge_self: "Ce profil",

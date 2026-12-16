@@ -4722,7 +4722,14 @@ async fn non_editor_cannot_adopt_restricted_local_relative_into_file_sensitive_a
     // Sam (not an editor) must be refused because adoption would author Unit::Restricted.
     let digest = intake::preview(&mut tx, &adopt, sam, None).await?["digest"].clone();
     let refused = try_accept(&mut tx, adopt.id, sam, json!({"digest_seen": digest})).await?;
-    assert!(matches!(refused, Some(Error::AccessDenied { .. })), "{refused:?}");
+    let editor_only = intake::phrases()["editor_only"]
+        .as_str()
+        .expect("editor_only phrase")
+        .to_string();
+    assert!(
+        matches!(&refused, Some(Error::AccessDenied { message, .. }) if message == &editor_only),
+        "expected EDITOR_ONLY AccessDenied, got {refused:?}"
+    );
     let authored_restricted: i64 = sqlx::query_scalar(
         "select count(*) from family_authored_change where ancestor_id = $1 and unit = 'restricted'",
     )
@@ -4740,5 +4747,77 @@ async fn non_editor_cannot_adopt_restricted_local_relative_into_file_sensitive_a
     .fetch_one(&mut *tx)
     .await?;
     assert_eq!(authored_restricted, 1, "editor adoption authors Unit::Restricted");
+    Ok(())
+}
+
+/// CodeRabbit 4939617718: a restriction-only correction (`restricted: true` with no other fact
+/// change) on a shared relative that is already sensitive through a file must still author
+/// `Unit::Restricted`, so retracting that file does not expose a manual link to `read:records`-only
+/// readers.
+#[tokio::test]
+async fn restriction_only_correction_on_file_sensitive_relative_survives_file_retraction() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+
+    // Alex's sensitive file creates shared Tomás, making the ancestor sensitive purely via the file.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let (doc_sens, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    tx.commit().await?;
+
+    // Alex adds a manual link for Tomás on Lucía's profile.
+    let shared = the_shared(&mut c, alex).await?;
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(lucia),
+        ..SrcIn::manual(Some(user))
+    });
+    ancestors::link_descendant(&mut c, &shared, lucia, "GGRFTH", true, user, &src).await?;
+    assert_eq!(family::list(&mut c, lucia, true).await?.len(), 1);
+    assert!(
+        family::list(&mut c, lucia, false).await?.is_empty(),
+        "positive control: hidden from ordinary readers while Alex's sensitive file backs it"
+    );
+
+    // Alex submits a restriction-only correction on Lucía's manual link (same facts, restricted: true).
+    let current = the_shared(&mut c, lucia).await?;
+    let mut input = family::MemberIn::new(lucia, &current.relationship);
+    input.display_name = current.display_name.clone();
+    input.sex_at_birth = current.sex_at_birth.clone();
+    input.born_year = current.born_year;
+    input.born_date = current.born_date.clone();
+    input.born_precision = current.born_precision;
+    input.born_place = current.born_place.clone();
+    input.deceased = true;
+    input.death_age = current.death_age;
+    input.death_date = current.death_date.clone();
+    input.death_precision = current.death_precision;
+    input.death_place = current.death_place.clone();
+    input.notes = current.notes.clone();
+    input.conditions = current.conditions.to_vec();
+    input.sensitivity = current.sensitivity.clone();
+    input.restricted = true;
+    let change_set = ancestors::correct(&mut c, &current, &input, user).await?;
+    assert!(
+        change_set.is_some(),
+        "restriction-only correction must author Unit::Restricted even when already file-sensitive"
+    );
+
+    // Retract Alex's sensitive file: Lucía's manual link stays alive and must remain hidden from
+    // readers without sensitive access.
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    retract_document_facts(&mut tx, doc_sens, "synthetic withdrawal").await?;
+    tx.commit().await?;
+
+    assert_eq!(
+        family::list(&mut c, lucia, true).await?.len(),
+        1,
+        "positive control: Lucía's manual link remains visible with sensitive access"
+    );
+    assert!(
+        family::list(&mut c, lucia, false).await?.is_empty(),
+        "restricted relative must stay hidden from read:records-only readers after file retraction"
+    );
     Ok(())
 }
