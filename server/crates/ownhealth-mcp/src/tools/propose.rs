@@ -1017,7 +1017,6 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
         };
         stored.push(json!({
             "input": row.dump(),
-            "lang": language.locale,
             "observation": obs_json,
             "checks": checks,
             "grounded": grounded,
@@ -1637,7 +1636,7 @@ pub async fn accept_proposal(
                 let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
                 let explicit_identity = row.pointer("/input/loinc").is_some_and(crate::envelope::truthy)
                     || row.pointer("/input/alias_group").is_some_and(crate::envelope::truthy);
-                let row_lang = row.get("lang").and_then(Value::as_str).map(String::from);
+                let row_lang = obs.ref_basis.as_ref().map(|b| b.lang.clone());
                 let keep = ownhealth_core::observations::Edited {
                     keep_identity: explicit_identity,
                     lang: row_lang,

@@ -717,7 +717,7 @@ pub fn stored_observation(o: &ObservationIn, status: &str, timing: EffectiveTimi
                     if let Some(code) = code {
                         q.insert("code".into(), code);
                     } else {
-                        q.remove("code");
+                        q.shift_remove("code");
                     }
                 }
             }
