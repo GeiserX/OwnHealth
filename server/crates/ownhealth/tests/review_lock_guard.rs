@@ -173,10 +173,6 @@ const AUDITED: &[(&str, &str)] = &[
         "select {interval_cols} from cycle_interval where id = $1 and profile_id = $2 for update",
     ),
     (
-        "ownhealth-core/src/cycle_history.rs",
-        "select status from {table} where id = $1 and profile_id = $2 for update",
-    ),
-    (
         "ownhealth-ingest-structured/src/retract.rs",
         "select f.id from {table} f where f.status in ('current', 'provisional') and (f.src_id in (select id from src where document_id = $1) or f.id in (select l.{column} from cycle_source_link l join src s on s.id = l.src_id where s.document_id = $1)) order by f.id for update",
     ),
