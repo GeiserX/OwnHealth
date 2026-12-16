@@ -228,6 +228,35 @@ pub async fn pending(conn: &mut PgConnection, migrations: &[Migration]) -> Resul
         .collect())
 }
 
+/// The versions already in `schema_migrations` that `migrations` does not know: a non-empty list
+/// means the database schema is newer than this binary.
+pub async fn unknown(conn: &mut PgConnection, migrations: &[Migration]) -> Result<Vec<i32>> {
+    let done = applied_versions(conn).await?;
+    let mut extra: Vec<i32> = done
+        .keys()
+        .filter(|v| !migrations.iter().any(|m| m.version == **v))
+        .copied()
+        .collect();
+    extra.sort_unstable();
+    Ok(extra)
+}
+
+/// Read-only check used by the app when `OWNHEALTH_RUN_MIGRATIONS=0`: refuse to serve a database
+/// whose `schema_migrations` contains versions this binary does not embed.
+pub async fn check_schema_known(pool: &PgPool) -> Result<()> {
+    let migrations = embedded()?;
+    let mut conn = pool.acquire().await?;
+    let extra = unknown(&mut conn, &migrations).await?;
+    if !extra.is_empty() {
+        return Err(MigrationError(format!(
+            "database has migrations this code does not know: {extra:?}; the schema is newer than the code, \
+             refusing to start"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

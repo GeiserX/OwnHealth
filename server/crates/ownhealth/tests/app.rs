@@ -74,6 +74,43 @@ async fn probes_answer_like_python() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn unknown_schema_migration_refuses_start_and_fails_readyz() -> R {
+    let db = TestDb::empty().await?;
+    ownhealth_core::migrate::migrate_embedded(&db.pool).await?;
+    sqlx::query("insert into schema_migrations (version, name, checksum) values (999999, 'future_schema', '00')")
+        .execute(&db.pool)
+        .await?;
+
+    let dir = tempfile::tempdir()?;
+    let mut s = db.settings(dir.path())?;
+    s.run_migrations = false;
+    let rt = Runtime::with_pool(s, db.pool.clone())?;
+
+    let err = match start(&rt).await {
+        Ok(bg) => {
+            bg.stop().await;
+            anyhow::bail!("app::start must refuse to serve a database with unknown migrations");
+        }
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("999999") && msg.contains("does not know"),
+        "unexpected startup error: {msg}"
+    );
+
+    let app = build_app(rt);
+    let (status, body, _) = call(&app, get("/readyz")?).await?;
+    let v = json_of(&body);
+    assert_eq!(
+        (status, v["detail"]["code"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("schema_newer")),
+        "{v}"
+    );
+    Ok(())
+}
+
 /// A keyring folder others may write fails /readyz (so `ownhealth healthcheck` and the container
 /// show it) and never /healthz, which an orchestrator reads as "restart me". The answer names the
 /// folder's role and the documented fix, never the folder's path or the app's user id: the probes
