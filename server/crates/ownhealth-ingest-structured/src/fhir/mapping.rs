@@ -335,6 +335,18 @@ fn social_history_words_sensitivity(text: &str) -> Vec<&'static str> {
     tags
 }
 
+/// Whether a FHIR resource as received is sensitive: a category label of its own ([`sensitivity`]),
+/// or the generic restriction OwnHealth's export writes for a relative that is sensitive through its
+/// files ([`family::restricted`]). The one rule for a raw resource: the file's `sensitive` count, a
+/// held resource in the review list and a C-CDA file's count all read it (#328 review round 4). A
+/// code under our tag system that this release does not know fails closed: it counts as sensitive.
+pub fn is_sensitive(resource: &Value) -> bool {
+    // gate: labels, the one place a raw resource's labels join the restriction
+    !sensitivity(resource).is_empty()
+        || family::restricted(resource)
+        || !ownhealth_core::fhir::local::exported_sensitivity(resource).1.is_empty()
+}
+
 /// A resource's sensitivity tags. Our own export carries the exact tags beside the HL7 labels: keep
 /// the exact tags, and add any HL7 label they do not cover (we export reproductive as SEX, so SEX is
 /// covered by it). Any other source gives the HL7 labels and, for Social History, what it asks.
@@ -1493,6 +1505,7 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
         });
     }
     m.sensitivity = sensitivity(r);
+    m.restricted = family::restricted(r);
     m.fhir = Some(r.clone());
     m.from_file = true;
     // An age at onset above the relative's age is the condition's fault, not the dates': it is

@@ -64,7 +64,10 @@ pub fn label_sensitivity(meta: &mut Map<String, Value>, sensitivity: &[String]) 
 }
 
 /// Our exact sensitivity tags on a resource, and any code under our tag system we do not know (a
-/// newer export, or a hand edit): the caller holds those for a person instead of guessing.
+/// newer export, or a hand edit): the caller holds those for a person instead of guessing. A shared
+/// relative's generic restriction (`family::RESTRICTED`) is in neither list on a FamilyMemberHistory:
+/// it is known there, it names no category, and `family::restricted` reads it. On any other resource
+/// it is unknown, so the resource is held instead of landing with no label.
 pub fn exported_sensitivity(resource: &Value) -> (Vec<String>, Vec<String>) {
     let mut known = Vec::new();
     let mut unknown = Vec::new();
@@ -74,6 +77,9 @@ pub fn exported_sensitivity(resource: &Value) -> (Vec<String>, Vec<String>) {
         .and_then(Value::as_array);
     for t in tags.into_iter().flatten().filter(|t| t["system"] == SENSITIVITY_TAG) {
         let code = t["code"].as_str().unwrap_or_default().to_string();
+        if code == crate::family::RESTRICTED && resource["resourceType"] == "FamilyMemberHistory" {
+            continue;
+        }
         let bucket = if SENSITIVITY.contains(&code.as_str()) {
             &mut known
         } else {
@@ -159,6 +165,8 @@ pub fn exported_medication(resource: &Value) -> Option<LocalMedication> {
 /// Put every local fact of a stored row of `table` on its exported resource. `row` is the row's
 /// columns (without `fhir`). Call it before the lifecycle tag is appended, which stays last.
 pub fn annotate(table: &str, row: &Map<String, Value>, res: &mut Map<String, Value>) {
+    // A stored row's own labels, written as they are; a shared relative's restriction is the
+    // family export's. gate: labels
     let sensitivity: Vec<String> = row
         .get("sensitivity")
         .and_then(Value::as_array)
@@ -167,6 +175,7 @@ pub fn annotate(table: &str, row: &Map<String, Value>, res: &mut Map<String, Val
         .filter_map(Value::as_str)
         .map(String::from)
         .collect();
+    // gate: labels, the same labels, only written when there are any
     if !sensitivity.is_empty() {
         let mut meta = match res.get("meta") {
             Some(Value::Object(m)) => m.clone(),
@@ -242,6 +251,27 @@ mod tests {
     fn an_unknown_tag_of_ours_is_reported_not_dropped() {
         let res = json!({"meta": {"tag": [{"system": SENSITIVITY_TAG, "code": "genetic"}]}});
         assert_eq!(exported_sensitivity(&res), (vec![], vec!["genetic".into()]));
+    }
+
+    #[test]
+    fn a_shared_relatives_restriction_is_neither_a_label_nor_unknown() {
+        let mut res = json!({"resourceType": "FamilyMemberHistory"});
+        crate::family::mark_restricted(&mut res);
+        assert!(
+            crate::family::restricted(&res),
+            "positive control: the restriction is there"
+        );
+        assert_eq!(exported_sensitivity(&res), (vec![], vec![]));
+        // on any other resource the restriction names nothing this version can place
+        for kind in ["Observation", "Condition", "Bundle"] {
+            let mut other = json!({"resourceType": kind});
+            crate::family::mark_restricted(&mut other);
+            assert_eq!(
+                exported_sensitivity(&other),
+                (vec![], vec![crate::family::RESTRICTED.to_string()]),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

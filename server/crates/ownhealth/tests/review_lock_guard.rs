@@ -134,7 +134,7 @@ const AUDITED: &[(&str, &str)] = &[
     // row of its own table, none of the review order.
     (
         "ownhealth-core/src/family.rs",
-        "select {edge_columns} from family_edge where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) for update",
+        "select {edge_columns} from family_edge where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) order by recorded_at, id for update",
     ),
     (
         "ownhealth-core/src/notes.rs",

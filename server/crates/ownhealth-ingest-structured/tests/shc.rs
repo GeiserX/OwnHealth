@@ -1195,9 +1195,15 @@ async fn two_forms_of_one_card_stored_at_once_share_a_document() -> R {
     Ok(())
 }
 
-/// Alex's card with a grandfather tagged as shared who died in `died`. Both signers below write the same
-/// Patient identifier and the same FamilyMemberHistory id.
+/// Alex's card with a grandfather who died in `died`, not tagged as shared, so the v1.0.4 local
+/// matching applies. Both signers below write the same Patient identifier and the same
+/// FamilyMemberHistory id.
 fn family_card(died: &str) -> Value {
+    unshared(tagged_family_card(died))
+}
+
+/// [`family_card`] with the grandfather tagged as shared.
+fn tagged_family_card(died: &str) -> Value {
     json!({"resourceType": "Bundle", "type": "collection", "entry": [
         {"fullUrl": "resource:0", "resource": {"resourceType": "Patient",
             "identifier": [{"system": "urn:synthetic-shared-mrn", "value": "synthetic-alex"}],
@@ -1273,7 +1279,7 @@ async fn one_signers_cards_without_a_patient_key_never_change_each_others_relati
         .expect("the first card's relative");
     assert!(
         link.ancestor_id.is_none(),
-        "a card relative tagged as shared stays on the profile"
+        "an untagged card relative stays on the profile"
     );
 
     let card_b = format!(
@@ -1413,7 +1419,7 @@ async fn replaying_a_card_after_its_files_correction_was_approved_adds_no_second
         .expect("the first card's relative");
     assert!(
         link.ancestor_id.is_none(),
-        "a card relative tagged as shared stays on the profile"
+        "an untagged card relative stays on the profile"
     );
 
     let mut other_key = family_card("1960");
@@ -1521,7 +1527,7 @@ async fn check_legacy_card_replay(replay_first: bool) -> R {
         .expect("the first card's relative");
     assert!(
         link.ancestor_id.is_none(),
-        "a card relative tagged as shared stays on the profile"
+        "an untagged card relative stays on the profile"
     );
 
     let replay_text = if replay_first {
@@ -1561,6 +1567,72 @@ async fn check_legacy_card_replay(replay_first: bool) -> R {
     assert_eq!(relatives.len(), if replay_first { 1 } else { 2 }, "{relatives:?}");
     assert!(relatives.iter().any(|row| row.id == link.id));
     assert!(relatives.iter().all(|row| row.ancestor_id.is_none()));
+    Ok(())
+}
+
+/// A card relative tagged as shared becomes a shared relative (#305) on the signer's stream: the
+/// signer, the Patient identifier and the resource id. The same signer's next card with the relative
+/// changed waits for a person, and approving it changes the shared relative.
+#[tokio::test]
+async fn a_tagged_card_relative_is_shared_and_its_signers_next_card_waits_for_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let first_card = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, tagged_family_card("1951"))))
+    );
+    let first = import_text(&mut tx, &env, &profile, port, &first_card, None).await?;
+    assert_eq!(
+        (first.summary.accepted, first.summary.queued),
+        (1, 0),
+        "{:?}",
+        first.summary
+    );
+    let link = ownhealth_core::family::list(&mut tx, profile.id, true)
+        .await?
+        .pop()
+        .expect("the card's relative");
+    let ancestor = link.ancestor_id.expect("a tagged card relative is shared");
+    let (kind, ns): (String, String) =
+        sqlx::query_as("select ns_kind, ns from family_source_binding where ancestor_id = $1")
+            .bind(ancestor)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(kind, "shc_signer");
+    assert_eq!(ns, ISS);
+
+    let next = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-20), None, tagged_family_card("1960"))))
+    );
+    let later = import_text(&mut tx, &env, &profile, port, &next, None).await?;
+    assert_eq!(
+        (later.summary.accepted, later.summary.queued),
+        (0, 1),
+        "{:?}",
+        later.summary
+    );
+    let held: (uuid::Uuid, String) =
+        sqlx::query_as("select id, kind from review_item where document_id = $1 and status = 'open'")
+            .bind(later.document_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(held.1, "family_change");
+    let unchanged = ownhealth_core::family::get(&mut tx, link.id).await?.expect("the link");
+    assert_eq!(unchanged.death_date.as_deref(), Some("1951"));
+    // the approval sends back the digest of the diff the reviewer saw
+    let item = ownhealth_core::review::get_item(&mut tx, held.0).await?.expect("item");
+    let preview = ownhealth_core::family::intake::preview(&mut tx, &item, fam.user("alex"), None).await?;
+    let edits = json!({"digest_seen": preview["digest"]});
+    ownhealth_core::review::accept(&mut tx, held.0, fam.user("alex"), Some(&edits)).await?;
+    let rows = ownhealth_core::family::list(&mut tx, profile.id, true).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].ancestor_id, Some(ancestor));
+    assert_eq!(rows[0].death_date.as_deref(), Some("1960"));
     Ok(())
 }
 
@@ -2083,4 +2155,64 @@ async fn has_fhir_bundle_flags(conn: &mut sqlx::PgConnection, doc: uuid::Uuid) -
             .fetch_one(conn)
             .await?,
     )
+}
+
+/// Every card of a file is classified before any relative routes (#305 review round 4): a card
+/// whose relative alone would publish as a copy waits for an editor when a later card of the same
+/// file carries a sensitive record, so the shared relative never turns sensitive without review.
+#[tokio::test]
+async fn a_later_sensitive_card_holds_an_earlier_cards_relative_for_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let first = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, tagged_family_card("1951"))))
+    );
+    let got = import_text(&mut tx, &env, &profile, port, &first, None).await?;
+    assert_eq!(got.summary.accepted, 1, "{:?}", got.summary);
+    assert_eq!(
+        ownhealth_core::family::list(&mut tx, profile.id, false).await?.len(),
+        1,
+        "positive control: an ordinary reader sees the relative"
+    );
+
+    // one file: the same relative again, then a card with a sensitive record
+    let mut sensitive = tagged_family_card("1951");
+    let entries = sensitive["entry"].as_array_mut().expect("entries");
+    entries.truncate(1);
+    entries.push(json!({"fullUrl": "resource:1", "resource": {"resourceType": "Condition",
+        "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIV"}]},
+        "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
+        "code": {"coding": [{"system": "http://snomed.info/sct", "code": "86406008"}]},
+        "subject": {"reference": "resource:0"}}}));
+    let copy = card(&k, &payload_of(ISS, day(-10), None, tagged_family_card("1951")));
+    let labelled = card(&k, &payload_of(ISS, day(-9), None, sensitive));
+    let file = json!({"verifiableCredential": [copy, labelled]}).to_string();
+    let both = import_text(&mut tx, &env, &profile, port, &file, Some("cards.smart-health-card")).await?;
+    let flags: Value = sqlx::query_scalar("select flags from document where id = $1")
+        .bind(both.document_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(
+        flags.get("sensitive").is_some(),
+        "positive control: the file is sensitive: {flags}"
+    );
+    assert_eq!(
+        ownhealth_core::family::list(&mut tx, profile.id, false).await?.len(),
+        1,
+        "the relative turned sensitive without review: {:?}",
+        both.summary
+    );
+    let held: Vec<String> = sqlx::query_scalar(
+        "select kind from review_item where document_id = $1 and status = 'open' and kind like 'family_%'",
+    )
+    .bind(both.document_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(held.len(), 1, "the copy waits for an editor: {held:?}");
+    Ok(())
 }

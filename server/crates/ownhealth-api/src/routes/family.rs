@@ -653,8 +653,10 @@ async fn put_identity(
     let mut tx = rt.pool.begin().await?;
     let found = manage(&mut tx, &p, &profile).await?;
     // the birth date and deceased flag as they are now, under the row lock that set_identity takes again
+    ownhealth_core::access::lock_profile(&mut tx, found.profile.id, ownhealth_core::access::ProfileLock::Update)
+        .await?;
     let (born, was_deceased): (Option<NaiveDate>, bool) =
-        sqlx::query_as("select birth_date, deceased from profile where id = $1 for update")
+        sqlx::query_as("select birth_date, deceased from profile where id = $1")
             .bind(found.profile.id)
             .fetch_one(&mut *tx)
             .await?;

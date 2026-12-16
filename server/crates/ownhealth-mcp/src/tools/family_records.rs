@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, Utc};
 use ownhealth_core::access::{self, Permission};
 use ownhealth_core::family::ancestors;
+use ownhealth_core::family::gate as relatives;
 use ownhealth_core::family::{self, EdgeIn, FamilyCondition, FamilyEdge, LinkChange, Member, MemberIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange};
@@ -100,40 +101,97 @@ struct VisibleMemberRow {
     src_kind: String,
 }
 
+/// Where a call reads shared relatives' facts: at the history it captured (or its cursor carries),
+/// else at its explicit `as_of`.
+fn shared_cutoff(call: &Call<'_>) -> family::Cutoff {
+    call.family_history
+        .map_or_else(|| call.as_of.at_utc().into(), family::Cutoff::History)
+}
+
+/// Where a relative sorts in the members view: its depth, then a tie-break. Every relative's depth
+/// is the generation its relationship gives (#328 review round 5: one definition for local and
+/// shared relatives). The tie-break is a local relative's `handle`, and a shared relative's link
+/// (the profile's one endpoint of the ancestor), which a relink keeps under a new row (#305 review
+/// round 5). Neither part reads the pedigree edges: the page cursor pins the edges at the call's
+/// cutoff, but a shared relative's row at the captured history, and a relink can drop a parent edge
+/// of the old row that set its pedigree depth, so a depth read from the edges could move it past a
+/// cursor and show it on a later page again (round 6). The relationship cannot change across a
+/// relink ([`family::ancestors::link_descendant`] refuses one with another relationship), and a
+/// local relative's correction is a new row after the cutoff.
+fn member_sort_key(
+    secret: &str,
+    principal: &access::Principal,
+    cat: &family::Catalog,
+    member: &Member,
+    handle: &str,
+) -> (i32, String) {
+    let depth = cat
+        .relationship(&member.relationship)
+        .map_or(0, |rel| rel.generation.abs());
+    match member.ancestor_id {
+        Some(ancestor) => (depth, v2::record_handle(secret, principal, "family_link", ancestor)),
+        None => (depth, handle.to_owned()),
+    }
+}
+
+/// The relatives of `perm`'s profile at the cutoffs, their rows and their shared facts read in one
+/// [`family::shared::Snapshot`] of the family history (#305 review round 5).
 async fn load_member_candidates(
     conn: &mut PgConnection,
-    profile_id: Uuid,
+    perm: &Permission,
     cutoff: DateTime<Utc>,
-    include_sensitive: bool,
+    shared_at: family::Cutoff,
 ) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
+    let mut snapshot = family::shared::Snapshot::begin(conn, &[perm.profile.household_id]).await?;
+    loop {
+        let rows = load_member_candidates_once(snapshot.conn(), perm, cutoff, shared_at).await?;
+        if snapshot.settled().await? {
+            snapshot.finish().await?;
+            return Ok(rows);
+        }
+    }
+}
+
+async fn load_member_candidates_once(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    cutoff: DateTime<Utc>,
+    shared_at: family::Cutoff,
+) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
+    let include_sensitive = perm.may_read_sensitive("read:records");
+    // a shared endpoint belongs to the captured history by its version, not by the transaction's
+    // start time: a link committed after the call began but before the capture is part of the
+    // captured history (#305 review round 4); a local row keeps the timestamp cutoff
+    let version = match shared_at {
+        family::Cutoff::History(h) => Some(h.version),
+        _ => None,
+    };
     let candidates = sqlx::query_as::<_, VisibleMemberRow>(sqlx::AssertSqlSafe(format!(
         "select {}, s.kind as src_kind
          from family_member m \
          join family_member_access visible on visible.id = m.id
          join src s on s.id = m.src_id \
          left join family_member_link l on l.family_member_id = m.id \
-         where m.profile_id = $1 and m.recorded_at <= $2 \
+         where m.profile_id = $1 \
+           and (case when m.ancestor_id is not null and $4::bigint is not null then m.linked_in <= $4 \
+                     else m.recorded_at <= $2 end) \
            and (m.status = 'current' or (m.status in ('superseded', 'retracted') and m.superseded_at > $2)) \
            and (m.ancestor_id is null or m.status = 'current')
            and ($3 or not visible.sensitive) \
          order by m.recorded_at, m.id",
         family::MEMBER_COLUMNS,
     )))
-    .bind(profile_id)
+    .bind(perm.profile.id)
     .bind(cutoff)
     .bind(include_sensitive)
+    .bind(version)
     .fetch_all(&mut *conn)
     .await?;
     let mut visible = Vec::with_capacity(candidates.len());
     for mut candidate in candidates {
-        // The facts at the cutoff and the current sensitivity come from one statement: the first
-        // query's sensitivity may predate a revision written since, as in `relatives` (rules).
-        let Some(now_sensitive) =
-            ancestors::hydrate_with_current_sensitivity(conn, &mut candidate.member, Some(cutoff)).await?
-        else {
-            continue;
-        };
-        if include_sensitive || (!now_sensitive && candidate.member.sensitivity.is_empty()) {
+        // The first query's sensitivity may predate a revision written since: the gate fills the
+        // facts at the cutoff and checks their sensitivity now and then, and the link's history.
+        if relatives::fill(conn, perm, &mut candidate.member, shared_at).await? {
             if let Some(source) = candidate.member.citation().filter(|id| *id != candidate.member.src_id) {
                 candidate.src_kind = sqlx::query_scalar("select kind from src where id = $1")
                     .bind(source)
@@ -146,12 +204,18 @@ async fn load_member_candidates(
     Ok(visible)
 }
 
+/// The edges of `perm`'s profile at `cutoff` between relatives the read shows (`visible`, each with
+/// its shared ancestor). An edge that a later relink moved off an older version of a shared link
+/// keeps its place: its endpoint reads as the link the read shows for the same ancestor, the stable
+/// identity of a shared relative on a profile, so a resumed cursor never loses it (#328 review round
+/// 14). An endpoint the read does not show, and no link stands for, drops the edge.
 async fn load_edge_candidates(
     conn: &mut PgConnection,
-    profile_id: Uuid,
+    perm: &Permission,
     cutoff: DateTime<Utc>,
-    visible_member_ids: &BTreeSet<Uuid>,
+    visible: &BTreeMap<Uuid, Option<Uuid>>,
 ) -> ownhealth_core::Result<Vec<FamilyEdge>> {
+    let profile_id = perm.profile.id;
     let rows: Vec<FamilyEdge> = sqlx::query_as(
         "select id, profile_id, from_member_id, to_member_id, relationship, src_id, status, \
          status_reason, supersedes, accepted_by, recorded_at \
@@ -162,15 +226,47 @@ async fn load_edge_candidates(
     )
     .bind(profile_id)
     .bind(cutoff)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .filter(|e| {
-            visible_member_ids.contains(&e.from_member_id)
-                && e.to_member_id.is_none_or(|t| visible_member_ids.contains(&t))
-        })
-        .collect())
+    let links: HashMap<Uuid, Uuid> = visible
+        .iter()
+        .filter_map(|(member, ancestor)| ancestor.map(|a| (a, *member)))
+        .collect();
+    let mut standing_for: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for mut edge in rows {
+        let mut ends = vec![edge.from_member_id];
+        ends.extend(edge.to_member_id);
+        let mut shown = Vec::with_capacity(ends.len());
+        for id in ends {
+            if visible.contains_key(&id) {
+                shown.push(Some(id));
+                continue;
+            }
+            let link = match standing_for.get(&id) {
+                Some(link) => *link,
+                None => {
+                    let link = match relatives::ancestor_of(&mut *conn, perm, id).await? {
+                        Some(ancestor) => links.get(&ancestor).copied(),
+                        None => None,
+                    };
+                    standing_for.insert(id, link);
+                    link
+                }
+            };
+            shown.push(link);
+        }
+        let Some(from) = shown[0] else { continue };
+        let to = match (edge.to_member_id, shown.get(1)) {
+            (None, _) => None,
+            (Some(_), Some(Some(to))) => Some(*to),
+            (Some(_), _) => continue,
+        };
+        edge.from_member_id = from;
+        edge.to_member_id = to;
+        out.push(edge);
+    }
+    Ok(out)
 }
 
 async fn readable_linked_handles(
@@ -227,6 +323,7 @@ fn member_view(
     if m.ancestor_id.is_some() {
         fields.insert("shared".into(), json!(true));
     }
+    // gate: labels shown, not a read
     if !m.sensitivity.is_empty() {
         fields.insert("sensitivity".into(), json!(m.sensitivity));
     }
@@ -324,6 +421,46 @@ fn pick_lang(obj: &Value, lang: &str) -> String {
 }
 
 /// Drop gated provenance before any source can influence the shape of the pedigree or patterns.
+/// The relatives whose sources the caller may read. A local relative is its link's source, so a
+/// hidden source withholds the row. A shared relative's access comes from its visible link and its
+/// sensitivity, which the family gate checked: a hidden source withholds only its citation, never
+/// the row, because the endpoint's first file may have moved while another file still supports it
+/// (#305 review, finding 10).
+async fn gate_member_rows(
+    call: &mut Call<'_>,
+    mut rows: Vec<VisibleMemberRow>,
+) -> ToolResult<(Vec<VisibleMemberRow>, Withheld)> {
+    let perm = call.perm()?.clone();
+    let policy = call.gate()?;
+    let ids: Vec<String> = rows
+        .iter()
+        .flat_map(|row| [Some(row.member.src_id.as_str()), row.member.citation()])
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None).await?;
+    let mut withheld = Withheld::default();
+    rows.retain_mut(|row| {
+        let m = &mut row.member;
+        if m.ancestor_id.is_some() {
+            if m.citation().is_some_and(|src| hidden.contains_key(src)) {
+                m.restrict_citation();
+            }
+            return true;
+        }
+        let why = hidden
+            .get(m.src_id.as_str())
+            .or_else(|| m.citation().and_then(|src| hidden.get(src)));
+        if let Some(why) = why {
+            withheld.record(why);
+            false
+        } else {
+            true
+        }
+    });
+    Ok((rows, withheld))
+}
+
 async fn gate_family_rows<T>(
     call: &mut Call<'_>,
     mut rows: Vec<T>,
@@ -461,24 +598,19 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         None => 4,
     };
     let perm = call.perm()?.clone();
-    let profile_id = perm.profile.id;
-    let include_sensitive = perm.may_read_sensitive("read:records");
     let secret = call.rt.settings.secret_key.clone();
 
-    let candidates = load_member_candidates(&mut *call.conn, profile_id, cutoff, include_sensitive).await?;
-    let (rows, member_withheld) = gate_family_rows(call, candidates, |row| {
-        let revision = row.member.citation().filter(|source| *source != row.member.src_id);
-        (&row.member.src_id, revision)
-    })
-    .await?;
-    let visible_ids: BTreeSet<Uuid> = rows.iter().map(|r| r.member.id).collect();
+    let shared_at = shared_cutoff(call);
+    let candidates = load_member_candidates(&mut *call.conn, &perm, cutoff, shared_at).await?;
+    let (rows, member_withheld) = gate_member_rows(call, candidates).await?;
+    let visible_ids: BTreeMap<Uuid, Option<Uuid>> = rows.iter().map(|r| (r.member.id, r.member.ancestor_id)).collect();
     let linked_handles =
         readable_linked_handles(&mut *call.conn, call.principal, &secret, perm.profile.household_id).await?;
 
     let (edges, edge_withheld, placements) = if view == "patterns" {
         (Vec::new(), Withheld::default(), BTreeMap::new())
     } else {
-        let candidates = load_edge_candidates(&mut *call.conn, profile_id, cutoff, &visible_ids).await?;
+        let candidates = load_edge_candidates(&mut *call.conn, &perm, cutoff, &visible_ids).await?;
         let (edges, withheld) = gate_family_rows(call, candidates, |edge| (&edge.src_id, None)).await?;
         let members: Vec<Member> = rows.iter().map(|r| r.member.clone()).collect();
         let placements = family::derive_placements(&members, &edges, family::catalog()?);
@@ -491,10 +623,12 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         "members" => {
             let wanted = call.arg_str("id").map(str::to_owned);
             let mut keyed = Vec::with_capacity(rows.len());
+            let cat = family::catalog()?;
             for row in &rows {
                 let handle = v2::record_handle(&secret, call.principal, "family_member", row.member.id);
                 if wanted.as_ref().is_none_or(|wanted| wanted == &handle) {
-                    keyed.push(((member_depth(row.member.id), handle), row));
+                    let key = member_sort_key(&secret, call.principal, cat, &row.member, &handle);
+                    keyed.push((key, handle, row));
                 }
             }
             if wanted.is_some() && keyed.is_empty() {
@@ -503,10 +637,10 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             // Cut to the page (plus one row that tells `page` there is more) before loading files.
             if let Some(cursor) = &call.inner_cursor {
                 let after = <(i32, String)>::deserialize(cursor).map_err(|_| v2::bad_cursor())?;
-                keyed.retain(|(key, _)| *key > after);
+                keyed.retain(|(key, _, _)| *key > after);
             }
             let limit = v2::collection_limit(&call.args);
-            keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            keyed.sort_unstable_by(|(a, _, _), (b, _, _)| a.cmp(b));
             keyed.truncate(limit.saturating_add(1));
             // Load the page's files in batches: shared evidence by ancestor, profile documents by member
             // (a shared link's on the caller's own grant, as the shared relative itself does).
@@ -515,7 +649,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 keyed
                     .iter()
                     .take(limit)
-                    .map(|(_, row)| *row)
+                    .map(|(_, _, row)| *row)
                     .filter(|row| shows_documents(row.member.linked_profile_id))
             };
             let ancestor_ids: Vec<Uuid> = page_rows().filter_map(|row| row.member.ancestor_id).collect();
@@ -526,8 +660,13 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                     .collect()
             };
             let (local_ids, link_ids) = (member_ids(false), member_ids(true));
-            let ancestor_docs =
-                ancestors::documents_for(&mut *call.conn, &ancestor_ids, include_sensitive, Some(cutoff)).await?;
+            let ancestor_docs = ancestors::documents_for(
+                &mut *call.conn,
+                &ancestor_ids,
+                perm.may_read_sensitive("read:records"),
+                Some(cutoff),
+            )
+            .await?;
             let own = perm.own_only();
             let mut link_docs = if own.has("read:records") {
                 agent_documents_for(&mut *call.conn, &own, &link_ids).await?
@@ -539,7 +678,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 docs.unwrap_or_default().into_iter().map(|doc| (false, doc))
             };
             let mut items = Vec::with_capacity(keyed.len());
-            for (idx, (key, row)) in keyed.into_iter().enumerate() {
+            for (idx, (key, handle, row)) in keyed.into_iter().enumerate() {
                 let id = row.member.id;
                 let version = member_version(&secret, call.principal, &row.member);
                 let documents: Vec<_> = if idx < limit && shows_documents(row.member.linked_profile_id) {
@@ -558,8 +697,8 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 } else {
                     Vec::new()
                 };
-                let item = member_view(row, &key.1, version, call, &linked_handles, &documents)?;
-                backing.insert(key.1.clone(), id);
+                let item = member_view(row, &handle, version, call, &linked_handles, &documents)?;
+                backing.insert(handle, id);
                 items.push((key, item));
             }
             page(call, &view, items, member_withheld, &backing)
@@ -648,7 +787,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 .iter()
                 .filter_map(|row| Some((row.member.id, row.member.citation()?)))
                 .collect();
-            let visible_members: Vec<Uuid> = visible_ids.into_iter().collect();
+            let visible_members: Vec<Uuid> = visible_ids.into_keys().collect();
             for (member_id, hint) in
                 ownhealth_rules::family::hints_at(&mut *call.conn, call.principal, &perm, cutoff, &visible_members)
                     .await?
@@ -884,14 +1023,11 @@ async fn resolve_member_target(
     let Some(target) = &draft.target else {
         return Ok(None);
     };
-    let profile_id = ctx.permission.profile.id;
     let id = resolve_member_handle(&mut *conn, ctx, &target.id)
         .await?
         .ok_or_else(unknown_record)?;
-    let row = family::get(&mut *conn, id)
+    let row = relatives::relative(&mut *conn, ctx.permission, id, family::Cutoff::Now)
         .await?
-        .filter(|m| m.profile_id == profile_id)
-        .filter(|m| m.sensitivity.is_empty() || ctx.permission.may_read_sensitive("read:records"))
         .ok_or_else(unknown_record)?;
     Ok(Some(row))
 }
@@ -1073,6 +1209,9 @@ async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draf
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
         return Err(v2::scope_missing_on(ctx.permission, &["read:records", v2::WRITE_GRANT]).into());
     }
+    // the stored relative is read with the caller's permission (`relatives::relative`, below), which
+    // checks its whole sensitivity
+    // gate: labels, the labels a draft sets
     let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
     if (member_change_needs_sensitive(draft) || has_sensitivity_labels(new_labels))
         && !ctx.permission.may_read_sensitive("read:records")
@@ -1190,6 +1329,7 @@ async fn prepare_member(
             before.insert("sex_at_birth".into(), json!(sex));
         }
         before.insert("deceased".into(), json!(row.deceased));
+        // gate: labels shown, not a read
         if !row.sensitivity.is_empty() {
             before.insert("sensitivity".into(), json!(row.sensitivity));
         }
@@ -1216,7 +1356,7 @@ async fn prepare_member(
         }
     }
 
-    let was_sensitive = old.as_ref().is_some_and(|r| !r.sensitivity.is_empty());
+    let was_sensitive = old.as_ref().is_some_and(Member::is_sensitive);
     if draft.op == ChangeOp::Retract {
         return Ok(MemberChange {
             target: old.as_ref().map(|r| r.id),
@@ -1322,6 +1462,7 @@ async fn prepare_member(
             }
         }
     };
+    // gate: labels, the labels a patch writes, never an access check
     let sensitivity = match patch.get("sensitivity") {
         Some(Value::Array(arr)) => {
             let mut labels = Vec::with_capacity(arr.len());
@@ -1368,6 +1509,7 @@ async fn prepare_member(
         conditions,
         sensitivity: sensitivity.clone(),
         fhir: None,
+        restricted: old.as_ref().is_some_and(|row| row.restricted),
         queued_before_dates: false,
         queued_before_onset_limit: false,
         drop_late_onsets: false,
@@ -1404,7 +1546,8 @@ async fn prepare_member(
                 other => super::Fail::from(other),
             })?;
     }
-    let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
+    // the new version's own sensitivity, with the old version's full sensitivity
+    let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || member.is_sensitive();
     // Every field as approval stores it, after normalization: names, places, notes and condition
     // details trimmed or emptied to null, a default sex for the relationship, a year-precision
     // birth date for a birth year (and the year for a date), a death age the dates set or drop, and
@@ -1498,10 +1641,8 @@ async fn apply_member(
         return Err(v2::scope_missing().into());
     }
     let profile_id = ctx.proposer.permission.profile.id;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
+    family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
+    access::lock_profile_for_update(&mut *conn, profile_id).await?;
     if let Some(old) = resolve_member_target(&mut *conn, &ctx.proposer, &change.draft).await? {
         if let Some(ancestor) = old.ancestor_id {
             // Recheck the proposal's version while edits from every descendant are serialized.
@@ -1576,10 +1717,12 @@ async fn apply_member(
                 ctx.proposer.principal.user_id,
             )
             .await?;
-            (result.id, result.src_id)
+            (result.id, Some(result.src_id))
         }
         (Some(old_id), Some(member)) if candidate.shared => {
-            let row = family::get(conn, old_id).await?.ok_or_else(unknown_record)?;
+            let row = relatives::changeable(conn, ctx.proposer.permission, old_id)
+                .await?
+                .ok_or_else(unknown_record)?;
             if change.draft.target.as_ref().is_some_and(|target| {
                 target.version
                     != member_version(&ctx.proposer.runtime.settings.secret_key, ctx.proposer.principal, &row)
@@ -1592,16 +1735,16 @@ async fn apply_member(
                 if !ancestors::can_edit(conn, ancestor, reviewer).await? {
                     return Err(unknown_record().into());
                 }
-                let (_, source) = ancestors::correct_from(conn, &row, &member, proposer, &SrcRef::New(source), reason)
+                let authored = ancestors::correct_from(conn, &row, &member, proposer, &SrcRef::New(source), reason)
                     .await
                     .map_err(|error| match error {
                         ownhealth_core::Error::Lifecycle(_) => super::Fail::from(v2::stale_version()),
                         other => super::Fail::from(other),
                     })?;
-                (old_id, source)
+                (old_id, authored.map(|(_, src_id)| src_id))
             } else {
                 let committed = ancestors::promote(conn, &row, &member, &SrcRef::New(source), proposer, reason).await?;
-                (committed.id, committed.src_id)
+                (committed.id, Some(committed.src_id))
             }
         }
         (None, Some(member)) => {
@@ -1615,7 +1758,7 @@ async fn apply_member(
                     ownhealth_core::Error::Invalid(_) => v2::bad_input().into(),
                     other => super::Fail::from(other),
                 })?;
-            (result.id, result.src_id)
+            (result.id, Some(result.src_id))
         }
         (Some(old_id), Some(member)) => {
             let result = family::supersede(
@@ -1633,7 +1776,7 @@ async fn apply_member(
                 ownhealth_core::Error::Lifecycle(_) => v2::stale_version().into(),
                 other => super::Fail::from(other),
             })?;
-            (result.id, result.src_id)
+            (result.id, Some(result.src_id))
         }
         (Some(old_id), None) => {
             family::retract(conn, old_id, reason).await.map_err(|e| match e {
@@ -1641,15 +1784,14 @@ async fn apply_member(
                 ownhealth_core::Error::Lifecycle(_) => v2::stale_version().into(),
                 other => super::Fail::from(other),
             })?;
-            (old_id, create_src(conn, &source).await?)
+            (old_id, Some(create_src(conn, &source).await?))
         }
         (None, None) => return Err(v2::bad_input().into()),
     };
     if change.draft.op != ChangeOp::Retract {
         if candidate.shared {
-            let ancestor = family::get(conn, id)
+            let ancestor = relatives::ancestor_of(conn, ctx.proposer.permission, id)
                 .await?
-                .and_then(|row| row.ancestor_id)
                 .ok_or_else(unknown_record)?;
             let actor = ctx.proposer.principal.user_id.ok_or_else(unknown_record)?;
             // a detach names shared evidence or one of this link's own profile documents
@@ -1680,7 +1822,7 @@ async fn apply_member(
     }
     Ok(AppliedChange {
         ids: vec![id],
-        src_ids: vec![src],
+        src_ids: src.into_iter().collect(),
     })
 }
 
@@ -1718,9 +1860,9 @@ async fn resolve_current_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>
     let id = resolve_member_handle(&mut *conn, ctx, handle)
         .await?
         .ok_or_else(unknown_record)?;
-    let row = family::get(&mut *conn, id)
+    let row = relatives::relative(&mut *conn, ctx.permission, id, family::Cutoff::Now)
         .await?
-        .filter(|m| m.profile_id == ctx.permission.profile.id && m.status == "current")
+        .filter(|m| m.status == "current")
         .ok_or_else(unknown_record)?;
     Ok(row.id)
 }
@@ -1897,10 +2039,8 @@ async fn apply_edge(conn: &mut PgConnection, ctx: &ReviewContext<'_>, change: &M
         return Err(v2::scope_missing().into());
     }
     let profile_id = ctx.proposer.permission.profile.id;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
+    family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
+    access::lock_profile_for_update(&mut *conn, profile_id).await?;
     if let Some(old) = resolve_edge_target(&mut *conn, &ctx.proposer, &change.draft).await? {
         sqlx::query("select id from family_edge where id = $1 for update")
             .bind(old.id)
@@ -1950,4 +2090,44 @@ async fn apply_edge(conn: &mut PgConnection, ctx: &ReviewContext<'_>, change: &M
         ids: vec![id],
         src_ids: vec![src],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relinked_shared_relative_keeps_its_place_in_the_pages() {
+        let mut principal = access::Principal::session(Uuid::new_v4(), Uuid::new_v4());
+        let profile = Uuid::new_v4();
+        let mut first = Member::shell(profile, "GGRFTH");
+        first.id = Uuid::new_v4();
+        first.ancestor_id = Some(Uuid::new_v4());
+        let mut relinked = first.clone();
+        relinked.id = Uuid::new_v4();
+        let mut local = Member::shell(profile, "GGRFTH");
+        local.id = Uuid::new_v4();
+        for mode in ["full", "pseudonymous"] {
+            principal.identity_mode = mode.into();
+            let cat = family::catalog().expect("the relationship catalog");
+            let key = |m: &Member| {
+                let handle = v2::record_handle("synthetic secret", &principal, "family_member", m.id);
+                member_sort_key("synthetic secret", &principal, cat, m, &handle)
+            };
+            // the whole key: no part of it reads the edges, which a relink moves (#305 review round 6)
+            assert_eq!(key(&first), key(&relinked), "{mode}");
+            assert_eq!(
+                key(&first).0,
+                3,
+                "{mode}: a shared relative's depth is its relationship's"
+            );
+            // #328 review round 5: a local relative's depth is its relationship's too, one definition
+            let handle = v2::record_handle("synthetic secret", &principal, "family_member", local.id);
+            assert_eq!(key(&local), (3, handle), "{mode}");
+            let mut father = Member::shell(profile, "FTH");
+            father.id = Uuid::new_v4();
+            assert_eq!(key(&father).0, 1, "{mode}: a local father sorts at depth 1");
+            assert_ne!(key(&first), key(&local), "{mode}");
+        }
+    }
 }
