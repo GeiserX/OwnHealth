@@ -1450,7 +1450,7 @@ mod tests {
         r_val.of_column("value_num");
         value_only.fhir = Some(Received::new(sent_obs.clone()).rebuilding(r_val));
         let stored_val = stored_observation(&value_only, "final", timing, ValuePart::Resource);
-        assert_eq!(stored_val["valueQuantity"]["value"], json!(99.0));
+        assert_eq!(stored_val["valueQuantity"]["value"], json!(99));
         assert_eq!(stored_val["valueQuantity"]["system"], json!("http://example.org/units"));
         assert_eq!(stored_val["valueQuantity"]["code"], json!("CU"));
 
