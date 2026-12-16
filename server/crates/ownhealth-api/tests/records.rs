@@ -9552,13 +9552,13 @@ async fn legacy_pdf_partial_bound_edit_refuses_cross_scale_unit_change() -> R {
                         "category": "laboratory",
                         "source_kind": "clinical",
                         "printed_name": "Glucose",
-                        "printed_value": "92",
-                        "value_num": "92",
-                        "printed_unit": "mg/dL",
-                        "unit_ucum": "mg/dL",
-                        "printed_ref_range": "70 - 110",
-                        "ref_low": "70",
-                        "ref_high": "110",
+                        "printed_value": "5.1",
+                        "value_num": "5.1",
+                        "printed_unit": "mmol/L",
+                        "unit_ucum": "mmol/L",
+                        "printed_ref_range": "3.9 - 6.1",
+                        "ref_low": "3.9",
+                        "ref_high": "6.1",
                         "alias_group": "glucose",
                         "derivation_version": "legacy",
                         "effective_at": AT18,
@@ -9570,12 +9570,13 @@ async fn legacy_pdf_partial_bound_edit_refuses_cross_scale_unit_change() -> R {
         .await?
     };
 
-    // Editing unit from mg/dL -> mmol/L while keeping ref_low=70 (mg/dL) must be refused (422).
+    // Editing unit from mmol/L -> mg/dL while keeping ref_low=3.9 (mmol/L) and typing ref_high=110
+    // (3.9 < 110 so order check passes) must be refused (422) by the pre-edit unit check.
     let (s, out) = post(
         &a,
         "alex",
         &format!("/review/{item}/accept"),
-        json!({"edits": {"printed_unit": "mmol/L", "ref_high": "6.1"}}),
+        json!({"edits": {"printed_unit": "mg/dL", "ref_high": "110"}}),
     )
     .await?;
     assert_eq!(
