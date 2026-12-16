@@ -1748,15 +1748,9 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
     };
     let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
-    let entries_txt = read(&mut z, "ownhealth/cycle_entry.ndjson")
-        .map(|b| String::from_utf8(b).unwrap_or_default())
-        .unwrap_or_default();
-    let intervals_txt = read(&mut z, "ownhealth/cycle_interval.ndjson")
-        .map(|b| String::from_utf8(b).unwrap_or_default())
-        .unwrap_or_default();
-    let prov_txt = read(&mut z, "fhir/Provenance.ndjson")
-        .map(|b| String::from_utf8(b).unwrap_or_default())
-        .unwrap_or_default();
+    let entries_txt = String::from_utf8(read(&mut z, "ownhealth/cycle_entry.ndjson")?)?;
+    let intervals_txt = read_optional_utf8(&mut z, "ownhealth/cycle_interval.ndjson")?;
+    let prov_txt = read_optional_utf8(&mut z, "fhir/Provenance.ndjson")?;
     assert!(
         entries_txt.contains(&ordinary.id.to_string()),
         "ordinary cycle entry missing"
@@ -1768,6 +1762,26 @@ async fn cr_zip_export_hides_cgm_backed_cycle_records_and_provenance() -> R {
     assert!(
         !prov_txt.contains(&cgm_src.replace('_', "-")),
         "CGM-backed cycle provenance leaked into ZIP export: {prov_txt}"
+    );
+
+    // Positive control: with cycle_cgm=true, the CGM-backed period and its provenance must appear.
+    let mut out_full = Cursor::new(Vec::new());
+    let reach_full = ExportReach {
+        cycle: true,
+        cycle_cgm: true,
+        wearables: (true, true),
+    };
+    let _manifest_full = export_profile_for(&mut conn, &blobs, pid, &mut out_full, "zip", reach_full).await?;
+    let mut z_full = zip::ZipArchive::new(Cursor::new(out_full.into_inner()))?;
+    let full_intervals = String::from_utf8(read(&mut z_full, "ownhealth/cycle_interval.ndjson")?)?;
+    let full_prov = String::from_utf8(read(&mut z_full, "fhir/Provenance.ndjson")?)?;
+    assert!(
+        full_intervals.contains(&cgm_period.id.to_string()),
+        "positive control: CGM-backed cycle period missing when cycle_cgm=true: {full_intervals}"
+    );
+    assert!(
+        full_prov.contains(&cgm_src.replace('_', "-")),
+        "positive control: CGM-backed cycle provenance missing when cycle_cgm=true: {full_prov}"
     );
     Ok(())
 }
@@ -1835,13 +1849,9 @@ async fn cr_zip_export_omits_daily_observations_for_redacted_daily_doc() -> R {
     };
     let _manifest = export_profile_for(&mut conn, &blobs, pid, &mut out, "zip", reach).await?;
     let mut z = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
-    let doc_refs = read(&mut z, "fhir/DocumentReference.ndjson")
-        .map(|b| String::from_utf8(b).unwrap_or_default())
-        .unwrap_or_default();
+    let doc_refs = read_optional_utf8(&mut z, "fhir/DocumentReference.ndjson")?;
     assert!(!doc_refs.contains(&daily_doc_id.to_string()));
-    let obs_txt = read(&mut z, "fhir/Observation.ndjson")
-        .map(|b| String::from_utf8(b).unwrap_or_default())
-        .unwrap_or_default();
+    let obs_txt = read_optional_utf8(&mut z, "fhir/Observation.ndjson")?;
     assert!(
         !obs_txt.contains(&format!("DocumentReference/{daily_doc_id}")),
         "daily observation referenced omitted DocumentReference: {obs_txt}"
