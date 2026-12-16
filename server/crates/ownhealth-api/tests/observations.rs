@@ -1837,14 +1837,15 @@ async fn hidden_category_reading_cannot_change_visible_trend_point_status() -> R
         },
     )
     .await?;
-    // Later reading in `vital-signs` (visible to `sam`): in-range 110 (+57% > 24% RCV for ldl_c).
+    // Later reading in `vital-signs` (visible to `sam`), same lab so `rcv.ldl_c` applies:
+    // in-range 110 (+57% > 24% RCV for ldl_c).
     cited_row(
         &mut tx,
         &a,
         None,
-        "HomeMeter",
+        "LabA",
         "manual",
-        "HomeMeter · 2026-03-10",
+        "LabA · 2026-03-10",
         "ldl_c",
         10,
         |o| {

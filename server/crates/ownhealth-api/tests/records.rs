@@ -9416,24 +9416,7 @@ async fn pinned_identity_survives_accent_fold_range_clear_and_drops_on_loinc_cle
         "accent-fold name edit + range edit must preserve keep_identity"
     );
 
-    // 2. Item 1 (CR 4950292118): clearing `printed_ref_range: null` keeps `keep_identity`.
-    let item2 = queue_pinned("Glucose Clear Range").await?;
-    let (s, out) = post(
-        &a,
-        "alex",
-        &format!("/review/{item2}/accept"),
-        json!({"edits": {"printed_ref_range": null}}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::OK, "4950292118 null range clear: {out}");
-    let row2 = fixpoint_row(&a, pid, "Glucose Clear Range").await?;
-    assert_eq!(row2.alias_group, "ldl_c");
-    assert!(
-        row2.basis().is_some_and(|b| b.keep_identity),
-        "4950292118: clearing printed_ref_range to null must preserve keep_identity"
-    );
-
-    // 3. O4: clearing the pinned LOINC via MCP (`loinc: null`) drops `keep_identity` and re-derives.
+    // 2. O4: clearing the pinned LOINC via MCP (`loinc: null`) drops `keep_identity` and re-derives.
     let item3 = queue_pinned("Glucose").await?;
     let (s, out) = post(&a, "alex", &format!("/review/{item3}/accept"), json!({})).await?;
     assert_eq!(s, StatusCode::OK, "item3 accept: {out}");
@@ -9473,6 +9456,71 @@ async fn pinned_identity_survives_accent_fold_range_clear_and_drops_on_loinc_cle
     assert_eq!(
         unpinned.alias_group, "glucose",
         "O4 must re-derive after clearing LOINC"
+    );
+    Ok(())
+}
+
+/// Item 1 (CR 4950292118): clearing `printed_ref_range: null` on a pinned candidate preserves
+/// `keep_identity` instead of dropping it when `clear_reference_range()` clears `ref_basis`.
+#[tokio::test]
+async fn pinned_identity_survives_null_range_clear() -> R {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+
+    ownhealth_ingest_structured::register_judge();
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let item = {
+        let mut conn = a.rt.pool.acquire().await?;
+        create_item(
+            &mut conn,
+            &ReviewItemIn {
+                household_id: Some(a.family.household_id),
+                profile_id: Some(pid),
+                kind: "candidate_row".into(),
+                payload: json!({
+                    "src": serde_json::to_value(ownhealth_core::provenance::SrcIn {
+                        profile_id: Some(pid),
+                        ..ownhealth_core::provenance::SrcIn::new("manual")
+                    })?,
+                    "observation": {
+                        "profile_id": pid,
+                        "printed_name": "Glucose Clear Range",
+                        "printed_value": "95",
+                        "value_num": "95",
+                        "printed_unit": "mg/dL",
+                        "printed_ref_range": "70 - 110",
+                        "ref_low": "70",
+                        "ref_high": "110",
+                        "ref_basis": {
+                            "source": "printed",
+                            "unit": "mg/dL",
+                            "lang": "en",
+                            "keep_identity": true
+                        },
+                        "alias_group": "ldl_c",
+                        "loinc": "13457-7",
+                        "derivation_version": "test",
+                        "effective_at": AT18,
+                    }
+                }),
+                ..Default::default()
+            },
+        )
+        .await?
+    };
+    let (s, out) = post(
+        &a,
+        "alex",
+        &format!("/review/{item}/accept"),
+        json!({"edits": {"printed_ref_range": null}}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "4950292118 null range clear: {out}");
+    let row = fixpoint_row(&a, pid, "Glucose Clear Range").await?;
+    assert_eq!(row.alias_group, "ldl_c");
+    assert!(
+        row.basis().is_some_and(|b| b.keep_identity),
+        "4950292118: clearing printed_ref_range to null must preserve keep_identity"
     );
     Ok(())
 }
