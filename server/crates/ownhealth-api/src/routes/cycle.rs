@@ -657,37 +657,35 @@ async fn import_preview(
     Ok((StatusCode::OK, Json(json!(plan))))
 }
 
-/// Before `create_document` reuses (or reactivates) an existing document with the same SHA-256 on
-/// this profile, verify the caller may open and change it under the Documents gate; otherwise
-/// return the generic `404 Unknown document.` so its existence is not revealed.
+/// After `create_document` reuses (or reactivates) an existing document row on this profile, verify
+/// the caller may open and change that exact row under the Documents gate; otherwise return the
+/// generic `404 Unknown document.` so the transaction rolls back without revealing or altering it.
 async fn ensure_can_reuse_existing_document(
     conn: &mut PgConnection,
     caller: &Principal,
     perm: &Permission,
-    sha: &str,
+    doc_id: Uuid,
 ) -> Result<(), ApiError> {
-    let sha_bytes = ownhealth_core::blobs::sha256_hex_to_bytes(sha).map_err(ownhealth_core::Error::from)?;
-    let existing: Option<(Uuid, Option<String>, Value)> = sqlx::query_as(
-        "select id, doc_type, flags from document \
-         where coalesce(profile_id, household_id) = $1 and blob_sha256 = $2",
-    )
-    .bind(perm.profile.id)
-    .bind(&sha_bytes)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((existing_id, existing_doc_type, existing_flags)) = existing else {
-        return Ok(());
+    let existing: Option<(Option<String>, Value)> =
+        sqlx::query_as("select doc_type, flags from document where id = $1")
+            .bind(doc_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((existing_doc_type, existing_flags)) = existing else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
     };
     let cgm = existing_flags.get("cgm_csv").is_some();
     let doc_scope = ownhealth_core::documents::scope_for(existing_doc_type.as_deref(), cgm);
-    let own_ok = perm.own_only().has(doc_scope);
-    let visible_ok = super::documents::visible_document(&mut *conn, caller, existing_id, None, true)
-        .await
-        .is_ok();
-    if !own_ok || !visible_ok {
+    if !perm.own_only().has(doc_scope) {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
     }
-    Ok(())
+    match super::documents::visible_document(&mut *conn, caller, doc_id, None, true).await {
+        Ok(_) => Ok(()),
+        Err(err) if matches!(err.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) => {
+            Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn no_write_import_response(
@@ -820,7 +818,6 @@ async fn import_commit(
             tx.commit().await?;
             return Ok(no_write_import_response(&plan, &body.resolutions));
         }
-        ensure_can_reuse_existing_document(&mut tx, &caller.0, &perm, &sha).await?;
         if ownhealth_core::blobs::land_staged_held(&mut tx, claim, &hold, &mut staged)
             .await?
             .is_none()
@@ -836,6 +833,15 @@ async fn import_commit(
             },
         )
         .await?;
+        if !doc.created {
+            if !ownhealth_core::lock_set::lock_document(&mut tx, doc.id, ownhealth_core::lock_set::RowMode::Update)
+                .await?
+                .taken()
+            {
+                return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
+            }
+            ensure_can_reuse_existing_document(&mut tx, &caller.0, &perm, doc.id).await?;
+        }
         // The same bytes may already be a document of this profile (an upload in Documents): it holds
         // cycle data all the same, so it takes the cycle type, which only a cycle reader sees.
         sqlx::query(

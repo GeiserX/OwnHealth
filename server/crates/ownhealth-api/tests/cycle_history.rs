@@ -4897,6 +4897,9 @@ async fn cr_import_refuses_reusing_inaccessible_existing_document() -> R {
     assert_eq!(s, StatusCode::OK, "{preview}");
     let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
 
+    let entries_before = count(&a, "select count(*) from cycle_entry where profile_id = $1").await?;
+    let audits_before = count(&a, "select count(*) from audit_event where profile_id = $1").await?;
+
     let (s, body) = post_as(
         &a,
         "sam",
@@ -4917,6 +4920,16 @@ async fn cr_import_refuses_reusing_inaccessible_existing_document() -> R {
     assert!(
         !body.to_string().contains(&existing.id.to_string()),
         "404 response must not reveal the existing document ID: {body}"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from cycle_entry where profile_id = $1").await?,
+        entries_before,
+        "refused import must roll back all cycle_entry writes"
+    );
+    assert_eq!(
+        count(&a, "select count(*) from audit_event where profile_id = $1").await?,
+        audits_before,
+        "refused import must roll back its audit_event row"
     );
 
     // The existing document must stay retracted and keep its original doc_type.
@@ -5103,7 +5116,10 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{}"))?;
             let res = ownhealth_api::router().with_state(rt).oneshot(request).await?;
-            anyhow::Ok(res.status())
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            anyhow::Ok((status, body))
         });
 
         let mut waiting = false;
@@ -5125,14 +5141,19 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         import_tx.commit().await?;
-        let status = handle.await??;
+        let (status, body) = handle.await??;
         assert!(
             waiting,
             "MCP accept {proposal_id} did not wait on the import/period lock before checking visibility"
         );
-        assert!(
-            status.is_client_error(),
-            "MCP accept {proposal_id} must be refused after CGM corroboration commits, got {status}"
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "MCP accept {proposal_id} must return 409 conflict after CGM corroboration commits: {body}"
+        );
+        assert_eq!(
+            body["detail"]["code"], "unknown",
+            "MCP accept {proposal_id} must return unknown target code: {body}"
         );
         let row_status: String = sqlx::query_scalar("select status from cycle_entry where id = $1")
             .bind(entry_id)
@@ -5140,5 +5161,57 @@ async fn cr_mcp_entry_correct_and_retract_serialize_with_import_corroboration() 
             .await?;
         assert_eq!(row_status, "current", "hidden cycle entry {entry_id} was modified");
     }
+
+    // Positive control: a proposal on an entry with no CGM link is accepted (200) and corrects the row.
+    let (s, e3) = post(
+        &a,
+        "/profiles/alex/cycle",
+        json!({"date": "2026-08-27", "flow": "light"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{e3}");
+    let entry_ok: Uuid = e3["id"].as_str().context("id")?.parse()?;
+    let list_ok = tool(&a, &sam_tok, "list_cycle_entries", json!({"profile": "alex"})).await?;
+    assert_eq!(tool_error(&list_ok), None, "{list_ok}");
+    let entry_ok_s = entry_ok.to_string();
+    let row_ok = list_ok["structuredContent"]["data"]["records"]
+        .as_array()
+        .context("records")?
+        .iter()
+        .find(|r| r["id"].as_str() == Some(entry_ok_s.as_str()))
+        .context("entry_ok in list_cycle_entries")?;
+    let p_ok = tool(
+        &a,
+        &sam_tok,
+        "propose_change",
+        json!({
+            "profile": "alex",
+            "request_id": Uuid::new_v4(),
+            "record_kind": "cycle_entry",
+            "op": "correct",
+            "target": {"id": row_ok["id"], "version": row_ok["version"]},
+            "reason": "control",
+            "fields": {"date": "2026-08-27", "flow": "heavy"},
+        }),
+    )
+    .await?;
+    assert_eq!(tool_error(&p_ok), None, "{p_ok}");
+    let prop_ok = p_ok["structuredContent"]["data"]["proposal_id"]
+        .as_str()
+        .context("proposal_id")?;
+    let (s_ok, ok_body) = post_as(&a, "sam", &format!("/review/{prop_ok}/accept"), json!({})).await?;
+    assert_eq!(s_ok, StatusCode::OK, "positive control accept failed: {ok_body}");
+    let old_status: String = sqlx::query_scalar("select status from cycle_entry where id = $1")
+        .bind(entry_ok)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(old_status, "superseded", "positive control entry was not superseded");
+    let new_flow: String = sqlx::query_scalar(
+        "select flow from cycle_entry where profile_id = $1 and entry_date = '2026-08-27' and status = 'current'",
+    )
+    .bind(alex)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(new_flow, "heavy", "positive control correction did not land");
     Ok(())
 }
