@@ -5430,6 +5430,8 @@ struct Fix {
     ref_high: Option<i64>,
     /// the stored flag and high bound after this step, when the case pins them
     want_flag: Option<Option<&'static str>>,
+    /// skip `want_flag` on `Fixer::Mcp` only (for pre-existing MCP `printed_flag` inheritance)
+    skip_flag_on_mcp: bool,
     want_high: Option<Option<i64>>,
 }
 
@@ -5441,6 +5443,7 @@ const FIX: Fix = Fix {
     at: None,
     ref_high: None,
     want_flag: None,
+    skip_flag_on_mcp: false,
     want_high: None,
 };
 
@@ -6264,9 +6267,11 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 Fix {
                     value: "5.1",
                     unit: Some("mmol/L"),
-                    // Http/Structured clear printed_flag (None); Mcp inherits printed_flag ("N");
-                    // neither judges off-scale 5.1 mmol/L against "70 - 100 mg/dL" as "L".
-                    want_flag: None,
+                    // Assert None for Http and Structured. MCP pre-existingly inherits
+                    // `old.printed_flag` when `fields.flag` is omitted
+                    // (ownhealth-mcp/src/tools/records/changes.rs:215-221, :741; :732 on main).
+                    want_flag: Some(None),
+                    skip_flag_on_mcp: true,
                     ..FIX
                 },
                 Fix {
@@ -7622,14 +7627,14 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
                         .execute(&a.rt.pool)
                         .await?;
                 }
-                if let Err(e) =
-                    fixpoint_fix(&a, &token, pid, uid, tc.printed_name(), fix.fixer.unwrap_or(fixer), fix).await
-                {
+                let actual_fixer = fix.fixer.unwrap_or(fixer);
+                if let Err(e) = fixpoint_fix(&a, &token, pid, uid, tc.printed_name(), actual_fixer, fix).await {
                     failures.push(format!("{what} fix {n}: {e:#}"));
                     break;
                 }
                 let row = fixpoint_row(&a, pid, tc.printed_name()).await?;
                 if let Some(flag) = fix.want_flag
+                    && !(fix.skip_flag_on_mcp && matches!(actual_fixer, Fixer::Mcp))
                     && row.interpretation.as_deref() != flag
                 {
                     failures.push(format!("{what} fix {n}: flag {:?}, want {flag:?}", row.interpretation));
