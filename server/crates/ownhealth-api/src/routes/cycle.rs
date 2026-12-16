@@ -848,16 +848,14 @@ async fn import_commit(
                 return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
             }
             ensure_can_reuse_existing_document(&mut tx, &caller.0, &perm, doc.id).await?;
+            // Keep an already-filed document's doc_type and flags intact so reusing it as a cycle
+            // source never narrows who can open that document ID; cycle rows are gated on their own.
+        } else {
+            sqlx::query("update document set flags = flags || jsonb_build_object('sensitive', true) where id = $1")
+                .bind(doc.id)
+                .execute(&mut *tx)
+                .await?;
         }
-        // The same bytes may already be a document of this profile (an upload in Documents): it holds
-        // cycle data all the same, so it takes the cycle type, which only a cycle reader sees.
-        sqlx::query(
-            "update document set doc_type = $2, flags = flags || jsonb_build_object('sensitive', true) where id = $1",
-        )
-        .bind(doc.id)
-        .bind(CYCLE_DOC_TYPE)
-        .execute(&mut *tx)
-        .await?;
         let source = ImportSource {
             user_id: caller.0.user_id,
             document_id: doc.id,

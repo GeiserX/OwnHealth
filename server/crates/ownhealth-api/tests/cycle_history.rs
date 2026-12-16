@@ -5534,11 +5534,8 @@ async fn cr_mcp_cycle_add_refused_when_proposer_loses_source_under_lock() -> R {
 
     // Hold lock_profile_periods while adding CGM corroboration to base_entry_id: proposer sam loses
     // sight of base_src once committed, while reviewer alex still sees it.
-    let key = format!(
-        "ownhealth:exports:{}:{alex}",
-        ownhealth_core::cycle_history::PERIOD_LOCK_KIND
-    );
     let mut import_tx = a.rt.pool.begin().await?;
+    let holder = backend_pid(&mut import_tx).await?;
     ownhealth_core::cycle_history::lock_profile_periods(&mut import_tx, alex).await?;
     sqlx::query(
         "insert into cycle_source_link (profile_id, entry_id, src_id, linked_at) \
@@ -5566,26 +5563,9 @@ async fn cr_mcp_cycle_add_refused_when_proposer_loses_source_under_lock() -> R {
         anyhow::Ok((status, body))
     });
 
-    let mut waiting = false;
-    for _ in 0..200 {
-        if handle.is_finished() {
-            break;
-        }
-        waiting = sqlx::query_scalar(
-            "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid \
-             where l.locktype = 'advisory' and not l.granted and a.datname = current_database() \
-             and l.objid = (hashtextextended($1, 0) & 4294967295)::oid)",
-        )
-        .bind(&key)
-        .fetch_one(&a.rt.pool)
-        .await?;
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    let waiting = waits_for_holder(&a.rt.pool, holder, &handle).await?;
     import_tx.commit().await?;
-    let (status, body) = handle.await??;
+    let (status, body) = join_with_timeout(handle).await?;
     assert!(waiting, "MCP add accept did not wait on lock_profile_periods");
     assert_eq!(
         status,
@@ -5654,6 +5634,7 @@ async fn cr_import_refuses_document_moved_to_another_profile_before_lock() -> R 
     // create_document's plain SELECT still sees profile_id = alex, then lock_document blocks
     // until this move commits.
     let mut move_tx = a.rt.pool.begin().await?;
+    let holder = backend_pid(&mut move_tx).await?;
     sqlx::query("select id from document where id = $1 for update")
         .bind(doc.id)
         .fetch_one(&mut *move_tx)
@@ -5689,25 +5670,9 @@ async fn cr_import_refuses_document_moved_to_another_profile_before_lock() -> R 
         anyhow::Ok((status, body))
     });
 
-    let mut waiting = false;
-    for _ in 0..200 {
-        if handle.is_finished() {
-            break;
-        }
-        waiting = sqlx::query_scalar(
-            "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid \
-             where not l.granted and a.datname = current_database() \
-             and l.locktype in ('transactionid', 'tuple'))",
-        )
-        .fetch_one(&a.rt.pool)
-        .await?;
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    let waiting = waits_for_holder(&a.rt.pool, holder, &handle).await?;
     move_tx.commit().await?;
-    let (status, body) = handle.await??;
+    let (status, body) = join_with_timeout(handle).await?;
     assert!(waiting, "import commit did not block on document row lock");
     assert_eq!(
         status,
@@ -6018,5 +5983,137 @@ async fn cr_accepted_cycle_interval_hides_result_id_after_cgm_link() -> R {
     let (s, detail_alex) = get_review_json(&a, &f.alex_cookie, &format!("/review/{}", f.proposal_cgm)).await?;
     assert_eq!(s, StatusCode::OK, "{detail_alex}");
     assert_eq!(detail_alex["result_ids"], json!([f.id_cgm]), "{detail_alex}");
+    Ok(())
+}
+
+async fn backend_pid(conn: &mut sqlx::PgConnection) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar("select pg_backend_pid()").fetch_one(conn).await?)
+}
+
+async fn waits_for_holder(
+    pool: &sqlx::PgPool,
+    holder: i32,
+    handle: &tokio::task::JoinHandle<anyhow::Result<(StatusCode, Value)>>,
+) -> anyhow::Result<bool> {
+    for _ in 0..200 {
+        if handle.is_finished() {
+            break;
+        }
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(pool)
+        .await?;
+        if waiting {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Ok(false)
+}
+
+async fn join_with_timeout(
+    mut handle: tokio::task::JoinHandle<anyhow::Result<(StatusCode, Value)>>,
+) -> anyhow::Result<(StatusCode, Value)> {
+    match tokio::time::timeout(std::time::Duration::from_secs(15), &mut handle).await {
+        Ok(res) => res?,
+        Err(_) => {
+            handle.abort();
+            anyhow::bail!("spawned request timed out after 15s");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cr_import_reusing_cgm_document_preserves_wearables_reader_access() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = "date,flow\n2026-07-28,light\n";
+
+    // Owner files a CGM wearables document first.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let cgm_doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm-shared.csv"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", csv.len() as i64)
+        },
+    )
+    .await?;
+    sqlx::query(
+        "update document set flags = flags || '{\"cgm_csv\": {\"vendor\": \"libreview\", \"readings\": 1}}' where id = $1",
+    )
+    .bind(cgm_doc.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // Wearables-only grantee sam (no read:records, no read:sensitive) can open the CGM document.
+    set_grant(&a, "sam", "alex", "caregiver", &["read:wearables"]).await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let sam_cookie = create_session(&mut c, a.family.user("sam"), None, None, "passkey").await?;
+    drop(c);
+
+    let (s, before_doc) = get_review_json(&a, &sam_cookie, &format!("/documents/{}", cgm_doc.id)).await?;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "wearables grantee must open CGM doc before import: {before_doc}"
+    );
+
+    // Owner imports the same CSV bytes into cycle history, reusing the existing document ID.
+    let (s, preview) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "cgm-shared.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{preview}");
+    let fp = preview["fingerprint"].as_str().context("fingerprint")?.to_string();
+
+    let (s, imported) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import",
+        json!({
+            "csv": csv,
+            "filename": "cgm-shared.csv",
+            "fingerprint": fp,
+            "resolutions": {},
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{imported}");
+    assert_eq!(imported["document_id"], json!(cgm_doc.id), "{imported}");
+    assert_eq!(imported["outcome"]["days_added"], json!(1), "{imported}");
+
+    // Reusing the CGM document must preserve its doc_type and wearables reader access.
+    let (s, after_doc) = get_review_json(&a, &sam_cookie, &format!("/documents/{}", cgm_doc.id)).await?;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "wearables grantee must still open CGM doc after cycle import reused it: {after_doc}"
+    );
+    let doc_type: Option<String> = sqlx::query_scalar("select doc_type from document where id = $1")
+        .bind(cgm_doc.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(doc_type.as_deref(), Some("wearables"));
+
+    // Cycle entries remain hidden from the wearables-only grantee.
+    let (s, cycle_body) = get_review_json(&a, &sam_cookie, "/profiles/alex/cycle/history").await?;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "wearables-only grantee must not read cycle history: {cycle_body}"
+    );
     Ok(())
 }
