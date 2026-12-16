@@ -1804,14 +1804,14 @@ async fn a_name_lookup_reads_the_alias_of_the_requested_language() -> R {
 }
 
 /// Round 7 architecture (privacy): per-point trend status must use only observations in categories
-/// the caller can read. A hidden-category reading (`laboratory`) must never turn a visible
-/// (`vital-signs`) point's status from `"watch"` (1 out-of-range reading) into `"out"` (2
-/// consecutive out-of-range readings).
+/// the caller can read. A hidden-category (`laboratory`) `ldl_c` reading of `70 mg/dL` must never
+/// trigger `rcv.ldl_c` (`"watch"`) on a later visible (`vital-signs`) in-range reading of `110 mg/dL`,
+/// which on its own is `"ok"`.
 #[tokio::test]
 async fn hidden_category_reading_cannot_change_visible_trend_point_status() -> R {
     let a = app().await?;
     let mut tx = a.rt.pool.begin().await?;
-    // Earlier reading in `laboratory` (hidden from `sam`, who only has `read:vitals`): out-of-range H.
+    // Earlier reading in `laboratory` (hidden from `sam`, who only has `read:vitals`): in-range 70.
     cited_row(
         &mut tx,
         &a,
@@ -1819,25 +1819,25 @@ async fn hidden_category_reading_cannot_change_visible_trend_point_status() -> R
         "LabA",
         "manual",
         "LabA · 2026-03-01",
-        "glucose",
+        "ldl_c",
         1,
         |o| {
             o.category = "laboratory".into();
-            o.printed_name = "Glucose".into();
-            o.printed_value = "130".into();
-            o.value_num = "130".parse().ok();
+            o.printed_name = "LDL Cholesterol".into();
+            o.printed_value = "70".into();
+            o.value_num = "70".parse().ok();
             o.printed_unit = Some("mg/dL".into());
             o.unit_ucum = Some("mg/dL".into());
-            o.value_canonical = "130".parse().ok();
+            o.value_canonical = "70".parse().ok();
             o.unit_canonical = Some("mg/dL".into());
-            o.printed_ref_range = Some("70 - 100".into());
-            o.ref_low = "70".parse().ok();
-            o.ref_high = "100".parse().ok();
-            o.interpretation = Some("H".into());
+            o.printed_ref_range = Some("50 - 130".into());
+            o.ref_low = "50".parse().ok();
+            o.ref_high = "130".parse().ok();
+            o.interpretation = Some("N".into());
         },
     )
     .await?;
-    // Later reading in `vital-signs` (visible to `sam`): also out-of-range H.
+    // Later reading in `vital-signs` (visible to `sam`): in-range 110 (+57% > 24% RCV for ldl_c).
     cited_row(
         &mut tx,
         &a,
@@ -1845,21 +1845,21 @@ async fn hidden_category_reading_cannot_change_visible_trend_point_status() -> R
         "HomeMeter",
         "manual",
         "HomeMeter · 2026-03-10",
-        "glucose",
+        "ldl_c",
         10,
         |o| {
             o.category = "vital-signs".into();
-            o.printed_name = "Glucose".into();
-            o.printed_value = "125".into();
-            o.value_num = "125".parse().ok();
+            o.printed_name = "LDL Cholesterol".into();
+            o.printed_value = "110".into();
+            o.value_num = "110".parse().ok();
             o.printed_unit = Some("mg/dL".into());
             o.unit_ucum = Some("mg/dL".into());
-            o.value_canonical = "125".parse().ok();
+            o.value_canonical = "110".parse().ok();
             o.unit_canonical = Some("mg/dL".into());
-            o.printed_ref_range = Some("70 - 100".into());
-            o.ref_low = "70".parse().ok();
-            o.ref_high = "100".parse().ok();
-            o.interpretation = Some("H".into());
+            o.printed_ref_range = Some("50 - 130".into());
+            o.ref_low = "50".parse().ok();
+            o.ref_high = "130".parse().ok();
+            o.interpretation = Some("N".into());
         },
     )
     .await?;
@@ -1872,16 +1872,15 @@ async fn hidden_category_reading_cannot_change_visible_trend_point_status() -> R
         .await?;
     tx.commit().await?;
 
-    let uri = "/profiles/alex/trend?code=glucose&window=all";
-    // Owner (`alex`) sees both readings: 2nd reading status reflects both ("out").
+    let uri = "/profiles/alex/trend?code=ldl_c&window=all";
+    // Owner (`alex`) sees both readings: +57% jump triggers rcv.ldl_c ("watch").
     let (s, alex_trend) = get(&a, "alex", uri).await?;
     assert_eq!(s, StatusCode::OK, "{alex_trend}");
     let alex_pts = alex_trend["points"].as_array().expect("alex points");
     assert_eq!(alex_pts.len(), 2, "{alex_trend}");
     let alex_second_status = alex_pts[1]["status"].as_str().expect("alex status");
 
-    // Restricted reader (`sam`) sees ONLY the `vital-signs` reading: its status must be computed
-    // without the hidden `laboratory` reading, so it cannot inherit the two-reading status.
+    // Restricted reader (`sam`) sees ONLY the `vital-signs` reading: in-range alone is "ok".
     let (s, sam_trend) = get(&a, "sam", uri).await?;
     assert_eq!(s, StatusCode::OK, "{sam_trend}");
     let sam_pts = sam_trend["points"].as_array().expect("sam points");
@@ -1892,12 +1891,12 @@ async fn hidden_category_reading_cannot_change_visible_trend_point_status() -> R
         "hidden laboratory reading leaked into sam's vital-signs trend point status (both {sam_status:?})"
     );
     assert_eq!(
-        sam_status, "watch",
-        "single visible H reading must be watch: {sam_trend}"
+        sam_status, "ok",
+        "single visible in-range reading must be ok: {sam_trend}"
     );
     assert_eq!(
-        alex_second_status, "out",
-        "two H readings for owner must be out: {alex_trend}"
+        alex_second_status, "watch",
+        "two in-range readings with +57% jump for owner must be watch: {alex_trend}"
     );
     Ok(())
 }
