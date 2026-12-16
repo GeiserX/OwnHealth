@@ -24,8 +24,10 @@ const CLINVAR: i32 = 1120;
 /// `observations::insert` writes for every seeded observation. The family seed needs the fields in 1381,
 /// and its shared relative needs the household history head and authored changes of 1394 (which reads
 /// the revision reason of 1384). The FHIR demo import needs the bundle key column in 1392 and signer
-/// table in 1393.
-const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1381, 1384, 1392, 1393, 1394];
+/// table in 1393. The state_hash read before 1120 runs today's state code too: its document query
+/// excludes documents backing cycle records (`documents::record_document_sql`), so that read needs
+/// the `cycle_entry` table of 1320 and the `cycle_interval` table of 1520.
+const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1320, 1381, 1384, 1392, 1393, 1394, 1520];
 
 async fn hashes(
     conn: &mut PgConnection,
